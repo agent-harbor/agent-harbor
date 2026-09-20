@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-export const projectLink = 'https://github.com/blocksense-network/agent-harbor';
+export const projectLink = 'https://github.com/agent-harbor/agent-harbor-public';
 export const docsRepositoryBase =
-  'https://github.com/blocksense-network/agent-harbor/blob/main/docs/site';
+  'https://github.com/agent-harbor/agent-harbor-public/blob/main/docs/site';
 
 export const siteName = 'Agent Harbor Docs';
 export const siteUrl = 'https://docs.agent-harbor.com';

@@ -108,7 +108,7 @@ rpm -qa gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{SUMMARY}\n' | grep -i 
 ### Clone and Build
 
 ```bash
-git clone https://github.com/blocksense-network/agent-harbor.git
+git clone https://github.com/agent-harbor/agent-harbor-public.git
 cd agent-harbor
 direnv allow  # or: nix develop
 cargo build --bin ah
