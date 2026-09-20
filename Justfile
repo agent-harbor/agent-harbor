@@ -6854,6 +6854,19 @@ computer-use-macos-skylight-session-probe:
 computer-use-macos-managed-executor-image:
     tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh
 
+# E2E (M0.d): the unattended driver behind the Computer-Use macOS executor
+# workflow. Builds a FRESH guest from the pinned base, reboots it exactly once
+# (console auto-login lands on the next boot; a second boot breaks the
+# accessibility tree), exports AH_MACOS_EXECUTOR_VM, runs the live macOS
+# computer-use suites against it, and deletes the guest even on failure or
+# cancellation. Every suite's pass count and skip allowance is checked, so a
+# suite that quietly falls back to its definition half fails instead of going
+# green. Needs an Apple-Silicon macOS host with tart — it CANNOT run on a
+# GitHub-hosted macOS runner (no nested virtualization). Pass --from-published
+# to select the published artifact instead of provisioning one.
+computer-use-macos-executor-ci *args:
+    nix/vm-recipes/macos-executor/ci-macos-executor-suites.sh {{ args }}
+
 # E2E (M0.c Stage B): the full session-viability matrix — gui/<uid>, a heartbeat
 # LaunchAgent, NSAccessibility reachability of the fixture app, screen capture,
 # and session persistence — measured against a provisioned macOS executor image

@@ -10,11 +10,13 @@ a dedicated `agent-harbor` account, the session-creation method M0.c selected,
 and TCC permissions already granted to the signed Agent Harbor bundle identity
 so that no human ever clicks a consent dialog.
 
-| File                                | Role                                                                |
-| ----------------------------------- | ------------------------------------------------------------------- |
-| `image.json`                        | The definition. Everything else derives from it.                    |
-| `provision-macos-executor-image.sh` | In-guest, idempotent provisioner.                                   |
-| `build-macos-executor-image.sh`     | Host-side builder: clone the pinned base, boot it, provision, stop. |
+| File                                               | Role                                                                         |
+| -------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `image.json`                                       | The definition. Everything else derives from it.                             |
+| `provision-macos-executor-image.sh`                | In-guest, idempotent provisioner.                                            |
+| `build-macos-executor-image.sh`                    | Host-side builder: clone the pinned base, boot it, provision, stop.          |
+| `ci-macos-executor-suites.sh`                      | Unattended driver: build fresh, reboot once, run the live suites, tear down. |
+| `../../../scripts/publish-macos-executor-image.sh` | Push the built image to ghcr.io and record the tag + digest in `image.json`. |
 
 Verified by `just computer-use-macos-managed-executor-image`
 (`tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh`).
@@ -70,6 +72,124 @@ EX_CONFIG` with no message anywhere. The provisioner `chown`s both files.
 Note that both of these are guest-side properties of _this_ delivery mechanism,
 not of the image concept: an image that shipped a properly bundled, relocatable
 `ah` would need neither.
+
+## Select it instead of building it
+
+Building costs a 50 GB base pull, an arm64 `ah` plus its Nix closure, and about
+half an hour. Once the image has been published, a run should not pay that:
+
+```bash
+nix/vm-recipes/macos-executor/build-macos-executor-image.sh --from-published --keep-running
+```
+
+That clones `artifact.repository@artifact.published.digest`, boots it, runs
+`ah-executor-doctor` and provisions nothing. It **refuses to run** while
+`artifact.published` is `null`, which is its value today — nothing has been
+published from this recipe yet, and the null is the honest way to say so. A
+placeholder tag would be worse than an absent field: a consumer that pulled it
+would get a 404 at best and somebody else's artifact at worst, while the recipe
+looked like it had a published image.
+
+Note the two digests are different things and both matter. `base.digest` pins
+what the image is built _from_; `artifact.published.digest` pins what it was
+built _into_. The record carries `baseDigest` as well, and the verification test
+requires it to equal the current `base.digest`: re-pinning the base without
+re-publishing makes the published artifact stale, and that has to be a red test
+rather than a surprise three months later.
+
+Selection is by **digest**, never by tag, because tart's OCI cache is keyed by
+manifest digest with the tag stored as a symlink into it:
+
+```text
+~/.tart/cache/OCIs/ghcr.io/cirruslabs/macos-tahoe-base/latest
+  -> ~/.tart/cache/OCIs/ghcr.io/cirruslabs/macos-tahoe-base/sha256:a8e1c830…
+```
+
+The digest is what tart treats as the image's identity. A tag is a label a
+later push can move.
+
+### Publishing
+
+```bash
+# Review the plan. Contacts nothing.
+scripts/publish-macos-executor-image.sh --dry-run
+
+# Do it (needs a GitHub App installation token with packages:write).
+scripts/mint-app-installation-token.sh \
+  | scripts/publish-macos-executor-image.sh --token-stdin --record
+```
+
+The push itself goes through `scripts/publish-base-image.sh`, the same script
+the `build-and-push-ah-base-images` workflow uses, so the token is piped on
+stdin and never reaches argv or the environment, and `tart logout` fires on an
+EXIT trap whether the push succeeded or not. The wrapper adds three things: it
+refuses to publish while the recipe directory is dirty (the record names a
+commit, and a record that names the wrong commit is worse than none), it reads
+the resulting digest back from the registry, and with `--record` it writes the
+complete `artifact.published` object into `image.json` for review and commit.
+
+**Nothing has been pushed yet.** Choosing to publish under
+`ghcr.io/agent-harbor/` is an operator decision, not something a build performs
+on its own; the scripting exists so that decision is a one-command,
+reviewable act.
+
+## Running the live suites unattended
+
+Every macOS computer-use suite is gated on `AH_MACOS_EXECUTOR_VM` and skips with
+a stated reason without one, so on a runner with no guest they are green and
+measure nothing. `ci-macos-executor-suites.sh`
+(`just computer-use-macos-executor-ci`) is what makes them measure something:
+
+```bash
+just computer-use-macos-executor-ci                       # build a guest, run all five suites
+just computer-use-macos-executor-ci --from-published      # select the published artifact instead
+just computer-use-macos-executor-ci --suites computer-use-macos-isolated-listings
+```
+
+It builds a fresh guest, reboots it exactly once, exports
+`AH_MACOS_EXECUTOR_VM`, runs the suites, and deletes the guest on success,
+failure and cancellation alike. Three assertions carry the weight:
+
+- **`kern.bootsessionuuid` before and after the reboot**, and again after the
+  last suite. `kern.boottime` is not reliable here. If the session moved
+  mid-run, something restarted the guest and every result above it is void.
+- **Exactly two boot records** (`last reboot`): the clone's own first boot plus
+  the one documented reboot. A third means the executor account is past its
+  first console login, which breaks the accessibility tree exactly the way a
+  stale guest does.
+- **A minimum pass count and a skip allowance per suite.** A suite whose live
+  half stops seeing the guest keeps exiting 0; without these it would be
+  recorded as green.
+
+`.github/workflows/computer-use-macos-executor.yml` runs the definition half on
+the Linux fleet and this driver on `[self-hosted, macOS, aarch64-darwin]` — the
+label set the existing tart-based `build-and-push-ah-base-images` workflow uses.
+It **cannot** run on a GitHub-hosted macOS runner: those are themselves
+Virtualization.framework guests, GitHub documents that nested virtualization is
+unsupported on them (standard arm64 and larger alike), and Apple's
+nested-virtualization support (macOS 15, M3+) is on
+`VZGenericPlatformConfiguration` — Linux guests — while a macOS guest requires
+`VZMacPlatformConfiguration`, which has no such property. Tart's FAQ says the
+same in one line: nested virtualization is supported "only for Linux VMs".
+
+**That workflow has never been run, and one thing has to be settled before it
+can be.** The driver needs the Nix dev shell — `sshpass`, `just`, `python3`,
+the Rust toolchain — and the label set it targets is the _tart_ one, not the
+one demonstrated to carry that shell. This repository has two disjoint
+self-hosted macOS label sets and no workflow has ever needed both at once:
+
+| Label set                                   | Demonstrated by                        | Demonstrated to have |
+| ------------------------------------------- | -------------------------------------- | -------------------- |
+| `[self-hosted, macOS, aarch64-darwin]`      | `build-and-push-ah-base-images`        | packer + tart        |
+| `[self-hosted, nix-darwin, aarch64-darwin]` | `backstore-macos`, `nix-ci`, `release` | the Nix dev shell    |
+
+The live job targets the first, because tart is the requirement nothing else
+can substitute for. Whether a runner answering it also provides the dev shell
+is an infra question, and it is the load-bearing risk in this design: if the
+answer is no, the two label sets have to be reconciled before the workflow can
+do anything. Nothing here fails silently if it is missing — the `Setup Nix`
+step and the driver's own `command -v` guards both refuse outright — but the
+first run is what turns that from a plan into a measurement.
 
 ## What is actually pre-granted, and what is not
 
