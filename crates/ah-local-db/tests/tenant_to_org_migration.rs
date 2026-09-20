@@ -10,12 +10,12 @@ use ah_local_db::{
 };
 use sha2::{Digest, Sha384};
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migration, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{AnyPool, Executor, Row};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -64,6 +64,43 @@ const E7D_POSTGRES_CHECKSUM_MANIFEST: &str =
     include_str!("../migration-compatibility/e7d62955a-postgres.sha384");
 const E7D_SQLITE_CHECKSUM_MANIFEST_SHA384: &str = "dfa228404462734cc018075d3679b189cf5978126106a02421ce9ebe9c9812f81503b14bf1b09d09745e627386058da4";
 const E7D_POSTGRES_CHECKSUM_MANIFEST_SHA384: &str = "f7f3fb8d45f172f5655b260780e2e0528741bf8dcdb83a62182670d561e2321ef6700576f1660a14245a04b44ae87bf7";
+/// Repository-relative root of every migration file this crate's migrators
+/// load and checksum: the SQLite set directly under it and the PostgreSQL set
+/// in its `postgres/` subdirectory.
+const ISSUED_MIGRATION_ROOT: &str = "crates/ah-local-db/migrations";
+/// SHA-384 of `fixtures/issued_migration_checksums.sha384`, the manifest that
+/// pins the bytes of EVERY file under [`ISSUED_MIGRATION_ROOT`]. The two older
+/// manifests each pin only the subset one incident touched, which is exactly
+/// how 33 of the 48 files commit 401c94800 rewrote slipped past both of them.
+/// Adding a migration appends one line to the manifest and updates this value;
+/// any other change to the manifest is a deliberate, reviewable act.
+const ISSUED_MIGRATION_MANIFEST_SHA384: &str = "ed3ebd7cacf76a80bab55e3ae384e96a77ac4fa84ae17a7a1ab833c82650b7ce8251b8ff04a8d4309eef49525dd1d664";
+/// The recorded checksums of the comment-rewritten bytes commit 401c94800
+/// shipped (2026-09-18). `Database::open` maps them forward to the restored
+/// issued checksums; these copies let the tests prove the manifests are the
+/// ones the library compiled in and that every entry still differs from the
+/// tree, i.e. that no listed file is still rewritten.
+const REWRITTEN_401C94800_SQLITE_MANIFEST: &str =
+    include_str!("../migration-compatibility/401c94800-sqlite.sha384");
+const REWRITTEN_401C94800_POSTGRES_MANIFEST: &str =
+    include_str!("../migration-compatibility/401c94800-postgres.sha384");
+const REWRITTEN_401C94800_SQLITE_MANIFEST_SHA384: &str = "0fb8efce1a067d9d7ec2366c819cd5ba906a782c1dfe3cb0a4b11f5c28abc1c829322b172c21a55b0e6e02f4c53113a5";
+const REWRITTEN_401C94800_POSTGRES_MANIFEST_SHA384: &str = "a0d7a77ced14a67a3a0116b88250541fa6d4b00ddc164f26c1ed0d40f169858fdced384bd91b371227218a8cabfbd561";
+const REWRITTEN_401C94800_SQLITE_MIGRATION_COUNT: usize = 32;
+const REWRITTEN_401C94800_POSTGRES_MIGRATION_COUNT: usize = 16;
+/// The exact bytes of two 401c94800-rewritten migrations, one per backend, so a
+/// test can run the migrator a 401c94800-era binary ran and record the checksum
+/// such a database really holds. `20260608000001` exists for SQLite only and
+/// `20260709000001` was rewritten for PostgreSQL only, which also exercises the
+/// per-backend shape of the rewrite manifests.
+const REWRITTEN_401C94800_EXECUTOR_FEATURES_SQLITE: &str =
+    include_str!("fixtures/20260608000001_add_executor_features.401c94800-sqlite.up.sql");
+const REWRITTEN_401C94800_RESOURCE_INTENTS_POSTGRES: &str =
+    include_str!("fixtures/20260709000001_add_resource_intents.401c94800-postgres.up.sql");
+const REWRITTEN_401C94800_EXECUTOR_FEATURES_SQLITE_SHA384: &str = "8dbac10855841cb2b326d66a219accb48063af44c2e13c37d94c448cb28fbbfac366a8881df26b89b6d1c5738bb3f489";
+const REWRITTEN_401C94800_RESOURCE_INTENTS_POSTGRES_SHA384: &str = "bda46598e059876b5b04f3620542846c9d31da8d4fbf396e2a89e724258c07415a314eeef980451924c1cd2ba12eb4b4";
+const EXECUTOR_FEATURES_VERSION: i64 = 20260608000001;
+const RESOURCE_INTENTS_VERSION: i64 = 20260709000001;
 
 static SQLITE_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
@@ -252,6 +289,39 @@ fn migrator_selecting(source: &Migrator, keep: impl Fn(i64) -> bool) -> Migrator
 
 fn migrator_through(source: &Migrator, version: i64) -> Migrator {
     migrator_selecting(source, |candidate| candidate <= version)
+}
+
+/// The migrator a binary built from a different tree state ran: `source` with
+/// the up migration `version` carrying `sql` instead of the current file, and
+/// therefore SQLx's checksum of *those* bytes. Running it records exactly the
+/// `_sqlx_migrations` row a database that applied the other bytes holds.
+fn migrator_with_up_sql(source: &Migrator, version: i64, sql: &'static str) -> Migrator {
+    let mut replaced = false;
+    let migrations = source
+        .iter()
+        .map(|migration| {
+            if migration.version == version && migration.migration_type.is_up_migration() {
+                replaced = true;
+                Migration::new(
+                    migration.version,
+                    migration.description.clone(),
+                    migration.migration_type,
+                    Cow::Borrowed(sql),
+                    migration.no_tx,
+                )
+            } else {
+                migration.clone()
+            }
+        })
+        .collect();
+    assert!(
+        replaced,
+        "up migration {version} is not in the source migrator"
+    );
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ..Migrator::DEFAULT
+    }
 }
 
 async fn reset_to_released_postgres_schema(pool: &sqlx::PgPool) {
@@ -3073,6 +3143,275 @@ fn test_pre_agentharborfs_rebrand_migrations_are_byte_immutable() {
     );
 }
 
+/// Every `.sql` file under `root`, repository-relative with `/` separators.
+fn issued_migration_files_on_disk(repository_root: &Path, root: &str) -> BTreeSet<String> {
+    fn walk(directory: &Path, relative: &str, out: &mut BTreeSet<String>) {
+        let entries = std::fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()));
+        for entry in entries {
+            let entry = entry
+                .unwrap_or_else(|error| panic!("read entry of {}: {error}", directory.display()));
+            let name = entry.file_name();
+            let name = name.to_str().expect("migration file names are UTF-8");
+            let relative = format!("{relative}/{name}");
+            let file_type = entry.file_type().expect("migration entry type");
+            if file_type.is_dir() {
+                walk(&entry.path(), &relative, out);
+            } else if name.ends_with(".sql") {
+                out.insert(relative);
+            }
+        }
+    }
+    let mut files = BTreeSet::new();
+    walk(&repository_root.join(root), root, &mut files);
+    files
+}
+
+/// `(path, checksum)` pairs of a `<sha384>  <repository-relative path>` manifest.
+fn path_manifest_entries(manifest: &str) -> Vec<(&str, &str)> {
+    manifest
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let (checksum, path) =
+                line.split_once("  ").expect("path manifest line must use two spaces");
+            (path, checksum)
+        })
+        .collect()
+}
+
+/// The complete immutability contract for issued migrations.
+///
+/// The two manifests above each pin the subset of files one incident touched,
+/// which is precisely how commit 401c94800's comment rewrite of 48 issued files
+/// went unnoticed for 33 of them and how b1c0098f74 could restore only the 15
+/// the manifests happened to cover. This manifest pins every file under the
+/// migration root, and the test closes the gap from both sides: every manifest
+/// entry must match the tree byte for byte, and every `.sql` file in the tree
+/// must have an entry, so a new migration is a forward-only append and any
+/// other edit moves the manifest's pinned SHA-384. Where an entry is also in an
+/// older manifest the two must agree, so this manifest can never quietly
+/// re-bless bytes the release contracts reject.
+#[test]
+fn issued_migrations_are_byte_immutable_and_completely_pinned() {
+    let mut log = TestLog::new("issued-migration-checksums");
+    let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("canonicalize repository root");
+    let manifest = include_str!("fixtures/issued_migration_checksums.sha384");
+    assert_eq!(
+        checksum_hex(&Sha384::digest(manifest.as_bytes())),
+        ISSUED_MIGRATION_MANIFEST_SHA384,
+        "fixtures/issued_migration_checksums.sha384 changed. A new migration is appended as one \
+         line and this constant is updated to the manifest's new SHA-384; an already-issued \
+         migration is never edited (SQLx validates its recorded checksum on every open), so any \
+         other change must be an explicit, reviewed act"
+    );
+
+    let mut pinned: HashMap<&str, &str> = HashMap::new();
+    let mut mismatched = Vec::new();
+    let mut previous_path: Option<&str> = None;
+    for (relative_path, expected) in path_manifest_entries(manifest) {
+        assert!(
+            pinned.insert(relative_path, expected).is_none(),
+            "duplicate issued migration manifest entry: {relative_path}"
+        );
+        if let Some(previous) = previous_path {
+            assert!(
+                previous < relative_path,
+                "issued migration manifest must be strictly path-sorted: {previous} before \
+                 {relative_path}"
+            );
+        }
+        previous_path = Some(relative_path);
+        assert!(
+            relative_path.starts_with(&format!("{ISSUED_MIGRATION_ROOT}/"))
+                && relative_path.ends_with(".sql"),
+            "issued migration manifest entry outside the migration root: {relative_path}"
+        );
+        let path = repository_root.join(relative_path);
+        let canonical_path = path
+            .canonicalize()
+            .unwrap_or_else(|error| panic!("canonicalize {}: {error}", path.display()));
+        assert!(
+            canonical_path.starts_with(&repository_root),
+            "issued migration path escapes repository root: {relative_path}"
+        );
+        let bytes = std::fs::read(&canonical_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", canonical_path.display()));
+        let actual = checksum_hex(&Sha384::digest(&bytes));
+        let status = if actual == expected { "ok" } else { "MISMATCH" };
+        log.record(format!("{status} {actual}  {relative_path}"));
+        if actual != expected {
+            mismatched.push(relative_path);
+        }
+    }
+    assert!(
+        mismatched.is_empty(),
+        "already-issued migration(s) changed on disk: {mismatched:?}. Restore the issued bytes \
+         and ship the change as a forward migration; if databases already applied the changed \
+         bytes, add a migration-compatibility/ rewrite manifest for them"
+    );
+
+    let on_disk = issued_migration_files_on_disk(&repository_root, ISSUED_MIGRATION_ROOT);
+    let unpinned: Vec<&String> =
+        on_disk.iter().filter(|path| !pinned.contains_key(path.as_str())).collect();
+    assert!(
+        unpinned.is_empty(),
+        "migration file(s) without an issued migration manifest entry: {unpinned:?}. Append \
+         `<sha384>  <path>` for each to fixtures/issued_migration_checksums.sha384 (keeping it \
+         path-sorted) and update ISSUED_MIGRATION_MANIFEST_SHA384"
+    );
+    assert_eq!(
+        on_disk.len(),
+        pinned.len(),
+        "issued migration manifest and migration root disagree on the file set"
+    );
+
+    let mut cross_checked = 0;
+    for (name, older) in [
+        (
+            "pre_e7_migration_checksums.sha384",
+            include_str!("fixtures/pre_e7_migration_checksums.sha384"),
+        ),
+        (
+            "pre_agentharborfs_rebrand_migration_checksums.sha384",
+            include_str!("fixtures/pre_agentharborfs_rebrand_migration_checksums.sha384"),
+        ),
+    ] {
+        for (relative_path, expected) in path_manifest_entries(older) {
+            let Some(complete) = pinned.get(relative_path) else {
+                assert!(
+                    !relative_path.starts_with(ISSUED_MIGRATION_ROOT),
+                    "{name} pins {relative_path}, which the complete manifest lacks"
+                );
+                continue;
+            };
+            assert_eq!(
+                *complete, expected,
+                "issued migration manifest disagrees with {name} on {relative_path}; the older \
+                 manifest is the release contract and wins"
+            );
+            cross_checked += 1;
+        }
+    }
+    log.record(format!(
+        "{} issued migration files matched the complete manifest; {cross_checked} entries also \
+         agree with the older release-contract manifests",
+        pinned.len()
+    ));
+}
+
+/// The 401c94800 rewrite manifests are the population-(B) half of the fix: they
+/// name the checksum a database recorded when it applied the rewritten bytes of
+/// each touched migration. Three things must hold for them to be correct data:
+/// the compiled-in copies are the pinned ones, every entry resolves to an up
+/// migration that exists for that backend, and no entry equals the checksum of
+/// the file now in the tree -- an equal entry means the file is *still* the
+/// rewritten one, which is the incomplete-restore defect b1c0098f74 shipped.
+#[test]
+fn rewritten_401c94800_manifests_map_every_touched_migration_forward() {
+    let mut log = TestLog::new("rewritten-401c94800-manifests");
+    let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("canonicalize repository root");
+    let mut touched = 0;
+    for (backend, manifest, manifest_sha384, expected_count, migrator, directory) in [
+        (
+            "sqlite",
+            REWRITTEN_401C94800_SQLITE_MANIFEST,
+            REWRITTEN_401C94800_SQLITE_MANIFEST_SHA384,
+            REWRITTEN_401C94800_SQLITE_MIGRATION_COUNT,
+            &SQLITE_MIGRATOR,
+            ISSUED_MIGRATION_ROOT.to_string(),
+        ),
+        (
+            "postgres",
+            REWRITTEN_401C94800_POSTGRES_MANIFEST,
+            REWRITTEN_401C94800_POSTGRES_MANIFEST_SHA384,
+            REWRITTEN_401C94800_POSTGRES_MIGRATION_COUNT,
+            &POSTGRES_MIGRATOR,
+            format!("{ISSUED_MIGRATION_ROOT}/postgres"),
+        ),
+    ] {
+        let entries = compatibility_checksums(manifest, manifest_sha384, expected_count);
+        let filenames: Vec<&str> = manifest
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| line.split_once("  ").expect("manifest format").1)
+            .collect();
+        let mut still_rewritten = Vec::new();
+        for ((version, rewritten), filename) in entries.iter().zip(filenames) {
+            let current = current_up_migration(migrator, *version);
+            assert_eq!(
+                filename,
+                format!("{version}_{}.up.sql", current.description.replace(' ', "_")),
+                "{backend} 401c94800 manifest entry does not name migration {version}"
+            );
+            let on_disk = std::fs::read(repository_root.join(&directory).join(filename))
+                .unwrap_or_else(|error| panic!("read {directory}/{filename}: {error}"));
+            assert_eq!(
+                Sha384::digest(&on_disk).as_slice(),
+                current.checksum.as_ref(),
+                "the compiled-in {backend} migrator does not carry the on-disk bytes of {filename}"
+            );
+            let rewritten_hex = checksum_hex(rewritten);
+            let current_hex = checksum_hex(current.checksum.as_ref());
+            log.record(format!(
+                "{backend} {filename}: rewritten {rewritten_hex} -> current {current_hex}"
+            ));
+            if rewritten.as_slice() == current.checksum.as_ref() {
+                still_rewritten.push(filename);
+            }
+            touched += 1;
+        }
+        assert!(
+            still_rewritten.is_empty(),
+            "{backend} migration(s) still carry the 401c94800-rewritten bytes: {still_rewritten:?}; \
+             restore the issued bytes (git show 401c94800^:<path>) instead of keeping a no-op \
+             rewrite"
+        );
+    }
+    assert_eq!(
+        touched, 48,
+        "401c94800 rewrote 48 up migrations across both backends"
+    );
+
+    for (label, fixture, expected, manifest, version) in [
+        (
+            "sqlite 20260608000001",
+            REWRITTEN_401C94800_EXECUTOR_FEATURES_SQLITE,
+            REWRITTEN_401C94800_EXECUTOR_FEATURES_SQLITE_SHA384,
+            REWRITTEN_401C94800_SQLITE_MANIFEST,
+            EXECUTOR_FEATURES_VERSION,
+        ),
+        (
+            "postgres 20260709000001",
+            REWRITTEN_401C94800_RESOURCE_INTENTS_POSTGRES,
+            REWRITTEN_401C94800_RESOURCE_INTENTS_POSTGRES_SHA384,
+            REWRITTEN_401C94800_POSTGRES_MANIFEST,
+            RESOURCE_INTENTS_VERSION,
+        ),
+    ] {
+        let actual = checksum_hex(&Sha384::digest(fixture.as_bytes()));
+        assert_eq!(
+            actual, expected,
+            "the {label} 401c94800 fixture changed; it records history"
+        );
+        assert!(
+            manifest.contains(&format!("{expected}  {version}_")),
+            "the {label} fixture checksum is not the manifest entry for {version}"
+        );
+        assert!(
+            fixture.contains("specs/") && !fixture.contains("specs/Public/"),
+            "the {label} fixture must carry the rewritten `specs/` comment path"
+        );
+    }
+    log.record("all 48 rewritten checksums map to a different current checksum");
+}
+
 #[tokio::test]
 async fn test_pre_agentfs_sqlite_upgrade_preserves_branch_and_current_session_paths() {
     let mut log = TestLog::new("pre-agentfs-sqlite-branch-upgrade");
@@ -4290,4 +4629,187 @@ async fn test_backdated_supervision_ledger_upgrades_renamed_and_in_order_postgre
         "the relocated PostgreSQL backfill must still classify sessions created after the ledger"
     );
     log.record("population (B) PostgreSQL repaired its ledger checksum and backfilled only the missing projection");
+}
+
+/// Population (B) of the 401c94800 incident on SQLite: a database created while
+/// the rewritten bytes were in the tree. The binary that created it ran a
+/// migrator whose `20260608000001_add_executor_features` carried the rewritten
+/// comment, so `_sqlx_migrations` holds the rewritten SHA-384. Restoring the
+/// issued bytes makes that row mismatch, and without the manifest-driven repair
+/// `Database::open` fails with `migration 20260608000001 was previously applied
+/// but has been modified`, exactly as population (A) failed before the restore.
+#[tokio::test]
+async fn test_rewritten_401c94800_sqlite_database_reopens_with_issued_checksums() {
+    let mut log = TestLog::new("rewritten-401c94800-sqlite-reopen");
+    let temp = tempfile::tempdir().expect("create 401c94800 SQLite tempdir");
+    let path = temp.path().join("rewritten-401c94800.sqlite");
+    let url = format!("sqlite:{}", path.display());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::from_str(&url)
+                .expect("parse 401c94800 SQLite URL")
+                .create_if_missing(true),
+        )
+        .await
+        .expect("open 401c94800 SQLite fixture");
+    migrator_with_up_sql(
+        &SQLITE_MIGRATOR,
+        EXECUTOR_FEATURES_VERSION,
+        REWRITTEN_401C94800_EXECUTOR_FEATURES_SQLITE,
+    )
+    .run(&pool)
+    .await
+    .expect("run the migrator a 401c94800-era binary ran");
+    let recorded: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
+            .bind(EXECUTOR_FEATURES_VERSION)
+            .fetch_one(&pool)
+            .await
+            .expect("read the recorded 401c94800 checksum");
+    assert_eq!(
+        checksum_hex(&recorded),
+        REWRITTEN_401C94800_EXECUTOR_FEATURES_SQLITE_SHA384,
+        "the fixture history must record the rewritten checksum"
+    );
+    assert_ne!(
+        recorded.as_slice(),
+        current_up_migration(&SQLITE_MIGRATOR, EXECUTOR_FEATURES_VERSION)
+            .checksum
+            .as_ref(),
+        "the restored file must differ from the rewritten bytes, otherwise nothing is tested"
+    );
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES (?, ?, ?)")
+        .bind(ORG_A)
+        .bind("Rewritten SQLite")
+        .bind("rewritten-sqlite")
+        .execute(&pool)
+        .await
+        .expect("seed 401c94800 SQLite org");
+    pool.close().await;
+    log.record("built a SQLite database that recorded the 401c94800-rewritten checksum");
+
+    let reopened = Database::open(&url, &PoolConfig::default())
+        .await
+        .expect("a database that applied the rewritten bytes must reopen after the restore");
+    assert_applied_with_current_checksum(
+        reopened.pool(),
+        &SQLITE_MIGRATOR,
+        EXECUTOR_FEATURES_VERSION,
+        false,
+    )
+    .await;
+    let seeded_org: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orgs WHERE id = ?")
+        .bind(ORG_A)
+        .fetch_one(reopened.pool())
+        .await
+        .expect("look up the seeded org after the repaired reopen");
+    assert_eq!(
+        seeded_org, 1,
+        "repairing migration metadata must not touch data"
+    );
+    let mismatched: Vec<i64> = {
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations")
+                .fetch_all(reopened.pool())
+                .await
+                .expect("read every recorded checksum after the reopen");
+        rows.into_iter()
+            .filter(|(version, checksum)| {
+                current_up_migration(&SQLITE_MIGRATOR, *version).checksum.as_ref()
+                    != checksum.as_slice()
+            })
+            .map(|(version, _)| version)
+            .collect()
+    };
+    assert!(
+        mismatched.is_empty(),
+        "every recorded checksum must now be the issued one: {mismatched:?}"
+    );
+    log.record("population (B) SQLite reopened and carries only issued checksums");
+}
+
+/// PostgreSQL counterpart of the population-(B) reopen, on the one version that
+/// 401c94800 rewrote for PostgreSQL only (`20260709000001_add_resource_intents`),
+/// so the per-backend manifest shape is what is exercised.
+#[tokio::test]
+async fn test_rewritten_401c94800_postgres_database_reopens_with_issued_checksums() {
+    let mut log = TestLog::new("rewritten-401c94800-postgres-reopen");
+    let postgres = EphemeralPostgres::start(&mut log);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&postgres.url)
+        .await
+        .expect("connect to 401c94800 PostgreSQL fixture");
+    migrator_with_up_sql(
+        &POSTGRES_MIGRATOR,
+        RESOURCE_INTENTS_VERSION,
+        REWRITTEN_401C94800_RESOURCE_INTENTS_POSTGRES,
+    )
+    .run(&pool)
+    .await
+    .expect("run the PostgreSQL migrator a 401c94800-era binary ran");
+    let recorded: Vec<u8> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+            .bind(RESOURCE_INTENTS_VERSION)
+            .fetch_one(&pool)
+            .await
+            .expect("read the recorded 401c94800 PostgreSQL checksum");
+    assert_eq!(
+        checksum_hex(&recorded),
+        REWRITTEN_401C94800_RESOURCE_INTENTS_POSTGRES_SHA384
+    );
+    assert_ne!(
+        recorded.as_slice(),
+        current_up_migration(&POSTGRES_MIGRATOR, RESOURCE_INTENTS_VERSION)
+            .checksum
+            .as_ref()
+    );
+    sqlx::query("INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $3)")
+        .bind(ORG_A)
+        .bind("Rewritten PostgreSQL")
+        .bind("rewritten-postgres")
+        .execute(&pool)
+        .await
+        .expect("seed 401c94800 PostgreSQL org");
+    pool.close().await;
+    log.record("built a PostgreSQL database that recorded the 401c94800-rewritten checksum");
+
+    let reopened = Database::open_postgres(&postgres.url, &PostgresConfig::default())
+        .await
+        .expect("a PostgreSQL database that applied the rewritten bytes must reopen");
+    assert_applied_with_current_checksum(
+        reopened.pool(),
+        &POSTGRES_MIGRATOR,
+        RESOURCE_INTENTS_VERSION,
+        true,
+    )
+    .await;
+    let seeded_org: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orgs WHERE id = $1::uuid")
+        .bind(ORG_A)
+        .fetch_one(reopened.pool())
+        .await
+        .expect("look up the seeded org after the repaired PostgreSQL reopen");
+    assert_eq!(
+        seeded_org, 1,
+        "repairing migration metadata must not touch data"
+    );
+    let rows: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations")
+            .fetch_all(reopened.pool())
+            .await
+            .expect("read every recorded PostgreSQL checksum after the reopen");
+    let mismatched: Vec<i64> = rows
+        .into_iter()
+        .filter(|(version, checksum)| {
+            current_up_migration(&POSTGRES_MIGRATOR, *version).checksum.as_ref()
+                != checksum.as_slice()
+        })
+        .map(|(version, _)| version)
+        .collect();
+    assert!(
+        mismatched.is_empty(),
+        "every recorded PostgreSQL checksum must now be the issued one: {mismatched:?}"
+    );
+    log.record("population (B) PostgreSQL reopened and carries only issued checksums");
 }

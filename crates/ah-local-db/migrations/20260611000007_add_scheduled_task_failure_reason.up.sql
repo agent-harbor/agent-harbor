@@ -26,7 +26,7 @@
 -- Runner emits a `ScheduledTaskFailed` notification when this is `1`
 -- and the run reaches a terminal Failed state.
 --
--- See specs/Scheduled-Tasks.md §"Configuration model" + §"Run
+-- See specs/Public/Scheduled-Tasks.md §"Configuration model" + §"Run
 -- history" for the canonical definitions.
 
 ALTER TABLE scheduled_task_runs

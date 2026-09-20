@@ -1,7 +1,7 @@
 -- OAuth 2.0 Device Authorization Grant (RFC 8628) backing store.
 --
 -- Supports the headless / SSH-safe `ah login` device flow specified in
--- specs/Platform-Login-and-Credential-Sync.md (milestone M2). A device
+-- specs/Public/Platform-Login-and-Credential-Sync.md (milestone M2). A device
 -- with no usable browser requests a `device_code` + short `user_code`, the
 -- human approves on a trusted device, and the device polls the token endpoint
 -- until the standard JWT TokenPair is issued.

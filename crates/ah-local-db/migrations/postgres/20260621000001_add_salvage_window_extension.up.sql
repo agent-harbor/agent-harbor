@@ -1,9 +1,9 @@
 -- Durable-Execution-State-and-HA M6: the coordinated hot-upgrade salvage-window
 -- extension.
 --
--- See `specs/Durable-Execution-State-and-HA.md` §6 and
--- `milestones/Durable-Execution-State-and-HA.milestones.org` M6, plus the
--- re-adoption handoff in `specs/Daemon-Hot-Upgrades.md` (Phase 4b).
+-- See `specs/Public/Durable-Execution-State-and-HA.md` §6 and
+-- `specs/Public/Durable-Execution-State-and-HA.milestones.org` M6, plus the
+-- re-adoption handoff in `specs/Public/Daemon-Hot-Upgrades.md` (Phase 4b).
 --
 -- A hot upgrade is the cooperative case of crash recovery: the old daemon
 -- exits, a new one starts, both share this durable store, and the new process

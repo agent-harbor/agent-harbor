@@ -3,7 +3,7 @@
 --
 -- Org/Team separation OT1: the `teams` + `team_members` entities and the
 -- nullable `team_id` sub-scope on the team-owned tables.
--- See specs/Organizations-and-Teams.md (§Entity Model, §Implementation
+-- See specs/Public/Organizations-and-Teams.md (§Entity Model, §Implementation
 -- Scope → Database schema and migrations) and Org-Team.milestones.org (OT1).
 --
 -- Model (from the design spec):

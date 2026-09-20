@@ -1,6 +1,6 @@
 -- Executor Enrollment M8.d: capability advertisement persistence.
 --
--- See specs/Executor-Enrollment.md §6.8 "Feature-set storage".
+-- See specs/Public/Executor-Enrollment.md §6.8 "Feature-set storage".
 --
 -- Stores the per-executor feature inventory carried by the QUIC control
 -- channel's `Hello` message. Each row is one advertised feature on one

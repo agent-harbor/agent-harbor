@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 --
 -- M31 (Tenant Self-Service Portal): durable storage for tenant-submitted
--- support tickets. See milestones/Multi-Tenant-Access-Point.plan.org
+-- support tickets. See specs/Public/Multi-Tenant-Access-Point.plan.org
 -- (M31 → Deliverables → "Add support ticket submission interface").
 --
 -- `POST /portal/support/tickets` is the only writer and it is authenticated as

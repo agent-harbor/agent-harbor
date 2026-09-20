@@ -3,7 +3,7 @@
 --
 -- Session-Analytics M0 FOUNDATION (schema): persist the agent `role` on session
 -- records and promote `project_id` out of the `runtime_config` JSON blob into
--- an indexed column. See `specs/Session-Analytics.md`
+-- an indexed column. See `specs/Public/Session-Analytics.md`
 -- §"Current Reality and Feasibility" (highest-leverage prerequisite 2) and
 -- §"Context-size heatmap per project and per agent role".
 --

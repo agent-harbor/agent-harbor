@@ -2,8 +2,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 --
 -- Task-Resource-Management M8: the per-session execution epoch (fencing token).
--- See specs/Task-Resource-Management.md §8.2 (fence before replace) and
--- the M8 section of milestones/Task-Resource-Management.milestones.org.
+-- See specs/Public/Task-Resource-Management.md §8.2 (fence before replace) and
+-- the M8 section of specs/Public/Task-Resource-Management.milestones.org.
 --
 -- The session execution epoch is the AGENT-LEVEL analogue of the shard epoch in
 -- Durable-Execution-State-and-HA.md §4 (which is realized by the

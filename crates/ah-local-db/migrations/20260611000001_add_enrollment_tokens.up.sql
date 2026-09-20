@@ -1,7 +1,7 @@
 -- Executor Enrollment M13: bootstrap-token replay store + bootstrap-pickup staging.
 --
--- See specs/Executor-Enrollment.md §3.7 and
--- specs/Cloud-VM-Bootstrap-Wire.md §§2,5.
+-- See specs/Public/Executor-Enrollment.md §3.7 and
+-- specs/Public/Cloud-VM-Bootstrap-Wire.md §§2,5.
 --
 -- The `enrollment_jtis` table enforces single-use semantics for the per-VM
 -- bootstrap-token JWTs minted by the access-point server. Insertion is the

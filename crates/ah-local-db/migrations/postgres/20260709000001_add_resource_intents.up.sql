@@ -3,7 +3,7 @@
 --
 -- Task-Resource-Management M1: the local resource-intent ledger (R1/R2
 -- write-ahead). PostgreSQL-flavoured copy of the SQLite migration; see the
--- `migrations/` sibling and specs/Task-Resource-Management.md §1/§2.
+-- `migrations/` sibling and specs/Public/Task-Resource-Management.md §1/§2.
 
 CREATE TABLE IF NOT EXISTS resource_branches (
     id          TEXT NOT NULL PRIMARY KEY,

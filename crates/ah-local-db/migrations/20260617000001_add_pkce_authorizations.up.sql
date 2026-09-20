@@ -1,7 +1,7 @@
 -- OAuth 2.0 Authorization Code + PKCE (RFC 7636) backing store.
 --
 -- Supports the `ah login --browser` loopback-redirect login path specified in
--- specs/Platform-Login-and-Credential-Sync.md (milestone M13). A machine
+-- specs/Public/Platform-Login-and-Credential-Sync.md (milestone M13). A machine
 -- with a usable browser starts an Authorization-Code + PKCE flow:
 --
 --   1. GET  /api/v1/auth/authorize?response_type=code&client_id=..&redirect_uri=

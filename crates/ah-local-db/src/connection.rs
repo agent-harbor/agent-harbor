@@ -187,6 +187,80 @@ const KNOWN_MIGRATION_CHECKSUM_REWRITES: &[MigrationChecksumRewrite] = &[
     SESSION_SUPERVISION_LEDGER_REWRITE,
 ];
 
+/// A whole manifest of recorded checksums that must be rewritten to the current
+/// checksum of the same migration, keyed by migration filename.
+///
+/// This is the data-driven counterpart of [`MigrationChecksumRewrite`]. A
+/// hand-written constant per version is the right shape when one or two files
+/// were deliberately changed; it is the wrong shape when a mechanical edit
+/// touched dozens of files at once, because each constant is another place for
+/// one file to be forgotten. Here the migration set, not this source file, is
+/// the source of truth for the *current* checksum: every entry is resolved
+/// against the compiled-in migrator at open time, and the manifest only records
+/// the *old* checksum that deployed databases hold.
+///
+/// Per-backend tables are the point, not a limitation: a version can exist in
+/// only one of the two migration directories (`20260608000001` is SQLite-only,
+/// `20260709000001` was rewritten on PostgreSQL only), and a byte state that
+/// SQLx recorded for one backend says nothing about the other.
+#[derive(Debug, Clone, Copy)]
+struct RecordedChecksumRewriteManifest {
+    /// Label used in log lines and errors; names the commit whose bytes the
+    /// recorded checksums came from.
+    manifest_name: &'static str,
+    manifest: &'static str,
+    /// SHA-384 of `manifest` itself. The manifest decides which recorded
+    /// checksums are rewritten, so an edited manifest must fail every open
+    /// rather than silently accept different history.
+    manifest_sha384: &'static str,
+    entries: usize,
+}
+
+/// Commit 401c94800 ("refactor(specs): restructure specs directory",
+/// 2026-09-18) rewrote `-- Related spec:` / `-- See specs/...` comment lines
+/// inside 48 already-issued migration files (32 SQLite, 16 PostgreSQL). SQLx
+/// records the SHA-384 of a migration's bytes at apply time and validates it on
+/// every later open, so the edit was not cosmetic: every database that had
+/// applied the issued bytes failed `Database::open` with
+/// `migration <v> was previously applied but has been modified`. The repair for
+/// those databases is to put the issued bytes back, which commit b1c0098f74 did
+/// for 16 files and this change does for the remaining 32.
+///
+/// Restoring the bytes creates the mirror-image population: databases that
+/// were created, or first applied one of these versions, while the rewritten
+/// bytes were in the tree recorded the *rewritten* checksums, and the restore
+/// breaks them in exactly the same way. These manifests hold the rewritten
+/// checksums (`sha384(git show 401c94800:<path>)`) so that population is mapped
+/// forward to the issued checksum at open time. A recorded checksum matching
+/// neither state is left untouched and still fails closed in SQLx.
+///
+/// All 48 up migrations are listed, including the 16 whose bytes b1c0098f74
+/// restored without such an entry, because their rewritten-checksum population
+/// was left unopenable by that restore.
+const REWRITTEN_401C94800_SQLITE_MANIFEST: RecordedChecksumRewriteManifest =
+    RecordedChecksumRewriteManifest {
+        manifest_name: "401c94800 rewritten-checksum",
+        manifest: include_str!("../migration-compatibility/401c94800-sqlite.sha384"),
+        manifest_sha384: "0fb8efce1a067d9d7ec2366c819cd5ba906a782c1dfe3cb0a4b11f5c28abc1c829322b172c21a55b0e6e02f4c53113a5",
+        entries: 32,
+    };
+
+const REWRITTEN_401C94800_POSTGRES_MANIFEST: RecordedChecksumRewriteManifest =
+    RecordedChecksumRewriteManifest {
+        manifest_name: "401c94800 rewritten-checksum",
+        manifest: include_str!("../migration-compatibility/401c94800-postgres.sha384"),
+        manifest_sha384: "a0d7a77ced14a67a3a0116b88250541fa6d4b00ddc164f26c1ed0d40f169858fdced384bd91b371227218a8cabfbd561",
+        entries: 16,
+    };
+
+/// Every manifest-driven rewrite table, per backend. Append here when a future
+/// mass edit of issued migrations has to be undone the same way; never edit an
+/// existing manifest, since a deployed database can still hold its checksums.
+const KNOWN_REWRITTEN_MIGRATION_CHECKSUM_MANIFESTS_SQLITE: &[RecordedChecksumRewriteManifest] =
+    &[REWRITTEN_401C94800_SQLITE_MANIFEST];
+const KNOWN_REWRITTEN_MIGRATION_CHECKSUM_MANIFESTS_POSTGRES: &[RecordedChecksumRewriteManifest] =
+    &[REWRITTEN_401C94800_POSTGRES_MANIFEST];
+
 const TENANT_TO_ORG_MIGRATION_VERSION: i64 = 20260721000001;
 const E7D_SQLITE_CHECKSUM_MANIFEST: &str =
     include_str!("../migration-compatibility/e7d62955a-sqlite.sha384");
@@ -268,8 +342,11 @@ const E7D_POSTGRES_ORG_COLUMN_TABLES: &[&str] = &[
     "workspaces",
 ];
 
+/// One `<sha384>  <filename>` line of a recorded-checksum manifest under
+/// `migration-compatibility/`: the SHA-384 SQLx recorded for `version` when it
+/// applied a byte state of `filename` that is no longer the one in the tree.
 #[derive(Debug)]
-struct ShortLivedMigrationChecksum {
+struct ManifestMigrationChecksum {
     version: i64,
     filename: &'static str,
     checksum: Vec<u8>,
@@ -329,15 +406,22 @@ fn decode_checksum_hex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-fn parse_short_lived_checksum_manifest(
+/// Parse a recorded-checksum manifest (`migration-compatibility/*.sha384`).
+///
+/// The manifest is data that decides which recorded checksums get rewritten,
+/// so it is authenticated against `expected_manifest_sha384` first: an edited
+/// manifest fails every open instead of silently changing what is accepted.
+/// `manifest_name` only labels errors (for example the e7d62955a one).
+fn parse_migration_checksum_manifest(
     manifest: &'static str,
     expected_manifest_sha384: &str,
     expected_entries: usize,
     backend: &str,
-) -> crate::Result<Vec<ShortLivedMigrationChecksum>> {
+    manifest_name: &str,
+) -> crate::Result<Vec<ManifestMigrationChecksum>> {
     if sha384_checksum(manifest.as_bytes()) != decode_checksum_hex(expected_manifest_sha384) {
         return Err(crate::Error::migration(format!(
-            "{backend} e7d62955a compatibility manifest changed"
+            "{backend} {manifest_name} manifest changed"
         )));
     }
 
@@ -346,39 +430,37 @@ fn parse_short_lived_checksum_manifest(
     for line in manifest.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
         let (checksum_hex, filename) = line.split_once("  ").ok_or_else(|| {
             crate::Error::migration(format!(
-                "invalid {backend} e7d62955a compatibility manifest line: {line:?}"
+                "invalid {backend} {manifest_name} manifest line: {line:?}"
             ))
         })?;
         if checksum_hex.len() != 96 || !checksum_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(crate::Error::migration(format!(
-                "invalid SHA-384 in {backend} e7d62955a compatibility manifest: {filename}"
+                "invalid SHA-384 in {backend} {manifest_name} manifest: {filename}"
             )));
         }
         let (version_text, _) = filename.split_once('_').ok_or_else(|| {
             crate::Error::migration(format!(
-                "invalid migration filename in {backend} e7d62955a compatibility manifest: \
-                 {filename}"
+                "invalid migration filename in {backend} {manifest_name} manifest: {filename}"
             ))
         })?;
         if !filename.ends_with(".up.sql") {
             return Err(crate::Error::migration(format!(
-                "non-up migration in {backend} e7d62955a compatibility manifest: {filename}"
+                "non-up migration in {backend} {manifest_name} manifest: {filename}"
             )));
         }
         let version = version_text.parse::<i64>().map_err(|error| {
             crate::Error::migration(format!(
-                "invalid migration version in {backend} e7d62955a compatibility manifest \
-                 ({filename}): {error}"
+                "invalid migration version in {backend} {manifest_name} manifest ({filename}): \
+                 {error}"
             ))
         })?;
         if previous_version.is_some_and(|previous| previous >= version) {
             return Err(crate::Error::migration(format!(
-                "{backend} e7d62955a compatibility manifest is not strictly version-sorted at \
-                 {filename}"
+                "{backend} {manifest_name} manifest is not strictly version-sorted at {filename}"
             )));
         }
         previous_version = Some(version);
-        entries.push(ShortLivedMigrationChecksum {
+        entries.push(ManifestMigrationChecksum {
             version,
             filename,
             checksum: decode_checksum_hex(checksum_hex),
@@ -387,8 +469,7 @@ fn parse_short_lived_checksum_manifest(
 
     if entries.len() != expected_entries {
         return Err(crate::Error::migration(format!(
-            "{backend} e7d62955a compatibility manifest has {} entries, expected \
-             {expected_entries}",
+            "{backend} {manifest_name} manifest has {} entries, expected {expected_entries}",
             entries.len()
         )));
     }
@@ -407,9 +488,57 @@ fn current_up_migration<'a>(
         })
         .ok_or_else(|| {
             crate::Error::migration(format!(
-                "{backend} migration {version} required by e7d62955a compatibility is missing"
+                "{backend} migration {version} required by a recorded-checksum compatibility \
+                 manifest is missing"
             ))
         })
+}
+
+/// Resolve one recorded-checksum manifest into `(old -> current)` rewrites.
+///
+/// The current checksum and description come from the compiled-in migrator, so
+/// they move with the migration files. Every manifest entry must name a
+/// migration that exists for this backend and whose description matches the
+/// filename, otherwise the manifest is inconsistent with the migration set and
+/// the open fails closed instead of guessing.
+fn resolve_recorded_checksum_rewrites(
+    migrator: &Migrator,
+    table: RecordedChecksumRewriteManifest,
+    backend: &str,
+) -> crate::Result<Vec<MigrationMetadataRewrite>> {
+    let entries = parse_migration_checksum_manifest(
+        table.manifest,
+        table.manifest_sha384,
+        table.entries,
+        backend,
+        table.manifest_name,
+    )?;
+    entries
+        .into_iter()
+        .map(|entry| {
+            let migration = current_up_migration(migrator, entry.version, backend)?;
+            let expected_description = entry
+                .filename
+                .strip_suffix(".up.sql")
+                .and_then(|name| name.split_once('_').map(|(_, description)| description))
+                .expect("validated compatibility migration filename")
+                .replace('_', " ");
+            if migration.description != expected_description {
+                return Err(crate::Error::migration(format!(
+                    "{backend} {} manifest entry {} resolves to description {:?}, expected {:?}",
+                    table.manifest_name,
+                    entry.filename,
+                    migration.description,
+                    expected_description
+                )));
+            }
+            Ok(MigrationMetadataRewrite {
+                version: entry.version,
+                old_checksum: entry.checksum,
+                current_checksum: migration.checksum.to_vec(),
+            })
+        })
+        .collect()
 }
 
 fn build_short_lived_schema_repair(
@@ -421,8 +550,13 @@ fn build_short_lived_schema_repair(
     applied: &HashMap<i64, AppliedMigrationMetadata>,
     schema_is_org_only: bool,
 ) -> crate::Result<Option<ShortLivedSchemaRepair>> {
-    let entries =
-        parse_short_lived_checksum_manifest(manifest, manifest_sha384, expected_entries, backend)?;
+    let entries = parse_migration_checksum_manifest(
+        manifest,
+        manifest_sha384,
+        expected_entries,
+        backend,
+        "e7d62955a compatibility",
+    )?;
     let rename_migration =
         current_up_migration(migrator, TENANT_TO_ORG_MIGRATION_VERSION, backend)?;
     let rename_record = applied.get(&TENANT_TO_ORG_MIGRATION_VERSION);
@@ -716,6 +850,78 @@ async fn repair_known_migration_checksums_for_sqlite(pool: &SqlitePool) -> crate
         repair_known_migration_checksum_for_sqlite(pool, *rewrite).await?;
     }
 
+    let migrator = sqlx::migrate!("./migrations");
+    for table in KNOWN_REWRITTEN_MIGRATION_CHECKSUM_MANIFESTS_SQLITE {
+        repair_manifest_migration_checksums_for_sqlite(pool, &migrator, *table).await?;
+    }
+
+    Ok(())
+}
+
+/// Rewrite every recorded checksum listed in `table` that a successful applied
+/// record still carries, so the migrator then sees the current checksum.
+///
+/// Only rows matching version, description, `success` and the exact old
+/// checksum are touched; the `WHERE checksum = ?` guard makes each update a
+/// compare-and-swap, so a concurrent opener cannot clobber a row that changed
+/// under it. Rows recording an unknown checksum are left for SQLx to reject.
+async fn repair_manifest_migration_checksums_for_sqlite(
+    pool: &SqlitePool,
+    migrator: &Migrator,
+    table: RecordedChecksumRewriteManifest,
+) -> crate::Result<()> {
+    let rewrites = resolve_recorded_checksum_rewrites(migrator, table, "SQLite")?;
+    let applied: Vec<(i64, String, i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, description, success, checksum FROM _sqlx_migrations")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                crate::Error::generic(format!(
+                    "Failed to inspect SQLite migration metadata for {} repair: {}",
+                    table.manifest_name, e
+                ))
+            })?;
+    let applied: HashMap<i64, (String, i64, Vec<u8>)> = applied
+        .into_iter()
+        .map(|(version, description, success, checksum)| {
+            (version, (description, success, checksum))
+        })
+        .collect();
+
+    for rewrite in rewrites {
+        let Some((description, success, checksum)) = applied.get(&rewrite.version) else {
+            continue;
+        };
+        let migration = current_up_migration(migrator, rewrite.version, "SQLite")?;
+        if *description != migration.description
+            || *success == 0
+            || *checksum != rewrite.old_checksum
+        {
+            continue;
+        }
+        let result = sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?",
+        )
+        .bind(&rewrite.current_checksum)
+        .bind(rewrite.version)
+        .bind(&rewrite.old_checksum)
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to repair SQLite migration {} checksum from {} manifest: {}",
+                rewrite.version, table.manifest_name, e
+            ))
+        })?;
+        if result.rows_affected() > 0 {
+            tracing::warn!(
+                version = rewrite.version,
+                manifest = table.manifest_name,
+                "repaired known SQLx checksum mismatch for rewritten SQLite migration"
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -793,6 +999,70 @@ async fn repair_known_migration_checksums_for_postgres(
 
     for rewrite in KNOWN_MIGRATION_CHECKSUM_REWRITES {
         repair_known_migration_checksum_for_postgres(connection, *rewrite).await?;
+    }
+
+    let migrator = sqlx::migrate!("./migrations/postgres");
+    for table in KNOWN_REWRITTEN_MIGRATION_CHECKSUM_MANIFESTS_POSTGRES {
+        repair_manifest_migration_checksums_for_postgres(connection, &migrator, *table).await?;
+    }
+
+    Ok(())
+}
+
+/// PostgreSQL counterpart of [`repair_manifest_migration_checksums_for_sqlite`].
+/// Runs on the connection that already holds the SQLx migration advisory lock.
+async fn repair_manifest_migration_checksums_for_postgres(
+    connection: &mut sqlx::PgConnection,
+    migrator: &Migrator,
+    table: RecordedChecksumRewriteManifest,
+) -> crate::Result<()> {
+    let rewrites = resolve_recorded_checksum_rewrites(migrator, table, "PostgreSQL")?;
+    let applied: Vec<(i64, String, bool, Vec<u8>)> =
+        sqlx::query_as("SELECT version, description, success, checksum FROM _sqlx_migrations")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(|e| {
+                crate::Error::generic(format!(
+                    "Failed to inspect PostgreSQL migration metadata for {} repair: {}",
+                    table.manifest_name, e
+                ))
+            })?;
+    let applied: HashMap<i64, (String, bool, Vec<u8>)> = applied
+        .into_iter()
+        .map(|(version, description, success, checksum)| {
+            (version, (description, success, checksum))
+        })
+        .collect();
+
+    for rewrite in rewrites {
+        let Some((description, success, checksum)) = applied.get(&rewrite.version) else {
+            continue;
+        };
+        let migration = current_up_migration(migrator, rewrite.version, "PostgreSQL")?;
+        if *description != migration.description || !*success || *checksum != rewrite.old_checksum {
+            continue;
+        }
+        let result = sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2 AND checksum = $3",
+        )
+        .bind(&rewrite.current_checksum)
+        .bind(rewrite.version)
+        .bind(&rewrite.old_checksum)
+        .execute(&mut *connection)
+        .await
+        .map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to repair PostgreSQL migration {} checksum from {} manifest: {}",
+                rewrite.version, table.manifest_name, e
+            ))
+        })?;
+        if result.rows_affected() > 0 {
+            tracing::warn!(
+                version = rewrite.version,
+                manifest = table.manifest_name,
+                "repaired known SQLx checksum mismatch for rewritten PostgreSQL migration"
+            );
+        }
     }
 
     Ok(())
@@ -3369,6 +3639,143 @@ mod tests {
             repaired_checksum,
             VAULT_OBJECTS_REWRITE.current_sqlite_checksum()
         );
+    }
+
+    /// Every 401c94800 manifest entry must resolve against the compiled-in
+    /// migrator (a stale entry would fail every open) and must map to a
+    /// *different* current checksum -- an equal pair means the file in the tree
+    /// still carries the rewritten bytes, which is the incomplete restore this
+    /// mechanism exists to finish.
+    #[test]
+    fn rewritten_401c94800_manifests_resolve_against_both_migrators() {
+        for (table, migrator, backend) in [
+            (
+                REWRITTEN_401C94800_SQLITE_MANIFEST,
+                sqlx::migrate!("./migrations"),
+                "SQLite",
+            ),
+            (
+                REWRITTEN_401C94800_POSTGRES_MANIFEST,
+                sqlx::migrate!("./migrations/postgres"),
+                "PostgreSQL",
+            ),
+        ] {
+            let rewrites = resolve_recorded_checksum_rewrites(&migrator, table, backend)
+                .unwrap_or_else(|error| panic!("{backend} 401c94800 manifest: {error}"));
+            assert_eq!(rewrites.len(), table.entries);
+            for rewrite in rewrites {
+                assert_ne!(
+                    rewrite.old_checksum, rewrite.current_checksum,
+                    "{backend} migration {} still has the 401c94800-rewritten bytes",
+                    rewrite.version
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rewritten_checksum_manifest_with_changed_bytes_fails_closed() {
+        let tampered = RecordedChecksumRewriteManifest {
+            manifest_sha384: PLATFORM_SCHEMA_REWRITE.legacy_sqlite_checksum_hex,
+            ..REWRITTEN_401C94800_SQLITE_MANIFEST
+        };
+        let Err(error) =
+            resolve_recorded_checksum_rewrites(&sqlx::migrate!("./migrations"), tampered, "SQLite")
+        else {
+            panic!("a manifest whose bytes moved must be rejected");
+        };
+        assert!(
+            error.to_string().contains("401c94800 rewritten-checksum manifest changed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A database holding the rewritten checksum of every touched SQLite
+    /// migration is repaired in one pass, while rows that do not match exactly
+    /// -- unknown checksum, failed application, foreign description -- are left
+    /// for SQLx to judge.
+    #[tokio::test]
+    async fn rewritten_401c94800_checksum_repair_rewrites_only_exact_sqlite_matches() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        create_sqlx_migration_metadata_table(&pool).await;
+        let migrator = sqlx::migrate!("./migrations");
+        let rewrites = resolve_recorded_checksum_rewrites(
+            &migrator,
+            REWRITTEN_401C94800_SQLITE_MANIFEST,
+            "SQLite",
+        )
+        .unwrap();
+        let description_of = |version: i64| {
+            current_up_migration(&migrator, version, "SQLite")
+                .unwrap()
+                .description
+                .to_string()
+        };
+
+        let insert = "INSERT INTO _sqlx_migrations \
+                      (version, description, success, checksum, execution_time) \
+                      VALUES (?, ?, ?, ?, 0)";
+        let unknown_checksum = vec![0x42; 48];
+        let [failed, foreign, unknown] = [&rewrites[0], &rewrites[1], &rewrites[2]];
+        sqlx::query(insert)
+            .bind(failed.version)
+            .bind(description_of(failed.version))
+            .bind(0)
+            .bind(&failed.old_checksum)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(insert)
+            .bind(foreign.version)
+            .bind("some other migration")
+            .bind(1)
+            .bind(&foreign.old_checksum)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(insert)
+            .bind(unknown.version)
+            .bind(description_of(unknown.version))
+            .bind(1)
+            .bind(&unknown_checksum)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for rewrite in &rewrites[3..] {
+            sqlx::query(insert)
+                .bind(rewrite.version)
+                .bind(description_of(rewrite.version))
+                .bind(1)
+                .bind(&rewrite.old_checksum)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
+
+        let stored: HashMap<i64, Vec<u8>> =
+            sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT version, checksum FROM _sqlx_migrations")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(stored.len(), rewrites.len());
+        assert_eq!(stored[&failed.version], failed.old_checksum);
+        assert_eq!(stored[&foreign.version], foreign.old_checksum);
+        assert_eq!(stored[&unknown.version], unknown_checksum);
+        for rewrite in &rewrites[3..] {
+            assert_eq!(
+                stored[&rewrite.version], rewrite.current_checksum,
+                "migration {} was not mapped to its issued checksum",
+                rewrite.version
+            );
+        }
     }
 
     #[test]

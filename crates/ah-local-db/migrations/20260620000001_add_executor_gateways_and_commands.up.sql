@@ -3,8 +3,8 @@
 -- gateway that owns an executor's QUIC connection, the executor-local
 -- non-idempotent command journal, and the durable SSE/event cursor stream.
 --
--- See `specs/Durable-Execution-State-and-HA.md` §4 and
--- `milestones/Durable-Execution-State-and-HA.milestones.org` M5.
+-- See `specs/Public/Durable-Execution-State-and-HA.md` §4 and
+-- `specs/Public/Durable-Execution-State-and-HA.milestones.org` M5.
 --
 --   * `executor_gateways` — connection ownership (axis 2). An executor gateway
 --     owns the QUIC connection for each executor it holds, INDEPENDENT of which

@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
 --
 -- M27 (Admin Dashboard Backend API): durable storage for per-org API keys.
--- See milestones/Multi-Tenant-Access-Point.plan.org (M27 → Implementation
+-- See specs/Public/Multi-Tenant-Access-Point.plan.org (M27 → Implementation
 -- Details → `/admin/tenants/{id}/api-keys`).
 --
 -- Before this migration `ah-admin-api` stuffed key metadata into the generic

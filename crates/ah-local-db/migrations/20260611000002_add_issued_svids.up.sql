@@ -1,7 +1,7 @@
 -- Executor Enrollment M14: persist the issued-SVID table previously held in
 -- a process-local HashMap by `EnrollmentService::issued_svid_serials`.
 --
--- See specs/Executor-Enrollment.md §6.7.1 and the M14 plan-file
+-- See specs/Public/Executor-Enrollment.md §6.7.1 and the M14 plan-file
 -- "Persist issued-SVID table to SQLite" deliverable. The mTLS-with-existing
 -- SVID rotation path (`rotate_svid_by_serial`) consults this table; the
 -- presence state machine sets `revoked_at` to a non-NULL timestamp when the

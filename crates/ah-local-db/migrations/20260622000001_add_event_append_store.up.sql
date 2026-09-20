@@ -1,9 +1,9 @@
 -- Durable-Execution-State-and-HA M8 (chunk M8c): the executor event-spool
 -- append-ack contract + the data-class drop policy.
 --
--- See `specs/Durable-Execution-State-and-HA.md` §4 — the "'Events
+-- See `specs/Public/Durable-Execution-State-and-HA.md` §4 — the "'Events
 -- buffered' must be bounded AND reuse the existing protocol" subsection — and
--- `milestones/Durable-Execution-State-and-HA.milestones.org` M8.
+-- `specs/Public/Durable-Execution-State-and-HA.milestones.org` M8.
 --
 -- The M5 `session_events` table is the per-consumer SSE resume cursor (keyed by
 -- a monotonic per-session `seq`). M8c adds the durable APPEND STORE that backs

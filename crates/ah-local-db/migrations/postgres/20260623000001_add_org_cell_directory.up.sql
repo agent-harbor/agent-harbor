@@ -1,7 +1,7 @@
 -- Durable-Execution-State-and-HA M9: the org→cell directory + routing-generation
 -- (routing-epoch) fencing for cell-to-cell org moves.
 --
--- See `specs/Durable-Execution-State-and-HA.md` §"Scaling evolution: a
+-- See `specs/Public/Durable-Execution-State-and-HA.md` §"Scaling evolution: a
 -- cell-based topology (target)" and `…milestones.org` M9.
 --
 -- The single-cell HA design (M1–M8) wraps the whole control plane in a regional

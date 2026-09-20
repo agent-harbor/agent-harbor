@@ -2,7 +2,7 @@
 --
 -- A tagged resource that carries our `ah-owner=<deployment-id>` tag but has
 -- NO matching `instance_leases` row is NEVER deleted on first sight
--- (`specs/Durable-Execution-State-and-HA.md` §3). It can be the
+-- (`specs/Public/Durable-Execution-State-and-HA.md` §3). It can be the
 -- legitimate result of a DB restore to an earlier point, an
 -- eventually-consistent provider `list`, a delayed/partial tag write, an
 -- in-progress import/migration, a temporarily-unreachable DB, or a deliberate
