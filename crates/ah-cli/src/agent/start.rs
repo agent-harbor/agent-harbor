@@ -14096,6 +14096,25 @@ mod tests {
 
     /// Verifies host home-isolation preserves the real HOME and disables
     /// fallback credential copying.
+    ///
+    /// The fixture is fully controlled: `_AH_TEST_HOME` stands in for the OS
+    /// passwd home that `ah_core::resolve_real_user_home()` would otherwise
+    /// read, and `HOME` points at a *different* tempdir. Two reasons this is
+    /// not `dirs::home_dir()`:
+    ///
+    ///   1. Correctness. Production deliberately resolves host-home launches
+    ///      through `resolve_real_user_home()`, not `dirs::home_dir()`, so that
+    ///      a wrapper which overrides `HOME` (an agent sandbox, CI, Claude
+    ///      Code's own sandbox) cannot redirect the launch away from the real
+    ///      user home the agent CLIs expect. Asserting against
+    ///      `dirs::home_dir()` asserts the behaviour production rejects, and on
+    ///      Windows `dirs::home_dir()` is a registry read that no env var can
+    ///      move. The `assert_ne!` below keeps the fixture honest by proving
+    ///      the resolver ignored the ambient `HOME`.
+    ///   2. Safety. `dirs::home_dir()` is the developer's actual home. A
+    ///      host-home launch writes there — that is the 2026-07-17 pollution
+    ///      incident recorded on `build_agent_config`, where tests overwrote a
+    ///      real `~/.codex/config.toml`. Tests must never name it.
     #[tokio::test]
     async fn home_isolation_host_uses_real_home_without_copying_credentials() {
         use super::super::account_resolution::ResolvedCredentials;
@@ -14105,6 +14124,11 @@ mod tests {
             #[command(flatten)]
             args: AgentStartArgs,
         }
+
+        let real_home = tempfile::tempdir().expect("temp real HOME");
+        let sandbox_home = tempfile::tempdir().expect("temp sandbox HOME");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", real_home.path());
+        let _sandbox_home = EnvVarGuard::set_path("HOME", sandbox_home.path());
 
         let wrapper = Wrapper::parse_from([
             "cmd",
@@ -14128,7 +14152,15 @@ mod tests {
 
         assert_eq!(
             config.home_dir,
-            dirs::home_dir().expect("tests need a real HOME")
+            real_home.path(),
+            "host-home mode must launch against the real user home, not an \
+             isolated per-agent home"
+        );
+        assert_ne!(
+            config.home_dir,
+            sandbox_home.path(),
+            "host-home mode must resolve the real user home rather than the \
+             ambient HOME a sandbox wrapper exported"
         );
         assert!(
             !config.copy_credentials,
