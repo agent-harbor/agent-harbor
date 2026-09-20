@@ -44,7 +44,17 @@
 //!   is compiled only under `#[cfg(target_os = "linux")]`, so it is absent from
 //!   this documentation unless you are reading a Linux build.
 //! - **Windows**: `ah_sandbox_windows::job_object::JobObjectContainer`, in the
-//!   `ah-sandbox-windows` crate (Job Objects).
+//!   `ah-sandbox-windows` crate, wraps Job Objects and implements
+//!   [`ContainedProcess`]. No type implements [`ProcessContainer`] on Windows;
+//!   only the Linux and macOS containers above do. Separately, the `windows`
+//!   module *in this crate* provides Windows command containment —
+//!   `windows::WindowsCommandJob` and `windows::WindowsAtomicCommand` — which
+//!   deliberately implements neither trait: it is not a reusable container that
+//!   processes are later added to, but a launcher that establishes ownership of
+//!   one process tree before its root can execute, and reports retirement only
+//!   against exact retained process objects. The module is compiled only under
+//!   `#[cfg(windows)]`, so it is absent from this documentation unless you are
+//!   reading a Windows build.
 //! - **macOS**: `macos::ProcessTreeContainer`, in this crate. The module is
 //!   compiled only under `#[cfg(target_os = "macos")]`, so it is absent from
 //!   this documentation unless you are reading a macOS build.
@@ -117,6 +127,13 @@ pub mod linux;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+
+// Private Job Object ownership for Windows command subprocesses. The module's
+// own `//!` docs carry the rationale; an outer doc comment here would move
+// intra-doc link resolution for them into this (crate) scope and break the
+// module's references to its own re-exports.
+#[cfg(windows)]
+pub mod windows;
 
 // Re-export Linux cgroup container for convenience
 #[cfg(target_os = "linux")]
