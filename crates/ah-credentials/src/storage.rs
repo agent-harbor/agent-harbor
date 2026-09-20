@@ -24,6 +24,44 @@ use std::os::unix::fs::PermissionsExt;
 const CREDENTIAL_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const CREDENTIAL_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Does `error` mean "another holder already has this advisory lock" rather than
+/// a hard failure that must abort the transaction?
+///
+/// [`fs2::FileExt::try_lock_exclusive`] reports contention with the platform's
+/// own error code, and only the unix code has a matching [`std::io::ErrorKind`]:
+///
+/// * unix — `flock(LOCK_EX | LOCK_NB)` fails with `EWOULDBLOCK`, which `std`
+///   decodes to [`std::io::ErrorKind::WouldBlock`].
+/// * Windows — `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY` fails with
+///   `ERROR_LOCK_VIOLATION` (33), which is absent from `std`'s Windows error
+///   decoding and therefore arrives as the unstable `Uncategorized` kind.
+///   `ERROR_SHARING_VIOLATION` (32) can surface for the same reason on
+///   filesystems that report a conflicting open instead.
+///
+/// Matching only `WouldBlock` turns the first contended acquisition on Windows
+/// into a hard error, so concurrent credential writers stop serializing and
+/// fail instead of waiting — which for Claude OAuth means both preflights can
+/// still race to exchange the same rotating refresh token. `fs2` exposes
+/// [`fs2::lock_contended_error`] for exactly this comparison; it is the only
+/// portable way to recognize the condition.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    if error.raw_os_error().is_some() && error.raw_os_error() == contended.raw_os_error() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Ensure the credentials directory structure exists with proper permissions
 pub async fn ensure_credentials_dirs(config: &CredentialsConfig) -> Result<()> {
     let storage_dir = config.storage_dir()?;
@@ -321,7 +359,7 @@ pub(crate) async fn lock_credential_file(path: &Path) -> Result<CredentialFileLo
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(error) if is_lock_contention(&error) => {
                     if Instant::now() >= deadline {
                         return Err(Error::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -653,4 +691,93 @@ pub async fn validate_permissions(config: &CredentialsConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::TestLog;
+
+    /// A real contended `try_lock_exclusive` must be classified as contention on
+    /// every platform, and a genuine failure must not be.
+    ///
+    /// This pins the platform difference that `is_lock_contention` exists for:
+    /// on Windows the contention error is `ERROR_LOCK_VIOLATION`, which `std`
+    /// decodes to `Uncategorized`, so a `WouldBlock`-only test would make every
+    /// contended credential lock a hard failure rather than a retry.
+    #[test]
+    fn contended_advisory_lock_is_classified_as_contention_not_failure() {
+        let log = TestLog::new("credential_lock_contention_classification");
+        let directory = tempfile::TempDir::new().expect("create lock directory");
+        let lock_path = directory.path().join(".credentials.json.lock");
+
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file for the holder");
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file for the contender");
+
+        holder.try_lock_exclusive().expect("uncontended lock must be granted");
+        let error = contender
+            .try_lock_exclusive()
+            .expect_err("a second exclusive lock on a held file must fail");
+        assert!(
+            is_lock_contention(&error),
+            "contended lock reported kind {:?} / os error {:?}, which the retry loop would treat as a hard failure",
+            error.kind(),
+            error.raw_os_error()
+        );
+
+        assert!(
+            !is_lock_contention(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            "a permission failure must not be retried as contention"
+        );
+
+        // The assertion above only covers a *synthetic* error, which carries no
+        // `raw_os_error()`. That alone does not pin the predicate as narrow: a
+        // predicate broadened to "any OS-level error is contention" still
+        // satisfies it. Pin the real codes too, because misclassifying one of
+        // these would make the retry loop spin for CREDENTIAL_LOCK_TIMEOUT and
+        // then report a timeout, discarding the genuine cause.
+        #[cfg(windows)]
+        let hard_failures: &[(i32, &str)] = &[
+            (5, "ERROR_ACCESS_DENIED"),
+            (2, "ERROR_FILE_NOT_FOUND"),
+            (6, "ERROR_INVALID_HANDLE"),
+            (112, "ERROR_DISK_FULL"),
+            (123, "ERROR_INVALID_NAME"),
+            (1224, "ERROR_USER_MAPPED_FILE"),
+        ];
+        #[cfg(unix)]
+        let hard_failures: &[(i32, &str)] = &[
+            (libc::EACCES, "EACCES"),
+            (libc::ENOENT, "ENOENT"),
+            (libc::EBADF, "EBADF"),
+            (libc::ENOSPC, "ENOSPC"),
+            (libc::EROFS, "EROFS"),
+        ];
+        for (raw, name) in hard_failures {
+            let hard = std::io::Error::from_raw_os_error(*raw);
+            assert!(
+                !is_lock_contention(&hard),
+                "{name} ({raw}) was classified as lock contention, so a genuine failure \
+                 would be retried for {CREDENTIAL_LOCK_TIMEOUT:?} and then reported as a \
+                 timeout instead of as {hard}"
+            );
+        }
+
+        fs2::FileExt::unlock(&holder).expect("release the holder lock");
+        contender.try_lock_exclusive().expect("lock must be grantable once released");
+        fs2::FileExt::unlock(&contender).expect("release the contender lock");
+        log.append("contended advisory lock classified as contention on this platform");
+    }
 }
