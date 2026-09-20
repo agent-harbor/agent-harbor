@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789822562081,
+  "lastUpdate": 1789865031558,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -6042,6 +6042,192 @@ window.BENCHMARK_DATA = {
             "value": 319.35,
             "unit": "ms",
             "extra": "319 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "1e940c23bba851a34f1d5279640ed02dd342f64d",
+          "message": "feat(computer-use): gate macOS isolated mode on the managed executor image\n\nA macOS host admits exactly one Aqua session. On the managed executor image\nthat session belongs to the `agent-harbor` account; anywhere else it belongs\nto whoever is at the keyboard. So `AH_DESKTOP_SESSION_BACKEND=macos-isolated`\noff the image did not fail to find an isolated session — it found the\noperator's own, and would have typed into their windows and captured their\nscreen while reporting that it was isolated. `macos_isolated::active()` now\nrefuses unless the host carries the image's provisioned-state manifest.\n\nThree of the gate's clauses (image family, schema version, isolation\nmechanism) are the manifest describing itself, and a document that describes\nitself can be written. The load-bearing clause is not: the bundle the manifest\nnames must really be code-signed, with a certificate, as `dev.agentharbor.ah`.\nCrucially the check does not compare manifest-supplied text — it *evaluates* a\nrequirement rebuilt by `ah` from a compiled-in prefix plus the hash it has\nvalidated as hex, under a second `codesign --verify --strict -R=`. The\nexpectation comes from `image.json` compiled into the binary, not from the\ndocument being judged, so the document cannot relax it.\n\nThree forgeries were found and closed while reviewing this:\n\n* the original bundle clause was an existence check against a path the\n  manifest itself chose, so ten lines of JSON and a `touch` passed the whole\n  gate;\n* scraping `designated => ` out of merged stdout/stderr let `bundle.path` —\n  a filename, and macOS filenames may contain newlines — write the forger's\n  own requirement into the output being parsed, engaging isolated mode on an\n  ordinary workstation with nothing but an ad-hoc signature;\n* `codesign --sign -` accepts `-r=`, so an ad-hoc signature can *seal* a\n  requirement naming a certificate leaf it holds no certificate for and print\n  it back uncommented, indistinguishable from a real one. It cannot *satisfy*\n  one, which is why the anchor is an evaluation rather than a comparison.\n\n`bundle.executable` is closed too: it names the program launched inside the\nexecutor's session, so it must be a plain relative path descending into the\nbundle the signature covers rather than `../../../bin/sh`.\n\nThe honest limit: this is not a boundary against the machine's own\nadministrator. Somebody willing to mint a code-signing identity and make it\ntrusted — which takes their own authentication rather than root as such — can\nsign a bundle as `dev.agentharbor.ah` and describe it truthfully, and can\nequally patch the check out. No purely local check can do better. What is\ndefended is that isolated mode engages neither by accident nor on the strength\nof an assertion, only where the signing work was really done.\n\nNo boolean force flag was added, deliberately. `AH_MACOS_ISOLATED_MANIFEST` is\nalready the override surface and a genuinely hand-provisioned executor passes\nthrough it, because everything the gate checks is true of that host. A force\nflag's only possible use is to engage isolated mode where those things are\nfalse, which is precisely the accident; an escape hatch whose sole function is\nto reproduce the failure is not an escape hatch.\n\nGuests provisioned before the `image` block have a manifest without it and are\nnow refused by name — they must be rebuilt. The signature clause needs no\nfurther change: step 3 has always signed with a real certificate and step 10\nhas always recorded the cdhash and requirement.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-20T02:59:21+03:00",
+          "tree_id": "8cdb8c16dbb06df9c58dec221afc01a6b976d254",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/1e940c23bba851a34f1d5279640ed02dd342f64d"
+        },
+        "date": 1789865029660,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2018.19,
+            "unit": "ms",
+            "extra": "2018 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2018.19,
+            "unit": "ms",
+            "extra": "2018 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2036.03,
+            "unit": "ms",
+            "extra": "2036 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.07,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2011.14,
+            "unit": "ms",
+            "extra": "2011 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 16.45,
+            "unit": "ms",
+            "extra": "16 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 164.05,
+            "unit": "ms",
+            "extra": "164 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 164.05,
+            "unit": "ms",
+            "extra": "164 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 480.05,
+            "unit": "ms",
+            "extra": "480 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 87.25,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 101.99,
+            "unit": "ms",
+            "extra": "102 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 290.71,
+            "unit": "ms",
+            "extra": "291 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 166.12,
+            "unit": "ms",
+            "extra": "166 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 166.12,
+            "unit": "ms",
+            "extra": "166 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 513.73,
+            "unit": "ms",
+            "extra": "514 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 90.44,
+            "unit": "ms",
+            "extra": "90 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 125.89,
+            "unit": "ms",
+            "extra": "126 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 292.83,
+            "unit": "ms",
+            "extra": "293 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
