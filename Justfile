@@ -1575,6 +1575,12 @@ test-rust-shard shard total *args: build-rust-test-binaries
 # host-service integration tests; those require capability-specific runners and
 # workflows. Unlike test-rust-shard, this target intentionally does not build
 # the global helper-binary set because library-unit tests must not depend on it.
+# It does build `build-rust-unit-test-binaries` — the two product binaries the
+# `--lib` corpus actually resolves from the target directory. That is the narrow
+# complement of the rule above, not a retreat from it: the alternative is a gate
+# in which `ah-cli`'s private-review projection and `agentharborfs`'s FUSE-host
+# discovery report a missing artifact as a product regression.
+#
 # It DOES route through `scripts/with-ephemeral-postgres.sh`, like every other
 # canonical test target here (`test-rust`, `test-rust-single`,
 # `test-rust-package`, `test-rust-package-focused`, `test-rust-rerun-failed`,
@@ -1590,7 +1596,7 @@ test-rust-shard shard total *args: build-rust-test-binaries
 # fail-closed (it exits 1 when `initdb`/`pg_ctl`/`createdb`/`psql` are absent)
 # so a runner that loses its Postgres toolchain reports that instead of
 # silently proving nothing.
-test-rust-unit-shard shard total *args:
+test-rust-unit-shard shard total *args: build-rust-unit-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
@@ -2376,6 +2382,32 @@ build-sbx-helper:
 # Build macOS sandbox launcher (ah-macos-launcher)
 build-ah-macos-launcher:
     cargo build --bin ah-macos-launcher
+
+# Build the two PRODUCT binaries that the library-unit corpus resolves from the
+# target directory. Deliberately NOT `build-rust-test-binaries`: that set exists
+# for the integration suites and is exactly what `test-rust-unit-shard` declines
+# to build. This is the minimal complement — one binary per real dependency:
+#
+#   * `ah` — `scripts/rust-test-binary-env.sh` unconditionally exports
+#     `AH_CLI_BINARY=<target>/debug/ah`, so the variable is always PRESENT and a
+#     test cannot tell "not provided" from "provided but never built". `ah-cli`'s
+#     `review::tests::remote_review_projects_only_selected_provenance_into_private_child_store`
+#     copies that binary into a private review run and failed with a bare
+#     `No such file or directory` — a missing artifact reading as a product bug.
+#   * `agentharborfs-fuse-host` — `agentharborfs`'s
+#     `modes::fuse::tests::test_find_fuse_host_binary` proves the host-discovery
+#     path resolver returns a real file. Built WITHOUT `--features fuse` on
+#     purpose: the feature is opt-in precisely because libfuse/macFUSE is absent
+#     on many hosts (see that crate's Cargo.toml), and discovery is a path
+#     contract, not a mount contract. The FUSE-capable build stays in
+#     `build-fuse-test-binaries`, and both `RUST_TEST_EXCLUDES_LINUX` and
+#     `RUST_TEST_EXCLUDES_MACOS` keep nextest from overwriting either one.
+#
+# `--bin` is a GLOBAL cargo target filter (see `build-mock-agent-acp-example`),
+# so naming two binaries takes two invocations rather than one.
+build-rust-unit-test-binaries:
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_AH_CLI}} --bin ah
+    {{ if os_family() == "windows" { "echo 'Skipping FUSE host build on Windows (test is linux/macos-gated)'" } else { CARGO_DEBUG_ENV + " cargo build " + CARGO_BUILD_JOBS + " -p agentharborfs-fuse-host --bin agentharborfs-fuse-host" } }}
 
 # Build the real production CLI plus the bounded pressure/evidence binaries.
 # The cgroup E2E must never substitute sbx-helper for `ah agent sandbox`.
