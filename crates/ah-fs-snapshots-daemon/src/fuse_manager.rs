@@ -1536,6 +1536,47 @@ fn mount_point_mount_state(mount_point: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// Darwin's answer to the Linux `/proc/self/mountinfo` probe above.
+///
+/// There is no procfs on Darwin, but `statfs(2)` answers exactly the same
+/// question: `f_mntonname` is the mount root of the filesystem currently
+/// serving `mount_point`, so `mount_point` is itself a mount point if and only
+/// if the two name the same directory.
+///
+/// The comparison is made on canonicalised paths rather than on the raw
+/// strings because Darwin resolves `/tmp`, `/var` and `/etc` through symlinks
+/// into `/private`, so a caller-supplied `/tmp/x` and the kernel-reported
+/// `/private/tmp` denote one directory under two spellings.
+///
+/// An error is returned rather than `Ok(false)` whenever the path cannot be
+/// inspected — a wedged FUSE mount makes `statfs` fail — so callers fall
+/// through to the real unmount commands instead of concluding "already gone".
+///
+/// <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/statfs.2.html>
+#[cfg(target_os = "macos")]
+fn mount_point_mount_state(mount_point: &Path) -> std::io::Result<bool> {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let raw = CString::new(mount_point.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mount point contains an interior NUL byte",
+        )
+    })?;
+    // SAFETY: `raw` is a valid NUL-terminated C string that outlives the call,
+    // and `buffer` is a correctly sized, zero-initialised `statfs` output.
+    let mut buffer: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(raw.as_ptr(), &mut buffer) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel always NUL-terminates `f_mntonname` within its
+    // `MAXPATHLEN` buffer.
+    let mount_root = unsafe { CStr::from_ptr(buffer.f_mntonname.as_ptr()) };
+    let mount_root = Path::new(OsStr::from_bytes(mount_root.to_bytes()));
+    Ok(mount_point.canonicalize()? == mount_root.canonicalize()?)
+}
+
 async fn try_unmount(path: &Path) -> Result<(), FuseError> {
     // Platform-specific unmount strategies:
     // - Linux: Try fusermount -u first (preferred for FUSE), then umount as fallback
@@ -1561,8 +1602,30 @@ async fn try_unmount(path: &Path) -> Result<(), FuseError> {
 
     #[cfg(target_os = "macos")]
     {
+        // Same shape as the Linux branch: a successful kernel probe is
+        // authoritative, so an ordinary directory that was never mounted (or a
+        // host that already unmounted itself) is reported clean without
+        // invoking a privileged helper.
+        //
+        // Without this, `unmount_until_gone` — which retries forever by design
+        // and relies on `try_unmount` eventually succeeding — never terminates
+        // on Darwin for a path that is not a mount point, because neither
+        // `umount` nor `diskutil unmount` can succeed on one. Every caller
+        // then burns its whole `SUPERVISOR_SHUTDOWN_TIMEOUT` and reports
+        // "FUSE supervisor did not finish cleanup within 20s" even though
+        // there was nothing left to clean up.
+        if matches!(mount_point_mount_state(path), Ok(false)) {
+            return Ok(());
+        }
+
         let strategies: &[(&str, &[&str])] = &[("umount", &[]), ("diskutil", &["unmount"])];
-        run_unmount_strategies(path, strategies).await
+        let result = run_unmount_strategies(path, strategies).await;
+        if result.is_err() && matches!(mount_point_mount_state(path), Ok(false)) {
+            // The host may have auto-unmounted between the first probe and the
+            // command failures.
+            return Ok(());
+        }
+        result
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
