@@ -135,13 +135,13 @@ jobs:
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --older-than 2d || true
+          nix-collect-garbage --delete-older-than 2d || true
           TARGET_DIR="/nix"
           [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
           FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
           if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
             echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
-            nix-collect-garbage --older-than 12h || true
+            nix-collect-garbage --delete-older-than 12h || true
           fi
           if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
             echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
@@ -270,13 +270,13 @@ jobs:
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --older-than 2d || true
+          nix-collect-garbage --delete-older-than 2d || true
           TARGET_DIR="/nix"
           [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
           FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
           if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
             echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
-            nix-collect-garbage --older-than 12h || true
+            nix-collect-garbage --delete-older-than 12h || true
           fi
           if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
             echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
