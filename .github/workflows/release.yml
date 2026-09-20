@@ -743,10 +743,12 @@ jobs:
           # `docker pull ...:${VERSION}` / `:latest` without the -amd64 suffix.
           # When arm64 returns: re-add build-docker-arm64 to `needs`, and add
           # "${IMAGE_BASE}:${VERSION}-arm64" to each `docker manifest create`.
+          docker manifest rm "${IMAGE_BASE}:${VERSION}" 2>/dev/null || true
           docker manifest create "${IMAGE_BASE}:${VERSION}" \
             "${IMAGE_BASE}:${VERSION}-amd64"
           docker manifest push "${IMAGE_BASE}:${VERSION}"
 
+          docker manifest rm "${IMAGE_BASE}:latest" 2>/dev/null || true
           docker manifest create "${IMAGE_BASE}:latest" \
             "${IMAGE_BASE}:${VERSION}-amd64"
           docker manifest push "${IMAGE_BASE}:latest"
@@ -1833,7 +1835,7 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist --project-name=install-agent-harbor-com --branch=main --commit-hash=${{ github.sha }}
+          command: pages deploy dist --project-name=agent-harbor-install --branch=main --commit-hash=${{ github.sha }}
 
       - name: Purge Cloudflare cache for install.agent-harbor.com
         if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' }}
