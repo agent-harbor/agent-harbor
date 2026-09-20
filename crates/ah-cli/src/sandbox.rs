@@ -3233,6 +3233,33 @@ async fn prepare_durable_zfs_workspace(
     ))
 }
 
+/// The operator-facing sentence for `--fs-snapshots agentharborfs` when the
+/// explicitly requested provider cannot be used.
+///
+/// Sharing one sentence across both failure shapes is deliberate. An explicit
+/// request can miss in two ways that are indistinguishable from outside the
+/// process: the provider can score itself unusable before it is tried, or it
+/// can accept the request and then fail while initializing (for example when
+/// the AgentHarborFS control plane — the `ah-fs-snapshots-daemon` supervisor on
+/// Unix, the WinFSP control file on Windows — is not reachable). Either way the
+/// operator asked for AgentHarborFS and did not get it, and the thing to check
+/// is the same. Only the first shape used to say so; the second surfaced as a
+/// bare `AgentHarborFS provider failed: <plumbing error>` whose leading line
+/// named neither the requested provider nor anything actionable.
+const AGENTHARBORFS_EXPLICIT_REQUEST_UNAVAILABLE: &str = "AgentHarborFS provider explicitly requested but not available or failed to initialize. \
+     Check that an AgentHarborFS control endpoint is available for this platform \
+     (for Windows WinFSP mounts, this is typically <drive>:\\.agentharborfs\\control).";
+
+/// Wrap a provider-initialization failure in
+/// [`AGENTHARBORFS_EXPLICIT_REQUEST_UNAVAILABLE`], keeping `cause` in the
+/// `anyhow` chain so the plumbing detail is still reported underneath.
+fn agentharborfs_explicit_request_unavailable<E>(cause: E) -> anyhow::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    anyhow::Error::new(cause).context(AGENTHARBORFS_EXPLICIT_REQUEST_UNAVAILABLE)
+}
+
 async fn prepare_workspace_with_fallback_owned(
     workspace_path: &std::path::Path,
     fs_snapshots: FsSnapshotsType,
@@ -3445,16 +3472,12 @@ async fn prepare_workspace_with_fallback_owned(
                             ));
                         }
                         Err(err) => {
-                            return Err(anyhow::anyhow!("AgentHarborFS provider failed: {err}"));
+                            return Err(agentharborfs_explicit_request_unavailable(err));
                         }
                     }
                 }
             }
-            return Err(anyhow::anyhow!(
-                "AgentHarborFS provider explicitly requested but not available or failed to initialize. \
-                     Check that an AgentHarborFS control endpoint is available for this platform \
-                     (for Windows WinFSP mounts, this is typically <drive>:\\.agentharborfs\\control)."
-            ));
+            return Err(anyhow::anyhow!(AGENTHARBORFS_EXPLICIT_REQUEST_UNAVAILABLE));
         }
         FsProviderArg::AgentHarborFsFuse => {
             // The `agentharborfs-fuse` provider name is intentionally cross-platform — it
@@ -7516,6 +7539,34 @@ mod tests {
             resolved,
             expected.canonicalize().unwrap(),
             "resolved path should match the expected sandbox-tools directory"
+        );
+    }
+
+    /// Both ways an explicit `--fs-snapshots agentharborfs` request can miss
+    /// must reach the operator through the same sentence.
+    ///
+    /// Regression: when the AgentHarborFS control plane was simply not running,
+    /// the request was accepted by capability detection and then failed while
+    /// initializing, so the CLI reported a bare
+    /// `AgentHarborFS provider failed: <socket errno>` — while the very same
+    /// situation, arrived at through the capability-score branch instead,
+    /// already had an actionable sentence. Which of the two an operator saw
+    /// depended on an internal detail they cannot observe.
+    #[test]
+    fn explicit_agentharborfs_request_failure_reports_the_unavailable_sentence() {
+        let cause = ah_fs_snapshots::Error::provider(
+            "start a new AgentHarborFS daemon: failed to launch AgentHarborFS interpose \
+             daemon via supervisor: Failed to connect to daemon",
+        );
+        let rendered = format!("{:#}", agentharborfs_explicit_request_unavailable(cause));
+        assert!(
+            rendered.contains("AgentHarborFS provider explicitly requested but not available"),
+            "an explicitly requested provider that fails to initialize must lead with the \
+             canonical sentence, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("failed to launch AgentHarborFS interpose daemon via supervisor"),
+            "the underlying cause must survive in the error chain, got: {rendered}"
         );
     }
 
