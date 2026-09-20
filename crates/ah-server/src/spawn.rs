@@ -173,11 +173,23 @@ pub fn spawn_detached(
     anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
 }
 
+/// The file a detached daemon spawned from `args` will have its stderr
+/// redirected into, if any.
+///
+/// Exposed because the redirect makes that file the ONLY place a daemon which
+/// dies during initialisation says why: its stdout and stdin are `/dev/null`
+/// and the launcher never sees its output. A caller that reports such a death
+/// therefore needs the same answer this module already computes, and must not
+/// re-derive it from a second copy of the `--log-file` convention.
+pub fn daemon_log_file_from_args(args: &[OsString]) -> Option<std::path::PathBuf> {
+    args.windows(2).find_map(|window| {
+        (window[0] == "--log-file").then(|| std::path::PathBuf::from(&window[1]))
+    })
+}
+
 #[cfg(any(unix, windows))]
 fn stderr_for_log_file(args: &[OsString]) -> Result<std::process::Stdio> {
-    let Some(log_file) = args.windows(2).find_map(|window| {
-        (window[0] == "--log-file").then(|| std::path::PathBuf::from(&window[1]))
-    }) else {
+    let Some(log_file) = daemon_log_file_from_args(args) else {
         return Ok(std::process::Stdio::null());
     };
     if let Some(parent) = log_file.parent() {
@@ -227,12 +239,36 @@ fn is_recorder_scoped_env_key(key: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitized_detached_daemon_env;
+    use super::{daemon_log_file_from_args, sanitized_detached_daemon_env};
     use std::collections::HashMap;
     use std::ffi::OsString;
+    use std::path::PathBuf;
 
     fn os_pair(key: &str, value: &str) -> (OsString, OsString) {
         (OsString::from(key), OsString::from(value))
+    }
+
+    /// The stderr redirect and any caller that reports on the redirected file
+    /// must agree on which file that is, so both read it from here.
+    #[test]
+    fn daemon_log_file_is_read_from_the_log_file_flag() {
+        let args: Vec<OsString> = ["ah", "--log-file", "/var/log/ah.log", "server", "start"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(
+            daemon_log_file_from_args(&args),
+            Some(PathBuf::from("/var/log/ah.log"))
+        );
+
+        let without: Vec<OsString> = ["ah", "server", "start"].iter().map(OsString::from).collect();
+        assert_eq!(daemon_log_file_from_args(&without), None);
+
+        // A trailing `--log-file` has no value to redirect into; it must not be
+        // mistaken for one, and must not panic on the missing pair.
+        let dangling: Vec<OsString> =
+            ["ah", "server", "--log-file"].iter().map(OsString::from).collect();
+        assert_eq!(daemon_log_file_from_args(&dangling), None);
     }
 
     #[test]
