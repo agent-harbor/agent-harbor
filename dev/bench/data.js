@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789874873294,
+  "lastUpdate": 1789884930498,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -6414,6 +6414,192 @@ window.BENCHMARK_DATA = {
             "value": 294.11,
             "unit": "ms",
             "extra": "294 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "83a54dc359b7921c4e424a09404fd6d4d60524e5",
+          "message": "fix(lint): make --check-paths able to find a dangling citation\n\n`ah lint --check-paths` is the mechanism `specs/Public/Milestones-Files.md`\n§\"Path Validation\" names for catching a Key Source Files entry that points at\nnothing, and it was wired and running. It was also structurally incapable of\ndoing the job: the path extractor kept the Org `=verbatim=` delimiters and split\nthe description on a bare `-`, so `=crates/ah-cli/src/…=` was read as the path\n`=crates/ah`. On `Computer-Use.milestones.org` that produced 123 errors, none of\nthem true, and the two genuinely dangling citations were camouflaged inside that\nnoise — a truncated fragment \"does not exist\" in exactly the same words as a\ndeleted file. The same command on the same pre-correction file now reports\nexactly those 2 errors and nothing else; on the corrected file, none.\n\nM2.e's remote-view `[X]` was stale rather than wrong-when-written. Commit\n4a682252c really did ship the surface — `remote_view_cmd.rs`, the\nremote-view-start/stop/status subcommands, and three MCP tools — and commit\nd8f2a5e82 (Interactive-Login-Requests M6) then deliberately removed all six\nunder `specs/Interactive-Login-Requests.md` §\"Guarantees That Fix Current Bugs\"\n#2/#3, replacing the globally reachable ad-hoc session with a request-id-keyed\n`/novnc/{request_id}/` surface. Nobody returned to the milestone. Measured\nagainst the tree today, `ah desktop --help` lists 36 entries and none is a\nremote-view verb, and the MCP stdio server returns 26 tools, none matching\nremote or view. M2.e therefore drops to `partially_completed` with that\ndeliverable at `[-]` and an Outstanding Tasks entry, while M3.d's blocking\nclause — \"there is no `ah desktop remote-view` command at all\" — was the\naccurate reading all along and is confirmed in place.\n\nM1.a1 cited `crates/ah-domain-types/src/with_desktop.rs`, a file that has never\nexisted in this repository; the module has always been `desktop_session.rs`. The\ndeliverable itself holds — all ten contract fields, `validate()`, and the three\nunit tests are present — so only the citation and the prose naming it are\ncorrected.\n\n`crates/ah-cli/tests/milestone_key_source_paths.rs` now pins Computer-Use's\ncitations, with both anti-vacuity controls: one asserting the audit actually\nparsed its entries (a gate that only asserts \"no errors\" passes just as happily\nover an empty parse, which is how the broken extractor hid), and one driving the\npredicate over a fixture citing the deleted file and requiring it to go red.\nGutting `check_file_paths` leaves the positive gate green and is caught only by\nthe second control.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-20T08:45:52+03:00",
+          "tree_id": "fa9588b2ac4b3b6ed5d91198a9d4b88800d6f2d0",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/83a54dc359b7921c4e424a09404fd6d4d60524e5"
+        },
+        "date": 1789884928898,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 1973.71,
+            "unit": "ms",
+            "extra": "1974 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 1973.71,
+            "unit": "ms",
+            "extra": "1974 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 1954.81,
+            "unit": "ms",
+            "extra": "1955 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.56,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1931.33,
+            "unit": "ms",
+            "extra": "1931 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.16,
+            "unit": "ms",
+            "extra": "14 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.29,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.29,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 499.81,
+            "unit": "ms",
+            "extra": "500 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 85.86,
+            "unit": "ms",
+            "extra": "86 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 125.09,
+            "unit": "ms",
+            "extra": "125 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 287.74,
+            "unit": "ms",
+            "extra": "288 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 113.79,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 113.79,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 534.37,
+            "unit": "ms",
+            "extra": "534 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 85.22,
+            "unit": "ms",
+            "extra": "85 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 159.57,
+            "unit": "ms",
+            "extra": "160 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 290.89,
+            "unit": "ms",
+            "extra": "291 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
