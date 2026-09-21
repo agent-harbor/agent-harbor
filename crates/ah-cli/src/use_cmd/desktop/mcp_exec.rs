@@ -18,7 +18,10 @@
 //! path rather than two implementations kept in sync by hand.
 //!
 //! Execution is gated on an isolated executor session being *selected and
-//! present* ([`super::macos_isolated::active`]). Everywhere else the server
+//! present* ([`super::macos_isolated::active`]) — with one deliberate
+//! exception, the three session-scoped remote-view verbs, which manage
+//! host-side processes on every platform and are therefore run ahead of that
+//! gate. See [`execute_remote_view`]. Everywhere else the server
 //! keeps the describe-only behaviour, because the current-user macOS and Linux
 //! paths still need the Appium executor integration that is tracked separately.
 //! [`execute_tool`] therefore returns:
@@ -31,6 +34,7 @@
 //!   JSON-RPC error, not as a plausible-looking echo.
 
 use ah_domain_types::desktop_requests::DesktopRequest;
+use ah_domain_types::remote_view::{RemoteViewConfig, RemoteViewProvider};
 use anyhow::Result;
 
 use super::mcp_tools::{DesktopToolRequest, WindowsToolRequest};
@@ -46,6 +50,13 @@ pub async fn execute_tool(
     session: Option<&str>,
     endpoint: &str,
 ) -> Result<Option<serde_json::Value>> {
+    // The remote-view verbs run *ahead of* the `routed()` gate, and deliberately
+    // so — see [`execute_remote_view`].
+    if let DesktopToolRequest::Shared(shared) = request {
+        if let Some(value) = execute_remote_view(shared)? {
+            return Ok(Some(value));
+        }
+    }
     if !routed() {
         return Ok(None);
     }
@@ -83,6 +94,12 @@ async fn execute_routed(
     session: Option<&str>,
     endpoint: &str,
 ) -> Result<serde_json::Value> {
+    // Handled here as well as in [`execute_tool`] so this function answers the
+    // same way whichever entry point reaches it — and so the catch-all below
+    // keeps saying something true about the variants that really are refused.
+    if let Some(value) = execute_remote_view(request)? {
+        return Ok(value);
+    }
     match request {
         DesktopRequest::GetTree { app, max_depth } => {
             let tree = super::provider::fetch_tree(
@@ -187,9 +204,10 @@ async fn execute_routed(
         DesktopRequest::ListApps => list_apps_value().await,
 
         // Everything else is still described rather than run. `other` is a
-        // catch-all: of [`DesktopRequest`]'s 24 variants the ten above are
-        // executed and the remaining fourteen land here, so a variant added
-        // tomorrow is refused *at run time*, by name, and not at compile time.
+        // catch-all: of [`DesktopRequest`]'s 27 variants the ten above plus the
+        // three remote-view verbs taken by [`execute_remote_view`] are executed,
+        // and the remaining fourteen land here, so a variant added tomorrow is
+        // refused *at run time*, by name, and not at compile time.
         //
         // Nothing in the type system holds that refusal shut, either. A
         // catch-all that answered `Ok(json!({}))` would compile exactly as
@@ -213,6 +231,75 @@ async fn execute_routed(
             request_name(other),
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// The session-scoped remote-view verbs (Computer-Use M2.e)
+// ---------------------------------------------------------------------------
+
+/// Run one of `desktop_remote_view_{start,stop,status}`, or answer `None` for
+/// every other request.
+///
+/// # Why these three run before the `routed()` gate
+///
+/// [`routed`] asks whether a macOS *isolated executor session* is selected,
+/// because that is what every verb above needs in order to reach a desktop. The
+/// remote-view verbs need no such thing: they spawn a detached host process and
+/// write a `remote-view-<session_id>.json` registry entry in the `ah` process
+/// itself, exactly as the CLI verb does, on every platform. Putting them behind
+/// the gate would leave the three tools describe-only on Linux — where
+/// `RemoteViewProvider::Wayvnc` is the provider and where these verbs work —
+/// which would make the cross-platform claim that justifies their place in
+/// [`DesktopRequest`] false in the one file that could act on it.
+///
+/// # How the session key is enforced here
+///
+/// It is not defaulted, and in particular it is *not* defaulted to the MCP
+/// server's own `--session`: that argument never reaches this function, which
+/// is why it takes no `session` parameter at all. The key comes from the
+/// request, and the request cannot carry a blank one — `mcp_tools`'
+/// `remote_view_session` refuses it at the boundary. What remains is the same
+/// resolution the CLI verb does: [`session_remote_view::resolve_session_key`]
+/// turns a session *name* into its canonical `sessionId` against the desktop
+/// registry, and refuses an id the registry has never heard of.
+fn execute_remote_view(request: &DesktopRequest) -> Result<Option<serde_json::Value>> {
+    use super::session_remote_view as verb;
+
+    let value = match request {
+        DesktopRequest::RemoteViewStart {
+            session,
+            provider,
+            server_endpoint,
+            access_token,
+            web_client_url,
+        } => {
+            let session_id = verb::resolve_session_key(Some(session))?;
+            let config = RemoteViewConfig {
+                // The CLI flag's `default_value = "rustdesk"`, spelled once more
+                // here because an MCP client omitting `provider` is the same
+                // request as a CLI caller omitting `--provider`.
+                provider: provider.clone().unwrap_or(RemoteViewProvider::Rustdesk),
+                server_endpoint: server_endpoint.clone(),
+                host_id: verb::host_id_for_session(&session_id),
+                access_token: access_token.clone(),
+                web_client_url: web_client_url.clone(),
+            };
+            verb::start_payload(&verb::start_surface(&session_id, &config)?)?
+        }
+
+        DesktopRequest::RemoteViewStop { session } => {
+            let session_id = verb::resolve_session_key(Some(session))?;
+            verb::stop_payload(&session_id)?
+        }
+
+        DesktopRequest::RemoteViewStatus { session } => {
+            let session_id = verb::resolve_session_key(Some(session))?;
+            verb::status_payload(&session_id, verb::surface_state(&session_id)?.as_ref())
+        }
+
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +825,305 @@ mod tests {
             focused.len(),
             all.len()
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Computer-Use M2.e — the session-scoped remote-view verbs, executed.
+    //
+    // These are the MCP half of M2.e's "public CLI *and MCP* surfaces"
+    // deliverable, and what they have to establish is two things at once: that
+    // the tools *run* rather than describe, and that running them cannot reach
+    // a surface the caller did not name. Both are measured against real host
+    // processes through the same registry the CLI verb writes — the fake host
+    // stands in for `rustdesk`, which cannot exist on Darwin at all (see
+    // `rustdesk_provider`'s module docs).
+    // -----------------------------------------------------------------
+
+    /// Drive one of the async entry points from a synchronous test.
+    ///
+    /// The remote-view path is synchronous throughout, so there is nothing to
+    /// wait on; a current-thread runtime keeps these tests plain `#[test]`s and
+    /// lets `serial_test` guard the process-wide environment variables the
+    /// registry guards set without any async/attribute-ordering question.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+
+    /// Register a desktop session for `resolve_session_key` to resolve,
+    /// standing this test process in for the session host.
+    #[cfg(unix)]
+    fn register_desktop_session(id: &str, name: Option<&str>) {
+        use ah_automation_sessions::{EntityKind, NewEntity, Registry, read_process_info};
+
+        let pid = std::process::id();
+        let start_time = read_process_info(pid)
+            .ok()
+            .flatten()
+            .map(|info| info.start_time)
+            .expect("own process info");
+        Registry::open(EntityKind::Desktop)
+            .expect("desktop registry")
+            .register(NewEntity {
+                id: id.to_string(),
+                name: name.map(str::to_string),
+                profile: "local".to_string(),
+                pid,
+                pid_start_time: start_time,
+                owner_pid: pid,
+                owner_pid_start_time: start_time,
+                rpc_endpoint: None,
+                idle_timeout: std::time::Duration::from_secs(600),
+            })
+            .expect("register the desktop session");
+    }
+
+    /// The three tools execute with **no** isolated route selected.
+    ///
+    /// Every other tool in this module is describe-only until
+    /// `macos_isolated::selected()` is true, and gating these three the same way
+    /// would have left them describe-only on Linux — where `wayvnc` is the
+    /// provider and where the verbs work. The `routed()` precondition is
+    /// asserted rather than assumed, because if a future edit made it true on
+    /// this host the test would be measuring the ordinary routed path and
+    /// claiming something it had not shown.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn the_remote_view_verbs_run_without_an_isolated_route() {
+        use super::super::remote_view_registry::tests::{RegistryDirGuard, SessionsDirGuard};
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        assert!(
+            !routed(),
+            "this test measures the un-routed path; with a route selected it proves nothing"
+        );
+        register_desktop_session("d-unrouted", None);
+
+        let request = DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
+            session: "d-unrouted".into(),
+        });
+        let value = block_on(execute_tool(&request, None, ENDPOINT))
+            .expect("the status verb must run")
+            .expect(
+                "the remote-view tools must execute rather than describe: gating them on the \
+                 isolated route would make them inert on Linux, where wayvnc is the provider",
+            );
+        assert_eq!(
+            value,
+            serde_json::json!({ "sessionId": "d-unrouted", "state": "disconnected" }),
+            "a session with no surface must be reported, not treated as an error"
+        );
+    }
+
+    /// Start, status and stop through MCP, against a real host process — and
+    /// the payloads are the CLI verb's own.
+    ///
+    /// The comparison is against `session_remote_view`'s payload functions,
+    /// which are what `SurfaceStatusArgs::run --json` prints. That is the same
+    /// property `list_apps_through_mcp_matches_the_cli_provider_call` measures
+    /// for the listings, and it is not a tautology while they are separate call
+    /// sites: an `mcp_exec` that built its own status object — dropping `pids`,
+    /// or answering `null` instead of the explicit disconnected shape — fails
+    /// here.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn the_remote_view_payloads_are_the_cli_verbs_own() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
+        };
+        use super::super::session_remote_view as verb;
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+        register_desktop_session("d-parity", None);
+
+        let started = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStart {
+                session: "d-parity".into(),
+                provider: None,
+                server_endpoint: "relay.example.com:21116".into(),
+                access_token: None,
+                web_client_url: None,
+            }),
+            None,
+            ENDPOINT,
+        ))
+        .expect("the start verb must run")
+        .expect("the start verb must execute rather than describe");
+
+        // A real host, not a registered claim about one: the PID has to be live
+        // and non-sentinel, which is exactly what the retired stub could not do.
+        let entry = verb::surface_state("d-parity").unwrap().expect("a registered surface");
+        let pid = *entry.pids.first().expect("a host PID");
+        assert!(pid > 1, "sentinel PID {pid} — nothing was launched");
+        assert_eq!(
+            started,
+            verb::start_payload(&entry).unwrap(),
+            "the MCP start payload and the CLI verb's payload must be the same object"
+        );
+        // The provider defaulted to RustDesk, as the CLI flag does.
+        assert_eq!(started["provider"], serde_json::json!("rustdesk"));
+
+        let status = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
+                session: "d-parity".into(),
+            }),
+            None,
+            ENDPOINT,
+        ))
+        .unwrap()
+        .expect("the status verb must execute");
+        assert_eq!(
+            status,
+            verb::status_payload(
+                "d-parity",
+                verb::surface_state("d-parity").unwrap().as_ref()
+            ),
+            "the MCP status payload and the CLI verb's payload must be the same object"
+        );
+
+        let stopped = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStop {
+                session: "d-parity".into(),
+            }),
+            None,
+            ENDPOINT,
+        ))
+        .unwrap()
+        .expect("the stop verb must execute");
+        assert_eq!(
+            stopped,
+            serde_json::json!({ "sessionId": "d-parity", "stopped": true })
+        );
+        assert!(
+            child_exited(pid),
+            "the MCP stop left the host {pid} running: it would be a live remote-control \
+             surface with no way left to reach it"
+        );
+        assert!(verb::surface_state("d-parity").unwrap().is_none());
+    }
+
+    /// A session *name* resolves to its canonical `sessionId`, because the MCP
+    /// path goes through `resolve_session_key` rather than treating the
+    /// caller's string as the registry key. Two nicknames aliasing one surface —
+    /// or one surface reachable under two keys — is the collision the keyed
+    /// registry exists to prevent, and skipping the resolution is the cheapest
+    /// way to reintroduce it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn a_session_nickname_resolves_to_its_id_through_mcp() {
+        use super::super::remote_view_registry::tests::{RegistryDirGuard, SessionsDirGuard};
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        register_desktop_session("d-canonical", Some("my-desk"));
+
+        let value = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
+                session: "my-desk".into(),
+            }),
+            None,
+            ENDPOINT,
+        ))
+        .unwrap()
+        .expect("the status verb must execute");
+        assert_eq!(
+            value,
+            serde_json::json!({ "sessionId": "d-canonical", "state": "disconnected" }),
+            "the nickname must be resolved to the canonical session id"
+        );
+    }
+
+    /// The MCP server's own `--session` is never allowed to stand in for the
+    /// request's.
+    ///
+    /// This is the property that keeps three tools from becoming the global
+    /// `/remote-view` again by the back door: an ambient default is an ambient
+    /// default whether it comes from a state file, an environment variable or
+    /// the server's command line. Both directions are measured — a request that
+    /// names a *different* session acts on that one, and a request that names an
+    /// unknown session fails rather than falling back to the server's perfectly
+    /// valid one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn the_servers_own_session_never_substitutes_for_the_requests() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
+        };
+        use super::super::session_remote_view as verb;
+        use ah_domain_types::remote_view::RemoteViewConfig;
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+        register_desktop_session("d-server", None);
+        register_desktop_session("d-caller", None);
+
+        // Only the server's session has a surface. If the server's `--session`
+        // leaked into the request, the caller's status would report it.
+        let server_surface = verb::start_surface(
+            "d-server",
+            &RemoteViewConfig {
+                provider: RemoteViewProvider::Rustdesk,
+                server_endpoint: "relay.example.com:21116".into(),
+                host_id: verb::host_id_for_session("d-server"),
+                access_token: None,
+                web_client_url: None,
+            },
+        )
+        .expect("the server session's surface");
+        let server_pid = *server_surface.pids.first().expect("a host PID");
+
+        let value = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStatus {
+                session: "d-caller".into(),
+            }),
+            Some("d-server"),
+            ENDPOINT,
+        ))
+        .unwrap()
+        .expect("the status verb must execute");
+        assert_eq!(
+            value,
+            serde_json::json!({ "sessionId": "d-caller", "state": "disconnected" }),
+            "the request named d-caller; the server's --session must not have answered for it"
+        );
+
+        // And an unknown session is refused rather than defaulted, even though
+        // the server is holding a session that would have resolved.
+        let err = block_on(execute_tool(
+            &DesktopToolRequest::Shared(DesktopRequest::RemoteViewStop {
+                session: "d-never-registered".into(),
+            }),
+            Some("d-server"),
+            ENDPOINT,
+        ))
+        .expect_err("an unknown session must be refused, not replaced by the server's");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("d-never-registered"),
+            "the refusal must name the session it could not find, got {message}"
+        );
+        assert_eq!(
+            verb::surface_state("d-server").unwrap().map(|e| e.pids),
+            Some(vec![server_pid]),
+            "the refused stop reached the server's surface instead of failing"
+        );
+
+        // Cleanup: the server's host is deliberately still running.
+        assert!(verb::stop_surface("d-server").unwrap());
+        assert!(child_exited(server_pid), "leaked host {server_pid}");
     }
 
     /// `--workspace` is not dropped between the tool request and the provider.

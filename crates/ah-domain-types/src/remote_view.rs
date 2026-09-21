@@ -34,6 +34,18 @@ pub enum RemoteViewProvider {
     Wayvnc,
 }
 
+impl RemoteViewProvider {
+    /// The provider's wire/CLI spelling — the same token
+    /// `ah desktop session remote-view start --provider` accepts and the same
+    /// one this enum serializes to, so the two cannot drift.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rustdesk => "rustdesk",
+            Self::Wayvnc => "wayvnc",
+        }
+    }
+}
+
 /// Configuration for a remote-view provider instance.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -214,6 +226,21 @@ mod tests {
 
         let json = serde_json::to_string(&status).unwrap();
         assert!(!json.contains("hostPid"));
+    }
+
+    /// The CLI token and the serialized token are the same string, because a
+    /// `--provider` flag whose spelling differed from the wire spelling would
+    /// make `DesktopRequest::RemoteViewStart`'s `cli_equivalent` print a
+    /// command that does not parse.
+    #[test]
+    fn the_provider_cli_spelling_is_its_wire_spelling() {
+        for provider in [RemoteViewProvider::Rustdesk, RemoteViewProvider::Wayvnc] {
+            assert_eq!(
+                serde_json::to_value(&provider).unwrap(),
+                serde_json::Value::String(provider.as_str().to_string()),
+                "the --provider token and the wire token must be one string"
+            );
+        }
     }
 
     #[test]

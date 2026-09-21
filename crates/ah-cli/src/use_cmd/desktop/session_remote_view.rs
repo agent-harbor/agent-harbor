@@ -176,7 +176,7 @@ impl SurfaceStartArgs {
         };
         let entry = start_surface(&session_id, &config)?;
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&entry)?);
+            println!("{}", serde_json::to_string_pretty(&start_payload(&entry)?)?);
         } else {
             println!(
                 "Remote view started for desktop session {} ({:?}); host PIDs {:?}",
@@ -190,12 +190,10 @@ impl SurfaceStartArgs {
 impl SurfaceStopArgs {
     pub fn run(self) -> Result<()> {
         let session_id = resolve_session_key(self.session.as_deref())?;
-        let stopped = stop_surface(&session_id)?;
+        let payload = stop_payload(&session_id)?;
+        let stopped = payload["stopped"] == serde_json::Value::Bool(true);
         if self.json {
-            println!(
-                "{}",
-                serde_json::json!({ "sessionId": session_id, "stopped": stopped })
-            );
+            println!("{payload}");
         } else if stopped {
             println!("Remote view stopped for desktop session {session_id}");
         } else {
@@ -210,11 +208,10 @@ impl SurfaceStatusArgs {
         let session_id = resolve_session_key(self.session.as_deref())?;
         let entry = surface_state(&session_id)?;
         if self.json {
-            let value = match &entry {
-                Some(entry) => serde_json::to_value(entry)?,
-                None => serde_json::json!({ "sessionId": session_id, "state": "disconnected" }),
-            };
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status_payload(&session_id, entry.as_ref()))?
+            );
         } else {
             match &entry {
                 Some(entry) => println!(
@@ -332,6 +329,56 @@ pub(crate) fn stop_surface(session_id: &str) -> Result<bool> {
 /// The surface registered for `session_id`, if any.
 pub(crate) fn surface_state(session_id: &str) -> Result<Option<SessionSurfaceEntry>> {
     remote_view_registry::load(session_id)
+}
+
+// ---------------------------------------------------------------------------
+// The machine-readable payloads — one definition, two public surfaces
+// ---------------------------------------------------------------------------
+//
+// M2.e's deliverable names "the public CLI **and MCP** surfaces", and the only
+// honest way to make "they produce the same result" true is for them to be the
+// same code rather than two implementations that agree today. The three verbs'
+// `--json` output is therefore defined *here*, once; `SurfaceStartArgs::run`
+// and friends print what these return, and `super::mcp_exec` answers
+// `tools/call` with exactly the same values. That is the same property M3.c
+// established for the listings — see `mcp_exec`'s module docs — pushed down to
+// the payload as well as to the lifecycle call.
+//
+// Note what this does *not* make structural: nothing in the type system forces
+// `mcp_exec` to call these. A second implementation there would compile. What
+// holds the parity shut is `mcp_exec`'s
+// `remote_view_payloads_are_the_cli_verbs_own` test, which compares the two
+// call sites' values — and that is exactly why it exists.
+
+/// The `start` verb's payload: the registered surface entry.
+pub(crate) fn start_payload(entry: &SessionSurfaceEntry) -> Result<serde_json::Value> {
+    Ok(serde_json::to_value(entry)?)
+}
+
+/// The `stop` verb's payload. Tears the surface down as a side effect, exactly
+/// as the verb does — there is no read-only spelling of `stop`.
+pub(crate) fn stop_payload(session_id: &str) -> Result<serde_json::Value> {
+    let stopped = stop_surface(session_id)?;
+    Ok(serde_json::json!({ "sessionId": session_id, "stopped": stopped }))
+}
+
+/// The `status` verb's payload: the entry, or the explicit "this session has no
+/// surface" shape. A session without a surface is reported rather than being an
+/// error, because "is anything running for me?" is the question `status`
+/// answers.
+pub(crate) fn status_payload(
+    session_id: &str,
+    entry: Option<&SessionSurfaceEntry>,
+) -> serde_json::Value {
+    match entry {
+        Some(entry) => serde_json::to_value(entry).unwrap_or_else(
+            // `SessionSurfaceEntry` is a plain struct of strings, enums and
+            // integers, so this is unreachable; reporting the session's state
+            // as unknown is still better than panicking inside a status verb.
+            |error| serde_json::json!({ "sessionId": session_id, "error": error.to_string() }),
+        ),
+        None => serde_json::json!({ "sessionId": session_id, "state": "disconnected" }),
+    }
 }
 
 /// Tear down every registered surface whose owning desktop session is gone,

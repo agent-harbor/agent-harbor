@@ -212,6 +212,225 @@ if ((verb_scan_status == 0)) && [[ -n "$verb_structs" ]]; then
   done <<<"$verb_structs"
 fi
 
+# --- and the MCP half of the same property ----------------------------------
+#
+# M2.e's deliverable names "the public CLI *and MCP* surfaces", so the owner key
+# has to hold on both. An MCP tool that let a client omit `session` would
+# reinstate the ambient surface through the other door, and neither the awk scan
+# above nor `crates/ah-cli/tests/login_request_m6.rs` would see it: one reads the
+# clap args, the other forbids three identifiers.
+#
+# The scan below reads the MCP sources' CODE, not their prose. The `code_check`
+# helper in
+# tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh
+# documents at length why that distinction is load-bearing — under-stripping is
+# the direction that manufactures a pass, because the text a needle looks for is
+# exactly what a commented-out line still contains — and it lists four
+# under-strips found by people deliberately attacking it, calling a fifth likely.
+# It speaks shell and YAML, so Rust gets the same discipline here rather than the
+# same code: comments go through a state machine that also tracks string and
+# raw-string literals and nested block comments; anything it cannot parse fails
+# closed; and everything from `#[cfg(test)]` on is discarded, so a fixture tool
+# built inside a test module cannot satisfy the anti-vacuity guard for a tool no
+# client can ever see.
+#
+# The anti-vacuity guard is the same shape as the one above it and is checked
+# first, for the same reason: "every remote-view MCP tool requires a session" is
+# trivially true of no remote-view tools at all.
+#
+# The scanner prints nothing and exits 0 when the property holds. Every other
+# outcome — a violation, an unparsable file, a missing file, a crashing
+# python3 — exits non-zero with its reason. The STATUS is what is checked here;
+# testing the output for emptiness would read a crash as "no problems found".
+mcp_tools_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs"
+mcp_exec_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/mcp_exec.rs"
+mcp_report="$(
+  python3 - "$mcp_tools_src" "$mcp_exec_src" 2>&1 <<'RUSTSCAN'
+import re, sys
+
+
+class Unparsable(Exception):
+    """The Rust reader lost track of where it is — fail closed, never guess."""
+
+
+def read_rust(path):
+    """Return (code, masked): the file with comments blanked, and the same
+    string with string-literal interiors blanked as well.
+
+    Offsets are preserved in both, so `masked` can be brace-matched (a `{`
+    inside a description cannot unbalance it) while `code` still carries the
+    literals the needles are looking for.
+
+    Under-stripping is the dangerous direction: every needle below is also the
+    text a commented-out line still contains, so keeping a comment manufactures
+    a pass. Over-stripping can only cost a FAIL on a file that was fine.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            src = handle.read()
+    except OSError as exc:
+        raise Unparsable("cannot read %s: %s" % (path, exc))
+
+    # Character literals are not tracked, because `'` is also a lifetime and
+    # treating it as a quote would desync on `&'static str`. The only char
+    # literal that could desync the string machine is one containing a quote,
+    # so those are refused outright rather than mis-read.
+    for hostile in ("'\"'", "'\\\\'"):
+        if hostile in src:
+            raise Unparsable("%s contains a char literal this reader cannot track" % path)
+
+    code = []
+    masked = []
+    i, n = 0, len(src)
+    depth = 0  # Rust block comments nest.
+    while i < n:
+        two = src[i:i + 2]
+        if depth:
+            if two == "/*":
+                depth += 1
+                code.append("  ")
+                masked.append("  ")
+                i += 2
+                continue
+            if two == "*/":
+                depth -= 1
+                code.append("  ")
+                masked.append("  ")
+                i += 2
+                continue
+            code.append(" " if src[i] != "\n" else "\n")
+            masked.append(" " if src[i] != "\n" else "\n")
+            i += 1
+            continue
+        if two == "//":
+            nl = src.find("\n", i)
+            end = n if nl < 0 else nl
+            code.append(" " * (end - i))
+            masked.append(" " * (end - i))
+            i = end
+            continue
+        if two == "/*":
+            depth = 1
+            code.append("  ")
+            masked.append("  ")
+            i += 2
+            continue
+        raw = re.match(r'r(#*)"', src[i:])
+        if raw:
+            close = '"' + "#" * len(raw.group(1))
+            end = src.find(close, i + raw.end())
+            if end < 0:
+                raise Unparsable("unterminated raw string in %s" % path)
+            end += len(close)
+            code.append(src[i:end])
+            masked.append(re.sub(r"[^\n]", " ", src[i:end]))
+            i = end
+            continue
+        if src[i] == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            if j >= n:
+                raise Unparsable("unterminated string literal in %s" % path)
+            end = j + 1
+            code.append(src[i:end])
+            masked.append(re.sub(r"[^\n]", " ", src[i:end]))
+            i = end
+            continue
+        code.append(src[i])
+        masked.append(src[i])
+        i += 1
+    if depth:
+        raise Unparsable("unterminated block comment in %s" % path)
+    return "".join(code), "".join(masked)
+
+
+def blocks(code, masked, opener):
+    """Every brace-matched `<opener> { ... }` literal, as substrings of `code`."""
+    for match in re.finditer(r"(?<!struct )" + opener + r"\s*\{", masked):
+        start = match.end() - 1
+        depth = 0
+        for j in range(start, len(masked)):
+            if masked[j] == "{":
+                depth += 1
+            elif masked[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    yield code[start:j + 1]
+                    break
+        else:
+            raise Unparsable("unbalanced %s block" % opener)
+
+
+def main():
+    tools_path, exec_path = sys.argv[1], sys.argv[2]
+    problems = []
+
+    code, masked = read_rust(tools_path)
+    # Production declarations only. A `McpToolDef` built inside `#[cfg(test)]`
+    # is a fixture, and counting one would let a test satisfy the anti-vacuity
+    # guard for a tool no client can ever see.
+    cut = masked.find("#[cfg(test)]")
+    if cut >= 0:
+        code, masked = code[:cut], masked[:cut]
+    declared = {}
+    for block in blocks(code, masked, "McpToolDef"):
+        name = re.search(r'name:\s*"([A-Za-z0-9_]+)"', block)
+        if not name:
+            raise Unparsable("an McpToolDef block declares no literal name")
+        if name.group(1).startswith("desktop_remote_view_"):
+            declared[name.group(1)] = block
+
+    # Anti-vacuity, checked before the property: "every remote-view tool
+    # requires a session" is trivially true of no tools at all.
+    if len(declared) < 3:
+        problems.append(
+            "only %d remote-view MCP tool(s) declared in %s (expected start/stop/status) "
+            "— the owner-key check would pass vacuously" % (len(declared), tools_path)
+        )
+    for expected in ("start", "stop", "status"):
+        if "desktop_remote_view_" + expected not in declared:
+            problems.append("no desktop_remote_view_%s tool is declared" % expected)
+
+    for name, block in sorted(declared.items()):
+        required = re.search(r'"required"\s*:\s*\[([^\]]*)\]', block)
+        if required is None or '"session"' not in required.group(1):
+            problems.append(
+                "%s does not require a session id in its schema — an MCP client could "
+                "reach a surface without naming whose it is" % name
+            )
+        elif '"session"' not in block.split('"required"')[0]:
+            problems.append("%s requires a session it never declares as a property" % name)
+
+    # Declared is not executed. The tools have to run through the CLI verb's own
+    # module, or `tools/list` advertises three verbs that describe themselves.
+    exec_code, exec_masked = read_rust(exec_path)
+    cut = exec_masked.find("#[cfg(test)]")
+    if cut >= 0:
+        exec_code = exec_code[:cut]
+    for variant in ("RemoteViewStart", "RemoteViewStop", "RemoteViewStatus"):
+        if not re.search(r"DesktopRequest::%s\b" % variant, exec_code):
+            problems.append("%s is declared but never executed in %s" % (variant, exec_path))
+    if "session_remote_view" not in exec_code:
+        problems.append(
+            "%s does not reach session_remote_view — the MCP tools would be a second "
+            "implementation of the CLI verbs rather than the same one" % exec_path
+        )
+
+    for problem in problems:
+        print(problem)
+    raise SystemExit(1 if problems else 0)
+
+
+try:
+    main()
+except Unparsable as exc:
+    print("cannot read the MCP sources: %s" % exc)
+    raise SystemExit(1)
+RUSTSCAN
+)"
+mcp_status=$?
+
 if [[ ! -f "$verb_src" ]]; then
   verb_why="missing ${verb_src#"$repo_root"/} — no public remote-view entry point"
 elif ! grep -q 'RemoteViewCommands' "$verb_src"; then
@@ -223,12 +442,14 @@ elif ((verb_count < 3)); then
   verb_why="only $verb_count remote-view verb(s) could be read out of ${verb_src#"$repo_root"/} (expected start/stop/status) — the owner-key check would pass vacuously"
 elif [[ -n "$unowned_verbs" ]]; then
   verb_why="remote-view verb(s) reachable without naming a session: $unowned_verbs — an unowned surface is the retired global shape"
+elif ((mcp_status != 0)); then
+  verb_why="the MCP half: $(printf '%s' "$mcp_report" | tr '\n' ';')"
 else
   verb_ok=1
 fi
 if ((verb_ok)); then
   ok "a session-scoped remote-view verb reaches the provider" \
-    "$verb_count verbs, each taking --session; keyed by sessionId"
+    "$verb_count CLI verbs and the MCP tools, each requiring a session; keyed by sessionId"
 else
   ko "a session-scoped remote-view verb reaches the provider" "$verb_why"
 fi

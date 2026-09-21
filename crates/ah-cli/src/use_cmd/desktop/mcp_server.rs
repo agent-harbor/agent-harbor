@@ -377,6 +377,56 @@ mod tests {
         assert!(response.is_empty());
     }
 
+    /// A remote-view `tools/call` that names no session is refused by the
+    /// server, end to end, with the JSON-RPC error a client actually sees.
+    ///
+    /// The mapping-level refusal is asserted in `mcp_tools`; this is the same
+    /// property one layer out, where it matters: the server's *own*
+    /// `--session` is populated here, so a handler that quietly filled the gap
+    /// with it would answer this call successfully. That is precisely the
+    /// ambient "the" surface `specs/Interactive-Login-Requests.md` §"Guarantees
+    /// That Fix Current Bugs" #3 retired, and it would be invisible at the
+    /// mapping layer.
+    #[tokio::test]
+    async fn a_remote_view_tools_call_without_a_session_is_refused() {
+        let args = McpServerArgs {
+            session: Some("d-the-servers-own".to_string()),
+            endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
+        };
+        for tool in [
+            "desktop_remote_view_start",
+            "desktop_remote_view_stop",
+            "desktop_remote_view_status",
+        ] {
+            let request = JsonRpcRequest {
+                id: Some(serde_json::json!(7)),
+                method: "tools/call".to_string(),
+                // Every *other* required field is present, so `start` is
+                // refused for the missing session and not for a missing relay.
+                params: Some(serde_json::json!({
+                    "name": tool,
+                    "arguments": { "server_endpoint": "relay.example.com:21116" }
+                })),
+            };
+            let response = args.handle_request(&request).await;
+            let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                parsed["error"]["code"], -32602,
+                "{tool} must refuse a call that names no session, got {parsed}"
+            );
+            let message = parsed["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("session"),
+                "{tool}'s refusal must name the key it wanted, got {message}"
+            );
+            assert!(
+                parsed["result"].is_null(),
+                "{tool} answered a session-less call: {parsed}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_handle_tools_call_invalid_tool() {
         let args = McpServerArgs {

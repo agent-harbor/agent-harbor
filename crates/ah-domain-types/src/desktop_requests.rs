@@ -10,6 +10,7 @@
 //! same results.
 
 use crate::desktop_cadence::{MouseMotionOpts, TypingCadenceOpts};
+use crate::remote_view::RemoteViewProvider;
 use serde::{Deserialize, Serialize};
 
 /// A desktop automation request.
@@ -222,6 +223,83 @@ pub enum DesktopRequest {
         app: Option<String>,
     },
 
+    // -- Session-scoped remote view (M2.e) --
+    //
+    // # Why these three are in the shared vocabulary, and `Windows` is not
+    //
+    // [`DesktopRequest`] is the *cross-platform* half of the desktop verbs:
+    // being in it is a claim that both substrates produce the request's result,
+    // which is what makes "the CLI and the MCP server accept the same
+    // parameters" a contract rather than a coincidence. A `Windows` variant was
+    // refused on exactly that test — `ah desktop windows` has no Linux
+    // implementation at all, so the variant would have claimed a contract
+    // nothing on Linux produces (see
+    // `ah-cli::use_cmd::desktop::mcp_tools::WindowsToolRequest`).
+    //
+    // Remote view passes the test the listings failed. M1.d's
+    // [`crate::remote_view::RemoteViewOperations`] is provider-neutral by
+    // construction and already has **two** providers behind it:
+    // [`RemoteViewProvider::Rustdesk`], the cross-platform intervention path,
+    // and [`RemoteViewProvider::Wayvnc`], the Linux wlroots/VNC fallback. So a
+    // remote-view request is legitimate cross-platform vocabulary: a Linux
+    // caller has a provider that answers it, which is the thing `windows` could
+    // not say.
+    //
+    // # The session key is load-bearing, and that is why it is a `String`
+    //
+    // `specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current Bugs"
+    // #3 retired the globally reachable ad-hoc remote-view session: a surface
+    // must be created, scoped and torn down through an owner, never through an
+    // ambient "the" surface. For `ah desktop` the owner is the M1.a1
+    // `DesktopSession` and the key is its `sessionId`.
+    //
+    // `session` is therefore a plain `String` and not an `Option<String>`: the
+    // type itself refuses to describe a remote-view request that names no
+    // session, so the *only* place a defaulted surface could be reintroduced is
+    // the JSON mapping — one boundary to guard rather than every call site. The
+    // CLI verb's own `--session` is optional only because it falls back to
+    // `AH_DESKTOP_SESSION` and then bails; over MCP there is no such process
+    // environment to speak for the caller, so the request carries the key or it
+    // is not a request.
+    /// Start a remote-view host for one desktop session
+    /// (`desktop_remote_view_start`).
+    RemoteViewStart {
+        /// Desktop session id or name that owns the surface. Never optional:
+        /// see the note above this variant.
+        session: String,
+        /// Provider to launch. `None` means the [`RemoteViewProvider::Rustdesk`]
+        /// default, matching the CLI flag's `default_value`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<RemoteViewProvider>,
+        /// Self-hosted relay/signalling endpoint (RustDesk hbbs/hbbr), or the
+        /// `host:port` wayvnc binds to.
+        server_endpoint: String,
+        /// Access password/token for the host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_token: Option<String>,
+        /// Browser client URL to record on the surface entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        web_client_url: Option<String>,
+    },
+
+    /// Stop the remote-view host owned by one desktop session
+    /// (`desktop_remote_view_stop`).
+    RemoteViewStop {
+        /// Desktop session id or name whose surface is stopped.
+        session: String,
+    },
+
+    /// Report the remote-view surface owned by one desktop session
+    /// (`desktop_remote_view_status`).
+    ///
+    /// Named for the verb, not for [`crate::remote_view::RemoteViewStatus`] —
+    /// this is the *request*; that type is part of what the request answers
+    /// with.
+    RemoteViewStatus {
+        /// Desktop session id or name to report.
+        session: String,
+    },
+
     /// Assert expected text was spoken (`desktop_sr_assert_speech`).
     SrAssertSpeech {
         /// Expected text (substring match).
@@ -263,6 +341,9 @@ impl DesktopRequest {
             Self::SrNavigate { .. } => "desktop_sr_navigate",
             Self::SrSpeakElement { .. } => "desktop_sr_speak_element",
             Self::SrAssertSpeech { .. } => "desktop_sr_assert_speech",
+            Self::RemoteViewStart { .. } => "desktop_remote_view_start",
+            Self::RemoteViewStop { .. } => "desktop_remote_view_stop",
+            Self::RemoteViewStatus { .. } => "desktop_remote_view_status",
         }
     }
 
@@ -385,6 +466,43 @@ impl DesktopRequest {
                 }
                 cmd
             }
+            Self::RemoteViewStart {
+                session,
+                provider,
+                server_endpoint,
+                access_token,
+                web_client_url,
+            } => {
+                // `ah desktop session remote-view`, not `ah desktop
+                // remote-view`: the latter is the retired global surface.
+                let mut cmd = format!(
+                    "ah desktop session remote-view start --session {} --server-endpoint {}",
+                    session, server_endpoint
+                );
+                if let Some(p) = provider {
+                    cmd.push_str(&format!(" --provider {}", p.as_str()));
+                }
+                if access_token.is_some() {
+                    // The value is deliberately not echoed: this string is a
+                    // human-facing "the CLI spelling of what you just asked
+                    // for" hint, and the host's access password has no business
+                    // in one.
+                    cmd.push_str(" --access-token <token>");
+                }
+                if let Some(url) = web_client_url {
+                    cmd.push_str(&format!(" --web-client-url {}", url));
+                }
+                cmd.push_str(" --json");
+                cmd
+            }
+            Self::RemoteViewStop { session } => format!(
+                "ah desktop session remote-view stop --session {} --json",
+                session
+            ),
+            Self::RemoteViewStatus { session } => format!(
+                "ah desktop session remote-view status --session {} --json",
+                session
+            ),
         }
     }
 }
@@ -491,6 +609,19 @@ mod tests {
                 timeout: Some(10),
                 socket: None,
             },
+            DesktopRequest::RemoteViewStart {
+                session: "d-abc".into(),
+                provider: Some(crate::remote_view::RemoteViewProvider::Wayvnc),
+                server_endpoint: "relay.example.com:21116".into(),
+                access_token: Some("tok".into()),
+                web_client_url: Some("https://web.example.com/".into()),
+            },
+            DesktopRequest::RemoteViewStop {
+                session: "d-abc".into(),
+            },
+            DesktopRequest::RemoteViewStatus {
+                session: "d-abc".into(),
+            },
         ];
 
         for req in &requests {
@@ -596,6 +727,19 @@ mod tests {
                 timeout: None,
                 socket: None,
             },
+            DesktopRequest::RemoteViewStart {
+                session: String::new(),
+                provider: None,
+                server_endpoint: String::new(),
+                access_token: None,
+                web_client_url: None,
+            },
+            DesktopRequest::RemoteViewStop {
+                session: String::new(),
+            },
+            DesktopRequest::RemoteViewStatus {
+                session: String::new(),
+            },
         ];
 
         let names: Vec<&str> = requests.iter().map(|r| r.mcp_tool_name()).collect();
@@ -695,6 +839,9 @@ mod tests {
             "desktop_sr_navigate",
             "desktop_sr_speak_element",
             "desktop_sr_assert_speech",
+            "desktop_remote_view_start",
+            "desktop_remote_view_stop",
+            "desktop_remote_view_status",
         ];
 
         // Build one request per variant and collect tool names.
@@ -785,6 +932,19 @@ mod tests {
                 expected: String::new(),
                 timeout: None,
                 socket: None,
+            },
+            DesktopRequest::RemoteViewStart {
+                session: String::new(),
+                provider: None,
+                server_endpoint: String::new(),
+                access_token: None,
+                web_client_url: None,
+            },
+            DesktopRequest::RemoteViewStop {
+                session: String::new(),
+            },
+            DesktopRequest::RemoteViewStatus {
+                session: String::new(),
             },
         ];
 
@@ -986,6 +1146,131 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("cadence"), "json: {}", json);
         assert!(json.contains("\"type\""), "json: {}", json);
+    }
+
+    // ---------------------------------------------------------------
+    // Computer-Use M2.e — the session-scoped remote-view requests.
+    // ---------------------------------------------------------------
+
+    /// The session key is not optional *in the type*, so a wire payload that
+    /// omits it cannot deserialize into any of the three. This is the first of
+    /// the two places the "no ambient surface" guarantee is held — the second
+    /// is `mcp_tools::mcp_input_to_request`, which additionally refuses a blank
+    /// one. Making `session` an `Option` here is the mutation that turns this
+    /// red.
+    #[test]
+    fn a_remote_view_request_cannot_be_built_without_a_session() {
+        for json in [
+            r#"{"command":"remoteViewStart","server_endpoint":"relay:21116"}"#,
+            r#"{"command":"remoteViewStop"}"#,
+            r#"{"command":"remoteViewStatus"}"#,
+        ] {
+            let parsed: Result<DesktopRequest, _> = serde_json::from_str(json);
+            let err = parsed.expect_err(
+                "a remote-view request that names no session must not deserialize; \
+                 an unowned surface is the shape Interactive-Login-Requests M6 retired",
+            );
+            assert!(
+                err.to_string().contains("session"),
+                "the refusal must name the missing key, got {err} for {json}"
+            );
+        }
+    }
+
+    /// `server_endpoint` is required too: a host with nothing to relay through
+    /// is not a startable surface, and the CLI flag has no default either.
+    #[test]
+    fn remote_view_start_requires_its_relay_endpoint() {
+        let parsed: Result<DesktopRequest, _> =
+            serde_json::from_str(r#"{"command":"remoteViewStart","session":"d-1"}"#);
+        assert!(parsed.is_err(), "got {parsed:?}");
+    }
+
+    /// The minimal `start` payload: session plus endpoint, provider defaulted.
+    #[test]
+    fn remote_view_start_defaults_its_provider_without_dropping_the_session() {
+        let json =
+            r#"{"command":"remoteViewStart","session":"d-1","server_endpoint":"relay:21116"}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            req,
+            DesktopRequest::RemoteViewStart {
+                session: "d-1".into(),
+                provider: None,
+                server_endpoint: "relay:21116".into(),
+                access_token: None,
+                web_client_url: None,
+            }
+        );
+    }
+
+    /// Both providers are expressible, which is the whole reason these three
+    /// belong in the cross-platform vocabulary at all: `wayvnc` is the Linux
+    /// arm, so a remote-view request is not a macOS-only verb wearing a shared
+    /// enum's clothes.
+    #[test]
+    fn both_providers_are_expressible_over_the_wire() {
+        use crate::remote_view::RemoteViewProvider;
+        for (token, expected) in [
+            ("rustdesk", RemoteViewProvider::Rustdesk),
+            ("wayvnc", RemoteViewProvider::Wayvnc),
+        ] {
+            let json = format!(
+                r#"{{"command":"remoteViewStart","session":"d-1","provider":"{token}","server_endpoint":"relay:21116"}}"#
+            );
+            match serde_json::from_str::<DesktopRequest>(&json).unwrap() {
+                DesktopRequest::RemoteViewStart { provider, .. } => {
+                    assert_eq!(provider, Some(expected))
+                }
+                other => panic!("expected RemoteViewStart, got {other:?}"),
+            }
+        }
+    }
+
+    /// The CLI hint names the *session-scoped* verb. `ah desktop remote-view`
+    /// is the retired global surface; printing that spelling would be telling a
+    /// caller to run a command that does not exist and must never exist again.
+    #[test]
+    fn the_remote_view_cli_equivalents_are_session_scoped() {
+        let start = DesktopRequest::RemoteViewStart {
+            session: "d-1".into(),
+            provider: Some(crate::remote_view::RemoteViewProvider::Wayvnc),
+            server_endpoint: "127.0.0.1:5900".into(),
+            access_token: Some("hunter2".into()),
+            web_client_url: None,
+        }
+        .cli_equivalent();
+        assert!(
+            start.contains("ah desktop session remote-view start"),
+            "{start}"
+        );
+        assert!(start.contains("--session d-1"), "{start}");
+        assert!(start.contains("--provider wayvnc"), "{start}");
+        assert!(
+            !start.contains("hunter2"),
+            "the access token must not be echoed into a command line: {start}"
+        );
+
+        for (req, verb) in [
+            (
+                DesktopRequest::RemoteViewStop {
+                    session: "d-2".into(),
+                },
+                "stop",
+            ),
+            (
+                DesktopRequest::RemoteViewStatus {
+                    session: "d-2".into(),
+                },
+                "status",
+            ),
+        ] {
+            let cli = req.cli_equivalent();
+            assert_eq!(
+                cli,
+                format!("ah desktop session remote-view {verb} --session d-2 --json")
+            );
+        }
     }
 
     #[test]
