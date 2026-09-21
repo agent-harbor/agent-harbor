@@ -1,0 +1,679 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah desktop session remote-view {start,stop,status}` — the **session-scoped**
+//! remote-view surface.
+//!
+//! # Why this shape, and why not the old one
+//!
+//! An earlier `ah desktop remote-view-start/-stop/-status` existed and was
+//! deliberately deleted by commit `d8f2a5e82` under
+//! `specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current Bugs"
+//! #2/#3: it was a *globally reachable ad-hoc* remote-view session backed by a
+//! single global state file, so two callers raced over one surface and any
+//! caller could stop a surface without naming whose it was.
+//! `crates/ah-cli/tests/login_request_m6.rs::verify_no_global_remote_view_state_remains`
+//! is the standing guard against that shape returning.
+//!
+//! This surface does not reintroduce it. It is the *session-scoped* analogue of
+//! the request-id-keyed login surface:
+//!
+//! | | login surface | this surface |
+//! |---|---|---|
+//! | key | `LoginRequest.id` | `DesktopSession.sessionId` (M1.a1) |
+//! | registry | `login-surface-<request_id>.json` | `remote-view-<session_id>.json` |
+//! | lifetime | the request (terminal transition tears down) | the session (`stop`, or any session teardown — see below) |
+//! | reachability | `/novnc/{request_id}/…`, owner-checked | `--session <id>`, resolved against the desktop session registry |
+//!
+//! Every verb names its session. There is no ambient "the" remote-view session
+//! to start, inspect or stop, no global state file, and no clock-based expiry.
+//! Two concurrent desktop sessions own two independent surfaces, and a stop on
+//! one signals only that one's host PIDs — asserted in this module's tests.
+//!
+//! # Lifetime
+//!
+//! The host is spawned detached (`setsid`) so it outlives the `ah` process that
+//! started it, and its PIDs are persisted into the session's registry entry.
+//! `stop` is therefore able to terminate a host it did not spawn, which is the
+//! cross-process case the whole registry exists for.
+//!
+//! The surface's lifetime is bounded by its session, never by a timer. Being
+//! detached, the host is in its own process group and no ambient sweep reaches
+//! it, so *every* path that ends a desktop session calls
+//! [`session::teardown_session_remote_view`](super::session::teardown_session_remote_view)
+//! explicitly:
+//!
+//! - `ah desktop session remote-view stop --session <id>` — the explicit verb;
+//! - `ah desktop session kill` — `session::kill_one`, before it signals the
+//!   session host;
+//! - the lifecycle host's own exit — SIGTERM, the idle reaper, and an
+//!   externally removed registry entry all fall through the same cleanup;
+//! - `DesktopSessionLifecycle::drop` (Linux), via `session::unregister_session`.
+//!
+//! Those cover every *orderly* end of a session. A session host that is
+//! `SIGKILL`ed runs none of them, so [`reap_orphaned_surfaces`] is the
+//! backstop: it tears down any surface whose owning session the desktop
+//! registry no longer knows, and it runs on `ah desktop session list` and
+//! `ah desktop session kill`. The one thing a surface never outlives is its
+//! session.
+
+#![allow(clippy::disallowed_methods)] // CLI commands intentionally print user-facing output.
+
+use ah_automation_sessions::{EntityKind, Registry};
+use ah_domain_types::remote_view::{
+    RemoteViewConfig, RemoteViewOperations, RemoteViewProvider, RemoteViewStatus,
+};
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+
+use super::remote_view_registry::{self, SessionSurfaceEntry};
+
+/// The remote-view provider selected on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SurfaceProvider {
+    /// Upstream RustDesk — the baseline cross-platform intervention path.
+    Rustdesk,
+    /// wayvnc — the Linux-only wlroots/VNC diagnostic fallback.
+    Wayvnc,
+}
+
+impl From<SurfaceProvider> for RemoteViewProvider {
+    fn from(value: SurfaceProvider) -> Self {
+        match value {
+            SurfaceProvider::Rustdesk => RemoteViewProvider::Rustdesk,
+            SurfaceProvider::Wayvnc => RemoteViewProvider::Wayvnc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RemoteViewArgs {
+    #[command(subcommand)]
+    pub command: RemoteViewCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum RemoteViewCommands {
+    /// Start a remote-view host for one desktop session
+    Start(SurfaceStartArgs),
+    /// Stop the remote-view host owned by one desktop session
+    Stop(SurfaceStopArgs),
+    /// Report the remote-view surface owned by one desktop session
+    Status(SurfaceStatusArgs),
+}
+
+impl RemoteViewArgs {
+    pub fn run(self) -> Result<()> {
+        match self.command {
+            RemoteViewCommands::Start(args) => args.run(),
+            RemoteViewCommands::Stop(args) => args.run(),
+            RemoteViewCommands::Status(args) => args.run(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SurfaceStartArgs {
+    /// Desktop session id or name that will own the surface. Defaults to
+    /// `AH_DESKTOP_SESSION`.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Remote-view provider to launch
+    #[arg(long, value_enum, default_value = "rustdesk")]
+    pub provider: SurfaceProvider,
+
+    /// Self-hosted relay/signalling endpoint (RustDesk hbbs/hbbr), or the
+    /// `host:port` wayvnc binds to
+    #[arg(long)]
+    pub server_endpoint: String,
+
+    /// Access password/token for the host. Defaults to none.
+    #[arg(long)]
+    pub access_token: Option<String>,
+
+    /// Browser client URL to record on the surface entry
+    #[arg(long)]
+    pub web_client_url: Option<String>,
+
+    /// Emit JSON instead of a human-readable line
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SurfaceStopArgs {
+    /// Desktop session id or name whose surface is stopped. Defaults to
+    /// `AH_DESKTOP_SESSION`.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Emit JSON instead of a human-readable line
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SurfaceStatusArgs {
+    /// Desktop session id or name to report. Defaults to `AH_DESKTOP_SESSION`.
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Emit JSON instead of a human-readable line
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl SurfaceStartArgs {
+    pub fn run(self) -> Result<()> {
+        let session_id = resolve_session_key(self.session.as_deref())?;
+        let config = RemoteViewConfig {
+            provider: self.provider.into(),
+            server_endpoint: self.server_endpoint,
+            host_id: host_id_for_session(&session_id),
+            access_token: self.access_token,
+            web_client_url: self.web_client_url,
+        };
+        let entry = start_surface(&session_id, &config)?;
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&entry)?);
+        } else {
+            println!(
+                "Remote view started for desktop session {} ({:?}); host PIDs {:?}",
+                entry.session_id, entry.provider, entry.pids
+            );
+        }
+        Ok(())
+    }
+}
+
+impl SurfaceStopArgs {
+    pub fn run(self) -> Result<()> {
+        let session_id = resolve_session_key(self.session.as_deref())?;
+        let stopped = stop_surface(&session_id)?;
+        if self.json {
+            println!(
+                "{}",
+                serde_json::json!({ "sessionId": session_id, "stopped": stopped })
+            );
+        } else if stopped {
+            println!("Remote view stopped for desktop session {session_id}");
+        } else {
+            println!("No remote view is registered for desktop session {session_id}");
+        }
+        Ok(())
+    }
+}
+
+impl SurfaceStatusArgs {
+    pub fn run(self) -> Result<()> {
+        let session_id = resolve_session_key(self.session.as_deref())?;
+        let entry = surface_state(&session_id)?;
+        if self.json {
+            let value = match &entry {
+                Some(entry) => serde_json::to_value(entry)?,
+                None => serde_json::json!({ "sessionId": session_id, "state": "disconnected" }),
+            };
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            match &entry {
+                Some(entry) => println!(
+                    "Desktop session {}: {:?} remote view, state {:?}, host PIDs {:?}, live {}",
+                    entry.session_id,
+                    entry.provider,
+                    entry.status.state,
+                    entry.pids,
+                    entry.is_live()
+                ),
+                None => println!("Desktop session {session_id}: no remote view"),
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core — the session-scoped surface lifecycle, independent of clap.
+// ---------------------------------------------------------------------------
+
+/// The RustDesk/wayvnc host identity derived from a desktop session id. The
+/// providers use it to give each session its own state (RustDesk's config
+/// directory, wayvnc's control socket), so two sessions never collide.
+pub(crate) fn host_id_for_session(session_id: &str) -> String {
+    format!("ah-desktop-{session_id}")
+}
+
+/// Resolve which desktop session a verb is scoped to.
+///
+/// `--session` wins, then `AH_DESKTOP_SESSION`. The value is resolved through
+/// the desktop session registry so a *name* becomes the canonical
+/// `sessionId` — the registry key must be the session id, never a nickname
+/// that could alias two different surfaces. Refuses to fall back to "the"
+/// session: an unnamed surface is exactly what the global shape was.
+pub(crate) fn resolve_session_key(explicit: Option<&str>) -> Result<String> {
+    let env_var = EntityKind::Desktop.env_var();
+    let requested = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(value) => value.to_string(),
+        None => match std::env::var(env_var).ok().map(|v| v.trim().to_string()) {
+            Some(value) if !value.is_empty() => value,
+            _ => bail!(
+                "no desktop session named: pass --session <id> or set {env_var}. \
+                 The remote-view surface is scoped to a session and is never global."
+            ),
+        },
+    };
+
+    let registry = Registry::open(EntityKind::Desktop)
+        .context("failed to open the desktop session registry")?;
+    match registry
+        .get(&requested)
+        .context("failed to read the desktop session registry")?
+    {
+        Some(entity) => Ok(entity.id),
+        None => bail!("desktop session not found: {requested}"),
+    }
+}
+
+/// Start a remote-view host owned by `session_id` and register its surface.
+pub(crate) fn start_surface(
+    session_id: &str,
+    config: &RemoteViewConfig,
+) -> Result<SessionSurfaceEntry> {
+    if let Some(existing) = remote_view_registry::load(session_id)? {
+        if existing.is_live() {
+            bail!(
+                "desktop session {session_id} already has a live remote view (host PIDs {:?}); \
+                 stop it first",
+                existing.pids
+            );
+        }
+        // A stale entry from a host that died: clear it rather than refusing
+        // forever. Only this session's entry is touched.
+        remote_view_registry::teardown(session_id)?;
+    }
+
+    let mut provider = build_provider(config.provider.clone());
+    let status: RemoteViewStatus = provider
+        .start(config)
+        .map_err(|error| anyhow::anyhow!("failed to start the remote-view host: {error}"))?;
+    let pids = provider.pids();
+    if pids.is_empty() {
+        // The provider reported success without any host process. Nothing a
+        // viewer could connect to, and nothing a later `stop` could terminate.
+        let _ = provider.stop();
+        bail!("the remote-view provider reported no host process; refusing to register a surface");
+    }
+
+    let entry = SessionSurfaceEntry {
+        session_id: session_id.to_string(),
+        provider: config.provider.clone(),
+        config: config.clone(),
+        status,
+        pids,
+    };
+    remote_view_registry::register(&entry)?;
+
+    // The provider handle is dropped here, and that is deliberately harmless:
+    // `std::process::Child`'s `Drop` neither kills nor waits, so the detached
+    // host keeps running and the registry entry written above becomes the only
+    // thing that owns it. (This used to be a `std::mem::forget`, which implied
+    // `Drop` would otherwise have killed the host — it would not, so the
+    // `forget` bought nothing and leaked the handle.)
+    drop(provider);
+    Ok(entry)
+}
+
+/// Stop the remote-view host owned by `session_id`. Returns whether a surface
+/// was registered. Signals only this session's PIDs.
+pub(crate) fn stop_surface(session_id: &str) -> Result<bool> {
+    remote_view_registry::teardown(session_id)
+}
+
+/// The surface registered for `session_id`, if any.
+pub(crate) fn surface_state(session_id: &str) -> Result<Option<SessionSurfaceEntry>> {
+    remote_view_registry::load(session_id)
+}
+
+/// Tear down every registered surface whose owning desktop session is gone,
+/// returning how many were reaped.
+///
+/// This is the backstop for the one case the wired teardown paths (see this
+/// module's "Lifetime" section) cannot cover: a session host that is
+/// `SIGKILL`ed, or a machine that loses power, runs no cleanup at all, and the
+/// remote-view host is `setsid()`-detached precisely so that it survives its
+/// spawner. Without this sweep that host would keep serving with nothing able
+/// to reach it — `stop` resolves `--session` through the desktop registry,
+/// which no longer has the id.
+///
+/// The orphan condition is exact rather than heuristic: the desktop registry
+/// garbage-collects an entity whose recorded `(pid, pid_start_time)` no longer
+/// resolves, so "the registry has no such id" means the session is over. A
+/// registry that cannot be read is never treated as an orphan — on doubt,
+/// nothing is killed.
+pub(crate) fn reap_orphaned_surfaces() -> Result<usize> {
+    let registry = Registry::open(EntityKind::Desktop)
+        .context("failed to open the desktop session registry")?;
+    let mut reaped = 0usize;
+    for entry in remote_view_registry::list() {
+        match registry.get(&entry.session_id) {
+            // Still owned by a live session, or the registry could not be read
+            // — either way, leave it alone.
+            Ok(Some(_)) | Err(_) => continue,
+            Ok(None) => {}
+        }
+        if remote_view_registry::teardown(&entry.session_id)? {
+            reaped += 1;
+        }
+    }
+    Ok(reaped)
+}
+
+fn build_provider(provider: RemoteViewProvider) -> Box<dyn RemoteViewOperations> {
+    match provider {
+        RemoteViewProvider::Rustdesk => Box::new(super::rustdesk_provider::RustdeskProvider::new()),
+        RemoteViewProvider::Wayvnc => Box::new(super::wayvnc_provider::WayvncProvider::new()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_identity_is_derived_from_the_session_id() {
+        assert_eq!(host_id_for_session("d-abc"), "ah-desktop-d-abc");
+        assert_ne!(host_id_for_session("d-a"), host_id_for_session("d-b"));
+    }
+
+    /// Session-scoping, end to end: two desktop sessions each start a *real*
+    /// host process through the session-scoped surface, neither sees the
+    /// other's, and stopping one leaves the other's host running.
+    ///
+    /// This is the property the retired global surface could not have: there
+    /// was one state file and one host, so "stop" was unscoped by construction.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn two_sessions_own_independent_surfaces_and_stops_do_not_cross() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, write_fake_host,
+        };
+
+        let _guard = RegistryDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        let config_for = |session: &str| RemoteViewConfig {
+            provider: RemoteViewProvider::Rustdesk,
+            server_endpoint: "relay.example.com:21116".to_string(),
+            host_id: host_id_for_session(session),
+            access_token: None,
+            web_client_url: None,
+        };
+
+        let a = start_surface("session-a", &config_for("session-a")).unwrap();
+        let b = start_surface("session-b", &config_for("session-b")).unwrap();
+
+        let pid_a = *a.pids.first().expect("session-a host PID");
+        let pid_b = *b.pids.first().expect("session-b host PID");
+        assert_ne!(pid_a, pid_b, "both sessions shared one host process");
+        assert!(pid_a > 1 && pid_b > 1, "sentinel PIDs: {pid_a} / {pid_b}");
+        assert_eq!(child_state(pid_a), ChildState::Running);
+        assert_eq!(child_state(pid_b), ChildState::Running);
+
+        // Neither session's status reports the other's surface.
+        assert_eq!(
+            surface_state("session-a").unwrap().unwrap().pids,
+            vec![pid_a]
+        );
+        assert_eq!(
+            surface_state("session-b").unwrap().unwrap().pids,
+            vec![pid_b]
+        );
+
+        // Stopping A must terminate only A's host.
+        assert!(stop_surface("session-a").unwrap());
+
+        assert_eq!(
+            child_state(pid_a),
+            ChildState::Exited,
+            "session-a's host survived its own stop"
+        );
+        assert_eq!(
+            child_state(pid_b),
+            ChildState::Running,
+            "stopping session-a killed session-b's host: the surface is not session-scoped"
+        );
+        assert!(surface_state("session-a").unwrap().is_none());
+        assert_eq!(
+            surface_state("session-b").unwrap().unwrap().pids,
+            vec![pid_b],
+            "session-b lost its surface entry when session-a stopped"
+        );
+
+        // And B can still be stopped independently afterwards.
+        assert!(stop_surface("session-b").unwrap());
+        assert_eq!(child_state(pid_b), ChildState::Exited);
+        assert!(surface_state("session-b").unwrap().is_none());
+    }
+
+    /// Liveness of a process this test process spawned.
+    ///
+    /// `kill(pid, 0)` is not usable here: the hosts are our own children, and a
+    /// terminated-but-unreaped child is a zombie that `kill(pid, 0)` still
+    /// reports as alive. `waitpid(WNOHANG)` distinguishes the two and reaps.
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq)]
+    enum ChildState {
+        Running,
+        Exited,
+    }
+
+    #[cfg(unix)]
+    fn child_state(pid: u32) -> ChildState {
+        // Give a just-signalled child a moment to be reaped.
+        for _ in 0..100 {
+            let mut status: libc::c_int = 0;
+            // SAFETY: waitpid on a PID this process spawned; WNOHANG never blocks.
+            let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+            if reaped == pid as libc::pid_t {
+                return ChildState::Exited;
+            }
+            if reaped < 0 {
+                // Already reaped elsewhere (ECHILD) — it is gone either way.
+                return ChildState::Exited;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        ChildState::Running
+    }
+
+    /// A surface must never be registered for a provider that launched nothing.
+    /// This is the guard that makes "report a PID" load-bearing: the old
+    /// state-tracking stub reported `Some(0)` with no process, and that shape
+    /// can no longer produce a registered surface.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn a_provider_that_launches_nothing_registers_no_surface() {
+        use super::super::remote_view_registry::tests::{RegistryDirGuard, RustdeskBinGuard};
+
+        let _guard = RegistryDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&dir.path().join("not-installed"));
+
+        let result = start_surface(
+            "session-nohost",
+            &RemoteViewConfig {
+                provider: RemoteViewProvider::Rustdesk,
+                server_endpoint: "relay.example.com:21116".to_string(),
+                host_id: host_id_for_session("session-nohost"),
+                access_token: None,
+                web_client_url: None,
+            },
+        );
+
+        assert!(
+            result.is_err(),
+            "a failed launch must not register a surface"
+        );
+        assert!(
+            surface_state("session-nohost").unwrap().is_none(),
+            "a failed launch left a surface entry behind"
+        );
+    }
+
+    /// Every verb must name its session. With neither `--session` nor the env
+    /// var, there is no "the" surface to fall back to.
+    #[test]
+    #[serial_test::serial(desktop_session_env)]
+    fn an_unnamed_session_is_refused() {
+        let env_var = EntityKind::Desktop.env_var();
+        let previous = std::env::var_os(env_var);
+        unsafe { std::env::remove_var(env_var) };
+
+        let err = resolve_session_key(None).expect_err("an unnamed surface must be refused");
+
+        unsafe {
+            if let Some(value) = previous {
+                std::env::set_var(env_var, value);
+            }
+        }
+        assert!(err.to_string().contains("--session"), "{err}");
+    }
+
+    /// The registry key is the canonical `sessionId`, even when the caller
+    /// names the session by its nickname — two nicknames must not be able to
+    /// alias two surfaces onto one key or one surface onto two.
+    #[test]
+    #[serial_test::serial(desktop_session_env)]
+    fn a_session_name_resolves_to_its_session_id() {
+        use ah_automation_sessions::{NewEntity, read_process_info};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let previous_dir = std::env::var_os("AH_AUTOMATION_SESSIONS_DIR");
+        unsafe { std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", dir.path()) };
+
+        let self_pid = std::process::id();
+        let start_time = read_process_info(self_pid)
+            .ok()
+            .flatten()
+            .map(|info| info.start_time)
+            .expect("own process info");
+        let registry = Registry::open(EntityKind::Desktop).unwrap();
+        registry
+            .register(NewEntity {
+                id: "d-canonical-id".to_string(),
+                name: Some("my-desk".to_string()),
+                profile: "local".to_string(),
+                pid: self_pid,
+                pid_start_time: start_time,
+                owner_pid: self_pid,
+                owner_pid_start_time: start_time,
+                rpc_endpoint: None,
+                idle_timeout: Duration::from_secs(600),
+            })
+            .unwrap();
+
+        let by_name = resolve_session_key(Some("my-desk"));
+        let by_id = resolve_session_key(Some("d-canonical-id"));
+        let unknown = resolve_session_key(Some("d-does-not-exist"));
+
+        unsafe {
+            match previous_dir {
+                Some(value) => std::env::set_var("AH_AUTOMATION_SESSIONS_DIR", value),
+                None => std::env::remove_var("AH_AUTOMATION_SESSIONS_DIR"),
+            }
+        }
+
+        assert_eq!(by_name.unwrap(), "d-canonical-id");
+        assert_eq!(by_id.unwrap(), "d-canonical-id");
+        assert!(unknown.is_err(), "an unknown session must be refused");
+    }
+
+    /// The backstop for the one teardown path that cannot be wired: a session
+    /// host killed outright runs no cleanup, and its host is detached, so only
+    /// this sweep can reach it. A *live* session's surface must survive the
+    /// same sweep untouched — a reaper that cannot tell the two apart would
+    /// kill the surface an operator is using.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn an_orphaned_surface_is_reaped_and_a_live_session_keeps_its_own() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
+        };
+        use ah_automation_sessions::{NewEntity, read_process_info};
+        use std::time::Duration;
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        // One session that genuinely exists (this test process stands in for
+        // its host), and one id the desktop registry has never heard of —
+        // which is exactly what a SIGKILLed host leaves behind, because the
+        // registry garbage-collects a registration whose PID no longer
+        // resolves.
+        let self_pid = std::process::id();
+        let start_time = read_process_info(self_pid)
+            .ok()
+            .flatten()
+            .map(|info| info.start_time)
+            .expect("own process info");
+        Registry::open(EntityKind::Desktop)
+            .unwrap()
+            .register(NewEntity {
+                id: "d-live".to_string(),
+                name: None,
+                profile: "local".to_string(),
+                pid: self_pid,
+                pid_start_time: start_time,
+                owner_pid: self_pid,
+                owner_pid_start_time: start_time,
+                rpc_endpoint: None,
+                idle_timeout: Duration::from_secs(600),
+            })
+            .unwrap();
+
+        let config_for = |session: &str| RemoteViewConfig {
+            provider: RemoteViewProvider::Rustdesk,
+            server_endpoint: "relay.example.com:21116".to_string(),
+            host_id: host_id_for_session(session),
+            access_token: None,
+            web_client_url: None,
+        };
+        let live = start_surface("d-live", &config_for("d-live")).unwrap();
+        let orphan = start_surface("d-orphan", &config_for("d-orphan")).unwrap();
+        let live_pid = *live.pids.first().expect("live host PID");
+        let orphan_pid = *orphan.pids.first().expect("orphan host PID");
+
+        let reaped = reap_orphaned_surfaces().expect("sweep");
+
+        assert_eq!(reaped, 1, "exactly the orphan must be reaped");
+        assert!(
+            surface_state("d-orphan").unwrap().is_none(),
+            "the orphaned surface entry survived the sweep"
+        );
+        assert!(
+            child_exited(orphan_pid),
+            "the orphaned host {orphan_pid} is still running: it is unreachable \
+             through the CLI, so nothing else will ever stop it"
+        );
+        assert_eq!(
+            surface_state("d-live").unwrap().unwrap().pids,
+            vec![live_pid],
+            "the live session lost its surface to the sweep"
+        );
+
+        // Cleanup: the live host is deliberately still running.
+        assert!(stop_surface("d-live").unwrap());
+        assert!(child_exited(live_pid), "leaked host {live_pid}");
+    }
+}

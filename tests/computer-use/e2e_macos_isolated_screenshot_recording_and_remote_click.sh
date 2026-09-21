@@ -18,10 +18,22 @@
 #
 #   * The RustDesk half is **blocked**, not failing, and for reasons that are
 #     asserted rather than asserted-to-have-been-asserted. M3.c established
-#     three of them; this file re-asserts them and adds a fourth that M3.c did
-#     not name: there is no `ah desktop remote-view` command at all, so the
-#     provider-neutral contract has no public entry point a web client could be
+#     three of them; this file re-asserts them and added a fourth that M3.c did
+#     not name: there was no `ah desktop remote-view` command at all, so the
+#     provider-neutral contract had no public entry point a web client could be
 #     pointed at even if a Darwin RustDesk existed.
+#
+#     Two of those four have since been closed, and both are re-asserted below
+#     in the *positive* direction so they cannot silently regress: the provider
+#     now manages a real host process (clause 3), and a **session-scoped**
+#     remote-view verb reaches it (clause 4) — `ah desktop session remote-view
+#     start|stop|status`, keyed by the desktop `sessionId`. It is deliberately
+#     not the retired global `ah desktop remote-view`, which
+#     `specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current Bugs"
+#     #2/#3 removed and `crates/ah-cli/tests/login_request_m6.rs` forbids from
+#     coming back. What still blocks the roundtrip is the packaging pair alone:
+#     nixpkgs marks `rustdesk` bad on both Darwin arches, so no binary and no
+#     app bundle exist to connect to.
 #
 # "Valid", not "present"
 # ----------------------
@@ -58,7 +70,6 @@ capture_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/capture.rs"
 macos_capture_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/macos_capture.rs"
 isolated_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs"
 manifest_src="$repo_root/crates/ah-domain-types/src/desktop_artifacts.rs"
-desktop_mod_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/mod.rs"
 provider_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/rustdesk_provider.rs"
 
 echo "=== M3.d: macOS isolated screenshot/recording, and the RustDesk blocker ==="
@@ -266,38 +277,112 @@ else
     "no badPlatforms note in ${package_set#"$repo_root"/}"
 fi
 
-# --- 11. The provider is still a stub ----------------------------------------
+# --- 11. The provider manages a real host process (clause closed) ------------
+#
+# This used to assert the provider was a stub. It is not one any more, so the
+# assertion is inverted: the provider must spawn a real child, gate the start on
+# that child surviving a settle window, and terminate *and reap* it on stop. The
+# stub's placeholder (`host_pid = Some(0)` with nothing launched) is the exact
+# shape that must not return — it made "start succeeded" indistinguishable from
+# "a viewer can connect".
 
-if [[ -f "$provider_src" ]] &&
-  grep -qi 'stub' "$provider_src" &&
-  grep -q 'Placeholder PID' "$provider_src"; then
-  ok "the RustDesk remote-view provider is still a state-tracking stub" \
-    "no host process is launched, on any platform"
+provider_real=0
+provider_why=""
+if [[ ! -f "$provider_src" ]]; then
+  provider_why="missing ${provider_src#"$repo_root"/}"
+elif grep -q 'host_pid = Some(0)' "$provider_src"; then
+  provider_why="the placeholder PID is back — Connected without a host process"
+elif ! grep -q 'cmd.spawn()' "$provider_src"; then
+  provider_why="no process spawn — the provider is state-tracking again"
+elif ! grep -q 'fn terminate_child' "$provider_src"; then
+  provider_why="no terminate/reap path — a stopped host would linger"
 else
-  ko "the RustDesk remote-view provider is still a state-tracking stub" \
-    "${provider_src#"$repo_root"/} appears to manage a real process now — re-measure the roundtrip"
+  provider_real=1
+fi
+if ((provider_real)); then
+  ok "the RustDesk remote-view provider manages a real host process" \
+    "spawns a child, gates the start on it surviving, reaps it on stop"
+else
+  ko "the RustDesk remote-view provider manages a real host process" \
+    "$provider_why — re-measure the roundtrip"
 fi
 
-# --- 12. There is no public remote-view entry point at all -------------------
+# --- 12. The remote-view entry point exists and is session-scoped ------------
 #
 # The clause M3.c did not name, and the one that matters most to *this*
-# milestone's wording ("connect through the RustDesk web client"). Even granted
-# a Darwin rustdesk and a real provider, nothing on the CLI or MCP surface
-# starts a remote view: `RustdeskProvider` is reachable only from Rust, and the
-# `ah desktop remote-view` this repository's own comments refer to has never
-# been wired to a subcommand.
+# milestone's wording ("connect through the RustDesk web client"). It is closed:
+# `ah desktop session remote-view start|stop|status` reaches the provider,
+# keyed by the desktop `sessionId`. Both halves matter and both are asserted —
+# the verb is wired under `ah desktop session`, *and* every verb it offers takes
+# an owner key, which is what keeps this from being a back-door reintroduction
+# of the shape `login_request_m6.rs` forbids.
+#
+# The second half is asserted as a **property, not a name**. What
+# `specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current Bugs"
+# #2/#3 require is that no invocation can reach a surface without saying whose
+# it is; banning the retired struct spellings here would only forbid one way of
+# violating that, and `crates/ah-cli/tests/login_request_m6.rs` already forbids
+# those identifiers tree-wide, so nothing is lost by not re-grepping them.
 
-# `grep -c` prints 0 and exits 1 when there is no match, so the `|| true` is
-# only there to stop the non-zero status from being read as an error.
-remote_view_cmd="$(grep -c 'RemoteView(' "$desktop_mod_src" 2>/dev/null || true)"
-remote_view_ref="$(grep -rl 'rustdesk_provider' "$repo_root/crates/ah-cli/src" 2>/dev/null |
-  grep -v 'mod.rs$' || true)"
-if [[ "$remote_view_cmd" == "0" && -z "$remote_view_ref" ]]; then
-  ok "there is no \`ah desktop remote-view\` entry point at all" \
-    "RustdeskProvider is declared as a module and called from nowhere"
+verb_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs"
+session_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/session.rs"
+registry_src="$repo_root/crates/ah-cli/src/use_cmd/desktop/remote_view_registry.rs"
+verb_ok=0
+verb_why=""
+# `grep -rl` exits non-zero with no match, so `|| true` keeps that from reading
+# as an error; an empty result is the thing being tested.
+provider_callers="$(grep -rl 'rustdesk_provider' "$repo_root/crates/ah-cli/src" 2>/dev/null |
+  grep -v '/mod\.rs$' || true)"
+
+# Read the args struct named by each `RemoteViewCommands` variant, then require
+# each of those structs to declare the `--session` field. Finding no verbs at
+# all is a failure rather than a vacuous pass, which is why the count is
+# checked before the emptiness of `unowned_verbs` is.
+verb_structs="$(awk '
+  /enum RemoteViewCommands/ { inside = 1; next }
+  inside && /^}/            { inside = 0 }
+  inside && match($0, /\([A-Za-z_][A-Za-z0-9_]*\)/) {
+    print substr($0, RSTART + 1, RLENGTH - 2)
+  }
+' "$verb_src" 2>/dev/null)"
+verb_scan_status=$?
+verb_count=0
+unowned_verbs=""
+if ((verb_scan_status == 0)) && [[ -n "$verb_structs" ]]; then
+  while read -r verb_struct; do
+    [[ -z "$verb_struct" ]] && continue
+    verb_count=$((verb_count + 1))
+    if ! awk -v want="$verb_struct" '
+      index($0, "pub struct " want " {") == 1 { inside = 1; next }
+      inside && index($0, "}") == 1 { inside = 0 }
+      inside && $1 == "pub" && $2 == "session:" { found = 1 }
+      END { if (found) exit 0; exit 1 }
+    ' "$verb_src"; then
+      unowned_verbs="${unowned_verbs:+$unowned_verbs, }$verb_struct"
+    fi
+  done <<<"$verb_structs"
+fi
+
+if [[ ! -f "$verb_src" ]]; then
+  verb_why="missing ${verb_src#"$repo_root"/} — no public remote-view entry point"
+elif ! grep -q 'RemoteView(super::session_remote_view::RemoteViewArgs)' "$session_src"; then
+  verb_why="the verb is not wired under \`ah desktop session\`, so it is not session-scoped"
+elif [[ ! -f "$registry_src" ]]; then
+  verb_why="missing the sessionId-keyed surface registry"
+elif ((verb_count < 3)); then
+  verb_why="only $verb_count remote-view verb(s) could be read out of ${verb_src#"$repo_root"/} (expected start/stop/status) — the owner-key check would pass vacuously"
+elif [[ -n "$unowned_verbs" ]]; then
+  verb_why="remote-view verb(s) reachable without naming a session: $unowned_verbs — an unowned surface is the retired global shape"
+elif [[ -z "$provider_callers" ]]; then
+  verb_why="RustdeskProvider is still reachable from nothing but its module declaration"
 else
-  ko "there is no \`ah desktop remote-view\` entry point at all" \
-    "subcommand arms: $remote_view_cmd; callers:${remote_view_ref:-none} — re-measure the roundtrip"
+  verb_ok=1
+fi
+if ((verb_ok)); then
+  ok "a session-scoped remote-view entry point reaches the provider" \
+    "$verb_count verbs, each taking --session; keyed by sessionId"
+else
+  ko "a session-scoped remote-view entry point reaches the provider" "$verb_why"
 fi
 
 # ---------------------------------------------------------------------------
@@ -641,6 +726,6 @@ fi
 # Everything this skip claims was asserted above, so the day any clause stops
 # holding this suite fails rather than staying blocked by inertia.
 skipped "the RustDesk click roundtrip itself" \
-  "no Darwin rustdesk (nixpkgs badPlatforms, rustdesk 1.4.6), the remote-view provider is a stub, and no \`ah desktop remote-view\` command exists"
+  "no Darwin rustdesk (nixpkgs badPlatforms, rustdesk 1.4.6) and no app bundle in the image; the provider and the session-scoped verb are no longer blockers"
 
 results

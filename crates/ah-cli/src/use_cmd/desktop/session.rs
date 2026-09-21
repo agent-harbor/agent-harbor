@@ -55,6 +55,9 @@ pub enum SessionCommands {
     Show(SessionShowArgs),
     /// Restart the session's Appium server, preserving the session identity
     RestartAppium(RestartAppiumArgs),
+    /// Start, stop or report this session's remote-view surface. Scoped to the
+    /// session id — see `session_remote_view` for why it is not global.
+    RemoteView(super::session_remote_view::RemoteViewArgs),
 }
 
 impl SessionArgs {
@@ -69,6 +72,7 @@ impl SessionArgs {
             SessionCommands::Bind(args) => args.run().await,
             SessionCommands::Show(args) => args.run().await,
             SessionCommands::RestartAppium(args) => args.run().await,
+            SessionCommands::RemoteView(args) => args.run(),
         }
     }
 }
@@ -398,6 +402,11 @@ impl NewSessionArgs {
 
 impl ListSessionsArgs {
     fn run(self) -> Result<()> {
+        // A session that died without running any of its teardown paths (a
+        // SIGKILLed host, a crashed machine) leaves its detached remote-view
+        // host running. Sweep those before listing: this is the reachable
+        // backstop described on `reap_orphaned_surfaces`.
+        let _ = super::session_remote_view::reap_orphaned_surfaces();
         let registry = Registry::open(EntityKind::Desktop)?;
         let mut entities = registry.list()?;
         entities.sort_by(|a, b| a.id.cmp(&b.id));
@@ -503,6 +512,11 @@ impl KillSessionArgs {
         for target in targets {
             kill_one(&registry, &target)?;
         }
+        // Same backstop as `list`: a surface whose session died without
+        // running a teardown path is unreachable through `remote-view stop`
+        // (which resolves `--session` against the desktop registry), so the
+        // operator clearing out sessions is the natural moment to reap it.
+        let _ = super::session_remote_view::reap_orphaned_surfaces();
         Ok(())
     }
 }
@@ -867,6 +881,12 @@ impl InternalSessionHostArgs {
                 break;
             }
         }
+        // Every way out of the loop above ends this session — SIGTERM, the
+        // idle reaper, and an externally removed registry entry alike — so the
+        // session's remote-view surface ends here too. Like the macOS Appium
+        // server below, the host was detached on purpose and nothing reaps it
+        // implicitly.
+        teardown_session_remote_view(&self.id);
         #[cfg(target_os = "linux")]
         if let Some(child) = webdriver.as_mut() {
             terminate_managed_child(child, "AT-SPI WebDriver");
@@ -1119,6 +1139,8 @@ pub(crate) fn unregister_session(id: &str) {
     if let Ok(registry) = Registry::open(EntityKind::Desktop) {
         let _ = registry.remove(id);
     }
+    // The session is over, so its remote-view surface is too.
+    teardown_session_remote_view(id);
 }
 
 pub(crate) async fn resolve_or_create_target_session(
@@ -1581,6 +1603,34 @@ fn spawn_session_shell(entity: &Entity) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+/// Tear down the remote-view surface owned by a desktop session that is ending.
+///
+/// **Every path that ends a desktop session must call this.** The remote-view
+/// host is `setsid()`-detached on purpose — it has to outlive the `ah` process
+/// that started it so a later, different `ah` process can stop it — which also
+/// puts it in its own process group, where [`terminate_process`]'s group sweep
+/// cannot reach it. Nothing else in the tree would ever signal it.
+///
+/// Skipping it does not merely leak a process. `ah desktop session remote-view
+/// stop` resolves `--session` through the desktop session registry, so once the
+/// session entry is gone the surviving host is **unstoppable and uninspectable
+/// through the CLI** — with a real RustDesk that is a live remote-control
+/// surface still serving on the relay with its password. That is precisely the
+/// axis `specs/Interactive-Login-Requests.md` guarantees #1/#3 are about: a
+/// surface is torn down *through* its owner. The login side honours it in
+/// `login_session_cmd.rs` on the request's terminal transition; this is the
+/// desktop-session analogue.
+///
+/// Idempotent, and scoped: it signals only the named session's own host PIDs,
+/// so one session's teardown can never reach a sibling's host.
+pub(crate) fn teardown_session_remote_view(session_id: &str) {
+    if let Err(error) = super::remote_view_registry::teardown(session_id) {
+        eprintln!(
+            "Warning: failed to tear down the remote view for desktop session {session_id}: {error}"
+        );
+    }
+}
+
 fn kill_one(registry: &Registry, target: &str) -> Result<()> {
     let entity = match registry.get(target)? {
         Some(entity) => entity,
@@ -1590,6 +1640,9 @@ fn kill_one(registry: &Registry, target: &str) -> Result<()> {
         }
     };
     let _ = registry.remove(&entity.id)?;
+    // Before the host itself is signalled, and unconditionally: the surface's
+    // lifetime is the session's. See `teardown_session_remote_view`.
+    teardown_session_remote_view(&entity.id);
     terminate_process(entity.pid);
     Ok(())
 }
@@ -1836,6 +1889,158 @@ fn exit_session_not_found(target: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Killing a desktop session must take its remote-view surface with it.
+    ///
+    /// This asserts the wiring in [`kill_one`] against a **real** detached host
+    /// process rather than against registry bookkeeping, because bookkeeping is
+    /// not where the defect lived: the host is `setsid()`-detached into its own
+    /// process group, so [`terminate_process`]'s group sweep provably cannot
+    /// reach it and the explicit [`teardown_session_remote_view`] call is the
+    /// only thing that can. Remove that call and this test fails with the host
+    /// still running — which is the state that leaves a real RustDesk serving
+    /// on the relay with its password, while `remote-view stop --session <id>`
+    /// can no longer even resolve the id.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn killing_a_session_tears_down_its_remote_view_surface() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
+        };
+        use ah_domain_types::remote_view::{RemoteViewConfig, RemoteViewProvider};
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = write_fake_host(dir.path());
+
+        // The session host is spawned as a *grandchild* (`sh` backgrounds it
+        // and exits), so it is reparented away from this process and is not our
+        // zombie to reap — which is what lets `terminate_process`'s own
+        // liveness probes answer honestly and promptly.
+        let spawned = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{} >/dev/null 2>&1 & echo $!", fake.display()))
+            .output()
+            .expect("spawn the fake session host");
+        let session_host_pid: u32 = String::from_utf8_lossy(&spawned.stdout)
+            .trim()
+            .parse()
+            .expect("the fake session host PID");
+        let session_host_start = read_process_info(session_host_pid)
+            .ok()
+            .flatten()
+            .map(|info| info.start_time)
+            .expect("the fake session host process info");
+
+        let registry = Registry::open(EntityKind::Desktop).expect("open the desktop registry");
+        registry
+            .register(NewEntity {
+                id: "d-teardown".to_string(),
+                name: None,
+                profile: "local".to_string(),
+                pid: session_host_pid,
+                pid_start_time: session_host_start,
+                owner_pid: session_host_pid,
+                owner_pid_start_time: session_host_start,
+                rpc_endpoint: None,
+                idle_timeout: Duration::from_secs(600),
+            })
+            .expect("register the desktop session");
+
+        let surface = {
+            let _bin = RustdeskBinGuard::new(&fake);
+            super::super::session_remote_view::start_surface(
+                "d-teardown",
+                &RemoteViewConfig {
+                    provider: RemoteViewProvider::Rustdesk,
+                    server_endpoint: "relay.example.com:21116".to_string(),
+                    host_id: super::super::session_remote_view::host_id_for_session("d-teardown"),
+                    access_token: None,
+                    web_client_url: None,
+                },
+            )
+            .expect("start the session's remote-view surface")
+        };
+        let view_pid = *surface.pids.first().expect("remote-view host PID");
+        assert!(view_pid > 1, "sentinel remote-view PID {view_pid}");
+
+        kill_one(&registry, "d-teardown").expect("kill the desktop session");
+
+        // Make sure the fake session host never outlives the test, whatever the
+        // assertions below do.
+        unsafe {
+            libc::kill(session_host_pid as libc::pid_t, libc::SIGKILL);
+        }
+
+        // The process first: an entry that is merely unlinked while the host
+        // keeps serving is the worse half of the same defect.
+        let host_gone = child_exited(view_pid);
+        if !host_gone {
+            // Never leak a host out of a failing test.
+            unsafe {
+                libc::kill(view_pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        assert!(
+            host_gone,
+            "the remote-view host {view_pid} survived `ah desktop session kill`: \
+             the surface is not bounded by its session"
+        );
+        assert!(
+            super::super::remote_view_registry::load("d-teardown").unwrap().is_none(),
+            "killing the session left an orphaned remote-view registry entry"
+        );
+    }
+
+    /// The other in-process end of a session: `DesktopSessionLifecycle::drop`
+    /// unregisters through [`unregister_session`], and the surface must go with
+    /// it. Asserted against a real detached host for the same reason as above.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn unregistering_a_session_tears_down_its_remote_view_surface() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
+        };
+        use ah_domain_types::remote_view::{RemoteViewConfig, RemoteViewProvider};
+
+        let _surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        let surface = super::super::session_remote_view::start_surface(
+            "d-unregister",
+            &RemoteViewConfig {
+                provider: RemoteViewProvider::Rustdesk,
+                server_endpoint: "relay.example.com:21116".to_string(),
+                host_id: super::super::session_remote_view::host_id_for_session("d-unregister"),
+                access_token: None,
+                web_client_url: None,
+            },
+        )
+        .expect("start the session's remote-view surface");
+        let view_pid = *surface.pids.first().expect("remote-view host PID");
+
+        unregister_session("d-unregister");
+
+        let host_gone = child_exited(view_pid);
+        if !host_gone {
+            unsafe {
+                libc::kill(view_pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        assert!(
+            host_gone,
+            "the remote-view host {view_pid} outlived `unregister_session`"
+        );
+        assert!(
+            super::super::remote_view_registry::load("d-unregister").unwrap().is_none(),
+            "unregistering the session left an orphaned remote-view registry entry"
+        );
+    }
 
     /// Every backend tag `rpc_endpoint_for_backend` can write must round-trip
     /// back through `endpoint_from_entity`. A tag that is not stripped silently

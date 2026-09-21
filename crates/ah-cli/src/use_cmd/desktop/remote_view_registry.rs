@@ -1,0 +1,533 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session-id-keyed remote-view surface registry.
+//!
+//! This is the remote-view analogue of `login_surface_registry`, and it is
+//! deliberately the *same* shape: a registry keyed by the owning entity's id,
+//! with one file per key, a lifetime bounded by that entity, and no globally
+//! reachable "the" session.
+//!
+//! # Why it is keyed, and why not globally
+//!
+//! `specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current Bugs"
+//! #2/#3 retired the single global `ah-remote-view-state.json` and the ad-hoc,
+//! globally reachable remote-view session in favour of a surface that is
+//! *created, scoped, authorized and torn down through its owner*. For an
+//! interactive login, the owner is the `LoginRequest` and the key is the
+//! request id. For `ah desktop`, the owner is the desktop session from M1.a1's
+//! `DesktopSession` contract and the key is its **`sessionId`**.
+//!
+//! The guarantee being preserved is that there is never one ambient surface
+//! that any caller can start, inspect or stop without naming whose it is. Two
+//! concurrent desktop sessions own two independent entries; stopping one is
+//! defined to touch exactly one entry's processes. That property is asserted
+//! directly in this module's tests, and
+//! `crates/ah-cli/tests/login_request_m6.rs` independently forbids the removed
+//! global shape from returning.
+//!
+//! # On-disk shape
+//!
+//! One `remote-view-<session_id>.json` per session under
+//! [`registry_dir`]. Writes go through the same symlink-refusing,
+//! atomic-rename, `0600` discipline as the login surface registry, so a local
+//! attacker cannot redirect an entry to attacker-controlled JSON. The
+//! `session_id` is validated as a single path segment, so a caller-supplied id
+//! can never escape the registry directory.
+//!
+//! The entry type lives here rather than in `ah-domain-types` on purpose: the
+//! provider-neutral remote-view vocabulary
+//! (`RemoteViewConfig`/`RemoteViewStatus`/`RemoteViewProvider`) is already
+//! session-agnostic and is shared with other crates, and this registry is an
+//! `ah-cli`-local composition of it. Keying a surface by session required **no**
+//! change to that cross-platform contract.
+
+use ah_domain_types::remote_view::{RemoteViewConfig, RemoteViewProvider, RemoteViewStatus};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+
+/// Overrides the registry directory. Tests and concurrent CLI processes point
+/// this at a private directory.
+pub(crate) const REGISTRY_DIR_ENV: &str = "AH_DESKTOP_REMOTE_VIEW_REGISTRY_DIR";
+
+const ENTRY_PREFIX: &str = "remote-view-";
+const ENTRY_SUFFIX: &str = ".json";
+
+/// The persisted per-session remote-view surface entry.
+///
+/// One of these exists per desktop session with a running remote-view host. It
+/// is written when the surface starts and removed when it is torn down; there
+/// is no clock-based expiry, exactly as in the login-request surface registry.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSurfaceEntry {
+    /// The owning desktop session id — the registry key.
+    pub session_id: String,
+    /// Which provider implementation owns the host processes.
+    pub provider: RemoteViewProvider,
+    /// The provider config the host was started with.
+    pub config: RemoteViewConfig,
+    /// The last-known provider status.
+    pub status: RemoteViewStatus,
+    /// Detached host PIDs owned by this session's surface. These are signalled
+    /// on teardown — and only these, so one session's teardown can never reach
+    /// another session's host.
+    #[serde(default)]
+    pub pids: Vec<u32>,
+}
+
+impl SessionSurfaceEntry {
+    /// Whether any of this entry's host PIDs still refers to a live process.
+    /// An entry whose hosts are all gone is stale: the surface is not usable
+    /// even though the file survives.
+    pub fn is_live(&self) -> bool {
+        self.pids.iter().any(|&pid| super::rustdesk_provider::pid_alive(pid))
+    }
+}
+
+/// Directory holding the per-session surface entries.
+pub(crate) fn registry_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os(REGISTRY_DIR_ENV) {
+        return PathBuf::from(dir);
+    }
+    std::env::temp_dir().join("ah-desktop-remote-views")
+}
+
+/// The on-disk path for a session's surface entry. Rejects a `session_id`
+/// containing path separators, NUL, or `.`/`..`, so a caller-supplied id can
+/// never escape the registry directory.
+pub(crate) fn entry_path(session_id: &str) -> Result<PathBuf> {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || session_id
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == std::path::MAIN_SEPARATOR || c == '\0')
+    {
+        anyhow::bail!("invalid desktop session id for the remote-view registry: {session_id:?}");
+    }
+    Ok(registry_dir().join(format!("{ENTRY_PREFIX}{session_id}{ENTRY_SUFFIX}")))
+}
+
+/// Persist the surface entry for a session whose remote-view host has started.
+pub(crate) fn register(entry: &SessionSurfaceEntry) -> Result<()> {
+    let path = entry_path(&entry.session_id)?;
+    ensure_registry_dir(&registry_dir())?;
+    let contents = serde_json::to_string_pretty(entry)
+        .context("failed to serialize the remote-view surface entry")?;
+    write_entry_file(&path, &contents)
+}
+
+/// Load a session's surface entry, or `None` when that session has no surface.
+/// Refuses to read through a symlink (parity with the writer).
+pub(crate) fn load(session_id: &str) -> Result<Option<SessionSurfaceEntry>> {
+    Ok(read_entry_file(&entry_path(session_id)?))
+}
+
+/// Every currently-registered surface entry, one per session.
+pub(crate) fn list() -> Vec<SessionSurfaceEntry> {
+    let Ok(read) = std::fs::read_dir(registry_dir()) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in read.flatten() {
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(ENTRY_PREFIX) || !name.ends_with(ENTRY_SUFFIX) {
+            continue;
+        }
+        if let Some(entry) = read_entry_file(&item.path()) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+/// Tear down one session's surface: terminate exactly that session's host PIDs
+/// and remove exactly that session's entry. Idempotent — a missing entry is a
+/// no-op returning `false`.
+///
+/// The scoping is the point: the PIDs signalled come from the named session's
+/// own entry, so a teardown can never reach a sibling session's host.
+pub(crate) fn teardown(session_id: &str) -> Result<bool> {
+    let path = entry_path(session_id)?;
+    let existed = match read_entry_file(&path) {
+        Some(entry) => {
+            terminate_pids(&entry.pids);
+            true
+        }
+        None => path.exists(),
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(existed),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(existed),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed to remove the remote-view surface entry {}",
+                path.display()
+            )
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internals
+// ---------------------------------------------------------------------------
+
+fn ensure_registry_dir(dir: &Path) -> Result<()> {
+    if let Ok(metadata) = std::fs::symlink_metadata(dir) {
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            anyhow::bail!(
+                "the remote-view registry path must be a real directory: {}",
+                dir.display()
+            );
+        }
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).with_context(|| {
+        format!(
+            "failed to create the remote-view registry dir {}",
+            dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn read_entry_file(path: &Path) -> Option<SessionSurfaceEntry> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn write_entry_file(path: &Path, contents: &str) -> Result<()> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            anyhow::bail!(
+                "the remote-view surface entry path must be a regular file: {}",
+                path.display()
+            );
+        }
+    }
+    let parent = path
+        .parent()
+        .context("the remote-view surface entry path must have a parent directory")?;
+    let parent_metadata = std::fs::symlink_metadata(parent)
+        .with_context(|| format!("failed to inspect the registry dir {}", parent.display()))?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        anyhow::bail!("the remote-view registry parent must be a real directory");
+    }
+
+    let mut temp = NamedTempFile::new_in(parent)
+        .context("failed to create a temp file for the remote-view surface entry")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    use std::io::Write;
+    temp.write_all(contents.as_bytes())?;
+    temp.flush()?;
+    temp.persist(path).map_err(|error| error.error).with_context(|| {
+        format!(
+            "failed to persist the remote-view surface entry {}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Terminate detached host PIDs (SIGTERM, then SIGKILL) that this process does
+/// not own as children. Sentinel PIDs (`<= 1`) are skipped so we never signal
+/// init or a whole process group.
+#[cfg(unix)]
+pub(crate) fn terminate_pids(pids: &[u32]) {
+    let targets: Vec<u32> = pids.iter().copied().filter(|&pid| pid > 1).collect();
+    if targets.is_empty() {
+        return;
+    }
+    for &pid in &targets {
+        // SAFETY: SIGTERM to a specific, non-sentinel PID.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    for &pid in &targets {
+        // SAFETY: signal 0 probes, SIGKILL escalates; both target one PID.
+        unsafe {
+            if libc::kill(pid as libc::pid_t, 0) == 0 {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn terminate_pids(_pids: &[u32]) {}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use ah_domain_types::remote_view::RemoteViewConnectionState;
+
+    /// Point [`REGISTRY_DIR_ENV`] at a per-test temp dir so parallel tests never
+    /// share the registry directory.
+    pub(crate) struct RegistryDirGuard {
+        temp_dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl RegistryDirGuard {
+        pub(crate) fn new() -> Self {
+            let temp_dir = tempfile::tempdir().expect("create registry temp dir");
+            let previous = std::env::var_os(REGISTRY_DIR_ENV);
+            unsafe {
+                std::env::set_var(REGISTRY_DIR_ENV, temp_dir.path());
+            }
+            Self { temp_dir, previous }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            self.temp_dir.path()
+        }
+    }
+
+    impl Drop for RegistryDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(REGISTRY_DIR_ENV, value),
+                    None => std::env::remove_var(REGISTRY_DIR_ENV),
+                }
+            }
+        }
+    }
+
+    /// Write a long-lived fake remote-view host, standing in for `rustdesk`
+    /// (which cannot exist on Darwin — see `rustdesk_provider`'s module docs).
+    /// It is bounded at ~two minutes so a panicking test leaks a process that
+    /// reaps itself rather than one that spins until reboot.
+    #[cfg(unix)]
+    pub(crate) fn write_fake_host(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-remote-view-host");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done\n",
+        )
+        .expect("write the fake remote-view host");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fake remote-view host executable");
+        path
+    }
+
+    /// Points the *desktop session* registry at a private directory for as long
+    /// as it is held. Tests that need a session to exist (or provably not to)
+    /// must not read the developer's real sessions.
+    pub(crate) struct SessionsDirGuard {
+        temp_dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl SessionsDirGuard {
+        pub(crate) const ENV: &'static str = "AH_AUTOMATION_SESSIONS_DIR";
+
+        pub(crate) fn new() -> Self {
+            let temp_dir = tempfile::tempdir().expect("create sessions temp dir");
+            let previous = std::env::var_os(Self::ENV);
+            unsafe { std::env::set_var(Self::ENV, temp_dir.path()) };
+            Self { temp_dir, previous }
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn path(&self) -> &Path {
+            self.temp_dir.path()
+        }
+    }
+
+    impl Drop for SessionsDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(Self::ENV, value),
+                    None => std::env::remove_var(Self::ENV),
+                }
+            }
+        }
+    }
+
+    /// Points the provider at a specific host binary for as long as it is held,
+    /// restoring whatever was there before on drop.
+    pub(crate) struct RustdeskBinGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl RustdeskBinGuard {
+        pub(crate) fn new(path: &Path) -> Self {
+            let env = super::super::rustdesk_provider::RUSTDESK_BIN_ENV;
+            let previous = std::env::var_os(env);
+            unsafe { std::env::set_var(env, path) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for RustdeskBinGuard {
+        fn drop(&mut self) {
+            let env = super::super::rustdesk_provider::RUSTDESK_BIN_ENV;
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(env, value),
+                    None => std::env::remove_var(env),
+                }
+            }
+        }
+    }
+
+    /// Whether a process *this* test process spawned has exited, waiting up to
+    /// two seconds for it to.
+    ///
+    /// `kill(pid, 0)` is not usable for an own child: a terminated-but-unreaped
+    /// child is a zombie that `kill(pid, 0)` still reports as alive.
+    /// `waitpid(WNOHANG)` distinguishes the two, and reaps.
+    #[cfg(unix)]
+    pub(crate) fn child_exited(pid: u32) -> bool {
+        for _ in 0..100 {
+            let mut status: libc::c_int = 0;
+            // SAFETY: waitpid on a PID this process spawned; WNOHANG never blocks.
+            let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+            // A negative return is ECHILD — already reaped, so also gone.
+            if reaped == pid as libc::pid_t || reaped < 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    pub(crate) fn entry(session_id: &str, pids: Vec<u32>) -> SessionSurfaceEntry {
+        SessionSurfaceEntry {
+            session_id: session_id.to_string(),
+            provider: RemoteViewProvider::Rustdesk,
+            config: RemoteViewConfig {
+                provider: RemoteViewProvider::Rustdesk,
+                server_endpoint: "relay.example.com:21116".to_string(),
+                host_id: format!("ah-{session_id}"),
+                access_token: None,
+                web_client_url: None,
+            },
+            status: RemoteViewStatus {
+                provider: RemoteViewProvider::Rustdesk,
+                state: RemoteViewConnectionState::Connected,
+                viewer_count: 0,
+                host_pid: pids.first().copied(),
+            },
+            pids,
+        }
+    }
+
+    /// Concurrent desktop sessions each own an isolated entry keyed by session
+    /// id, with no global collision — the session-scoped analogue of the login
+    /// registry's per-request keying.
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn entries_are_keyed_by_session_id() {
+        let _guard = RegistryDirGuard::new();
+
+        register(&entry("session-a", vec![111])).unwrap();
+        register(&entry("session-b", vec![222])).unwrap();
+
+        let a = load("session-a").unwrap().expect("session-a entry");
+        let b = load("session-b").unwrap().expect("session-b entry");
+        assert_eq!(a.pids, vec![111]);
+        assert_eq!(b.pids, vec![222]);
+        assert_ne!(
+            entry_path("session-a").unwrap(),
+            entry_path("session-b").unwrap()
+        );
+        assert_eq!(list().len(), 2);
+    }
+
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn a_session_without_a_surface_has_no_entry() {
+        let _guard = RegistryDirGuard::new();
+        assert!(load("session-never-started").unwrap().is_none());
+        assert!(list().is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn teardown_removes_only_the_named_session_entry() {
+        let _guard = RegistryDirGuard::new();
+        register(&entry("session-a", vec![])).unwrap();
+        register(&entry("session-b", vec![])).unwrap();
+
+        assert!(teardown("session-a").unwrap());
+
+        assert!(load("session-a").unwrap().is_none());
+        assert!(load("session-b").unwrap().is_some());
+        // Idempotent: tearing the same session down twice is a no-op.
+        assert!(!teardown("session-a").unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn a_session_id_cannot_escape_the_registry_directory() {
+        let guard = RegistryDirGuard::new();
+        for bad in ["..", ".", "", "../escape", "nested/id"] {
+            assert!(
+                entry_path(bad).is_err(),
+                "session id {bad:?} must be rejected"
+            );
+        }
+        let ok = entry_path("d-1234").unwrap();
+        assert!(ok.starts_with(guard.path()));
+    }
+
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn an_entry_roundtrips_through_the_registry() {
+        let _guard = RegistryDirGuard::new();
+        let written = entry("session-roundtrip", vec![4242]);
+        register(&written).unwrap();
+        assert_eq!(load("session-roundtrip").unwrap().unwrap(), written);
+    }
+
+    /// A surface whose hosts are all sentinels is never reported live — the
+    /// check that the old `host_pid = Some(0)` stub would have failed.
+    #[test]
+    fn a_sentinel_pid_never_counts_as_a_live_surface() {
+        assert!(!entry("session-sentinel", vec![0]).is_live());
+        assert!(!entry("session-sentinel", vec![1]).is_live());
+        assert!(!entry("session-sentinel", vec![]).is_live());
+        assert!(entry("session-self", vec![std::process::id()]).is_live());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn writing_an_entry_refuses_to_follow_a_symlink() {
+        let guard = RegistryDirGuard::new();
+        let target = guard.path().join("attacker-controlled.json");
+        std::fs::write(&target, "{}").unwrap();
+        let link = entry_path("session-symlink").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = register(&entry("session-symlink", vec![])).expect_err("must refuse the symlink");
+        assert!(err.to_string().contains("regular file"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+}
