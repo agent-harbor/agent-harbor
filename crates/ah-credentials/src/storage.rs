@@ -232,7 +232,22 @@ fn validate_registry_schema(registry: &AccountRegistry) -> Result<()> {
     Ok(())
 }
 
-/// Save the account registry to disk
+/// Save the account registry to disk.
+///
+/// `accounts.toml` is a single file shared by every credential writer in every
+/// process — `ah agent start` marks the selected account as used on each launch,
+/// and two parallel launches are a supported workflow. The rename below is
+/// atomic, but staging is not: without serialization two writers interleave
+/// their writes into the staging file and then both publish, so the registry
+/// that lands on disk can be a mixture of both (or truncated), and the next
+/// [`load_registry`] fails. Two defences, because either alone is incomplete:
+///
+/// * The whole stage-and-publish window is held under the crate's advisory
+///   credential-file lock ([`lock_credential_file`]), which already carries the
+///   correct cross-platform contention classification and retry deadline.
+/// * The staging path is unique per writer ([`credential_temp_file_path`]),
+///   so a crashed writer cannot leave debris that a later writer adopts, and a
+///   hypothetical writer that bypasses the lock still cannot corrupt ours.
 pub async fn save_registry(config: &CredentialsConfig, registry: &AccountRegistry) -> Result<()> {
     // Ensure directories exist
     ensure_credentials_dirs(config).await?;
@@ -240,21 +255,44 @@ pub async fn save_registry(config: &CredentialsConfig, registry: &AccountRegistr
     let accounts_file = config.accounts_file()?;
     let content = toml::to_string_pretty(registry)?;
 
-    // Write to temporary file first, then rename for atomicity
-    let temp_file = accounts_file.with_extension("tmp");
-    async_fs::write(&temp_file, &content).await?;
+    // Serialize the entire read-modify-publish window against other writers.
+    // Held until this function returns, i.e. past the rename.
+    let _lock = lock_credential_file(&accounts_file).await?;
+
+    // Stage into a writer-unique temporary file, then rename for atomicity.
+    let temp_file = credential_temp_file_path(&accounts_file)?;
+    match stage_and_publish_registry(&temp_file, &accounts_file, content.as_bytes()).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Best-effort cleanup so a failed save leaves no debris behind; the
+            // cleanup result is deliberately discarded so it cannot mask `error`.
+            let _ = async_fs::remove_file(&temp_file).await;
+            Err(error)
+        }
+    }
+}
+
+/// Write `content` to `temp_file` with private permissions and publish it at
+/// `accounts_file` with an atomic rename. Callers must hold the registry lock
+/// and are responsible for removing `temp_file` when this returns an error.
+async fn stage_and_publish_registry(
+    temp_file: &Path,
+    accounts_file: &Path,
+    content: &[u8],
+) -> Result<()> {
+    write_private_temp_file(temp_file, content).await?;
 
     // Set permissions on the temp file (0600)
     #[cfg(unix)]
     {
-        let metadata = async_fs::metadata(&temp_file).await?;
+        let metadata = async_fs::metadata(temp_file).await?;
         let mut permissions = metadata.permissions();
         permissions.set_mode(0o600);
-        async_fs::set_permissions(&temp_file, permissions).await?;
+        async_fs::set_permissions(temp_file, permissions).await?;
     }
 
     // Atomic rename
-    async_fs::rename(&temp_file, &accounts_file).await?;
+    async_fs::rename(temp_file, accounts_file).await?;
 
     Ok(())
 }
@@ -779,5 +817,162 @@ mod tests {
         contender.try_lock_exclusive().expect("lock must be grantable once released");
         fs2::FileExt::unlock(&contender).expect("release the contender lock");
         log.append("contended advisory lock classified as contention on this platform");
+    }
+
+    /// Concurrent `save_registry` writers must never publish a mixed registry,
+    /// and must never fail because another writer moved their staging file.
+    ///
+    /// `accounts.toml` is written on the ordinary launch path (`ah agent start`
+    /// marks the selected account as used), and two parallel `ah task` launches
+    /// are supported, so this is reachable in normal operation rather than
+    /// theoretical. The pre-fix implementation staged every writer through one
+    /// fixed `accounts.tmp` with no lock, which fails in two observable ways:
+    ///
+    /// * the first writer's `rename` moves the shared staging file away, so a
+    ///   second writer's `rename` reports `NotFound` and `save_registry`
+    ///   returns `Err` even though nothing is actually wrong; and
+    /// * two writers' bytes interleave in the shared staging file, and the
+    ///   atomic rename then publishes the mixture, after which `load_registry`
+    ///   fails — which for an explicit `--account` now fails closed.
+    ///
+    /// Real OS threads with real file I/O are used deliberately: the defect is
+    /// in the file operations themselves, so a simulated interleaving would not
+    /// reproduce it.
+    #[test]
+    fn concurrent_save_registry_publishes_exactly_one_writers_registry() {
+        const WRITERS: usize = 6;
+        const ITERATIONS: usize = 40;
+        const ACCOUNTS_PER_WRITER: usize = 40;
+
+        let log = TestLog::new("concurrent_save_registry");
+        let storage = tempfile::TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        };
+        let accounts_file = config.accounts_file().expect("resolve accounts.toml path");
+
+        // Give every writer a differently sized registry so that a torn or
+        // interleaved publication cannot coincidentally equal a legitimate one.
+        let payloads: Vec<(usize, AccountRegistry, String)> = (0..WRITERS)
+            .map(|writer| {
+                let mut registry = AccountRegistry::new();
+                for index in 0..(writer + 1) * ACCOUNTS_PER_WRITER {
+                    registry.add_account(Account::new(
+                        format!("w{writer}-account-{index}"),
+                        crate::types::AgentSoftware::Codex,
+                    ));
+                }
+                let encoded = toml::to_string_pretty(&registry).expect("serialize registry");
+                (writer, registry, encoded)
+            })
+            .collect();
+        let expected: Vec<&str> = payloads.iter().map(|(_, _, text)| text.as_str()).collect();
+
+        let start = std::sync::Barrier::new(WRITERS + 1);
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let violations: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            // Watch the published file while the writers run: with a serialized
+            // stage-and-publish window it can only ever be readable as exactly
+            // one writer's registry.
+            let observer = scope.spawn(|| {
+                start.wait();
+                while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                    // A failed read (e.g. a momentary sharing conflict with the
+                    // rename on Windows) is not a violation; unexpected *bytes*
+                    // are.
+                    if let Ok(bytes) = fs::read(&accounts_file) {
+                        let observed = String::from_utf8_lossy(&bytes);
+                        if !expected.iter().any(|candidate| *candidate == observed) {
+                            violations.lock().expect("record violation").push(format!(
+                                "accounts.toml was observed holding {} bytes matching no writer's \
+                                 registry (expected one of {:?} bytes); this is a mixed or torn \
+                                 publication",
+                                bytes.len(),
+                                expected.iter().map(|text| text.len()).collect::<Vec<_>>()
+                            ));
+                            return;
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            let writers: Vec<_> = payloads
+                .iter()
+                .map(|(writer, registry, _)| {
+                    let config = &config;
+                    let start = &start;
+                    let violations = &violations;
+                    scope.spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .expect("build writer runtime");
+                        start.wait();
+                        for iteration in 0..ITERATIONS {
+                            if let Err(error) = runtime.block_on(save_registry(config, registry)) {
+                                violations.lock().expect("record violation").push(format!(
+                                    "writer {writer} iteration {iteration}: save_registry failed \
+                                     under concurrency: {error}"
+                                ));
+                            }
+                        }
+                    })
+                })
+                .collect();
+
+            for writer in writers {
+                writer.join().expect("writer thread panicked");
+            }
+            finished.store(true, std::sync::atomic::Ordering::Relaxed);
+            observer.join().expect("observer thread panicked");
+        });
+
+        let violations = violations.into_inner().expect("collect violations");
+        assert!(
+            violations.is_empty(),
+            "{} concurrent writers of accounts.toml raced: {:#?}",
+            WRITERS,
+            violations
+        );
+
+        let published = fs::read(&accounts_file).expect("read the published registry");
+        let published = String::from_utf8(published).expect("published registry must be UTF-8");
+        assert!(
+            expected.iter().any(|candidate| *candidate == published),
+            "the published registry is not byte-identical to any single writer's registry \
+             ({} bytes, expected one of {:?})",
+            published.len(),
+            expected.iter().map(|text| text.len()).collect::<Vec<_>>()
+        );
+        let parsed: AccountRegistry =
+            toml::from_str(&published).expect("published registry must parse as TOML");
+        assert!(
+            payloads
+                .iter()
+                .any(|(_, registry, _)| registry.accounts.len() == parsed.accounts.len()),
+            "published registry holds {} accounts, which matches no writer",
+            parsed.accounts.len()
+        );
+
+        // A unique staging path plus cleanup on the error paths means no writer
+        // may leave staging debris behind.
+        let debris: Vec<String> = fs::read_dir(storage.path())
+            .expect("list the credentials storage directory")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            debris.is_empty(),
+            "concurrent saves left staging debris behind: {debris:?}"
+        );
+
+        log.append(format!(
+            "{WRITERS} writers x {ITERATIONS} saves published {} bytes intact",
+            published.len()
+        ));
     }
 }
