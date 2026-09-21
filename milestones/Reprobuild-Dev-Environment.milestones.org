@@ -1254,20 +1254,33 @@
           addlicense) are all crates.io-only, which is why the gap did not
           surface there.
 
-          So the Rust half of this item is blocked on a REPROBUILD feature,
-          not a recipe: the cargo-vendor convention
-          (=libs/repro_project_dsl/cargo_vendor.nim=,
-          =libs/repro_standard_provider/…/cargo_vendor_action.nim=, and the
-          generator tool) has to learn cargo's git-source vendoring — a
-          per-source =[source."git+…"] replace-with= block in
-          =.cargo/config.toml=, the git tree fetched at its rev and unpacked
-          with the =.cargo-checksum.json= cargo computes specially for git
-          sources, and a manifest format that can carry the (git url, rev,
-          crate path, content hash) tuple for each crate a git repo
-          provides. That is a real multi-hour feature with exact
-          cargo-compat details, ahead of the large offline agent builds
-          themselves. The npm channel (=gemini-cli=, =qwen-code=) and
-          =opencode='s Bun/TypeScript build remain the other two shapes.
+          That REPROBUILD feature is now BUILT — the cargo-vendor
+          convention learned cargo's git-source vendoring (reprobuild
+          =feat(cargo-vendor): vendor git dependencies, not only crates.io=).
+          A =git+= source is now a git vendor entry: cloned at the immutable
+          commit the lockfile pins, its crate subtree copied into the vendor
+          tree, and cargo pointed at it by a per-source
+          =[source."git+…"] replace-with= block whose key matches cargo byte
+          for byte (the =#<commit>= fragment dropped, the one
+          rev/tag/branch qualifier restated), with the git crate carrying
+          the =package: null= checksum spelling. The design was taken from
+          =cargo vendor='s own output rather than guessed, and verified end
+          to end: a fixture with a git dependency generated its v2 manifest,
+          wrote the config, ran the clone-and-copy, and built under
+          =cargo build --offline --locked= with no network. Unit tests cover
+          the parse, plan, config spelling, checksum, manifest round-trip,
+          v1 back-compat and the action's git branch.
+
+          One generation-time refinement remains before =codex= and =goose=
+          themselves build: =vendorPlan= records a git crate's subdirectory
+          as =.= (correct for a single-crate repo), but a repo that ships
+          several crates in subdirectories — =agentclientprotocol/rust-sdk=
+          gives =goose= three — needs each subdir resolved by scanning the
+          cloned tree for the =Cargo.toml= whose name matches. That is the
+          generator's next step, and it is the last thing between the
+          landed mechanism and the two Rust agents. The npm channel
+          (=gemini-cli=, =qwen-code=) and =opencode='s Bun/TypeScript build
+          remain the other two shapes.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
