@@ -3320,8 +3320,15 @@ async fn resolve_per_reviewer_accounts(
     let rotation = match ah_credentials::load_rotation_state(&credentials_config).await {
         Ok(state) => state,
         Err(err) => {
+            // Classification only, never the rendered error: `Error::Toml`
+            // quotes the offending line of `rotation-state.toml` verbatim. That
+            // file holds agent names and rotation indices rather than secrets,
+            // so this is lower severity than the `accounts.toml` sites, but the
+            // rule is the same one and there is no reason to spell it
+            // differently here.
             tracing::debug!(
-                "rotation state load failed ({err:#}); using fresh RotationState for this run"
+                error_kind = err.public_classification(),
+                "rotation state load failed; using fresh RotationState for this run"
             );
             ah_credentials::RotationState::new()
         }
