@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789977660050,
+  "lastUpdate": 1789982550301,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -8087,6 +8087,192 @@ window.BENCHMARK_DATA = {
             "value": 350.71,
             "unit": "ms",
             "extra": "351 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "29e3ffbb373a0af4dce0044cff3e13b71ea73fe5",
+          "message": "fix(computer-use): launch RustDesk the way the pinned 1.4.6 actually expects\n\nThe provider inherited an unmeasured guess at RustDesk's argv and\nenvironment, and every clause of it was wrong. None of it needed a Linux\nhost to disprove -- it is all readable in the upstream source the tree's\nflake.lock pins (nixpkgs rev 549bd84d6279, rustdesk 1.4.6).\n\n`--server` is matched as args[0] and consumes no operand, so an endpoint\nwritten after it is an unread args[1]. `--password` as args[0] is a\ndifferent command altogether -- set-the-password-and-exit, requiring\nis_installed() && is_root(), delivering over IPC to an already-running\nservice and then terminating the process. The old spelling could never\nhave worked: it asked one invocation to be a host and to set a password,\nand the host it wanted was never started.\n\nThe runtime environment variables are gone. `RENDEZVOUS_SERVER` occurs\nexactly once in the whole upstream tree -- in a CI workflow, as a secret\nfor a custom build -- and never in the Rust source; `RELAY_SERVER` occurs\nnowhere at all. Both were inert, so emitting them looked like\nconfiguration while configuring nothing.\n\nWhat a host actually reads is its TOML config. A self-hosted relay is now\nconfigured by seeding `RustDesk2.toml` and `RustDesk.toml` under a\nper-session `XDG_CONFIG_HOME`, before the host is spawned. The identity\nfile is seeded only when absent, because after the first run it carries\nthe id the host generated for itself and its key pair -- rewriting it\nwould change the identity a viewer is dialling and rotate the key that\nauthenticates it.\n\n`relay-server` is deliberately left unset: `get_relay_server` falls back\nto the relay hbbs advertises, and then to the rendezvous host at port+1 --\n21116 against 21117 -- which is exactly the colocated hbbr. Writing the\nhbbs endpoint there would aim the relay at the signalling port.\n\nOne limitation is recorded rather than papered over: upstream's IPC socket\npath is a fixed `/tmp/RustDesk/ipc` that no environment variable moves, so\nper-session isolation does not hold for two concurrent real hosts on one\nLinux box -- the second exits at startup. The session-scoped layer is\ncorrect and unit-tested; the ceiling sits underneath it, in upstream.\n\nAlso closes a scanner needle that a string literal could satisfy: the\n\"declared is not executed\" check searched source with literals intact, so\ngutting mcp_exec.rs and re-adding the four names inside one ordinary\nproduction &str exited 0. It now searches the literal-masked text.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T11:01:39+03:00",
+          "tree_id": "f86bdfaf7bdf29ed1cdf03481e11654f9da9b82b",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/29e3ffbb373a0af4dce0044cff3e13b71ea73fe5"
+        },
+        "date": 1789982548330,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 1969.84,
+            "unit": "ms",
+            "extra": "1970 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 1969.84,
+            "unit": "ms",
+            "extra": "1970 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 1965.04,
+            "unit": "ms",
+            "extra": "1965 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.48,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1940,
+            "unit": "ms",
+            "extra": "1940 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.87,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 264.49,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 264.49,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 500.71,
+            "unit": "ms",
+            "extra": "501 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 89.06,
+            "unit": "ms",
+            "extra": "89 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 124.21,
+            "unit": "ms",
+            "extra": "124 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 286.82,
+            "unit": "ms",
+            "extra": "287 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 364.64,
+            "unit": "ms",
+            "extra": "365 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 364.64,
+            "unit": "ms",
+            "extra": "365 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 535.95,
+            "unit": "ms",
+            "extra": "536 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 85.9,
+            "unit": "ms",
+            "extra": "86 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 141.1,
+            "unit": "ms",
+            "extra": "141 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 301.76,
+            "unit": "ms",
+            "extra": "302 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
