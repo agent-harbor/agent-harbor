@@ -104,7 +104,10 @@ pub async fn resolve_account(
                 )
             });
         }
-        debug!("Failed to load account registry (falling back to env vars)");
+        warn!(
+            agent = ?resolution_config.agent,
+            "Could not load the credential account registry; continuing with environment credentials. Run 'ah health' to diagnose the account registry."
+        );
         return Ok(ResolvedCredentials::EnvironmentFallback);
     }
 
@@ -539,8 +542,9 @@ mod tests {
     /// agent under a different provider identity than the one the user pinned.
     /// The implicit (no `--account`) path must keep falling back to the
     /// environment, which is documented priority 6 of the resolution chain.
-    /// Neither path may leak the registry source — which can be a secret — into
-    /// a returned error or into captured DEBUG tracing.
+    /// The implicit fallback must announce itself at WARN so the downgrade is
+    /// not invisible, and neither path may leak the registry source — which can
+    /// be a secret — into a returned error or into captured tracing.
     #[tokio::test]
     async fn test_explicit_account_registry_error_cannot_fall_back() {
         use tracing::instrument::WithSubscriber as _;
@@ -652,11 +656,36 @@ mod tests {
         drop(dispatch);
         let captured = std::fs::read_to_string(&log_path).unwrap();
         assert!(captured.contains("Using explicitly specified account"));
+        // The implicit fallback silently substitutes ambient environment
+        // credentials for the user's stored identity, so it must stay visible
+        // at default verbosity. Pin both halves: the operator-facing text, and
+        // the level, so the event cannot regress to a DEBUG sink nobody reads.
+        const FALLBACK_MESSAGE: &str = "Could not load the credential account registry; continuing with environment credentials.";
+        let fallback_lines: Vec<&str> =
+            captured.lines().filter(|line| line.contains(FALLBACK_MESSAGE)).collect();
         assert!(
-            captured.contains("Failed to load account registry (falling back to env vars)"),
+            !fallback_lines.is_empty(),
             "implicit fallback must still report the documented env-var fallback; log: {}",
             log_path.display()
         );
+        for line in &fallback_lines {
+            assert!(
+                line.contains("WARN"),
+                "implicit fallback must be reported at WARN, not a lower level; got {line:?}; log: {}",
+                log_path.display()
+            );
+        }
+        // The message must stand on its own: `ah_credentials::Error::Toml`
+        // renders the offending `accounts.toml` line verbatim, so raising the
+        // level must not smuggle the registry source along with it.
+        //
+        // This assertion is deliberately over the WHOLE capture, not per matched
+        // line. `toml::de::Error` renders a multi-line diagnostic, and the
+        // offending source lands on a continuation line that does not contain
+        // the fallback message -- a per-line filter looks precise and detects
+        // nothing. A control that injected the load error as a field here
+        // passed every per-line check while writing
+        // `1 | secret = source-line-secret-canary INVALID` into the log.
         assert!(
             !captured.contains("canary"),
             "neither explicit rejection nor implicit fallback may log malformed secret source; log: {}",
