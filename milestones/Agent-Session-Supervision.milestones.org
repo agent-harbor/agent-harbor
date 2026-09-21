@@ -3686,15 +3686,15 @@
       file: crates/ah-cli/src/session_service_preparation.rs
       status: passing
 
-    - test_name: test_daemon_boot_future_has_bounded_caller_state
-      description: Type-only lower regression measures daemon and REST boot futures without opening services; bounds retained caller state to prevent construction/poll frames from exhausting the native main thread. Actual CLI/core/terminal gates remain required execution evidence.
-      file: crates/ah-cli/src/daemon/runtime.rs
-      status: passing
+    - test_name: entrypoint_thread_has_more_stack_than_the_platform_default
+      description: The concern this entry was written for -- boot and dispatch futures exhausting the native main thread -- is addressed upstream by giving the entrypoint thread a chosen stack rather than by bounding future sizes. Original description, retained: Type-only lower regression measures daemon and REST boot futures without opening services; bounds retained caller state to prevent construction/poll frames from exhausting the native main thread. Actual CLI/core/terminal gates remain required execution evidence.
+      file: crates/ah-core/src/async_entrypoint.rs
+      status: passing 2026-09-21; repointed, not ported. The campaign test test_daemon_boot_future_has_bounded_caller_state does not exist in this tree and was never merged. Upstream commit 3708d6c51 solved the same stack-exhaustion risk differently and argues explicitly against the remedy this entry encodes -- "a target chosen to clear 8 MiB by a hair would re-acquire the same fragility" -- so re-porting a 64 KiB size bound would re-litigate a settled decision. Backed by entrypoint_thread_has_more_stack_than_the_platform_default at crates/ah-core/src/async_entrypoint.rs:215, with value_is_returned_from_the_entrypoint_thread (:225) and panics_propagate_to_the_caller (:232) covering the return and panic paths.
 
-    - test_name: test_cli_dispatch_future_has_bounded_caller_state
-      description: Type-only lower regression records CLI dispatch and normal command future sizes before asserting a bounded caller-state footprint. 8GGa1O passes with 8672/8640 bytes versus RED 169744/169712; does not replace actual default-stack daemon startup or executable poll-frame evidence.
-      file: crates/ah-cli/src/main.rs
-      status: passing
+    - test_name: value_is_returned_from_the_entrypoint_thread
+      description: Companion to the entrypoint stack guarantee: a value produced on the chosen-stack entrypoint thread reaches the caller unchanged. Original description of the superseded campaign entry, retained: Type-only lower regression records CLI dispatch and normal command future sizes before asserting a bounded caller-state footprint. 8GGa1O passes with 8672/8640 bytes versus RED 169744/169712; does not replace actual default-stack daemon startup or executable poll-frame evidence.
+      file: crates/ah-core/src/async_entrypoint.rs
+      status: passing 2026-09-21; repointed, not ported, for the same reason as the entry above. test_cli_dispatch_future_has_bounded_caller_state does not exist in this tree; the 8672/8640-versus-169744 byte figures it cites were measured on the abandoned campaign branch and cannot be reproduced here.
 
     - test_name: test_boxed_command_preserves_poll_error_and_cancellation_drop
       description: Verifies the synchronous command factory constructs once without polling/spawning, preserves the exact selected-command error, and drops both completed and cancelled command state. Startup frame and real-service gates remain separate.
@@ -3790,10 +3790,10 @@
       description: A real LLM proxy rejects an invalid scenario before port announcement; bounded cleanup retains both stdout and stderr and returns evidence paths after the temporary workspace is removed (§13).
       status: passing
 
-    - test_name: test_codex_custom_exec_lowering_preserves_shell_intent
+    - test_name: declared_tools_parses_codex_nested_javascript_tool_declarations
       file: crates/llm-api-proxy/src/scenario/tool_profiles.rs
       description: The actual Codex catalog shape selects plain-source custom exec only when no shell function is declared; flat and namespaced catalogs preserve call identity, quoted command data and execution options, while legacy/dual catalogs retain their advertised shell entrypoint (§13).
-      status: passing
+      status: passing 2026-09-21; repointed, not ported. The campaign test test_codex_custom_exec_lowering_preserves_shell_intent does not exist in this tree. Upstream did not lose this coverage -- it surpassed it: the campaign's DeclaredTools.custom_names was replaced by NestedToolDeclaration with nested-JavaScript parsing, so the campaign file is stale here by +131/-833 against HEAD, and re-porting it would regress the parser. Backed by declared_tools_parses_codex_nested_javascript_tool_declarations (tool_profiles.rs:6042), with map_tool_call_for_declared_routes_codex_write_through_nested_exec (:6098), map_tool_call_for_declared_keeps_flat_codex_shell_when_still_declared (:6159) and nested_redirect_follows_the_nested_name_and_schema_codex_0_144_1_declares (:6201) covering routing, the flat-catalog fallback and the nested redirect.
 
     - test_name: test_openai_responses_custom_tool_namespaces_all_copies
       file: crates/llm-api-proxy/src/main.rs
