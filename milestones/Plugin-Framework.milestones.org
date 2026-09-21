@@ -2,9 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The framework is now END-TO-END: the contract campaign (X0–X6), the on-screen live-app integration (X7), and the production auto-feed (X8) are all complete. A deployed ah-rest-server spawns and supervises exactly ONE plugin-host subprocess (X8a); that host loads the installed plugins over real worker_threads and auto-streams live panel/inbox/activity into the shared PluginFrameHub, so a deployed server auto-emits on GET /api/v1/plugin/{frames,tui-frames,inbox,activity} with no test pushing, and a running ah-tui dashboard auto-populates its plugin panel + status-bar slot from that same host (X8b). The server-owned activation flow makes an installed extra go live for real (X8c): =plugin_install::install_extra= lands the extra's bundled agent skills into ah-agents AND stages its plugin into the host's plugins dir + reloads the host, so the new plugin goes live over the existing feed; disable reverses both — proven end-to-end against a real supervised host. And a real API install now activates a plugin (X8d): the flag-gated =POST /api/v1/plugin/extras/{install,disable}= endpoints invoke that flow on the RUNNING supervised host (reached via a Weak registration the server makes after spawn), so a real HTTP POST makes the plugin's marker appear LIVE on the already-open SSE and lands its skills — proven THROUGH the HTTP layer — and disable reverses it; the endpoints are distinct from the untouched legacy /api/v1/extras/install components installer. Everything stays behind off-by-default experimental.plugins with the default product byte-identical (endpoints 404 with the flag off). X9a then CLOSED both X8 residuals. (1) The full crossterm =run_dashboard= loop is now integration-tested under a pseudo-terminal against a LIVE supervised host: the REAL loop (spawned via the mock-tui-dashboard binary) composites the plugin panel + status-bar slot as real cells (tab strip, VT-parsed BOLD title, provider-derived body) driven only by the =/api/v1/plugin/tui-frames= SSE — the Analytics screen is opened via a gated startup seam because keystroke delivery through the basic test PTY is a documented crossterm limitation (every input-driven dashboard PTY test is =#[ignore]=d for exactly that reason), so this is a real-loop-under-PTY test with a live feed, not a full interactive keystroke drive. (2) The commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture whose =activity/item=s appear LIVE on =GET /api/v1/plugin/activity= with the commercial capability on, and which the supervised host tier-gates out (route 404, nothing emitted) on OSS. The natural follow-up that remains is a persisted installed-extras registry that re-activates on server restart.
-  :last_updated: 2026-07-20
-  :current_milestone: X8
+  :next_steps: The framework is now END-TO-END: the contract campaign (X0–X6), the on-screen live-app integration (X7), and the production auto-feed (X8) are all complete. A deployed ah-rest-server spawns and supervises exactly ONE plugin-host subprocess (X8a); that host loads the installed plugins over real worker_threads and auto-streams live panel/inbox/activity into the shared PluginFrameHub, so a deployed server auto-emits on GET /api/v1/plugin/{frames,tui-frames,inbox,activity} with no test pushing, and a running ah-tui dashboard auto-populates its plugin panel + status-bar slot from that same host (X8b). The server-owned activation flow makes an installed extra go live for real (X8c): =plugin_install::install_extra= lands the extra's bundled agent skills into ah-agents AND stages its plugin into the host's plugins dir + reloads the host, so the new plugin goes live over the existing feed; disable reverses both — proven end-to-end against a real supervised host. And a real API install now activates a plugin (X8d): the flag-gated =POST /api/v1/plugin/extras/{install,disable}= endpoints invoke that flow on the RUNNING supervised host (reached via a Weak registration the server makes after spawn), so a real HTTP POST makes the plugin's marker appear LIVE on the already-open SSE and lands its skills — proven THROUGH the HTTP layer — and disable reverses it; the endpoints are distinct from the untouched legacy /api/v1/extras/install components installer. Everything stays behind off-by-default experimental.plugins with the default product byte-identical (endpoints 404 with the flag off). X9a then CLOSED both X8 residuals. (1) The full crossterm =run_dashboard= loop is now integration-tested under a pseudo-terminal against a LIVE supervised host: the REAL loop (spawned via the mock-tui-dashboard binary) composites the plugin panel + status-bar slot as real cells (tab strip, VT-parsed BOLD title, provider-derived body) driven only by the =/api/v1/plugin/tui-frames= SSE — the Analytics screen is opened via a gated startup seam because keystroke delivery through the basic test PTY is a documented crossterm limitation (every input-driven dashboard PTY test is =#[ignore]=d for exactly that reason), so this is a real-loop-under-PTY test with a live feed, not a full interactive keystroke drive. (2) The commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture whose =activity/item=s appear LIVE on =GET /api/v1/plugin/activity= with the commercial capability on, and which the supervised host tier-gates out (route 404, nothing emitted) on OSS. The natural follow-up that remains is a persisted installed-extras registry that re-activates on server restart. Beyond that: implement planned X10 now that X8 and the X9b-1/X9b-2 execution model are complete and X9c's deterministic provider suites pass. Keep X9/X9c in progress: the real-credential live API smoke remains an explicit rollout gate and must not be reported as completed by X10.
+  :campaign_update: 2026-08-25 adds planned X10, replacing the deployed shared JavaScript multiplexer with the reusable Rust =ah-plugin-host= crate and one child process per plugin/isolation scope while preserving the frozen payload contracts. Ported onto this file on 2026-09-21 without altering the existing X0-X9c/F3 records.
+  :last_updated: 2026-09-21
+  :current_milestone: X10
   :executive_summary: EXPERIMENTAL, END-TO-END: a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (plus the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated by an abstract repo-stats plugin over swappable forge/CI providers, and now served by a deployed system. X6 freezes v1 of the whole contract surface (protocol 1.0, the four extension-point contracts, and the promoted forge.provider@1 / ci.provider@1 interfaces) behind a machine-checkable baseline, ships a published conformance test-kit (host mock + plugin mock + a breaking-vs-additive compatibility checker), and finalizes Extras marketplace packaging (ah-extra.json + ah-plugin.json, install/enable/disable/capability-grant flows, install-time version checks). X7 delivers the on-screen live-app integration on the frozen surface: the SolidJS Analytics panel + dashboard inbox/activity cards (X7a/X7b), the ah-tui on-screen panel + slot compositing (X7c), and install-time landing of an extra's bundled third-party coding-agent skills into ah-agents (X7d). X8 then closes the production loop: a deployed ah-rest-server spawns + supervises ONE plugin-host subprocess that auto-feeds the WebUI (panels/inbox/activity via the SSE routes) and the ah-tui dashboard (panel + status-bar slot) with no test pushing frames (X8a/X8b); the server-owned activation flow makes an installed extra's plugin go LIVE in that running host + lands its agent skills, with disable reversing both (X8c); and a flag-gated production HTTP endpoint (=POST /api/v1/plugin/extras/{install,disable}=) invokes that flow on the running host, so a real API install now activates a plugin end-to-end THROUGH the HTTP layer — proven by a real POST making the plugin's marker appear LIVE on the already-open SSE + landing its skills, with disable reversing it (X8d), and distinct from the untouched legacy /api/v1/extras/install installer. The FEATURE stays off by default behind experimental.plugins — what is frozen is the contract, not the enablement — and with the flag off no host is spawned, the routes 404, the install path is inert, and the default product is byte-identical. X9a closes the two X8 residuals: the crossterm PTY dashboard loop is now integration-tested (the REAL =run_dashboard= loop composites the plugin panel + slot as real cells under a pseudo-terminal against a live supervised host feed — Analytics opened via a gated startup seam, since keystroke delivery through the basic test PTY is a documented crossterm limitation), and the commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture (live on =/api/v1/plugin/activity= with the commercial capability on; tier-gated out / 404 on OSS).
   :END:
 
@@ -564,3 +565,98 @@
       file: crates/ah-rest-server/src/plugin_webhook.rs
       description: =extract_event_type= extracts github =pull_request=, github-actions =workflow_run= (both =X-GitHub-Event=), gitlab =Merge Request Hook= (=X-Gitlab-Event=), the generic =X-AH-Plugin-Event=, and the empty (no forge header) case — proving the one server-side seam Round 2 relies on is forge-agnostic, with tenant routing + signature verification untouched.
       status: passing
+
+** X10: Rust ah-plugin-host and Process-Per-Plugin Migration
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on: X8
+   :external_prereqs: X9b-1 and X9b-2 complete; X9c deterministic provider/conformance suites passing
+   :END:
+
+   Replace the production JavaScript host multiplexer with a reusable Rust
+   library embedded by each long-running owner. This is a lifecycle-topology
+   migration, not a breaking change to the frozen UI/service payload contracts.
+   X9 remains =in_progress=: the unavailable real-credential X9c live smoke is
+   a production-rollout gate, not a technical prerequisite for this local
+   process-topology migration. X10 must preserve the deterministic X9c
+   provider/conformance behavior and must not claim that live gate passed.
+
+*** Deliverables
+    - [ ] Add the workspace library crate =crates/ah-plugin-host= with public,
+      documented =PluginHost=, =HostPlan=, =RuntimeAdapter=, and
+      =PluginHealthSink= APIs. The crate owns process launch, handshake,
+      request correlation, bounded stdio/stderr, cancellation, deadlines,
+      resource enforcement, restart/backoff, crash windows, circuit state,
+      stable recovery, and process-tree cleanup; it owns no REST server,
+      Marketplace, Inbox, database, or provider-specific payload types.
+    - [ ] Define an immutable, digest-pinned =HostPlan= containing plugin and
+      package identity, protocol range, granted capabilities, isolation scope,
+      resource ceilings, restart policy, and owner instance. Reject duplicate
+      identities, path escape, digest drift, unsupported protocols, and
+      impossible resource policies before starting any child.
+    - [ ] Add the deny-unknown-fields =[plugin-host]= trusted policy schema and
+      documented defaults/ceilings for restart delay/jitter, crash window,
+      maximum crashes, stable recovery, shutdown, stderr, queues, and resources.
+      Manifest requests may tighten but never widen the effective plan.
+    - [ ] Launch one OS process per =(plugin, isolation scope)= with independent
+      stdin, stdout, stderr, queue, deadline, restart/circuit state, and process
+      limits. No production outer JavaScript process, worker pool, shared stream
+      lock, or global plugin request queue remains.
+    - [ ] Embed one =PluginHost<UiRuntime>= in the unified daemon and migrate
+      installed UI/service plugins from =PluginHostSupervisor= to direct child
+      processes without changing the existing Plugin Protocol, frame/service
+      contracts, tenant attribution, tier gates, or off-by-default behavior.
+      With =experimental.plugins=false= the daemon constructs no host plan and
+      spawns no plugin child.
+    - [ ] Keep JavaScript as a supported plugin implementation language through
+      a thin single-plugin SDK/reference runner and conformance fixtures. Retire
+      =js-libs/plugin-host= as a production multiplexer, while retaining only
+      reusable protocol SDK/test assets needed by JavaScript plugin children.
+    - [ ] Expose the provider-neutral =RuntimeAdapter= seam and owner-isolation
+      fixtures required by future proxy adopters without coupling
+      =ah-plugin-host= to provider items. Active Proxy M3 owns the production
+      =ActiveProxyRuntime= adapter and foreground-proxy integration. X10 proves
+      that two generic owner instances never share a child, stdio stream,
+      queue, or health circuit.
+    - [ ] Route persistent crash-loop transitions through the injected sink. A
+      transient crash records telemetry; threshold/restart-budget exhaustion
+      emits a typed persistent-health transition; stable recovery emits its
+      clear transition. Notification Routing A.9 exclusively turns those
+      transitions into/retracts the level-triggered Inbox condition. Bounded
+      diagnostics exclude plugin payloads, secrets, provider content, and
+      unbounded stderr.
+    - [ ] Update lifecycle ownership so manager reconciliation supplies plans,
+      owner processes supervise children directly, daemon shutdown drains/kills
+      its plugin process trees, and no independently deployed Plugin Host or
+      central manager data-path process is introduced.
+    - [ ] Every new test writes complete output to a unique log, remains terse
+      on success, and prints only log path and size on failure.
+
+*** Verification
+    - test_name: rust_plugin_host_process_isolation_prevents_head_of_line_blocking
+      file: crates/ah-plugin-host/tests/process_isolation.rs
+      description: One child stops reading, floods stdout/stderr, fills its queue, hangs, and crashes while a second child completes within its independent budget; no shared write lock, queue, or restart circuit couples them.
+      status: pending
+    - test_name: rust_plugin_host_restart_generation_and_stable_recovery
+      file: crates/ah-plugin-host/tests/restart_health.rs
+      description: Crashes use bounded backoff, stale-generation responses cannot complete new requests, threshold exhaustion emits one persistent health condition, and only the configured stable-running interval clears it.
+      status: pending
+    - test_name: daemon_ui_plugin_feed_survives_rust_host_migration
+      file: crates/ah-rest-server/tests/plugin_host_rust_runtime.rs
+      description: A deployed daemon launches separately processed JavaScript and non-JavaScript fixture plugins through ah-plugin-host and serves the unchanged panel, slot, inbox, activity, service, webhook, tenant, and tier-gated contracts over their real endpoints.
+      status: pending
+    - test_name: rust_plugin_host_off_mode_spawns_no_children
+      file: crates/ah-rest-server/tests/plugin_host_rust_runtime.rs
+      description: With experimental.plugins disabled no host plan is reconciled, no plugin child exists, plugin routes remain unavailable, and default product behavior is unchanged.
+      status: pending
+    - test_name: independent_plugin_host_owners_share_library_not_runtime_state
+      file: crates/ah-plugin-host/tests/owner_isolation.rs
+      description: Two owner adapters use the same crate but separate plans, children, channels, queues, crash circuits, shutdown, and health sinks; no standalone host service is started. Active Proxy M3 applies this contract to the production foreground proxy.
+      status: pending
+
+*** Implementation Details
+    Preserve completed X0-X9/F3 records as historical evidence for the current
+    implementation. X10 explicitly supersedes their production topology claims
+    about one JavaScript host and =worker_threads=; their wire-format and
+    end-to-end behavior assertions remain compatibility requirements.
