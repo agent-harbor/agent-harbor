@@ -668,6 +668,30 @@ fn auth_value_contains_oauth_tokens(parsed: &serde_json::Value) -> bool {
         || CodexAgent::auth_json_extract_tokens(parsed).is_some()
 }
 
+/// Whether a native credential payload may supply a launch's API-key field.
+///
+/// This is a shape/authority guard, not credential validation or extraction.
+/// A mixed native OAuth file must not become metered API-key authentication
+/// merely because it also contains a legacy key. Even malformed non-null OAuth
+/// containers and unknown declared modes remain unpromoted; the ordinary native
+/// or proxy path retains responsibility for interpreting/rejecting them. Null
+/// token containers are normal in API-key auth.json files and are not OAuth.
+pub fn auth_value_allows_api_key_projection(parsed: &serde_json::Value) -> bool {
+    if !parsed.is_object()
+        || auth_value_contains_oauth_tokens(parsed)
+        || ["oauth", "tokens"]
+            .iter()
+            .any(|name| parsed.get(name).is_some_and(|value| !value.is_null()))
+    {
+        return false;
+    }
+    match parsed.get("auth_mode") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(mode)) => matches!(mode.as_str(), "apikey" | "api_key"),
+        Some(_) => false,
+    }
+}
+
 fn collect_codex_auth_api_key_material(
     value: &serde_json::Value,
     saw_placeholder: &mut bool,
@@ -1608,6 +1632,13 @@ impl AgentExecutor for CodexAgent {
         // Add additional environment variables
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
+        }
+        // Account/deployment credentials are configured authority, not ambient
+        // overrides. Resolve the shared role AFTER generic environment wiring
+        // so a stale per-launch alias cannot displace the selected account.
+        // Placeholder/inherit provenance keeps the operator's own values.
+        for role in crate::llm_credentials::credential_roles("codex") {
+            config.apply_credential_role_to_command(*role, &mut cmd);
         }
 
         // Add security and capability flags
@@ -3625,6 +3656,104 @@ exit 17
             env_map.get("CODEX_API_KEY").map(String::as_str),
             Some("test-codex-key")
         );
+    }
+
+    /// Malformed OAuth containers cannot be mistaken for absence of OAuth;
+    /// unknown modes stay native even when a key field happens to be present.
+    #[test]
+    fn test_native_auth_api_key_projection_guard_is_conservative() {
+        let log = CodexTestLog::new("native-auth-api-key-projection-guard");
+        for value in [
+            serde_json::json!({"OPENAI_API_KEY": "fake-key"}),
+            serde_json::json!({"auth_mode": "apikey", "tokens": null}),
+            serde_json::json!({"auth_mode": "api_key", "oauth": null}),
+        ] {
+            assert!(
+                auth_value_allows_api_key_projection(&value),
+                "API-key shape refused; {}",
+                log.failure_hint()
+            );
+        }
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!({"auth_mode": 7}),
+            serde_json::json!({"auth_mode": "chatgpt"}),
+            serde_json::json!({"auth_mode": "future-mode"}),
+            serde_json::json!({"auth_mode": "apikey", "tokens": {}}),
+            serde_json::json!({"tokens": "malformed"}),
+            serde_json::json!({"oauth": {"access_token": 7}}),
+            serde_json::json!({"OPENAI_API_KEY": "fake-key", "tokens": {"access_token": "fake-oauth"}}),
+        ] {
+            assert!(
+                !auth_value_allows_api_key_projection(&value),
+                "non-API native shape promoted; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("API-key/null-token shapes allowed; declared, mixed, malformed and unknown OAuth shapes remain unpromoted");
+    }
+
+    /// A configured account/deployment key wins even over per-launch aliases;
+    /// placeholder provenance instead preserves the operator's chosen values.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_configured_key_wins_after_additional_env() {
+        let log = CodexTestLog::new("configured-key-final-env-precedence");
+        let host_home = tempfile::TempDir::new().unwrap();
+        let _host_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _key_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+        let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "parent-openai-canary");
+        let _codex_key = EnvVarGuard::set("CODEX_API_KEY", "parent-codex-canary");
+        let agent = CodexAgent {
+            binary_path: "true".into(),
+        };
+        for configured in [true, false] {
+            let home = tempfile::TempDir::new().unwrap();
+            let config = AgentLaunchConfig::new(home.path())
+                .working_dir(home.path())
+                .api_server("http://127.0.0.1:52795/v1")
+                .interactive(false)
+                .copy_credentials(false)
+                .env("OPENAI_API_KEY", "launch-openai-canary")
+                .env("CODEX_API_KEY", "launch-codex-canary");
+            let config = if configured {
+                config.api_key("configured-key-canary")
+            } else {
+                config.placeholder_api_key(CODEX_PLACEHOLDER_API_KEY)
+            };
+            let command = agent.prepare_launch(config).await.unwrap();
+            for (name, inherited) in [
+                ("OPENAI_API_KEY", "launch-openai-canary"),
+                ("CODEX_API_KEY", "launch-codex-canary"),
+            ] {
+                let actual = command
+                    .as_std()
+                    .get_envs()
+                    .find(|(key, _)| key.to_str() == Some(name))
+                    .and_then(|(_, value)| value)
+                    .and_then(|value| value.to_str());
+                let expected = if configured {
+                    "configured-key-canary"
+                } else {
+                    inherited
+                };
+                assert!(
+                    actual == Some(expected),
+                    "configured={configured}: credential role precedence violated for {name}; {}",
+                    log.failure_hint()
+                );
+            }
+            let args =
+                command.as_std().get_args().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
+            assert!(
+                !args.iter().any(|arg| arg.contains("canary")),
+                "credentials must not enter argv; {}",
+                log.failure_hint()
+            );
+            log.append(format!("configured={configured}: both aliases have expected final authority; no secret argv"));
+        }
     }
 
     /// Verifies MCP server TOML config generated with env vars and features.
