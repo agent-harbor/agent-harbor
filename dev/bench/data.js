@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789964297346,
+  "lastUpdate": 1789972458826,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -7715,6 +7715,192 @@ window.BENCHMARK_DATA = {
             "value": 307.45,
             "unit": "ms",
             "extra": "307 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "d22c0082df952f52f2779778cce7d1eca010d773",
+          "message": "feat(computer-use): expose session-scoped remote-view through MCP\n\nCloses the \"public CLI *and MCP* surfaces\" half of M2.e's remote-view\ndeliverable. The CLI verbs `ah desktop session remote-view start|stop|status`\nalready existed; `desktop_remote_view_start` / `_stop` / `_status` are now\ndeclared, mapped and *executed* over MCP through the same\n`session_remote_view` functions the CLI verbs print from — including the\n`start_payload` / `stop_payload` / `status_payload` that define their `--json`\noutput — so \"the CLI and the MCP tool produce the same result\" is one code\npath rather than two that agree today.\n\nThree new `DesktopRequest` variants are legitimate shared vocabulary, where a\n`Windows` variant was not. Being in that enum is a claim that *both*\nsubstrates answer the verb. M3.c refused `Windows` on exactly that test:\n`ah desktop windows` has no Linux implementation at all, so the variant would\nhave claimed a contract nothing on Linux produces, and it got a macOS-local\n`WindowsToolRequest` instead. Remote view passes the test the listings failed:\nM1.d's `RemoteViewOperations` is provider-neutral by construction and already\ncarries `RemoteViewProvider::Wayvnc`, the Linux wlroots/VNC arm, alongside\n`Rustdesk`. The reasoning is written at the variants rather than left to the\nmilestone file.\n\nThe session key is required at three layers, not by convention. In the *type*,\n`session` is a plain `String` and not an `Option`, so a remote-view request\nthat names no session cannot be constructed or deserialized. In the *mapping*,\n`mcp_tools::remote_view_session` additionally refuses a present-but-blank key,\nand that guard is load-bearing rather than pedantic: `resolve_session_key`\nreads an empty `--session` as *absent* and falls back to `AH_DESKTOP_SESSION`,\nso forwarding `\"\"` would have aimed the call at whatever session the server\nprocess happens to have in its environment — an ambient \"the\" surface reached\nby a caller who named none, which is the shape\n`specs/Interactive-Login-Requests.md` §\"Guarantees That Fix Current Bugs\" #3\nretired. In the *executor*, `execute_remote_view` takes no `session` parameter\nat all, so the MCP server's own `--session` cannot substitute for the\nrequest's.\n\nThe three verbs run *ahead of* the `routed()` gate, deliberately. `routed()`\nasks whether a macOS isolated executor session is selected, which every verb\nabove it needs in order to reach a desktop; remote view needs no such thing,\nspawning a detached host and writing its registry entry in the `ah` process\nitself on every platform, exactly as the CLI verb does. `routed()` is\nhard-coded `false` off macOS, so gating these would have left the three tools\npermanently describe-only on Linux — the platform whose `Wayvnc` arm is the\nwhole justification for the variants — making the cross-platform claim false\nin the one file that could act on it.\n\nM2.e's `:status:` stays `partially_completed` even though the deliverable and\nthe MCP Outstanding Task are now `[X]`. Both of its verification entries are\nstill `pending`, and\n`tests/computer-use/e2e_linux_remote_view_start_stop_preserves_session_identity.sh`\nstill drives the global `ah desktop remote-view-start` / `-stop` / `-status`\nthat Interactive-Login-Requests M6 deleted in 2026-07, so it cannot pass on\nany tree and has not since. That entry's description is corrected rather than\nremoved, and rewriting the file against the session-scoped verbs on a Linux\nhost is recorded as an Outstanding Task.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T07:58:39+03:00",
+          "tree_id": "6a1f5f5be665e3d7694d87c80a03af93c0d8f4b5",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/d22c0082df952f52f2779778cce7d1eca010d773"
+        },
+        "date": 1789972457249,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2121.94,
+            "unit": "ms",
+            "extra": "2122 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2121.94,
+            "unit": "ms",
+            "extra": "2122 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2140.72,
+            "unit": "ms",
+            "extra": "2141 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.82,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2117.68,
+            "unit": "ms",
+            "extra": "2118 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.81,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 414.53,
+            "unit": "ms",
+            "extra": "415 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 414.53,
+            "unit": "ms",
+            "extra": "415 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 491.77,
+            "unit": "ms",
+            "extra": "492 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 87.6,
+            "unit": "ms",
+            "extra": "88 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 117.58,
+            "unit": "ms",
+            "extra": "118 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 286.16,
+            "unit": "ms",
+            "extra": "286 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 414.47,
+            "unit": "ms",
+            "extra": "414 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 414.47,
+            "unit": "ms",
+            "extra": "414 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 510.29,
+            "unit": "ms",
+            "extra": "510 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 84.49,
+            "unit": "ms",
+            "extra": "84 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 134.21,
+            "unit": "ms",
+            "extra": "134 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 286.43,
+            "unit": "ms",
+            "extra": "286 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
