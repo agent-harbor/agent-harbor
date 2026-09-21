@@ -3679,7 +3679,12 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
         },
         AgentSoftware::Copilot => LauncherCommand {
             subcommand: "copilot",
-            extra_args: &[],
+            // Pin Copilot to the catalog-provisioned version: it otherwise
+            // self-updates into a user dir and runs that (observed live:
+            // a 1.0.83 pin running 1.0.85). Unlike Claude Code, Copilot has
+            // no environment-variable disable — `COPILOT_NO_AUTO_UPDATE` is
+            // ignored — so the launcher passes the CLI flag it does honour.
+            extra_args: &["--no-auto-update"],
             max_default_concurrent: None,
         },
         AgentSoftware::Gemini => LauncherCommand {
@@ -3739,7 +3744,8 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
         },
         AgentSoftware::CloudCopilot => LauncherCommand {
             subcommand: "copilot",
-            extra_args: &["--cloud"],
+            // See the local Copilot entry: pin to the provisioned version.
+            extra_args: &["--cloud", "--no-auto-update"],
             max_default_concurrent: None,
         },
         AgentSoftware::CloudCursor => LauncherCommand {
