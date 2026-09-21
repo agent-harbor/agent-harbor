@@ -72,6 +72,14 @@ const DEFAULT_RUSTDESK_BIN: &str = "rustdesk";
 
 /// How long `start` waits for the freshly spawned host to prove it did not die
 /// on startup. A host that exits inside this window is reported as a failure.
+///
+/// This is a *window length*, not a sleep: [`RustdeskProvider::settle`] polls
+/// and returns the moment the child is reaped, so a host that dies at 30 ms
+/// costs 30 ms. No window length is *correct* — a host can always die at
+/// window+1 ms — which is why a test that needs the "it died" branch to be
+/// taken reliably overrides it through
+/// [`RustdeskProvider::with_startup_settle`] rather than relying on this
+/// production figure being generous enough.
 const STARTUP_SETTLE: Duration = Duration::from_millis(400);
 
 /// Poll granularity for the settle window and for termination waits.
@@ -182,6 +190,10 @@ pub struct RustdeskProvider {
     /// Base directory under which each session's RustDesk state dir is made.
     state_base: PathBuf,
     config: Option<RemoteViewConfig>,
+    /// How long `start` gives a freshly spawned host to prove it survived
+    /// startup. [`STARTUP_SETTLE`] in production; overridable for tests that
+    /// must observe the "the host died" branch deterministically.
+    startup_settle: Duration,
     state: RemoteViewConnectionState,
     child: Option<Child>,
     host_pid: Option<u32>,
@@ -199,6 +211,7 @@ impl RustdeskProvider {
             executable,
             state_base: std::env::temp_dir(),
             config: None,
+            startup_settle: STARTUP_SETTLE,
             state: RemoteViewConnectionState::Disconnected,
             child: None,
             host_pid: None,
@@ -225,10 +238,37 @@ impl RustdeskProvider {
         self
     }
 
+    /// Set the startup settle window, overriding [`STARTUP_SETTLE`].
+    ///
+    /// This exists for the same reason as [`Self::with_executable`]: to keep a
+    /// test's assertion about *this provider's behaviour* from smuggling in a
+    /// second, unrelated assertion about how fast the host machine is.
+    ///
+    /// `start`'s "did the host survive startup?" question is answered by a
+    /// window, and no window length is correct — a host can always die one
+    /// millisecond after it closes. 400 ms is a reasonable production
+    /// heuristic, but a test whose subject is *"a host that exits during
+    /// startup is reported as a failure"* must not also be asserting *"400 ms
+    /// is always enough for `/bin/sh` to start and exit on a loaded machine"*,
+    /// which is false: under fork/exec contention that has been measured close
+    /// to a second. Such a test passes a window long enough that the second
+    /// assertion cannot fail, which costs it nothing — [`Self::settle`]
+    /// returns the instant the child is reaped, so a longer window only
+    /// lengthens the *worst* case, never the observed one.
+    ///
+    /// Raising [`STARTUP_SETTLE`] instead would be the wrong trade: `settle`
+    /// burns the whole window on the *successful* path, so every real `start`
+    /// would pay for one test's timing margin — and it would only make the
+    /// race rarer, never remove it.
+    pub fn with_startup_settle(mut self, window: Duration) -> Self {
+        self.startup_settle = window;
+        self
+    }
+
     /// Wait out the startup settle window, failing if the child exits inside
     /// it. Returns the child's exit description when it died.
-    fn settle(child: &mut Child) -> Option<String> {
-        let deadline = Instant::now() + STARTUP_SETTLE;
+    fn settle(child: &mut Child, window: Duration) -> Option<String> {
+        let deadline = Instant::now() + window;
         while Instant::now() < deadline {
             match child.try_wait() {
                 Ok(Some(status)) => return Some(format!("{status}")),
@@ -310,7 +350,7 @@ impl RemoteViewOperations for RustdeskProvider {
             )
         })?;
 
-        if let Some(exit) = Self::settle(&mut child) {
+        if let Some(exit) = Self::settle(&mut child, self.startup_settle) {
             let _ = child.wait();
             self.state = RemoteViewConnectionState::Disconnected;
             self.host_pid = None;
@@ -633,15 +673,39 @@ mod tests {
             assert_eq!(status.host_pid, None);
         }
 
+        /// The settle window this test hands the provider.
+        ///
+        /// It is not a tuned timeout and nothing here waits for it: the fake
+        /// host's `exit 3` is unconditional, so `settle` returns the instant
+        /// the child is reaped — tens of milliseconds, the same as with the
+        /// 400 ms production default. The window is reached only if the host
+        /// machine cannot run a three-line `/bin/sh` script in half a minute,
+        /// at which point the whole suite is already lost. See
+        /// [`RustdeskProvider::with_startup_settle`] for why the production
+        /// default is deliberately not used here.
+        const DYING_HOST_SETTLE: Duration = Duration::from_secs(30);
+
         /// A host that dies on startup must be reported as a failure. This is
         /// the difference between "the command succeeded" and "a viewer can
         /// connect"; the old stub could not tell them apart.
+        ///
+        /// The subject is the *branch*, not the window: what must hold is that
+        /// a host observed to have exited is reported as an error and leaves no
+        /// `Connected` state, PID or `pids()` entry behind. Whether 400 ms
+        /// happens to be long enough for `/bin/sh` to write two files and exit
+        /// on a contended machine is a property of the machine, not of this
+        /// provider, and asserting it here made the test fail ~9% of the time
+        /// under fork/exec churn. `DYING_HOST_SETTLE` takes that second,
+        /// unintended assertion off the table; the 400 ms default stays covered
+        /// by the long-lived-host tests above, which all start through it.
         #[test]
         fn start_fails_when_the_host_exits_during_startup() {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = fake_host(dir.path(), "dying", "exit 3");
-            let mut provider =
-                RustdeskProvider::new().with_executable(path).with_state_base(dir.path());
+            let mut provider = RustdeskProvider::new()
+                .with_executable(path)
+                .with_state_base(dir.path())
+                .with_startup_settle(DYING_HOST_SETTLE);
 
             let err = provider
                 .start(&cfg("session-dying", None))
