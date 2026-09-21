@@ -8,8 +8,12 @@
 //! derived caches. Keys live under the same per-extra object the rest of
 //! [`crate::fragment`] owns, so no bespoke table is introduced:
 //!
-//! - `extras.<name>.grants.<part-type>.<part-id>` — one revision-bound approval
-//!   for exactly one `(extra, part_type, part_id, publisher)` subject.
+//! - `extras.<name>.grants.<part-type>.<part-id>` — one approval for exactly
+//!   one `(extra, part_type, part_id, publisher account, publisher key)`
+//!   subject. An owner record names the revision it approves; an administrator
+//!   ceiling may instead name [`ANY_REVISION`], which is how a ceiling is
+//!   expressed so that it does not lapse the moment the Extra is updated. See
+//!   [`GrantRole`] for why the two tiers differ.
 //! - `extras.<name>.update-policy` — the package default policy.
 //! - `extras.<name>.update-policy-overrides.<part-type>.<part-id>` — per-plugin
 //!   overrides (registered plugin types only).
@@ -86,16 +90,79 @@ pub const fn reserved_keys() -> [&'static str; 5] {
     ]
 }
 
+/// The on-disk token a revision-independent (administrator) ceiling records in
+/// place of a content hash. Not a valid hash, so it can never collide with one.
+pub const ANY_REVISION: &str = "*";
+
 /// Which side of `effective = … ∩ owner approval ∩ admin ceiling ∩ …` a trusted
 /// layer supplies.
+///
+/// # Why the two sides treat absence differently
+///
+/// An **owner** approval is a positive grant, so absence must deny: consent
+/// that was never given cannot be assumed. An **administrator** record is a
+/// negative constraint, so absence must permit: a ceiling that defaulted to
+/// "deny all" would make every install on the machine depend on an
+/// administrator having enumerated it in advance.
+///
+/// # Why an administrator may bind a ceiling to *any* revision
+///
+/// Every owner approval is bound to one revision by construction — that is what
+/// stops consent being inherited by bytes the approver never saw. Applying the
+/// same rule to the administrator tier made a ceiling *lapse* exactly when it
+/// matters: the publisher ships a revision that asks for more, the owner
+/// re-approves, and the administrator's constraint silently evaporates because
+/// its record names the old revision. An administrator therefore records a
+/// ceiling with [`GrantBinding::AnyRevision`], which applies to every revision
+/// of that exact subject (`extra`, part type, part id, publisher account and
+/// publisher key). An owner record may never carry that binding — see
+/// [`GrantError::UnboundApproval`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrantRole {
-    /// A positive approval. An **absent** record denies the part entirely.
+    /// A positive approval. An **absent** record denies the part entirely, and
+    /// every record is bound to exactly one revision.
     Owner,
-    /// A negative ceiling. An **absent** record imposes no constraint, because a
-    /// ceiling that defaulted to "deny all" would make every install depend on
-    /// an administrator having enumerated it.
+    /// A negative ceiling. An **absent** record imposes no constraint, and a
+    /// record may be bound to one revision or to every revision.
     Administrator,
+}
+
+/// Which revisions a stored record applies to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrantBinding {
+    /// Exactly one revision, named by its verified content hash. The **only**
+    /// binding an owner approval may carry.
+    Revision(String),
+    /// Every revision of this subject. An administrator-only binding: it can
+    /// only ever *restrict* (the admin term is intersected like every other),
+    /// so making it outlive an update cannot widen anything.
+    AnyRevision,
+}
+
+impl GrantBinding {
+    /// Whether a record with this binding speaks about `revision`.
+    pub fn applies_to(&self, revision: &str) -> bool {
+        match self {
+            Self::Revision(bound) => bound == revision,
+            Self::AnyRevision => true,
+        }
+    }
+
+    /// The token this binding is persisted as.
+    pub fn token(&self) -> &str {
+        match self {
+            Self::Revision(bound) => bound,
+            Self::AnyRevision => ANY_REVISION,
+        }
+    }
+
+    /// Parse a persisted token: the wildcard, or a content hash.
+    fn parse(token: &str) -> Result<Self, GrantError> {
+        if token == ANY_REVISION {
+            return Ok(Self::AnyRevision);
+        }
+        Ok(Self::Revision(revision_id(token)?))
+    }
 }
 
 /// Proof that a configuration layer is permitted to carry approvals at all.
@@ -147,11 +214,12 @@ impl TrustedScope {
     }
 }
 
-/// One persisted approval, bound to an exact subject **and** revision.
+/// One persisted record, bound to an exact subject and to one revision (an
+/// owner approval) or to every revision (an administrator ceiling).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartGrant {
     subject: CapabilitySubject,
-    revision: String,
+    binding: GrantBinding,
     approved: BTreeSet<CapabilityAccess>,
 }
 
@@ -168,9 +236,33 @@ impl PartGrant {
     ) -> Result<Self, GrantError> {
         Ok(Self {
             subject,
-            revision: revision_id(revision)?,
+            binding: GrantBinding::Revision(revision_id(revision)?),
             approved: approved.into_iter().collect(),
         })
+    }
+
+    /// Record a **revision-independent administrator ceiling** of `approved`
+    /// for `subject`.
+    ///
+    /// Unlike [`Self::new`] this record stays in force when the publisher ships
+    /// a new revision and the owner re-approves, which is what makes the
+    /// administrator tier a ceiling rather than a per-revision opinion. It can
+    /// only restrict: the admin term is intersected with the signed request and
+    /// with every other term, so it can never introduce an atom.
+    ///
+    /// Resolution refuses this binding in the owner slot
+    /// ([`GrantError::UnboundApproval`]): an owner approval that outlived its
+    /// revision would be precisely the inherited-consent hole revision binding
+    /// exists to close.
+    pub fn ceiling(
+        subject: CapabilitySubject,
+        approved: impl IntoIterator<Item = CapabilityAccess>,
+    ) -> Self {
+        Self {
+            subject,
+            binding: GrantBinding::AnyRevision,
+            approved: approved.into_iter().collect(),
+        }
     }
 
     /// Subject this approval belongs to.
@@ -178,9 +270,14 @@ impl PartGrant {
         &self.subject
     }
 
-    /// Revision this approval activates for, and only for.
+    /// Which revisions this record applies to.
+    pub fn binding(&self) -> &GrantBinding {
+        &self.binding
+    }
+
+    /// The persisted revision token: a content hash, or [`ANY_REVISION`].
     pub fn revision(&self) -> &str {
-        &self.revision
+        self.binding.token()
     }
 
     /// Canonical approved atoms.
@@ -241,8 +338,24 @@ impl TrustedGrants {
                     &record.publisher,
                     &record.publisher_key,
                 )?;
-                let grant = PartGrant::new(subject, &record.revision, record.approved)?;
-                view.grants.insert(part, grant);
+                let binding = GrantBinding::parse(&record.revision)?;
+                // An owner layer may not persist a record that outlives its
+                // revision. Rejected at the parse boundary, loudly, as well as
+                // structurally in `resolve_part`.
+                if binding == GrantBinding::AnyRevision && scope.role == GrantRole::Owner {
+                    return Err(GrantError::UnboundApproval {
+                        role: GrantRole::Owner,
+                        part: part.part_id,
+                    });
+                }
+                view.grants.insert(
+                    part,
+                    PartGrant {
+                        subject,
+                        binding,
+                        approved: record.approved.into_iter().collect(),
+                    },
+                );
             }
         }
         if let Some(raw) = entry.get(UPDATE_POLICY_KEY) {
@@ -332,7 +445,7 @@ impl TrustedGrants {
                 serde_json::to_value(GrantDocument {
                     publisher: grant.subject.publisher().to_string(),
                     publisher_key: grant.subject.publisher_key().to_string(),
-                    revision: grant.revision.clone(),
+                    revision: grant.binding.token().to_string(),
                     approved: grant.approved.iter().cloned().collect(),
                 })
                 .unwrap_or(J::Null),
@@ -599,14 +712,36 @@ pub fn resolve_part(
         part_type: subject.part_type(),
         part_id: subject.part_id().to_string(),
     };
+    // Structural backstop for the parse-time check in `from_document`: an owner
+    // view assembled in memory must not smuggle in a record that outlives its
+    // revision either. Checked across the whole view, not just this part, so an
+    // unbound owner record can never sit latent behind a part that happens not
+    // to be resolved today.
+    if let Some((unbound, _)) = owner
+        .grants
+        .iter()
+        .find(|(_, grant)| grant.binding == GrantBinding::AnyRevision)
+    {
+        return Err(GrantError::UnboundApproval {
+            role: GrantRole::Owner,
+            part: unbound.part_id.clone(),
+        });
+    }
     let empty = CapabilityAuthority::new(subject.clone(), []);
 
     let (owner_status, owner_term) = applicable(owner, &part, &subject, &revision);
     let (admin_status, admin_limit) = applicable(admin, &part, &subject, &revision);
     // Asymmetry by design: an absent owner approval denies, an absent
-    // administrator record imposes no ceiling (see `GrantRole`). An
-    // administrator record bound to another revision is inapplicable and
-    // therefore also imposes no ceiling; it never grants.
+    // administrator record imposes no ceiling (see `GrantRole`).
+    //
+    // An administrator record bound to ANOTHER revision is inapplicable and
+    // therefore imposes no ceiling either. That is the correct reading of a
+    // record that names one revision — but it used to be the *only* reading
+    // available, which made every ceiling lapse on update. An administrator who
+    // means "never more than this, whatever ships next" records the ceiling
+    // with `GrantBinding::AnyRevision` (`PartGrant::ceiling`), which stays
+    // `Active` here at every revision of the same subject. Either way the term
+    // is intersected, so the administrator tier can only ever restrict.
     let admin_term = match admin_status {
         ApprovalStatus::Active => admin_limit.unwrap_or_else(|| empty.clone()),
         _ => CapabilityAuthority::new(subject.clone(), requested.requested().iter().cloned()),
@@ -695,9 +830,9 @@ fn applicable(
 ) -> (ApprovalStatus, Option<CapabilityAuthority>) {
     match view.grants.get(part) {
         None => (ApprovalStatus::Absent, None),
-        Some(grant) if grant.subject != *subject || grant.revision != revision => (
+        Some(grant) if grant.subject != *subject || !grant.binding.applies_to(revision) => (
             ApprovalStatus::Inapplicable {
-                recorded_revision: grant.revision.clone(),
+                recorded_revision: grant.binding.token().to_string(),
             },
             None,
         ),
@@ -726,6 +861,20 @@ pub enum GrantError {
     /// An ambient or command-line layer is not a durable, auditable approval.
     #[error("configuration scope {0:?} cannot carry a durable capability approval")]
     UntrustedApprovalScope(Scope),
+    /// A record that applies to every revision was found in a layer that is not
+    /// allowed to hold one. Only an administrator ceiling may outlive a
+    /// revision; an owner approval that did would inherit consent for bytes the
+    /// approver never saw.
+    #[error(
+        "a {role:?} layer may not record an approval that applies to every revision: \
+         '{part}' is bound to '*'"
+    )]
+    UnboundApproval {
+        /// Role of the offending layer.
+        role: GrantRole,
+        /// Part the offending record names.
+        part: String,
+    },
     /// An owner view was supplied where a ceiling was required, or vice versa.
     #[error("expected a {expected:?} grant layer, got {found:?}")]
     RoleMismatch {
