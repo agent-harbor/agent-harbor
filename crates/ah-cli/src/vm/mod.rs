@@ -308,6 +308,15 @@ fn new_hyperv_orchestrator() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError> 
     Ok(Box::new(ah_vm::backends::hyperv::HyperVOrchestrator::new()?))
 }
 
+/// GOSTI2 PR-5: the thin subprocess binding to the gosti (`vm-harness`) VM
+/// backend library. This is the campaign's single VM-backend implementation;
+/// the native Rust backends above are superseded (PR-6 removes them). The
+/// binary path / backend come from `AH_VM_HARNESS_BIN` / `AH_VM_HARNESS_BACKEND`
+/// (see `ah_vm::backends::gosti`).
+fn new_gosti_orchestrator() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError> {
+    Ok(Box::new(ah_vm::backends::gosti::GostiOrchestrator::new()))
+}
+
 fn new_docker_orchestrator() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError> {
     ah_vm::backends::docker::DockerOrchestrator::detect()
         .map(|orch| Box::new(orch) as Box<dyn VmOrchestrator>)
@@ -353,6 +362,16 @@ fn local_orchestrator_specs() -> &'static [LocalOrchestratorSpec] {
 /// Returns an error if a specific orchestrator is requested but is not
 /// available, or if no orchestrators are available in auto mode.
 pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOrchestrator>>> {
+    // GOSTI2 PR-5: let the default (`auto`) path opt onto the gosti binding via
+    // env without touching any call site. An explicit `--orchestrator <id>`
+    // still wins. Setting `AH_VM_ORCHESTRATOR=gosti` makes gosti the default.
+    let env_default = std::env::var("AH_VM_ORCHESTRATOR").ok();
+    let orchestrator_flag = if orchestrator_flag == "auto" {
+        env_default.as_deref().unwrap_or("auto")
+    } else {
+        orchestrator_flag
+    };
+
     if orchestrator_flag == "auto" {
         let mut orchestrators: Vec<Box<dyn VmOrchestrator>> = Vec::new();
 
@@ -397,6 +416,13 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
                 .with_context(|| format!("Failed to initialize {} orchestrator", spec.id))?
         } else {
             match orchestrator_flag {
+                // GOSTI2 PR-5 — the gosti subprocess binding (single VM
+                // backend). Not part of the `auto` sweep: it is selected
+                // explicitly (`--orchestrator gosti`) or via
+                // `AH_VM_ORCHESTRATOR=gosti`, so existing hosts are unchanged.
+                "gosti" => {
+                    new_gosti_orchestrator().context("Failed to initialize gosti orchestrator")?
+                }
                 // SC13 — cloud orchestrators.
                 "aws-ec2" => Box::new(
                     ah_cloud_vm::aws::AwsEc2Orchestrator::from_default_chain()
@@ -433,7 +459,7 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
                 // `create_vm_orchestrator` (the `ah agent start` path) but
                 // require richer config than `ah vm` exposes today.
                 other => bail!(
-                    "Unknown orchestrator '{}'. Valid options: auto, tart, lima, qemu, hyperv, docker, \
+                    "Unknown orchestrator '{}'. Valid options: auto, gosti, tart, lima, qemu, hyperv, docker, \
                          aws-ec2, gcp-compute, hetzner-cloud, digitalocean. \
                          azure-vm / oci-compute / ovh-cloud / openstack are registered for the \
                          `ah agent start --sandbox vm --vm-orchestrator <id>` path.",

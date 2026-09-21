@@ -31,6 +31,7 @@
 //! trait implementation (which delegates to `create_vm` + `start_vm`).
 
 pub mod docker;
+pub mod gosti;
 pub mod hyperv;
 pub mod lima;
 pub mod qemu_kvm;
