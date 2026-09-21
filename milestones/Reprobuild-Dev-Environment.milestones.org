@@ -1427,15 +1427,25 @@
           for the REVIEW launch path: =launcher_for_agent= in =review.rs= has
           an =extra_args= slot that lands flags right after the subcommand
           (=CloudCopilot= already passes =--cloud= through it), and =Copilot= /
-          =CloudCopilot= now pass =--no-auto-update= the same way. What REMAINS
-          is the DIRECT =ah copilot= path, which assembles its command through
-          =AgentStartArgs::run= rather than =launcher_for_agent= — the flag has
-          to be threaded there too — and, for launches that bypass =ah=
-          entirely, a catalog realization shipping a wrapper the native launch
-          hits. (The review.rs change is compile-verified: a foreground
-          =cargo check -p ah-cli= timed out at ten minutes, but the same check
-          run in the BACKGROUND finished clean, exit 0. =--no-auto-update= is a
-          confirmed copilot global flag.)
+          =CloudCopilot= now pass =--no-auto-update= the same way. The DIRECT
+          native path is ALSO done: the suites launch Copilot through
+          =prepare_launch= in =ah-agents/src/copilot.rs= (the pty/gui
+          launchers build the native process there), which now prepends
+          =--no-auto-update= as the first argument, before the prompt and tool
+          args. So both =ah=-driven launch paths — review and direct/native —
+          now pin the version. The only launch that still self-updates is a
+          RAW =copilot= that bypasses =ah= entirely (a script or shell running
+          it straight off PATH); that one needs a catalog realization shipping
+          a wrapper the native launch hits, which reprobuild cannot express for
+          a bare exe today (a launcher wrapping a native binary would itself
+          have to be a compiled exe). That last gap is the remaining piece.
+
+          Both landed changes are verified: the foreground =cargo check= times
+          out at ten minutes on this workstation, but the same checks run in
+          the BACKGROUND finished clean (=ah-cli= and =ah-agents= both exit 0),
+          and the new unit test
+          =test_prepare_launch_pins_version_with_no_auto_update= passes
+          (1 passed, asserting =--no-auto-update= is the first argument).
     - [X] Keep non-redistributable payloads fetch-on-user-behalf and out of
           the shared cache, enforced by policy rather than by documentation.
           =nonRedistributable = true= on a tarball provisioning entry now
