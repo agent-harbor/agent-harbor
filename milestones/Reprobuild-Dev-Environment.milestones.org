@@ -1236,12 +1236,38 @@
           upstream source and a locked dependency graph rather than repacked
           release binaries.
 
-          M2 built the two shapes this needs and proved them on eight small
-          CLIs, so the mechanism is no longer the obstacle: =codex= and
-          =goose= are Rust and would go through =cargo_package= with a
-          committed =cargo-vendor.manifest=. What is missing for the other
-          three is the npm channel above. =opencode= is a Bun/TypeScript
-          build, which is a third shape again.
+          M2 built the =cargo_package= + committed =cargo-vendor.manifest=
+          shape and proved it on eight small CLIs — but that is NOT
+          sufficient for =codex= and =goose=, and this was measured rather
+          than assumed. Both pull GIT dependencies, which the vendor
+          manifest cannot express: it lists crates.io tarballs only
+          (=static.crates.io/crates/<name>/…= + the Cargo.lock checksum),
+          and =tools/cargo_vendor_manifest.nim= errors out on the first
+          =git+= source rather than emit a line it cannot honour. Confirmed
+          against the pinned revisions: =codex-rs/Cargo.lock= at
+          =rust-v0.154.0= pulls =appcontainer_common= from
+          =git+https://github.com/microsoft/mxc=, and =goose='s
+          =Cargo.lock= at =v1.50.1= pulls three crates from
+          =git+https://github.com/agentclientprotocol/rust-sdk= plus one
+          from =git+https://github.com/jbg/cudaforge=. The eight CLIs M2
+          proved (cargo-nextest, taplo, cargo-sort, prek, just, jq, shfmt,
+          addlicense) are all crates.io-only, which is why the gap did not
+          surface there.
+
+          So the Rust half of this item is blocked on a REPROBUILD feature,
+          not a recipe: the cargo-vendor convention
+          (=libs/repro_project_dsl/cargo_vendor.nim=,
+          =libs/repro_standard_provider/…/cargo_vendor_action.nim=, and the
+          generator tool) has to learn cargo's git-source vendoring — a
+          per-source =[source."git+…"] replace-with= block in
+          =.cargo/config.toml=, the git tree fetched at its rev and unpacked
+          with the =.cargo-checksum.json= cargo computes specially for git
+          sources, and a manifest format that can carry the (git url, rev,
+          crate path, content hash) tuple for each crate a git repo
+          provides. That is a real multi-hour feature with exact
+          cargo-compat details, ahead of the large offline agent builds
+          themselves. The npm channel (=gemini-cli=, =qwen-code=) and
+          =opencode='s Bun/TypeScript build remain the other two shapes.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
