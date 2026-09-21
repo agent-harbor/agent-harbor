@@ -187,37 +187,88 @@ pub fn load_all_with_injected(
     cli_layer: Option<&J>,
     injected: &[InjectedLayer],
 ) -> Result<Resolved> {
+    load_all_with_policy(paths, cli_layer, injected, FileLayerPolicy::IgnoreInvalid)
+}
+
+/// How callers handle unreadable or invalid file-backed configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileLayerPolicy {
+    /// Preserve the historical best-effort CLI loading behavior.
+    IgnoreInvalid,
+    /// Reject invalid or unreadable layers, and a missing explicitly selected
+    /// CLI config. Missing optional system/user/repository layers remain valid.
+    /// Diagnostics name the layer/path, never its potentially secret contents.
+    RejectInvalid,
+}
+
+fn load_file_layer(
+    path: &std::path::Path,
+    scope: Scope,
+    policy: FileLayerPolicy,
+) -> Result<Option<loader::Layer>> {
+    if policy == FileLayerPolicy::IgnoreInvalid {
+        return Ok(path.exists().then(|| loader::read_layer_from_file(path, scope).ok()).flatten());
+    }
+    let present = path.try_exists().map_err(|_| {
+        anyhow::anyhow!(
+            "cannot inspect {scope:?} configuration layer at {}",
+            path.display()
+        )
+    })?;
+    if !present {
+        anyhow::ensure!(
+            scope != Scope::CliConfig,
+            "missing explicit {scope:?} configuration layer at {}",
+            path.display()
+        );
+        return Ok(None);
+    }
+    // TOML/schema errors can quote the source value. Do not attach that error
+    // chain to this pre-allocation validation diagnostic.
+    loader::read_layer_from_file(path, scope).map(Some).map_err(|_| {
+        anyhow::anyhow!(
+            "unreadable or invalid {scope:?} configuration layer at {}",
+            path.display()
+        )
+    })
+}
+
+/// Load the same layers and precedence as [`load_all_with_injected`], with an
+/// explicit file-error policy. Resource preparation uses strict loading so an
+/// invalid later scope cannot silently select a default service after an earlier
+/// service has already been allocated. No alternative merger or discovery rules.
+pub fn load_all_with_policy(
+    paths: &paths::Paths,
+    cli_layer: Option<&J>,
+    injected: &[InjectedLayer],
+    policy: FileLayerPolicy,
+) -> Result<Resolved> {
     use Scope::*;
 
     let mut prov = provenance::Provenance::default();
     let mut json = serde_json::json!({});
 
     // Load file layers, keeping them alive for the merge process.
-    let system_layer = paths
-        .system
-        .exists()
-        .then(|| loader::read_layer_from_file(&paths.system, System).ok())
-        .flatten();
-    let user_layer = paths
-        .user
-        .exists()
-        .then(|| loader::read_layer_from_file(&paths.user, User).ok())
-        .flatten();
+    let system_layer = load_file_layer(&paths.system, System, policy)?;
+    let user_layer = load_file_layer(&paths.user, User, policy)?;
     let repo_layer = paths
         .repo
         .as_ref()
-        .and_then(|p| p.exists().then(|| loader::read_layer_from_file(p, Repo).ok()))
+        .map(|p| load_file_layer(p, Repo, policy))
+        .transpose()?
         .flatten();
     let repo_user_layer = paths
         .repo_user
         .as_ref()
-        .and_then(|p| p.exists().then(|| loader::read_layer_from_file(p, RepoUser).ok()))
+        .map(|p| load_file_layer(p, RepoUser, policy))
+        .transpose()?
         .flatten();
     let env_layer = env::env_overlay()?;
     let cli_config_layer = paths
         .cli_config
         .as_ref()
-        .and_then(|p| p.exists().then(|| loader::read_layer_from_file(p, CliConfig).ok()))
+        .map(|p| load_file_layer(p, CliConfig, policy))
+        .transpose()?
         .flatten();
 
     // Assemble every layer as (json, scope, fragment). File/env/CLI layers carry
@@ -436,6 +487,79 @@ fn enforcement_from_layer(system_json: &J) -> enforcement::Enforcement {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Verifies that [`FileLayerPolicy::RejectInvalid`] refuses every malformed or
+    /// unreadable file-backed layer, that its diagnostics name only the scope and
+    /// the path (never the file's — potentially secret — contents), that a missing
+    /// *explicitly selected* CLI config is an error while missing optional layers
+    /// are not, and that the legacy `IgnoreInvalid` behavior and CLI precedence are
+    /// unchanged.
+    #[test]
+    fn test_strict_file_policy_rejects_invalid_layers_without_exposing_values() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut paths = paths::Paths {
+            system: root.path().join("system.toml"),
+            user: root.path().join("user.toml"),
+            repo: Some(root.path().join("repo.toml")),
+            repo_user: Some(root.path().join("repo-user.toml")),
+            cli_config: None,
+        };
+        let flags = serde_json::json!({"ui": "tui"});
+        let strict = |paths: &paths::Paths| {
+            load_all_with_policy(paths, Some(&flags), &[], FileLayerPolicy::RejectInvalid)
+        };
+        assert_eq!(strict(&paths)?.json, load_all(&paths, Some(&flags))?.json);
+        for (path, scope) in [
+            (paths.system.clone(), Scope::System),
+            (paths.user.clone(), Scope::User),
+            (paths.repo.clone().unwrap(), Scope::Repo),
+            (paths.repo_user.clone().unwrap(), Scope::RepoUser),
+            (root.path().join("explicit.toml"), Scope::CliConfig),
+        ] {
+            if scope == Scope::CliConfig {
+                paths.cli_config = Some(path.clone());
+            }
+            for invalid in [
+                "secret-value = [malformed-private-token",
+                "ui = 'private-invalid-token'",
+            ] {
+                std::fs::write(&path, invalid)?;
+                let error = strict(&paths).expect_err("strict policy accepted invalid layer");
+                let diagnostic = format!("{error:#}");
+                assert!(
+                    diagnostic.contains(&format!("{scope:?}"))
+                        && diagnostic.contains(&path.display().to_string())
+                );
+                assert!(
+                    !diagnostic.contains("private-token")
+                        && !diagnostic.contains("private-invalid-token")
+                );
+                assert_eq!(
+                    load_all(&paths, Some(&flags))?.json["ui"],
+                    "tui",
+                    "legacy ignore policy changed"
+                );
+            }
+            std::fs::remove_file(&path)?;
+            std::fs::create_dir(&path)?;
+            assert!(strict(&paths).is_err(), "unreadable file layer was ignored");
+            std::fs::remove_dir(&path)?;
+            if scope == Scope::CliConfig {
+                assert!(strict(&paths).unwrap_err().to_string().contains("missing explicit"));
+            } else {
+                strict(&paths)?;
+            }
+            std::fs::write(&path, "ui = 'webui'")?;
+            let selected = strict(&paths)?;
+            assert_eq!(
+                selected.json["ui"], "tui",
+                "strict policy changed CLI precedence"
+            );
+            assert_eq!(selected.json, load_all(&paths, Some(&flags))?.json);
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
 
     /// Verifies that TOML configuration files are correctly parsed into JSON,
     /// including nested tables and their key-value pairs.
