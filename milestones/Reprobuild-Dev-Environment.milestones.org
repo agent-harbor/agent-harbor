@@ -1474,6 +1474,23 @@
           manifest: the generator downloads and sha256s every archive, ~1.3k
           npm fetches, which belongs with the recipe that consumes it, not
           ahead of it.)
+
+          The piece ABOVE the resolver was traced too, and it is the larger
+          one: a from-source npm build needs its closure fetched and placed so
+          =npm ci --offline= (or the bundle script directly) resolves without
+          the network, and reprobuild's existing =closureManifest= does not
+          serve this — it is a field on =TarballProvisioningDef= (the vendor
+          tarball path), not something a =build:= block or =from_source_custom=
+          shell action can consume. So the JS from-source tier needs a
+          from-source-NPM convention — fetch the build closure, materialize it
+          into =node_modules=, run =npm ci --offline= then the project's bundle
+          script — the npm analog of the =from-source-cargo= convention, and
+          mechanism work of that scale, sitting on top of the (now done)
+          resolver. That, then the per-agent recipes, then the CI-runner-class
+          builds, is the full shape of the JS from-source tier; the Rust side
+          (codex/goose) is the =from-source-cargo= convention that already
+          exists plus the hundreds-of-crates build and, for codex, the
+          rustc-1.94 floor.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
