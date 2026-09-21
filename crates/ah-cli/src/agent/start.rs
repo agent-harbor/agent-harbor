@@ -7667,10 +7667,16 @@ impl AgentStartArgs {
     ) -> bool {
         let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
         if let Err(error) = registry.load().await {
+            // The cause itself is withheld, as established by `3d48bd312`:
+            // `ah_credentials::Error` renders its source, and `Error::Toml`
+            // quotes the offending line of `accounts.toml` verbatim — a line
+            // that can itself be a secret. `public_classification` is derived
+            // from the variant, never from file content, so it keeps this WARN
+            // actionable without turning the log into a disclosure channel.
             tracing::warn!(
                 account = %account.name,
                 agent = ?account.agent,
-                error = %error,
+                error_kind = error.public_classification(),
                 "Could not load credential registry while checking agent-home credential ownership"
             );
             return false;
@@ -12122,6 +12128,96 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// The agent-home credential-ownership check must not log the credential
+    /// registry's *source* when the registry fails to load.
+    ///
+    /// `ah_credentials::Error::Toml` renders the TOML decoder diagnostic, and
+    /// that diagnostic quotes the offending line of `accounts.toml` verbatim —
+    /// a line that can itself be a secret. Commit `3d48bd312` established the
+    /// rule for `resolve_account`; this WARN is the same leak on the ordinary
+    /// `ah agent start` path, where it fires without any opt-in and lands in
+    /// whatever log sink the launch is wired to.
+    ///
+    /// The WARN must stay useful rather than be blanked, so this also pins that
+    /// it still reports the account, the agent and a variant-derived
+    /// classification of the failure.
+    ///
+    /// The leak assertion is made over the **whole** captured log rather than
+    /// line by line: `toml::de::Error` renders multi-line and puts the offending
+    /// source on a continuation line, so a per-line assertion passes while the
+    /// secret is being written.
+    #[tokio::test]
+    async fn agent_home_ownership_check_does_not_log_the_registry_source() {
+        use std::io::Write as _;
+        use tracing::instrument::WithSubscriber as _;
+
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-agent-home-ownership-registry-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "starting agent-home ownership WARN leak regression\n",
+        )
+        .unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(std::sync::Mutex::new(
+                std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
+            ))
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let storage = tempfile::TempDir::new().expect("credentials storage");
+        let credentials_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        };
+        std::fs::write(
+            credentials_config.accounts_file().unwrap(),
+            "secret = start-ownership-secret-canary INVALID",
+        )
+        .unwrap();
+        let account = ah_credentials::Account::new("pinned".to_string(), AgentSoftware::Codex);
+
+        let multiple =
+            AgentStartArgs::has_multiple_active_accounts_for_agent(&credentials_config, &account)
+                .with_subscriber(dispatch.clone())
+                .await;
+        assert!(
+            !multiple,
+            "an unloadable registry cannot prove multiple active accounts; log: {}",
+            log_path.display()
+        );
+
+        drop(dispatch);
+        let captured = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !captured.contains("canary"),
+            "the credential registry source leaked into the ownership-check WARN; log: {}\n{captured}",
+            log_path.display()
+        );
+        assert!(
+            captured.contains(
+                "Could not load credential registry while checking agent-home credential ownership"
+            ),
+            "the WARN must still be emitted; log: {}\n{captured}",
+            log_path.display()
+        );
+        assert!(
+            captured.contains("pinned") && captured.contains("malformed TOML"),
+            "the WARN must still name the account and classify the failure; log: {}\n{captured}",
+            log_path.display()
+        );
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
+            "ownership check warned with a classification and without the registry source"
+        )
+        .unwrap();
+    }
 
     // ==================================================================
     // Home isolation — an isolated caller must be able to redirect every

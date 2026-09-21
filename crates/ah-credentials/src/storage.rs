@@ -127,8 +127,45 @@ async fn create_dir_with_permissions(path: &Path, mode: u32) -> Result<()> {
 pub async fn load_registry(config: &CredentialsConfig) -> Result<AccountRegistry> {
     let accounts_file = config.accounts_file()?;
 
-    if !accounts_file.exists() {
-        return Ok(AccountRegistry::new());
+    // "Is there a registry yet?" must be answered by `NotFound` specifically,
+    // not by `Path::exists()`.
+    //
+    // `Path::exists()` is `metadata().is_ok()`, so it answers *false* for every
+    // reason a stat can fail — permission denied, a reparse/symlink loop, a
+    // failing disk — not only for genuine absence. Swallowing those into
+    // `Ok(AccountRegistry::new())` publishes a phantom *empty* registry for a
+    // store that is present but unreadable, and every caller then reasons from
+    // an inventory it was never able to read. Concretely, it defeats the
+    // explicit `--account` fail-closed guard in ah-cli's `resolve_account`
+    // (commit `3d48bd312`): that guard only fires on `Err`, so an unreadable
+    // registry instead reaches account lookup, misses, and tells the user
+    // "Account 'x' not found. Run 'ah credentials list'" — pointing them at a
+    // registry that is sitting right there and that they simply cannot read.
+    //
+    // `metadata` (which follows links) rather than `symlink_metadata`, so that
+    // this probe answers the same question as the `read_to_string` below, which
+    // also follows links. The cases differ:
+    //
+    // * A *dangling* symlink keeps today's answer of "absent" — the target
+    //   really is gone, and the following read would fail with `NotFound`
+    //   anyway. `symlink_metadata` would report `Ok` here and turn a missing
+    //   registry into a hard error, a behaviour change beyond this fix.
+    // * A symlink *loop*, or a link whose target cannot be read, is not
+    //   absence; `metadata` reports it as the error it is and we propagate.
+    //
+    // Note this is deliberately not the same choice as the sibling
+    // `create_dir_with_permissions`, which uses `symlink_metadata` and rejects
+    // symlinks outright. That function is about to create and then trust a
+    // directory, so it must refuse a substituted link. Refusing a symlinked
+    // `accounts.toml` would instead be a new storage policy — it would break
+    // anyone who keeps the registry in a dotfiles checkout — and is not what
+    // this fix is for.
+    match async_fs::metadata(&accounts_file).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AccountRegistry::new());
+        }
+        Err(error) => return Err(Error::Io(error)),
     }
 
     let content = async_fs::read_to_string(&accounts_file).await?;
@@ -974,5 +1011,161 @@ mod tests {
             "{WRITERS} writers x {ITERATIONS} saves published {} bytes intact",
             published.len()
         ));
+    }
+
+    /// A registry that is present but cannot be stat-ed must be reported as an
+    /// error, never silently substituted by an *empty* registry.
+    ///
+    /// `load_registry` used `Path::exists()` to decide "is there a registry
+    /// yet?". `Path::exists()` is `metadata().is_ok()`, so it answers *false*
+    /// for permission denied, for a symlink/reparse loop and for I/O failures —
+    /// not only for genuine absence. Each of those produced `Ok(empty)`: a
+    /// phantom inventory for a store that is really there.
+    ///
+    /// The user-visible consequence is in ah-cli. `resolve_account`'s explicit
+    /// `--account` guard (commit `3d48bd312`) fails closed only on `Err`, so a
+    /// phantom empty registry sails past it into account lookup, misses, and
+    /// reports "Account 'x' not found. Run 'ah credentials list'" — directing
+    /// the user to inspect a registry that exists and that they cannot read.
+    ///
+    /// Genuine absence must keep returning `Ok(empty)`; that is the documented
+    /// first-run behaviour and is asserted here first so that the fix cannot be
+    /// mistaken for "propagate every stat failure".
+    #[tokio::test]
+    async fn unreadable_registry_is_an_error_not_a_phantom_empty_registry() {
+        let log = TestLog::new("unreadable_registry_is_not_empty");
+
+        // Genuine absence: still `Ok(empty)`.
+        let storage = tempfile::TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        };
+        let accounts_file = config.accounts_file().expect("resolve accounts.toml path");
+        assert!(
+            !accounts_file.exists(),
+            "fixture must start without a registry"
+        );
+        assert!(
+            load_registry(&config)
+                .await
+                .expect("a genuinely absent registry must stay a successful empty load")
+                .is_empty(),
+            "an absent registry must still load as empty; log: {}",
+            log.path().display()
+        );
+
+        // A registry path that is present but unresolvable. A symlink loop is
+        // the portable way to make `metadata()` fail with something other than
+        // `NotFound` while nothing is actually missing: `exists()` reports
+        // `false` here, which is precisely the misreading being fixed.
+        let looped = accounts_file.with_extension("toml.loop");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&looped, &accounts_file)
+            .and_then(|()| std::os::unix::fs::symlink(&accounts_file, &looped));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&looped, &accounts_file)
+            .and_then(|()| std::os::windows::fs::symlink_file(&accounts_file, &looped));
+
+        match linked {
+            Ok(()) => {
+                assert!(
+                    !accounts_file.exists(),
+                    "the loop fixture must be one `exists()` calls false; log: {}",
+                    log.path().display()
+                );
+                let error = load_registry(&config)
+                    .await
+                    .expect_err("a present but unresolvable registry must not load as empty");
+                assert_ne!(
+                    error.public_classification(),
+                    "not found",
+                    "an unresolvable registry must not be classified as absent: {error}; log: {}",
+                    log.path().display()
+                );
+                log.append(format!(
+                    "unresolvable registry reported as {}",
+                    error.public_classification()
+                ));
+                fs::remove_file(&accounts_file).expect("remove loop link");
+                fs::remove_file(&looped).expect("remove loop link");
+            }
+            Err(error) => {
+                // Creating a symlink needs Developer Mode or
+                // SeCreateSymbolicLinkPrivilege on Windows; unix always allows
+                // it, so there a failure is a real fault and must not pass.
+                if !cfg!(windows) {
+                    panic!(
+                        "creating a symlink loop must succeed on this platform: {error}; log: {}",
+                        log.path().display()
+                    );
+                }
+                log.append(format!(
+                    "symlink loop unavailable on this host ({error}); relying on the \
+                     unresolvable-path case below"
+                ));
+            }
+        }
+
+        // A path the platform cannot even express. This runs everywhere,
+        // including a Windows host that refuses to create symlinks, and pins
+        // the same branch: a non-`NotFound` stat failure is an error, not an
+        // empty registry.
+        let unresolvable = CredentialsConfig {
+            storage_path: Some(std::path::PathBuf::from("credentials\0storage")),
+            ..Default::default()
+        };
+        let error = load_registry(&unresolvable)
+            .await
+            .expect_err("a registry path that cannot be resolved must not load as empty");
+        assert_ne!(
+            error.public_classification(),
+            "not found",
+            "an unresolvable registry path must not be classified as absent: {error}; log: {}",
+            log.path().display()
+        );
+
+        // The literal defect: a registry whose directory denies access. Only
+        // unix can construct this — on Windows `CreateFileW` with a zero
+        // desired-access mask succeeds against a full DENY ACE, so `metadata()`
+        // does not fail there and the case is unreachable rather than untested.
+        // `root` bypasses the mode bits, so a root test runner cannot build it
+        // either.
+        #[cfg(unix)]
+        {
+            if unsafe { libc::geteuid() } == 0 {
+                log.append("running as root: permission-denied case is not constructible");
+            } else {
+                let denied = tempfile::TempDir::new().expect("create denied storage directory");
+                let config = CredentialsConfig {
+                    storage_path: Some(denied.path().to_path_buf()),
+                    ..Default::default()
+                };
+                fs::write(config.accounts_file().unwrap(), "accounts = []")
+                    .expect("write a real registry that will become unreadable");
+                fs::set_permissions(denied.path(), fs::Permissions::from_mode(0o000))
+                    .expect("drop all permissions on the storage directory");
+
+                let outcome = load_registry(&config).await;
+
+                // Restore before any assertion so a failure cannot leave an
+                // undeletable temporary directory behind.
+                fs::set_permissions(denied.path(), fs::Permissions::from_mode(0o700))
+                    .expect("restore permissions on the storage directory");
+
+                let error =
+                    outcome.expect_err("an unreadable registry must not load as an empty registry");
+                assert_eq!(
+                    error.public_classification(),
+                    "permission denied",
+                    "an unreadable registry must be reported as such, not as absent: {error}; \
+                     log: {}",
+                    log.path().display()
+                );
+                log.append("unreadable registry reported as permission denied");
+            }
+        }
+
+        log.append("absent registry loads empty; present-but-unreadable registries fail loudly");
     }
 }

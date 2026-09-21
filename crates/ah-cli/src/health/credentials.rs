@@ -131,6 +131,17 @@ pub async fn collect_credential_health() -> CredentialHealthReport {
         }
     };
 
+    collect_credential_health_for(credentials_config).await
+}
+
+/// Collect credential account health for one explicit credential store.
+///
+/// Split out from [`collect_credential_health`] so that the report can be
+/// exercised against a fixture store rather than the invoking user's real
+/// credentials directory.
+async fn collect_credential_health_for(
+    credentials_config: CredentialsConfig,
+) -> CredentialHealthReport {
     // Check storage accessibility
     let storage_path = match credentials_config.storage_dir() {
         Ok(path) => path,
@@ -160,10 +171,55 @@ pub async fn collect_credential_health() -> CredentialHealthReport {
     // Load registry
     let registry = AccountRegistry::new(credentials_config.clone());
     if let Err(e) = registry.load().await {
-        return CredentialHealthReport::with_error(format!(
-            "Failed to load credential registry: {}",
-            e
-        ));
+        // Report the *classification* of the failure, never the failure itself.
+        //
+        // `ah_credentials::Error` renders its source, and `Error::Toml` quotes
+        // the offending line of `accounts.toml` verbatim — that line can be a
+        // secret, and this report is exactly the text people paste into issue
+        // trackers. `3d48bd312` established the rule; this is the same leak in
+        // its most exposed position.
+        //
+        // Blanking it would be its own regression: the fixed `resolve_account`
+        // sends users *here* to diagnose the registry, so "something went
+        // wrong" would make the recommended next step useless.
+        // `public_classification` is derived from the error variant (and, for
+        // I/O, `io::ErrorKind`), never from file content, so it distinguishes
+        // the repairs that actually differ — a malformed registry needs
+        // editing, a permission-denied one needs `chmod`/ACL work, a schema
+        // violation needs a field fixed — while disclosing nothing about the
+        // file's contents. The registry path is reported too: it is the one
+        // other thing the user needs and it is already in the report's
+        // `storage_path`. The full cause remains available on demand, and
+        // interactively rather than in a shareable artifact, via
+        // `ah credentials list`.
+        let classification = e.public_classification();
+        debug!(
+            error_kind = classification,
+            "Failed to load credential registry"
+        );
+        let accounts_file = credentials_config
+            .accounts_file()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "the credential registry".to_string());
+        return CredentialHealthReport {
+            // The storage directory itself was reachable; it is the registry
+            // inside it that could not be loaded. Saying otherwise would send
+            // the reader looking for a missing directory.
+            storage_accessible: true,
+            storage_path: Some(storage_path.display().to_string()),
+            agent_summaries: Vec::new(),
+            accounts: Vec::new(),
+            recommendations: vec![format!(
+                "Repair {accounts_file} ({classification}), then re-run 'ah health'. \
+                 Run 'ah credentials list' to see the underlying error in full; it is \
+                 withheld from this report because the report is meant to be shared and \
+                 the registry source can contain credentials."
+            )],
+            errors: vec![format!(
+                "Failed to load the credential registry at {accounts_file}: {classification}. \
+                 No account status could be collected."
+            )],
+        };
     }
 
     // Collect all accounts
@@ -292,6 +348,31 @@ pub fn format_credential_health_human(report: &CredentialHealthReport) -> String
 
     output.push_str("\n[Credential Accounts]\n");
 
+    // Errors first, and regardless of `storage_accessible`. A reachable storage
+    // directory whose registry could not be loaded collects no accounts, and
+    // the account-summary path below would render that as "No credential
+    // accounts stored." — the same phantom-empty misreading this report exists
+    // to expose. Say what failed, then the repair.
+    if !report.errors.is_empty() {
+        output.push_str(&format!(
+            "  {} Credential status could not be determined\n",
+            "X".red()
+        ));
+        if let Some(path) = &report.storage_path {
+            output.push_str(&format!("    Path: {}\n", path));
+        }
+        for error in &report.errors {
+            output.push_str(&format!("    Error: {}\n", error.as_str().red()));
+        }
+        if !report.recommendations.is_empty() {
+            output.push_str("\n  Recommendations:\n");
+            for rec in &report.recommendations {
+                output.push_str(&format!("    - {}\n", rec.as_str().yellow()));
+            }
+        }
+        return output;
+    }
+
     if !report.storage_accessible {
         output.push_str(&format!("  {} Storage not accessible\n", "X".red()));
         if let Some(path) = &report.storage_path {
@@ -416,6 +497,117 @@ mod tests {
         assert_eq!(
             report.status_level(),
             super::super::types::HealthStatusLevel::Warning
+        );
+    }
+
+    fn fixture_config(storage: &tempfile::TempDir) -> CredentialsConfig {
+        CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    /// `ah health` must never echo the credential registry's source, and must
+    /// still say enough to be worth running.
+    ///
+    /// This report is the artifact users paste into issue trackers, and
+    /// `ah_credentials::Error::Toml` renders the TOML decoder diagnostic, which
+    /// quotes the offending line of `accounts.toml` verbatim — that line can be
+    /// a secret (`3d48bd312`). Every surface of the report is checked: the
+    /// struct's `Debug`, its JSON serialization (the `--json` output) and the
+    /// human rendering.
+    ///
+    /// Withholding alone is not enough. `ah health` is what the fixed
+    /// `resolve_account` tells users to run when the registry cannot be loaded,
+    /// so a report that says only "something failed" is a regression. The
+    /// classification must be present, must be specific enough to pick a
+    /// repair, and must actually discriminate between failure modes — so a
+    /// second fixture with a different failure is required to produce a
+    /// different classification.
+    ///
+    /// All assertions are over the whole rendered text rather than line by
+    /// line, because the leaked decoder diagnostic is multi-line and places the
+    /// offending source on a continuation line.
+    #[tokio::test]
+    async fn health_report_classifies_a_bad_registry_without_echoing_it() {
+        let storage = tempfile::TempDir::new().expect("credentials storage");
+        let config = fixture_config(&storage);
+        let accounts_file = config.accounts_file().expect("accounts.toml path");
+        std::fs::write(
+            &accounts_file,
+            "secret = health-report-secret-canary INVALID",
+        )
+        .unwrap();
+
+        let report = collect_credential_health_for(config.clone()).await;
+        let json = serde_json::to_string(&report).expect("serialize health report");
+        let human = format_credential_health_human(&report);
+        let rendered = format!("{report:?}\n{json}\n{human}");
+
+        // Retain what `ah health` would actually print. What this report says
+        // is the substance of the fix, not an implementation detail, so it has
+        // to be inspectable after a run rather than reconstructable from format
+        // strings.
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-health-credential-report-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log_path, &rendered).unwrap();
+        eprintln!("rendered credential health report: {}", log_path.display());
+
+        assert!(
+            !rendered.contains("canary"),
+            "the credential registry source leaked into the health report:\n{rendered}"
+        );
+        assert_eq!(
+            report.status_level(),
+            super::super::types::HealthStatusLevel::Error,
+            "an unloadable registry must be reported as an error:\n{rendered}"
+        );
+        assert!(
+            human.contains("malformed TOML"),
+            "the report must classify the failure, not merely announce one:\n{human}"
+        );
+        assert!(
+            human.contains(&accounts_file.display().to_string()),
+            "the report must name the registry it could not load:\n{human}"
+        );
+        assert!(
+            human.contains("ah credentials list"),
+            "the report must point at where the full cause can be obtained:\n{human}"
+        );
+        assert!(
+            !human.contains("No credential accounts stored"),
+            "a registry that could not be read must never be rendered as an empty one:\n{human}"
+        );
+
+        // A different failure mode must produce a different classification,
+        // otherwise the classification carries no diagnostic value at all. A
+        // directory where `accounts.toml` belongs is readable as metadata and
+        // unreadable as a file on every platform.
+        let other_storage = tempfile::TempDir::new().expect("credentials storage");
+        let other_config = fixture_config(&other_storage);
+        std::fs::create_dir(other_config.accounts_file().unwrap()).unwrap();
+        let other = collect_credential_health_for(other_config).await;
+        let other_human = format_credential_health_human(&other);
+
+        assert!(
+            !other_human.contains("malformed TOML"),
+            "an unreadable registry must not be classified as a malformed one:\n{other_human}"
+        );
+        // The exact wording is platform-dependent (`EISDIR` on unix,
+        // `ERROR_ACCESS_DENIED` on Windows), but it must still name a repair
+        // rather than collapse every failure into one message — a
+        // classification that cannot discriminate is worth no more than the
+        // blanked report it replaced.
+        assert!(
+            other_human.contains("permission denied") || other_human.contains("I/O error"),
+            "an unreadable registry must still be classified:\n{other_human}"
+        );
+        assert_eq!(
+            other.status_level(),
+            super::super::types::HealthStatusLevel::Error,
+            "an unreadable registry must be reported as an error:\n{other_human}"
         );
     }
 

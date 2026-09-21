@@ -3304,8 +3304,13 @@ async fn resolve_per_reviewer_accounts(
     // registry directory in dev environments.
     let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
     if let Err(err) = registry.load().await {
+        // The cause is withheld (`3d48bd312`): `ah_credentials::Error` renders
+        // its source, and `Error::Toml` quotes the offending line of
+        // `accounts.toml` verbatim — a line that can itself be a secret. Only
+        // the variant-derived classification is logged.
         tracing::debug!(
-            "credentials registry load failed for review fan-out ({err:#}); \
+            error_kind = err.public_classification(),
+            "credentials registry load failed for review fan-out; \
              deferring to per-launcher resolution"
         );
         return Ok(vec![None; reviewers.len()]);
