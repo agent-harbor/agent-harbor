@@ -1390,10 +1390,23 @@
           the npm-provisioning item below, now [X]); what these runtimes newly
           unblock is the FROM-SOURCE tier — a =packages/source/<agent>/= that
           builds the agent from its own tree rather than repacking a published
-          bundle. For =opencode= that is =bun install= / =bun build= (the bun
-          runtime this session added); for =gemini-cli= / =qwen-code= an
-          esbuild-from-source build under node. That tier is unstarted and is
-          where the build compute lands.
+          bundle. That tier is unstarted and is where the build compute lands.
+
+          The =opencode= shape was investigated this session so the recipe is
+          not authored blind: =opencode='s =package.json= at =v1.18.31= is a
+          =bun= WORKSPACE monorepo (=packageManager: bun@1.3.14=, workspaces
+          =packages/*=), the CLI living in =packages/opencode=. Three concrete
+          constraints fall out. (1) The pinned builder is =bun@1.3.14=; the bun
+          this session provisioned is =1.4.2=, so the recipe should pin
+          =1.3.14= (add that slice to =bun.nim=) rather than assume forward
+          compatibility. (2) There is a native =postinstall= —
+          =bun run --cwd packages/core fix-node-pty= — so the offline build
+          needs node-gyp / a C toolchain, not just bun. (3) No =build= script
+          in the root manifest produces the distributable binary; the release
+          is a =bun build --compile= that lives in upstream CI, so the recipe
+          author has to lift that exact invocation from the workflow, not the
+          manifest. =gemini-cli= / =qwen-code= are the simpler esbuild-bundle
+          shape under node, and remain the better first from-source targets.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
