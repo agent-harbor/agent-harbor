@@ -309,40 +309,46 @@ fn delete_legacy_sqlite_database(db_path: &Path, evidence: LegacyEvidence) -> cr
     Ok(())
 }
 
-/// Open the single-connection pool the SQLite open path migrates through.
-async fn connect_sqlite_migration_pool(
-    migration_url: &str,
-    config: &PoolConfig,
-) -> crate::Result<SqlitePool> {
-    // File databases are transitioned to WAL explicitly by the caller, after
-    // connecting without a journal-mode assignment. WAL is persistent, so an
-    // existing WAL database must not re-request that lock-taking transition on
-    // each open. In-memory SQLite keeps its native MEMORY journal mode.
-    //
-    // - `busy_timeout(60s)` lets a contending writer wait for an active write
-    //   transaction to drain instead of failing immediately with SQLITE_BUSY
-    //   (errno 5, the "database is locked" surface). This is installed by
-    //   SQLite before SQLx executes connection PRAGMAs.
-    //
-    // - `wal_autocheckpoint(100)` (pages) bounds WAL growth during migrations.
-    //   One hundred default-sized pages is roughly 400 KiB: frequent enough to
-    //   avoid a large migration WAL, without paying a checkpoint cost for every
-    //   statement.
-    //
-    // - `synchronous = FULL` and `fullfsync = ON` are the same durability policy
-    //   the runtime pool applies; see `SQLITE_RUNTIME_CONNECTION_PRAGMAS`.
-    //   Migrations are the one place that rewrites schema, so a torn upgrade is
-    //   the worst thing a crash here can leave behind; the policy must not start
-    //   only once migrations are done. `busy_timeout` stays the native builder
-    //   call so SQLite installs the busy handler before SQLx executes any of
-    //   these PRAGMAs.
-    let sqlite_options = SqliteConnectOptions::from_str(migration_url)
+/// The connect options every SQLite migration connection is established with.
+///
+/// File databases are transitioned to WAL explicitly by the caller, after
+/// connecting without a journal-mode assignment. WAL is persistent, so an
+/// existing WAL database must not re-request that lock-taking transition on
+/// each open. In-memory SQLite keeps its native MEMORY journal mode.
+///
+/// - `busy_timeout(60s)` lets a contending writer wait for an active write
+///   transaction to drain instead of failing immediately with SQLITE_BUSY
+///   (errno 5, the "database is locked" surface). This is installed by
+///   SQLite before SQLx executes connection PRAGMAs.
+///
+/// - `wal_autocheckpoint(100)` (pages) bounds WAL growth during migrations.
+///   One hundred default-sized pages is roughly 400 KiB: frequent enough to
+///   avoid a large migration WAL, without paying a checkpoint cost for every
+///   statement.
+///
+/// - `synchronous = FULL` and `fullfsync = ON` are the same durability policy
+///   the runtime pool applies; see `SQLITE_RUNTIME_CONNECTION_PRAGMAS`.
+///   Migrations are the one place that rewrites schema, so a torn upgrade is
+///   the worst thing a crash here can leave behind; the policy must not start
+///   only once migrations are done. `busy_timeout` stays the native builder
+///   call so SQLite installs the busy handler before SQLx executes any of
+///   these PRAGMAs.
+fn sqlite_migration_connect_options(url: &str) -> crate::Result<SqliteConnectOptions> {
+    Ok(SqliteConnectOptions::from_str(url)
         .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
         .create_if_missing(true)
         .busy_timeout(SQLITE_BUSY_TIMEOUT)
         .pragma("synchronous", "FULL")
         .pragma("fullfsync", "ON")
-        .pragma("wal_autocheckpoint", "100");
+        .pragma("wal_autocheckpoint", "100"))
+}
+
+/// Open the single-connection pool the SQLite open path migrates through.
+async fn connect_sqlite_migration_pool(
+    migration_url: &str,
+    config: &PoolConfig,
+) -> crate::Result<SqlitePool> {
+    let sqlite_options = sqlite_migration_connect_options(migration_url)?;
 
     // Keep a 240s floor above sqlx's default 30s budget when pre-establishing
     // `min_connections`, and honor a larger caller-provided
@@ -2074,6 +2080,154 @@ mod tests {
         drop(second);
         drop(first);
         db.close().await;
+    }
+
+    /// Close an actual physical connection while holding its peer, then verify
+    /// the replacement and a reopened pool. This checks connection policy and
+    /// persisted commits, not the storage device's behavior during a power cut.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn test_sqlite_replacement_and_reopen_preserve_durable_policy() {
+        let mut log = TestLog::new("sqlite-durable-replacement-reopen");
+        let result: anyhow::Result<()> =
+            async {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("durable.sqlite");
+                let config = PoolConfig {
+                    min_connections: 2,
+                    max_connections: 2,
+                    ..PoolConfig::default()
+                };
+                let db = Database::open_sqlite_path(&path, &config).await?;
+                let mut old = db.pool().acquire().await?;
+                let mut held_peer = db.pool().acquire().await?;
+                sqlx::query("CREATE TEMP TABLE physical_connection_marker (value INTEGER)")
+                    .execute(&mut *old)
+                    .await?;
+                let peer_marker: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name='physical_connection_marker'",
+            ).fetch_one(&mut *held_peer).await?;
+                anyhow::ensure!(
+                    peer_marker == 0,
+                    "simultaneously held peer must be a distinct physical connection"
+                );
+                sqlx::query("CREATE TABLE durable_policy_marker (value INTEGER NOT NULL)")
+                    .execute(&mut *old)
+                    .await?;
+                let mut transaction = old.begin().await?;
+                sqlx::query("INSERT INTO durable_policy_marker VALUES (731)")
+                    .execute(&mut *transaction)
+                    .await?;
+                transaction.commit().await?;
+                // A returned/reused old connection would retain both this TEMP
+                // marker and the explicitly weakened, fixture-only settings.
+                sqlx::query("PRAGMA synchronous = OFF").execute(&mut *old).await?;
+                sqlx::query("PRAGMA fullfsync = OFF").execute(&mut *old).await?;
+                old.close().await?;
+                log.record("old physical connection explicitly closed; peer remains acquired");
+                let mut replacement = db.pool().acquire().await?;
+                let marker: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name='physical_connection_marker'",
+            ).fetch_one(&mut *replacement).await?;
+                anyhow::ensure!(
+                    marker == 0,
+                    "replacement must not reuse the closed physical connection"
+                );
+                let pragmas = read_runtime_sqlite_pragmas(&mut replacement).await;
+                log.record(format!("replacement={pragmas:?}"));
+                assert_runtime_sqlite_pragmas(&pragmas, "wal");
+                drop(replacement);
+                drop(held_peer);
+                db.close().await;
+                let reopened = Database::open_sqlite_path(&path, &config).await?;
+                let mut first = reopened.pool().acquire().await?;
+                let mut second = reopened.pool().acquire().await?;
+                for connection in [&mut first, &mut second] {
+                    let pragmas = read_runtime_sqlite_pragmas(connection).await;
+                    log.record(format!("reopened={pragmas:?}"));
+                    assert_runtime_sqlite_pragmas(&pragmas, "wal");
+                    let value: i64 = sqlx::query_scalar("SELECT value FROM durable_policy_marker")
+                        .fetch_one(&mut **connection)
+                        .await?;
+                    anyhow::ensure!(
+                        value == 731,
+                        "committed marker must survive pool closure/reopen"
+                    );
+                }
+                drop(first);
+                drop(second);
+                reopened.close().await;
+                Ok(())
+            }
+            .await;
+        log.record(format!("result={result:#?}"));
+        result.expect("SQLite replacement/reopen failed; inspect unique log");
+    }
+
+    /// Exercise the exact options builder used by the production migration
+    /// pool, before and after real migrations, on file and memory databases.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn test_sqlite_migration_connections_apply_durable_policy() {
+        let mut log = TestLog::new("sqlite-durable-migration-connections");
+        let result: anyhow::Result<()> = async {
+            let dir = tempfile::tempdir()?;
+            let file_url = sqlite_url_from_path(&dir.path().join("migration.sqlite"))?;
+            for (url, mode) in [(file_url, "wal"), (unique_sqlite_memory_url(), "memory")] {
+                let _lock = acquire_sqlite_migration_lock(&url).await?;
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(sqlite_migration_connect_options(&url)?)
+                    .await?;
+                if mode == "wal" {
+                    ensure_sqlite_file_uses_wal(&pool).await?;
+                }
+                for phase in ["before", "after"] {
+                    if phase == "after" {
+                        let mut connection = pool.acquire().await?;
+                        run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR).await?;
+                    }
+                    let mut connection = pool.acquire().await?;
+                    let pragmas = RuntimeSqlitePragmas {
+                        journal_mode: sqlx::query_scalar("PRAGMA journal_mode")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                        synchronous: sqlx::query_scalar("PRAGMA synchronous")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                        fullfsync: sqlx::query_scalar("PRAGMA fullfsync")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                        busy_timeout: sqlx::query_scalar("PRAGMA busy_timeout")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                        wal_autocheckpoint: sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                    };
+                    log.record(format!("{mode} {phase} real migrations: {pragmas:?}"));
+                    assert_runtime_sqlite_pragmas(&pragmas, mode);
+                    if phase == "after" {
+                        let count: i64 = sqlx::query_scalar(&format!(
+                            "SELECT COUNT(*) FROM {} WHERE success = TRUE",
+                            crate::migrations::SCHEMA_MIGRATIONS_TABLE
+                        ))
+                        .fetch_one(&mut *connection)
+                        .await?;
+                        anyhow::ensure!(count > 0, "real migrations must have committed");
+                    }
+                }
+                pool.close().await;
+            }
+            Ok(())
+        }
+        .await;
+        log.record(format!("result={result:#?}"));
+        result.expect("SQLite migration policy failed; inspect unique log");
     }
 
     /// A pre-existing rollback-journal DB is upgraded to persistent WAL mode
