@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789985930176,
+  "lastUpdate": 1789997482374,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -8459,6 +8459,192 @@ window.BENCHMARK_DATA = {
             "value": 284.09,
             "unit": "ms",
             "extra": "284 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "7f9478e8f9c1cd81a4672a189898626b76348627",
+          "message": "fix(credentials): surface the registry fallback at WARN, with a guard that bites\n\nThe implicit no---account path still falls back to environment credentials\nwhen the account registry cannot be loaded, and that stays deliberate.\nAgentSoftware has no serde(other) variant, so a registry written by a newer\nah fails the whole parse on an older binary; validate_registry_schema\nrejects created > now + 1h, so clock skew does the same to a good registry.\nah agent start is also the daemon orchestrated launch path, so failing\nclosed there would stop task launches that today degrade to the user own\nagent login. Only the invisibility of that downgrade was wrong: debug! sits\nbelow the Info default of release builds, and Logging-Guidelines names\n\"agent credential detection failures with fallbacks\" as its canonical WARN\ncase.\n\nThe cause is still withheld from both the error and the log. Error::Toml\nrenders the TOML decoder diagnostic, which quotes the offending line of\naccounts.toml verbatim, and that line can be a secret.\n\nThe substance here is the test guard, and the first version of it did not\nwork. A control that injected the load error as a warn! field passed every\nper-line assertion while writing\n\n  1 | secret = source-line-secret-canary INVALID\n\ninto the captured log. toml::de::Error renders a multi-line diagnostic and\nthe offending source lands on a continuation line, which does not contain\nthe fallback message the per-line filter selects on -- so the filter looked\nprecise and detected nothing. The redaction assertion is now over the whole\ncapture, where it catches that control, and the comment records why it must\nstay that way. The WARN level assertion is separately proven: reverting only\nthe level, message and fields identical, fails on the level guard alone.\n\nVerified: 11/11 across three runs, fmt clean, no unused binding. Tests run\nvia the built libtest binary rather than scripts/run-test-suite.sh, which\nrefuses at free=7GiB against its 20GiB gate while a foreign workspace build\nholds the disk; these are pure in-process unit tests. The six-package sweep\nwas not observed and is not claimed -- the change is one tracing macro and\nassertions in one cfg(test) function, and resolve_account returns the same\nvalues on every path.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T16:00:46+03:00",
+          "tree_id": "59efb821d4f68d1bbca9ef23fde659a7a186dd23",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/7f9478e8f9c1cd81a4672a189898626b76348627"
+        },
+        "date": 1789997480306,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2121.5,
+            "unit": "ms",
+            "extra": "2122 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2121.5,
+            "unit": "ms",
+            "extra": "2122 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2007.31,
+            "unit": "ms",
+            "extra": "2007 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.78,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1985.33,
+            "unit": "ms",
+            "extra": "1985 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.34,
+            "unit": "ms",
+            "extra": "14 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 264.35,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 264.35,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 495.97,
+            "unit": "ms",
+            "extra": "496 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 83.22,
+            "unit": "ms",
+            "extra": "83 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 123.95,
+            "unit": "ms",
+            "extra": "124 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 289.33,
+            "unit": "ms",
+            "extra": "289 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 63.69,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 63.69,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 519.67,
+            "unit": "ms",
+            "extra": "520 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 88.27,
+            "unit": "ms",
+            "extra": "88 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 143.99,
+            "unit": "ms",
+            "extra": "144 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 287.3,
+            "unit": "ms",
+            "extra": "287 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
