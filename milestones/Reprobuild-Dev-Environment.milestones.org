@@ -1323,16 +1323,28 @@
           The proof is the whole point: =cargo build --offline= now RESOLVES
           codex's entire 1331-crate closure — crates.io and git — where
           before it died on the first inheriting crate. It stops only on a
-          toolchain-version pin (=sqlx 0.9= wants rustc 1.94; the store floor
-          is 1.92), which is a recipe detail — codex's own
-          =packages/source/codex/repro.nim= would declare =rustc >=1.94= as a
-          native build dep — not a vendoring gap. So the git-vendoring +
-          de-inheriting mechanism is COMPLETE and proven on a real agent's
-          closure.
+          toolchain-version pin (=sqlx 0.9= wants rustc 1.94), not a vendoring
+          gap. That pin was traced to ground: the store's Rust is a pinned
+          VENDOR-BINARY tarball, not a from-source build —
+          =repro_dsl_stdlib/.../packages/cargo.nim= downloads
+          =static.rust-lang.org/dist/rust-1.92.0-<triple>.tar.xz= for each
+          slice. So reaching 1.94 is a version-string-plus-digests bump, not a
+          compiler build. What makes it non-trivial is that the toolchain is
+          SHARED: =just=, =prek=, =taplo=, =cargo-nextest= and =cargo-sort=
+          each declare =rustc >=1.92= and are already built and cached against
+          it, so a store-wide bump to 1.94 invalidates those five and demands
+          they be rebuilt and re-verified (CI-class compute) — or the stdlib
+          grows multi-version toolchain support so codex can ask for 1.94
+          while the shipped tools keep 1.92. Either is a deliberate,
+          cross-cutting change, not a residual to clear in passing; bumping
+          without the downstream rebuilds would leave the store half-migrated.
+          So the git-vendoring + de-inheriting mechanism is COMPLETE and
+          proven on a real agent's closure.
 
           What is left for =codex= and =goose= is now genuinely per-agent and
-          compute-bound: commit each generated manifest and overrides, write
-          the =packages/source/<agent>/repro.nim= (fetch, the rustc pin, the
+          compute-bound: the shared-toolchain 1.94 decision above, commit each
+          generated manifest and overrides, write the
+          =packages/source/<agent>/repro.nim= (fetch, the rustc floor, the
           workspace-binary target), and run the large offline cargo build
           itself — hundreds of crates, in M1's CI-runner class. One
           reproducibility refinement is noted for that recipe work: an
@@ -1341,7 +1353,17 @@
           but a fully =--locked= codex build wants those path deps rewritten
           to version references, as cargo vendor does. The npm channel
           (=gemini-cli=, =qwen-code=) and =opencode='s Bun/TypeScript build
-          remain the other two shapes.
+          remain the other two shapes — and these were traced to ground too:
+          the blocker is not convention code (a JS/TS convention,
+          =javascript_typescript.nim=, already emits =npm ci= → bundle → bin
+          shim), it is that the shared catalog carries NO =node= runtime and
+          NO =bun= — an npm agent's bundle has no interpreter to run under and
+          =opencode= has no Bun to build with. So each channel first needs its
+          runtime provisioned (=node= / =bun=), each itself a native package —
+          from source it is a large C++/Zig build of the same CI-runner class,
+          or as a vendor-binary tarball a provenance-tier decision like the
+          Rust toolchain above. The channels are runtime-blocked, not
+          wiring-blocked.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
