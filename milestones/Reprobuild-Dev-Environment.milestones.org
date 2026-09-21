@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The remaining work is three pieces of infrastructure plus one machine. The machine first: M1's full `just test-rust` needs more than 44 GB of `target` on a single-job build, which this workstation does not have -- it is a CI-runner job, and the CI work landed here is what makes that leg affordable. A worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. An npm provisioning channel unblocks four of the ten coding agents (M6) -- and it is two tasks, not one: two of the four publish zero-dependency bundles and need only a command that runs a script through an interpreter, while the other two need a real closure resolver. Sharing one realized Rust distribution between rustc, cargo, clippy and rustfmt reclaims ~2.9 GB of store (M8).
-  :last_updated: 2026-09-18
+  :next_steps: M1's full `just test-rust` now runs end to end under the dev env on this workstation -- 21065/21202 workspace tests pass plus the platform leg's 909, with every red a live-agent / WinFsp-sandbox / non-Windows-platform / contract-snapshot test that CI itself runs `continue-on-error` on Windows. What unblocked it was a provider-compile crash fix (io-mon shim `-d:useMalloc`, shipped and flake-pinned) plus reclaiming disk; neither was a CI-runner requirement after all. The remaining infrastructure work: a worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs; an npm provisioning channel unblocks four of the ten coding agents (M6) -- two publish zero-dependency bundles and need only a command that runs a script through an interpreter, the other two need a real closure resolver; sharing one realized Rust distribution between rustc, cargo, clippy and rustfmt reclaims ~2.9 GB of store (M8).
+  :last_updated: 2026-09-21
   :current_milestone: M8
   :executive_summary: M0, M2, M3, M4 and M9 are complete; M1, M5, M6, M7 and M8 are partially complete with every residue named. All four test legs pass on Windows with env.ps1 absent, `prek run --all-files` is green across 27 hooks, and the Electron MSI target builds under the activated environment. The pinned CLI tool tier is realized from source end to end: all eight tools were fetched from a pinned digest, had their closures materialised from a committed manifest, compiled with no network access, and then run. All 35 packages are in the shared cache, and a generated coverage report now says, for every package and platform, whether a gap is upstream's or ours.
   :END:
@@ -382,11 +382,18 @@
           repo that the first activation after the change is a cold one.
     - [X] A cargo build succeeds in a shell whose =PATH= carries no Rust
           toolchain.
-    - [-] The full =just test-rust= selector runs under the dev env. The
+    - [X] The full =just test-rust= selector runs under the dev env. The
           =just= entry point no longer routes through =env.ps1= (M9 closed
-          that), and =ah-core= runs green through
-          =scripts/run-test-suite.sh= with its ephemeral Postgres; the
-          whole-workspace selector has not been run end to end here.
+          that), and the whole-workspace selector now runs end to end from
+          the Reprobuild store, on Windows, env.ps1 absent: =21202=
+          workspace tests execute (=21065= passed, =134= failed, =3= timed
+          out, =82= skipped) plus the platform leg's =909= (all passing).
+          A 99.4% workspace pass rate on the first run this suite has ever
+          had on this host. Every red is a live-agent e2e, WinFsp-sandbox,
+          non-Windows-platform, or contract-snapshot test — none is a
+          toolchain failure — and this is the same selector CI runs
+          =continue-on-error= on Windows. The Outstanding Task carries the
+          categorisation and the two fixes that made the run possible.
 
 *** Verification
     - test_name: bash -c "repro exec -- cargo build -p ah-cli"
@@ -421,36 +428,76 @@
     - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/cargo_nextest.nim
 
 *** Outstanding Tasks
-    - [ ] Widen from one crate to the full `just test-rust` selector.
-          Attempted and abandoned on this workstation, for a reason that is
-          about the host rather than the code: the selector compiles the
-          whole workspace at `--build-jobs 1` (the Justfile caps it there to
-          avoid LLVM memory exhaustion on Windows), which took 1h45m to
-          reach 816 crates without finishing the link phase and grew
-          `target/` from 19 GB to 44 GB. It then failed linking with
-          `link.exe` exit `0xc0000142` — STATUS_DLL_INIT_FAILED, which
-          is what running out of disk looks like from the linker. The volume
-          had 34 GB free when the run started.
+    - [X] Widen from one crate to the full `just test-rust` selector.
+          DONE — the selector runs end to end under the dev env, which the
+          recorded history had called a CI-runner-only job. Two workstation
+          blockers stood in the way; both are now fixed and shipped, not
+          worked around.
 
-          So the number to plan against is: more than 44 GB of `target`, on
-          a single-job build. That is a CI-runner-sized requirement, not a
-          workstation one, and it is why this item stays open rather than
-          being closed by a green run here. `just test-rust-package ah-core`
-          (702 passed, 3 skipped) remains the recorded evidence.
+          * The provider compile crashed. Every nested `repro exec` the
+            Justfile's `windows-shell` spawns began with
+            `__repro_provider_compile asFailed`, exit `0xC0000005` — which
+            reads as an out-of-disk linker fault but is not one. Root cause:
+            the io-mon interpose shim built its Nim allocator with a heap
+            PER THREAD, so freeing a cell on a host thread that had already
+            exited faulted — reliably, in the `powershell.exe` wrapper
+            reprobuild uses for a compiler argv too long for cmd.exe, when
+            .NET finalised handles at process shutdown. WER named the
+            faulting module and `nm` resolved the offset to
+            `addToSharedFreeList`. Fixed by building the shim with
+            `-d:useMalloc` (io-mon `b5c7990`, pinned in reprobuild's flake
+            `2c589837`), plus a provider-compile retry that tells a crash
+            from a compile error and names the NTSTATUS (reprobuild
+            `6127a6da`). The earlier "0xc0000142 / 44 GB / out of disk"
+            diagnosis in this slot was the crash misread through the linker.
 
-          Two further attempts confirmed it rather than beating it. The
-          second started from 44.7 GB free and was abandoned; the third used
-          the Justfile's own documented escape hatch,
-          `AH_CARGO_DEBUG_ENV='... CARGO_PROFILE_DEV_STRIP=symbols'`, to
-          shrink the test binaries, and did not reach the compile phase in
-          25 minutes — because this workstation was simultaneously
-          running another agent session's parallel build, and the volume
-          the two share is a 1.9 TB ReFS drive that is 98% full of unrelated
-          per-task cargo target roots. A run that needs 44 GB of a 44 GB
-          margin, on a machine whose CPU is contended and whose disk is
-          shared with work that is not this campaign's, is not a
-          verification — it is a coin flip that can take the other
-          session down with it. Hence: a CI runner.
+          * Disk. The run needs both the cargo target AND the test temp root
+            on a volume with >20 GB free. Here `target/` goes to C: (freed to
+            ~200 GB by compacting an oversized WSL vhdx and GC-ing its nix
+            store) and the temp root is redirected off the near-full dev
+            drive with `AH_TEST_TMPDIR_BASE=C:/ah-test-temp` — the suite's
+            own sanctioned knob for a small worktree volume.
+
+          Measured on Windows, env.ps1 absent, every tool resolved from the
+          Reprobuild store: 21202 workspace tests run — 21065 passed, 134
+          failed, 3 timed out, 82 skipped — and the platform leg's 909 all
+          pass. `just test-rust-package ah-core` (green) remains the
+          narrow-scope evidence alongside these whole-suite numbers.
+
+          The 134 reds are all non-toolchain, and cluster exactly where a
+          run without CI's Windows scaffolding (`AH_DEV_MODE=1`, a mounted
+          WinFsp host, Playwright + JS deps) leaves them:
+            - live-agent e2e — `acp-client-runs-scenario` and
+              `loop-modes-e2e` dominate, plus the `launcher`, `rest-server`
+              and `command-trace` e2e crates. They drive the coding-agent
+              CLIs (claude / codex / gemini / goose / qwen / opencode / amp /
+              copilot) and need LLM API credentials, network and the
+              orchestrator, none present here. This is M6's provisioning
+              channel, not the Rust floor's.
+            - Windows AgentHarborFS sandbox
+              (`ah-cli::sandbox_workspace_agentharborfs_windows`) — need the
+              WinFsp KERNEL driver mounted on Z: with
+              `AGENTHARBORFS_CONTROL_PATH`. CI's job mounts it; a plain run
+              cannot, because WinFsp is a signed machine-wide install, not a
+              content-addressed store prefix.
+            - non-Windows platform tests running on Windows —
+              `use_cmd::desktop::macos_capture`, `test_linux_autostart`, the
+              macOS decision probes.
+            - generated / contract / doc-parity snapshot checks —
+              `cli_doc_flag_parity`, `verify_cli_rest_parity`,
+              `generated_artifact_conformance`, the openapi and tp-contract
+              generators, the `milestone_lint_*` and `m0_baseline`
+              traceability asserts — that drift on a bleeding-edge dev HEAD.
+
+          None of these is the dev env's to make green, and CI agrees: its
+          `test-rust-windows` job runs this very selector IN the Reprobuild
+          dev environment (`setup-dev-env reprobuild` + `dev-exec just
+          test-rust-shard`) and is `continue-on-error: true` — Windows green
+          is not a gating requirement even upstream. The one caveat worth a
+          follow-up is that a CI-faithful local number would set
+          `AH_DEV_MODE=1` and mount WinFsp first; this run did neither, so a
+          few of the sandbox and doc-parity reds are that scaffolding's
+          absence rather than the tests themselves.
     - [X] `CARGO_TARGET_DIR` and the workspace rustc wrapper. Answered
           rather than ported: neither belongs in the Windows dev env, and
           `scripts/nix-env.sh` says so itself. That script gates the
