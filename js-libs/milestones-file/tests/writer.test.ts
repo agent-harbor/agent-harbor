@@ -28,46 +28,110 @@ import {
 import { parseStatusFile, parseStatusFileFromPath } from '../src/parser.js';
 import type { StatusFile } from '../src/types.js';
 
-describe('writeStatusFile', () => {
-  const createTestStatusFile = (): StatusFile => ({
-    title: 'Test Status',
-    document: {
-      nextSteps: 'Implement feature X',
-      lastUpdated: '2026-01-20',
-      currentMilestone: 'M0',
+/**
+ * Fully populated single-milestone fixture. It carries every optional
+ * section the serializer knows about (`:complexity:`, a verification
+ * `file:`, implementation details, key source files, an outstanding task)
+ * so that write -> parse round-trip tests actually exercise them.
+ *
+ * Hoisted to module scope because both describe('writeStatusFile') and the
+ * high-assurance round-trip test in describe('surgical single-file updates')
+ * need it. It is deliberately NOT merged with
+ * createMinimalTwoMilestoneStatusFile below: the two fixtures have different
+ * shapes and their callers assert over those differences.
+ */
+const createFullyPopulatedStatusFile = (): StatusFile => ({
+  title: 'Test Status',
+  document: {
+    nextSteps: 'Implement feature X',
+    lastUpdated: '2026-01-20',
+    currentMilestone: 'M0',
+  },
+  introduction: {
+    initiativeGoals: 'Build a test project',
+    relatedSpecs: ['spec.md', 'design.md'],
+    content: 'This is the introduction.',
+  },
+  milestones: [
+    {
+      id: 'M0',
+      name: 'Initial Setup',
+      status: 'in_progress',
+      complexity: 'medium',
+      deliverables: [
+        { description: 'Create project structure', completed: true },
+        { description: 'Add configuration', completed: false },
+      ],
+      verification: [
+        {
+          testName: 'test_setup',
+          description: 'Verifies initial setup',
+          status: 'passing',
+          file: 'tests/setup.test.ts',
+        },
+      ],
+      implementationDetails: 'Using TypeScript with strict mode.',
+      keySourceFiles: [{ path: 'src/main.ts', description: 'Main entry point' }],
+      outstandingTasks: ['Add error handling'],
     },
-    introduction: {
-      initiativeGoals: 'Build a test project',
-      relatedSpecs: ['spec.md', 'design.md'],
-      content: 'This is the introduction.',
-    },
-    milestones: [
-      {
-        id: 'M0',
-        name: 'Initial Setup',
-        status: 'in_progress',
-        complexity: 'medium',
-        deliverables: [
-          { description: 'Create project structure', completed: true },
-          { description: 'Add configuration', completed: false },
-        ],
-        verification: [
-          {
-            testName: 'test_setup',
-            description: 'Verifies initial setup',
-            status: 'passing',
-            file: 'tests/setup.test.ts',
-          },
-        ],
-        implementationDetails: 'Using TypeScript with strict mode.',
-        keySourceFiles: [{ path: 'src/main.ts', description: 'Main entry point' }],
-        outstandingTasks: ['Add error handling'],
-      },
-    ],
-  });
+  ],
+});
 
+/**
+ * Minimal two-milestone fixture (M0 in_progress, M1 planned) with two
+ * deliverables and two verification entries on M0.
+ *
+ * The pure in-memory update helpers depend on exactly this shape:
+ * advanceToNextMilestone needs a milestone after M0, and the deliverable /
+ * verification index lookups need two of each. It is intentionally sparse
+ * (empty goals, no complexity, no key source files) and is never serialized,
+ * so it must not be replaced by the fully populated fixture above.
+ */
+const createMinimalTwoMilestoneStatusFile = (): StatusFile => ({
+  title: 'Test',
+  document: {
+    nextSteps: 'Original next steps',
+    lastUpdated: '2026-01-01',
+    currentMilestone: 'M0',
+  },
+  introduction: {
+    initiativeGoals: 'Test',
+    relatedSpecs: [],
+    content: '',
+  },
+  milestones: [
+    {
+      id: 'M0',
+      name: 'First',
+      status: 'in_progress',
+      deliverables: [
+        { description: 'D1', completed: false },
+        { description: 'D2', completed: false },
+      ],
+      verification: [
+        { testName: 't1', description: 'd', status: 'pending' },
+        { testName: 't2', description: 'd', status: 'pending' },
+      ],
+      implementationDetails: '',
+      keySourceFiles: [],
+      outstandingTasks: [],
+    },
+    {
+      id: 'M1',
+      name: 'Second',
+      status: 'planned',
+      deliverables: [],
+      verification: [],
+      implementationDetails: '',
+      keySourceFiles: [],
+      outstandingTasks: [],
+    },
+  ],
+});
+
+describe('writeStatusFile', () => {
   it('writes a status file that can be parsed back', () => {
-    const original = createTestStatusFile();
+    const original = createFullyPopulatedStatusFile();
     const content = writeStatusFile(original);
     const parsed = parseStatusFile(content);
 
@@ -90,7 +154,7 @@ describe('writeStatusFile', () => {
   });
 
   it('includes implementation details when present', () => {
-    const statusFile = createTestStatusFile();
+    const statusFile = createFullyPopulatedStatusFile();
     const content = writeStatusFile(statusFile);
 
     expect(content).toContain('*** Implementation Details');
@@ -98,7 +162,7 @@ describe('writeStatusFile', () => {
   });
 
   it('includes key source files when present', () => {
-    const statusFile = createTestStatusFile();
+    const statusFile = createFullyPopulatedStatusFile();
     const content = writeStatusFile(statusFile);
 
     expect(content).toContain('*** Key Source Files');
@@ -106,7 +170,7 @@ describe('writeStatusFile', () => {
   });
 
   it('includes outstanding tasks when present', () => {
-    const statusFile = createTestStatusFile();
+    const statusFile = createFullyPopulatedStatusFile();
     const content = writeStatusFile(statusFile);
 
     expect(content).toContain('*** Outstanding Tasks');
@@ -114,7 +178,7 @@ describe('writeStatusFile', () => {
   });
 
   it('complexity_property_parsed: round-trips milestone complexity and keeps absence tolerant', () => {
-    const withComplexity = createTestStatusFile();
+    const withComplexity = createFullyPopulatedStatusFile();
     const withComplexityContent = writeStatusFile(withComplexity);
     const withComplexityParsed = parseStatusFile(withComplexityContent);
 
@@ -137,51 +201,9 @@ describe('writeStatusFile', () => {
 });
 
 describe('update helpers', () => {
-  const createTestStatusFile = (): StatusFile => ({
-    title: 'Test',
-    document: {
-      nextSteps: 'Original next steps',
-      lastUpdated: '2026-01-01',
-      currentMilestone: 'M0',
-    },
-    introduction: {
-      initiativeGoals: 'Test',
-      relatedSpecs: [],
-      content: '',
-    },
-    milestones: [
-      {
-        id: 'M0',
-        name: 'First',
-        status: 'in_progress',
-        deliverables: [
-          { description: 'D1', completed: false },
-          { description: 'D2', completed: false },
-        ],
-        verification: [
-          { testName: 't1', description: 'd', status: 'pending' },
-          { testName: 't2', description: 'd', status: 'pending' },
-        ],
-        implementationDetails: '',
-        keySourceFiles: [],
-        outstandingTasks: [],
-      },
-      {
-        id: 'M1',
-        name: 'Second',
-        status: 'planned',
-        deliverables: [],
-        verification: [],
-        implementationDetails: '',
-        keySourceFiles: [],
-        outstandingTasks: [],
-      },
-    ],
-  });
-
   describe('updateDocumentProperties', () => {
     it('updates specified properties', () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       const updated = updateDocumentProperties(original, {
         nextSteps: 'New next steps',
       });
@@ -194,7 +216,7 @@ describe('update helpers', () => {
 
   describe('updateLastUpdated', () => {
     it("updates to today's date", () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       const updated = updateLastUpdated(original);
 
       // Should be in YYYY-MM-DD format
@@ -205,7 +227,7 @@ describe('update helpers', () => {
 
   describe('updateMilestone', () => {
     it('updates milestone properties', () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       const updated = updateMilestone(original, 'M0', {
         status: 'completed',
       });
@@ -217,7 +239,7 @@ describe('update helpers', () => {
 
   describe('markDeliverableCompleted', () => {
     it('marks a deliverable as completed', () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       const updated = markDeliverableCompleted(original, 'M0', 0);
 
       expect(updated.milestones[0]?.deliverables[0]?.completed).toBe(true);
@@ -227,7 +249,7 @@ describe('update helpers', () => {
 
   describe('updateVerificationStatus', () => {
     it('updates verification status', () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       const updated = updateVerificationStatus(original, 'M0', 't1', 'passing');
 
       expect(updated.milestones[0]?.verification[0]?.status).toBe('passing');
@@ -237,7 +259,7 @@ describe('update helpers', () => {
 
   describe('advanceToNextMilestone', () => {
     it('advances to the next milestone', () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       const updated = advanceToNextMilestone(original);
 
       expect(updated).not.toBeNull();
@@ -246,7 +268,7 @@ describe('update helpers', () => {
     });
 
     it('returns null at last milestone', () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       original.document.currentMilestone = 'M1';
       const updated = advanceToNextMilestone(original);
 
@@ -256,7 +278,7 @@ describe('update helpers', () => {
 
   describe('addOutstandingTask', () => {
     it('adds an outstanding task', () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       const updated = addOutstandingTask(original, 'M0', 'New task');
 
       expect(updated.milestones[0]?.outstandingTasks).toContain('New task');
@@ -265,7 +287,7 @@ describe('update helpers', () => {
 
   describe('removeOutstandingTask', () => {
     it('removes an outstanding task', () => {
-      const original = createTestStatusFile();
+      const original = createMinimalTwoMilestoneStatusFile();
       const withTask = addOutstandingTask(original, 'M0', 'Task to remove');
       const updated = removeOutstandingTask(withTask, 'M0', 0);
 
@@ -561,7 +583,7 @@ describe('surgical single-file updates (non-destructive)', () => {
   });
 
   it('formats and round-trips high-assurance verification fields', () => {
-    const original = createTestStatusFile();
+    const original = createFullyPopulatedStatusFile();
     original.milestones[0]!.verification = [
       {
         testName: 'test_with_all_fields',
