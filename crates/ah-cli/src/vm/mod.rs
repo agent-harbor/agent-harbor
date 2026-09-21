@@ -1607,6 +1607,21 @@ mod tests {
             std::env::set_var(key, value);
             Self { key, previous }
         }
+
+        /// Set a plain string value, restoring the prior value on drop.
+        fn set_str(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        /// Ensure a variable is absent for the guard's lifetime, restoring any
+        /// prior value on drop.
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
     }
 
     impl Drop for EnvGuard {
@@ -2431,6 +2446,79 @@ mod tests {
         assert!(
             !help.contains("dirty-state starting-point image"),
             "vm help must not describe dirty mode as host-side image copying: {help}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // GOSTI2 default-scope regression coverage
+    //
+    // These lock the *safe* posture reached by the GOSTI2 wire-and-default
+    // investigation: gosti is a faithful CRUD binding but does not cover the
+    // wider `VmOrchestrator` surface (image store, recipes, baseline lifecycle)
+    // and its `create_vm` fails closed on the cloud-init + ssh_user inputs that
+    // the production sandbox launcher always sets. So gosti stays OPT-IN — it is
+    // never part of the `auto` sweep — and only an explicit selection
+    // (`--orchestrator gosti`) or the `AH_VM_ORCHESTRATOR=gosti` env default
+    // routes to it. The env override always wins; the concrete `vm-harness`
+    // binary must be present or the selection reports "not available".
+    // -----------------------------------------------------------------------
+
+    /// gosti must never be auto-selected: the blanket `auto` sweep only visits
+    /// the native local backends, so a host that merely has the `vm-harness`
+    /// binary on PATH does not silently start routing `ah vm` through a binding
+    /// that cannot express the sandbox launcher's cloud-init/ssh_user inputs.
+    #[test]
+    fn gosti_is_not_in_the_auto_sweep() {
+        let ids: Vec<&str> = local_orchestrator_specs().iter().map(|spec| spec.id).collect();
+        assert!(
+            !ids.contains(&"gosti"),
+            "gosti must stay out of the auto-detection sweep (opt-in only): {ids:?}"
+        );
+    }
+
+    /// `AH_VM_ORCHESTRATOR=gosti` makes gosti the default for the `auto` flag,
+    /// and it resolves to exactly the gosti binding when the `vm-harness` binary
+    /// (here the running test executable, a guaranteed real file) is present.
+    #[test]
+    fn env_default_selects_gosti_when_binary_present() {
+        let real_binary = std::env::current_exe().expect("test executable path");
+        let _orch = EnvGuard::set_str("AH_VM_ORCHESTRATOR", "gosti");
+        let _bin = EnvGuard::set_path("AH_VM_HARNESS_BIN", &real_binary);
+
+        let resolved = resolve_orchestrators("auto").expect("gosti resolves with a present binary");
+        assert_eq!(
+            resolved.len(),
+            1,
+            "env-default gosti must resolve to a single backend"
+        );
+        assert_eq!(
+            resolved[0].id(),
+            "gosti",
+            "AH_VM_ORCHESTRATOR=gosti must route the auto flag to the gosti binding"
+        );
+    }
+
+    /// An explicit `--orchestrator gosti` when the `vm-harness` binary is absent
+    /// reports unavailability rather than pretending to be ready — the guard the
+    /// binary-availability concern (B) relies on so a default never strands ops
+    /// on a host without the binary.
+    #[test]
+    fn explicit_gosti_without_binary_is_not_available() {
+        let _orch = EnvGuard::remove("AH_VM_ORCHESTRATOR");
+        let _bin = EnvGuard::set_path(
+            "AH_VM_HARNESS_BIN",
+            Path::new("/nonexistent/vm-harness-gosti-absent"),
+        );
+
+        // `Vec<Box<dyn VmOrchestrator>>` is not `Debug`, so `expect_err` is
+        // unavailable; match the outcome explicitly instead.
+        let message = match resolve_orchestrators("gosti") {
+            Ok(_) => panic!("gosti must not resolve when its binary is missing"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            message.contains("not available"),
+            "absent gosti binary must surface an availability error: {message}"
         );
     }
 }
