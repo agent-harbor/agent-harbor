@@ -1399,8 +1399,17 @@
           digest per slice, and =copilot= likewise; both are
           =provenance_class = "vendor-binary"= with no published source.
           Disabling their self-update paths so upgrades happen through a
-          catalog lock refresh is NOT done, and the catalog's own contract
-          requires it.
+          catalog lock refresh is partially done. The DEV-ENV half is landed
+          for Claude Code: agent-harbor's =repro.nim= now sets
+          =DISABLE_AUTOUPDATER = "1"= in the =devEnv= block, so an agent run
+          from the dev shell does not reach out to upgrade itself out from
+          under its pin (a store-realized prefix is read-only anyway, so this
+          stops the ATTEMPT rather than a silent failure). What REMAINS is the
+          catalog-contract half — a per-package realization that carries the
+          disable regardless of the consuming environment, which needs a way
+          for a vendor realization to declare run-time env (Claude Code is a
+          raw executable with no launcher to hook today) — and Copilot's own
+          updater mechanism, distinct from Claude Code's variable.
     - [X] Keep non-redistributable payloads fetch-on-user-behalf and out of
           the shared cache, enforced by policy rather than by documentation.
           =nonRedistributable = true= on a tarball provisioning entry now
