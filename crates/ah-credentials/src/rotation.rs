@@ -141,24 +141,50 @@ pub async fn load_rotation_state(config: &CredentialsConfig) -> Result<RotationS
 ///   corrupt ours.
 pub async fn save_rotation_state(config: &CredentialsConfig, state: &RotationState) -> Result<()> {
     let state_file = config.rotation_state_file()?;
-
-    // Ensure parent directory exists
-    if let Some(parent) = state_file.parent() {
-        if !parent.exists() {
-            async_fs::create_dir_all(parent).await?;
-        }
-    }
-
-    let content = toml::to_string_pretty(state)
-        .map_err(|e| Error::Config(format!("Failed to serialize rotation state: {}", e)))?;
+    ensure_rotation_state_dir(&state_file).await?;
 
     // Serialize the entire stage-and-publish window against other writers.
     // Held until this function returns, i.e. past the rename.
     let _lock = lock_credential_file(&state_file).await?;
 
+    publish_rotation_state_while_locked(&state_file, state).await
+}
+
+/// Create the directory that holds `rotation-state.toml`, so that both the
+/// advisory lock file and the staging file can be created beside it.
+///
+/// This must run *before* [`lock_credential_file`], which opens
+/// `.rotation-state.toml.lock` in that same directory.
+async fn ensure_rotation_state_dir(state_file: &Path) -> Result<()> {
+    if let Some(parent) = state_file.parent() {
+        if !parent.exists() {
+            async_fs::create_dir_all(parent).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Serialize `state` and publish it at `state_file`.
+///
+/// Callers must already hold the rotation-state lock for `state_file` and must
+/// not acquire it again: [`lock_credential_file`] is *not* reentrant on either
+/// platform. It opens a fresh handle to `.rotation-state.toml.lock` on every
+/// call, and both backends key their lock on that handle rather than on the
+/// process — `flock(2)` on the open file description, `LockFileEx` on the file
+/// object — so a second acquisition from the same process, even the same
+/// thread, contends with the first and can only end in the crate's 10s
+/// `TimedOut`. Hence this helper exists and both public entry points route
+/// through it while holding the lock exactly once.
+async fn publish_rotation_state_while_locked(
+    state_file: &Path,
+    state: &RotationState,
+) -> Result<()> {
+    let content = toml::to_string_pretty(state)
+        .map_err(|e| Error::Config(format!("Failed to serialize rotation state: {}", e)))?;
+
     // Stage into a writer-unique temporary file, then rename for atomicity.
-    let temp_file = credential_temp_file_path(&state_file)?;
-    match stage_and_publish_state(&temp_file, &state_file, content.as_bytes()).await {
+    let temp_file = credential_temp_file_path(state_file)?;
+    match stage_and_publish_state(&temp_file, state_file, content.as_bytes()).await {
         Ok(()) => {
             debug!("Saved rotation state to {}", state_file.display());
             Ok(())
@@ -209,15 +235,41 @@ async fn stage_and_publish_state(
 /// 3. Save state
 ///
 /// Returns the index that should be used (before advancing).
+///
+/// The whole read-modify-write window runs under a single hold of the
+/// rotation-state lock. Serializing only the publication is not enough here:
+/// the index this function *returns* is the value each caller uses to pick an
+/// account out of the same sorted list
+/// (`ah-cli/src/agent/credential_selection.rs`), so two parallel launches that
+/// read the same index are both handed it and both run against the same
+/// account — round-robin silently stops rotating. That collision is invisible
+/// downstream because the state file both writers publish is perfectly
+/// well-formed; only the returned values differ from what round-robin promises.
+///
+/// [`save_rotation_state`] is deliberately *not* called from here:
+/// [`lock_credential_file`] is not reentrant (see
+/// [`publish_rotation_state_while_locked`]), so calling it while holding the
+/// lock would self-block for the full 10s deadline and then fail. Publication
+/// therefore goes through the shared while-locked helper instead.
+///
+/// Like [`save_rotation_state`], this inherits the credential lock's bounded
+/// wait: under contention it retries up to the crate's 10s deadline and then
+/// reports `Io`/`TimedOut` rather than hanging.
 pub async fn advance_and_save(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
     account_count: usize,
 ) -> Result<usize> {
+    let state_file = config.rotation_state_file()?;
+    ensure_rotation_state_dir(&state_file).await?;
+
+    // One hold, covering the load, the peek, the advance and the publish.
+    let _lock = lock_credential_file(&state_file).await?;
+
     let mut state = load_rotation_state(config).await?;
     let index = state.peek_next_index(agent, account_count);
     state.advance_index(agent, account_count);
-    save_rotation_state(config, &state).await?;
+    publish_rotation_state_while_locked(&state_file, &state).await?;
     Ok(index)
 }
 
@@ -761,5 +813,157 @@ mod tests {
         );
 
         log.append("a stale rotation-state.tmp neither blocked nor contaminated a save");
+    }
+
+    // =========================================================================
+    // Concurrent `advance_and_save`
+    // =========================================================================
+
+    /// Two parallel launches must never be handed the same rotation index.
+    ///
+    /// [`advance_and_save`] is the round-robin selection path: every
+    /// `ah agent start` calls it, and both call sites
+    /// (`ah-cli/src/agent/credential_selection.rs:268` and `:320`) use the
+    /// returned index to pick out of the *same* sorted account list. Two
+    /// launches handed the same index therefore run against the same account,
+    /// which is precisely what round-robin exists to avoid.
+    ///
+    /// The assertion is deliberately on the **returned** indices rather than on
+    /// the published file. Serializing only the publication (as
+    /// [`save_rotation_state`] does) leaves the load -> peek -> advance -> save
+    /// window unguarded: concurrent callers read the same index, are each
+    /// *returned* that index, and each then write the same successor. The file
+    /// that lands is well-formed and parses cleanly, so nothing downstream can
+    /// notice — the duplication is visible only in the values the callers got
+    /// back.
+    ///
+    /// With `account_count == WRITERS`, a genuinely atomic implementation makes
+    /// each round of `WRITERS` concurrent calls return each of `0..WRITERS`
+    /// exactly once, in some order, regardless of interleaving: the calls are
+    /// serialized, and `WRITERS` consecutive advances modulo `WRITERS` visit
+    /// every residue. Anything else is a collision.
+    ///
+    /// Real OS threads with real file I/O are used deliberately: the race is in
+    /// the file read-modify-write window, so a simulated interleaving would not
+    /// reproduce it.
+    #[test]
+    fn concurrent_advance_and_save_never_hands_two_launches_the_same_index() {
+        use std::collections::BTreeMap;
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 12;
+
+        let log = TestLog::new("concurrent_advance_and_save");
+        let storage = TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+
+        // `+ 1` for the coordinating thread, which releases each round and then
+        // waits for it to complete before inspecting the round's results.
+        let round_start = std::sync::Barrier::new(WRITERS + 1);
+        let round_done = std::sync::Barrier::new(WRITERS + 1);
+        // Per round, the indices handed out: index -> list of writer ids.
+        let handed_out: std::sync::Mutex<BTreeMap<usize, Vec<usize>>> =
+            std::sync::Mutex::new(BTreeMap::new());
+        let failures: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let violations: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let config = &config;
+                let round_start = &round_start;
+                let round_done = &round_done;
+                let handed_out = &handed_out;
+                let failures = &failures;
+                scope.spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build writer runtime");
+                    for _ in 0..ROUNDS {
+                        round_start.wait();
+                        match runtime.block_on(advance_and_save(
+                            config,
+                            &AgentSoftware::Claude,
+                            WRITERS,
+                        )) {
+                            Ok(index) => handed_out
+                                .lock()
+                                .expect("record handed-out index")
+                                .entry(index)
+                                .or_default()
+                                .push(writer),
+                            Err(error) => failures.lock().expect("record failure").push(format!(
+                                "writer {writer}: advance_and_save failed under concurrency: \
+                                 {error}"
+                            )),
+                        }
+                        round_done.wait();
+                    }
+                });
+            }
+
+            for round in 0..ROUNDS {
+                round_start.wait();
+                round_done.wait();
+
+                let round_result = std::mem::take(
+                    &mut *handed_out.lock().expect("inspect the round's handed-out indices"),
+                );
+                let duplicates: Vec<String> = round_result
+                    .iter()
+                    .filter(|(_, writers)| writers.len() > 1)
+                    .map(|(index, writers)| format!("index {index} -> writers {writers:?}"))
+                    .collect();
+                if !duplicates.is_empty() {
+                    violations.lock().expect("record violation").push(format!(
+                        "round {round}: {WRITERS} concurrent advance_and_save calls over \
+                         {WRITERS} accounts handed the same index to more than one caller, so \
+                         those launches select the same account: {duplicates:?} (indices handed \
+                         out this round: {:?})",
+                        round_result.keys().collect::<Vec<_>>()
+                    ));
+                }
+            }
+        });
+
+        let failures = failures.into_inner().expect("collect failures");
+        assert!(
+            failures.is_empty(),
+            "concurrent advance_and_save calls failed: {failures:#?}"
+        );
+
+        let violations = violations.into_inner().expect("collect violations");
+        assert!(
+            violations.is_empty(),
+            "advance_and_save is not atomic across its load-modify-save window; \
+             {} of {ROUNDS} rounds handed out a duplicate index: {:#?}",
+            violations.len(),
+            violations
+        );
+
+        // Every call advanced the persisted index exactly once, so after
+        // `ROUNDS * WRITERS` advances modulo `WRITERS` the state is back at 0.
+        // A lost update would leave it short of that.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let final_state = runtime
+            .block_on(load_rotation_state(&config))
+            .expect("load the final rotation state");
+        assert_eq!(
+            final_state.get_index(&AgentSoftware::Claude),
+            (ROUNDS * WRITERS) % WRITERS,
+            "the persisted rotation index does not reflect {} advances, so advances were lost",
+            ROUNDS * WRITERS
+        );
+
+        log.append(format!(
+            "{ROUNDS} rounds x {WRITERS} concurrent advance_and_save calls handed out \
+             {WRITERS} distinct indices per round"
+        ));
     }
 }
