@@ -26,7 +26,20 @@
 //!   approved is simply absent from the effective envelope.
 //! - **Crash recovery.** A journal describes the in-flight move and the intended
 //!   fragment, so [`recover_interrupted_installs`] can complete or undo an
-//!   interrupted transaction deterministically.
+//!   interrupted transaction deterministically. The decision is **total**: every
+//!   durable state the sequence below can leave behind maps to exactly one
+//!   outcome, and the ones it cannot produce map to a fail-closed outcome rather
+//!   than to a fall-through. See [`recover_interrupted_installs`] for the table.
+//! - **No lost grant record.** The fragment half is an optimistic
+//!   compare-and-swap on [`FragmentGeneration`], so two concurrent installs of
+//!   different Extras cannot erase each other's `installed` / `grants` / `parts`
+//!   records. The loser is refused with [`InstallError::FragmentConflict`] and
+//!   its store move is rolled back.
+//!
+//! Every failure mode in this module errs toward recording **fewer** grants. A
+//! recovery that cannot prove the new tree became live refuses to commit the
+//! approvals that went with it; it never commits approvals for a tree that is
+//! not installed.
 //!
 //! Installation is a management-plane operation. Nothing here launches a
 //! runtime, and `Granted` never means "loaded": the runtime projection and the
@@ -35,8 +48,10 @@
 //! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as J};
@@ -53,6 +68,24 @@ use crate::update_policy::{CheckStatus, HardCheck, PartKey, UpdatePolicy};
 /// Scratch directory for in-flight transactions, inside the store root so every
 /// rename stays on one filesystem (a cross-device rename is not atomic).
 const WORK_DIR: &str = ".ah-install";
+
+/// Suffix of the temporary file a journal is written to before it is renamed
+/// into place. Its extension is deliberately not `journal`, so a half-written
+/// journal is never enumerated by [`pending_installs`].
+const JOURNAL_TEMP_SUFFIX: &str = ".journal.writing";
+
+/// How long [`FileFragmentStore::commit`] waits for the exclusive fragment lock
+/// before refusing. Bounded on purpose: an install must fail closed rather than
+/// block forever behind a wedged peer.
+const FRAGMENT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Poll interval while waiting for the exclusive fragment lock.
+const FRAGMENT_LOCK_POLL: Duration = Duration::from_millis(20);
+
+/// How many times recovery re-reads and re-applies a fragment whose generation
+/// moved underneath it before giving up and reporting the journal unresolved.
+/// Bounded so a pathologically busy store cannot spin forever.
+const RECOVERY_CAS_ATTEMPTS: u32 = 8;
 
 /// One configuration fragment layer: the `extras`-rooted document plus its
 /// `enforced` pins array, exactly the pair [`crate::fragment::ExtrasFragment`]
@@ -77,22 +110,112 @@ impl Default for FragmentDocument {
     }
 }
 
+/// Optimistic-concurrency token for one stored fragment.
+///
+/// Monotonically increasing; [`FragmentGeneration::INITIAL`] is the value of a
+/// store that has never been committed to. A caller reads a generation with the
+/// document and hands it back to [`FragmentStore::commit`], which refuses the
+/// write if the store has moved on. This is what stops two concurrent installs
+/// of *different* Extras from erasing each other's grant records — see
+/// [`InstallError::FragmentConflict`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FragmentGeneration(u64);
+
+impl FragmentGeneration {
+    /// The generation of a store with no committed document.
+    pub const INITIAL: Self = Self(0);
+
+    /// The generation a commit on top of `self` produces.
+    pub fn next(self) -> Self {
+        // Saturating rather than wrapping: a wrap would let a very old reader's
+        // stale generation compare equal again, which is the one thing this
+        // token exists to prevent.
+        Self(self.0.saturating_add(1))
+    }
+
+    /// The raw counter, for diagnostics and for store backends that persist it
+    /// in their own column.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Reconstruct a generation read back from a store backend.
+    pub fn from_raw(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for FragmentGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A fragment read together with the generation it was read at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedFragment {
+    /// Generation the document was read at; hand this back to
+    /// [`FragmentStore::commit`].
+    pub generation: FragmentGeneration,
+    /// The document itself.
+    pub fragment: FragmentDocument,
+}
+
 /// Durable home of one trusted scope's `extras` fragment.
 ///
-/// `commit` MUST replace the whole document atomically. This trait is the seam
-/// the later CLI/REST slice implements against the CFG3 `config_fragments`
-/// table; the filesystem implementation below is what a single-machine install
-/// uses.
+/// `commit` MUST replace the whole document atomically **and** MUST refuse the
+/// write when the store's current generation is not `expected`. The
+/// compare-and-swap is part of the contract rather than an implementation
+/// detail because this trait is the seam the later CLI/REST slice implements
+/// against the CFG3 `config_fragments` table, where the natural implementation
+/// is `UPDATE … WHERE generation = $expected`. A store-root file lock was the
+/// alternative; it was rejected because it does not generalise to a shared,
+/// multi-machine backend and because a crashed lock holder needs a staleness
+/// heuristic, whereas a failed CAS is wait-free, cannot deadlock, and fails
+/// closed with an explicit error.
 pub trait FragmentStore {
-    /// Read the current fragment, or the empty default when none exists.
-    fn load(&self) -> Result<FragmentDocument, InstallError>;
-    /// Atomically replace the stored fragment with `next`.
-    fn commit(&self, next: &FragmentDocument) -> Result<(), InstallError>;
+    /// Read the current fragment and its generation, or the empty default at
+    /// [`FragmentGeneration::INITIAL`] when none exists.
+    fn load(&self) -> Result<LoadedFragment, InstallError>;
+    /// Atomically replace the stored fragment with `next`, but only if the
+    /// store is still at `expected`.
+    ///
+    /// Implementations MUST return [`InstallError::FragmentConflict`] rather
+    /// than overwriting when the generation has moved: a silently lost commit
+    /// leaves an installed tree with no recorded authority.
+    fn commit(
+        &self,
+        expected: FragmentGeneration,
+        next: &FragmentDocument,
+    ) -> Result<(), InstallError>;
 }
 
 /// A [`FragmentStore`] backed by one JSON file, replaced by rename.
+///
+/// The compare-and-swap is made atomic with an exclusive, kernel-held advisory
+/// lock on a sibling `.lock` file, taken **only** for the duration of the
+/// read-verify-write inside [`FragmentStore::commit`]. Because the lock is held
+/// by the OS it is released when the holder exits for any reason, so a crashed
+/// installer cannot leave a lock that blocks recovery; because it is the only
+/// lock this crate takes and is never held across another acquisition, there is
+/// no lock order to violate; and because acquisition is bounded by
+/// [`FRAGMENT_LOCK_TIMEOUT`] a wedged peer produces an explicit
+/// [`InstallError::FragmentLocked`] instead of an indefinite hang.
 pub struct FileFragmentStore {
     path: PathBuf,
+}
+
+/// On-disk shape: the document plus the generation it was written at. A file
+/// written before generations existed reads back as
+/// [`FragmentGeneration::INITIAL`], which is also what an absent file reports,
+/// so the first CAS against it succeeds exactly once.
+#[derive(Serialize, Deserialize)]
+struct StoredFragment {
+    #[serde(default)]
+    generation: FragmentGeneration,
+    #[serde(flatten)]
+    fragment: FragmentDocument,
 }
 
 impl FileFragmentStore {
@@ -105,36 +228,133 @@ impl FileFragmentStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
-}
 
-impl FragmentStore for FileFragmentStore {
-    fn load(&self) -> Result<FragmentDocument, InstallError> {
+    /// Path of the advisory lock guarding this store's compare-and-swap.
+    fn lock_path(&self) -> PathBuf {
+        let mut name = self
+            .path
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("extras-fragment"));
+        name.push(".lock");
+        self.path.with_file_name(name)
+    }
+
+    /// Read the stored document without taking the lock. Callers that intend to
+    /// write must hold the lock across this read and the subsequent rename.
+    fn read_unlocked(&self) -> Result<LoadedFragment, InstallError> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                InstallError::Fragment(format!(
-                    "malformed extras fragment at {}: {error}",
-                    self.path.display()
-                ))
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(FragmentDocument::default())
+            Ok(bytes) => {
+                let stored: StoredFragment = serde_json::from_slice(&bytes).map_err(|error| {
+                    InstallError::Fragment(format!(
+                        "malformed extras fragment at {}: {error}",
+                        self.path.display()
+                    ))
+                })?;
+                Ok(LoadedFragment {
+                    generation: stored.generation,
+                    fragment: stored.fragment,
+                })
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LoadedFragment {
+                generation: FragmentGeneration::INITIAL,
+                fragment: FragmentDocument::default(),
+            }),
             Err(source) => Err(InstallError::Io {
                 context: format!("read extras fragment {}", self.path.display()),
                 source,
             }),
         }
     }
+}
 
-    fn commit(&self, next: &FragmentDocument) -> Result<(), InstallError> {
+/// RAII holder of the exclusive fragment lock. The OS releases the lock when
+/// the handle closes, including on an abnormal process exit, so the lock can
+/// never outlive its holder.
+struct FragmentLock {
+    file: std::fs::File,
+}
+
+impl FragmentLock {
+    /// Acquire the exclusive lock, polling until [`FRAGMENT_LOCK_TIMEOUT`].
+    fn acquire(path: &Path) -> Result<Self, InstallError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|source| InstallError::Io {
+                context: format!("open extras fragment lock {}", path.display()),
+                source,
+            })?;
+        let deadline = std::time::Instant::now() + FRAGMENT_LOCK_TIMEOUT;
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(Self { file }),
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(FRAGMENT_LOCK_POLL);
+                }
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    return Err(InstallError::FragmentLocked {
+                        path: path.to_path_buf(),
+                        waited: FRAGMENT_LOCK_TIMEOUT,
+                    });
+                }
+                Err(source) => {
+                    return Err(InstallError::Io {
+                        context: format!("lock extras fragment {}", path.display()),
+                        source,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FragmentLock {
+    fn drop(&mut self) {
+        // Best effort: closing the handle releases the lock regardless, and a
+        // failure here must never mask the error the caller is reporting.
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+impl FragmentStore for FileFragmentStore {
+    fn load(&self) -> Result<LoadedFragment, InstallError> {
+        self.read_unlocked()
+    }
+
+    fn commit(
+        &self,
+        expected: FragmentGeneration,
+        next: &FragmentDocument,
+    ) -> Result<(), InstallError> {
         let parent = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent).map_err(|source| InstallError::Io {
             context: format!("create fragment directory {}", parent.display()),
             source,
         })?;
-        let bytes = serde_json::to_vec_pretty(next).map_err(|error| {
-            InstallError::Fragment(format!("serialize extras fragment: {error}"))
-        })?;
+        // Hold the lock across the compare AND the swap: a read-then-write that
+        // is not mutually excluded is exactly the lost update this guards.
+        let _guard = FragmentLock::acquire(&self.lock_path())?;
+        let current = self.read_unlocked()?.generation;
+        if current != expected {
+            return Err(InstallError::FragmentConflict {
+                expected,
+                found: current,
+            });
+        }
+        let bytes = serde_json::to_vec_pretty(&StoredFragment {
+            generation: expected.next(),
+            fragment: next.clone(),
+        })
+        .map_err(|error| InstallError::Fragment(format!("serialize extras fragment: {error}")))?;
         // Write-then-rename: a reader sees either the whole previous document or
         // the whole next one, never a truncated file.
         let temporary = tempfile::Builder::new()
@@ -279,7 +499,10 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
     // 5. Build the next fragment. Approvals are pruned to what this revision
     //    actually contains, so the commit cannot record a grant for a part that
     //    did not install.
-    let mut next = request.fragment.load()?;
+    let LoadedFragment {
+        generation,
+        fragment: mut next,
+    } = request.fragment.load()?;
     let mut pruned = request.owner.clone();
     pruned.retain_installed(&installed);
     pruned.write_into(&mut next.document, &mut next.enforced, &name);
@@ -297,8 +520,10 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
     );
     write_part_states(&mut next.document, &mut next.enforced, &name, &parts);
 
-    // 6. Commit the store and the fragment together.
-    let store_dir = commit(&name, artifact, &publisher, request, &next)?;
+    // 6. Commit the store and the fragment together. The generation read in
+    //    step 5 is carried through so a fragment that moved underneath this
+    //    install is refused rather than overwritten.
+    let store_dir = commit(&name, artifact, &publisher, request, generation, &next)?;
 
     Ok(InstallOutcome {
         extra: name,
@@ -317,6 +542,7 @@ fn commit(
     artifact: &VerifiedArtifact,
     publisher: &str,
     request: InstallRequest<'_>,
+    expected: FragmentGeneration,
     next: &FragmentDocument,
 ) -> Result<PathBuf, InstallError> {
     let work = request.store_root.join(WORK_DIR);
@@ -347,14 +573,29 @@ fn commit(
         return Err(error);
     }
 
+    // `had_previous` is decided BEFORE the journal is written so the journal
+    // can record it. Recovery must not have to infer, from the absence of a
+    // backup directory, whether one was ever supposed to exist: that inference
+    // is precisely what made a first install unrecoverable.
+    let had_previous = live.exists();
     let journal = PendingInstall {
         extra: name.to_string(),
         live: live.clone(),
         staging: staging.clone(),
         backup: backup.clone(),
+        // The exact `name@version+blake3:<hex>` identity the staged tree's
+        // provenance sidecar carries. Recovery compares the live tree's sidecar
+        // against this to decide, positively, whether the staging rename landed.
+        version_identity: artifact.identity().to_string(),
+        had_previous,
+        base_generation: expected,
         fragment: next.clone(),
     };
     if let Err(error) = journal.write(&journal_path) {
+        // Every other error branch removes the journal; this one used to be the
+        // exception, and the residue it left poisoned recovery for every other
+        // pending transaction in the store.
+        remove_file(&journal_path);
         remove_dir(&staging);
         return Err(error);
     }
@@ -362,7 +603,6 @@ fn commit(
     // Move the previous tree aside, then rename the new one into place. Rename
     // is the commit marker for the store: no partially copied tree is ever
     // reachable under the live name, and no two versions can share it.
-    let had_previous = live.exists();
     if had_previous {
         if let Err(source) = std::fs::rename(&live, &backup) {
             remove_dir(&staging);
@@ -394,7 +634,7 @@ fn commit(
 
     // The fragment commit is the transaction's commit point. If it fails, the
     // store goes back exactly as it was.
-    if let Err(failure) = request.fragment.commit(next) {
+    if let Err(failure) = request.fragment.commit(expected, next) {
         let restore = std::fs::rename(&live, &staging).and_then(|()| {
             if had_previous {
                 std::fs::rename(&backup, &live)
@@ -442,10 +682,89 @@ fn unwind(
     }
 }
 
+/// What one journal file under the store's work directory turned out to be.
+///
+/// A journal that cannot be read is represented rather than thrown, because one
+/// damaged file must never stop the other pending transactions in the same
+/// store from being recovered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalRead {
+    /// A well-formed journal describing an interrupted transaction.
+    Readable(Box<PendingInstall>),
+    /// The bytes are present but do not parse as a journal (a torn write, or a
+    /// journal from an incompatible build). The bytes are never discarded; the
+    /// sweep quarantines them under a new name and reports them.
+    Corrupt(String),
+    /// The file could not be read at all — typically transient I/O. It is left
+    /// exactly where it is so a later sweep can retry.
+    Unreadable(String),
+}
+
+/// One journal found under the store's work directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingEntry {
+    /// Path of the journal file.
+    pub path: PathBuf,
+    /// What it says, or why it could not be read.
+    pub journal: JournalRead,
+}
+
+impl PendingEntry {
+    /// The parsed transaction, when this entry is readable.
+    pub fn pending(&self) -> Option<&PendingInstall> {
+        match &self.journal {
+            JournalRead::Readable(journal) => Some(journal),
+            _ => None,
+        }
+    }
+}
+
+/// A journal the sweep could not bring to a resolved state, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedJournal {
+    /// Where the journal now lives (the quarantine path when `quarantined`).
+    pub path: PathBuf,
+    /// Extra the journal names, when it could be parsed at all.
+    pub extra: Option<String>,
+    /// Operator-facing explanation.
+    pub detail: String,
+    /// Whether the sweep moved the file aside so it stops being enumerated.
+    pub quarantined: bool,
+}
+
+/// The outcome of one recovery sweep.
+///
+/// A sweep is *complete* when nothing is left unresolved. An unresolved entry
+/// is never a silently dropped journal: it names the file, the Extra (when
+/// known) and the reason, so `ah extras doctor` can surface it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Extras whose interrupted transaction reached a terminal state, in the
+    /// order the journals were processed.
+    pub recovered: Vec<String>,
+    /// The subset of `recovered` that was completed by committing the intended
+    /// fragment, rather than undone.
+    pub rolled_forward: Vec<String>,
+    /// Journals that need an operator.
+    pub unresolved: Vec<UnresolvedJournal>,
+}
+
+impl RecoveryReport {
+    /// Whether every journal in the store reached a resolved state.
+    pub fn is_complete(&self) -> bool {
+        self.unresolved.is_empty()
+    }
+}
+
 /// Enumerate the interrupted transactions recorded under `store_root`, each
 /// with the path of its journal. An empty result means the store and the
 /// fragment are not mid-transaction.
-pub fn pending_installs(store_root: &Path) -> Result<Vec<(PathBuf, PendingInstall)>, InstallError> {
+///
+/// A journal that cannot be parsed is reported as
+/// [`JournalRead::Corrupt`] rather than aborting the enumeration: the whole
+/// point of this surface is to let an operator see everything the store is
+/// holding, and one bad file used to hide all the good ones.
+pub fn pending_installs(store_root: &Path) -> Result<Vec<PendingEntry>, InstallError> {
     let work = store_root.join(WORK_DIR);
     let entries = match std::fs::read_dir(&work) {
         Ok(entries) => entries,
@@ -463,40 +782,230 @@ pub fn pending_installs(store_root: &Path) -> Result<Vec<(PathBuf, PendingInstal
         .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
         .collect();
     journals.sort();
-    journals
+    Ok(journals
         .into_iter()
-        .map(|path| PendingInstall::read(&path).map(|journal| (path, journal)))
-        .collect()
+        .map(|path| {
+            let journal = PendingInstall::read(&path);
+            PendingEntry { path, journal }
+        })
+        .collect())
 }
 
 /// Complete or undo every interrupted transaction under `store_root`.
 ///
-/// The decision is unambiguous because the journal records the intended
-/// fragment: once the new tree is live the transaction rolls **forward** by
-/// re-committing that document (a full-document replace, hence idempotent);
-/// before that point it rolls back. Returns the Extra names that were recovered.
+/// # The decision is total
+///
+/// Let `S` = the staging directory exists, `B` = the backup directory exists,
+/// `L` = the live directory exists, and `M` = the live directory's
+/// `.provenance.toml` names exactly the journal's `version_identity`. The
+/// transaction rolls **forward** if and only if `M && !S` — that is, only when
+/// the live tree can be *proved* to be the tree this journal was written for.
+/// Everything else rolls **back**, and a state in which both candidate trees
+/// exist is reported unresolved rather than guessed at.
+///
+/// | durable state | reachable from | outcome |
+/// |---|---|---|
+/// | `S && !B && !L` | first install, crash after the journal, before the rename | roll back: drop staging, no commit |
+/// | `S && !B && L && !M` | re-install, crash after the journal, before `live→backup` | roll back: drop staging, leave the old tree, no commit |
+/// | `S && B && !L` | re-install, crash between the two renames | roll back: `backup→live`, drop staging, no commit |
+/// | `!S && !B && L && M` | **first install**, crash after `staging→live`, before the fragment commit | roll **forward** |
+/// | `!S && B && L && M` | re-install, crash after `staging→live`, before the fragment commit | roll **forward**, then drop the backup |
+/// | `!S && (B?) && L && M`, fragment already committed | crash after the commit, before cleanup | roll **forward** (re-applying is idempotent) |
+/// | recovery itself interrupted, roll-forward | after commit, before the journal is removed | replayed: same shape, same outcome |
+/// | recovery itself interrupted, roll-back | after `backup→live`, before the journal is removed | replayed: `!B`, `!M` ⇒ roll back again, a no-op |
+/// | `!S && !B && !L` | not reachable from the sequence (staging is created by the reservation and only ever leaves by the rename); externally induced | roll back: nothing to restore, no commit |
+/// | `!S && !B && L && !M` | not reachable; an external agent removed a staging remnant | roll back: no commit — this is why the decision proves `M` instead of inferring from `!S` |
+/// | `B && L` with `!M` | not reachable; two candidate trees | **unresolved**: the journal is retained for an operator, nothing is committed |
+/// | `had_previous && !B && !L` | not reachable; the previous tree is gone | **unresolved**: retained, nothing is committed |
+/// | journal unparseable | a torn journal write, or an older build | **quarantined** and reported; the sweep continues |
+///
+/// A roll-forward re-applies **only this transaction's own `extras.<name>`
+/// subtree and pins** onto the fragment as it stands now, under a
+/// compare-and-swap. Replaying the whole captured document would clobber every
+/// unrelated change committed between the crash and the sweep.
 pub fn recover_interrupted_installs(
     store_root: &Path,
     fragment: &dyn FragmentStore,
-) -> Result<Vec<String>, InstallError> {
-    let mut recovered = Vec::new();
-    for (path, journal) in pending_installs(store_root)? {
-        if journal.backup.is_dir() && journal.live.is_dir() {
-            // The store already moved; finish the transaction.
-            fragment.commit(&journal.fragment)?;
-            remove_dir(&journal.backup);
-        } else if journal.backup.is_dir() {
-            // The previous tree was moved aside but the new one never landed.
-            std::fs::rename(&journal.backup, &journal.live).map_err(|source| InstallError::Io {
-                context: format!("restore previous install to {}", journal.live.display()),
-                source,
-            })?;
+) -> Result<RecoveryReport, InstallError> {
+    let mut report = RecoveryReport::default();
+    for entry in pending_installs(store_root)? {
+        let journal = match entry.journal {
+            JournalRead::Readable(journal) => *journal,
+            JournalRead::Corrupt(detail) => {
+                // Never silently discard: move the bytes aside under a name the
+                // sweep no longer enumerates, so this journal has a terminal
+                // state, and surface it.
+                let (path, quarantined) = quarantine(&entry.path);
+                report.unresolved.push(UnresolvedJournal {
+                    path,
+                    extra: None,
+                    detail,
+                    quarantined,
+                });
+                continue;
+            }
+            JournalRead::Unreadable(detail) => {
+                report.unresolved.push(UnresolvedJournal {
+                    path: entry.path,
+                    extra: None,
+                    detail,
+                    quarantined: false,
+                });
+                continue;
+            }
+        };
+        match resolve_journal(&entry.path, &journal, fragment) {
+            Ok(rolled_forward) => {
+                if rolled_forward {
+                    report.rolled_forward.push(journal.extra.clone());
+                }
+                report.recovered.push(journal.extra);
+            }
+            Err(detail) => report.unresolved.push(UnresolvedJournal {
+                path: entry.path,
+                extra: Some(journal.extra),
+                detail,
+                quarantined: false,
+            }),
         }
-        remove_dir(&journal.staging);
-        remove_file(&path);
-        recovered.push(journal.extra);
     }
-    Ok(recovered)
+    Ok(report)
+}
+
+/// Bring one journal to a terminal state. `Ok(true)` means the transaction was
+/// completed by committing; `Ok(false)` means it was undone. `Err` leaves the
+/// journal in place for an operator and commits nothing.
+fn resolve_journal(
+    path: &Path,
+    journal: &PendingInstall,
+    fragment: &dyn FragmentStore,
+) -> Result<bool, String> {
+    if staging_rename_landed(journal) {
+        // The store already moved and the live tree is provably this
+        // transaction's. Finish it.
+        roll_forward(journal, fragment)?;
+        remove_dir(&journal.backup);
+        remove_dir(&journal.staging);
+        remove_file(path);
+        return Ok(true);
+    }
+    // Roll back. Nothing is committed on this path, which is what keeps the
+    // whole failure surface biased toward recording FEWER grants.
+    if journal.backup.is_dir() {
+        if journal.live.exists() {
+            return Err(format!(
+                "both the previous tree ({}) and a live tree ({}) exist and the live tree is not \
+                 this transaction's; refusing to choose between them",
+                journal.backup.display(),
+                journal.live.display()
+            ));
+        }
+        std::fs::rename(&journal.backup, &journal.live).map_err(|source| {
+            format!(
+                "restore previous install to {}: {source}",
+                journal.live.display()
+            )
+        })?;
+    } else if journal.had_previous && !journal.live.exists() {
+        return Err(format!(
+            "this transaction moved a previous tree aside, but neither the backup ({}) nor the \
+             live tree ({}) is present",
+            journal.backup.display(),
+            journal.live.display()
+        ));
+    }
+    remove_dir(&journal.staging);
+    remove_file(path);
+    Ok(false)
+}
+
+/// Whether the `staging → live` rename already landed.
+///
+/// Proved positively, from the installed tree's own provenance sidecar, instead
+/// of being inferred from the ABSENCE of the staging directory. Absence is not
+/// proof: if anything else removed a staging remnant, an inference-only rule
+/// would read a transaction that never reached the rename as installed and
+/// would then commit its approvals for a tree that is not live — a grant for
+/// something that did not install. Requiring the sidecar to name exactly this
+/// journal's `version_identity` makes that direction impossible; the worst a
+/// missing or stale sidecar can do is force a roll back, which records nothing.
+fn staging_rename_landed(journal: &PendingInstall) -> bool {
+    !journal.staging.exists()
+        && ExtraProvenance::load_from_store_dir(&journal.live)
+            .and_then(|provenance| provenance.version_identity)
+            .is_some_and(|identity| identity == journal.version_identity)
+}
+
+/// Re-apply this transaction's own per-extra subtree onto the fragment as it
+/// stands now, under the store's compare-and-swap.
+///
+/// Committing the whole document the crashed install captured would erase every
+/// unrelated change made between the crash and the sweep, so only
+/// `extras.<name>` and the pins this transaction introduced are replayed. That
+/// is idempotent: replaying it after it already landed reproduces byte-identical
+/// content.
+fn roll_forward(journal: &PendingInstall, fragment: &dyn FragmentStore) -> Result<(), String> {
+    let mut conflict = None;
+    for _ in 0..RECOVERY_CAS_ATTEMPTS {
+        let current = fragment.load().map_err(|error| error.to_string())?;
+        let next = replay_onto(&current.fragment, journal);
+        match fragment.commit(current.generation, &next) {
+            Ok(()) => return Ok(()),
+            // Someone committed between the load and the commit. Re-read and
+            // re-apply; the merge is order independent, so this converges.
+            Err(error @ InstallError::FragmentConflict { .. }) => {
+                conflict = Some(error.to_string());
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err(conflict.unwrap_or_else(|| "fragment generation kept moving".to_string()))
+}
+
+/// `current`, with this journal's `extras.<name>` subtree and pins applied.
+fn replay_onto(current: &FragmentDocument, journal: &PendingInstall) -> FragmentDocument {
+    let mut next = current.clone();
+    let intended = journal
+        .fragment
+        .document
+        .get("extras")
+        .and_then(|extras| extras.get(&journal.extra))
+        .cloned();
+    let extras = next
+        .document
+        .as_object_mut()
+        .map(|root| root.entry("extras".to_string()).or_insert_with(|| J::Object(Map::new())))
+        .and_then(|extras| extras.as_object_mut());
+    if let (Some(extras), Some(intended)) = (extras, intended) {
+        extras.insert(journal.extra.clone(), intended);
+    }
+    let prefix = format!("extras.{}.", journal.extra);
+    for key in &journal.fragment.enforced {
+        if key.starts_with(&prefix) && !next.enforced.iter().any(|existing| existing == key) {
+            next.enforced.push(key.clone());
+        }
+    }
+    next
+}
+
+/// Move an unparseable journal aside so the sweep stops enumerating it, keeping
+/// its bytes for inspection. Returns the resulting path and whether the move
+/// succeeded; on failure the original path is reported unchanged, so the
+/// operator is still told about the file.
+fn quarantine(path: &Path) -> (PathBuf, bool) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mut name = path.as_os_str().to_os_string();
+    // The resulting extension is `corrupt-<nanos>`, not `journal`, so
+    // `pending_installs` no longer returns it and the sweep is unblocked.
+    name.push(format!(".corrupt-{nanos:x}"));
+    let target = PathBuf::from(name);
+    match std::fs::rename(path, &target) {
+        Ok(()) => (target, true),
+        Err(_) => (path.to_path_buf(), false),
+    }
 }
 
 /// Durable description of an in-flight transaction.
@@ -505,6 +1014,10 @@ pub fn recover_interrupted_installs(
 /// must be able to enumerate what a crashed install left behind
 /// ([`pending_installs`]) before deciding to complete it
 /// ([`recover_interrupted_installs`]).
+///
+/// The shape is strict (`deny_unknown_fields`, no defaulted fields) on purpose:
+/// a journal written by a build whose recovery rules differ must be surfaced to
+/// an operator, not silently reinterpreted under today's rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingInstall {
@@ -516,38 +1029,73 @@ pub struct PendingInstall {
     pub staging: PathBuf,
     /// Directory the previous tree was moved aside to, if there was one.
     pub backup: PathBuf,
+    /// The `name@version+blake3:<hex>` identity of the tree being installed, as
+    /// recorded in the staged tree's provenance sidecar. Recovery compares the
+    /// live tree's sidecar against this to decide, positively, whether the
+    /// `staging → live` rename already landed.
+    pub version_identity: String,
+    /// Whether a previous tree was moved aside. Recorded rather than inferred
+    /// from the presence of `backup`, so recovery can tell "there never was a
+    /// previous tree" apart from "the previous tree has gone missing".
+    pub had_previous: bool,
+    /// Fragment generation the transaction read before building `fragment`.
+    /// Retained for operator diagnostics; a roll-forward re-reads the current
+    /// generation and merges, because the store may legitimately have advanced.
+    pub base_generation: FragmentGeneration,
     /// The fragment the transaction intends to commit. Recorded so a
     /// transaction whose store move already landed can roll forward.
     pub fragment: FragmentDocument,
 }
 
 impl PendingInstall {
+    /// Write the journal durably.
+    ///
+    /// Written to a sibling temporary name and renamed into place, so a journal
+    /// is either absent or complete: a torn `write_all` can never be observed
+    /// under the `.journal` extension the sweep enumerates.
     fn write(&self, path: &Path) -> Result<(), InstallError> {
         let bytes = serde_json::to_vec(self).map_err(|error| {
             InstallError::Fragment(format!("serialize install journal: {error}"))
         })?;
+        let mut temporary = path.as_os_str().to_os_string();
+        temporary.push(JOURNAL_TEMP_SUFFIX);
+        let temporary = PathBuf::from(temporary);
         let write = (|| -> std::io::Result<()> {
-            let mut file = std::fs::File::create(path)?;
+            let mut file = std::fs::File::create(&temporary)?;
             file.write_all(&bytes)?;
-            file.sync_all()
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, path)
         })();
-        write.map_err(|source| InstallError::Io {
-            context: format!("write install journal {}", path.display()),
-            source,
-        })
+        if let Err(source) = write {
+            remove_file(&temporary);
+            return Err(InstallError::Io {
+                context: format!("write install journal {}", path.display()),
+                source,
+            });
+        }
+        Ok(())
     }
 
-    fn read(path: &Path) -> Result<Self, InstallError> {
-        let bytes = std::fs::read(path).map_err(|source| InstallError::Io {
-            context: format!("read install journal {}", path.display()),
-            source,
-        })?;
-        serde_json::from_slice(&bytes).map_err(|error| {
-            InstallError::Fragment(format!(
+    /// Classify one journal file. Never returns `Err`: an unreadable journal is
+    /// a value the sweep must be able to route around.
+    fn read(path: &Path) -> JournalRead {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(source) => {
+                return JournalRead::Unreadable(format!(
+                    "read install journal {}: {source}",
+                    path.display()
+                ));
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(journal) => JournalRead::Readable(Box::new(journal)),
+            Err(error) => JournalRead::Corrupt(format!(
                 "malformed install journal {}: {error}",
                 path.display()
-            ))
-        })
+            )),
+        }
     }
 }
 
@@ -633,6 +1181,30 @@ pub enum InstallError {
     /// The fragment store refused to load or commit.
     #[error("extras fragment: {0}")]
     Fragment(String),
+    /// The fragment moved underneath this transaction between its `load` and
+    /// its `commit`, so committing would have erased another install's record.
+    /// The store half is rolled back; nothing is half-recorded.
+    #[error(
+        "the extras fragment changed underneath this install (read generation {expected}, store \
+         is at {found}); the installation was rolled back rather than overwriting another \
+         install's record"
+    )]
+    FragmentConflict {
+        /// Generation the transaction read.
+        expected: FragmentGeneration,
+        /// Generation the store is actually at.
+        found: FragmentGeneration,
+    },
+    /// The exclusive fragment lock could not be taken within the bounded wait.
+    /// Failing here is deliberate: blocking indefinitely behind a wedged peer
+    /// would leave the store half of the transaction in flight.
+    #[error("could not acquire the exclusive extras-fragment lock at {path} within {waited:?}")]
+    FragmentLocked {
+        /// Lock file that stayed contended.
+        path: PathBuf,
+        /// How long acquisition was attempted.
+        waited: Duration,
+    },
     /// Filesystem failure, with the operation that attempted it.
     #[error("{context}: {source}")]
     Io {

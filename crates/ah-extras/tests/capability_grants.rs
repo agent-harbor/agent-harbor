@@ -22,10 +22,11 @@ use ah_extras::grants::{
     RuntimeSupport, TrustedGrants, TrustedScope, effective_update_policy, resolve_part,
 };
 use ah_extras::install::{
-    FileFragmentStore, FragmentDocument, FragmentStore, InstallError, InstallRequest,
-    PendingInstall, install_verified_extra, installed_part_states, pending_installs,
-    recover_interrupted_installs,
+    FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
+    InstallRequest, JournalRead, LoadedFragment, PendingInstall, install_verified_extra,
+    installed_part_states, pending_installs, recover_interrupted_installs,
 };
+use ah_extras::provenance::{ExtraProvenance, InstallSource};
 use ah_extras::update_policy::{CheckStatus, HardCheck, PartKey, UpdatePolicy};
 use ah_extras::{PublisherIdentity, Registry, VerifiedArtifact, load_extra};
 use config_core::Scope;
@@ -172,15 +173,92 @@ struct FailingCommit<'a> {
 }
 
 impl FragmentStore for FailingCommit<'_> {
-    fn load(&self) -> Result<FragmentDocument, InstallError> {
+    fn load(&self) -> Result<LoadedFragment, InstallError> {
         self.inner.load()
     }
 
-    fn commit(&self, _next: &FragmentDocument) -> Result<(), InstallError> {
+    fn commit(
+        &self,
+        _expected: FragmentGeneration,
+        _next: &FragmentDocument,
+    ) -> Result<(), InstallError> {
         Err(InstallError::Fragment(
             "injected fragment commit failure".to_string(),
         ))
     }
+}
+
+/// A fragment store that observes the durable state at the exact instant the
+/// transaction reaches its commit point and then **panics**, aborting the
+/// install without unwinding any filesystem state.
+///
+/// A panic is the faithful stand-in for a power loss here: `install::commit`
+/// holds no drop guards over the scratch directory, so the durable state left
+/// behind is byte-for-byte the state a crash at that instant would leave. This
+/// is what lets the recovery regression run against a state the REAL
+/// transaction produced rather than a hand-built approximation.
+struct CrashAtCommit<'a> {
+    inner: &'a FileFragmentStore,
+}
+
+impl FragmentStore for CrashAtCommit<'_> {
+    fn load(&self) -> Result<LoadedFragment, InstallError> {
+        self.inner.load()
+    }
+
+    fn commit(
+        &self,
+        _expected: FragmentGeneration,
+        _next: &FragmentDocument,
+    ) -> Result<(), InstallError> {
+        panic!("{CRASH_MARKER}")
+    }
+}
+
+/// Panic payload the simulated power loss uses, so the test can tell its own
+/// induced crash apart from a genuine assertion failure.
+const CRASH_MARKER: &str = "ex18-simulated-power-loss";
+
+/// Run `body`, swallowing only the simulated power loss. Any other panic is
+/// re-raised unchanged so a real failure is never mistaken for the crash.
+fn crashing(body: impl FnOnce()) {
+    let previous = std::panic::take_hook();
+    // nextest runs every test in its own process, so silencing the hook cannot
+    // hide another test's panic; it is restored immediately regardless.
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    std::panic::set_hook(previous);
+    match result {
+        Ok(()) => panic!("the install was expected to crash at its commit point, but returned"),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            if !message.contains(CRASH_MARKER) {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+/// The single pending journal in `store`, failing loudly when the store does
+/// not hold exactly one readable one.
+fn only_journal(store: &Path) -> R<(std::path::PathBuf, PendingInstall)> {
+    let entries = pending_installs(store)?;
+    assert_eq!(
+        entries.len(),
+        1,
+        "the in-flight transaction must have left exactly one journal, found {:?}",
+        entries.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>()
+    );
+    let entry = entries.into_iter().next().expect("one entry");
+    let journal = entry
+        .pending()
+        .unwrap_or_else(|| panic!("journal must be readable: {:?}", entry.journal))
+        .clone();
+    Ok((entry.path, journal))
 }
 
 fn subject() -> CapabilitySubject {
@@ -842,7 +920,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         );
 
         // ---- What the transaction actually persisted.
-        let persisted = fragment.load()?;
+        let persisted = fragment.load()?.fragment;
         let document = persisted.document.clone();
         writeln!(log, "fragment={}", serde_json::to_string_pretty(&document)?)?;
         assert_eq!(installed_part_states(&document, MIXED), honest);
@@ -1110,7 +1188,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
             "the installed tree must be exactly one artifact's bytes"
         );
         assert_eq!(
-            fragment.load()?.document["extras"][MIXED]["installed"]["revision"],
+            fragment.load()?.fragment.document["extras"][MIXED]["installed"]["revision"],
             json!(v2.revision())
         );
 
@@ -1170,6 +1248,39 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
     });
 }
 
+/// The version identity the hand-built recovery shapes below install. Recovery
+/// proves the `staging -> live` rename landed by matching this against the live
+/// tree's provenance sidecar, so the fixtures must write a real one.
+const RECOVERY_IDENTITY: &str = "mixed-grants@9.9.9+blake3:cafe";
+
+/// Write the provenance sidecar a materialized tree carries, so `dir` is
+/// indistinguishable from a tree the real transaction staged.
+fn mark_installed(dir: &Path, identity: &str) -> R {
+    ExtraProvenance::known_publisher(InstallSource::Marketplace, "figma-labs", identity)
+        .write_to_store_dir(dir)?;
+    Ok(())
+}
+
+/// One hand-built crash shape.
+fn journal_for(
+    live: &Path,
+    staging: &Path,
+    backup: &Path,
+    had_previous: bool,
+    fragment: FragmentDocument,
+) -> PendingInstall {
+    PendingInstall {
+        extra: MIXED.to_string(),
+        live: live.to_path_buf(),
+        staging: staging.to_path_buf(),
+        backup: backup.to_path_buf(),
+        version_identity: RECOVERY_IDENTITY.to_string(),
+        had_previous,
+        base_generation: FragmentGeneration::INITIAL,
+        fragment,
+    }
+}
+
 #[test]
 fn interrupted_install_transactions_are_recovered_deterministically() {
     logged("install-recovery", |log| {
@@ -1184,6 +1295,7 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
         let live = store.join(MIXED);
         fs::create_dir_all(&live)?;
         fs::write(live.join("marker"), "next")?;
+        mark_installed(&live, RECOVERY_IDENTITY)?;
         let backup = work.join("forward.backup");
         fs::create_dir_all(&backup)?;
         fs::write(backup.join("marker"), "previous")?;
@@ -1193,18 +1305,24 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
             }),
             enforced: vec![format!("extras.{MIXED}.installed")],
         };
-        let forward = PendingInstall {
-            extra: MIXED.to_string(),
-            live: live.clone(),
-            staging: work.join("forward.staging"),
-            backup: backup.clone(),
-            fragment: intended.clone(),
-        };
+        let forward = journal_for(
+            &live,
+            &work.join("forward.staging"),
+            &backup,
+            true,
+            intended.clone(),
+        );
         fs::write(work.join("forward.journal"), serde_json::to_vec(&forward)?)?;
         let recovered = recover_interrupted_installs(&store, &fragment)?;
         writeln!(log, "roll-forward recovered={recovered:?}")?;
-        assert_eq!(recovered, vec![MIXED.to_string()]);
-        assert_eq!(fragment.load()?, intended);
+        assert_eq!(recovered.recovered, vec![MIXED.to_string()]);
+        assert_eq!(
+            recovered.rolled_forward,
+            vec![MIXED.to_string()],
+            "a landed store move must be COMPLETED, not merely cleaned up"
+        );
+        assert!(recovered.is_complete());
+        assert_eq!(fragment.load()?.fragment, intended);
         assert_eq!(fs::read_to_string(live.join("marker"))?, "next");
         assert!(!backup.exists());
         assert!(pending_installs(&store)?.is_empty());
@@ -1217,29 +1335,691 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
         fs::write(backup.join("marker"), "previous")?;
         let staging = work.join("backward.staging");
         fs::create_dir_all(&staging)?;
-        let backward = PendingInstall {
-            extra: MIXED.to_string(),
-            live: live.clone(),
-            staging: staging.clone(),
-            backup: backup.clone(),
-            fragment: FragmentDocument::default(),
-        };
+        let backward = journal_for(&live, &staging, &backup, true, FragmentDocument::default());
         fs::write(
             work.join("backward.journal"),
             serde_json::to_vec(&backward)?,
         )?;
-        assert_eq!(
-            recover_interrupted_installs(&store, &fragment)?,
-            vec![MIXED.to_string()]
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        assert_eq!(report.recovered, vec![MIXED.to_string()]);
+        assert!(
+            report.rolled_forward.is_empty(),
+            "a transaction whose tree never became live must not be completed"
         );
         assert_eq!(fs::read_to_string(live.join("marker"))?, "previous");
         assert!(!staging.exists());
         assert_eq!(
-            fragment.load()?,
+            fragment.load()?.fragment,
             intended,
             "a rolled-back transaction must not overwrite the committed fragment"
         );
         assert!(pending_installs(&store)?.is_empty());
+
+        // ---- The rest of the reachable crash-shape table (see the doc comment
+        //      on `recover_interrupted_installs`). Each shape is asserted to
+        //      produce exactly one outcome, so the decision is total rather than
+        //      a two-branch chain with a silent fall-through.
+        let committed = fragment.load()?.fragment;
+
+        // Re-install, crash AFTER the journal but BEFORE `live -> backup`: the
+        // staging tree is complete and the OLD tree is still live. The live
+        // tree's identity does not match the journal, so this must roll BACK
+        // even though `live` exists.
+        fs::remove_dir_all(&live)?;
+        fs::create_dir_all(&live)?;
+        fs::write(live.join("marker"), "previous")?;
+        mark_installed(&live, "mixed-grants@1.0.0+blake3:0000")?;
+        let staging = work.join("preswap.staging");
+        fs::create_dir_all(&staging)?;
+        mark_installed(&staging, RECOVERY_IDENTITY)?;
+        let preswap = journal_for(
+            &live,
+            &staging,
+            &work.join("preswap.backup"),
+            true,
+            intended.clone(),
+        );
+        fs::write(work.join("preswap.journal"), serde_json::to_vec(&preswap)?)?;
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "pre-swap crash -> {report:?}")?;
+        assert_eq!(report.recovered, vec![MIXED.to_string()]);
+        assert!(report.rolled_forward.is_empty());
+        assert_eq!(fs::read_to_string(live.join("marker"))?, "previous");
+        assert!(!staging.exists());
+        assert_eq!(fragment.load()?.fragment, committed);
+
+        // A staging remnant removed by something other than this transaction
+        // must NOT be read as "the rename landed". Under an absence-only rule
+        // (`!staging.is_dir() && live.is_dir()`) this shape rolls forward and
+        // records grants for a tree that never became live.
+        let staging = work.join("stolen.staging");
+        let stolen = journal_for(
+            &live,
+            &staging,
+            &work.join("stolen.backup"),
+            true,
+            intended.clone(),
+        );
+        fs::write(work.join("stolen.journal"), serde_json::to_vec(&stolen)?)?;
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "missing-staging crash -> {report:?}")?;
+        assert!(
+            report.rolled_forward.is_empty(),
+            "absence of a staging directory is not proof that the rename landed"
+        );
+        assert_eq!(
+            fragment.load()?.fragment,
+            committed,
+            "a transaction that cannot be proved to have landed must record nothing"
+        );
+
+        // Both candidate trees present: refuse to choose, commit nothing, and
+        // keep the journal for an operator instead of guessing.
+        let backup = work.join("ambiguous.backup");
+        fs::create_dir_all(&backup)?;
+        fs::write(backup.join("marker"), "previous")?;
+        let ambiguous = journal_for(
+            &live,
+            &work.join("ambiguous.staging"),
+            &backup,
+            true,
+            intended.clone(),
+        );
+        let ambiguous_path = work.join("ambiguous.journal");
+        fs::write(&ambiguous_path, serde_json::to_vec(&ambiguous)?)?;
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "ambiguous crash -> {report:?}")?;
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.unresolved.len(), 1);
+        assert_eq!(report.unresolved[0].extra.as_deref(), Some(MIXED));
+        assert!(!report.unresolved[0].quarantined);
+        assert!(
+            ambiguous_path.is_file(),
+            "an unresolved journal must be retained for an operator"
+        );
+        assert_eq!(fragment.load()?.fragment, committed);
+        assert!(
+            backup.is_dir() && live.is_dir(),
+            "neither tree may be destroyed"
+        );
+        fs::remove_file(&ambiguous_path)?;
+        fs::remove_dir_all(&backup)?;
+
+        // A transaction that moved a previous tree aside but can find neither
+        // copy is a data-loss shape, not a roll-back: report it, commit nothing.
+        let lost = journal_for(
+            &store.join("absent-extra"),
+            &work.join("lost.staging"),
+            &work.join("lost.backup"),
+            true,
+            intended.clone(),
+        );
+        let lost_path = work.join("lost.journal");
+        fs::write(&lost_path, serde_json::to_vec(&lost)?)?;
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "lost-previous crash -> {report:?}")?;
+        assert!(report.recovered.is_empty());
+        assert_eq!(report.unresolved.len(), 1);
+        assert!(lost_path.is_file());
+        assert_eq!(fragment.load()?.fragment, committed);
+        fs::remove_file(&lost_path)?;
+
+        // First install, crash after the journal and before the rename: nothing
+        // to restore, nothing to commit, and the journal is consumed.
+        let staging = work.join("first.staging");
+        fs::create_dir_all(&staging)?;
+        let first = journal_for(
+            &store.join("absent-extra"),
+            &staging,
+            &work.join("first.backup"),
+            false,
+            intended.clone(),
+        );
+        fs::write(work.join("first.journal"), serde_json::to_vec(&first)?)?;
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "first-install pre-rename crash -> {report:?}")?;
+        assert_eq!(report.recovered, vec![MIXED.to_string()]);
+        assert!(report.rolled_forward.is_empty());
+        assert!(!staging.exists());
+        assert_eq!(fragment.load()?.fragment, committed);
+        assert!(pending_installs(&store)?.is_empty());
+        Ok(())
+    });
+}
+
+/// The per-part states the shared owner fixture produces for the mixed Extra:
+/// four parts approved, the Active Proxy plugin's required grants withheld.
+fn honest_states() -> BTreeMap<PartKey, PartGrantState> {
+    BTreeMap::from([
+        (
+            part(PartType::Credential, "figma-token"),
+            PartGrantState::Granted,
+        ),
+        (
+            part(PartType::McpServer, "figma-mcp"),
+            PartGrantState::Granted,
+        ),
+        (
+            part(PartType::AgentNative, "native-fixture"),
+            PartGrantState::Granted,
+        ),
+        (
+            part(PartType::UiPlugin, "ui-panel"),
+            PartGrantState::Granted,
+        ),
+        (
+            part(PartType::ActiveProxy, "corrector"),
+            PartGrantState::GrantBlocked,
+        ),
+    ])
+}
+
+/// A crash between `rename(staging -> live)` and the fragment commit, on a
+/// **first** install, must roll FORWARD.
+///
+/// This is the shape a backup-presence rule cannot classify: a first install
+/// never creates `<nonce>.backup`, so `backup && live` is false and `backup`
+/// alone is false, and the transaction fell through both branches — the journal
+/// was deleted, the Extra was reported "recovered", and the intended fragment
+/// was never committed, leaving the bytes live with no recorded authority.
+///
+/// The crash is induced by panicking inside the fragment store at the commit
+/// point. `install::commit` holds no drop guards over the scratch directory, so
+/// the durable state the panic leaves is the state a power loss at that instant
+/// leaves — the recovery machinery is therefore exercised against a state the
+/// REAL transaction produced, not a hand-built approximation.
+#[test]
+fn a_first_install_crash_before_the_fragment_commit_rolls_forward() {
+    logged("install-crash-roll-forward", |log| {
+        let temp = tempfile::tempdir()?;
+        let workdir = temp.path().join("work");
+        let store = temp.path().join("store");
+        fs::create_dir_all(&store)?;
+        let registry = Registry::new(temp.path().join("market"));
+        let publisher = PublisherIdentity::from_seed("figma-labs", [11; 32]);
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+        let checks = passing_checks();
+
+        let v1 = publish(&workdir, &registry, &publisher, "1.0.0", "v1-note.md")?;
+        let envelopes = envelope_map(&v1)?;
+        let owner = owner_approvals(&envelopes, v1.revision())?;
+        let admin = TrustedGrants::empty(TrustedScope::of(Scope::DbOrg)?);
+        let runtime = runtime_for(&envelopes);
+        let open = RepositoryNarrowing::unrestricted();
+
+        // Nothing of this Extra exists yet: this really is a FIRST install, so
+        // no backup directory will ever be created.
+        assert!(!store.join(MIXED).exists());
+        let before = fragment.load()?;
+        assert_eq!(before.fragment, FragmentDocument::default());
+        assert_eq!(before.generation, FragmentGeneration::INITIAL);
+
+        crashing(|| {
+            let _ = install_verified_extra(InstallRequest {
+                artifact: &v1,
+                store_root: &store,
+                fragment: &CrashAtCommit { inner: &fragment },
+                owner: &owner,
+                admin: &admin,
+                repository: &open,
+                runtime: &runtime,
+                checks: &checks,
+            });
+        });
+
+        // ---- The durable state the real transaction left behind.
+        //
+        // That a journal exists here at all is the property the whole crash
+        // recovery story rests on, and nothing used to observe it.
+        let (journal_path, journal) = only_journal(&store)?;
+        writeln!(
+            log,
+            "crash journal {} -> {journal:#?}",
+            journal_path.display()
+        )?;
+        assert_eq!(journal.extra, MIXED);
+        assert!(
+            !journal.had_previous,
+            "a first install must record that there was no previous tree"
+        );
+        assert_eq!(journal.base_generation, FragmentGeneration::INITIAL);
+        assert_eq!(
+            journal.version_identity,
+            v1.identity().to_string(),
+            "the journal must name the exact tree this transaction installs"
+        );
+        assert_eq!(
+            journal.fragment.document["extras"][MIXED]["installed"]["revision"],
+            json!(v1.revision()),
+            "the journal must carry the fragment the transaction intended to commit"
+        );
+        // Exactly the F1 shape: the rename landed, there is no backup, and the
+        // fragment has NOT been committed.
+        assert!(
+            !journal.backup.exists(),
+            "a first install creates no backup"
+        );
+        assert!(
+            !journal.staging.exists(),
+            "the staging rename had already landed when the crash hit"
+        );
+        assert!(journal.live.is_dir());
+        assert!(journal.live.join("v1-note.md").is_file());
+        assert_eq!(
+            ExtraProvenance::load_from_store_dir(&journal.live)
+                .and_then(|provenance| provenance.version_identity)
+                .as_deref(),
+            Some(v1.identity().to_string().as_str()),
+            "the live tree carries the sidecar recovery proves the rename by"
+        );
+        assert_eq!(
+            fragment.load()?,
+            before,
+            "nothing was committed before the crash"
+        );
+
+        // ---- Recovery must COMPLETE the transaction, not discard it.
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "recovery report={report:#?}")?;
+        assert_eq!(report.recovered, vec![MIXED.to_string()]);
+        assert_eq!(
+            report.rolled_forward,
+            vec![MIXED.to_string()],
+            "a first-install crash after the store rename must roll FORWARD"
+        );
+        assert!(report.is_complete());
+
+        let recovered = fragment.load()?;
+        writeln!(
+            log,
+            "fragment after recovery={}",
+            serde_json::to_string_pretty(&recovered.fragment)?
+        )?;
+        assert_eq!(
+            recovered.fragment.document["extras"][MIXED]["installed"]["revision"],
+            json!(v1.revision()),
+            "the installed record the crash lost must be present after recovery"
+        );
+        assert_eq!(
+            installed_part_states(&recovered.fragment.document, MIXED),
+            honest_states(),
+            "every part's resolved state must be recorded, not just the revision"
+        );
+        for pin in [
+            format!("extras.{MIXED}.grants"),
+            format!("extras.{MIXED}.parts"),
+            format!("extras.{MIXED}.installed"),
+        ] {
+            assert!(
+                recovered.fragment.enforced.contains(&pin),
+                "missing pin {pin}"
+            );
+        }
+        assert_eq!(recovered.generation, FragmentGeneration::INITIAL.next());
+
+        // The tree is still live and the scratch is clean.
+        assert!(store.join(MIXED).join("extra.toml").is_file());
+        assert!(!journal_path.exists());
+        assert!(pending_installs(&store)?.is_empty());
+        let residue: Vec<_> = fs::read_dir(store.join(".ah-install"))?
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            residue.is_empty(),
+            "recovery left scratch behind: {residue:?}"
+        );
+
+        // Sweeping again is a no-op: recovery is idempotent and terminal.
+        let again = recover_interrupted_installs(&store, &fragment)?;
+        assert_eq!(again, Default::default());
+        assert_eq!(fragment.load()?, recovered);
+        Ok(())
+    });
+}
+
+/// A stored approval whose part exists in the installed revision but whose
+/// **subject** names a different publisher account or key must be discarded by
+/// the same commit that moves the store — never persisted as latent authority.
+///
+/// The pre-existing `ghost` fixture only covered the removed-PART case, so the
+/// subject-matching half of `TrustedGrants::retain_installed` was unasserted.
+#[test]
+fn an_approval_naming_a_different_publisher_subject_is_never_persisted() {
+    logged("install-foreign-subject-pruned", |log| {
+        let temp = tempfile::tempdir()?;
+        let workdir = temp.path().join("work");
+        let store = temp.path().join("store");
+        fs::create_dir_all(&store)?;
+        let registry = Registry::new(temp.path().join("market"));
+        let publisher = PublisherIdentity::from_seed("figma-labs", [13; 32]);
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+        let checks = passing_checks();
+
+        let v1 = publish(&workdir, &registry, &publisher, "1.0.0", "v1-note.md")?;
+        let envelopes = envelope_map(&v1)?;
+        let mcp_key = part(PartType::McpServer, "figma-mcp");
+        let native_key = part(PartType::AgentNative, "native-fixture");
+        let credential_key = part(PartType::Credential, "figma-token");
+        let ui_key = part(PartType::UiPlugin, "ui-panel");
+
+        // Two impostors, each naming an INSTALLED part but the wrong subject:
+        // one substitutes the publisher KEY, the other the publisher ACCOUNT.
+        // Both are otherwise perfectly formed approvals at the right revision.
+        const WRONG_KEY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        assert_ne!(WRONG_KEY, v1.publisher_key());
+        let wrong_key_subject = CapabilitySubject::new(
+            MIXED,
+            PartType::McpServer,
+            "figma-mcp",
+            "figma-labs",
+            WRONG_KEY,
+        )?;
+        let wrong_account_subject = CapabilitySubject::new(
+            MIXED,
+            PartType::AgentNative,
+            "native-fixture",
+            "impostor-labs",
+            v1.publisher_key(),
+        )?;
+        let owner = owner_approvals(&envelopes, v1.revision())?
+            .with_grant(PartGrant::new(
+                wrong_key_subject,
+                v1.revision(),
+                envelopes[&mcp_key].requested().iter().cloned(),
+            )?)
+            .with_grant(PartGrant::new(
+                wrong_account_subject,
+                v1.revision(),
+                envelopes[&native_key].requested().iter().cloned(),
+            )?);
+        let admin = TrustedGrants::empty(TrustedScope::of(Scope::DbOrg)?);
+
+        let outcome = install_verified_extra(InstallRequest {
+            artifact: &v1,
+            store_root: &store,
+            fragment: &fragment,
+            owner: &owner,
+            admin: &admin,
+            repository: &RepositoryNarrowing::unrestricted(),
+            runtime: &runtime_for(&envelopes),
+            checks: &checks,
+        })?;
+        writeln!(log, "impostor install -> {:#?}", states(&outcome.parts))?;
+
+        // Resolution refuses them: a subject mismatch is inapplicable, so both
+        // parts are honestly blocked rather than quietly approved.
+        for key in [&mcp_key, &native_key] {
+            let resolved = resolved(&outcome.parts, key);
+            assert_eq!(
+                resolved.state,
+                PartGrantState::GrantBlocked,
+                "an approval for a different subject must not grant {key:?}"
+            );
+            assert_eq!(
+                resolved.owner_approval,
+                ApprovalStatus::Inapplicable {
+                    recorded_revision: v1.revision().to_string()
+                }
+            );
+        }
+        assert_eq!(
+            resolved(&outcome.parts, &credential_key).state,
+            PartGrantState::Granted
+        );
+        assert_eq!(
+            resolved(&outcome.parts, &ui_key).state,
+            PartGrantState::Granted
+        );
+
+        // ---- And the commit persists neither of them.
+        let document = fragment.load()?.fragment.document;
+        let serialized = serde_json::to_string(&document)?;
+        writeln!(log, "fragment={serialized}")?;
+        assert!(
+            !serialized.contains(WRONG_KEY),
+            "an approval naming a different publisher KEY must not be persisted"
+        );
+        assert!(
+            !serialized.contains("impostor-labs"),
+            "an approval naming a different publisher ACCOUNT must not be persisted"
+        );
+        let readback =
+            TrustedGrants::from_document(&document, MIXED, TrustedScope::of(Scope::User)?)?;
+        assert_eq!(
+            readback.grants().keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([credential_key, ui_key]),
+            "only approvals whose SUBJECT the installed revision contains survive the commit"
+        );
+        assert!(
+            readback.grants().values().all(|grant| {
+                grant.subject().publisher() == "figma-labs"
+                    && grant.subject().publisher_key() == v1.publisher_key()
+            }),
+            "every surviving approval must name the installed artifact's exact publisher"
+        );
+        Ok(())
+    });
+}
+
+/// One torn journal must not stop the sweep, and must itself reach a defined
+/// terminal state instead of blocking recovery forever.
+#[test]
+fn an_unreadable_journal_is_quarantined_without_blocking_the_sweep() {
+    logged("install-recovery-torn-journal", |log| {
+        let temp = tempfile::tempdir()?;
+        let store = temp.path().join("store");
+        let work = store.join(".ah-install");
+        fs::create_dir_all(&work)?;
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+
+        // A journal truncated mid-write, exactly what a failed `write_all`
+        // used to leave behind. It sorts BEFORE the valid one, so an
+        // abort-the-whole-sweep enumeration hides the valid neighbour.
+        let torn_path = work.join("aaa-torn.journal");
+        let torn_bytes = br#"{"extra":"mixed-gra"#;
+        fs::write(&torn_path, torn_bytes)?;
+
+        // A perfectly valid neighbouring transaction to roll back.
+        let live = store.join(MIXED);
+        let backup = work.join("zzz.backup");
+        fs::create_dir_all(&backup)?;
+        fs::write(backup.join("marker"), "previous")?;
+        let staging = work.join("zzz.staging");
+        fs::create_dir_all(&staging)?;
+        let valid = journal_for(&live, &staging, &backup, true, FragmentDocument::default());
+        fs::write(work.join("zzz.journal"), serde_json::to_vec(&valid)?)?;
+
+        // Enumeration surfaces the damage instead of failing the whole scan.
+        let entries = pending_installs(&store)?;
+        assert_eq!(entries.len(), 2);
+        assert!(
+            matches!(&entries[0].journal, JournalRead::Corrupt(detail) if detail.contains("aaa-torn")),
+            "a torn journal must be reported, not thrown: {:?}",
+            entries[0].journal
+        );
+        assert!(entries[1].pending().is_some());
+
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "sweep over a torn journal -> {report:#?}")?;
+        assert_eq!(
+            report.recovered,
+            vec![MIXED.to_string()],
+            "a torn journal must not block recovery of its neighbours"
+        );
+        assert!(report.rolled_forward.is_empty());
+        assert_eq!(fs::read_to_string(live.join("marker"))?, "previous");
+        assert!(!staging.exists());
+
+        // The torn journal reached a terminal state: quarantined, reported, and
+        // its bytes retained for inspection rather than discarded.
+        assert_eq!(report.unresolved.len(), 1);
+        let unresolved = &report.unresolved[0];
+        assert!(unresolved.quarantined);
+        assert!(unresolved.detail.contains("malformed install journal"));
+        assert!(
+            !torn_path.exists(),
+            "the torn journal must stop being enumerated"
+        );
+        assert_eq!(
+            fs::read(&unresolved.path)?,
+            torn_bytes,
+            "the bytes must be kept"
+        );
+        assert!(
+            pending_installs(&store)?.is_empty(),
+            "the quarantined journal must no longer be enumerated"
+        );
+
+        // A second sweep is clean: the poison pill is gone for good.
+        let again = recover_interrupted_installs(&store, &fragment)?;
+        assert_eq!(again, Default::default());
+        Ok(())
+    });
+}
+
+/// A fragment store that reports a pinned, stale generation from `load` while
+/// delegating everything else — the durable equivalent of having read the
+/// fragment before a concurrent install of a DIFFERENT Extra committed.
+struct StaleReader<'a> {
+    inner: &'a FileFragmentStore,
+    generation: FragmentGeneration,
+}
+
+impl FragmentStore for StaleReader<'_> {
+    fn load(&self) -> Result<LoadedFragment, InstallError> {
+        Ok(LoadedFragment {
+            generation: self.generation,
+            fragment: self.inner.load()?.fragment,
+        })
+    }
+
+    fn commit(
+        &self,
+        expected: FragmentGeneration,
+        next: &FragmentDocument,
+    ) -> Result<(), InstallError> {
+        self.inner.commit(expected, next)
+    }
+}
+
+/// The fragment half of the transaction must not be a lost update.
+///
+/// Without a compare-and-swap, two concurrent installs both read generation N,
+/// and the second commit erases the first's `installed` / `grants` / `parts`
+/// record while its bytes stay in the store — an installed tree with no
+/// recorded authority, reached without any crash.
+#[test]
+fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() {
+    logged("install-generation-cas", |log| {
+        let temp = tempfile::tempdir()?;
+        let workdir = temp.path().join("work");
+        let store = temp.path().join("store");
+        fs::create_dir_all(&store)?;
+        let registry = Registry::new(temp.path().join("market"));
+        let publisher = PublisherIdentity::from_seed("figma-labs", [17; 32]);
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+        let checks = passing_checks();
+
+        // ---- The bare contract first: commit refuses a stale generation.
+        let start = fragment.load()?;
+        assert_eq!(start.generation, FragmentGeneration::INITIAL);
+        let first = FragmentDocument {
+            document: json!({ "extras": { "a": { "enabled": true } } }),
+            enforced: Vec::new(),
+        };
+        fragment.commit(start.generation, &first)?;
+        assert_eq!(
+            fragment.load()?.generation,
+            FragmentGeneration::INITIAL.next()
+        );
+        let second = FragmentDocument {
+            document: json!({ "extras": { "b": { "enabled": true } } }),
+            enforced: Vec::new(),
+        };
+        let conflict = fragment.commit(start.generation, &second).unwrap_err();
+        writeln!(log, "stale commit -> {conflict}")?;
+        assert!(matches!(
+            conflict,
+            InstallError::FragmentConflict {
+                expected: e,
+                found: f,
+            } if e == FragmentGeneration::INITIAL && f == FragmentGeneration::INITIAL.next()
+        ));
+        assert_eq!(
+            fragment.load()?.fragment,
+            first,
+            "a refused commit must leave the winner's document untouched"
+        );
+        // Committing against the CURRENT generation still works, so the guard
+        // refuses staleness rather than wedging the store.
+        fragment.commit(fragment.load()?.generation, &FragmentDocument::default())?;
+
+        // ---- Now the real transaction, against a stale read.
+        let v1 = publish(&workdir, &registry, &publisher, "1.0.0", "v1-note.md")?;
+        let envelopes = envelope_map(&v1)?;
+        let admin = TrustedGrants::empty(TrustedScope::of(Scope::DbOrg)?);
+        let open = RepositoryNarrowing::unrestricted();
+        install_verified_extra(InstallRequest {
+            artifact: &v1,
+            store_root: &store,
+            fragment: &fragment,
+            owner: &owner_approvals(&envelopes, v1.revision())?,
+            admin: &admin,
+            repository: &open,
+            runtime: &runtime_for(&envelopes),
+            checks: &checks,
+        })?;
+        let committed = fragment.load()?;
+        assert_eq!(
+            committed.fragment.document["extras"][MIXED]["installed"]["revision"],
+            json!(v1.revision())
+        );
+
+        let v2 = publish(&workdir, &registry, &publisher, "2.0.0", "v2-note.md")?;
+        let v2_envelopes = envelope_map(&v2)?;
+        let stale = StaleReader {
+            inner: &fragment,
+            generation: FragmentGeneration::INITIAL,
+        };
+        let refused = install_verified_extra(InstallRequest {
+            artifact: &v2,
+            store_root: &store,
+            fragment: &stale,
+            owner: &owner_approvals(&v2_envelopes, v2.revision())?,
+            admin: &admin,
+            repository: &open,
+            runtime: &runtime_for(&v2_envelopes),
+            checks: &checks,
+        });
+        writeln!(log, "install against a stale fragment -> {refused:?}")?;
+        assert!(
+            matches!(refused, Err(InstallError::FragmentConflict { .. })),
+            "a stale install must be refused explicitly"
+        );
+
+        // Fail closed: the earlier install's record survives intact, the store
+        // is rolled back to it, and no journal or scratch is left behind.
+        assert_eq!(
+            fragment.load()?,
+            committed,
+            "a refused install must not erase the other install's grant record"
+        );
+        let live = store.join(MIXED);
+        assert!(live.join("v1-note.md").is_file());
+        assert!(
+            !live.join("v2-note.md").exists(),
+            "the store half must roll back when the fragment half is refused"
+        );
+        assert!(pending_installs(&store)?.is_empty());
+        let residue: Vec<_> = fs::read_dir(store.join(".ah-install"))?
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            residue.is_empty(),
+            "transaction scratch left behind: {residue:?}"
+        );
         Ok(())
     });
 }

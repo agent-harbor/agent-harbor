@@ -70,8 +70,9 @@ pub use grants::{
     ResolvedPart, RuntimeSupport, TrustedGrants, TrustedScope, resolve_part,
 };
 pub use install::{
-    FileFragmentStore, FragmentDocument, FragmentStore, InstallError, InstallOutcome,
-    InstallRequest, PendingInstall, install_verified_extra, pending_installs,
+    FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
+    InstallOutcome, InstallRequest, JournalRead, LoadedFragment, PendingEntry, PendingInstall,
+    RecoveryReport, UnresolvedJournal, install_verified_extra, pending_installs,
     recover_interrupted_installs,
 };
 pub use market::{
