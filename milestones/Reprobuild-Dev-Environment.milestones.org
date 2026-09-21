@@ -1405,8 +1405,18 @@
           in the root manifest produces the distributable binary; the release
           is a =bun build --compile= that lives in upstream CI, so the recipe
           author has to lift that exact invocation from the workflow, not the
-          manifest. =gemini-cli= / =qwen-code= are the simpler esbuild-bundle
-          shape under node, and remain the better first from-source targets.
+          manifest. =gemini-cli= / =qwen-code= are the better first targets but
+          are NOT trivial either — checked this session, =gemini-cli= at
+          =v0.59.0= wants node >=20 (the provisioned node 24 satisfies it) and
+          is an npm WORKSPACE monorepo whose =bundle= script is a five-step
+          pipeline (=npm run generate= → build the =gemini-cli-devtools=
+          workspace → =bundle:browser-mcp= for core → =node esbuild.config.js=
+          → =copy_bundle_assets.js=) run on top of a full-workspace =npm ci=.
+          So every from-source agent here is a monorepo build with a
+          multi-step release command and a large dependency install — the
+          reason this tier is genuinely CI-runner-class rather than a recipe
+          template away, and why each was recorded to its concrete shape rather
+          than left as a one-line TODO.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
