@@ -1262,7 +1262,7 @@ fn mark_installed(dir: &Path, identity: &str) -> R {
     Ok(())
 }
 
-/// One hand-built crash shape.
+/// One hand-built crash shape for [`MIXED`].
 fn journal_for(
     live: &Path,
     staging: &Path,
@@ -1270,8 +1270,21 @@ fn journal_for(
     had_previous: bool,
     fragment: FragmentDocument,
 ) -> PendingInstall {
+    journal_named(MIXED, live, staging, backup, had_previous, fragment)
+}
+
+/// One hand-built crash shape for an arbitrary Extra name, so a roll-back
+/// fixture can name an Extra the committed document has never heard of.
+fn journal_named(
+    extra: &str,
+    live: &Path,
+    staging: &Path,
+    backup: &Path,
+    had_previous: bool,
+    fragment: FragmentDocument,
+) -> PendingInstall {
     PendingInstall {
-        extra: MIXED.to_string(),
+        extra: extra.to_string(),
         live: live.to_path_buf(),
         staging: staging.to_path_buf(),
         backup: backup.to_path_buf(),
@@ -1279,6 +1292,30 @@ fn journal_for(
         had_previous,
         base_generation: FragmentGeneration::INITIAL,
         fragment,
+    }
+}
+
+/// The fragment a crashed transaction *intended* to commit: a complete
+/// `extras.<name>` record — installed revision, grants and per-part states.
+///
+/// Roll-back fixtures must carry one of these rather than
+/// [`FragmentDocument::default`]. A default document has no `extras.<name>`
+/// subtree at all, so a recovery that wrongly committed on the roll-back path
+/// would apply nothing and stay invisible in the stored content; `seed` makes
+/// the intended revision differ from anything the suite has committed, so a
+/// spurious commit is legible in the document as well as in the generation.
+fn uncommitted_intent(name: &str, seed: &str) -> FragmentDocument {
+    FragmentDocument {
+        document: json!({
+            "extras": {
+                name: {
+                    "installed": { "revision": seed.repeat(64) },
+                    "grants": { "mcp_server": { "srv": { "approved": [] } } },
+                    "parts": { "mcp_server": { "srv": { "state": "granted" } } },
+                }
+            }
+        }),
+        enforced: vec![format!("extras.{name}.installed")],
     }
 }
 
@@ -1324,23 +1361,40 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
         );
         assert!(recovered.is_complete());
         assert_eq!(fragment.load()?.fragment, intended);
+        assert_eq!(
+            fragment.load()?.generation,
+            FragmentGeneration::INITIAL.next(),
+            "the roll forward is the one path allowed to commit, and it commits exactly once"
+        );
         assert_eq!(fs::read_to_string(live.join("marker"))?, "next");
         assert!(!backup.exists());
         assert!(pending_installs(&store)?.is_empty());
 
         // A crash between moving the previous tree aside and renaming the new
         // one in: nothing may be committed, and the previous tree comes back.
+        //
+        // The journal carries a REAL intended subtree whose revision differs
+        // from the committed one. With `FragmentDocument::default()` here, a
+        // recovery that wrongly committed on the roll-back path would apply an
+        // empty subtree and the content assertion below could not see it.
         fs::remove_dir_all(&live)?;
         let backup = work.join("backward.backup");
         fs::create_dir_all(&backup)?;
         fs::write(backup.join("marker"), "previous")?;
         let staging = work.join("backward.staging");
         fs::create_dir_all(&staging)?;
-        let backward = journal_for(&live, &staging, &backup, true, FragmentDocument::default());
+        let backward = journal_for(
+            &live,
+            &staging,
+            &backup,
+            true,
+            uncommitted_intent(MIXED, "b"),
+        );
         fs::write(
             work.join("backward.journal"),
             serde_json::to_vec(&backward)?,
         )?;
+        let before = fragment.load()?;
         let report = recover_interrupted_installs(&store, &fragment)?;
         assert_eq!(report.recovered, vec![MIXED.to_string()]);
         assert!(
@@ -1354,13 +1408,26 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
             intended,
             "a rolled-back transaction must not overwrite the committed fragment"
         );
+        assert_eq!(
+            fragment.load()?.generation,
+            before.generation,
+            "a rolled-back transaction must not advance the fragment generation: a commit of \
+             identical content is still a commit, and only a landed tree may commit"
+        );
         assert!(pending_installs(&store)?.is_empty());
 
         // ---- The rest of the reachable crash-shape table (see the doc comment
         //      on `recover_interrupted_installs`). Each shape is asserted to
         //      produce exactly one outcome, so the decision is total rather than
         //      a two-branch chain with a silent fall-through.
+        //
+        //      Every one of them is a roll-back or an unresolved outcome, so in
+        //      addition to the store-side effect each asserts BOTH halves of
+        //      "nothing was committed": the document is unchanged AND the
+        //      generation has not moved. The generation is the half that cannot
+        //      be masked by re-committing content the store already holds.
         let committed = fragment.load()?.fragment;
+        let committed_generation = fragment.load()?.generation;
 
         // Re-install, crash AFTER the journal but BEFORE `live -> backup`: the
         // staging tree is complete and the OLD tree is still live. The live
@@ -1388,6 +1455,11 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
         assert_eq!(fs::read_to_string(live.join("marker"))?, "previous");
         assert!(!staging.exists());
         assert_eq!(fragment.load()?.fragment, committed);
+        assert_eq!(
+            fragment.load()?.generation,
+            committed_generation,
+            "a pre-swap crash must not advance the fragment generation"
+        );
 
         // A staging remnant removed by something other than this transaction
         // must NOT be read as "the rename landed". Under an absence-only rule
@@ -1412,6 +1484,11 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
             fragment.load()?.fragment,
             committed,
             "a transaction that cannot be proved to have landed must record nothing"
+        );
+        assert_eq!(
+            fragment.load()?.generation,
+            committed_generation,
+            "a transaction that cannot be proved to have landed must not advance the generation"
         );
 
         // Both candidate trees present: refuse to choose, commit nothing, and
@@ -1439,6 +1516,11 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
             "an unresolved journal must be retained for an operator"
         );
         assert_eq!(fragment.load()?.fragment, committed);
+        assert_eq!(
+            fragment.load()?.generation,
+            committed_generation,
+            "an unresolved ambiguity must not advance the fragment generation"
+        );
         assert!(
             backup.is_dir() && live.is_dir(),
             "neither tree may be destroyed"
@@ -1463,6 +1545,11 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
         assert_eq!(report.unresolved.len(), 1);
         assert!(lost_path.is_file());
         assert_eq!(fragment.load()?.fragment, committed);
+        assert_eq!(
+            fragment.load()?.generation,
+            committed_generation,
+            "a lost-previous-tree report must not advance the fragment generation"
+        );
         fs::remove_file(&lost_path)?;
 
         // First install, crash after the journal and before the rename: nothing
@@ -1483,6 +1570,105 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
         assert!(report.rolled_forward.is_empty());
         assert!(!staging.exists());
         assert_eq!(fragment.load()?.fragment, committed);
+        assert_eq!(
+            fragment.load()?.generation,
+            committed_generation,
+            "a first-install pre-rename crash must not advance the fragment generation"
+        );
+        assert!(pending_installs(&store)?.is_empty());
+
+        Ok(())
+    });
+}
+
+/// The module's headline guarantee, asserted directly: *"a recovery that cannot
+/// prove the new tree became live … never commits approvals for a tree that is
+/// not installed."*
+///
+/// Every crash-shape fixture above replays a subtree for `MIXED`, which the
+/// store already holds, so their content assertions can only see a spurious
+/// commit through a differing revision. Here the journal names an Extra the
+/// committed document has never heard of, so the whole `extras.victim` key can
+/// appear for exactly one reason: recovery committed the approvals of a tree
+/// that never became live. That makes the failure legible in the CONTENT, and
+/// the generation assertion catches the same regression even when the replayed
+/// subtree happens to be identical to what is already stored.
+///
+/// The backup-present, live-absent shape is deliberate: it is the narrow branch
+/// a roll-forward inserted after the ambiguity check would reach.
+#[test]
+fn a_rolled_back_transaction_commits_nothing_for_a_tree_that_never_became_live() {
+    logged("install-recovery-grant-without-install", |log| {
+        const VICTIM: &str = "victim";
+        let temp = tempfile::tempdir()?;
+        let store = temp.path().join("store");
+        let work = store.join(".ah-install");
+        fs::create_dir_all(&work)?;
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+
+        // A committed document holding only an UNRELATED Extra, so "unchanged"
+        // is a real observation and `extras.victim` is unambiguously new.
+        let committed = FragmentDocument {
+            document: json!({ "extras": { "unrelated": { "enabled": true } } }),
+            enforced: Vec::new(),
+        };
+        fragment.commit(fragment.load()?.generation, &committed)?;
+        let before = fragment.load()?;
+        assert_eq!(before.generation, FragmentGeneration::INITIAL.next());
+
+        // The crash shape: the previous tree was moved aside, the new one never
+        // landed, and the journal carries a complete intended record for it.
+        let live = store.join(VICTIM);
+        let backup = work.join("victim.backup");
+        fs::create_dir_all(&backup)?;
+        fs::write(backup.join("marker"), "previous")?;
+        let staging = work.join("victim.staging");
+        fs::create_dir_all(&staging)?;
+        let victim = journal_named(
+            VICTIM,
+            &live,
+            &staging,
+            &backup,
+            true,
+            uncommitted_intent(VICTIM, "b"),
+        );
+        fs::write(work.join("victim.journal"), serde_json::to_vec(&victim)?)?;
+
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "distinct-name roll-back -> {report:#?}")?;
+        assert_eq!(report.recovered, vec![VICTIM.to_string()]);
+        assert!(
+            report.rolled_forward.is_empty(),
+            "a tree that never became live must not be completed"
+        );
+        assert!(report.is_complete());
+
+        let after = fragment.load()?;
+        writeln!(
+            log,
+            "fragment after the distinct-name roll-back: gen={} doc={}",
+            after.generation,
+            serde_json::to_string(&after.fragment.document)?
+        )?;
+        assert!(
+            after.fragment.document["extras"].get(VICTIM).is_none(),
+            "GRANT WITHOUT INSTALL: recovery committed a subtree for a tree that never became \
+             live: {}",
+            after.fragment.document
+        );
+        assert_eq!(
+            after.fragment, committed,
+            "a rolled-back transaction must not touch the committed document"
+        );
+        assert_eq!(
+            after.generation, before.generation,
+            "a rolled-back transaction must not advance the fragment generation"
+        );
+
+        // The roll back itself still did its job: the previous tree is restored
+        // and the transaction reached a terminal state.
+        assert_eq!(fs::read_to_string(live.join("marker"))?, "previous");
+        assert!(!staging.exists());
         assert!(pending_installs(&store)?.is_empty());
         Ok(())
     });
@@ -1821,15 +2007,26 @@ fn an_unreadable_journal_is_quarantined_without_blocking_the_sweep() {
         let torn_bytes = br#"{"extra":"mixed-gra"#;
         fs::write(&torn_path, torn_bytes)?;
 
-        // A perfectly valid neighbouring transaction to roll back.
+        // A perfectly valid neighbouring transaction to roll back. Its journal
+        // carries a real intended subtree, so a recovery that wrongly committed
+        // on the roll-back path would be visible in the stored document.
         let live = store.join(MIXED);
         let backup = work.join("zzz.backup");
         fs::create_dir_all(&backup)?;
         fs::write(backup.join("marker"), "previous")?;
         let staging = work.join("zzz.staging");
         fs::create_dir_all(&staging)?;
-        let valid = journal_for(&live, &staging, &backup, true, FragmentDocument::default());
+        let valid = journal_for(
+            &live,
+            &staging,
+            &backup,
+            true,
+            uncommitted_intent(MIXED, "c"),
+        );
         fs::write(work.join("zzz.journal"), serde_json::to_vec(&valid)?)?;
+        let before = fragment.load()?;
+        assert_eq!(before.fragment, FragmentDocument::default());
+        assert_eq!(before.generation, FragmentGeneration::INITIAL);
 
         // Enumeration surfaces the damage instead of failing the whole scan.
         let entries = pending_installs(&store)?;
@@ -1851,6 +2048,21 @@ fn an_unreadable_journal_is_quarantined_without_blocking_the_sweep() {
         assert!(report.rolled_forward.is_empty());
         assert_eq!(fs::read_to_string(live.join("marker"))?, "previous");
         assert!(!staging.exists());
+
+        // Neither the roll-back nor the quarantine may commit anything: the
+        // document AND the generation must be exactly what they were, because a
+        // commit of identical content still advances the generation.
+        let after = fragment.load()?;
+        writeln!(
+            log,
+            "fragment after the torn-journal sweep: gen={} doc={}",
+            after.generation,
+            serde_json::to_string(&after.fragment.document)?
+        )?;
+        assert_eq!(
+            after, before,
+            "a rolled-back neighbour and a quarantined journal must both commit nothing"
+        );
 
         // The torn journal reached a terminal state: quarantined, reported, and
         // its bytes retained for inspection rather than discarded.
@@ -1875,6 +2087,198 @@ fn an_unreadable_journal_is_quarantined_without_blocking_the_sweep() {
         // A second sweep is clean: the poison pill is gone for good.
         let again = recover_interrupted_installs(&store, &fragment)?;
         assert_eq!(again, Default::default());
+        assert_eq!(
+            fragment.load()?,
+            before,
+            "a sweep that resolves nothing must leave the fragment exactly as it found it"
+        );
+        Ok(())
+    });
+}
+
+/// A journal whose bytes cannot be read AT ALL is a distinct terminal state
+/// from a torn one: it is reported, deliberately left where it is so a later
+/// sweep can retry the transient I/O, and — the half that matters — it commits
+/// nothing.
+#[test]
+fn an_unreadable_journal_is_reported_without_committing_anything() {
+    logged("install-recovery-unreadable-journal", |log| {
+        let temp = tempfile::tempdir()?;
+        let store = temp.path().join("store");
+        let work = store.join(".ah-install");
+        fs::create_dir_all(&work)?;
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+
+        // Seed a committed document so "unchanged" is a real observation rather
+        // than the vacuous equality of two empty defaults.
+        fragment.commit(
+            fragment.load()?.generation,
+            &uncommitted_intent("unrelated", "d"),
+        )?;
+        let before = fragment.load()?;
+        assert_eq!(before.generation, FragmentGeneration::INITIAL.next());
+
+        // A DIRECTORY carrying the `.journal` extension: the sweep enumerates
+        // it, but reading it fails on every platform, which is exactly the
+        // transient-I/O shape `JournalRead::Unreadable` exists for.
+        let unreadable = work.join("unreadable.journal");
+        fs::create_dir_all(&unreadable)?;
+        let entries = pending_installs(&store)?;
+        assert_eq!(entries.len(), 1);
+        assert!(
+            matches!(&entries[0].journal, JournalRead::Unreadable(detail) if detail.contains("unreadable.journal")),
+            "an unreadable journal must be reported as unreadable, not guessed at: {:?}",
+            entries[0].journal
+        );
+        assert!(entries[0].pending().is_none());
+
+        let report = recover_interrupted_installs(&store, &fragment)?;
+        writeln!(log, "sweep over an unreadable journal -> {report:#?}")?;
+        assert!(report.recovered.is_empty());
+        assert!(report.rolled_forward.is_empty());
+        assert!(
+            !report.is_complete(),
+            "an unreadable journal must be surfaced, not silently dropped"
+        );
+        assert_eq!(report.unresolved.len(), 1);
+        assert_eq!(report.unresolved[0].path, unreadable);
+        assert_eq!(report.unresolved[0].extra, None);
+        assert!(
+            !report.unresolved[0].quarantined,
+            "an unreadable journal must be left in place so a later sweep can retry it"
+        );
+        assert!(unreadable.is_dir(), "the file must not be moved or removed");
+
+        let after = fragment.load()?;
+        writeln!(
+            log,
+            "fragment after the unreadable-journal sweep: gen={} doc={}",
+            after.generation,
+            serde_json::to_string(&after.fragment.document)?
+        )?;
+        assert_eq!(
+            after, before,
+            "an unresolved journal must commit nothing: neither document nor generation may move"
+        );
+        Ok(())
+    });
+}
+
+/// A fragment store whose compare-and-swap never succeeds because the store
+/// keeps moving underneath the caller, counting the attempts so the retry can
+/// be proved bounded rather than a single shot or an unbounded spin.
+struct AlwaysMoving<'a> {
+    inner: &'a FileFragmentStore,
+    attempts: std::cell::Cell<u32>,
+}
+
+impl FragmentStore for AlwaysMoving<'_> {
+    fn load(&self) -> Result<LoadedFragment, InstallError> {
+        self.inner.load()
+    }
+
+    fn commit(
+        &self,
+        expected: FragmentGeneration,
+        _next: &FragmentDocument,
+    ) -> Result<(), InstallError> {
+        self.attempts.set(self.attempts.get() + 1);
+        Err(InstallError::FragmentConflict {
+            expected,
+            found: expected.next(),
+        })
+    }
+}
+
+/// Roll forward is the only path allowed to commit — and when its commit cannot
+/// land, it must still commit NOTHING and leave the journal for an operator
+/// rather than reporting the transaction recovered.
+#[test]
+fn a_roll_forward_that_cannot_commit_leaves_the_journal_unresolved() {
+    logged("install-recovery-uncommittable-roll-forward", |log| {
+        let temp = tempfile::tempdir()?;
+        let store = temp.path().join("store");
+        let work = store.join(".ah-install");
+        fs::create_dir_all(&work)?;
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+        fragment.commit(
+            fragment.load()?.generation,
+            &uncommitted_intent("unrelated", "d"),
+        )?;
+        let before = fragment.load()?;
+
+        // A journal whose store move provably LANDED: the staging directory is
+        // gone and the live tree's sidecar names this transaction's identity,
+        // so recovery must attempt a roll forward.
+        let live = store.join(MIXED);
+        fs::create_dir_all(&live)?;
+        mark_installed(&live, RECOVERY_IDENTITY)?;
+        let landed = journal_for(
+            &live,
+            &work.join("landed.staging"),
+            &work.join("landed.backup"),
+            false,
+            uncommitted_intent(MIXED, "b"),
+        );
+        let landed_path = work.join("landed.journal");
+        fs::write(&landed_path, serde_json::to_vec(&landed)?)?;
+
+        // ---- The commit keeps losing its compare-and-swap.
+        let moving = AlwaysMoving {
+            inner: &fragment,
+            attempts: std::cell::Cell::new(0),
+        };
+        let report = recover_interrupted_installs(&store, &moving)?;
+        writeln!(
+            log,
+            "roll forward against a moving store -> {report:#?} after {} commit attempts",
+            moving.attempts.get()
+        )?;
+        assert!(report.recovered.is_empty());
+        assert!(report.rolled_forward.is_empty());
+        assert_eq!(report.unresolved.len(), 1);
+        assert_eq!(report.unresolved[0].extra.as_deref(), Some(MIXED));
+        assert!(!report.unresolved[0].quarantined);
+        assert!(
+            moving.attempts.get() > 1,
+            "the CAS retry must be a bounded loop, not a single shot: {} attempt(s)",
+            moving.attempts.get()
+        );
+        assert!(
+            landed_path.is_file(),
+            "a journal recovery could not resolve must be retained for an operator"
+        );
+        assert!(live.is_dir(), "the live tree must not be destroyed");
+        assert_eq!(
+            fragment.load()?,
+            before,
+            "a roll forward whose commit never landed must leave the fragment untouched"
+        );
+
+        // ---- And the same when the store refuses outright rather than moving.
+        let failing = FailingCommit { inner: &fragment };
+        let report = recover_interrupted_installs(&store, &failing)?;
+        writeln!(log, "roll forward against a refusing store -> {report:#?}")?;
+        assert!(report.recovered.is_empty());
+        assert!(report.rolled_forward.is_empty());
+        assert_eq!(report.unresolved.len(), 1);
+        assert!(
+            report.unresolved[0].detail.contains("injected fragment commit failure"),
+            "the operator must be told why: {}",
+            report.unresolved[0].detail
+        );
+        assert!(landed_path.is_file());
+        let after = fragment.load()?;
+        writeln!(
+            log,
+            "fragment after the refused roll forward: gen={} doc={}",
+            after.generation,
+            serde_json::to_string(&after.fragment.document)?
+        )?;
+        assert_eq!(
+            after, before,
+            "a refused roll forward must commit nothing: neither document nor generation may move"
+        );
         Ok(())
     });
 }
