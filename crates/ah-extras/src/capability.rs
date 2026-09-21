@@ -99,10 +99,31 @@ impl CapabilitySubject {
 }
 
 /// Validated atomic authority. Fields are private to prevent unchecked grants.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+///
+/// Deserialization routes through [`CapabilityAccess::new`], so an atom read
+/// back from a persisted grant is normalized by exactly the same registry rules
+/// that validated it when it was written; a hand-edited configuration file
+/// cannot smuggle in an unregistered or non-canonical scope.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "AccessDocument")]
 pub struct CapabilityAccess {
     name: CapabilityName,
     scope: CapabilityScope,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessDocument {
+    name: CapabilityName,
+    scope: CapabilityScope,
+}
+
+impl TryFrom<AccessDocument> for CapabilityAccess {
+    type Error = CapabilityError;
+
+    fn try_from(value: AccessDocument) -> Result<Self, Self::Error> {
+        Self::new(value.name, value.scope)
+    }
 }
 
 impl CapabilityAccess {
@@ -122,7 +143,13 @@ impl CapabilityAccess {
         &self.scope
     }
 
-    fn covers(&self, other: &Self) -> bool {
+    /// Whether this atom's authority already includes `other`'s.
+    ///
+    /// This is the single ordering used by canonicalization, intersection and
+    /// the required-scope check, exposed so narrowing callers (for example a
+    /// repository deny list) subtract with exactly the same lattice instead of
+    /// re-deriving a second, possibly divergent comparison.
+    pub fn covers(&self, other: &Self) -> bool {
         self.name == other.name
             && match (&self.scope, &other.scope) {
                 (
@@ -282,8 +309,22 @@ pub fn resolve_capabilities(
     admin_ceiling: &CapabilityAuthority,
     runtime_supported: &CapabilityAuthority,
 ) -> Result<ResolvedCapabilities, CapabilityError> {
+    resolve_capabilities_with(requested, &[approved, admin_ceiling, runtime_supported])
+}
+
+/// Resolve an arbitrary number of independently supplied authority terms.
+///
+/// Every term is intersected, so adding a term can only ever *remove* access:
+/// this is how an untrusted narrowing input (a repository selection/deny list)
+/// participates without gaining any way to approve or widen. The four-term
+/// [`resolve_capabilities`] is this function with the three trusted terms, so
+/// both entry points share one comparison implementation.
+pub fn resolve_capabilities_with(
+    requested: &CapabilityEnvelope,
+    terms: &[&CapabilityAuthority],
+) -> Result<ResolvedCapabilities, CapabilityError> {
     let mut effective = requested.requested.clone();
-    for authority in [approved, admin_ceiling, runtime_supported] {
+    for authority in terms {
         if authority.subject != requested.subject {
             return Err(CapabilityError::SubjectMismatch);
         }

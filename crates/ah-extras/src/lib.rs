@@ -37,10 +37,13 @@ pub mod enablement;
 pub mod entitlement;
 pub mod floor;
 pub mod fragment;
+pub mod grants;
+pub mod install;
 pub mod manage;
 pub mod market;
 pub mod options;
 pub mod org;
+pub mod part_requests;
 mod payload;
 pub mod provenance;
 pub mod resolver;
@@ -62,12 +65,22 @@ pub use fragment::{
     clear_disabled, disabled_extras, effective_enabled_set, enabled_flags, has_enabled_key,
     option_value, remove_enabled,
 };
+pub use grants::{
+    ApprovalStatus, GrantError, GrantRole, PartGrant, PartGrantState, RepositoryNarrowing,
+    ResolvedPart, RuntimeSupport, TrustedGrants, TrustedScope, resolve_part,
+};
+pub use install::{
+    FileFragmentStore, FragmentDocument, FragmentStore, InstallError, InstallOutcome,
+    InstallRequest, PendingInstall, install_verified_extra, pending_installs,
+    recover_interrupted_installs,
+};
 pub use market::{
     PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry, VerifiedArtifact,
     VerifiedFetch,
 };
 pub use options::{WithSelector, parse_with_selector};
 pub use org::OrgContext;
+pub use part_requests::{PartRequests, derive_part_requests};
 pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
 pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
 pub use revocation::{Revocation, RevocationList};
