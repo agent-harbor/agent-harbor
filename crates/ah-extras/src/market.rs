@@ -353,6 +353,43 @@ impl VerifiedArtifact {
             .collect()
     }
 
+    /// The *revision* these signed bytes constitute: the verified content hash.
+    ///
+    /// Persisted grants bind to this value, so consent given for one revision
+    /// can never be inherited by a later publication of the same Extra.
+    pub fn revision(&self) -> &str {
+        &self.identity.content_hash
+    }
+
+    /// Account-authenticated requested envelopes for EVERY capability-bearing
+    /// part, not just Active Proxy plugins.
+    ///
+    /// Like [`Self::active_proxy_requests`] this refuses legacy v1 evidence: an
+    /// advisory registry label must never become an account-bound grant subject
+    /// (EX18c). The result is a signed *request*, never an approval, a runtime
+    /// launch plan, or proof that the host can confine what is asked for.
+    pub fn part_envelopes(&self) -> Result<Vec<crate::capability::CapabilityEnvelope>> {
+        let account = self.authenticated_publisher_id().ok_or_else(|| {
+            anyhow::anyhow!("account-authenticated v2 signature required for capability requests")
+        })?;
+        crate::part_requests::derive_part_requests(self.snapshot.extra())?
+            .into_iter()
+            .map(|part| {
+                let subject = crate::capability::CapabilitySubject::new(
+                    &self.identity.name,
+                    part.part_type,
+                    &part.part_id,
+                    account,
+                    self.publisher_key(),
+                )?;
+                Ok(crate::capability::CapabilityEnvelope::new(
+                    subject,
+                    part.requests,
+                )?)
+            })
+            .collect()
+    }
+
     /// Shared captured audit view; this does not imply an approved grant.
     pub fn info(&self) -> ExtraInfoData {
         ExtraInfoData::from_extra(self.snapshot.extra())
