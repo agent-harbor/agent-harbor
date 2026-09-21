@@ -137,6 +137,109 @@
 //! - `web_client_url` — recorded for the viewer handle; this provider does not
 //!   serve the web client itself (the self-hosted RustDesk web client does).
 //!
+//! # What a live host actually did
+//!
+//! Everything in this section was **measured**, on 2026-09-21, against a real
+//! `rustdesk --server` started with exactly the argv, environment and seeded
+//! files the functions above produce. It is not reasoning from source, and
+//! where it contradicts what was previously reasoned from source, the
+//! measurement is what is recorded — the two such contradictions are called
+//! out below.
+//!
+//! The measurement host: a throwaway `tart` guest cloned from
+//! `ghcr.io/cirruslabs/ubuntu:latest` — **Ubuntu 24.04.4 LTS, aarch64**, kernel
+//! `7.0.0-30-generic`, 10 vCPU / 16 GB, **no X11 or Wayland display at all**
+//! (`DISPLAY=Err(NotPresent)` in the host's own log). The binary was built in
+//! that guest from the exact pin this tree resolves:
+//! `github:NixOS/nixpkgs/549bd84d6279f9852cae6225e372cc67fb91a4c1#rustdesk` →
+//! `/nix/store/f54i7qhz7p2bk4q70w5hdhb2415nlvg3-rustdesk-1.4.6`, whose
+//! `--version` prints `1.4.6`. A Python process bound UDP+TCP on the configured
+//! rendezvous endpoint and logged every byte, standing in for hbbs without
+//! speaking its protocol.
+//!
+//! 1. **The seeded config is read, and `custom-rendezvous-server` is honoured.**
+//!    The host logged `start rendezvous mediator of 127.0.0.1:21116` and `start
+//!    udp: 127.0.0.1:21116` (`src/rendezvous_mediator.rs:401`, `:159`), held
+//!    `ESTAB 127.0.0.1:<eph> -> 127.0.0.1:21116`, and sent a `RegisterPk`
+//!    datagram there every 3-4 s. It never contacted `rs-ny.rustdesk.com`.
+//!    `verification-method = 'use-permanent-password'` survived RustDesk's own
+//!    rewrite of `RustDesk2.toml`.
+//! 2. **The seeded plaintext password becomes the permanent password.**
+//!    `password = "ah-probe-pw-42"` was re-stored as
+//!    `password = '00mQRh6P2SOdXsH78lP54arNgn0GVZq8a9tsJvlLhz'`, which
+//!    decrypts — libsodium `secretbox`, key = the machine uuid padded to 32
+//!    bytes, zero nonce (`password_security.rs:210`-`:218`) — back to exactly
+//!    `ah-probe-pw-42`. So the plaintext seed is accepted once and
+//!    self-encrypts, as the source said. What is *not* measured is a viewer
+//!    authenticating with it: that needs a real hbbs + hbbr and a client, and
+//!    the claim here is a config-layer claim.
+//! 3. **The RustDesk id is machine-wide, not per-session, unless it is seeded.**
+//!    With no `id` in the seed, `--get-id` answered `199058877` — and that is
+//!    `Config::get_auto_id` hashing the NIC MAC (`config.rs:906`-`:925`): the
+//!    guest's `7a:79:ab:dd:65:bd` gives `0xabdd65bd & 0x1FFFFFFF = 199058877`,
+//!    computed independently. Two hosts started under two *different*
+//!    `XDG_CONFIG_HOME`s wrote a byte-identical `enc_id`
+//!    (`00Su7bsfoHmFjknu/7iM3EEIh2xCUe/JzvrA==`, decrypting to `199058877`).
+//!    Per-session state dirs therefore do **not** give per-session ids.
+//! 4. **A seeded plaintext `id` *is* kept, including a non-numeric one.**
+//!    Seeding `id = "ah-desktop-probe-1"` made `--get-id` answer
+//!    `ah-desktop-probe-1`, and the host registered under that exact string:
+//!    the observer's 90-byte datagram carries
+//!    `0a 12 61 68 2d 64 65 73 6b 74 6f 70 2d 70 72 6f 62 65 2d 31` — protobuf
+//!    field 1, length 0x12, `"ah-desktop-probe-1"`. `id = "123456789"` behaved
+//!    the same. In every case `Config::load` re-stored it **encrypted**: the
+//!    plaintext `id` key is gone from `RustDesk.toml` afterwards and `enc_id`
+//!    holds a version-`00` ciphertext that decrypts back to the seed
+//!    (`config.rs:605`-`:610`). *Whether a real hbbs accepts a non-numeric id
+//!    is still not measured* — the observer above is not hbbs — which is why
+//!    this provider reads the id rather than imposing one; see
+//!    [`RustdeskProvider::dialable_id`].
+//! 5. **CONTRADICTION — `--get-id` does not need a running host.** The source
+//!    note here previously said it "is a probe against a live host, not
+//!    something derivable here", because `core_main.rs:453`-`:455` calls
+//!    `crate::ipc::get_id()`. Measured: with **no** `rustdesk` process on the
+//!    box at all, and again after every host had exited, `--get-id` answered
+//!    `199058877` immediately. `ipc::get_id` (`src/ipc.rs:1228`-`:1242`) asks
+//!    the *root service* over the `_service` IPC and **falls back to
+//!    `Config::get_id()`** — the local config — when that fails. So the id is
+//!    readable from the session's own config root, which is what
+//!    [`RustdeskProvider::dialable_id`] does.
+//! 6. **CONTRADICTION — a second host does not merely die; it kills the first.**
+//!    The source note here said the second session's host dies at startup and
+//!    left the incumbent's survival implied. Measured, twice, with two distinct
+//!    `XDG_CONFIG_HOME`s: the second host exits `255` with
+//!    `Failed to start ipc server at path /tmp/RustDesk/ipc: Address already in
+//!    use (os error 98)` and `ipc is occupied by another process, try kill it`
+//!    — **and in the same millisecond the first host logs `Receive close
+//!    message` and exits too**, leaving *neither* host running and a stale
+//!    `/tmp/RustDesk/ipc` + `ipc.pid` behind. That is deliberate upstream
+//!    behaviour, not a race: `start_server`'s failure arm runs
+//!    `stop_main_window_process` *before* `std::process::exit(-1)`
+//!    (`src/server.rs:593`-`:598`), and that function connects to the incumbent
+//!    IPC and sends `Data::Close` (`src/server.rs:820`-`:826`, with the comment
+//!    "this may also kill another --server process, but --server usually can be
+//!    auto restarted by --service, so it is ok"); the incumbent's handler exits
+//!    the process (`src/ipc.rs:539`-`:545`, `EXIT_RECV_CLOSE` defaults true at
+//!    `:46`). Nothing restarts it here, because this deployment runs no root
+//!    `--service`.
+//!
+//!    This is why `session_remote_view::start_surface` refuses to start a
+//!    RustDesk host while *another* session already has a live one. Without
+//!    that refusal, `ah desktop session remote-view start --session B` destroys
+//!    session A's remote view and then fails, which is strictly worse than
+//!    declining.
+//! 7. **Headlessness is not a blocker for the host itself.** With no display,
+//!    the host ran, registered and stayed up; only a forked tray/GUI child died
+//!    (`Gtk-WARNING **: cannot open display`), leaving one reaped `<defunct>`
+//!    entry that the main process owns. Screen capture was not exercised.
+//!
+//! Still **settled from upstream source and not measured**: a root `rustdesk
+//! --service` on the same box overwrites the seeded config, because
+//! `sync_and_watch_config_dir` (`src/server.rs:724`, applying at `:745`-`:755`)
+//! pulls `Config`/`Config2` from the root service over the `_service` IPC. The
+//! measurement host ran no such service; the host's own log shows it trying
+//! (`#N try: failed to connect to ipc_service`) and continuing without one.
+//!
 //! # Verification status
 //!
 //! The process management here — spawn, PID capture, startup-liveness gate,
@@ -148,47 +251,8 @@
 //! hosts where no RustDesk binary can exist: `pkgs.rustdesk` declares
 //! `meta.badPlatforms` for both Darwin arches, so
 //! `nix/package-sets/computer-use.nix` confines it to `lib.optionals isLinux`.
-//!
-//! Two limitations are **settled from upstream source** — they needed a live
-//! host no more than the argv spelling above did, and are stated here as
-//! findings rather than as things still to measure:
-//!
-//! 1. *Per-session isolation of remote-view hosts does not hold for two
-//!    concurrent **real** hosts on one Linux box: the second session's host dies
-//!    at startup.* The IPC socket path is `/tmp/<APP_NAME>/ipc`
-//!    (`config.rs:724`, `:743`, `:746`) with `APP_NAME` fixed at `"RustDesk"`
-//!    (`config.rs:61`) — it is **not** per-session, and no environment variable
-//!    moves it. `new_listener` (`src/ipc.rs:429`) calls `check_pid` (`:432`),
-//!    which on finding a live peer returns early and deliberately leaves that
-//!    peer's socket in place (`src/ipc.rs:993`, `:1007`-`:1009`; it unlinks the
-//!    path only at `:1018`, once the peer is gone). The bind then fails, and
-//!    `start_server` turns that error into `std::process::exit(-1)`
-//!    (`src/server.rs:592`-`:598`). `XDG_CONFIG_HOME` isolates the *config*,
-//!    which is what [`rustdesk_state_dir`] buys and all it buys.
-//!
-//!    Everything this provider and its caller do per session — the state
-//!    directory, the registry entry, the PID set, a `stop` that signals only its
-//!    own session's host — is correct and unit-tested, but tested against an
-//!    injected fake host, which has no such process-wide singleton. So the
-//!    session-scoped layer is sound and the ceiling sits *under* it, in
-//!    upstream: today one Linux box supports one live RustDesk host at a time,
-//!    whichever session owns it. Lifting that needs an upstream change (a
-//!    configurable IPC path) or one host multiplexed across sessions — not a
-//!    different wording here.
-//! 2. *A root `rustdesk --service` on the same box overwrites the seeded
-//!    config.* `sync_and_watch_config_dir` (`src/server.rs:724`, applying at
-//!    `:745`-`:755`) pulls `Config`/`Config2` from the root service over the
-//!    `_service` IPC and applies them.
-//!
-//! One thing remains **unsettled without a live RustDesk plus a live hbbs**, and
-//! is recorded rather than guessed: *the provider never learns the RustDesk id a
-//! viewer must dial.* `--get-id` (`src/core_main.rs:453`-`:455`) answers it, but
-//! through `crate::ipc::get_id()`, i.e. by asking a host that is already running
-//! — so it is a probe against a live host, not something derivable here.
-//! `Config::load` (`config.rs:583`-`:589`) does accept a plaintext `id = "…"`
-//! seed when `enc_id` is empty, which would let `host_id` *become* the RustDesk
-//! id, but whether hbbs accepts a non-numeric id is not answerable from the
-//! client source.
+//! Those same functions produced the files and argv used in the measurement
+//! above, rather than a hand-written approximation of them.
 //!
 //! Two routes that look like alternatives were checked and rejected, so they do
 //! not get re-litigated: `--import-config <path>` (`src/core_main.rs:400`,
@@ -276,7 +340,8 @@ fn sanitize_segment(value: &str) -> String {
 ///
 /// This isolates the *config* and nothing else. RustDesk's IPC socket path is
 /// process-wide (`/tmp/RustDesk/ipc`), so two concurrent real hosts on one box
-/// still cannot both survive — see the module docs, settled limitation 1.
+/// still cannot both survive, and starting a second one *kills the first* —
+/// see the module docs, measured finding 6.
 pub(crate) fn rustdesk_state_dir(base: &Path, host_id: &str) -> PathBuf {
     base.join(format!("ah-rustdesk-{}", sanitize_segment(host_id)))
 }
@@ -306,6 +371,98 @@ pub(crate) fn rustdesk_env(state_dir: &Path) -> Vec<(String, String)> {
         "XDG_CONFIG_HOME".to_string(),
         state_dir.to_string_lossy().into_owned(),
     )]
+}
+
+/// Build the argument vector that asks RustDesk for its id (pure; testable).
+///
+/// `--get-id` is matched as `args[0]` and prints the id on stdout
+/// (`src/core_main.rs:453`-`:455`). It does **not** require a running host:
+/// `ipc::get_id` (`src/ipc.rs:1228`-`:1242`) tries the root service's
+/// `_service` IPC and falls back to `Config::get_id()`, which reads — and if
+/// necessary generates — the id in whatever config root `XDG_CONFIG_HOME`
+/// names. Measured on the Linux guest described in the module docs: it
+/// answered with no `rustdesk` process on the box at all. See finding 5.
+pub(crate) fn rustdesk_get_id_args() -> Vec<String> {
+    vec!["--get-id".to_string()]
+}
+
+/// The longest id this provider will believe. RustDesk's own ids are 9 digits;
+/// a seeded one is arbitrary but bounded by `ENCRYPT_MAX_LEN`. This exists to
+/// stop a runaway binary's output from being persisted into the registry as if
+/// it were an address.
+const MAX_DIALABLE_ID_LEN: usize = 128;
+
+/// Extract the RustDesk id from `--get-id`'s stdout (pure; testable).
+///
+/// The last non-empty line, if it looks like an id at all. The *last* line
+/// rather than the first because a Nix-wrapped binary may print its own
+/// noise first; a single trailing `println!` is what upstream emits. Anything
+/// containing whitespace or control characters, or longer than
+/// [`MAX_DIALABLE_ID_LEN`], is rejected rather than recorded — a surface that
+/// advertises garbage as its address is worse than one that admits it does not
+/// know.
+pub(crate) fn parse_get_id_output(stdout: &str) -> Option<String> {
+    let candidate = stdout.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    if candidate.len() > MAX_DIALABLE_ID_LEN {
+        return None;
+    }
+    if candidate.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+/// How long the id probe is given before it is killed. Generous next to the
+/// measured sub-second answer, but bounded: `ipc::get_id` makes a 1000 ms IPC
+/// connect attempt before falling back, and a status verb must not hang on a
+/// wedged binary.
+const GET_ID_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ask the RustDesk binary for the id a viewer must dial, reading the config
+/// root `state_dir` names.
+///
+/// Returns `None` when the binary cannot be run, exits non-zero, outstays
+/// [`GET_ID_TIMEOUT`], or prints nothing that looks like an id. This is
+/// deliberately best-effort: the host process is already running and gating its
+/// registration on a probe would trade a working surface for an unknown
+/// address.
+pub(crate) fn rustdesk_dialable_id(executable: &Path, state_dir: &Path) -> Option<String> {
+    // Collect stdout through a file rather than `output()`, so the wait can be
+    // bounded: `wait_with_output` cannot be polled.
+    let capture = tempfile::NamedTempFile::new().ok()?;
+    let sink = capture.reopen().ok()?;
+
+    let mut cmd = Command::new(executable);
+    cmd.args(rustdesk_get_id_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(sink))
+        .stderr(Stdio::null());
+    for (key, value) in rustdesk_env(state_dir) {
+        cmd.env(key, value);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + GET_ID_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    parse_get_id_output(&std::fs::read_to_string(capture.path()).ok()?)
 }
 
 /// Name of RustDesk's mutable-options file, holding `custom-rendezvous-server`.
@@ -541,6 +698,31 @@ impl RustdeskProvider {
     pub fn with_startup_settle(mut self, window: Duration) -> Self {
         self.startup_settle = window;
         self
+    }
+
+    /// The RustDesk id a viewer must dial to reach this session's host, or
+    /// `None` if the provider has not started one or the probe failed.
+    ///
+    /// This closes the one thing the module docs used to record as unanswerable:
+    /// the provider never learned the id, so it registered a remote-view surface
+    /// with no address on it. It is answered by running `rustdesk --get-id`
+    /// against *this session's* config root — see [`rustdesk_dialable_id`].
+    ///
+    /// Two measured facts shape this (module docs, findings 3-5):
+    ///
+    /// - The id is read, not imposed. A seeded plaintext `id` *is* honoured and
+    ///   is what the host registers under, so `host_id` could be forced to
+    ///   become the RustDesk id — but whether a real hbbs accepts a non-numeric
+    ///   id was not measurable without one, and seeding an id the server may
+    ///   reject would trade a dialable host for an undialable one.
+    /// - Without a seed the id is derived from the NIC MAC, so it is the
+    ///   *machine's* id, not the session's: two sessions on one box would report
+    ///   the same one. That is not the collision it looks like, because
+    ///   upstream allows only one live host per box anyway (finding 6) and
+    ///   `session_remote_view::start_surface` now enforces exactly that.
+    pub(crate) fn dialable_id(&self) -> Option<String> {
+        let state_dir = self.state_dir.as_ref()?;
+        rustdesk_dialable_id(&self.executable, state_dir)
     }
 
     /// Wait out the startup settle window, failing if the child exits inside
@@ -850,6 +1032,54 @@ mod tests {
         assert_eq!(rustdesk_identity_config(&cfg("s1", None)), None);
     }
 
+    /// The id probe is `--get-id` and nothing else, matched as `args[0]`
+    /// (`src/core_main.rs:453`-`:455`). Anything appended would be unread, and
+    /// the flag must not acquire an operand the way the old `--server <endpoint>`
+    /// guess did.
+    #[test]
+    fn the_id_probe_is_the_bare_get_id_flag() {
+        assert_eq!(rustdesk_get_id_args(), vec!["--get-id".to_string()]);
+    }
+
+    /// `--get-id` prints the id on its own line. Measured against RustDesk
+    /// 1.4.6 on Linux: `199058877` for an unseeded config, and the seeded
+    /// string verbatim — including a non-numeric one — when `id` was seeded.
+    /// Both must survive parsing, and trailing newlines must not.
+    #[test]
+    fn the_id_probe_reads_the_id_the_binary_printed() {
+        assert_eq!(
+            parse_get_id_output("199058877\n").as_deref(),
+            Some("199058877")
+        );
+        assert_eq!(
+            parse_get_id_output("ah-desktop-probe-1\n").as_deref(),
+            Some("ah-desktop-probe-1")
+        );
+        // A wrapper that prints its own noise first: upstream's own answer is
+        // the last line.
+        assert_eq!(
+            parse_get_id_output("some wrapper chatter\n199058877\n").as_deref(),
+            Some("199058877")
+        );
+    }
+
+    /// Output that cannot be an id must not be recorded as one. A surface that
+    /// advertises garbage as its address is worse than one that admits it does
+    /// not know: the registry entry is what a viewer is pointed at.
+    #[test]
+    fn the_id_probe_refuses_output_that_is_not_an_id() {
+        assert_eq!(parse_get_id_output(""), None);
+        assert_eq!(parse_get_id_output("\n  \n"), None);
+        assert_eq!(
+            parse_get_id_output("Installation and administrative privileges required!\n"),
+            None
+        );
+        assert_eq!(
+            parse_get_id_output(&format!("{}\n", "9".repeat(MAX_DIALABLE_ID_LEN + 1))),
+            None
+        );
+    }
+
     /// A token containing a quote or a backslash must not be able to break out
     /// of its TOML string and forge further keys.
     #[test]
@@ -945,7 +1175,7 @@ mod tests {
 
     /// Two sessions must never share RustDesk's id/password state directory.
     /// This is *config* isolation only; RustDesk's process-wide IPC socket
-    /// still caps one live host per box (module docs, settled limitation 1).
+    /// still caps one live host per box (module docs, measured finding 6).
     #[test]
     fn rustdesk_state_dir_is_per_session_and_path_safe() {
         let base = PathBuf::from("/run/ah");
@@ -1229,6 +1459,124 @@ mod tests {
             assert_eq!(
                 provider.status().state,
                 RemoteViewConnectionState::Disconnected
+            );
+        }
+
+        /// A fake host that answers `--get-id` the way the measured RustDesk
+        /// 1.4.6 does — one line on stdout, exit 0 — and otherwise behaves like
+        /// [`long_lived`]. `$answer` is a shell fragment so a test can make the
+        /// probe fail instead.
+        fn host_with_get_id(dir: &Path, name: &str, answer: &str) -> PathBuf {
+            fake_host(
+                dir,
+                name,
+                &format!(
+                    "if [ \"$1\" = \"--get-id\" ]; then {answer}; fi\n\
+                     i=0; while [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done"
+                ),
+            )
+        }
+
+        /// The provider must learn the id a viewer dials by *asking the binary*
+        /// against this session's config root, not by inventing one. The fake
+        /// host prints it and records the argv it was called with, so a
+        /// provider that returned `host_id`, or a constant, or asked with the
+        /// wrong flag, fails.
+        #[test]
+        fn a_running_host_reports_the_id_a_viewer_dials() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut provider = RustdeskProvider::new()
+                .with_executable(host_with_get_id(
+                    dir.path(),
+                    "idhost",
+                    "echo 199058877; exit 0",
+                ))
+                .with_state_base(dir.path());
+
+            provider.start(&cfg("session-id", None)).unwrap();
+
+            assert_eq!(provider.dialable_id().as_deref(), Some("199058877"));
+            // It is not the per-session `host_id`: measured, RustDesk derives
+            // its own id from the NIC MAC unless one is seeded (module docs,
+            // finding 3).
+            assert_ne!(provider.dialable_id().as_deref(), Some("session-id"));
+
+            provider.stop().unwrap();
+        }
+
+        /// The probe reads *this session's* config root. RustDesk resolves its
+        /// config from `XDG_CONFIG_HOME` and nothing else, so a probe that
+        /// forgot to set it would answer out of the developer's own
+        /// `~/.config/rustdesk`.
+        #[test]
+        fn the_id_probe_reads_this_sessions_config_root() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("probe-env");
+            let mut provider = RustdeskProvider::new()
+                .with_executable(host_with_get_id(
+                    dir.path(),
+                    "envidhost",
+                    &format!("env > {}; echo 199058877; exit 0", marker.display()),
+                ))
+                .with_state_base(dir.path());
+
+            provider.start(&cfg("session-idenv", None)).unwrap();
+            assert_eq!(provider.dialable_id().as_deref(), Some("199058877"));
+
+            let env = std::fs::read_to_string(&marker).expect("the probe never ran");
+            let expected = rustdesk_state_dir(dir.path(), "session-idenv");
+            assert!(
+                env.contains(&format!("XDG_CONFIG_HOME={}", expected.display())),
+                "the id probe did not read this session's config root {}:\n{env}",
+                expected.display()
+            );
+
+            provider.stop().unwrap();
+        }
+
+        /// A failed probe reports no id rather than a wrong one, and never
+        /// takes the running host down with it.
+        ///
+        /// The fake prints a plausible id *and then* exits non-zero, so the
+        /// only thing that can reject it is the exit status — dropping that
+        /// check makes this test record the output of a failed command as a
+        /// viewer's address.
+        #[test]
+        fn a_failed_id_probe_reports_no_id_and_leaves_the_host_running() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut provider = RustdeskProvider::new()
+                .with_executable(host_with_get_id(
+                    dir.path(),
+                    "badidhost",
+                    "echo 199058877; exit 7",
+                ))
+                .with_state_base(dir.path());
+
+            let pid = provider.start(&cfg("session-badid", None)).unwrap().host_pid.unwrap();
+
+            assert_eq!(provider.dialable_id(), None);
+            assert!(pid_alive(pid), "the failed probe killed the host");
+
+            provider.stop().unwrap();
+        }
+
+        /// A provider that never started a host has no config root to read and
+        /// must not run the binary at all.
+        #[test]
+        fn a_provider_with_no_host_reports_no_id() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let provider = RustdeskProvider::new()
+                .with_executable(host_with_get_id(
+                    dir.path(),
+                    "unstarted",
+                    "echo 199058877; exit 0",
+                ))
+                .with_state_base(dir.path());
+
+            assert_eq!(provider.dialable_id(), None);
+            assert!(
+                !dir.path().join("unstarted.argv").exists(),
+                "the id probe ran without a started host"
             );
         }
 

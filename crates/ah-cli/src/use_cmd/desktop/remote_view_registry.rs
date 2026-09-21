@@ -76,6 +76,17 @@ pub struct SessionSurfaceEntry {
     /// another session's host.
     #[serde(default)]
     pub pids: Vec<u32>,
+    /// The address a viewer must dial to reach this surface — for RustDesk, the
+    /// id its host registered with the rendezvous server.
+    ///
+    /// Serialized even when absent (as `null`) on purpose: a surface whose
+    /// address is unknown is a surface nobody can connect to, and omitting the
+    /// key would make that indistinguishable from an older entry. `None` means
+    /// the provider does not expose one or the probe failed — the host may
+    /// still be running, so it is not by itself a reason to tear the entry
+    /// down.
+    #[serde(default)]
+    pub dialable_id: Option<String>,
 }
 
 impl SessionSurfaceEntry {
@@ -324,9 +335,15 @@ pub(crate) mod tests {
     pub(crate) fn write_fake_host(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-remote-view-host");
+        // Answers `--get-id` the way the measured RustDesk 1.4.6 does — one
+        // line on stdout, exit 0 — so a surface started through this fake
+        // carries a dialable id, as a real one does. Any other argv is the
+        // long-lived host.
         std::fs::write(
             &path,
-            "#!/bin/sh\ni=0\nwhile [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done\n",
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--get-id\" ]; then echo 199058877; exit 0; fi\n\
+             i=0\nwhile [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done\n",
         )
         .expect("write the fake remote-view host");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -435,6 +452,7 @@ pub(crate) mod tests {
                 host_pid: pids.first().copied(),
             },
             pids,
+            dialable_id: Some("199058877".to_string()),
         }
     }
 

@@ -34,12 +34,15 @@
 //! host identity, the scoped `stop` — and it holds for whatever host the
 //! provider launches. It is not a claim that any given provider's host program
 //! tolerates a second concurrent instance: upstream RustDesk does not, because
-//! its IPC socket path is process-wide, so on one Linux box the second real
-//! host exits at startup no matter how cleanly its session is scoped. That
-//! ceiling is upstream's and is documented where it lives, in
-//! [`rustdesk_provider`](super::rustdesk_provider) (settled limitation 1). The
-//! tests below drive an injected fake host, which has no such singleton, and so
-//! prove this module's scoping rather than that ceiling's absence.
+//! its IPC socket path is process-wide. **Measured on a Linux guest on
+//! 2026-09-21** (see [`rustdesk_provider`](super::rustdesk_provider), finding
+//! 6), that is worse than "the second one fails": the second host tells the
+//! incumbent to close *before* exiting `255` itself, so both die and neither
+//! session keeps a remote view. [`start_surface`] therefore refuses to start a
+//! RustDesk host while another session already has a live one — declining is
+//! strictly better than destroying the other session's surface and then
+//! failing anyway. That ceiling is upstream's; this module only stops the CLI
+//! from walking into it.
 //!
 //! # Lifetime
 //!
@@ -303,6 +306,16 @@ pub(crate) fn start_surface(
         remote_view_registry::teardown(session_id)?;
     }
 
+    if let Some(other) = live_rustdesk_surface_elsewhere(session_id, &config.provider) {
+        bail!(
+            "desktop session {other} already has a live RustDesk remote view, and upstream \
+             RustDesk allows only one host per machine: its IPC socket path is process-wide. \
+             Measured on Linux at RustDesk 1.4.6 — a second host does not merely fail, it sends \
+             the running one a close message and *both* exit, so starting this one would destroy \
+             session {other}'s remote view too. Stop that session's remote view first."
+        );
+    }
+
     let mut provider = build_provider(config.provider.clone());
     let status: RemoteViewStatus = provider
         .start(config)
@@ -314,6 +327,10 @@ pub(crate) fn start_surface(
         let _ = provider.stop();
         bail!("the remote-view provider reported no host process; refusing to register a surface");
     }
+    // Asked only after the host survived its settle window, because for RustDesk
+    // this reads the config root the host has by then rewritten with the id it
+    // registered under.
+    let dialable_id = provider.dialable_id();
 
     let entry = SessionSurfaceEntry {
         session_id: session_id.to_string(),
@@ -321,6 +338,7 @@ pub(crate) fn start_surface(
         config: config.clone(),
         status,
         pids,
+        dialable_id,
     };
     remote_view_registry::register(&entry)?;
 
@@ -429,7 +447,61 @@ pub(crate) fn reap_orphaned_surfaces() -> Result<usize> {
     Ok(reaped)
 }
 
-fn build_provider(provider: RemoteViewProvider) -> Box<dyn RemoteViewOperations> {
+/// The session id of a *different* session holding a live RustDesk surface, if
+/// the surface about to start is a RustDesk one and such a session exists.
+///
+/// Upstream RustDesk's IPC socket is process-wide, and a second host does not
+/// just fail — it closes the first (measured; see
+/// [`rustdesk_provider`](super::rustdesk_provider), finding 6). Only RustDesk
+/// surfaces are considered on both sides: `wayvnc` has no such singleton, and
+/// a RustDesk host and a wayvnc host share nothing.
+fn live_rustdesk_surface_elsewhere(
+    session_id: &str,
+    provider: &RemoteViewProvider,
+) -> Option<String> {
+    if *provider != RemoteViewProvider::Rustdesk {
+        return None;
+    }
+    remote_view_registry::list()
+        .into_iter()
+        .find(|entry| {
+            entry.session_id != session_id
+                && entry.provider == RemoteViewProvider::Rustdesk
+                && entry.is_live()
+        })
+        .map(|entry| entry.session_id)
+}
+
+/// The operations this layer needs from a remote-view provider: the
+/// provider-neutral contract, plus the address a viewer dials.
+///
+/// The extra method lives here rather than on
+/// [`RemoteViewOperations`](ah_domain_types::remote_view::RemoteViewOperations)
+/// for the same reason [`SessionSurfaceEntry`] does — see
+/// [`remote_view_registry`](super::remote_view_registry)'s module docs: the
+/// cross-crate vocabulary is session-agnostic and shared, and nothing about
+/// *this* composition required changing it. `ah-domain-types` stays at a zero
+/// diff.
+///
+/// The default is `None`, which is the honest answer for a provider that does
+/// not have one address to give. It is not "not implemented yet": a `wayvnc`
+/// surface is reached at the compositor's VNC endpoint, which this layer does
+/// not learn from the provider today.
+pub(crate) trait SessionProvider: RemoteViewOperations {
+    fn dialable_id(&self) -> Option<String> {
+        None
+    }
+}
+
+impl SessionProvider for super::rustdesk_provider::RustdeskProvider {
+    fn dialable_id(&self) -> Option<String> {
+        super::rustdesk_provider::RustdeskProvider::dialable_id(self)
+    }
+}
+
+impl SessionProvider for super::wayvnc_provider::WayvncProvider {}
+
+fn build_provider(provider: RemoteViewProvider) -> Box<dyn SessionProvider> {
     match provider {
         RemoteViewProvider::Rustdesk => Box::new(super::rustdesk_provider::RustdeskProvider::new()),
         RemoteViewProvider::Wayvnc => Box::new(super::wayvnc_provider::WayvncProvider::new()),
@@ -450,23 +522,26 @@ mod tests {
         assert_ne!(host_id_for_session("d-a"), host_id_for_session("d-b"));
     }
 
-    /// Session-scoping, end to end: two desktop sessions each start a *real*
-    /// host process through the session-scoped surface, neither sees the
-    /// other's, and stopping one leaves the other's host running.
+    /// Session-scoping, end to end: two desktop sessions own two independent
+    /// surfaces, neither sees the other's, and stopping one leaves the other's
+    /// host process running.
     ///
     /// This is the property the retired global surface could not have: there
     /// was one state file and one host, so "stop" was unscoped by construction.
     ///
-    /// The "*real* host process" is a real `fork`/`exec`'d child — the point
-    /// being that this is not state bookkeeping over nothing — but it is the
-    /// injected fake, not `rustdesk`. What is proved is this layer's scoping:
-    /// one registry entry and one PID set per session, and a `stop` that
-    /// reaches only its own. It is *not* proved that two concurrent upstream
-    /// RustDesk hosts can coexist; they cannot, for a reason settled from
-    /// upstream source and recorded in
-    /// [`rustdesk_provider`](super::super::rustdesk_provider). Keep this test
-    /// asserting exactly what it asserts today: the ceiling is upstream's, and
-    /// weakening the scoping check would not move it.
+    /// Both hosts are real `fork`/`exec`'d children — the point being that this
+    /// is not state bookkeeping over nothing — but they are the injected fake,
+    /// not `rustdesk`.
+    ///
+    /// Only session A's surface is *started* through [`start_surface`]. Session
+    /// B's is registered directly, with its own real child, because
+    /// `start_surface` now refuses a second concurrent RustDesk host: measured
+    /// on Linux at RustDesk 1.4.6, starting one closes the incumbent and both
+    /// die (see [`rustdesk_provider`](super::super::rustdesk_provider), finding
+    /// 6). That refusal is asserted by
+    /// [`a_second_rustdesk_surface_is_refused_while_another_sessions_host_is_live`].
+    /// What *this* test proves is unchanged and is registry-level: one entry
+    /// and one PID set per session, and a teardown that signals only its own.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(desktop_remote_view_registry)]
@@ -477,7 +552,8 @@ mod tests {
 
         let _guard = RegistryDirGuard::new();
         let dir = tempfile::tempdir().expect("tempdir");
-        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+        let fake = write_fake_host(dir.path());
+        let _bin = RustdeskBinGuard::new(&fake);
 
         let config_for = |session: &str| RemoteViewConfig {
             provider: RemoteViewProvider::Rustdesk,
@@ -488,7 +564,27 @@ mod tests {
         };
 
         let a = start_surface("session-a", &config_for("session-a")).unwrap();
-        let b = start_surface("session-b", &config_for("session-b")).unwrap();
+
+        let mut host_b = std::process::Command::new(&fake)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn session-b's host");
+        let b = SessionSurfaceEntry {
+            session_id: "session-b".to_string(),
+            provider: RemoteViewProvider::Rustdesk,
+            config: config_for("session-b"),
+            status: RemoteViewStatus {
+                provider: RemoteViewProvider::Rustdesk,
+                state: ah_domain_types::remote_view::RemoteViewConnectionState::Connected,
+                viewer_count: 0,
+                host_pid: Some(host_b.id()),
+            },
+            pids: vec![host_b.id()],
+            dialable_id: Some("199058877".to_string()),
+        };
+        remote_view_registry::register(&b).unwrap();
 
         let pid_a = *a.pids.first().expect("session-a host PID");
         let pid_b = *b.pids.first().expect("session-b host PID");
@@ -531,6 +627,122 @@ mod tests {
         assert!(stop_surface("session-b").unwrap());
         assert_eq!(child_state(pid_b), ChildState::Exited);
         assert!(surface_state("session-b").unwrap().is_none());
+        // `child_state` already reaped it through `waitpid`; this is the
+        // handle's own reap, so the child is never left unwaited.
+        let _ = host_b.wait();
+    }
+
+    /// Starting a RustDesk host while *another* session already has a live one
+    /// must be refused, and must leave that session's host untouched.
+    ///
+    /// The refusal is not caution about an unmeasured risk. Measured on a Linux
+    /// guest at RustDesk 1.4.6 on 2026-09-21 (see
+    /// [`rustdesk_provider`](super::super::rustdesk_provider), finding 6): the
+    /// second `rustdesk --server` finds `/tmp/RustDesk/ipc` occupied, sends the
+    /// incumbent `Data::Close` and exits `255` — so *both* hosts die and the
+    /// first session silently loses its remote view. Declining is the only
+    /// outcome in which anyone still has one.
+    ///
+    /// Non-vacuous in both halves: without the guard, `start_surface` returns
+    /// `Ok` here, and it is the *other* session's host that a real RustDesk
+    /// would have killed, so the surviving-host assertion is what a regression
+    /// would break in production.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn a_second_rustdesk_surface_is_refused_while_another_sessions_host_is_live() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, write_fake_host,
+        };
+
+        let _guard = RegistryDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        let config_for = |session: &str| RemoteViewConfig {
+            provider: RemoteViewProvider::Rustdesk,
+            server_endpoint: "relay.example.com:21116".to_string(),
+            host_id: host_id_for_session(session),
+            access_token: None,
+            web_client_url: None,
+        };
+
+        let first = start_surface("rd-first", &config_for("rd-first")).unwrap();
+        let pid_first = *first.pids.first().expect("the first host's PID");
+
+        let err = start_surface("rd-second", &config_for("rd-second"))
+            .expect_err("a second concurrent RustDesk host must be refused");
+
+        assert!(
+            err.to_string().contains("rd-first"),
+            "the refusal must name the session that owns the live host: {err}"
+        );
+        assert_eq!(
+            child_state(pid_first),
+            ChildState::Running,
+            "the refused start killed the other session's host"
+        );
+        assert_eq!(
+            surface_state("rd-first").unwrap().unwrap().pids,
+            vec![pid_first],
+            "the refused start disturbed the other session's entry"
+        );
+        assert!(
+            surface_state("rd-second").unwrap().is_none(),
+            "a refused start left a surface entry behind"
+        );
+
+        assert!(stop_surface("rd-first").unwrap());
+        assert_eq!(child_state(pid_first), ChildState::Exited);
+    }
+
+    /// A started RustDesk surface records the id a viewer must dial, asked of
+    /// the binary itself with `--get-id` against that session's config root.
+    ///
+    /// This is the gap the module docs used to record as unanswerable: the
+    /// surface was registered with no address on it, which is a remote view
+    /// nobody can reach. The value is not synthesised here — the fake host
+    /// prints it, exactly as the measured RustDesk 1.4.6 does — so a provider
+    /// that stopped asking, or asked with the wrong argv, records `None` and
+    /// fails this test.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn a_started_surface_records_the_id_a_viewer_dials() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, write_fake_host,
+        };
+
+        let _guard = RegistryDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        let entry = start_surface(
+            "rd-dial",
+            &RemoteViewConfig {
+                provider: RemoteViewProvider::Rustdesk,
+                server_endpoint: "relay.example.com:21116".to_string(),
+                host_id: host_id_for_session("rd-dial"),
+                access_token: None,
+                web_client_url: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(entry.dialable_id.as_deref(), Some("199058877"));
+        // And it is persisted, so a later `status` from another process answers
+        // "what do I dial?" too.
+        assert_eq!(
+            surface_state("rd-dial").unwrap().unwrap().dialable_id.as_deref(),
+            Some("199058877")
+        );
+        assert_eq!(
+            status_payload("rd-dial", surface_state("rd-dial").unwrap().as_ref())["dialableId"],
+            serde_json::json!("199058877"),
+            "the status payload must carry the dialable id"
+        );
+
+        assert!(stop_surface("rd-dial").unwrap());
     }
 
     /// Liveness of a process this test process spawned.
@@ -686,7 +898,8 @@ mod tests {
         let _surfaces = RegistryDirGuard::new();
         let _sessions = SessionsDirGuard::new();
         let dir = tempfile::tempdir().expect("tempdir");
-        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+        let fake = write_fake_host(dir.path());
+        let _bin = RustdeskBinGuard::new(&fake);
 
         // One session that genuinely exists (this test process stands in for
         // its host), and one id the desktop registry has never heard of —
@@ -722,7 +935,32 @@ mod tests {
             web_client_url: None,
         };
         let live = start_surface("d-live", &config_for("d-live")).unwrap();
-        let orphan = start_surface("d-orphan", &config_for("d-orphan")).unwrap();
+        // The orphan's surface is registered directly, with its own real child:
+        // `start_surface` refuses a second concurrent RustDesk host, because
+        // upstream's second host closes the first (measured — see
+        // [`rustdesk_provider`](super::super::rustdesk_provider), finding 6).
+        // The sweep under test reads the registry, so a directly-registered
+        // entry is the same input either way.
+        let mut orphan_child = std::process::Command::new(&fake)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the orphan's host");
+        let orphan = SessionSurfaceEntry {
+            session_id: "d-orphan".to_string(),
+            provider: RemoteViewProvider::Rustdesk,
+            config: config_for("d-orphan"),
+            status: RemoteViewStatus {
+                provider: RemoteViewProvider::Rustdesk,
+                state: ah_domain_types::remote_view::RemoteViewConnectionState::Connected,
+                viewer_count: 0,
+                host_pid: Some(orphan_child.id()),
+            },
+            pids: vec![orphan_child.id()],
+            dialable_id: Some("199058877".to_string()),
+        };
+        remote_view_registry::register(&orphan).unwrap();
         let live_pid = *live.pids.first().expect("live host PID");
         let orphan_pid = *orphan.pids.first().expect("orphan host PID");
 
@@ -747,5 +985,8 @@ mod tests {
         // Cleanup: the live host is deliberately still running.
         assert!(stop_surface("d-live").unwrap());
         assert!(child_exited(live_pid), "leaked host {live_pid}");
+        // `child_exited` already reaped the orphan through `waitpid`; this is
+        // the handle's own reap, so the child is never left unwaited.
+        let _ = orphan_child.wait();
     }
 }
