@@ -183,10 +183,61 @@ impl ActivationMutationObserver for FileBarrier {
     }
 }
 
+/// Bounds child LIVENESS, not child speed.
+///
+/// Everything these barriers wait on sits behind a real process spawn: image
+/// load, antivirus scan of a multi-megabyte test binary, libtest start-up and
+/// `ActivationStore::open`. None of that is being asserted about, so a tight
+/// bound cannot detect a defect — it can only turn a loaded machine into a
+/// false failure. Fast detection of a genuinely broken child comes from the
+/// liveness check in `wait_for_produced_by` and from `try_wait` in
+/// `OwnedChild::finish`, both of which fail the moment the child is gone,
+/// whatever this bound is. The bound therefore only ever costs wall-clock on a
+/// child that is alive and stuck, which is exactly when waiting is correct.
+const CHILD_LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn wait_for(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_for_produced_by(path, &mut []);
+}
+
+/// `wait_for` with visibility of the children that are supposed to produce
+/// `path`.
+///
+/// Polling only `path.exists()` mis-attributes every way a child can die
+/// before it signals: the parent sat out the whole deadline and then reported
+/// `waiting for <path>` — a timeout — when the real event was the child's
+/// panic. A child that has exited can never create `path`, so waiting past
+/// that point is pure delay; failing immediately, and quoting the child's exit
+/// status and its captured output, names the actual cause instead.
+fn wait_for_produced_by(path: &Path, children: &mut [&mut OwnedChild]) {
+    let deadline = Instant::now() + CHILD_LIVENESS_TIMEOUT;
     while !path.exists() {
-        assert!(Instant::now() < deadline, "waiting for {}", path.display());
+        for child in children.iter_mut() {
+            let Some(status) = child.child.try_wait().expect("poll owned child") else {
+                continue;
+            };
+            // The child may have created `path` and exited between the probe
+            // above and this poll; that is a success, not a dead child.
+            if path.exists() {
+                return;
+            }
+            panic!(
+                "waiting for {}: owned child exited first without producing it; {}",
+                path.display(),
+                child.failure_detail(Some(status))
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting for {} after {}s; live children: [{}]",
+            path.display(),
+            CHILD_LIVENESS_TIMEOUT.as_secs(),
+            children
+                .iter()
+                .map(|child| child.failure_detail(None))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -221,26 +272,55 @@ impl OwnedChild {
         Self { child, log_path }
     }
 
+    /// `finish` already attributes correctly — `try_wait` reports a failed
+    /// child the instant it exits — so it shares `CHILD_LIVENESS_TIMEOUT` for
+    /// the same reason `wait_for_produced_by` does: the bound is reached only
+    /// by a child that is still running, and for
+    /// `test_activation_temporary_publication_preserves_foreign_file` and
+    /// `test_activation_immutable_publication_preserves_exact_temporary_collision`
+    /// no barrier precedes it, so it alone has to cover the spawn cost.
     pub(super) fn finish(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + CHILD_LIVENESS_TIMEOUT;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 assert!(
                     status.success(),
-                    "child failed: {} ({} bytes)",
-                    self.log_path.display(),
-                    fs::metadata(&self.log_path).unwrap().len()
+                    "child failed: {}",
+                    self.failure_detail(Some(status))
                 );
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "child timed out: {} ({} bytes)",
-                self.log_path.display(),
-                fs::metadata(&self.log_path).unwrap().len()
+                "child timed out after {}s: {}",
+                CHILD_LIVENESS_TIMEOUT.as_secs(),
+                self.failure_detail(None)
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Names the child and quotes the tail of its captured stdout+stderr, so a
+    /// failure reports what the child actually did instead of only that it did
+    /// not signal in time. `status` is `None` while the child is still alive.
+    fn failure_detail(&self, status: Option<std::process::ExitStatus>) -> String {
+        let captured = fs::read_to_string(&self.log_path).unwrap_or_default();
+        let tail = captured.trim_end();
+        let tail = match tail.char_indices().nth_back(2000) {
+            Some((offset, _)) => format!("...{}", &tail[offset..]),
+            None => tail.to_string(),
+        };
+        format!(
+            "pid={} status={} output={} ({} bytes): {}",
+            self.child.id(),
+            match status {
+                Some(status) => status.to_string(),
+                None => "still running".to_string(),
+            },
+            self.log_path.display(),
+            captured.len(),
+            tail.replace('\n', " | ")
+        )
     }
 }
 
@@ -326,10 +406,19 @@ pub(super) fn exercise_process_gate(
         );
         let mut holder = OwnedChild::spawn(test_name, "holder", temp.path(), &mut log);
         let mut contender = OwnedChild::spawn(test_name, "contender", temp.path(), &mut log);
-        wait_for(&temp.path().join("holder-ready"));
-        wait_for(&temp.path().join("contender-ready"));
+        wait_for_produced_by(
+            &temp.path().join("holder-ready"),
+            &mut [&mut holder, &mut contender],
+        );
+        wait_for_produced_by(
+            &temp.path().join("contender-ready"),
+            &mut [&mut holder, &mut contender],
+        );
         fs::write(temp.path().join("holder-go"), b"go").unwrap();
-        wait_for(&temp.path().join("held"));
+        wait_for_produced_by(
+            &temp.path().join("held"),
+            &mut [&mut holder, &mut contender],
+        );
         let gate = OpenOptions::new()
             .read(true)
             .write(true)
@@ -340,7 +429,10 @@ pub(super) fn exercise_process_gate(
             Err(std::fs::TryLockError::WouldBlock)
         ));
         fs::write(temp.path().join("contender-go"), b"go").unwrap();
-        wait_for(&temp.path().join("contender-attempt"));
+        wait_for_produced_by(
+            &temp.path().join("contender-attempt"),
+            &mut [&mut holder, &mut contender],
+        );
         std::thread::sleep(Duration::from_millis(100));
         assert!(contender.child.try_wait().unwrap().is_none());
         assert!(!temp.path().join("contender-done").exists());
@@ -374,7 +466,7 @@ pub(super) fn exercise_process_gate(
     let worker = std::thread::spawn(move || observed.live_references().unwrap());
     wait_for(&temp.path().join("held"));
     let mut passive = OwnedChild::spawn(test_name, "passive", temp.path(), &mut log);
-    wait_for(&temp.path().join("passive-ready"));
+    wait_for_produced_by(&temp.path().join("passive-ready"), &mut [&mut passive]);
     fs::write(temp.path().join("release"), b"go").unwrap();
     assert!(worker.join().unwrap().is_empty());
     assert!(passive.child.try_wait().unwrap().is_none());

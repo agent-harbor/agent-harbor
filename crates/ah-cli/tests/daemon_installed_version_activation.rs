@@ -1928,8 +1928,18 @@ impl TestLog {
     fn new(test_name: &str) -> Self {
         let log_dir = repo_root().join("target/test-logs/ah-cli");
         fs::create_dir_all(&log_dir).expect("create log dir");
+        // The log name has to be unique per run, not just per process:
+        // `TEST_NONCE` restarts at 0 in every process and Windows recycles
+        // PIDs aggressively, so `<test>-<pid>-<nonce>` could name a log left
+        // behind by an earlier run, and `create_new` then aborted the test
+        // before its body ran. The wall-clock stamp separates runs that reuse
+        // a PID; the nonce keeps logs distinct inside one process.
+        let run_stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
         let path = log_dir.join(format!(
-            "{test_name}-{}-{}.log",
+            "{test_name}-{}-{run_stamp}-{}.log",
             std::process::id(),
             TEST_NONCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1937,7 +1947,7 @@ impl TestLog {
             .create_new(true)
             .write(true)
             .open(&path)
-            .expect("create test log");
+            .unwrap_or_else(|error| panic!("create test log {}: {error}", path.display()));
         writeln!(file, "test_name={test_name}").expect("write test log header");
         Self { path, file }
     }
