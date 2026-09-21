@@ -1423,9 +1423,20 @@
           catches only shell invocations, not the suites' native launches, and
           it broke =repro exec -- copilot= because that path spawns the =.cmd=
           with an empty =%PATH%=.) The correct fix is the agent LAUNCHER
-          (=crates/ah-cli/src/agent_launchers.rs=) passing =--no-auto-update=
-          when it spawns copilot, and/or a catalog realization that ships a
-          wrapper the native launch actually hits; both remain to do.
+          passing =--no-auto-update= when it spawns copilot. That is now done
+          for the REVIEW launch path: =launcher_for_agent= in =review.rs= has
+          an =extra_args= slot that lands flags right after the subcommand
+          (=CloudCopilot= already passes =--cloud= through it), and =Copilot= /
+          =CloudCopilot= now pass =--no-auto-update= the same way. What REMAINS
+          is the DIRECT =ah copilot= path, which assembles its command through
+          =AgentStartArgs::run= rather than =launcher_for_agent= — the flag has
+          to be threaded there too — and, for launches that bypass =ah=
+          entirely, a catalog realization shipping a wrapper the native launch
+          hits. (The review.rs change is verified by construction: it mirrors
+          the working =extra_args: &["--cloud"]= literal and =--no-auto-update=
+          is a confirmed copilot global flag; a local =cargo check -p ah-cli=
+          timed out, the crate's dep graph being too heavy for this
+          workstation, so it is not CI-green here.)
     - [X] Keep non-redistributable payloads fetch-on-user-behalf and out of
           the shared cache, enforced by policy rather than by documentation.
           =nonRedistributable = true= on a tarball provisioning entry now
