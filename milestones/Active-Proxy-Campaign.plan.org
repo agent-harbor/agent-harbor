@@ -71,9 +71,17 @@
   Plugin Framework X10 (=ah-plugin-host=), A.9, EX20, the single Tier-1 daemon
   tray (M12j/GUI M9), and Active Proxy M0–M14. M0 benchmark, cost-model and ADR
   acceptance remain required; only the obsolete SQLx/M0 repair queue was retired.
-  EX18–EX20 are ported here; the
-  other original normative plans remain preserved in the old checkout until
-  their scoped integration onto upstream. This pointer does not supersede or
+  EX18–EX20 are ported here. On 2026-09-21 the remaining normative plans were
+  ported onto upstream as well: [[file:Active-Proxy.milestones.org][Active-Proxy.milestones.org]]
+  (M0–M14), [[file:../specs/Active-Proxy.md][Active-Proxy.md]],
+  [[file:../specs/Active-Proxy-Subprocess-ADR.md][Active-Proxy-Subprocess-ADR.md]],
+  the Active Proxy provider-research set under =docs/research/Active-Proxy/=,
+  Notification Routing A.8/A.9 merged into
+  [[file:Notification-Routing.milestones.org][Notification-Routing.milestones.org]],
+  and Plugin Framework X10 merged into
+  [[file:Plugin-Framework.milestones.org][Plugin-Framework.milestones.org]]. That
+  port relocated cross-references only; it took no other content from the old
+  checkout and reverted none of dev's own A.1–A.7 or X0–X9c/F3 evolution. This pointer does not supersede or
   weaken their deliverables, including all real-agent production-MITM scenario
   cells, both direnv and formatter pilots, ordered plugin composition, opt-in
   session freezing, process isolation, crash supervision, update suppression,
