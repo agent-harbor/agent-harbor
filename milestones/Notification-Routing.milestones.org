@@ -2,16 +2,17 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Phase A complete; ready for Notification Routing integration into downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
-  :last_updated: 2026-06-08
-  :current_milestone: A.7
+  :next_steps: Implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
+  :campaign_update: 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
+  :last_updated: 2026-09-21
+  :current_milestone: A.8
   :executive_summary: Implementation plan for [[file:../specs/Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Stand up the Notification Routing subsystem — a DB+REST-managed configuration layer over the existing CommunicationChannel/ChannelRouter, adding a persistent inbox, typed response state machine, pluggable Sink trait, and presence-aware routing. The implementation lands in seven small milestones (A.1 to A.7) each independently testable.
+  :initiative_goals: Stand up the Notification Routing subsystem — a DB+REST-managed configuration layer over the existing CommunicationChannel/ChannelRouter, adding a persistent inbox, typed response state machine, pluggable Sink trait, and presence-aware routing. The implementation campaign has nine independently testable milestones (A.1 to A.9): A.1–A.7 are completed, while A.8–A.9 are planned.
   :related_specs: [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
 
@@ -525,9 +526,130 @@
     - crates/ah-rest-server/tests/notification_webhook_sink.rs (new)
     - crates/ah-rest-server/tests/notification_sms_sink.rs (new)
 
+** A.8: Inbox Categories + Level-Triggered Generations and Suppression
+   :PROPERTIES:
+   :status: planned
+   :depends_on: A.2 A.6
+   :complexity: medium
+   :END:
+
+   Complete the generic condition-mirroring behavior already specified in
+   Notification-Routing.md and add the minimum category/generation/suppression
+   primitives required for a distinct Inbox Updates tab. Marketplace candidate
+   truth remains owned by Extras EX19; this milestone owns notification
+   persistence and per-viewer presentation state.
+
+*** Deliverables
+    - [ ] Add =InboxCategory=, explicit =NotificationLifecycle=, and
+      =generation_key= to the persisted model and REST filters. One-shot rows
+      migrate to =one_shot=; a source must explicitly select =level_triggered=
+      and supply a stable correlation. Same
+      =(source, correlation_id, generation_key)= republishes
+      update one row in place without re-alerting; a changed generation
+      supersedes the prior presentation and creates a fresh active alert.
+    - [ ] Implement source-initiated retraction for a cleared level and resume /
+      reconcile non-terminal level-triggered records after server restart.
+    - [ ] Add =notification_suppressions= keyed by tenant, viewer, source,
+      correlation, and exact generation. Suppress/unsuppress is idempotent,
+      authorized, restart-safe, and never mutates the source condition or another
+      viewer's deliveries.
+    - [ ] Exclude suppressed generations from active list/badge counts while
+      retaining them under =include_suppressed= for audit/undo. A stale client
+      cannot suppress a newer generation because the action must echo the live
+      generation key.
+    - [ ] Extend the WebUI-inbox sink/query projection with category filters and
+      per-category data without changing response-required notification
+      semantics or creating category-specific global badges.
+    - [ ] Every test creates a unique full-output log and prints only path/size on
+      failure.
+
+*** Verification
+    - test_name: level_triggered_generation_updates_and_resurfaces
+      file: crates/ah-rest-server/tests/notification_level_generations.rs
+      description: Repeated same-generation publishes produce one active record/delivery and no re-alert; a generation change supersedes the old presentation and contributes a fresh active item; source clear retracts it; all output is captured in a unique log.
+      status: pending
+    - test_name: exact_generation_suppression_is_per_viewer_and_restart_safe
+      file: crates/ah-rest-server/tests/notification_suppression.rs
+      description: Suppression survives server restart, removes only the caller's exact generation from active results/counts, leaves another eligible user unchanged, rejects a stale generation token, exposes the record with include_suppressed, and permits idempotent unsuppress.
+      status: pending
+    - test_name: notification_categories_preserve_input_required_semantics
+      file: crates/ah-rest-server/tests/notification_inbox_categories.rs
+      description: Input Required and Updates filters are independent; adding the Updates category does not complete, retract, auto-open, or otherwise alter a response-required Input Required delivery.
+      status: pending
+
+*** Implementation Details
+    Migrate existing rows to category =general= and lifecycle =one_shot= with a
+    nullable generation. Keep
+    suppression separate from acknowledgment/response state so reading an Inbox
+    item never clears a standing condition. EX19 publishes
+    =ExtraUpdateAvailable= through these generic primitives.
+
+** A.9: Aggregate Attention Projection and PluginHost Health
+   :PROPERTIES:
+   :status: planned
+   :depends_on: A.8
+   :external_prereqs: Plugin Framework X10 PluginHealthSink contract
+   :complexity: medium
+   :END:
+
+   Make the Inbox the one aggregate place for user-addressable conditions and
+   add the durable bridge from daemon/proxy plugin supervision into it. This
+   milestone owns the aggregate projection, wire API, and PluginHost health
+   notification source. Desktop consumers and tray ownership remain in
+   Auto-Daemonization M12j, with Agent Harbor GUI M9 tracking acceptance.
+
+*** Deliverables
+    - [ ] Add router-normalized =attention_required= to the persisted model and
+      built-in kind registry. Every response-required notification is counted;
+      =ExtraUpdateAvailable= and =PluginCrashLoop= are counted level-triggered
+      kinds. Untrusted sources cannot downgrade a required kind.
+    - [ ] Add =System= Inbox category, =PluginCrashLoop= kind, and a typed
+      =PluginHost= source carrying owner role/instance, plugin identity, and
+      optional workspace/session scope. Persist only bounded health diagnostics
+      and log references, never plugin payloads, prompt/provider contents, tool
+      arguments, secrets, or unbounded stderr.
+    - [ ] Implement the viewer-scoped aggregate projection: count each visible
+      live attention-required notification once; exclude completed, expired,
+      retracted, superseded, and exact-generation-suppressed records. Delivery
+      fan-out and read/ack state cannot double-count or clear a standing level.
+    - [ ] Serve =GET /api/v1/notifications/attention-summary= and its SSE stream
+      with revision-carrying ={ outstandingCount, byCategory, revision, computedAt }=
+      snapshots.
+      Replacement snapshots are ordered and authorization-safe. Consumers render
+      only =outstandingCount= globally; =byCategory= is Inbox navigation data.
+    - [ ] Accept health transitions from daemon- and LLM-proxy-owned
+      =ah-plugin-host= sinks. A single transient restart is telemetry; persistent
+      threshold/restart-budget exhaustion updates one correlated crash-loop row;
+      stable recovery, disablement, removal, successful update, or revocation
+      retracts it. The owner identity is stable rather than a PID; intentional
+      retirement of a session-scoped proxy also retracts its condition.
+    - [ ] Every test creates a unique full-output log and prints only path/size
+      on failure.
+
+*** Verification
+    - test_name: attention_summary_aggregates_kinds_once_per_viewer
+      file: crates/ah-rest-server/tests/notification_attention_summary.rs
+      description: Input request, Extra update, and plugin crash contribute three despite multiple sink deliveries; informational items do not; another user's items are invisible; REST and the initial SSE snapshot match.
+      status: pending
+    - test_name: attention_summary_level_state_ack_suppression_and_recovery
+      file: crates/ah-rest-server/tests/notification_attention_summary.rs
+      description: Reading/acknowledging a live update or crash does not decrement the count, exact-generation suppression affects only that viewer, and source recovery/retraction decrements once with a replacement event carrying a new revision.
+      status: pending
+    - test_name: plugin_crash_loop_notification_is_gated_and_level_triggered
+      file: crates/ah-rest-server/tests/plugin_host_notifications.rs
+      description: A transient daemon/proxy child crash creates no Inbox task; persistent crashes create one correlated System row updated in place, bounded diagnostics contain no sensitive payload, and stable recovery retracts it.
+      status: pending
+    - test_name: attention_summary_wire_contract_carries_revisions_in_camel_case
+      file: crates/ah-rest-server/tests/notification_attention_summary.rs
+      description: Snapshot and SSE replacements expose exactly outstandingCount, byCategory, revision, and computedAt; an older revision cannot replace newer source state and no snake_case or legacy attention aliases appear.
+      status: pending
+
 * References
 
 - [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — the spec these milestones implement
 - [[file:../specs/Communication-Channels.md][Communication-Channels.md]] — the underlying channel trait
 - [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] — PresenceTracker consumer
 - [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]] — MailpitFixture pattern reused by A.5
+- [[file:Extras.milestones.org][Extras.milestones.org]] — EX19/EX20 consume A.8 for Marketplace update conditions and the Updates tab
+- [[file:Plugin-Framework.milestones.org][Plugin-Framework.milestones.org]] — X10 owns the generic PluginHost and injected health-sink contract consumed by A.9
+- [[file:Auto-Daemonization.status.md][Auto-Daemonization.status.md]] — M12j owns Tier-1 attention consumption and the sole-tray runtime migration
