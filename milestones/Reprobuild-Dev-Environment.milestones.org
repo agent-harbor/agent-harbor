@@ -1429,10 +1429,17 @@
           frames, both bumped so an older peer fails the handshake rather
           than reading the flag as the first byte of =stripComponents=.
 
-          What remains for this deliverable is applying it:
-          =test_nonredistributable_agent_is_not_published_to_cache= still
-          has to be written, and the vendor recipes that need the flag still
-          have to declare it.
+          On applying it: the vendor recipes that need the flag DO now declare
+          it — =claude-code=, =copilot= and =amp= each carry
+          =nonRedistributable = true= on every slice, and the OSS npm agents
+          correctly do not. The policy gate is unit-tested too: the license
+          decision =publishToolPrefix= makes is the pure predicate
+          =barredFromCachePublication=, pinned by
+          =tests/unit/t_nonredistributable_publish_gate.nim=. What remains is
+          the realize-side half of =test_nonredistributable_agent_is_not_
+          published_to_cache= — that realizing still works and the local
+          fetch-on-user-behalf path is intact — which needs the realize
+          harness.
     - [X] Retire the agent digest blocks from =toolchain-versions.env= as
           each agent lands — for the six that landed. What remains in that
           file is the agent VERSION LEDGER, not the digests of a
@@ -1457,7 +1464,7 @@
 
     - test_name: test_nonredistributable_agent_is_not_published_to_cache
       description: License policy keeps restricted vendor payloads out of the shared cache while preserving reproducible metadata and local fetch-on-user-behalf.
-      status: pending
+      status: partial — the license-policy gate is now unit-tested. reprobuild's =publishToolPrefix= consulted an inline =plan.declaredNonRedistributable= before the credential test; that decision is extracted into the pure predicate =barredFromCachePublication= and pinned by =tests/unit/t_nonredistributable_publish_gate.nim= (a nonRedistributable plan is barred regardless of any other field; an ordinary plan is not), so the "restricted payload stays out of the cache" property holds without a keypair, endpoint, or network. What remains for this e2e is the realize-side half of the description — that realizing still works and the local fetch-on-user-behalf path is intact — which needs the realize/publish harness.
 
 *** Implementation Details
     - **The inventory had drifted from the catalog it describes**, which is
