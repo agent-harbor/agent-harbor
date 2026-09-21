@@ -1433,12 +1433,24 @@
           reprobuild's build phase is network-denied — but the JS convention's
           =npm ci --prefer-offline= falls back to the registry on a cache miss,
           which that phase forbids. So a from-source =gemini-cli= / =qwen-code=
-          / =opencode= first needs an npm/bun BUILD-CLOSURE resolver — the npm
-          analog of the =cargo-vendor.manifest= tool this campaign built for
-          crates — committing every build dependency by URL + digest so the
-          build resolves offline. That resolver does not exist yet; it is the
-          real first task of the JS from-source tier, ahead of any per-agent
-          recipe, and is itself mechanism work of the scale of the cargo one.
+          / =opencode= first needs an npm/bun BUILD-CLOSURE resolver committing
+          every build dependency by URL + digest so the build resolves offline.
+          Correction to an earlier draft of this note: that resolver is NOT
+          absent — the catalog already ships =tools/npm_closure_manifest.nim=,
+          which reads a =package-lock.json= and emits exactly such a manifest
+          (URL + sha256 per archive); it is what =amp= and =claude-code-acp='s
+          committed RUNTIME closures were generated with. What it does not yet
+          do is the two things a BUILD closure of these agents needs: it walks
+          =dependencies= + =optionalDependencies= but not =devDependencies=
+          (=closureOf= at line 92), so the build tools — esbuild, tsc — are
+          absent; and it resolves a single package, whereas every one of these
+          agents is a WORKSPACE monorepo whose build deps are spread across
+          =packages/*=. So the JS from-source task is to EXTEND that existing
+          resolver to build+workspace closures (not write one from scratch),
+          then the per-agent recipe, then the build. A naive =--include-dev=
+          on just the root was considered and rejected here: it would handle a
+          plain package but not the workspace layout every actual agent has, so
+          it would be a partial building block with no real consumer.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
