@@ -69,7 +69,20 @@ describe('plans of production size', () => {
     expect(ids).toContain('M24');
     expect(ids).toContain('M28');
     expect(plan.milestones.find(m => m.id === 'M28')?.name).toContain('read a real plan file');
-  });
+    // Production-size budget, not vitest's 5 s default. This test parses the
+    // same ~650 KB CAMPAIGN_FILE as 'is the reason large plans work' below, so
+    // it takes that test's 60 s budget rather than the 120 s the whole-directory
+    // and ten-times-oversized tests need. The default was an oversight: this
+    // file guards parser *capacity* ("Maximum call stack size exceeded"), not
+    // latency, and a single parse of this file measures 2.8-4.5 s locally
+    // depending on machine load and 5.1 s on a contended CI runner — i.e. the
+    // 5 s default was being spent, not budgeted. 60 s is ~12x the slowest
+    // figure ever observed, and still tight: parse cost is linear in input
+    // (10x the bytes costs 7.8x the time, flat ns/byte), so 60 s corresponds
+    // to a plan an order of magnitude larger than any in this repository and a
+    // genuine hang or an algorithmic regression still fails here within a
+    // minute instead of stalling the job.
+  }, 60_000);
 
   it('still parses a plan ten times larger than the largest one here', () => {
     // Structural, not a threshold moved once: the next campaign file will be
