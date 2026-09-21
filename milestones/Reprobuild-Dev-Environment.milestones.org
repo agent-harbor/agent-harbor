@@ -1463,7 +1463,17 @@
           the per-agent =packages/source/<agent>/repro.nim= (fetch source, run
           =npm ci= against the build closure, run the project's bundle script,
           expose the bin) and the build itself — still CI-runner-class, but the
-          resolver blocker beneath it is cleared.
+          resolver blocker beneath it is cleared. The resolver was validated on
+          real data beyond its unit tests: run against =gemini-cli= v0.59.0's
+          own =package-lock.json= (lockfileVersion 3, 732 KB), =installClosure=
+          returns a 1356-archive build closure that correctly includes the
+          build tools (=esbuild=, =typescript=, =eslint=, =vite=) and nested
+          installs (=vite/node_modules/esbuild=) — the whole =npm ci= install a
+          from-source build runs against, on a real workspace monorepo. (The
+          heavy step deferred with the recipe is materializing that 1356-entry
+          manifest: the generator downloads and sha256s every archive, ~1.3k
+          npm fetches, which belongs with the recipe that consumes it, not
+          ahead of it.)
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
