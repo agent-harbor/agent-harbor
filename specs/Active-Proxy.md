@@ -1,0 +1,1607 @@
+---
+title: Active Proxy — Deterministic LLM Output Correction
+status: Draft
+last_updated: 2026-08-27
+---
+
+<!-- cspell:words argv callid direnv NDJSON prewarmed QuickJS redirections reparsed reprobuild Reprobuild shellwords unreviewed Wasmtime worldview -->
+
+# Active Proxy — Deterministic LLM Output Correction
+
+## Summary
+
+The Active Proxy is an opt-in extension of Agent Harbor's LLM API proxy. It
+validates selected model output items and can replace a technically invalid item
+with one deterministic, policy-approved correction **before the third-party
+agent receives or executes it**.
+
+The initial target is tool use, not prose. Examples include:
+
+- correcting a tool argument whose only valid representation is determined by
+  the declared JSON Schema;
+- canonicalizing a CLI flag or value against a versioned command grammar;
+- wrapping a command in an already-approved project environment such as
+  `repro exec -- ...` or `direnv exec ...`;
+- formatting file content carried by a file-write tool before the write occurs.
+
+The purpose is to remove low-level repair turns from the agent loop. The agent
+executes the corrected action, records the corrected action in its history, and
+continues as if the provider had emitted that action. Provider-original bytes
+remain available to the trusted audit path; the fiction applies only to the
+agent's model-visible worldview.
+
+This feature builds on the response interception already required by
+[LLM Request Capture](LLM-Request-Capture.md), the response transformation used
+by [Outbound Secret Shielding](Outbound-Secret-Shielding.md), and the
+complete-tool-call gate specified by
+[Proxy-Driven Command Routing](Proxy-Driven-Command-Routing.md). Programmable
+rules use the existing [Extras](Extras.md) installation and enablement model,
+but have a dedicated response-correction protocol rather than extending the
+UI-focused [Plugin Framework](Plugin-Framework.md) wire contract.
+
+## Goals
+
+- Prevent deterministic, technically invalid model output from consuming an
+  additional LLM repair turn.
+- Make the corrected action, its actual execution, the agent-visible transcript,
+  and the next provider request agree exactly.
+- Preserve the longest reusable provider prompt-cache prefix and cache-affinity
+  identity whenever a correction creates a short-lived history fork.
+- Support HTTP JSON, SSE over HTTP/1.1 or HTTP/2, and WebSocket transports without
+  exposing an internally inconsistent stream to the agent.
+- Keep correction rules deterministic, versioned, auditable, bounded, and safe
+  to run on untrusted model output.
+- Qualify support separately for each provider, API surface, model family,
+  third-party client, transport, and continuation mode.
+- Measure whether each correction class saves retries, latency, context, and
+  money after accounting for cache-write and cache-miss penalties.
+
+## Non-goals
+
+- Improving or rewriting ordinary prose, reasoning, plans, or subjective code
+  choices.
+- Guessing missing semantic values, changing the model's intent, or silently
+  choosing among multiple valid repairs.
+- Mutating response objects already stored inside a provider.
+- Treating a successful schema parse as proof that a command is safe to execute.
+- Replacing sandbox, permission, egress, secret-shielding, or command-routing
+  policy.
+- Running arbitrary repository-provided correction code inside the proxy, or
+  treating a subprocess boundary by itself as a security sandbox.
+- Claiming that all providers, models, agents, or continuation APIs share the
+  same caching behavior.
+- Hiding the provider-original output from trusted audit and incident-response
+  systems.
+
+## Terminology
+
+- **Provider-original item:** the logical response item reconstructed from the
+  bytes emitted by the LLM provider.
+- **Agent-delivered item:** the item serialized by the proxy and delivered to the
+  third-party agent. It equals the original unless a rule is applied.
+- **Effective action:** the command, file write, or other operation the agent
+  actually executes.
+- **Correction rule:** a deterministic validator and transformer with a stable
+  identifier, version, eligibility conditions, and output invariants.
+- **Correction point:** the first model-visible token or structured field that
+  differs between provider-original and agent-delivered history.
+- **Worldview convergence:** agreement among the delivered item, effective
+  action, tool result, and the history in the next provider request.
+- **Continuation mode:** how a client supplies prior turns: full-history replay,
+  mixed replay plus a provider response identifier, or provider-stateful opaque
+  continuation.
+- **Provider profile:** the evidence-qualified behavior for one provider/API,
+  model family, client, transport, and continuation-mode tuple.
+- **Mutation target:** a typed field that a plugin may replace, such as a
+  command argument vector or the complete content argument of a file-write
+  tool.
+- **Write set:** the exact mutation targets declared by a rule. The host rejects
+  a proposal that writes outside this set.
+- **Item transaction:** the provider-original item, every private candidate
+  revision, final validation, and the single commit or rollback decision.
+
+## Evidence-backed design assumptions
+
+Provider caching is an observable API behavior, not a portable internal KV-cache
+contract. Active Proxy therefore depends only on reported cache accounting and
+repeatable request behavior.
+
+### OpenAI
+
+OpenAI documents exact matching at eligible prompt breakpoints, reuse of earlier
+breakpoints in an append-only conversation, selection of the longest matching
+prefix, a stable `prompt_cache_key`, and separate `cached_tokens` and
+`cache_write_tokens` accounting. Its guide currently says the latest 50
+breakpoints are considered, while the Responses API reference says 80; no
+implementation may depend on the exact number. The common property is that more
+than one prior breakpoint can be readable.
+
+The OpenAI guide also documents a 0.1-times cached-read rate and a 1.25-times
+cache-write rate for GPT-5.6. The first request on a corrected branch may
+therefore pay to write the changed suffix, while later requests can read the new
+prefix. See the
+[OpenAI prompt-caching guide](https://developers.openai.com/api/docs/guides/prompt-caching)
+and
+[Responses create reference](https://developers.openai.com/api/reference/cli/resources/responses/methods/create).
+
+OpenAI's description of the Codex loop confirms that exact prefix stability is
+important and that Codex prefers appending configuration changes instead of
+editing earlier history. See
+[Unrolling the Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/).
+
+An unreviewed operator run on the live ChatGPT Codex backend reported that an
+original and a one-item-corrected sibling history remained cache-readable under
+one stable cache key. The repository does not retain the complete reproducibility
+artifacts required to call that result `fork_verified`; M13 must reproduce it.
+The public Responses API also requires its own billing experiment.
+
+### Anthropic
+
+Anthropic documents exact cached-prefix matching, a `tools` → `system` →
+`messages` hierarchy, up to four breakpoints, a 20-block lookback per
+breakpoint, and explicit cache read/write usage fields. It also documents a
+1.25-times write and 0.1-times read multiplier for the default five-minute
+cache. See
+[Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+and
+[tool use with prompt caching](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-use-with-prompt-caching).
+
+An unreviewed operator observation on the Claude Code subscription backend
+reported that two client-side full-history children remained cache-readable
+while requests alternated A → B → A, with reads apparently including each
+child's distinct prior cache creation. The repository does not retain the
+reproducibility artifacts needed to verify that result. This surface therefore
+remains `docs_only` pending M13 reproduction; a response-only MITM fork and
+tool-call convergence test are still required before silent correction.
+
+### Google Gemini
+
+Google documents implicit prefix caching for Gemini 2.5 and newer models in
+both stateful (`previous_interaction_id`) and stateless modes, with cache-hit
+tokens reported as `usage.total_cached_tokens`. The Interactions API does not
+support explicit cache objects, while `generateContent` does. This establishes
+measurement fields and two materially different continuation surfaces, but not
+sibling-prefix retention. Both must be tested separately before correction is
+enabled. See
+[Gemini context caching](https://ai.google.dev/gemini-api/docs/caching)
+and
+[Gemini explicit context caching](https://ai.google.dev/gemini-api/docs/generate-content/caching).
+
+The current Gemini CLI access probe stopped before inference because no Google
+authentication mode was configured. That is an access blocker, not a cache
+miss, and provides no sibling-retention evidence.
+
+### xAI
+
+xAI documents automatic exact-prefix caching, sticky per-server routing through
+`x-grok-conv-id` for Chat Completions or `prompt_cache_key` for Responses, and
+cache reads in `cached_tokens`. It explicitly shows that editing an earlier
+assistant message breaks reuse from that edit forward and warns that cache
+entries are best-effort and subject to eviction. See
+[xAI prompt caching](https://docs.x.ai/developers/advanced-api-usage/prompt-caching),
+[cache routing](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits),
+and
+[cache accounting](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/usage-and-pricing).
+
+xAI also supports provider-stateful Responses continuation through
+`previous_response_id`; a downstream rewrite does not change that stored
+provider-original history. The installed Grok Build client stopped before
+inference because it was not signed in, so xAI sibling retention remains
+unmeasured.
+
+### Qualification baseline
+
+| Provider surface                                   | Current evidence                                                      | Active correction status              |
+| -------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------- |
+| OpenAI ChatGPT Codex backend, full-history replay  | Documentation plus unreviewed operator response-fork observation      | Observe only pending M13 reproduction |
+| OpenAI public Responses API                        | Documentation only for billing fields; live fork billing not measured | Observe only                          |
+| Anthropic Claude Code subscription, full history   | Docs plus unreviewed operator sibling-retention observation           | `docs_only`; observe pending M13      |
+| Anthropic public Messages API                      | Documentation only                                                    | `docs_only`; observe only             |
+| Google Gemini Interactions API                     | Documentation only; stateful continuation; auth-blocked live probe    | Observe only                          |
+| Google Gemini `generateContent`                    | Documentation only; auth-blocked live probe                           | Observe only                          |
+| xAI Chat Completions and full-history Responses    | Documentation only; auth-blocked live probe                           | Observe only                          |
+| xAI stateful Responses and Grok Build subscription | Documentation only; provider state or uncaptured client; auth-blocked | Observe only                          |
+
+This table is a dated baseline, not a permanent provider guarantee. Runtime
+support is governed by the exact provider-profile revision shipped with Agent
+Harbor.
+
+## Core invariants
+
+### Worldview convergence
+
+For every applied correction, all of the following MUST describe the same
+logical action:
+
+1. the complete item delivered to the agent;
+2. the entry registered with proxy-driven command routing;
+3. the action the agent actually executes;
+4. the associated tool-result item and its identifiers;
+5. the assistant/tool history in the next provider request.
+
+If the proxy cannot prove convergence, it MUST NOT claim transparent correction.
+It either forwards the original item, blocks the item under an explicitly
+configured enforcement policy, or uses a provider-qualified visible correction
+strategy.
+
+### Provider-original immutability
+
+The original provider item is immutable audit evidence. A correction creates a
+second view; it never overwrites the first view in trusted capture storage.
+Normal AHR exports follow the redaction and plaintext-storage policy in
+[LLM Request Capture](LLM-Request-Capture.md); they need not contain either raw
+view.
+
+### One unambiguous repair
+
+Silent correction is allowed only when the rule proves that exactly one
+policy-approved output satisfies its output invariants. Zero repairs means pass or
+block according to policy. More than one repair means the item is ambiguous and
+MUST NOT be silently changed.
+
+### No authority expansion
+
+A correction MUST NOT broaden filesystem access, network access, credentials,
+privilege, approval scope, destination host, command class, or sandbox policy.
+Repository content cannot enable a correction class that the user, organization,
+or system policy has not already authorized.
+
+### Identifier preservation
+
+Provider response IDs, output-item IDs, tool-use IDs, `call_id` values, ordering,
+status, and unrelated content MUST be preserved unless a provider profile
+explicitly requires a derived identifier. Initial implementations MUST NOT
+derive or replace provider identifiers.
+
+### Determinism and idempotence
+
+For fixed rule inputs and a fixed rule version:
+
+```text
+correct(input) = output
+correct(input) = correct(input)
+correct(output) = output
+```
+
+Rules MUST NOT depend on wall-clock time, network lookup, ambient locale,
+unpinned formatter versions, random values, or mutable global state.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    provider_response["Provider response bytes"] --> protocol_decoder["Provider protocol decoder"]
+    protocol_decoder --> logical_item_buffer["Complete logical item buffer"]
+    logical_item_buffer --> correction_engine["Correction engine"]
+    correction_engine --> rewrite_ledger["Original/corrected rewrite ledger"]
+    correction_engine --> routing_gate["Corrected command-routing gate"]
+    routing_gate --> protocol_encoder["Provider-compatible stream encoder"]
+    protocol_encoder --> secret_rehydration["Trusted-session secret rehydration"]
+    secret_rehydration --> third_party_agent["Third-party agent"]
+    third_party_agent --> outbound_shielding["Outbound secret shielding"]
+    outbound_shielding --> convergence_check["History convergence check"]
+    convergence_check --> provider_request["Next provider request"]
+```
+
+### Provider protocol decoder
+
+The decoder turns transport frames into provider-neutral logical items while
+retaining enough information for lossless pass-through. It owns:
+
+- content encoding and decompression limits;
+- JSON, SSE, HTTP/2 stream, and WebSocket frame parsing;
+- response and item lifecycle state;
+- delta assembly;
+- provider-specific usage extraction;
+- exact byte offsets or frame IDs needed for audit correlation.
+
+Unknown event types MUST be preserved and passed through. A decoder may classify
+an unknown event as non-transformable, but it MUST NOT discard it.
+
+### Complete logical item buffer
+
+An eligible tool item MUST be fully buffered before any byte belonging to that
+item is released downstream. A model may repeat arguments in delta, done,
+output-item, and response-completed events. Rewriting only one representation
+would create a stream the real provider never could have emitted.
+
+The buffer is item-scoped, not response-scoped. Unrelated text and already
+completed items may continue to stream when the provider protocol permits it.
+Parallel tool calls have independent buffers keyed by provider item ID and
+`call_id`.
+
+Limits are mandatory:
+
+- maximum logical-item bytes;
+- maximum number of simultaneously open items;
+- maximum buffering duration;
+- maximum JSON nesting and token count;
+- maximum correction CPU time and memory.
+
+Exceeding a limit produces a typed decision and follows the configured failure
+policy. It never truncates and then corrects an item.
+
+### Correction engine
+
+The engine evaluates the complete provider-neutral item against enabled rules.
+It returns one of:
+
+- `unchanged` — valid or outside rule scope;
+- `would_correct` — observe mode proposal;
+- `corrected` — one or more ordered `silent_safe` corrections applied;
+- `ambiguous` — multiple valid repairs or unresolved semantics;
+- `invalid_unrepairable` — rule scope matched but no valid repair exists;
+- `engine_error` — parser, resource, or internal failure.
+
+### Programmable correction interface
+
+The stable extension boundary is a complete provider-neutral logical item, not
+provider wire bytes or token deltas. The core exposes one internal asynchronous
+`CorrectionPlugin` interface to built-in and external adapters. A mutating
+plugin receives the immutable provider-original item, the current private
+candidate revision, prior-stage provenance, and explicitly granted context. It
+returns a typed decision; only the core may apply that decision, authorize the
+result, update the ledger, register the effective action, and encode
+provider-shaped bytes.
+
+The external v1 ABI is a dedicated Active Proxy protocol. It reuses the Extras
+marketplace, signed/content-addressed packages, configuration-backed enablement,
+per-part capability grants, per-plugin update policies, pending-update Inbox
+reconciliation, and version-negotiation discipline. It does **not** add
+response mutation to the frozen, trusted-ish, UI-oriented Plugin Protocol. An
+Extra may declare one or more `[[active_proxy_plugins]]` parts, each referencing
+a package-relative Active Proxy plugin manifest. Such a part always derives
+`affects_sessions = true` and is separately visible in the install grant.
+Installing or enabling the Extra does not enable correction: the session must
+also opt into an Active Proxy mode and explicitly select that plugin and its
+rule IDs.
+
+Active Proxy plugins use the same `ah extras` CLI, REST service, Marketplace
+catalog, signature and content-address verification, enablement resolution,
+options, entitlement, revocation, update, removal, and remediation flows as
+every other Extra part. There is no Active-Proxy-only installer or plugin store.
+Installation validates every part before publishing any of them to a runtime;
+an unsupported plugin-part type or invalid Active Proxy manifest rejects the
+whole install instead of being ignored or partially installed. Installation
+does not execute plugin code or run author-supplied install scripts.
+
+The Extra manifest is the type-routing envelope:
+
+```toml
+name = "environment-corrections"
+version = "1.0.0"
+description = "Correct environment-sensitive tool calls."
+
+[[active_proxy_plugins]]
+id = "direnv-enforcer"
+manifest = "active-proxy/direnv/active-proxy-plugin.toml"
+```
+
+The referenced, deny-unknown-fields part manifest declares the dedicated
+protocol range, package-relative platform entrypoints and their digests,
+minimum host version, supported item kinds, roles, rule IDs and revisions,
+static applicability filters, read/write sets, brokered capability requests,
+determinism/idempotence claims, concurrency contract, requested resource
+ceilings, and supported platforms. The Marketplace and `ah extras info` render
+these as code-execution and response-mutation grants before installation.
+Executable paths, arguments, digests, and maximum capabilities are frozen from
+the verified package and trusted policy; Extra options may select only fields
+the part manifest explicitly marks configurable.
+
+An Active Proxy part is always **capability-bearing** and session-affecting. The
+legacy Extras/API `privileged` summary therefore reports `true`, but that value
+is only an install-time warning and lower-trust enablement clamp; it grants no
+authority. The installer records explicit scopes for provider-item inspection,
+declared response fields, mutation targets, brokered facilities, and process
+execution. The plugin receives only their effective intersection under the
+shared [Extras capability model](Extras.md#capability-bearing-parts-and-grants).
+An explicit `affects_sessions = false` declaration on an Extra containing one
+is invalid, not an override. A single Extra may contain UI, agent-native, and
+Active Proxy parts; the one enablement record applies to the package, while each
+part is routed to its type-specific runtime and grant boundary.
+
+Active Proxy plugins use the same three per-plugin update policies as every
+other Extra plugin. Their signed requested envelope includes item kinds,
+provider-content read scopes, mutation targets/write sets, brokered executables,
+plaintext access, and ambient process facilities, so a change to any of these is
+a capability change for `auto-update-only-with-the-same-capabilities`. Under
+`auto-update-always`, new requests are still bounded by trusted Active Proxy
+policy and host confinement support. A blocked candidate becomes the shared
+level-triggered `ExtraUpdateAvailable` condition; Active Proxy adds no private
+updater or notification path. Exact-candidate suppression never changes the
+installed session plan, and a newer candidate surfaces again.
+
+Repository configuration may select a preinstalled plugin ID or provide
+non-security options. It cannot introduce an executable path, expand plugin
+capabilities, grant plaintext access, change `off` to a mutating mode, or weaken
+failure policy. Executable identity, package digest, protocol range, and maximum
+capabilities come from built-in, owner-local, or administrator-trusted
+configuration and are shown by `ah config --explain-security`.
+
+#### Management plane and response data plane
+
+Agent Harbor uses one plugin management plane and one reusable hosting library,
+but not one shared execution pipe. `ah-plugin-host` is a Rust library crate,
+not a separately deployed process: the unified daemon and every LLM proxy
+embed independent `PluginHost` instances with type-specific runtime adapters.
+Active Proxy item evaluation MUST NOT be multiplexed through the daemon's host,
+through the UI Plugin Protocol, or through a global manager request queue.
+
+The Extras/plugin manager owns catalog discovery, type-aware manifest
+validation, install/enable/update/remove/revoke state, grants, compatibility,
+effective-set resolution, and production of an immutable session launch plan.
+The launch plan names exact package and executable digests, protocol range,
+ordered rules, capabilities, resource ceilings, restart policy, and the session
+identity. The foreground proxy's `PluginHost<ActiveProxyRuntime>` consumes that
+plan, starts the session-scoped subprocesses, and reports health and audit state
+through an injected health sink. The crate itself does not depend on the daemon,
+REST service, Inbox, or notification database.
+
+After startup, the foreground proxy communicates over one direct bounded
+channel per Active Proxy plugin process. Item bytes and plugin decisions do not
+traverse the central plugin manager or daemon-owned host. Consequently a
+manager reload, a noisy UI plugin, or traffic for another Active Proxy plugin
+cannot occupy the response channel. The session plan and plugin versions are
+frozen for the session; install/update reloads affect new sessions, while an
+emergency revocation or kill switch cancels the affected lease and atomically
+demotes or blocks it according to trusted policy. A version is never hot-swapped
+in the middle of an item transaction.
+
+#### V1 subprocess model
+
+The proxy embeds one in-process `ah_plugin_host::PluginHost` and external
+plugins run as its long-lived supervised children, one OS process per enabled
+plugin per agent session. `PluginHost` is an abstraction and supervisor, not an
+additional service process. The current `raw-tls-mitm-launch` production path
+starts one foreground proxy for an agent session and stops it when the child
+agent exits, so the host and its plugin children are session-scoped today. A
+pooled or shared proxy is a separate future topology decision. Even then, a
+plugin process may be shared only after proving tenant, session, failure, and
+secret isolation; V1 deliberately chooses the simpler boundary.
+
+The host starts and handshakes enabled processes while the session is being
+prepared. Process startup is therefore not on the first eligible response's
+critical path. A warm process handles multiple items until session end, idle
+expiry, crash-budget exhaustion, or configuration revision. The response path
+performs one RPC per completed mutable item per ordered plugin stage; it MUST NOT
+perform RPC for each SSE event, WebSocket frame, or argument delta. Unrelated
+text remains streamable while a tool item is buffered.
+
+Each plugin has independent stdin, stdout, stderr, request correlation, queue,
+deadline, restart budget, circuit breaker, and process resource limits. The
+foreground proxy first applies signed static applicability filters, so it does
+not enqueue an item to a plugin that cannot own any target on that item. A full
+or flooded channel trips only that plugin's limit; it cannot backpressure a
+different plugin's channel or a different session.
+
+The host restarts a crashed child with bounded exponential backoff and jitter.
+A transient crash is recorded in the audit/metrics stream but does not create a
+user task by itself. When failures exceed the configured threshold within the
+crash window, or the restart budget is exhausted, the host opens only that
+plugin's circuit and emits a typed persistent crash-loop transition through its
+health sink. Recovery requires a configured stable-running interval; merely
+spawning a replacement child does not clear the condition.
+
+The proxy submits this transition to Notification Routing A.9's typed
+PluginHost health source. A.9 alone maps it to the level-triggered
+`PluginCrashLoop` item using a stable correlation key over owner role, proxy
+instance/session scope, installed plugin identity, and part ID. The generation
+identifies the installed version and executable digest plus the crash episode
+and restart-policy revision. Repeated failures update one Inbox row in place;
+stable recovery, disablement, removal, successful update, revocation, or
+intentional proxy/session teardown clears it. The item is attention-required
+and offers bounded-log inspection, restart,
+disable, and update actions when authorized, but never embeds provider content,
+prompts, tool arguments, secrets, or unbounded stderr. A faulty child cannot
+delay another child's I/O or notification delivery.
+
+Composition still has an unavoidable semantic cost: ordered mutator B cannot
+evaluate the candidate until mutator A has produced it. A slow required mutator
+therefore delays that item up to its individual stage deadline. This is bounded,
+accounted separately per stage, and contained by an overall item deadline. On a
+deadline breach the transaction follows atomic rollback/block policy and opens
+the offending plugin's circuit breaker, preventing repeated timeout payment.
+Unrelated item/plugin pairs, original/final observers, and final validators run
+concurrently when their declared dependencies permit. No implementation may
+claim to remove latency by releasing an intermediate candidate or bypassing a
+required mutator silently.
+
+The wire protocol is JSON-RPC 2.0-style request/response messaging over stdin
+and stdout, framed as one compact JSON object per line. JSON-RPC itself is
+[transport agnostic](https://www.jsonrpc.org/specification); NDJSON matches the
+existing browser-backend and plugin-child transports in this repository. Stdout
+is protocol-only, stderr is bounded diagnostic output, and every direction has
+maximum line, nesting, queue, and in-flight-request limits. V1 methods are:
+
+- `initialize` — negotiate protocol version, plugin identity, correction
+  capabilities, item kinds, rule revisions, determinism declaration, and
+  resource limits;
+- `item/evaluate` — evaluate one immutable original/current-candidate pair at a
+  named pipeline stage and return a typed decision and optional replacement
+  fields;
+- `item/cancel` — best-effort cancellation notification for a disconnected or
+  cancelled provider response;
+- `shutdown` — bounded graceful teardown before forced process-tree cleanup.
+
+Every `item/evaluate` request carries the original digest, current candidate
+revision and digest, pipeline revision, stage ordinal, and already-applied rule
+revisions. The result is one of `unchanged`, `proposal`, `block`, `ambiguous`,
+`invalid_unrepairable`, or `plugin_error`. A proposal contains typed replacement
+fields for the item kind, not arbitrary provider-native events or a general JSON
+Patch. The host rejects a stale digest, undeclared rule, write outside the
+manifest write set, forbidden field change, identifier mutation, invalid
+output, authority expansion, or oversized result. No plugin-provided bytes are
+released until the whole item transaction commits.
+
+#### Capability and failure boundary
+
+A process boundary contains crashes but does not make code trustworthy. Every
+plugin process runs through Agent Harbor's sandbox with a constructed
+environment, no inherited provider credentials, and no filesystem, network,
+or child-process access by default. The host supplies no clock or randomness.
+Because not every supported OS can hermetically deny native clock/random
+syscalls, an arbitrary native plugin is not automatically eligible for
+`silent_safe`: it also needs a trusted signer or owner registration and
+determinism conformance evidence. A rule may receive only the shielded logical
+item, the relevant declared tool schema, provider/client profile identifiers,
+and host-computed project evidence. Raw authorization headers, hidden reasoning,
+unrelated conversation content, and the placeholder-to-secret map are never
+plugin inputs.
+
+Additional facilities require an install-time and session-time capability grant,
+for example read-only access to one pinned grammar catalog or execution of one
+digest-pinned formatter. The host owns those facilities and can broker them
+instead of widening ambient process access. Repository content cannot grant a
+capability.
+
+Plugin timeout, crash, malformed output, protocol mismatch, or restart-budget
+exhaustion becomes `engine_error` and follows the selected rule's failure
+policy. The default `correct` policy rolls back the entire item transaction and
+forwards the immutable provider-original item; it never commits earlier stages
+from a failed chain. A strict `block` policy is valid only for an explicitly
+enumerated enforcement scope. The host never switches from a failed plugin to
+an unversioned fallback implementation inside the same correction decision.
+
+#### Scripting and portable runtimes
+
+No general scripting engine is embedded in the proxy for v1. The subprocess ABI
+already permits Python, JavaScript, Lua, Rust, or any other language, and avoids
+making a language runtime part of the proxy's memory-safety boundary. Friendly
+authoring runtimes may later be ordinary adapters to the same protocol:
+
+| Runtime                | Strength for this use                                                                                                                                                  | Reason not to make it the v1 host ABI                                                                                                                                                                                                      |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Python                 | Familiar to automation authors, broad parsing/formatting ecosystem, and officially supported as an [embedded extension language](https://docs.python.org/3/extending/) | Interpreter distribution, dependency isolation, startup, memory, and native-extension authority must be solved; the subprocess ABI already supports Python without committing the proxy to CPython                                         |
+| JavaScript             | Familiar to agent-tool and Web developers; Node-compatible subprocesses are immediately usable and [QuickJS](https://bellard.org/quickjs/) is a small embedded option  | Node-class runtimes have material startup/memory costs, while a smaller engine creates a separate compatibility, module, and sandbox surface                                                                                               |
+| Lua                    | Intentionally [lightweight and embeddable](https://www.lua.org/manual/5.4/), with a small host API                                                                     | Library availability, packaging, typing/tooling, and removal of unsafe standard libraries need a product-quality bridge                                                                                                                    |
+| WebAssembly components | Language-neutral typed interfaces, compiled-artifact reuse, and host-controlled capabilities                                                                           | The component model is enabled in Wasmtime but is [not yet a phase-4 standard](https://docs.wasmtime.dev/stability-wasm-proposals.html); component toolchains and WASI capability design add complexity before the item contract is proven |
+
+No one of these runtimes is selected by this specification. The direnv and
+formatter pilots first run through the any-language subprocess ABI. Cold/warm
+latency, memory per session, process count, packaging friction, sandbox gaps,
+and author experience determine whether a Python, JavaScript, Lua, or Wasm
+adapter campaign is justified. Any adapter implements the same canonical
+item/decision contract and cannot introduce a second correction API.
+
+The accepted M0 decision, alternatives, threat boundary, and reopening criteria
+are recorded in
+[Active Proxy Subprocess ABI ADR](Active-Proxy-Subprocess-ADR.md). Its
+machine-checkable counterpart and platform-tagged measurement harness live in
+`crates/ah-active-proxy-bench`. That crate is measurement infrastructure, not a
+preview of the M2 logical-item model, M4 protocol, or X10 PluginHost supervisor.
+
+#### M0 cost budgets
+
+The off path is the pre-feature response path: it starts no correction process,
+builds no logical-item buffer, and performs no transform-specific allocation.
+Later implementation milestones must demonstrate that invariant directly; a
+microbenchmark cannot substitute for the byte/path comparison.
+
+Cold process spawn and handshake are measured and reported separately because
+they occur during session preparation, outside the response critical path. For
+one prewarmed no-op plugin and one completed 64-KiB item, the release budget is
+at most **5 ms p95 and 20 ms p99** on the supported reference platform set:
+Linux x86-64, macOS arm64, and Windows x86-64. A report is meaningful only when
+it records the platform identity, percentile distribution, repetition count,
+payload size, chain depth or concurrency where applicable, and a semantic
+outcome for timeout, cancellation, and crash/restart. Network latency is not
+included and must not be used to excuse a missed local IPC budget.
+
+The cost harness measures cold spawn plus handshake; warm no-op RPC and JSON
+encode/decode at 1, 4, 16, 64, and 1024 KiB; ordered plugin chains; concurrent
+sessions; timeout enforcement; cancellation; and crash/restart. A developer
+baseline can be produced after building both package binaries:
+
+```text
+active-proxy-cost-bench --output <new-evidence-file.json>
+```
+
+The output path is create-only so a later run cannot silently replace retained
+evidence. Exploratory reports under `target/active-proxy-bench/` are disposable
+developer artifacts and MUST NOT be cited as milestone-completion evidence.
+Completion evidence is generated directly into the create-only canonical path
+`specs/evidence/active-proxy/<milestone>/`, committed with the implementation it
+measures, and cited with its SHA-256 digest, plan, lifecycle deadlines, platform
+identity, and relevant distribution. A refresh creates a new file; it never
+overwrites or silently reclassifies an older measurement.
+
+The current M0 developer baseline is the checked-in
+[final-review native Windows x86-64 report](evidence/active-proxy/m0/windows-x86_64-native-2026-08-27-final-review.json),
+SHA-256
+`919278e6c01e9cf67d23ed787bb1db6c1855fbfff796fe0d9939cac2162304fa`.
+Its create-only baseline plan records 20 samples per normal dimension, exact
+1/4/16/64/1024-KiB payloads, chain depths 1/2/4/8, concurrency 1/4/16, and
+independent 10,000-ms fixture RPC and process deadlines. The 64-KiB warm no-op
+distribution is 1.034 ms p50, 1.090 ms p95, and 1.108 ms p99 after rounding to
+three decimals. This is reproducible developer evidence for the M0 cost model,
+not cross-platform release qualification.
+
+M0 pins the budget, report schema, retention rule, and one post-fix developer
+baseline. M14 owns statistically bounded cross-platform release qualification
+against the production PluginHost path. Historical pre-fix measurements remain
+useful diagnostic evidence but cannot be substituted for either the current M0
+baseline or M14's production-path matrix.
+
+Each implementation milestone is also mutation-tested during independent
+review. The mutation scope includes every executable and library path changed
+by that milestone. Surviving, timed-out, nonviable, and excluded mutants are
+reviewed individually; acceptance requires every viable in-scope semantic
+mutant to be detected by a non-ignored automated regression. The run retains a
+unique complete-output log and the milestone notes record exact scope and
+outcome counts. Ordinary green tests alone are not completion evidence.
+
+### Provider protocol encoder
+
+The encoder emits a coherent provider-shaped downstream sequence. It MUST:
+
+- regenerate every repeated representation of changed arguments;
+- preserve provider event ordering and terminal events;
+- preserve IDs, `call_id`, item type, and status;
+- preserve unrelated fields byte-for-byte when feasible and semantically when
+  byte preservation is impossible;
+- leave provider-reported usage authoritative and unmodified;
+- never claim that corrected downstream text changed provider billing.
+
+For an unchanged item, a byte-for-byte fast path is preferred.
+
+### Request convergence checker
+
+After outbound secret shielding, the checker compares the next model-visible
+history with the corrected, shielded ledger entry. Comparison is semantic and
+provider-aware, with canonicalization limited to serialization differences that
+the provider profile proves irrelevant.
+
+A missing corrected item, an original item replayed in its place, a mismatched
+tool result, or a changed `call_id` produces an `ActiveProxyConvergenceFailed`
+event. The profile is demoted to observe-only for that session before any further
+silent corrections.
+
+## Correction-rule contract
+
+Each rule has a signed or built-in manifest containing at least:
+
+```text
+rule_id
+rule_version
+role
+input_item_types
+provider_constraints
+client_constraints
+matcher
+validator
+transformer
+output_validator
+read_set
+write_set
+composes_after
+risk_class
+resource_limits
+required_project_evidence
+required_executables_and_versions
+fallback_policy
+```
+
+The manifest and all grammar/formatter inputs are hashed into a
+`correction_revision`. The revision is recorded with every decision.
+
+### Rule composition
+
+Composition is an item-scoped transaction with four roles:
+
+1. `observe_original` plugins may inspect the immutable provider-original item
+   in parallel. They may report findings or `would_correct`, but cannot mutate,
+   approve, deny, or sit on the commit critical path. A result that misses its
+   advisory deadline is discarded or recorded late without delaying release.
+2. `mutate` plugins run as a strictly sequential, feed-forward pipeline. Each
+   receives both the immutable original and the current private candidate. It
+   returns `unchanged`, one typed proposal, `block`, or a typed failure.
+3. `validate_final` plugins inspect the fully composed candidate, may run in
+   parallel, and return only `allow`, `block`, or a typed failure. Any valid
+   block wins; validators cannot repair the candidate they reject.
+4. `observe_final` plugins receive the committed original/corrected digests and
+   provenance asynchronously. They cannot change the decision.
+
+Only mutators are ordered. The effective configuration MUST name every mutator
+in one total pipeline order; package discovery, process start, response arrival,
+hash-map iteration, and plugin ID are never mutation-order tie-breakers. Managed
+policy may require a mutator and constrain its position. A lower-authority layer
+cannot move another mutator across that boundary or remove its validation.
+
+Every rule declares typed read and write sets. A proposal outside its write set
+is invalid. Two rules whose write sets overlap are rejected at configuration
+compile time unless both manifests name the pairwise relationship, the later
+rule declares `composes_after` the earlier rule, and their package includes
+compatibility fixtures for that order. Disjoint mutators still run in the total
+order in v1; parallel proposal/merge is a possible optimization only after an
+equivalent-result proof. Two formatters claiming the same content target are
+therefore a configuration conflict by default, even if they often produce the
+same bytes.
+
+The host applies each valid proposal to a new private candidate revision,
+revalidates the changed fields, and passes that revision to the next mutator. It
+does not rerun an earlier plugin, seek a fixed point, or recursively trigger the
+pipeline on plugin output. Each mutator runs at most once per item and must be
+independently deterministic and idempotent. A long-lived process may cache
+immutable catalogs, but a correction decision cannot depend on the order in
+which other items were evaluated.
+
+The transaction commits once, after all mutators, participating output
+validators, provider schema checks, and host authority checks accept the same
+candidate. A timeout, crash, stale precondition, invalid proposal, validator
+failure, cancellation, or policy rejection follows the transaction failure
+policy: `passthrough` rolls back every private candidate and releases the
+provider-original item, while `block` releases no partial item. An explicit
+validator block is terminal. Audit records retain every stage and digest even
+when the transaction rolls back.
+
+Parallel tool items use independent transactions. No plugin may mutate another
+open item, and commit order cannot change either result.
+
+### Lessons from agent-native hooks
+
+Current agent hook systems validate the subprocess shape, but they also show why
+Active Proxy needs a stricter composition contract:
+
+| Agent hook system                                                                                 | Documented behavior                                                                                                                                                       | Active Proxy lesson                                                                                                                                           |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Codex hooks](https://learn.chatgpt.com/docs/hooks)                                               | Matching command hooks for an event launch concurrently; `PreToolUse` can replace supported tool input, but hosted and specialized paths are not all covered              | Parallelism is suitable for immutable observers, not feed-forward mutators; native hooks are a guardrail rather than the correction enforcement boundary      |
+| [Claude Code hooks](https://code.claude.com/docs/en/hooks)                                        | All matching hooks run in parallel; `PreToolUse` replaces the whole input and defines `deny > defer > ask > allow`; `CwdChanged` can maintain a session environment       | Decision precedence and mutation order are separate algebras; lifecycle hooks may complement environment setup without becoming a second command rewriter     |
+| [Gemini CLI hooks](https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/reference.md) | Hook groups choose sequential or parallel execution; `BeforeTool` merges argument overrides; `BeforeToolSelection` explicitly unions allowlists and makes `NONE` dominant | Every field that accepts multiple contributions needs an explicit merge rule; merely running hooks sequentially does not specify feed-forward input semantics |
+| [Cursor hooks](https://prod.cursor.com/docs/hooks)                                                | All matching configuration sources run; conflicting responses merge by Enterprise, Team, Project, then User priority; `preToolUse` may replace input                      | Configuration authority is useful for policy floors, but source priority must not silently choose between semantic rewrites of the same target                |
+
+The external Active Proxy protocol intentionally resembles the JSON-over-stdio
+hook pattern, but an agent-native hook fires after the provider response has
+already crossed the proxy boundary. It cannot by itself prove that the
+agent-visible response, actual action, and next provider request share one
+worldview.
+
+For each qualified client profile, the proxy records which native hook surfaces
+are present and chooses one owner for each mutation target. When Active Proxy
+owns a command or file-content target, an equivalent native mutating hook MUST
+be disabled, placed in audit-only mode, or proven absent. If the client can
+silently apply a later rewrite and the proxy cannot observe the effective tool
+input, that profile remains observe-only. The action gate compares the effective
+input and result with the committed ledger and demotes correction on any
+mismatch.
+
+Native hooks remain useful for observation, approval, lifecycle setup, and
+explicit post-execution cleanup. A native `CwdChanged` hook may maintain a
+Claude Code session environment instead of the direnv command wrapper for that
+profile, but both mechanisms cannot own the same command. Likewise, a native
+post-write formatter is a recorded side effect, not evidence that the provider
+originally emitted the formatted bytes.
+
+### Risk classes
+
+| Risk class          | Meaning                                                         | Permitted mode                                      |
+| ------------------- | --------------------------------------------------------------- | --------------------------------------------------- |
+| `observe_only`      | Useful detector without a proof of unique semantic preservation | Observe only                                        |
+| `silent_safe`       | Unique, deterministic, authority-preserving correction          | Correct or enforce                                  |
+| `approval_required` | Deterministic but intentionally changes project behavior        | Never silent; requires an existing approval channel |
+| `forbidden`         | Broadens authority or cannot preserve meaning                   | Reject rule at load time                            |
+
+No probabilistic classifier, including another LLM, can promote a proposal to
+`silent_safe`. A classifier may route an item to visible review.
+
+## Initial correction families
+
+### Structured tool-argument correction (follow-on)
+
+The engine validates completed arguments against the exact tool schema captured
+for that request. JSON Schema defines validity; it does not authorize coercion.
+Any conversion therefore also requires a trusted rule manifest that names the
+exact tool, field path, source representation, and target representation.
+Initial silent-safe operations are intentionally narrow:
+
+- canonical JSON serialization;
+- a string-to-number or string-to-boolean conversion only when an exact-field
+  rule authorizes it, the schema allows exactly one target type, and the lexical
+  form has one canonical interpretation;
+- removal of a duplicate object key only when all duplicate values are
+  semantically identical;
+- canonical enum spelling only when the tool-specific rule authorizes that
+  normalization and it maps to exactly one enum member.
+
+The engine MUST NOT invent missing required values, drop unknown keys unless the
+tool contract explicitly defines them as ignorable, reorder positional
+arguments, or choose among union branches using a heuristic.
+
+Provider-native strict structured output remains preferable. Active correction
+is a compatibility layer for client/provider combinations where invalid output
+still reaches the agent.
+
+### CLI grammar correction (follow-on)
+
+CLI correction consumes a versioned grammar for the exact executable version.
+The grammar source may be built into Agent Harbor or supplied by an approved,
+content-addressed catalog. The
+[Reprobuild project](https://github.com/metacraft-labs/reprobuild) is a candidate
+source because its typed tool definitions are intended to make misspelled
+options and type mismatches fail at compile time.
+
+The correction path is:
+
+1. parse the tool's structured command field into a shell AST or an argument
+   vector, according to the agent tool contract;
+2. identify the executable without executing shell expansion;
+3. select the grammar by executable identity and verified version;
+4. parse CLI arguments and produce zero, one, or many repairs;
+5. accept only one repair that preserves command target, operand values,
+   redirection structure, pipeline structure, working directory, and environment;
+6. render using the same shell/argv contract and parse it again;
+7. require AST equivalence except for the explicitly corrected grammar node.
+
+String concatenation is not an acceptable command transformer. Shells, quoting,
+Windows command-line parsing, PowerShell, and direct argv tools require distinct
+parsers and renderers.
+
+An edit-distance or nearest-name suggestion is not `silent_safe`, even when it
+has one closest result. Silent correction requires an explicit, versioned alias,
+deprecated-spelling, or canonicalization mapping in the trusted grammar. A
+grammar may still report other suggestions in observe mode.
+
+### Pilot 1: direnv command enforcement
+
+The first correcting plugin enforces an explicitly approved direnv environment
+for eligible command tool calls. It is a separate rule from CLI typo correction
+and may apply only when all of the following hold:
+
+- trusted policy enables the plugin and selects `direnv` for this project;
+- the host determines one project root from the workspace and working directory;
+- the `.envrc` has already passed direnv's independent allow mechanism;
+- the `direnv` executable version and digest are verified;
+- the original command is not already inside the environment;
+- the transformation preserves argv boundaries, working directory, signals,
+  exit status, and standard streams;
+- the environment delta is exactly the already allowed, digest-bound direnv
+  configuration and cannot weaken sandbox, egress, or approval policy.
+
+The documented form is
+[`direnv exec DIR COMMAND [...ARGS]`](https://direnv.net/man/direnv.1.html).
+The plugin transforms a host-provided typed command, not a raw string. The
+initial silent-safe scope is either direct argv execution or a shell AST that
+contains exactly one simple command and no pipelines, redirections,
+substitutions, shell functions, compound statements, or leading environment
+assignments. The output is reparsed and must equal the original command AST
+after removal of the one expected wrapper node. Compound shell programs remain
+unchanged; blindly prepending text is forbidden.
+
+The host, rather than the plugin, supplies project-root, direnv-authorization,
+executable, version, and already-active evidence. A repository's mere presence
+of `.envrc` is applicability evidence, not authority to enable the rule or allow
+that file. An already wrapped command is unchanged. A different wrapper,
+ambiguous project root, denied or changed `.envrc`, or incompatible native
+environment hook makes the item ineligible or explicitly blocked according to
+policy.
+
+`repro exec -- [cmd]` is a follow-on environment adapter behind the same typed
+target and ownership rules; it is not part of the first pilot.
+
+### Pilot 2: pre-write code formatting
+
+The second correcting plugin formats code only when the complete file bytes are
+a typed argument of a recognized whole-file write tool and the transformation
+occurs before that tool is released. The first pilot excludes patches, partial
+writes, binary content, generated content embedded in shell commands, and files
+whose language or formatter selection is ambiguous. The formatter executable,
+version, configuration, and input mode must be pinned, deterministic, bounded,
+and selected by trusted policy plus host-computed path evidence. The corrected
+content delivered to the agent must be exactly the content written to disk.
+
+The formatter plugin owns only the content field. It cannot change the path,
+write mode, permissions, encoding declaration, tool identifiers, or unrelated
+arguments. One formatter has an exclusive lease on a content target by default.
+An explicit formatter chain needs pairwise order declarations, compatibility
+fixtures, and idempotence of the entire chain; install or discovery order is not
+sufficient.
+
+Running a formatter or linter after an opaque shell command has already written
+a file is not transparent response correction. That is an execution
+intervention and requires its own recorded tool/action boundary. Active Proxy
+may coordinate with such a subsystem, but MUST NOT pretend the model emitted
+bytes it never delivered to the agent's write tool.
+
+## Continuation modes
+
+### Full-history replay
+
+This is the preferred mode. The client sends prior assistant and tool items in
+the next request. The convergence checker verifies that the agent replayed the
+corrected item. The provider then sees the corrected branch and can cache it
+under its normal prefix rules.
+
+### Mixed full history and response identifiers
+
+Some clients send full model-visible history while also using a short-lived
+provider response identifier for bootstrap or reasoning state. A profile may
+support this only after capture proves which source is authoritative for each
+item and a correction experiment proves that the provider receives the changed
+history.
+
+### Provider-stateful opaque continuation
+
+If a client sends only `previous_response_id`, `previous_interaction_id`, a
+conversation handle, or another opaque reference plus new input, the provider
+can reconstruct the provider-original response. Rewriting downstream bytes does
+not mutate that stored object.
+
+Transparent correction is disabled by default for this mode. A provider adapter
+may later qualify exactly one of these visible strategies:
+
+- append a compact correction item to the new input;
+- reconstruct a complete stateless history, including required reasoning or
+  encrypted items;
+- retain provider-original history and append an effective-action record that
+  explains what actually ran.
+
+Each strategy changes the model-visible conversation and must be tested for
+cache, semantics, billing, and identifier correctness. Generic stateless
+reconstruction is forbidden.
+
+## Prompt-cache preservation and economics
+
+### Cache-affecting fields
+
+The request path MUST preserve, unless a correction strategy explicitly requires
+otherwise:
+
+- provider cache-affinity keys;
+- model and reasoning settings;
+- tools, tool ordering, and tool schemas;
+- structured-output schemas;
+- cache-control options and breakpoints;
+- stable instruction and environment ordering;
+- organization, project, workspace, or location routing dimensions exposed by
+  the provider.
+
+A time-travel branch or side conversation may have a new Agent Harbor branch ID
+without receiving a new provider cache key. Cache-key lineage is a provider
+adapter decision backed by rate-limit and isolation evidence, not a consequence
+of the application branch ID.
+
+Cache-affinity keys MUST NOT alone identify a logical thread or branch in the
+rewrite ledger, live tool catalogs, or convergence checks. Preserve those keys
+while binding branch-local state to qualified client/transport identity within
+the authenticated owner's scope. When that identity is ambiguous, remain
+observe-only rather than guessing a branch. Interleaved branches sharing a cache
+key MUST NOT consume one another's rewrites or results, or demote one another
+for a branch-local convergence failure. Inherited prefixes remain immutable and
+retain their originating identity. A mocked-provider routing trace establishes
+none of the provider's KV-cache retention, storage, or hit behavior.
+
+### Localized fork cost
+
+Let:
+
+- `D` be tokens from the first correction point to the old longest reusable
+  breakpoint;
+- `R` be the provider's cached-read price multiplier;
+- `W` be the provider's cache-write price multiplier.
+
+If the unchanged branch would have read those tokens and the first corrected
+request writes them, the maximum incremental input cost is approximately:
+
+```text
+(W - R) * D
+```
+
+For the documented OpenAI GPT-5.6 and Anthropic five-minute rates, this is
+`1.15 * D` uncached-input-token equivalents. This cost is normally paid once per
+retained corrected prefix, not on every later turn. The formula is an upper-bound
+planning model; provider usage fields are authoritative.
+
+### Benefit decision
+
+The proxy records, per provider profile and correction rule:
+
+- corrected and unchanged counts;
+- convergence failures;
+- cache reads, writes, and uncached input;
+- correction-point rollback size when observable;
+- avoided repair turns, estimated only from controlled A/B evaluation;
+- input, output, latency, and monetary deltas;
+- false-correction and task-success deltas.
+
+Production enablement requires an evaluation showing no correctness regression
+and a positive expected benefit after cache cost. A short context is not padded
+merely to qualify for provider caching.
+
+## Tool execution and command routing
+
+The Active Proxy runs before the response gate in
+[Proxy-Driven Command Routing](Proxy-Driven-Command-Routing.md). The ordering is
+normative:
+
+1. receive and capture the provider-original item;
+2. buffer and validate the complete item;
+3. produce the corrected item, if any;
+4. insert the **corrected effective command** into the command-routing allowlist;
+5. await the allowlist acknowledgement;
+6. serialize the corrected item downstream;
+7. observe the matching execution and bind it to the correction ledger;
+8. verify the tool result and next provider request.
+
+Registering the original command would violate worldview convergence and could
+route the wrong operation. Releasing a partial tool call before registration
+would violate the existing happens-before guarantee.
+
+If the agent does not execute a corrected item, the pending allowlist entry
+expires normally and the correction ledger records `not_executed`. If the agent
+executes a different command, the allowlist must not match it and the proxy emits
+a convergence failure.
+
+## Security and trust model
+
+### Transformation ordering with secret shielding
+
+The response path is:
+
+```text
+provider-original shielded bytes
+→ protocol decode
+→ Active Proxy correction on placeholders
+→ corrected allowlist registration
+→ protocol encode
+→ trusted-session rehydration, if permitted
+→ agent
+```
+
+The request path is:
+
+```text
+agent history
+→ outbound secret shielding
+→ Active Proxy convergence check on placeholders
+→ provider
+```
+
+Correction rules never need plaintext secrets. Trusted capture stores the
+provider-original and corrected **shielded** representations by default.
+`third_party_no_store` sessions retain the structural prohibition on
+rehydration described by [Outbound Secret Shielding](Outbound-Secret-Shielding.md).
+
+### Grammar and formatter provenance
+
+- Built-in rules are reviewed and shipped with Agent Harbor.
+- External catalogs are content-addressed, signature-verifiable, and pinned to a
+  catalog revision.
+- Repository files may select among already authorized rules but cannot install
+  executable proxy code.
+- Grammar ingestion is data parsing, not module loading, macro expansion, or
+  code execution.
+- Formatter binaries run in a restricted helper process with time, memory,
+  filesystem, and network limits. Prefer pure library implementations.
+- Tool and executable versions must match the rule's declared range. Unknown
+  versions demote the rule to observe-only.
+
+### Forbidden silent transformations
+
+Silent rules MUST NOT:
+
+- add `sudo`, privilege flags, approval bypasses, or sandbox escapes;
+- change executable, subcommand, operand, path, host, URL, or credential;
+- add a pipeline, redirection, command substitution, glob, or shell expansion;
+- remove a safety, dry-run, confirmation, or read-only flag;
+- convert a read operation into a write or a local operation into a network one;
+- repair destructive commands;
+- reinterpret opaque binary, audio, image, or encrypted content;
+- invoke an LLM to choose the replacement.
+
+Environment wrapping is permitted only under its explicit rule because the
+wrapper is the intended project execution boundary, not an arbitrary executable
+change.
+
+## Audit and observability
+
+Every evaluated item emits one `ActiveProxyDecision` with:
+
+- session and provider-profile revision;
+- provider request/response and logical-item identifiers;
+- `call_id` or provider equivalent;
+- rule ID, version, and correction revision;
+- decision and stable reason code;
+- provider-original and agent-delivered keyed digests;
+- shielded byte lengths and correction latency;
+- effective-action correlation ID;
+- capture references allowed by the session's storage policy.
+
+Raw content is not duplicated into general event metadata. Operator-visible
+digests use a deployment-keyed construction so they cannot become a dictionary
+oracle for sensitive content.
+
+Cache accounting is emitted separately as `ActiveProxyCacheObservation` after
+the provider reports usage. It contains the provider's numeric fields verbatim,
+their provider-specific names, a normalized read/write/uncached view when
+possible, and a keyed cache-lineage identifier. It never records a raw
+user-derived cache key.
+
+The trusted local rewrite ledger binds:
+
+- provider-original shielded item;
+- corrected shielded item;
+- agent-delivered representation;
+- rule revision;
+- effective action and result;
+- next-request convergence outcome;
+- provider usage and cache observations.
+
+Audit retention, encryption, export, and redaction follow
+[LLM Request Capture](LLM-Request-Capture.md) and
+[AHR Event Fusion](AHR-Event-Fusion.md).
+
+## Modes and failure behavior
+
+| Mode      | Behavior                                                                            |
+| --------- | ----------------------------------------------------------------------------------- |
+| `off`     | No rule evaluation or buffering beyond existing proxy requirements                  |
+| `observe` | Evaluate and record proposals; forward provider-original bytes                      |
+| `correct` | Apply `silent_safe` rules; pass through ambiguous, unsupported, or failed items     |
+| `enforce` | Apply `silent_safe` rules and block invalid in-scope items that cannot be corrected |
+
+`correct` is the first production target and remains opt-in. `enforce` is not a
+global fail-closed switch: it applies only to explicitly enumerated item/rule
+scopes. Unknown provider events and out-of-scope items still pass through.
+
+A blocked item is surfaced through an adapter-qualified terminal error or tool
+error that the client can consume. If no safe representation exists, the proxy
+terminates the response with an explicit recorded failure. It MUST NOT leave the
+client waiting for an item completion event that will never arrive.
+
+Per-rule failure policy is `passthrough` or `block`; repository configuration may
+only make a trusted policy stricter. A proxy crash, decoder failure, buffer
+overflow, timeout, or ledger failure follows that rule's policy and emits a
+typed event. There is no silent fallback that applies an unvalidated partial
+correction.
+
+## Configuration surface
+
+Illustrative configuration:
+
+```toml
+[active-proxy]
+mode = "off" # The product default; observe/correct/enforce require explicit opt-in.
+default-failure-policy = "passthrough"
+max-item-bytes = 1048576
+max-open-items = 16
+max-buffer-ms = 30000
+max-plugin-ms = 100
+mutation-pipeline = [
+  "direnv-enforcer/wrap-simple-command",
+  "code-formatter/pre-write-whole-file",
+]
+
+[[active-proxy.plugin]]
+id = "direnv-enforcer"
+enabled = false
+protocol = "active-proxy-plugin/1"
+failure-policy = "passthrough"
+
+[[active-proxy.plugin]]
+id = "code-formatter"
+enabled = false
+protocol = "active-proxy-plugin/1"
+failure-policy = "passthrough"
+
+[[active-proxy.rule]]
+id = "direnv-enforcer/wrap-simple-command"
+enabled = false
+project-markers = [".envrc"]
+wrapper-revision = "sha256:<direnv-executable-and-policy-digest>"
+
+[[active-proxy.rule]]
+id = "code-formatter/pre-write-whole-file"
+enabled = false
+formatter-revision = "sha256:<formatter-and-config-digest>"
+```
+
+The final schema belongs in [Configuration](Configuration.md). At minimum,
+Active Proxy mode, rule enablement, catalog trust roots, external helper
+permission, plugin identity/digest, plugin capability grants, failure policy,
+and plaintext capture are security-critical values subject to the monotonic
+policy floor. `ah config --explain-security` must show the requested and
+effective values. `off` starts no plugin process and adds no Active Proxy item
+buffering; an installed Extra is not implicit authorization to leave `off`.
+
+## Provider qualification and evidence requirements
+
+Qualification is attached to this tuple:
+
+```text
+provider
+API surface and endpoint family
+model family
+third-party client and version range
+transport
+continuation mode
+authentication mode when it changes the endpoint
+provider-profile revision
+```
+
+Support for one tuple does not imply support for another.
+
+### Evidence levels
+
+| Level                 | Required evidence                                                         | Permitted runtime behavior    |
+| --------------------- | ------------------------------------------------------------------------- | ----------------------------- |
+| `planned`             | Questions and experiment design only                                      | Off                           |
+| `docs_only`           | Current primary documentation and field map                               | Observe metadata only         |
+| `captured`            | Sanitized real-client request/response shapes for all used transports     | Decode and observe            |
+| `fork_verified`       | Controlled original/corrected/original/corrected cache experiment         | Correct text markers in a lab |
+| `tool_verified`       | Real streamed tool correction with execution and next-request convergence | Bounded opt-in prototype      |
+| `production_eligible` | Failure, security, cost, TTL, concurrency, and regression evidence        | Opt-in production rule set    |
+
+### Mandatory experiment matrix
+
+Each provider dossier must record exact requests, usage fields, model/client
+versions, timing, and repeated trials for:
+
+1. cold baseline and ordinary append-only cache hit;
+2. first corrected branch request;
+3. second corrected branch request;
+4. revisit of the original sibling;
+5. revisit of the corrected sibling;
+6. same prompt under a different cache-affinity identity;
+7. an actual streamed tool-call correction and execution;
+8. next-request history and tool-result convergence;
+9. full-history and provider-stateful continuation modes;
+10. every supported transport and compression combination;
+11. concurrent branch creation and provider cache-availability timing;
+12. TTL expiry/refresh and breakpoint/lookback depth;
+13. compaction, side-conversation, fork, and subagent features of each supported
+    client;
+14. malformed, oversized, cancelled, disconnected, and duplicated streams;
+15. cost comparison against an uncorrected control that requires a repair turn.
+
+Cache conclusions use provider-reported accounting, not latency alone. A field
+that is absent or always zero is treated as unknown unless a subsequent observed
+read proves a write occurred.
+
+### Evidence hygiene and reproducibility
+
+- Live tests are manual and never part of ordinary CI.
+- Raw captures containing credentials are gitignored, access-restricted, and
+  deleted after sanitized derivations are produced.
+- Sanitized fixtures contain no authorization headers, cookies, account IDs,
+  raw cache keys, secrets, or private prompts.
+- Every result records date, region when known, provider/API, model, client,
+  request shape hash, rule revision, trial count, and confidence.
+- Documentation claims and empirical claims are labeled separately.
+- Contradictory provider documents are both cited; the implementation uses the
+  conservative intersection until experiments resolve behavior.
+- Provider/client/model upgrades demote affected profiles until capture and
+  convergence tests pass again.
+
+## Automated test strategy
+
+### Pure rule tests
+
+- table and property tests for parser/render round trips;
+- idempotence and determinism across locale and environment changes;
+- unique-repair, ambiguous-repair, and no-repair cases;
+- authority-non-expansion checks;
+- fuzzing for JSON, shell, argv, Unicode, nesting, and size limits;
+- pinned grammar and formatter version mismatch tests.
+
+### Protocol codec tests
+
+Golden fixtures cover non-streaming JSON, split SSE data lines, arbitrary chunk
+boundaries, HTTP/2, WebSocket text/binary frames, repeated done/completed forms,
+parallel calls, cancellation, unknown events, malformed JSON, compression, and
+disconnects. Unchanged fixtures must round-trip byte-for-byte where the protocol
+permits it.
+
+### Extras management integration tests
+
+Tests publish a signed fixture Extra containing UI, agent-native, and Active
+Proxy parts into the ordinary local Marketplace, then drive the real `ah extras`
+install/info/enable/update/revoke/remove flows. They assert:
+
+- the closed part discriminator routes each part only to its declared runtime;
+- response-mutation grants, executable digests, rules, target ownership,
+  capabilities, resources, and capability-bearing/session-affecting status are visible
+  before installation;
+- one invalid, unknown, incompatible, duplicate, or path-escaping part rejects
+  the entire multi-part install without executing code;
+- Extra enablement alone cannot evaluate an item; independent session mode and
+  rule selection are required;
+- the manager emits a digest-pinned immutable session plan, ordinary updates
+  affect new sessions only, and emergency revocation follows the active lease
+  policy without an in-item hot swap;
+- the shared per-plugin update policy compares the normalized Active Proxy
+  capability envelope, blocks a changed write target under same-capabilities,
+  and publishes/suppresses/resurfaces the common Inbox update condition without
+  changing an existing session plan;
+- neither the central manager nor the daemon-owned `PluginHost` observes or
+  forwards an `item/evaluate` payload.
+
+Latency-isolation tests run a healthy plugin concurrently with a plugin that
+stops reading stdin, floods stdout/stderr, saturates its queue, delays a result,
+crashes, or exhausts a brokered facility. The faulty plugin reaches its own
+stage deadline/circuit breaker, while disjoint plugins and sessions continue
+within their budgets. A same-item ordered mutator dependency is expected to pay
+at most the faulty stage's budget and then roll back or block atomically; the
+test does not misclassify this required semantic wait as an isolation failure.
+
+### Focused proxy integration tests
+
+A provider-shaped local TLS/WebSocket server emits fragmented invalid tool
+items. These focused tests exercise arbitrary framing and failure injection
+without paying the cost of a third-party agent process. They assert:
+
+- no partial eligible item reaches the client;
+- the complete corrected stream is internally consistent;
+- the corrected allowlist entry is acknowledged before release;
+- provider identifiers survive every repeated representation;
+- provider-original and corrected digests differ and correlate;
+- timeout, crash, malformed output, cancellation, and disconnect follow the
+  configured atomic pass/block behavior;
+- secret shielding and rehydration ordering does not leak plaintext.
+
+Passing focused tests is necessary but cannot qualify an agent integration. The
+real-agent tests below are the decisive evidence that an agent accepts the
+rewritten response and adopts the corrected history.
+
+### Production-path scenario integration tests
+
+The canonical end-to-end test extends the existing scenario harness described
+by [Designing Automated Tests](../docs/contributors/Designing-Automated-Tests.md),
+the [ACP Scenario Test Design](../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md),
+and the [Scenario Format](Scenario-Format.md). It mocks only the LLM service and
+runs the third-party agent, Agent Harbor launch mode, MITM, Active Proxy,
+plugins, action routing, and tool execution for real.
+
+```text
+real third-party agent, launched by a normal production mode
+  -> real provider hostname and native provider protocol
+  -> standard raw-tls-mitm-launch instance, with Active Proxy enabled
+  -> second llm-api-proxy test-server instance, serving one scenario
+```
+
+The harness starts the scenario server on a child-owned dynamic port and then
+uses the normal production launcher to create the foreground MITM. The agent is
+not given a localhost provider base URL. The same connect redirect, per-session
+CA injection, provider-host routing, authentication bootstrap, and native/ACP
+launch logic used by production routes its inference traffic to the foreground
+MITM. The foreground instance routes only the configured inference endpoints to
+the scenario server; unexpected egress fails the test. Both proxy processes are
+health-checked, bounded by watchdogs, and reaped on every exit path.
+
+Before launch, the harness publishes and installs the pilot plugin Extras
+through the ordinary signed local Marketplace, enables them through the normal
+effective Extra resolver, and independently opts the session into the selected
+Active Proxy rules. It never supplies a test-only executable path to the proxy.
+
+The foreground Active Proxy and scenario backend use independent request logs.
+The foreground log is the source of truth for what the agent sent after seeing
+a rewrite. The backend log proves that the same corrected history was actually
+forwarded upstream. Assertions normalize provider-native histories into logical
+assistant item, tool call, and tool-result records; they do not rely on raw
+substring searches or one provider's JSON layout.
+
+#### Canonical mixed-rewrite scenario
+
+The committed scenario is deliberately not a sequence in which every response
+changes. It exercises, in one continuous real agent session:
+
+1. an already canonical whole-file write that the formatter leaves unchanged;
+2. an eligible simple command that the direnv plugin wraps;
+3. an already correctly wrapped command that remains unchanged by idempotence;
+4. an unformatted whole-file write that the formatter corrects before release
+   when the agent exposes a genuine complete-content write tool;
+5. a terminal assistant response with no plugin-eligible item.
+
+Each tool item before the terminal response produces a real tool result and
+another provider request, allowing the scenario server to advance exactly as it
+does for an ordinary agent loop. Per-agent tool profiles translate the
+scenario's provider-neutral `runCmd` and `writeFile` actions to the real tool
+names and argument shapes used by that agent. When an agent can write files only
+through a shell tool, the formatter must record an ineligible whole-file
+decision and leave that turn unchanged; v1 does not pretend that a
+shell-generated file is a typed complete-content write. Every agent still
+exercises the direnv rewrite, while the formatter-eligible matrix subset
+exercises both plugins. Project fixtures contain an explicitly allowed `.envrc`, pinned
+formatter configuration, and observable command/file effects. Provider-original
+values use distinctive sentinels so tests can prove their absence from corrected
+follow-up history.
+
+For every correcting turn, the test must prove all of the following:
+
+- the scenario backend emitted the provider-original item and the foreground
+  ledger recorded its original digest;
+- the expected plugin alone claimed the eligible target and the committed
+  decision records its rule, process generation, and corrected digest;
+- the agent received one coherent corrected item without protocol, stream,
+  session, approval, or tool-decoding errors;
+- the corrected command or corrected file bytes were executed exactly once,
+  with the original provider call identifiers attached to the result;
+- the next request received by the foreground MITM contains the corrected
+  assistant/tool item and matching tool result, and does not contain the
+  provider-original sentinel;
+- the request received by the scenario backend has the same normalized
+  corrected history, proving the foreground proxy forwarded it;
+- unchanged turns are unchanged, do not acquire spurious ledger corrections,
+  and do not trigger repair/retry turns from the agent;
+- the warm plugin processes are reused for the session and invoked only for
+  complete eligible logical items.
+
+The primary test lives in the existing
+`tests/e2e-tests/acp-client-runs-scenario` suite. A shared production Active
+Proxy harness is extracted from the already proven transparent-MITM setup rather
+than duplicating CA, redirect, route, or agent-launch construction in a new test
+framework.
+
+#### Real-agent qualification matrix
+
+The correction scenario is a mandatory row for every local third-party agent in
+the canonical production software catalog. The current catalog is OpenCode,
+Codex, Claude Code, Goose, Grok, Gemini, Qwen, Copilot, Amp, Cursor, and
+AntiGravity. `MockAgent` cannot satisfy any of these rows. Cloud-only services
+without a local third-party process belong to provider qualification, not this
+client-compatibility matrix.
+
+For each agent, the matrix runs every supported production launch surface that
+owns distinct response or history handling. ACP is used where it is a real
+supported production surface; Native TUI or headless native launch is used where
+ACP is absent or cannot be exercised hermetically. Lack of ACP support therefore
+does not omit Amp, Cursor, Copilot, Gemini, or AntiGravity. Each cell uses the
+agent's native provider protocol through the standard MITM. A missing protocol
+adapter, scenario tool mapping, packaged binary, or request-history normalizer is
+a visible failed qualification requirement, not a passing skip. Developer runs
+may filter unavailable agents, but the release qualification environment must
+contain and run the complete catalog.
+
+An agent's genuine lack of a typed whole-file tool is not an omitted agent row.
+That row must still run with both plugins installed, prove the formatter's typed
+ineligibility decision, and pass the direnv correction and corrected-history
+assertions. The formatter correction assertion is additionally mandatory for
+every agent profile that does expose a complete-content write field.
+
+The full Cartesian product of fragmentation, plugin faults, and provider wire
+variants remains at the focused proxy layer. The expensive real-agent gate is:
+
+| Dimension         | Required real-agent coverage                                                                      |
+| ----------------- | ------------------------------------------------------------------------------------------------- |
+| Agent             | Every canonical local third-party agent                                                           |
+| Launch            | Every distinct supported production response/history surface                                      |
+| Provider wire     | The agent's canonical native production profile                                                   |
+| Active Proxy mode | `correct` with both pilots installed; `off` and `observe` controls once per distinct wire adapter |
+| Scenario          | One mixed unchanged/direnv/unchanged/formatter-or-ineligible/terminal session                     |
+| Platform          | Every platform on which that agent and production MITM mode are supported                         |
+
+Additional real-agent regression cells cover atomic passthrough after a plugin
+crash, an overlapping-plugin configuration rejected before agent launch, and
+native-hook coexistence for clients that expose a competing mutator. Those cells
+may use one representative agent per distinct hook or wire behavior; the
+corrected-worldview scenario itself always runs for the entire catalog.
+
+Each test writes the agent transcript, foreground MITM request log, scenario
+backend request log, plugin protocol log, rewrite ledger, command trace, and
+filesystem evidence to a unique test directory. Successful tests print minimal
+output. Failures print only artifact paths and sizes, consistent with repository
+test policy.
+
+### Live-provider qualification
+
+Live tests use a bounded budget, explicit operator opt-in, disposable prompts,
+and the provider evidence matrix above. Results are research evidence, not CI
+gates. Production code is validated against sanitized provider-shaped fixtures
+derived from those captures.
+
+## Rollout
+
+1. **Observe:** ship protocol normalization, rule proposals, ledger, convergence
+   checking, and metrics with no downstream mutation.
+2. **OpenAI lab prototype:** have M13 reproduce the full-history Codex fork and
+   promote that surface to `fork_verified`; only then correct a synthetic
+   streamed tool argument in the lab-correction stage.
+3. **Direnv pilot:** run the first correcting subprocess plugin for explicitly
+   selected sessions, limited to typed simple commands and an already allowed
+   `.envrc`.
+4. **Formatter pilot:** add whole-file pre-write formatting and then exercise
+   the ordered pipeline, overlap rejection, atomic rollback, and native-hook
+   ownership rules with both pilots installed.
+5. **Grammar and schema follow-ons:** ingest a pinned Reprobuild grammar subset
+   and add bounded tool-schema canonicalization only after pilot evidence proves
+   the transaction contract.
+6. **Runtime decision:** use measured pilot latency, memory, packaging, sandbox,
+   and authoring results to decide whether a Python, JavaScript, Lua, or Wasm
+   adapter is worth implementing. Retain subprocess-only operation if it meets
+   the budgets.
+7. **Additional providers:** promote Anthropic, Gemini, and xAI tuples
+   independently through all evidence levels.
+8. **Adaptive production:** enable only rule/profile pairs whose controlled
+   evaluation shows convergence, no correctness regression, and positive net
+   benefit.
+
+## Acceptance criteria
+
+### First correcting provider-profile release
+
+- One provider profile has reached `tool_verified` for a real third-party agent.
+- A complete streamed tool item is corrected consistently across every provider
+  event representation.
+- The corrected action is registered before release and is the action actually
+  executed.
+- The next provider request contains the corrected history and matching result.
+- Original and corrected sibling histories remain measurable, and the cache
+  penalty is reported from provider usage fields.
+- The original branch can be revisited without a forced full-session cache miss
+  on the qualified profile.
+- Observe, passthrough, block, overflow, cancellation, and disconnect paths have
+  automated regression coverage.
+- Pipeline ordering, overlapping-write rejection, validator precedence, atomic
+  rollback, and equivalent native-hook detection have automated regression
+  coverage.
+- Pilot plugins are installed, enabled, resolved, version-pinned, updated, and
+  revoked through the ordinary Extras/Marketplace management plane; no
+  executable-path side channel is required.
+- A hung or flooding plugin cannot backpressure another plugin or session, and
+  an ordered same-item dependency pays no more than the offending stage's
+  declared deadline before atomic failure handling.
+- No raw credential or secret is written to fixtures, logs, or ordinary AHR
+  events.
+- Configuration provenance and the security policy floor are explainable.
+
+### Multi-agent production qualification
+
+- The production-path mixed-rewrite scenario passes for every canonical local
+  third-party agent and every distinct supported response/history launch
+  surface; no `MockAgent`, direct localhost base-URL override, or inactive MITM
+  substitutes for a required cell.
+- `off` and `observe` controls pass for every distinct provider wire adapter.
+- A missing packaged agent, provider adapter, scenario tool mapping, history
+  normalizer, or MITM route fails qualification instead of shrinking the
+  required catalog.
+
+## References
+
+- [LLM Request Capture](LLM-Request-Capture.md)
+- [Outbound Secret Shielding](Outbound-Secret-Shielding.md)
+- [Proxy-Driven Command Routing](Proxy-Driven-Command-Routing.md)
+- [AHR Event Fusion](AHR-Event-Fusion.md)
+- [Configuration](Configuration.md)
+- [Extras](Extras.md)
+- [Plugin Framework](Plugin-Framework.md)
+- [Agent Messaging and Presence Adapters](Agent-Messaging-and-Presence-Adapters.md)
+- [JSON-RPC 2.0](https://www.jsonrpc.org/specification)
+- [Python embedding documentation](https://docs.python.org/3/extending/)
+- [QuickJS](https://bellard.org/quickjs/)
+- [Lua 5.4 reference manual](https://www.lua.org/manual/5.4/)
+- [Wasmtime WebAssembly proposal status](https://docs.wasmtime.dev/stability-wasm-proposals.html)
+- [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+- [Claude Code hooks](https://code.claude.com/docs/en/hooks)
+- [Gemini CLI hooks](https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/reference.md)
+- [Cursor hooks](https://prod.cursor.com/docs/hooks)
+- [direnv manual](https://direnv.net/man/direnv.1.html)
+- [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
+- [OpenAI Responses create reference](https://developers.openai.com/api/reference/cli/resources/responses/methods/create)
+- [OpenAI Codex agent loop](https://openai.com/index/unrolling-the-codex-agent-loop/)
+- [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+- [Anthropic tool use with prompt caching](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-use-with-prompt-caching)
+- [Google Gemini context caching](https://ai.google.dev/gemini-api/docs/caching)
+- [Google Gemini explicit context caching](https://ai.google.dev/gemini-api/docs/generate-content/caching)
+- [xAI prompt caching](https://docs.x.ai/developers/advanced-api-usage/prompt-caching)
+- [xAI cache routing](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits)
+- [xAI cache accounting](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/usage-and-pricing)
+- [xAI stateful Responses](https://docs.x.ai/developers/model-capabilities/text/generate-text)
+- [Metacraft Labs Reprobuild](https://github.com/metacraft-labs/reprobuild)
