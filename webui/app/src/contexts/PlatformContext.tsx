@@ -90,6 +90,25 @@ export interface PlatformCapabilities {
    */
   sessionSharingPolicy?: boolean;
   /**
+   * Whether the third-party (BYOS) grant-management surface is available
+   * (Third-Party-Web-Integration M10, deliverable 1). Gates the account panel
+   * that lists the sites allowed to run agents on this user's subscription —
+   * showing the six things each grant binds — and revokes any of them
+   * **independently of the site**.
+   *
+   * A third-party grant exists only where a hosted platform issued one: the
+   * `grants` / `grant_epochs` relations, the consent ceremony and the relay are
+   * all commercial-deployment machinery. So the flag is absent — defaulting to
+   * `false` — in open-source builds, and the panel degrades to an upgrade CTA
+   * rather than rendering an empty list, which a user would correctly read as
+   * "no site has access to my account" and which would be a *false reassurance*
+   * in any deployment that did have grants.
+   *
+   * Optional so open-source capability payloads (which omit it) type-check; a
+   * missing flag is treated exactly like `false` by every consumer.
+   */
+  thirdPartyGrants?: boolean;
+  /**
    * Whether the EXPERIMENTAL Plugin Framework is enabled (`experimental.plugins`).
    * Gates the mini-LiveView plugin panel container on the Analytics screen
    * (Plugin-Framework X7a). Off by default in every deployment — when absent or
@@ -231,6 +250,7 @@ const DEFAULT_CAPABILITIES: PlatformCapabilities = {
   commercialAnalytics: false,
   promptFeed: false,
   sessionSharingPolicy: false,
+  thirdPartyGrants: false,
   experimentalPlugins: false,
 };
 
