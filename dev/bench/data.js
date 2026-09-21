@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789953301364,
+  "lastUpdate": 1789955302200,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -7157,6 +7157,192 @@ window.BENCHMARK_DATA = {
             "value": 278.82,
             "unit": "ms",
             "extra": "279 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "efd1aee9b44717285bb9bbfdd71f2ee4ad88245b",
+          "message": "feat(computer-use): add a session-scoped remote-view surface and a real RustDesk provider\n\nThe RustDesk provider now spawns and tracks a real host process instead of\nreporting `Connected` with `host_pid: Some(0)` and launching nothing. It\ndetaches the host with `setsid`, captures the real child PID, fails the start\nwhen that child exits inside a 400 ms settle window, reports the real PIDs\nthrough `RemoteViewOperations::pids`, and terminates *and reaps* on stop --\nreaping matters, because an unreaped child is a zombie every PID liveness\nprobe still calls alive.\n\nThe surface it backs is keyed by `DesktopSession.sessionId` and lives under\n`ah desktop session remote-view {start,stop,status}`, so it does not reinstate\nthe globally reachable `/remote-view` that Interactive-Login-Requests M6\nremoved. Each session owns one `remote-view-<session_id>.json` entry under the\nsame symlink-refusing, atomic-rename, 0600 discipline as the request-id-keyed\nlogin surface registry, and a stop signals only that session's own host PIDs.\n\nTeardown is wired into every path that ends a desktop session -- `kill_one`,\nthe lifecycle host's own exit (SIGTERM, the idle reaper, an externally removed\nregistry entry), `unregister_session` for `DesktopSessionLifecycle::drop`, and\nthe explicit `stop` verb -- plus `reap_orphaned_surfaces` on `session list` and\n`session kill` as the backstop for a SIGKILLed host that runs no cleanup at\nall. That wiring is not decoration: review found the host *outliving* `ah\ndesktop session kill`. Because it is `setsid`-detached it sits outside\n`terminate_process`'s process-group sweep, so the session entry went away while\na live remote-control surface stayed on the relay with its password and\n`remote-view stop --session <id>` could no longer even resolve the id.\n\nThe shell suites' owner-key check now asserts the property rather than banning\nnames: each args struct named by a `RemoteViewCommands` variant must declare\n`--session`, with an anti-vacuity guard that fails when fewer than three verbs\ncan be read. `crates/ah-cli/tests/login_request_m6.rs` is unchanged and still\nforbids the retired identifiers tree-wide.\n\nOf M3.d's four RustDesk clauses this closes two -- the state-tracking provider\nand the missing public entry point -- and leaves two: nixpkgs declares\n`meta.badPlatforms` for `rustdesk` on both Darwin arches, and\n`nix/package-sets/computer-use.nix` confines it to `lib.optionals isLinux`\naccordingly. Packaging is now the whole of the blocker, and the milestone's\n`:status:` is left as it was because the roundtrip still cannot run here.\n\nRustDesk's exact argv and env spelling is therefore unverified: there is no\nDarwin binary to test against, so the lifecycle is unit-tested against an\ninjected fake host and the command shape is isolated in the pure\n`rustdesk_args` / `rustdesk_env` functions, where a Linux host with a real\nRustDesk can correct it in one place.\n\nThe MCP half remains open. Exposing these verbs over MCP needs new shared\n`DesktopRequest` variants in `ah-domain-types`, which this change deliberately\ndoes not add -- keying a surface by session required no change to the\ncross-platform remote-view contract, and that stayed true.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T04:01:41+03:00",
+          "tree_id": "525cf28ad7c4e837e2092f31587f70fe17bfa6ae",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/efd1aee9b44717285bb9bbfdd71f2ee4ad88245b"
+        },
+        "date": 1789955299743,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 1967.75,
+            "unit": "ms",
+            "extra": "1968 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 1967.75,
+            "unit": "ms",
+            "extra": "1968 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 1954.12,
+            "unit": "ms",
+            "extra": "1954 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.82,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1929.99,
+            "unit": "ms",
+            "extra": "1930 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.94,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 514.85,
+            "unit": "ms",
+            "extra": "515 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 514.85,
+            "unit": "ms",
+            "extra": "515 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 807.67,
+            "unit": "ms",
+            "extra": "808 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 135.12,
+            "unit": "ms",
+            "extra": "135 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 196.01,
+            "unit": "ms",
+            "extra": "196 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 450.99,
+            "unit": "ms",
+            "extra": "451 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 115.06,
+            "unit": "ms",
+            "extra": "115 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 115.06,
+            "unit": "ms",
+            "extra": "115 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 805.26,
+            "unit": "ms",
+            "extra": "805 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 141.13,
+            "unit": "ms",
+            "extra": "141 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 224.77,
+            "unit": "ms",
+            "extra": "225 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 435.49,
+            "unit": "ms",
+            "extra": "435 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
