@@ -1,9 +1,16 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! GOSTI2 PR-5 correctness gate: drive every [`VmOrchestrator`] method through
+//! GOSTI2 correctness gate: drive every [`VmOrchestrator`] method through
 //! [`GostiOrchestrator`] against a **fake `vm-harness` stub** and assert the
 //! parsed result and the exit-code → [`VmError`] mapping.
+//!
+//! This gate also pins the surface-growth **forwarding** (the GOSTI2 follow-up
+//! that lifted the binding's PR-5 fail-closed guards once gosti's crud surface
+//! grew): `create_vm` forwards `--user-data <path>` (cloud-init) and
+//! `--ssh-user <user>`; `exec` forwards `--cwd`/`--run-as`/`--timeout`; a
+//! backend-aware `backend-unavailable` (exit 4) on `--user-data` maps to
+//! [`VmError::NotAvailable`]; and `--mount` stays fail-closed in the binding.
 //!
 //! # Why a stub, not a mock object
 //!
@@ -277,11 +284,50 @@ echo "GATE-STUB-SHOULD-NOT-BE-CALLED verb=$verb argv=$*" >&2
 exit 99
 "#;
 
+/// A `create_vm` stub that scans argv for `--user-data <path>`, asserts the
+/// value is a **readable file** (gosti reads it itself), and echoes success.
+/// A missing/unreadable flag exits non-zero so a forwarding regression fails
+/// the gate. Uses no shared env var, so it is safe under process- or
+/// thread-parallel test runners.
+const CREATE_REQUIRE_USER_DATA_STUB: &str = r#"
+case "$verb" in
+  create_vm)
+    ud=""
+    prev=""
+    for a in "$@"; do
+      case "$prev" in
+        --user-data) ud="$a" ;;
+      esac
+      prev="$a"
+    done
+    if [ -z "$ud" ]; then
+      echo "GATE: create_vm missing --user-data (argv: $*)" >&2
+      exit 2
+    fi
+    if [ ! -r "$ud" ]; then
+      echo "GATE: --user-data path not a readable file: $ud" >&2
+      exit 2
+    fi
+    echo '{"ok":true,"verb":"create_vm","data":{"vm":{"name":"sandbox","backend":"libvirt","baseline":"sandbox","state":"running","ssh":null}}}'
+    ;;
+  *)
+    echo '{"ok":false,"verb":"'"$verb"'","error":{"code":2,"kind":"bad-args","message":"unexpected"}}'
+    exit 2
+    ;;
+esac
+exit 0
+"#;
+
 #[test]
-fn create_vm_rejects_cloud_init_fail_closed() {
-    // H1: a create that carries a cloud-init payload the crud surface cannot
-    // forward must LOUDLY error, not silently boot a VM without its bootstrap.
-    let (_dir, orch) = orch_for(NEVER_CALLED_STUB);
+fn create_vm_forwards_cloud_init_user_data() {
+    // The grown crud surface expresses cloud-init as `--user-data <path>`; the
+    // binding forwards the caller's path directly (gosti reads the file). The
+    // stub asserts the flag is present and points at a readable file.
+    let (dir, orch) = orch_for(CREATE_REQUIRE_USER_DATA_STUB);
+    // A real, readable user-data file the binding must forward by path.
+    let user_data = dir.path().join("user-data.yaml");
+    fs::write(&user_data, b"#cloud-config\nruncmd:\n  - echo hi\n").expect("write user-data");
+
     let opts = ah_vm::VmCreateOptions {
         name: Some("sandbox"),
         image: "noop",
@@ -290,13 +336,82 @@ fn create_vm_rejects_cloud_init_fail_closed() {
         disk_gb: None,
         mounts: vec![],
         ssh_user: None,
-        cloud_init: Some(Path::new("/tmp/user-data.yaml")),
+        cloud_init: Some(&user_data),
     };
-    let err = orch.create_vm(&opts).expect_err("cloud-init must be rejected");
-    assert!(
-        matches!(err, VmError::OperationFailed(ref msg) if msg.contains("cloud-init")),
-        "got {err:?}"
-    );
+    let id = orch.create_vm(&opts).expect("cloud-init create must be forwarded");
+    assert_eq!(id, "sandbox");
+}
+
+#[test]
+fn create_vm_forwards_ssh_user() {
+    // `--ssh-user <user>` is accept-advisory in gosti; the binding forwards it.
+    // The stub asserts the exact argv (no dynamic paths involved).
+    const STUB: &str = r#"
+case "$verb" in
+  create_vm)
+    expected="crud create_vm sandbox --source-image noop --ssh-user automation"
+    if [ "$*" != "$expected" ]; then
+      echo "GATE-ARGV-MISMATCH create_vm (ssh-user)" >&2
+      echo "  expected: $expected" >&2
+      echo "  actual:   $*" >&2
+      exit 2
+    fi
+    echo '{"ok":true,"verb":"create_vm","data":{"vm":{"name":"sandbox","backend":"libvirt","baseline":"sandbox","state":"running","ssh":null}}}'
+    ;;
+  *)
+    echo '{"ok":false,"verb":"'"$verb"'","error":{"code":2,"kind":"bad-args","message":"unexpected"}}'
+    exit 2
+    ;;
+esac
+exit 0
+"#;
+    let (_dir, orch) = orch_for(STUB);
+    let opts = ah_vm::VmCreateOptions {
+        name: Some("sandbox"),
+        image: "noop",
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        mounts: vec![],
+        ssh_user: Some("automation"),
+        cloud_init: None,
+    };
+    let id = orch.create_vm(&opts).expect("ssh_user create must be forwarded");
+    assert_eq!(id, "sandbox");
+}
+
+#[test]
+fn create_vm_cloud_init_backend_unavailable_maps_to_not_available() {
+    // gosti's backend-aware guard: a backend that builds no NoCloud seed
+    // rejects `--user-data` with backend-unavailable (exit 4). That must
+    // propagate as NotAvailable, never be swallowed into a false success.
+    const STUB: &str = r#"
+case "$verb" in
+  create_vm)
+    echo '{"ok":false,"verb":"create_vm","error":{"code":4,"kind":"backend-unavailable","message":"--user-data is not honored by the resolved gosti backend"}}'
+    exit 4
+    ;;
+  *)
+    echo '{"ok":false,"verb":"'"$verb"'","error":{"code":2,"kind":"bad-args","message":"unexpected"}}'
+    exit 2
+    ;;
+esac
+"#;
+    let (dir, orch) = orch_for(STUB);
+    let user_data = dir.path().join("user-data.yaml");
+    fs::write(&user_data, b"#cloud-config\n").expect("write user-data");
+    let opts = ah_vm::VmCreateOptions {
+        name: Some("sandbox"),
+        image: "noop",
+        cpus: None,
+        memory_mb: None,
+        disk_gb: None,
+        mounts: vec![],
+        ssh_user: None,
+        cloud_init: Some(&user_data),
+    };
+    let err = orch.create_vm(&opts).expect_err("backend-unavailable must surface");
+    assert!(matches!(err, VmError::NotAvailable("gosti")), "got {err:?}");
 }
 
 #[test]
@@ -327,59 +442,73 @@ fn create_vm_rejects_mounts_fail_closed() {
 }
 
 #[test]
-fn create_vm_rejects_ssh_user_fail_closed() {
-    let (_dir, orch) = orch_for(NEVER_CALLED_STUB);
-    let opts = ah_vm::VmCreateOptions {
-        name: Some("sandbox"),
-        image: "noop",
-        cpus: None,
-        memory_mb: None,
-        disk_gb: None,
-        mounts: vec![],
-        ssh_user: Some("automation"),
-        cloud_init: None,
-    };
-    let err = orch.create_vm(&opts).expect_err("ssh_user must be rejected");
-    assert!(
-        matches!(err, VmError::OperationFailed(ref msg) if msg.contains("SSH user")),
-        "got {err:?}"
-    );
-}
-
-#[test]
-fn exec_rejects_cwd_user_timeout_fail_closed() {
-    let (_dir, orch) = orch_for(NEVER_CALLED_STUB);
-    let vm = "gate-vm".to_string();
-
-    let cwd_opts = ExecOptions {
+fn exec_forwards_cwd_user_timeout() {
+    // The grown crud surface realises cwd/user/timeout as a portable guest-side
+    // argv wrap: the binding forwards them as `--cwd`/`--run-as`/`--timeout`,
+    // BEFORE the `--` guard. The stub asserts the exact argv layout.
+    const STUB: &str = r#"
+case "$verb" in
+  exec)
+    expected="crud exec gate-vm --cwd /srv --run-as root --timeout 5 -- ls -la"
+    if [ "$*" != "$expected" ]; then
+      echo "GATE-ARGV-MISMATCH exec (cwd/run-as/timeout)" >&2
+      echo "  expected: $expected" >&2
+      echo "  actual:   $*" >&2
+      exit 2
+    fi
+    echo '{"ok":true,"verb":"exec","data":{"exit_code":0,"stdout":"ok","stderr":"","elapsed_ms":3}}'
+    ;;
+  *)
+    echo '{"ok":false,"verb":"'"$verb"'","error":{"code":2,"kind":"bad-args","message":"unexpected"}}'
+    exit 2
+    ;;
+esac
+exit 0
+"#;
+    let (_dir, orch) = orch_for(STUB);
+    let opts = ExecOptions {
         cwd: Some("/srv"),
-        ..Default::default()
-    };
-    let err = orch.exec(&vm, &["ls"], &cwd_opts).expect_err("cwd must be rejected");
-    assert!(
-        matches!(err, VmError::OperationFailed(ref m) if m.contains("working directory")),
-        "got {err:?}"
-    );
-
-    let user_opts = ExecOptions {
         user: Some("root"),
-        ..Default::default()
-    };
-    let err = orch.exec(&vm, &["ls"], &user_opts).expect_err("user must be rejected");
-    assert!(
-        matches!(err, VmError::OperationFailed(ref m) if m.contains("run-as user")),
-        "got {err:?}"
-    );
-
-    let timeout_opts = ExecOptions {
         timeout: Some(std::time::Duration::from_secs(5)),
         ..Default::default()
     };
-    let err = orch.exec(&vm, &["ls"], &timeout_opts).expect_err("timeout must be rejected");
-    assert!(
-        matches!(err, VmError::OperationFailed(ref m) if m.contains("timeout")),
-        "got {err:?}"
-    );
+    let result = orch
+        .exec(&"gate-vm".to_string(), &["ls", "-la"], &opts)
+        .expect("exec must forward cwd/run-as/timeout");
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.stdout, b"ok");
+}
+
+#[test]
+fn exec_timeout_rounds_subsecond_up() {
+    // gosti's `--timeout <sec>` is whole seconds; a sub-second deadline must
+    // round UP to 1 so it is never silently dropped to "no timeout" (0).
+    const STUB: &str = r#"
+case "$verb" in
+  exec)
+    expected="crud exec gate-vm --timeout 1 -- true"
+    if [ "$*" != "$expected" ]; then
+      echo "GATE-ARGV-MISMATCH exec (subsecond timeout)" >&2
+      echo "  expected: $expected" >&2
+      echo "  actual:   $*" >&2
+      exit 2
+    fi
+    echo '{"ok":true,"verb":"exec","data":{"exit_code":0,"stdout":"","stderr":"","elapsed_ms":1}}'
+    ;;
+  *)
+    echo '{"ok":false,"verb":"'"$verb"'","error":{"code":2,"kind":"bad-args","message":"unexpected"}}'
+    exit 2
+    ;;
+esac
+exit 0
+"#;
+    let (_dir, orch) = orch_for(STUB);
+    let opts = ExecOptions {
+        timeout: Some(std::time::Duration::from_millis(500)),
+        ..Default::default()
+    };
+    orch.exec(&"gate-vm".to_string(), &["true"], &opts)
+        .expect("sub-second timeout must round up to 1s");
 }
 
 /// N1: confirm the exec argv is `--`-guarded even with an empty env — the `--`

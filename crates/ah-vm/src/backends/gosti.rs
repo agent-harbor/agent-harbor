@@ -38,13 +38,13 @@
 //!
 //! | `VmOrchestrator` method | crud verb | `argv` after `crud` |
 //! |---|---|---|
-//! | [`create_vm`](VmOrchestrator::create_vm) | `create_vm` | `create_vm <name> --source-image <image> [--cpus N] [--memory-mb N] [--disk-gb N]` |
+//! | [`create_vm`](VmOrchestrator::create_vm) | `create_vm` | `create_vm <name> --source-image <image> [--cpus N] [--memory-mb N] [--disk-gb N] [--user-data <path>] [--ssh-user <user>]` |
 //! | [`start_vm`](VmOrchestrator::start_vm) | `start_vm` | `start_vm <name>` |
 //! | [`stop_vm`](VmOrchestrator::stop_vm) | `stop_vm` | `stop_vm <name> [--force]` |
 //! | [`delete_vm`](VmOrchestrator::delete_vm) | `delete_vm` | `delete_vm <name> [--force]` |
 //! | [`get_vm`](VmOrchestrator::get_vm) | `get_vm` | `get_vm <name>` |
 //! | [`list_vms`](VmOrchestrator::list_vms) | `list_vms` | `list_vms` |
-//! | [`exec`](VmOrchestrator::exec) | `exec` | `exec <name> [--env K=V …] -- <cmd…>` |
+//! | [`exec`](VmOrchestrator::exec) | `exec` | `exec <name> [--env K=V …] [--cwd <dir>] [--run-as <user>] [--timeout <sec>] -- <cmd…>` |
 //! | [`copy_to_vm`](VmOrchestrator::copy_to_vm) | `copy_to_vm` | `copy_to_vm <name> <host_src> <guest_dst>` |
 //! | [`copy_from_vm`](VmOrchestrator::copy_from_vm) | `copy_from_vm` | `copy_from_vm <name> <guest_src> <host_dst>` |
 //! | [`ssh_endpoint`](VmOrchestrator::ssh_endpoint) | `ssh_endpoint` | `ssh_endpoint <name>` |
@@ -69,22 +69,33 @@
 //! [`VmId`]. When [`VmCreateOptions::name`] is `None`, the binding generates a
 //! unique name (gosti's `create_vm` requires one).
 //!
-//! ## Contract gaps (tracked for a gosti crud follow-up PR)
+//! ## Forwarded inputs (GOSTI2 crud surface-growth)
 //!
-//! The current `crud` surface (`CrudParams` in `crud.nim` + the `cmdCrud`
-//! parser in `cli.nim`) cannot yet express several trait inputs. Rather than
-//! forward them silently, the binding **rejects (fails closed)** any request
-//! that sets one until the gosti crud surface grows these — a silent drop
-//! would let a caller boot a VM / run a command that quietly ignored what it
-//! asked for. Every rejection is documented here:
+//! The grown `crud` surface (`CrudParams` in `crud.nim` + the `cmdCrud` parser
+//! in `cli.nim`) now expresses inputs the binding previously fail-closed on, so
+//! the binding **forwards** them:
 //!
-//! - [`VmCreateOptions::mounts`] — no crud mount flag; `create_vm` rejects.
-//! - [`VmCreateOptions::cloud_init`] — `cmdCrud` does not populate
-//!   `CrudParams` from `--user-data`; `create_vm` rejects.
-//! - [`VmCreateOptions::ssh_user`] — no `CrudParams.sshUser`; `create_vm`
-//!   rejects.
-//! - [`ExecOptions::cwd`] / [`ExecOptions::user`] / [`ExecOptions::timeout`] —
-//!   crud `exec` forwards only `--env` + argv; `exec` rejects when any is set.
+//! - [`VmCreateOptions::cloud_init`] → `--user-data <path>` (gosti reads the
+//!   file itself; the binding forwards the caller's path). gosti's
+//!   **backend-aware** guard succeeds on a backend that builds a NoCloud seed
+//!   (libvirt) and returns `backend-unavailable` (exit 4) on one that does not
+//!   — that rejection propagates as [`VmError::NotAvailable`], never swallowed.
+//! - [`VmCreateOptions::ssh_user`] → `--ssh-user <user>` (accept-advisory).
+//! - [`ExecOptions::cwd`] / [`ExecOptions::user`] / [`ExecOptions::timeout`] →
+//!   `--cwd <dir>` / `--run-as <user>` / `--timeout <sec>`; gosti realises them
+//!   as a portable, backend-agnostic guest-side argv wrap.
+//!
+//! ## Contract gaps (tracked for a gosti crud follow-up)
+//!
+//! A few trait inputs still cannot be honored. Rather than forward them
+//! silently, the binding **rejects (fails closed)** — a silent drop would let a
+//! caller boot a VM / run a command that quietly ignored what it asked for:
+//!
+//! - [`VmCreateOptions::mounts`] — the `--mount host:guest` flag parses, but no
+//!   gosti backend attaches shares yet (gosti's backend-aware guard would
+//!   reject with exit 4). To surface a precise, detail-carrying error instead
+//!   of a bare `NotAvailable`, the binding rejects early. Lift this to forward
+//!   `--mount host:guest` once a backend gains mount support.
 //! - [`VmOrchestrator::list_images`] — no `list_images` verb; returns
 //!   [`VmError::NotAvailable`] rather than a false "no images" success.
 //! - [`SshEndpoint::identity_file`] — the wire `SshEndpoint` carries only an
@@ -337,35 +348,34 @@ fn data_field<'a>(data: &'a Value, key: &str, verb: &str) -> Result<&'a Value, V
 impl GostiOrchestrator {
     /// Build the `create_vm` positional + flag argv from create options.
     ///
-    /// **Fails closed** on any create input the crud surface cannot forward
-    /// (mounts, cloud-init, ssh-user). Dropping them silently would let a later
-    /// PR wire gosti into the agent sandbox and boot a VM *without* its
-    /// cloud-init bootstrap — a severe invisible failure — so the caller must
-    /// get a loud error instead, mirroring the [`list_images`] posture.
+    /// Since the GOSTI2 crud surface grew (gosti dev), this **forwards** every
+    /// create input gosti can now express:
+    ///
+    /// - `cloud_init` → `--user-data <path>`. gosti reads the file itself, so
+    ///   the binding forwards the caller's path directly (no host-side copy).
+    ///   gosti applies a **backend-aware** guard: a backend that builds a
+    ///   NoCloud seed (libvirt) succeeds; one that does not returns
+    ///   `backend-unavailable` (exit 4), which propagates as
+    ///   [`VmError::NotAvailable`] — the loud failure is preserved, never
+    ///   swallowed.
+    /// - `ssh_user` → `--ssh-user <user>` (accept-advisory in gosti).
+    ///
+    /// It still **fails closed** on [`VmCreateOptions::mounts`]: the
+    /// `--mount host:guest` flag parses, but no gosti backend honors it yet
+    /// (gosti's backend-aware guard would reject it with exit 4). Rather than
+    /// spawn a subprocess only to receive a detail-less `NotAvailable`, the
+    /// binding rejects early with a precise message naming the dropped input.
+    /// When a gosti backend gains mount support this guard should be lifted to
+    /// forward `--mount host:guest` (mirroring the cloud-init forwarding).
     fn create_args(opts: &VmCreateOptions, name: &str) -> Result<Vec<String>, VmError> {
-        if opts.cloud_init.is_some() {
-            return Err(VmError::OperationFailed(
-                "gosti crud create_vm cannot yet express cloud-init user-data \
-                 (VmCreateOptions::cloud_init); refusing to create a VM that would \
-                 silently boot without its bootstrap payload"
-                    .to_owned(),
-            ));
-        }
         if !opts.mounts.is_empty() {
             return Err(VmError::OperationFailed(format!(
-                "gosti crud create_vm cannot yet express host-to-guest mounts \
-                 (VmCreateOptions::mounts, {} requested); refusing to create a VM \
-                 that would silently omit them",
+                "gosti crud create_vm cannot yet attach host-to-guest mounts \
+                 (VmCreateOptions::mounts, {} requested): the `--mount host:guest` \
+                 flag parses but no gosti backend honors it, so the binding refuses \
+                 rather than create a VM that would silently omit them",
                 opts.mounts.len()
             )));
-        }
-        if opts.ssh_user.is_some() {
-            return Err(VmError::OperationFailed(
-                "gosti crud create_vm cannot yet express a custom SSH user \
-                 (VmCreateOptions::ssh_user); refusing to create a VM that would \
-                 silently ignore it"
-                    .to_owned(),
-            ));
         }
 
         let mut args = vec![
@@ -384,6 +394,18 @@ impl GostiOrchestrator {
         if let Some(disk_gb) = opts.disk_gb {
             args.push("--disk-gb".to_owned());
             args.push(disk_gb.to_string());
+        }
+        // Cloud-init user-data: gosti reads the file at `--user-data <path>`
+        // itself, so forward the caller's path directly. Non-UTF-8 paths cannot
+        // be a crud argument (mapped to a clear error, not a panic).
+        if let Some(cloud_init) = opts.cloud_init {
+            args.push("--user-data".to_owned());
+            args.push(path_arg(cloud_init)?);
+        }
+        // SSH user: accept-advisory in gosti (a backend may ignore it).
+        if let Some(ssh_user) = opts.ssh_user {
+            args.push("--ssh-user".to_owned());
+            args.push(ssh_user.to_owned());
         }
         Ok(args)
     }
@@ -471,37 +493,34 @@ impl VmOrchestrator for GostiOrchestrator {
     }
 
     fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
-        // Fail closed on exec inputs the crud surface cannot forward: crud
-        // `exec` carries only `--env` + argv, so a set cwd/user/timeout would
-        // be silently ignored. Reject rather than run the command in the wrong
-        // directory / as the wrong user / without the requested deadline.
-        if opts.cwd.is_some() {
-            return Err(VmError::OperationFailed(
-                "gosti crud exec cannot yet express a working directory \
-                 (ExecOptions::cwd); refusing to run the command in the wrong cwd"
-                    .to_owned(),
-            ));
-        }
-        if opts.user.is_some() {
-            return Err(VmError::OperationFailed(
-                "gosti crud exec cannot yet express a run-as user \
-                 (ExecOptions::user); refusing to run the command as the wrong user"
-                    .to_owned(),
-            ));
-        }
-        if opts.timeout.is_some() {
-            return Err(VmError::OperationFailed(
-                "gosti crud exec cannot yet express a command timeout \
-                 (ExecOptions::timeout); refusing to run without the requested deadline"
-                    .to_owned(),
-            ));
-        }
-
         let mut args = vec![vm.clone()];
-        // `--env K=V` for each entry (cwd/user/timeout rejected above).
+        // `--env K=V` for each entry.
         for (key, value) in &opts.env {
             args.push("--env".to_owned());
             args.push(format!("{key}={value}"));
+        }
+        // Exec options gosti now realises as a portable, backend-agnostic
+        // guest-side argv wrap (`--cwd`/`--run-as`/`--timeout`): forward them.
+        // These must precede the `--` so gosti parses them as crud flags rather
+        // than command argv.
+        if let Some(cwd) = opts.cwd {
+            args.push("--cwd".to_owned());
+            args.push(cwd.to_owned());
+        }
+        if let Some(user) = opts.user {
+            args.push("--run-as".to_owned());
+            args.push(user.to_owned());
+        }
+        if let Some(timeout) = opts.timeout {
+            // gosti's `--timeout <sec>` is whole seconds (0 ⇒ no deadline).
+            // Round any sub-second remainder up so a small positive deadline is
+            // never silently dropped to "no timeout".
+            let mut secs = timeout.as_secs();
+            if timeout.subsec_nanos() > 0 {
+                secs = secs.saturating_add(1);
+            }
+            args.push("--timeout".to_owned());
+            args.push(secs.to_string());
         }
         // Everything after `--` is the guest command argv.
         args.push("--".to_owned());
