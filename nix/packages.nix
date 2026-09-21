@@ -869,10 +869,19 @@
           # Linux VM session runtime tools. The QEMU backend shells out to these
           # programs when importing images, creating NoCloud seeds, and moving
           # files in/out of guests.
+          #
+          # `vm-harness` (gosti) is the binary the Rust `GostiOrchestrator`
+          # drives. Linking it here puts it in `$out/bin`, which the `ah`
+          # wrapper prepends to PATH, so the bare `vm-harness` name that
+          # `ah_vm::backends::gosti::DEFAULT_GOSTI_BINARY` resolves is satisfied
+          # from the pinned store path — no manual host install. This is purely
+          # additive: gosti remains opt-in (`--orchestrator gosti` /
+          # `AH_VM_ORCHESTRATOR=gosti`), and `AH_VM_HARNESS_BIN` still overrides.
           vmSessionHardDeps = pkgs.lib.optionals isLinux [
             pkgs.qemu # qemu-system-*, qemu-img
             pkgs.cloud-utils # cloud-localds
             pkgs.openssh # ssh, scp, ssh-keygen
+            inputs'.vm-harness.packages.default # gosti `vm-harness` CLI
           ];
         in
         pkgs.runCommand "agent-harbor"
