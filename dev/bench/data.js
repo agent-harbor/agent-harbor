@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789960524499,
+  "lastUpdate": 1789964297346,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -7529,6 +7529,192 @@ window.BENCHMARK_DATA = {
             "value": 285.16,
             "unit": "ms",
             "extra": "285 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "5f3a68fcb758906e6b46925a3542a438f804713e",
+          "message": "fix(computer-use): stop the RustDesk startup test racing the settle window\n\n`start_fails_when_the_host_exits_during_startup` was flaky. Reproduced on\nthis macOS host at 61 failures in 400 runs (15.25%); every failure was the\nsame one, the `expect_err` reporting `state: Connected` with a real host\nPID. It needs fork/exec contention specifically, not CPU load: the fake\nhost is a freshly written `/bin/sh` script, and a first exec of a\nnever-before-seen executable is evaluated by the system before it runs.\nThat alone costs ~265 ms of the 400 ms window at idle on this machine, so\ntwo thirds of the budget was already spent before any contention; adding\nconcurrent first-execs pushes it over.\n\nThe provider was not at fault. `settle` already polls `try_wait` every\n20 ms and returns the moment the child is reaped, so it was never sleeping\naway time it could have used. The deeper point is that no window length is\ncorrect: a host can always die at window+1 ms, so \"did it survive startup?\"\nis a heuristic, and the branch under test is reached by a timing race\nrather than by construction.\n\nWhat actually failed was a second, unintended assertion. By running the\ndying host against the production window, the test also asserted \"400 ms is\nalways enough for `/bin/sh` to write two marker files and exit under load\".\nThat is false, and it is a property of the machine, not of the provider.\n\nThe window is now an injectable seam beside `with_executable` /\n`with_state_base` — `RustdeskProvider::with_startup_settle` — and only this\ntest overrides it, passing 30 s. Production is unchanged at 400 ms:\n`STARTUP_SETTLE` is still the value `new()` installs, it is the sole\nstruct-literal construction site, and `build_provider` takes it. The\noverride costs the test nothing, because on the death path `settle` returns\nas soon as the child is reaped; median run time is unmoved (321 ms to\n328 ms).\n\nRaising `STARTUP_SETTLE` was rejected. `settle` burns the whole window on\nthe *successful* path, so every real `start` would pay for one test's\ntiming margin — and it would only make the race rarer, never remove it.\nWorst-case spawn-to-exit observed here was 4.2 s, with 1.8 s, 2.1 s and\n3.6 s alongside it; the previous investigation saw 933 ms. Any constant\nthat covers that is one no production start should be charged.\n\nThe 400 ms default keeps its coverage: the six long-lived-host tests all\nstart through it, and they cannot inherit this coupling because they need\nthe host to survive the window and it sleeps for 120 s. Verified after the\nchange: 500 runs of the fixed test and 150 runs of the whole `process`\nmodule (1200 test executions) under the same contention, zero failures;\nand with `settle` mutated to report every host as having survived, the test\nfails 50 out of 50, so it is still non-vacuous.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T06:22:53+03:00",
+          "tree_id": "7333713542fe5469832632ddd3845cffef60b231",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/5f3a68fcb758906e6b46925a3542a438f804713e"
+        },
+        "date": 1789964295385,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2017.95,
+            "unit": "ms",
+            "extra": "2018 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2017.95,
+            "unit": "ms",
+            "extra": "2018 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2174.36,
+            "unit": "ms",
+            "extra": "2174 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.26,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2148.11,
+            "unit": "ms",
+            "extra": "2148 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 15.64,
+            "unit": "ms",
+            "extra": "16 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.74,
+            "unit": "ms",
+            "extra": "365 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.74,
+            "unit": "ms",
+            "extra": "365 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 506.38,
+            "unit": "ms",
+            "extra": "506 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 86.16,
+            "unit": "ms",
+            "extra": "86 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 128.65,
+            "unit": "ms",
+            "extra": "129 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 291.98,
+            "unit": "ms",
+            "extra": "292 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 414.53,
+            "unit": "ms",
+            "extra": "415 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 414.53,
+            "unit": "ms",
+            "extra": "415 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 580.33,
+            "unit": "ms",
+            "extra": "580 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 89.68,
+            "unit": "ms",
+            "extra": "90 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 164.82,
+            "unit": "ms",
+            "extra": "165 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 307.45,
+            "unit": "ms",
+            "extra": "307 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
