@@ -1596,8 +1596,8 @@
 *** Outstanding Tasks
     - [X] Re-expose remote-view start/stop/status on the public CLI in a *session-scoped* shape — keyed by =sessionId= from M1.a1's =DesktopSession= contract, mirroring how Interactive-Login-Requests keys its surface by request id — rather than restoring the global =remote_view_cmd.rs= that =login_request_m6.rs= forbids. *Done 2026-09-21:* =ah desktop session remote-view start|stop|status=, with a =remote-view-<session_id>.json= registry entry per session, the same symlink-refusing atomic-rename =0600= write discipline as the login surface registry, and a teardown that signals only the named session's PIDs. =login_request_m6.rs= still passes and still fails when a forbidden argument name is introduced. This was the fourth of M3.d's four RustDesk clauses.
     - [X] Re-expose the same three verbs on the *MCP* surface. *Done 2026-09-21, and it was the contract-touching change this task said it would be.* =DesktopRequest= gains =RemoteViewStart= / =RemoteViewStop= / =RemoteViewStatus=; =crates/ah-domain-types/= is no longer at a zero diff. The admission test is the one M3.c applied when it *refused* a =Windows= variant — being in that enum claims both substrates answer the verb — and remote view passes it because =RemoteViewProvider= already carries the Linux =Wayvnc= arm behind the same provider-neutral trait. The tools are declared and mapped in =mcp_tools.rs= and executed in =mcp_exec.rs= through the CLI verbs' own functions, ahead of the =routed()= gate so they are not inert on Linux. The owner key is carried by the type (=session: String=, not =Option=) and the one remaining hole, a present-but-blank key, is closed at the mapping boundary. =login_request_m6.rs= is byte-identical and still passes.
-    - [ ] Rewrite =tests/computer-use/e2e_linux_remote_view_start_stop_preserves_session_identity.sh= against the session-scoped verbs and run it on a Linux host. The file still drives the deleted global =ah desktop remote-view-start= / =-stop= / =-status=, so it cannot pass on any tree and has not since 2026-07-16; its verification entry is =pending=, which is why nothing reported it. The same Linux host is the only place the RustDesk argv/env *spelling* (=--server=, =--password=, =RENDEZVOUS_SERVER=/=RELAY_SERVER=, =XDG_CONFIG_HOME=) can be measured, so the two are worth doing in one sitting. Until this and =e2e_linux_screenshot_recording_pipeline= are measured, this milestone's =:status:= stays =partially_completed= — every deliverable box is now =[X]=, but a milestone whose verification entries are both =pending= has not been verified, and one of them named a surface that no longer existed.
-    - [X] Give =RustdeskProvider= a real implementation before wiring it to a public verb. *Done 2026-09-21, and this ordering was honoured:* the provider was made real *first*, so the verb has never routed to a stub. It now spawns the host detached, captures the real child PID, fails the start when the child exits inside its settle window, reports the live PIDs through =RemoteViewOperations::pids=, and terminates *and reaps* on stop. The surface layer refuses to register an entry for a provider that reports no host process, so "start succeeded" can no longer mean "nothing is running". The launch/track/stop/reap logic is unit-tested against an injected fake host binary because RustDesk cannot be installed on Darwin at all; the RustDesk argv/env *spelling* still needs one measurement on a Linux host with a real =rustdesk= and is isolated in the pure =rustdesk_args= / =rustdesk_env= functions for that reason.
+    - [ ] Rewrite =tests/computer-use/e2e_linux_remote_view_start_stop_preserves_session_identity.sh= against the session-scoped verbs and run it on a Linux host. The file still drives the deleted global =ah desktop remote-view-start= / =-stop= / =-status=, so it cannot pass on any tree and has not since 2026-07-16; its verification entry is =pending=, which is why nothing reported it. This no longer carries the RustDesk argv/env *spelling* with it: that was settled from upstream source at tag =1.4.6= --- the version =flake.lock= pins --- on 2026-09-21 and is no longer waiting on a host. What the Linux host is still needed for is narrower than it once read and is listed in Implementation Details: the id a viewer dials. The single-host-per-machine IPC limit and the root-=--service= config sync were listed here as needing the host too; they do not, and are now recorded as settled from upstream source alongside the argv spelling. Until this and =e2e_linux_screenshot_recording_pipeline= are measured, this milestone's =:status:= stays =partially_completed= — every deliverable box is now =[X]=, but a milestone whose verification entries are both =pending= has not been verified, and one of them named a surface that no longer existed.
+    - [X] Give =RustdeskProvider= a real implementation before wiring it to a public verb. *Done 2026-09-21, and this ordering was honoured:* the provider was made real *first*, so the verb has never routed to a stub. It now spawns the host detached, captures the real child PID, fails the start when the child exits inside its settle window, reports the live PIDs through =RemoteViewOperations::pids=, and terminates *and reaps* on stop. The surface layer refuses to register an entry for a provider that reports no host process, so "start succeeded" can no longer mean "nothing is running". The launch/track/stop/reap logic is unit-tested against an injected fake host binary because RustDesk cannot be installed on Darwin at all. *The argv/env spelling, recorded here on 2026-09-21 as needing a Linux measurement, needed none and was wrong in every clause; it was corrected on 2026-09-21 by reading upstream RustDesk at tag =1.4.6= --- the version this tree's =flake.lock= pins, via the root =nixpkgs= that follows =nixos-modules/nixpkgs-unstable= at rev =549bd84d6279f9852cae6225e372cc67fb91a4c1= --- and its =hbb_common= submodule at =48c37de3e6c4e399af6f51ca20e8e3e1fd037976=.* See this milestone's Implementation Details for the citations, for the two limitations that are likewise settled from source, and for the one thing that genuinely does still need a live host.
 
 ** M2.f: Linux OCR and visual fallback
    :PROPERTIES:
@@ -3490,7 +3490,7 @@
 
 *** Deliverables
     - [X] Implement screenshot and recording for the managed-permission macOS image. *Implemented, routed through the isolated session, and measured on a freshly built guest.* =ah desktop screenshot= and =ah desktop record --duration= were =bail!("only implemented for Linux")= on every non-Linux platform before this milestone; they now capture through =screencapture(1)= — Apple's own front-end to ScreenCaptureKit — dispatched into the managed image's long-lived =agent-harbor= Aqua session as the same signed-bundle LaunchAgent M3.c established, and they describe what they captured with the M1.c artifact manifest, reused unchanged. Measured on a freshly built guest (macOS 26.5 / 25F71, arm64, =--no-graphics=): a *2048x1536 PNG* of the isolated session's desktop, and a *2048x1536 H.264 recording of 2.97 s* in a QuickTime container. M3.c's outstanding task "=screenshot= and =record= still run in the caller's context" is closed by this.
-    - [-] Reuse upstream RustDesk as the intervention path through the provider-neutral contract. *Blocked on packaging alone as of 2026-09-21; it was blocked on four clauses, and two of them are now closed.* The milestone's =:status:= is deliberately left as it was, because the roundtrip this deliverable names still cannot run here. *Clause 3 --- the provider --- is closed.* =rustdesk_provider.rs= was a state-tracking stub that reached =Connected= with a placeholder =host_pid = Some(0)= and launched nothing; it now spawns a real host detached with =setsid=, fails the start when that host dies inside its settle window, reports the real child PIDs through =RemoteViewOperations::pids=, and terminates *and reaps* on stop. *Clause 4 --- the public entry point --- is closed.* The clause read "there is no =ah desktop remote-view= command at all; =RustdeskProvider= is declared as a module in =mod.rs= and called from nowhere", and on 2026-09-20 that was measured true against the tree (=ah desktop --help=, a real =tools/list= against the MCP stdio server, and a workspace-wide search for =RustdeskProvider=). *Neither half of it is true any more.* =ah desktop session remote-view start|stop|status= is the public entry point, keyed by the desktop =sessionId= and backed by a sessionId-keyed surface registry that mirrors Interactive-Login-Requests' request-id-keyed one, and =session_remote_view.rs= is a real caller of the provider. It is deliberately *not* the global =ah desktop remote-view= that =specs/Interactive-Login-Requests.md= §"Guarantees That Fix Current Bugs" #2/#3 retired: every verb takes =--session=, which the two shell suites now assert as a *property* (each verb struct named by the subcommand enum must declare the owner key, and finding no verbs at all fails rather than passing vacuously) rather than by banning the retired identifiers --- =crates/ah-cli/tests/login_request_m6.rs= is unchanged, still passes, and still forbids those identifiers tree-wide, demonstrated by reintroducing =RemoteViewStartArgs= and watching it fail. *The surface is bounded by its session, and that was a real defect before it was a claim.* The host is =setsid=-detached so a later =ah= process can stop it, which also puts it outside =terminate_process='s process-group sweep: measured with the real verb, =ah desktop session kill= left the host running and the registry entry orphaned, after which =remote-view stop --session <id>= could no longer even resolve the id --- a live remote-control surface, still on the relay with its password, unreachable through the CLI. Every path that ends a desktop session now tears the surface down explicitly (=kill_one=, the lifecycle host's own exit covering SIGTERM and the idle reaper, and =unregister_session= for =DesktopSessionLifecycle::drop=), with =reap_orphaned_surfaces= on =session list= / =session kill= as the backstop for a SIGKILLed host that runs no cleanup at all. Re-measured with the same verb afterwards: the host is gone and the entry removed; reverting the wiring reproduces the survival. *Clauses 1 and 2 --- nixpkgs' =badPlatforms= on both Darwin arches and the =optionals isLinux= confinement that records it --- are untouched, and are now the whole of the blocker.* *What is verified where:* the provider's launch/track/stop/reap logic is unit-tested on this macOS host against an injected fake host binary (=RustdeskProvider::with_executable=), because there is no =rustdesk= on Darwin to test against and none was obtained; the *RustDesk argv and env spelling* those tests drive is therefore unverified and needs a Linux host with a real RustDesk, which is why it is isolated in the pure =rustdesk_args= / =rustdesk_env= functions. See Implementation Details for what unblocking the packaging costs. *The conflict clause 4 implied was resolved in this milestone's favour rather than M2.e's, and M2.e has since caught up.* M2.e carried an =[X]= claiming that very surface was exposed while the code had been deleted by commit =d8f2a5e82=; it was downgraded to =[-]= on 2026-09-20, re-earned its CLI half on 2026-09-21 and its MCP half the same day, and the box is =[X]= again. The surface it now describes is *not* the one it originally claimed — this one is session-scoped and that one was global — and that distinction is what the two shell suites' property check exists to keep true, on both the CLI and the MCP surface. M2.e's =:status:= stays =partially_completed= regardless, on its verification entries rather than its deliverables; see its Outstanding Tasks.
+    - [-] Reuse upstream RustDesk as the intervention path through the provider-neutral contract. *Blocked on packaging alone as of 2026-09-21; it was blocked on four clauses, and two of them are now closed.* The milestone's =:status:= is deliberately left as it was, because the roundtrip this deliverable names still cannot run here. *Clause 3 --- the provider --- is closed.* =rustdesk_provider.rs= was a state-tracking stub that reached =Connected= with a placeholder =host_pid = Some(0)= and launched nothing; it now spawns a real host detached with =setsid=, fails the start when that host dies inside its settle window, reports the real child PIDs through =RemoteViewOperations::pids=, and terminates *and reaps* on stop. *Clause 4 --- the public entry point --- is closed.* The clause read "there is no =ah desktop remote-view= command at all; =RustdeskProvider= is declared as a module in =mod.rs= and called from nowhere", and on 2026-09-20 that was measured true against the tree (=ah desktop --help=, a real =tools/list= against the MCP stdio server, and a workspace-wide search for =RustdeskProvider=). *Neither half of it is true any more.* =ah desktop session remote-view start|stop|status= is the public entry point, keyed by the desktop =sessionId= and backed by a sessionId-keyed surface registry that mirrors Interactive-Login-Requests' request-id-keyed one, and =session_remote_view.rs= is a real caller of the provider. It is deliberately *not* the global =ah desktop remote-view= that =specs/Interactive-Login-Requests.md= §"Guarantees That Fix Current Bugs" #2/#3 retired: every verb takes =--session=, which the two shell suites now assert as a *property* (each verb struct named by the subcommand enum must declare the owner key, and finding no verbs at all fails rather than passing vacuously) rather than by banning the retired identifiers --- =crates/ah-cli/tests/login_request_m6.rs= is unchanged, still passes, and still forbids those identifiers tree-wide, demonstrated by reintroducing =RemoteViewStartArgs= and watching it fail. *The surface is bounded by its session, and that was a real defect before it was a claim.* The host is =setsid=-detached so a later =ah= process can stop it, which also puts it outside =terminate_process='s process-group sweep: measured with the real verb, =ah desktop session kill= left the host running and the registry entry orphaned, after which =remote-view stop --session <id>= could no longer even resolve the id --- a live remote-control surface, still on the relay with its password, unreachable through the CLI. Every path that ends a desktop session now tears the surface down explicitly (=kill_one=, the lifecycle host's own exit covering SIGTERM and the idle reaper, and =unregister_session= for =DesktopSessionLifecycle::drop=), with =reap_orphaned_surfaces= on =session list= / =session kill= as the backstop for a SIGKILLed host that runs no cleanup at all. Re-measured with the same verb afterwards: the host is gone and the entry removed; reverting the wiring reproduces the survival. *Clauses 1 and 2 --- nixpkgs' =badPlatforms= on both Darwin arches and the =optionals isLinux= confinement that records it --- are untouched, and are now the whole of the blocker.* *What is verified where:* the provider's launch/track/stop/reap logic is unit-tested on this macOS host against an injected fake host binary (=RustdeskProvider::with_executable=), because there is no =rustdesk= on Darwin to test against and none was obtained; the *RustDesk argv and env spelling* those tests drive was recorded here as unverified-pending-a-Linux-host, and that was wrong twice over --- it needed no host, and it was not merely unverified but incorrect. It was measured against upstream source at tag =1.4.6= --- the version =flake.lock= pins --- on 2026-09-21 and corrected; what a live host is still needed for, and what turned out not to need one after all, is enumerated in Implementation Details. See Implementation Details for what unblocking the packaging costs. *The conflict clause 4 implied was resolved in this milestone's favour rather than M2.e's, and M2.e has since caught up.* M2.e carried an =[X]= claiming that very surface was exposed while the code had been deleted by commit =d8f2a5e82=; it was downgraded to =[-]= on 2026-09-20, re-earned its CLI half on 2026-09-21 and its MCP half the same day, and the box is =[X]= again. The surface it now describes is *not* the one it originally claimed — this one is session-scoped and that one was global — and that distinction is what the two shell suites' property check exists to keep true, on both the CLI and the MCP surface. M2.e's =:status:= stays =partially_completed= regardless, on its verification entries rather than its deliverables; see its Outstanding Tasks.
 
 *** Verification
     - test_name: just computer-use-macos-isolated-screenshot-recording
@@ -3615,17 +3615,157 @@
     and the boundary is stated rather than blurred.* Verified here, on macOS:
     that =start= launches a real process whose PID is live and non-sentinel (the
     fake writes its own argv and environment to a file, which a placeholder PID
-    cannot do); that the relay endpoint and the per-session =XDG_CONFIG_HOME=
-    state directory reach the *process*, not merely the provider struct; that
-    =pids()= reports the live child and is empty after stop; that a host exiting
-    at startup, or a missing binary, fails the start rather than reporting
-    =Connected=; that stop terminates *and reaps*; and that two sessions own
-    independent surfaces whose stops do not cross. Not verified here, and needing
-    a Linux host with a real =rustdesk=: the argv and environment *spelling*
-    (=--server=, =--password=, =RENDEZVOUS_SERVER=/=RELAY_SERVER=,
-    =XDG_CONFIG_HOME= for per-session state). That spelling is isolated in the
-    pure =rustdesk_args= / =rustdesk_env= functions so one Linux measurement can
-    correct it without touching the lifecycle logic.
+    cannot do); that the per-session =XDG_CONFIG_HOME= state directory reaches
+    the *process*, and that the host's config is already seeded underneath it by
+    the time that process is running, rather than being held in the provider
+    struct; that =pids()= reports the live child and is empty after stop; that a
+    host exiting at startup, or a missing binary, fails the start rather than
+    reporting =Connected=; that stop terminates *and reaps*; and that two
+    sessions own independent surfaces whose stops do not cross. *That last one
+    is a property of the session-scoped layer, not of RustDesk*, and the
+    distinction is load-bearing: the fake host has no process-wide singleton,
+    whereas a real =rustdesk= does, so two concurrent real hosts on one Linux
+    box cannot both survive --- settled from source below, not pending a
+    measurement. *The argv/env spelling was recorded
+    here as "needs a Linux host with a real =rustdesk=". It needed no host, and
+    it was not merely unverified --- it was wrong in every clause.* Measured
+    2026-09-21 against upstream RustDesk at tag =1.4.6= --- *the version this
+    tree's =flake.lock= pins*: the lock's root =nixpkgs= follows
+    =nixos-modules/nixpkgs-unstable=, rev
+    =549bd84d6279f9852cae6225e372cc67fb91a4c1=, and =nix eval
+    github:NixOS/nixpkgs/549bd84d6279...#rustdesk.src.rev= is =refs/tags/1.4.6=,
+    with =nix/package-sets/computer-use.nix= line 285 taking =pkgs.rustdesk=
+    unoverridden. (An earlier draft of this entry cited 1.4.3 on the strength of
+    a bare =nix eval nixpkgs#rustdesk.version=, which resolves the *developer's
+    flake registry* rather than this tree's lock. Every conclusion below
+    survived re-reading at 1.4.6; only the line numbers moved, and one claim
+    became strictly stronger. The provenance method, not the finding, was the
+    defect --- cite the lock.) Its =hbb_common= submodule is
+    =48c37de3e6c4e399af6f51ca20e8e3e1fd037976=. The upstream files read were
+    =src/core_main.rs=, =src/common.rs=, =src/server.rs=, =src/ipc.rs=,
+    =src/rendezvous_mediator.rs=, =src/server/connection.rs=,
+    =libs/hbb_common/src/config.rs= and
+    =libs/hbb_common/src/password_security.rs=, plus =directories-next 2.0.0=:
+
+    - =--server= is matched as =args[0]= and *consumes no operand* (upstream
+      core_main.rs lines 374-399); it means "be the host", beside =--service= and
+      =--tray=, and runs =start_server(true, false)= -> =RendezvousMediator::start_all()=
+      (upstream server.rs lines 576 and 612). The endpoint the old code wrote
+      after it was an unread =args[1]=.
+    - =--password= as =args[0]= (upstream core_main.rs lines 414-434) is the
+      *set-the-password-and-exit* command: it requires =is_installed() && is_root()=,
+      delivers over IPC to an already-running service, and then returns, i.e. the
+      process exits --- and at 1.4.6 it is refused outright when settings or
+      permanent-password changes are disabled (lines 415 and 419). The
+      connect-path =--password= / =--relay= at lines 750 and
+      755 are sub-flags of =core_main_invoke_new_connection= --- the *connect*
+      path, where this machine dials out to a peer.
+    - There are *no runtime environment variables* in RustDesk's config layer.
+      =libs/hbb_common/src/config.rs= reads none at all --- its only =std::env=
+      uses are =current_dir= / =temp_dir= (lines 654, 657, 754) --- and at 1.4.6
+      the name =RENDEZVOUS_SERVER= does not occur in the Rust source *anywhere*.
+      Its sole occurrence in the whole tree is =.github/workflows/playground.yml=
+      line 27, a CI secret for a custom build. The
+      =option_env!("RENDEZVOUS_SERVER")= that older RustDesk carried is gone:
+      the tree holds exactly one =option_env!= and it reads =TEST_TCP=
+      (rendezvous_mediator.rs line 403), while =using_public_server=
+      (common.rs lines 1735-1737) now consults only the config option. This is
+      *stronger* than the claim the 1.4.3 draft made: the variable is not a
+      compile-time constant, it is nothing. =RELAY_SERVER= likewise occurs
+      nowhere as an environment-variable or identifier name --- what does exist
+      is =OPTION_RELAY_SERVER= (config.rs line 2665), the Rust const naming the
+      ="relay-server"= *config option*, which is a different thing and is not
+      read from the environment. Both environment variables were inert.
+
+    *What the host actually reads is its TOML config, so the provider now seeds
+    that and runs a bare =--server=.* =XDG_CONFIG_HOME= is the one variable that
+    matters: =Config::path= (hbb_common config.rs lines 662-685) resolves through
+    =directories_next::ProjectDirs::from("", org, &APP_NAME)= --- =APP_NAME=
+    being ="RustDesk"= (config.rs line 61) --- whose Linux =config_dir= is
+    =$XDG_CONFIG_HOME/<lowercased app name>= (directories-next lin.rs lines 61
+    and 80-84), i.e. =<state_dir>/rustdesk=; the two file names come from
+    =Config::file_= (config.rs line 621) plus =with_extension= (line 1407).
+    Under that directory the provider writes
+    =RustDesk2.toml= with =custom-rendezvous-server= (the option
+    =Config::get_rendezvous_server= reads, hbb_common config.rs lines 768 and
+    2646, reached through =Config::get_option= at line 1100 over =Config2.options=
+    at line 226, whose file is =Config2::file= at line 479) and, when a token
+    exists, the =verification-method= option set to
+    =use-permanent-password= (password_security.rs lines 42-51, so the seeded
+    token is the *only* credential rather than sharing acceptance with a
+    six-character one-time password); and =RustDesk.toml= with the permanent
+    password
+    (=Config::get_permanent_password=, config.rs line 1166), seeded only when
+    absent because that file also carries the id the host generates for itself
+    (config.rs lines 590-601) *and its signing key pair* (the =Config= struct's
+    =key_pair= field at line 190, generated and stored by =Config::get_key_pair=
+    at lines 974-995) --- so clobbering it would not merely change the id a
+    viewer dials, it would rotate the key pair that authenticates the host, which
+    is a stronger reason for seed-only-when-absent than the one first written
+    here. A plaintext seed is accepted verbatim and
+    re-stored encrypted (password_security.rs lines 136-155, config.rs lines 564
+    and 608-612). =relay-server= is deliberately left *unset*: =get_relay_server=
+    (upstream rendezvous_mediator.rs lines 742-750) falls back to what the rendezvous
+    server advertises and then to =increase_port(host, +1)= --- and
+    =RENDEZVOUS_PORT= is 21116 against =RELAY_PORT= 21117 (config.rs lines
+    112-113), so that +1 is exactly the colocated
+    hbbr --- writing the hbbs endpoint there, as the old =RELAY_SERVER= would
+    have, aims the relay at the signalling port.
+
+    Two apparent alternatives were checked and rejected, so they do not get
+    re-litigated: =--import-config <path>= (upstream core_main.rs line 400,
+    =import_config= at 706) only stores when the source file is *older* than the
+    executable (lines 717-718), and a Nix-built =rustdesk= has an epoch mtime, so a
+    freshly written seed is always silently skipped; and the
+    =HARD_SETTINGS["password"]= fallback (hbb_common config.rs line 1169) is fed
+    only by a =custom.txt= blob (common.rs lines 1785-1797) whose signature must
+    verify against a public key hardcoded in the binary (common.rs lines
+    1883-1893, key at line 1888) before any of it reaches =HARD_SETTINGS=
+    (lines 1946-1953).
+
+    *Two further limitations are settled from upstream source --- they need a
+    live host no more than the argv spelling did.* An earlier revision of this
+    entry filed the first of them under "genuinely still needs a live
+    =rustdesk=", which repeats exactly the category error this correction
+    exists to fix: it is answerable, and answered, by reading the source.
+
+    (1) *Per-session isolation of remote-view hosts does not hold for two
+    concurrent real hosts on one Linux box --- the second session's host dies at
+    startup.* The IPC socket path is =/tmp/<APP_NAME>/ipc= (hbb_common config.rs
+    lines 724, 743, 746) with =APP_NAME= fixed at ="RustDesk"= (line 61): not
+    per-session, and no environment variable moves it. =new_listener= (upstream
+    ipc.rs line 429) calls =check_pid= (line 432), which on finding a live peer
+    returns early and deliberately leaves that peer's socket in place (ipc.rs
+    lines 993 and 1007-1009, unlinking the path only at line 1018 once the peer
+    is gone); the bind then fails and =start_server= turns the error into
+    =std::process::exit(-1)= (upstream server.rs lines 592-598). So
+    =XDG_CONFIG_HOME= isolates the *config*, not the host.
+
+    *This is a product consequence, not a footnote.* =rustdesk_provider.rs= and
+    =session_remote_view.rs= advertise per-session isolation, and a unit test
+    asserts that two sessions own independent surfaces whose stops do not cross.
+    Both are true, and both are true of the *injected fake host* those tests
+    drive; neither says anything about a second concurrent =rustdesk=. The
+    session-scoped layer --- registry key, host identity, PID set, scoped =stop=
+    --- is correct and stays as it is; the ceiling sits underneath it, in
+    upstream, and today one Linux box supports one live RustDesk host at a time
+    whichever session owns it. The test is kept and unweakened, its doc-comment
+    now saying which of the two properties it proves; lifting the ceiling needs
+    an upstream change (a configurable IPC path) or one host multiplexed across
+    sessions. (2) A root =rustdesk --service= on the same box overwrites the
+    seeded config, because =sync_and_watch_config_dir= (upstream server.rs line
+    724, applying at lines 745-755) pulls =Config=/=Config2= from the root
+    service over the =_service= IPC and applies them.
+
+    *One thing genuinely does still need a live =rustdesk= plus a live hbbs, and
+    is recorded rather than guessed.* The provider never learns the RustDesk
+    id a viewer must dial: =--get-id= (upstream core_main.rs lines 453-455) answers it
+    only by asking an already-running host over IPC, so it is a probe, not
+    something derivable here; seeding a plaintext =id= is accepted by
+    =Config::load= (hbb_common config.rs lines 583-589) when =enc_id= is empty,
+    but whether hbbs accepts a non-numeric id is not answerable from the client
+    source. All of the above is stated in the module docs of
+    =rustdesk_provider.rs= as well.
 
     *The MCP half, deferred here and delivered on 2026-09-21.* M2.e's deliverable
     names "the public CLI *and MCP* surfaces", and when this milestone's RustDesk

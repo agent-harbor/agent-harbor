@@ -30,17 +30,110 @@
 //! deliberately no sentinel/placeholder PID anywhere in this file: a status
 //! reporting `Connected` must correspond to a process that exists.
 //!
+//! # How a headless RustDesk host is actually configured
+//!
+//! Everything below was read out of upstream RustDesk at tag **`1.4.6`** — the
+//! version this repo's `flake.lock` pins. The lock's root `nixpkgs` *follows*
+//! `nixos-modules/nixpkgs-unstable`, rev
+//! `549bd84d6279f9852cae6225e372cc67fb91a4c1`; `nix eval
+//! github:NixOS/nixpkgs/549bd84d6279…#rustdesk.src.rev` is `refs/tags/1.4.6`,
+//! and `nix/package-sets/computer-use.nix` takes `pkgs.rustdesk` unoverridden.
+//! (Resolving a bare `nixpkgs#rustdesk` instead answers whatever a developer's
+//! *flake registry* points at, not this tree's lock, and that is how an earlier
+//! draft of these notes came to be anchored to the wrong version.) The matching
+//! `libs/hbb_common` submodule is `48c37de3e6c4e399af6f51ca20e8e3e1fd037976`.
+//!
+//! These notes replace an earlier, unmeasured guess (`--server <endpoint>
+//! --password <token>` plus `RENDEZVOUS_SERVER`/`RELAY_SERVER` in the
+//! environment) that this provider inherited; **every clause of that guess was
+//! wrong**, and none of it needed a Linux host to disprove:
+//!
+//! - `--server` is matched as `args[0]` and **consumes no operand**
+//!   (`src/core_main.rs:374`-`:399`); it means *"be the host"*, sitting beside
+//!   `--service`/`--tray`, and runs `start_server(true, false)` →
+//!   `RendezvousMediator::start_all()` (`src/server.rs:576`, `:612`). An
+//!   endpoint written after it is simply an unread `args[1]`.
+//! - `--password` as `args[0]` (`src/core_main.rs:414`-`:434`) is the
+//!   *set-the-password-and-exit* command. It requires `is_installed() &&
+//!   is_root()`, delivers over IPC to an already-running service, and then
+//!   returns `None`, i.e. the process exits — and at this version it is
+//!   additionally refused outright when settings or permanent-password changes
+//!   are disabled (`:415`, `:419`). The connect-path `--password` / `--relay`
+//!   at `src/core_main.rs:750`/`:755` are sub-flags of
+//!   `core_main_invoke_new_connection` — the *connect* path, where this
+//!   machine dials out to a peer — which is not what a host does.
+//! - There are **no runtime environment variables** in RustDesk's config
+//!   layer. `libs/hbb_common/src/config.rs` reads none at all — its only
+//!   `std::env` uses are `current_dir`/`temp_dir` (`:654`, `:657`, `:754`) —
+//!   and at this version the name `RENDEZVOUS_SERVER` does not occur anywhere
+//!   in the Rust source. Its sole occurrence in the whole tree is
+//!   `.github/workflows/playground.yml:27`, a CI secret for a custom build.
+//!   The `option_env!("RENDEZVOUS_SERVER")` that older RustDesk carried is
+//!   gone: the tree contains exactly one `option_env!` and it reads `TEST_TCP`
+//!   (`src/rendezvous_mediator.rs:403`), while `using_public_server`
+//!   (`src/common.rs:1735`-`:1737`) now consults only the config option. So the
+//!   variable is not merely a compile-time constant — it is nothing at all.
+//!   `RELAY_SERVER` likewise occurs nowhere as an environment-variable or
+//!   identifier name; what *does* exist is `OPTION_RELAY_SERVER`
+//!   (`config.rs:2665`), the Rust const naming the `"relay-server"` **config
+//!   option**. Both environment variables were therefore inert.
+//!
+//! What a host does read is its TOML config, so this provider **seeds that
+//! config** and then runs the host with a bare `--server`:
+//!
+//! - `XDG_CONFIG_HOME` → the per-session state dir. `Config::path`
+//!   (`hbb_common/src/config.rs:662`-`:685`) resolves through
+//!   `directories_next::ProjectDirs::from("", org, &APP_NAME)` — `APP_NAME`
+//!   being `"RustDesk"` (`config.rs:61`) — whose Linux `config_dir` is
+//!   `$XDG_CONFIG_HOME/<lowercased app name>`
+//!   (`directories-next-2.0.0/src/lin.rs:61`, `:80`-`:84`) — hence
+//!   `<state_dir>/rustdesk`, which is what [`rustdesk_config_dir`] returns.
+//!   The variable must be absolute to be honoured (`lin.rs:61`), and it is. The
+//!   two file names come from `Config::file_` (`config.rs:621`) plus
+//!   `with_extension` (`config.rs:1407`).
+//! - `RustDesk2.toml` ← [`rustdesk_server_config`]. The rendezvous endpoint is
+//!   the `custom-rendezvous-server` option (`config.rs:2646`), read by
+//!   `Config::get_rendezvous_server` (`config.rs:768`, `:771`) out of
+//!   `Config2.options` (`config.rs:226`, reached through `Config::get_option`
+//!   at `config.rs:1100`), which is this file (`Config2::file`,
+//!   `config.rs:479`). `relay-server` is deliberately **left unset**:
+//!   `get_relay_server` (`src/rendezvous_mediator.rs:742`-`:750`) falls back to
+//!   what the rendezvous server hands out and then to `increase_port(host, +1)`
+//!   — and `RENDEZVOUS_PORT` is 21116 against `RELAY_PORT` 21117
+//!   (`config.rs:112`-`:113`), so `+1` is exactly the colocated hbbr. Writing
+//!   the hbbs endpoint there — as the old `RELAY_SERVER` did — would aim the
+//!   relay at the signalling port.
+//! - `RustDesk.toml` ← [`rustdesk_identity_config`], seeded only when absent.
+//!   `Config::get_permanent_password` (`config.rs:1166`) reads the `password`
+//!   field of this file; `Config::load` (`config.rs:564`, `:567`) passes it
+//!   through `decrypt_str_or_original`, which returns a non-ciphertext string
+//!   verbatim (`hbb_common/src/password_security.rs:136`-`:155`) and re-stores
+//!   it encrypted (`config.rs:608`-`:612`). So a plaintext seed is accepted
+//!   once and self-encrypts. It is *not* rewritten on a later `start`, because
+//!   the same file is where RustDesk keeps **both** the id it generated
+//!   (`config.rs:590`-`:601`) and the signing key pair that identifies it
+//!   (the `Config` struct's `key_pair` field, `config.rs:190`, generated and
+//!   stored by `Config::get_key_pair` at `config.rs:974`-`:995`). Clobbering it
+//!   would not merely change the id a viewer is dialling — it would rotate the
+//!   host's key pair as well.
+//!
 //! # Config-field interpretation for this provider
 //!
-//! - `server_endpoint` — the self-hosted hbbs/hbbr rendezvous endpoint, passed
-//!   to the host through `RENDEZVOUS_SERVER` / `RELAY_SERVER`.
-//! - `access_token` — the host's permanent access password (`--password`).
-//! - `host_id` — per-session identity. It is not settable on the RustDesk side
-//!   (the id is derived by the host itself), so it is used here to give each
-//!   session its **own** RustDesk state directory via `XDG_CONFIG_HOME`. Two
-//!   concurrent sessions sharing `~/.config/rustdesk` would fight over the same
-//!   id and password file; this is the same per-session isolation reason that
-//!   makes `wayvnc_provider` give each host its own control socket.
+//! - `server_endpoint` — the self-hosted hbbs rendezvous endpoint, written as
+//!   `custom-rendezvous-server`.
+//! - `access_token` — the host's permanent access password, seeded into
+//!   `RustDesk.toml`. It also pins `verification-method =
+//!   "use-permanent-password"` (`password_security.rs:42`-`:51`), because the
+//!   default `UseBothPasswords` additionally mints a six-character one-time
+//!   password that grants the same control of an unattended host. The option is
+//!   only set when a token exists: with no valid password at all,
+//!   `approve-mode`'s default `Both` demands a human click
+//!   (`src/server/connection.rs:2300`-`:2303`,
+//!   `password_security.rs:72`), and nothing could connect.
+//! - `host_id` — per-session identity. It names the state directory, so each
+//!   session gets its own RustDesk config root rather than sharing
+//!   `~/.config/rustdesk`. It is **not** the RustDesk id a viewer dials; see
+//!   below.
 //! - `web_client_url` — recorded for the viewer handle; this provider does not
 //!   serve the web client itself (the self-hosted RustDesk web client does).
 //!
@@ -49,13 +142,63 @@
 //! The process management here — spawn, PID capture, startup-liveness gate,
 //! terminate/reap, cross-process PID reporting — is unit-tested against an
 //! injected launcher ([`RustdeskProvider::with_executable`]) pointed at a
-//! controllable fake host. **The exact RustDesk argv/env spelling is not
-//! verified on macOS**: `pkgs.rustdesk` declares `meta.badPlatforms` for both
-//! Darwin arches, so `nix/package-sets/computer-use.nix` confines it to
-//! `lib.optionals isLinux` and no binary exists on a Darwin host. The
-//! command-shape is factored into the pure [`rustdesk_args`] /
-//! [`rustdesk_env`] functions precisely so a Linux host with a real RustDesk
-//! can correct it in one place without touching the lifecycle logic.
+//! controllable fake host. The command shape and the seeded config are pure
+//! functions ([`rustdesk_args`], [`rustdesk_env`], [`rustdesk_server_config`],
+//! [`rustdesk_identity_config`]) tested on every platform, including the Darwin
+//! hosts where no RustDesk binary can exist: `pkgs.rustdesk` declares
+//! `meta.badPlatforms` for both Darwin arches, so
+//! `nix/package-sets/computer-use.nix` confines it to `lib.optionals isLinux`.
+//!
+//! Two limitations are **settled from upstream source** — they needed a live
+//! host no more than the argv spelling above did, and are stated here as
+//! findings rather than as things still to measure:
+//!
+//! 1. *Per-session isolation of remote-view hosts does not hold for two
+//!    concurrent **real** hosts on one Linux box: the second session's host dies
+//!    at startup.* The IPC socket path is `/tmp/<APP_NAME>/ipc`
+//!    (`config.rs:724`, `:743`, `:746`) with `APP_NAME` fixed at `"RustDesk"`
+//!    (`config.rs:61`) — it is **not** per-session, and no environment variable
+//!    moves it. `new_listener` (`src/ipc.rs:429`) calls `check_pid` (`:432`),
+//!    which on finding a live peer returns early and deliberately leaves that
+//!    peer's socket in place (`src/ipc.rs:993`, `:1007`-`:1009`; it unlinks the
+//!    path only at `:1018`, once the peer is gone). The bind then fails, and
+//!    `start_server` turns that error into `std::process::exit(-1)`
+//!    (`src/server.rs:592`-`:598`). `XDG_CONFIG_HOME` isolates the *config*,
+//!    which is what [`rustdesk_state_dir`] buys and all it buys.
+//!
+//!    Everything this provider and its caller do per session — the state
+//!    directory, the registry entry, the PID set, a `stop` that signals only its
+//!    own session's host — is correct and unit-tested, but tested against an
+//!    injected fake host, which has no such process-wide singleton. So the
+//!    session-scoped layer is sound and the ceiling sits *under* it, in
+//!    upstream: today one Linux box supports one live RustDesk host at a time,
+//!    whichever session owns it. Lifting that needs an upstream change (a
+//!    configurable IPC path) or one host multiplexed across sessions — not a
+//!    different wording here.
+//! 2. *A root `rustdesk --service` on the same box overwrites the seeded
+//!    config.* `sync_and_watch_config_dir` (`src/server.rs:724`, applying at
+//!    `:745`-`:755`) pulls `Config`/`Config2` from the root service over the
+//!    `_service` IPC and applies them.
+//!
+//! One thing remains **unsettled without a live RustDesk plus a live hbbs**, and
+//! is recorded rather than guessed: *the provider never learns the RustDesk id a
+//! viewer must dial.* `--get-id` (`src/core_main.rs:453`-`:455`) answers it, but
+//! through `crate::ipc::get_id()`, i.e. by asking a host that is already running
+//! — so it is a probe against a live host, not something derivable here.
+//! `Config::load` (`config.rs:583`-`:589`) does accept a plaintext `id = "…"`
+//! seed when `enc_id` is empty, which would let `host_id` *become* the RustDesk
+//! id, but whether hbbs accepts a non-numeric id is not answerable from the
+//! client source.
+//!
+//! Two routes that look like alternatives were checked and rejected, so they do
+//! not get re-litigated: `--import-config <path>` (`src/core_main.rs:400`,
+//! `import_config` at `:706`) only stores when the source file is *older* than
+//! the executable (`:717`-`:718`), and a Nix-built `rustdesk` has an epoch
+//! mtime, so a freshly written seed is always skipped; and
+//! `HARD_SETTINGS["password"]` (`config.rs:1169`) is fed only by a `custom.txt`
+//! blob (`src/common.rs:1785`-`:1797`) whose signature must verify against a
+//! public key hardcoded in the binary (`src/common.rs:1883`-`:1893`, key at
+//! `:1888`) before any of it reaches `HARD_SETTINGS` (`:1946`-`:1953`).
 
 use ah_domain_types::remote_view::*;
 use std::path::{Path, PathBuf};
@@ -130,40 +273,175 @@ fn sanitize_segment(value: &str) -> String {
 /// RustDesk stores its id, permanent password and relay settings under
 /// `$XDG_CONFIG_HOME/rustdesk`. Concurrent sessions must not share that
 /// directory, so each session gets its own, derived from `host_id`.
+///
+/// This isolates the *config* and nothing else. RustDesk's IPC socket path is
+/// process-wide (`/tmp/RustDesk/ipc`), so two concurrent real hosts on one box
+/// still cannot both survive — see the module docs, settled limitation 1.
 pub(crate) fn rustdesk_state_dir(base: &Path, host_id: &str) -> PathBuf {
     base.join(format!("ah-rustdesk-{}", sanitize_segment(host_id)))
 }
 
 /// Build the RustDesk host argument vector (pure; testable).
 ///
-/// `rustdesk --server` runs the host service. `--password` sets the permanent
-/// access password when the config supplies one.
-pub(crate) fn rustdesk_args(config: &RemoteViewConfig) -> Vec<String> {
-    let mut args = vec!["--server".to_string()];
-    if let Some(token) = &config.access_token {
-        args.push("--password".to_string());
-        args.push(token.clone());
-    }
-    args
+/// Exactly `--server`, and nothing else. RustDesk matches `--server` as
+/// `args[0]` and consumes no operand (upstream `src/core_main.rs:374`-`:399` at
+/// tag `1.4.6`), so every credential and endpoint has to reach the host through
+/// its config instead — see the module docs and [`rustdesk_server_config`].
+///
+/// The (unused) config parameter is kept so the caller's whole command shape
+/// still comes from one place, and so a future argv-carried option has an
+/// obvious home.
+pub(crate) fn rustdesk_args(_config: &RemoteViewConfig) -> Vec<String> {
+    vec!["--server".to_string()]
 }
 
 /// Build the RustDesk host environment (pure; testable).
 ///
-/// The self-hosted rendezvous endpoint is supplied through
-/// `RENDEZVOUS_SERVER` / `RELAY_SERVER`, and the per-session state directory
-/// through `XDG_CONFIG_HOME`.
-pub(crate) fn rustdesk_env(config: &RemoteViewConfig, state_dir: &Path) -> Vec<(String, String)> {
-    vec![
-        (
-            "RENDEZVOUS_SERVER".to_string(),
-            config.server_endpoint.clone(),
-        ),
-        ("RELAY_SERVER".to_string(), config.server_endpoint.clone()),
-        (
-            "XDG_CONFIG_HOME".to_string(),
-            state_dir.to_string_lossy().into_owned(),
-        ),
-    ]
+/// Only `XDG_CONFIG_HOME`, pointing at the per-session state directory.
+/// RustDesk resolves its config root from it through `directories_next`
+/// (upstream `hbb_common/src/config.rs:662`, `directories-next-2.0.0/src/lin.rs:61`),
+/// and reads **no other environment variable** anywhere in its config layer.
+pub(crate) fn rustdesk_env(state_dir: &Path) -> Vec<(String, String)> {
+    vec![(
+        "XDG_CONFIG_HOME".to_string(),
+        state_dir.to_string_lossy().into_owned(),
+    )]
+}
+
+/// Name of RustDesk's mutable-options file, holding `custom-rendezvous-server`.
+const RUSTDESK_SERVER_CONFIG_FILE: &str = "RustDesk2.toml";
+
+/// Name of RustDesk's identity file, holding the permanent password (and, once
+/// the host has run, the id and key pair it generated for itself).
+const RUSTDESK_IDENTITY_CONFIG_FILE: &str = "RustDesk.toml";
+
+/// The directory RustDesk derives from `XDG_CONFIG_HOME` (pure; testable).
+///
+/// `directories_next::ProjectDirs::from("", org, "RustDesk").config_dir()` is
+/// `$XDG_CONFIG_HOME` joined with the lowercased, space-stripped application
+/// name (`directories-next-2.0.0/src/lin.rs:61`, `:84`).
+pub(crate) fn rustdesk_config_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("rustdesk")
+}
+
+/// Render `value` as a TOML basic string, escaping what TOML requires.
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Contents of `RustDesk2.toml` for this session (pure; testable).
+///
+/// Names the self-hosted rendezvous server, and — only when a token exists —
+/// pins the permanent password as the sole accepted credential. `relay-server`
+/// is left unset on purpose: upstream falls back to the relay the rendezvous
+/// server advertises, then to the rendezvous host at port+1
+/// (`src/rendezvous_mediator.rs:742`-`:750`) — and `RENDEZVOUS_PORT` 21116
+/// against `RELAY_PORT` 21117 (`hbb_common/src/config.rs:112`-`:113`) makes
+/// that +1 exactly the colocated hbbr.
+pub(crate) fn rustdesk_server_config(config: &RemoteViewConfig) -> String {
+    let mut out = String::from("[options]\n");
+    out.push_str(&format!(
+        "custom-rendezvous-server = {}\n",
+        toml_basic_string(&config.server_endpoint)
+    ));
+    if config.access_token.is_some() {
+        out.push_str("verification-method = \"use-permanent-password\"\n");
+    }
+    out
+}
+
+/// Contents of `RustDesk.toml` for this session, or `None` when the config
+/// supplies no token (pure; testable).
+///
+/// A plaintext password is accepted verbatim on load and re-stored encrypted
+/// (`hbb_common/src/password_security.rs:136`-`:155`, `config.rs:564`/`:608`).
+pub(crate) fn rustdesk_identity_config(config: &RemoteViewConfig) -> Option<String> {
+    config
+        .access_token
+        .as_ref()
+        .map(|token| format!("password = {}\n", toml_basic_string(token)))
+}
+
+/// Create `path` for writing, failing if it already exists, and — on unix —
+/// with `0600` from the moment it appears, so a password never has a window at
+/// a wider mode.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Materialise the config a `rustdesk --server` host will read.
+///
+/// `RustDesk2.toml` is rewritten every start: those keys are ours, and RustDesk
+/// only ever adds to the map around them. `RustDesk.toml` is seeded **only when
+/// absent**, because after the first run it also carries the id the host
+/// generated for itself (`hbb_common/src/config.rs:590`-`:601`) *and* its
+/// signing key pair (`config.rs:190`, written by `get_key_pair` at
+/// `config.rs:974`-`:995`); rewriting it would change the identity a viewer is
+/// dialling and rotate the key pair behind it.
+fn seed_rustdesk_config(state_dir: &Path, config: &RemoteViewConfig) -> Result<(), String> {
+    use std::io::Write;
+
+    let dir = rustdesk_config_dir(state_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        format!(
+            "failed to create RustDesk config dir {}: {e}",
+            dir.display()
+        )
+    })?;
+
+    let server_path = dir.join(RUSTDESK_SERVER_CONFIG_FILE);
+    std::fs::write(&server_path, rustdesk_server_config(config)).map_err(|e| {
+        format!(
+            "failed to write the RustDesk server config {}: {e}",
+            server_path.display()
+        )
+    })?;
+
+    if let Some(identity) = rustdesk_identity_config(config) {
+        let identity_path = dir.join(RUSTDESK_IDENTITY_CONFIG_FILE);
+        match create_private(&identity_path) {
+            Ok(mut file) => file.write_all(identity.as_bytes()).map_err(|e| {
+                format!(
+                    "failed to write the RustDesk identity config {}: {e}",
+                    identity_path.display()
+                )
+            })?,
+            // Already seeded by an earlier start of this same session: leave
+            // the host's generated id and key pair alone.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to create the RustDesk identity config {}: {e}",
+                    identity_path.display()
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Whether `pid` still refers to a live (or not-yet-reaped) process.
@@ -329,6 +607,11 @@ impl RemoteViewOperations for RustdeskProvider {
             )
         })?;
 
+        // The endpoint and the password reach the host through its config, not
+        // through argv or the environment — see the module docs. Seeding has to
+        // happen before the spawn, because the host reads this on startup.
+        seed_rustdesk_config(&state_dir, config)?;
+
         self.state = RemoteViewConnectionState::Connecting;
 
         let mut cmd = Command::new(&self.executable);
@@ -336,7 +619,7 @@ impl RemoteViewOperations for RustdeskProvider {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for (key, value) in rustdesk_env(config, &state_dir) {
+        for (key, value) in rustdesk_env(&state_dir) {
             cmd.env(key, value);
         }
         detach(&mut cmd);
@@ -445,42 +728,224 @@ mod tests {
     // Darwin hosts where no RustDesk binary can exist.
     // ---------------------------------------------------------------
 
+    /// `--server` is matched as `args[0]` and consumes no operand (upstream
+    /// `src/core_main.rs:374`-`:399` at tag `1.4.6`), so the argv is that word
+    /// and nothing else — with or without a token. Anything appended would be
+    /// read by no one.
     #[test]
-    fn rustdesk_args_runs_the_host_service() {
+    fn rustdesk_args_are_the_bare_host_flag_whatever_the_config_carries() {
         assert_eq!(
             rustdesk_args(&cfg("s1", None)),
             vec!["--server".to_string()]
         );
-    }
-
-    #[test]
-    fn rustdesk_args_carry_the_access_password() {
         assert_eq!(
             rustdesk_args(&cfg("s1", Some("hunter2"))),
-            vec![
-                "--server".to_string(),
-                "--password".to_string(),
-                "hunter2".to_string()
-            ]
+            vec!["--server".to_string()]
         );
     }
 
+    /// The token must not reach argv. `--password` as `args[0]` is the
+    /// set-password-and-exit command (`src/core_main.rs:414`-`:434`), which
+    /// needs `is_installed() && is_root()` and then terminates the process; the
+    /// connect-path `--password`/`--relay` (`:750`/`:755`) belong to the
+    /// *connect* path. Either way a host never sees the secret this way — and
+    /// it would be on the process table for every local user.
     #[test]
-    fn rustdesk_env_carries_the_self_hosted_relay_and_a_private_state_dir() {
+    fn the_access_token_never_appears_on_the_command_line() {
+        let args = rustdesk_args(&cfg("s1", Some("hunter2")));
+        assert!(
+            !args.iter().any(|a| a == "hunter2" || a == "--password"),
+            "token or --password leaked into argv: {args:?}"
+        );
+    }
+
+    /// RustDesk's config layer reads exactly one environment variable that
+    /// matters here. At tag `1.4.6` the name `RENDEZVOUS_SERVER` does not occur
+    /// in the Rust source at all (its sole tree occurrence is
+    /// `.github/workflows/playground.yml:27`), and `RELAY_SERVER` occurs
+    /// nowhere as a variable or identifier — only `OPTION_RELAY_SERVER`
+    /// (`hbb_common/src/config.rs:2665`), which names a *config option*, not an
+    /// env var. So neither may be emitted as if it configured anything.
+    #[test]
+    fn rustdesk_env_is_only_the_per_session_config_root() {
         let state = PathBuf::from("/run/ah/ah-rustdesk-s1");
-        let env = rustdesk_env(&cfg("s1", None), &state);
-        let get = |key: &str| {
-            env.iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_else(|| panic!("missing env {key}"))
-        };
-        assert_eq!(get("RENDEZVOUS_SERVER"), "relay.example.com:21116");
-        assert_eq!(get("RELAY_SERVER"), "relay.example.com:21116");
-        assert_eq!(get("XDG_CONFIG_HOME"), "/run/ah/ah-rustdesk-s1");
+        let env = rustdesk_env(&state);
+        assert_eq!(
+            env,
+            vec![(
+                "XDG_CONFIG_HOME".to_string(),
+                "/run/ah/ah-rustdesk-s1".to_string()
+            )]
+        );
+    }
+
+    /// `$XDG_CONFIG_HOME/rustdesk` — `directories_next` lowercases the app name
+    /// and joins it onto the variable (`directories-next-2.0.0/src/lin.rs:61`,
+    /// `:80`), so seeding anywhere else writes files the host never opens.
+    #[test]
+    fn the_seeded_config_lands_where_rustdesk_looks_for_it() {
+        assert_eq!(
+            rustdesk_config_dir(Path::new("/run/ah/ah-rustdesk-s1")),
+            PathBuf::from("/run/ah/ah-rustdesk-s1/rustdesk")
+        );
+    }
+
+    /// The rendezvous endpoint is the `custom-rendezvous-server` option
+    /// (`hbb_common/src/config.rs:768`, `:2646`), and `relay-server` is left
+    /// unset so `get_relay_server` (`src/rendezvous_mediator.rs:742`-`:750`)
+    /// uses what hbbs advertises, else the hbbs host at port+1 — the colocated
+    /// hbbr (`RENDEZVOUS_PORT` 21116 vs `RELAY_PORT` 21117, `config.rs:112`).
+    /// Writing the hbbs endpoint there would aim the relay at the signalling
+    /// port.
+    #[test]
+    fn the_server_config_names_the_rendezvous_server_and_leaves_the_relay_to_it() {
+        let rendered = rustdesk_server_config(&cfg("s1", None));
+        assert!(
+            rendered.contains("custom-rendezvous-server = \"relay.example.com:21116\""),
+            "rendered: {rendered}"
+        );
+        assert!(
+            !rendered.contains("relay-server"),
+            "relay-server must stay unset: {rendered}"
+        );
+    }
+
+    /// With a token, the permanent password becomes the *only* credential.
+    /// Upstream's default is `UseBothPasswords`
+    /// (`hbb_common/src/password_security.rs:42`-`:51`, defaulted at `:49`),
+    /// which also mints a six-character one-time password that grants the same
+    /// control of an unattended host.
+    #[test]
+    fn a_token_pins_the_permanent_password_as_the_only_credential() {
+        let rendered = rustdesk_server_config(&cfg("s1", Some("hunter2")));
+        assert!(
+            rendered.contains("verification-method = \"use-permanent-password\""),
+            "rendered: {rendered}"
+        );
+    }
+
+    /// Without a token there is no permanent password, and pinning that method
+    /// would leave `has_valid_password()` false — which makes `approve-mode`'s
+    /// default `Both` demand a human click (`src/server/connection.rs:2303`,
+    /// `password_security.rs:72`) and nothing could connect at all.
+    #[test]
+    fn no_token_leaves_the_verification_method_alone() {
+        let rendered = rustdesk_server_config(&cfg("s1", None));
+        assert!(
+            !rendered.contains("verification-method"),
+            "rendered: {rendered}"
+        );
+    }
+
+    /// `Config::get_permanent_password` reads the `password` field of
+    /// `RustDesk.toml` (`hbb_common/src/config.rs:1166`); a plaintext seed is
+    /// returned verbatim by `decrypt_str_or_original`
+    /// (`password_security.rs:136`-`:155`) and re-stored encrypted.
+    #[test]
+    fn the_identity_config_seeds_the_permanent_password_only_when_there_is_one() {
+        assert_eq!(
+            rustdesk_identity_config(&cfg("s1", Some("hunter2"))).as_deref(),
+            Some("password = \"hunter2\"\n")
+        );
+        assert_eq!(rustdesk_identity_config(&cfg("s1", None)), None);
+    }
+
+    /// A token containing a quote or a backslash must not be able to break out
+    /// of its TOML string and forge further keys.
+    #[test]
+    fn seeded_values_are_escaped_as_toml_basic_strings() {
+        let mut config = cfg("s1", Some("he said \"hi\"\\ and\nmore"));
+        config.server_endpoint = "host\"\\x:21116".to_string();
+        assert_eq!(
+            rustdesk_identity_config(&config).as_deref(),
+            Some("password = \"he said \\\"hi\\\"\\\\ and\\nmore\"\n")
+        );
+        assert!(
+            rustdesk_server_config(&config)
+                .contains("custom-rendezvous-server = \"host\\\"\\\\x:21116\""),
+            "rendered: {}",
+            rustdesk_server_config(&config)
+        );
+    }
+
+    /// The seeder writes both files under the directory the host reads, and the
+    /// password file is not world-readable.
+    #[test]
+    fn seeding_writes_both_files_where_the_host_reads_them() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let state = rustdesk_state_dir(base.path(), "s1");
+        std::fs::create_dir_all(&state).expect("state dir");
+        seed_rustdesk_config(&state, &cfg("s1", Some("hunter2"))).expect("seed");
+
+        let dir = rustdesk_config_dir(&state);
+        let server = std::fs::read_to_string(dir.join("RustDesk2.toml")).expect("RustDesk2.toml");
+        assert!(
+            server.contains("custom-rendezvous-server = \"relay.example.com:21116\""),
+            "server config: {server}"
+        );
+        let identity = std::fs::read_to_string(dir.join("RustDesk.toml")).expect("RustDesk.toml");
+        assert_eq!(identity, "password = \"hunter2\"\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("RustDesk.toml"))
+                .expect("identity metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "identity config is readable by others");
+        }
+    }
+
+    /// A restart of the same session must not wipe the id and key pair the host
+    /// generated into `RustDesk.toml` (`hbb_common/src/config.rs:590`-`:601`
+    /// for the id, `:190` and `:974`-`:995` for the key pair) — that is the
+    /// identity a viewer is dialling, and the key pair that authenticates it.
+    /// The server options, which are ours alone, are refreshed.
+    #[test]
+    fn re_seeding_refreshes_the_server_options_but_never_the_identity() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let state = rustdesk_state_dir(base.path(), "s1");
+        std::fs::create_dir_all(&state).expect("state dir");
+        seed_rustdesk_config(&state, &cfg("s1", Some("hunter2"))).expect("first seed");
+
+        let dir = rustdesk_config_dir(&state);
+        // Stand in for what the host writes back on its first run.
+        let host_written = "id = \"123456789\"\npassword = \"00deadbeef\"\n";
+        std::fs::write(dir.join("RustDesk.toml"), host_written).expect("host rewrite");
+
+        let mut second = cfg("s1", Some("hunter2"));
+        second.server_endpoint = "other.example.com:21116".to_string();
+        seed_rustdesk_config(&state, &second).expect("second seed");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("RustDesk.toml")).expect("RustDesk.toml"),
+            host_written,
+            "the host's own identity was clobbered"
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("RustDesk2.toml"))
+                .expect("RustDesk2.toml")
+                .contains("custom-rendezvous-server = \"other.example.com:21116\""),
+            "the server options were not refreshed"
+        );
+    }
+
+    /// With no token there is no password to seed, so no identity file is
+    /// created at all — an empty one would look like a host that had run.
+    #[test]
+    fn seeding_without_a_token_writes_no_identity_file() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let state = rustdesk_state_dir(base.path(), "s1");
+        std::fs::create_dir_all(&state).expect("state dir");
+        seed_rustdesk_config(&state, &cfg("s1", None)).expect("seed");
+        assert!(!rustdesk_config_dir(&state).join("RustDesk.toml").exists());
     }
 
     /// Two sessions must never share RustDesk's id/password state directory.
+    /// This is *config* isolation only; RustDesk's process-wide IPC socket
+    /// still caps one live host per box (module docs, settled limitation 1).
     #[test]
     fn rustdesk_state_dir_is_per_session_and_path_safe() {
         let base = PathBuf::from("/run/ah");
@@ -595,20 +1060,22 @@ mod tests {
             provider.stop().unwrap();
         }
 
-        /// The relay endpoint and the per-session state dir must reach the host
-        /// process itself, not merely the provider's own struct.
+        /// The per-session state dir must reach the host *process*, and the
+        /// endpoint and password must be on disk underneath it *before* that
+        /// process starts — not merely held in the provider's own struct. The
+        /// inert `RENDEZVOUS_SERVER`/`RELAY_SERVER` spelling must not come back:
+        /// upstream reads neither at runtime, and neither name even occurs in
+        /// its Rust source at tag `1.4.6` — the tree's sole `option_env!` reads
+        /// `TEST_TCP` (`src/rendezvous_mediator.rs:403`) — so emitting them
+        /// would look like configuration and configure nothing.
         #[test]
-        fn the_launched_host_receives_the_relay_and_its_own_state_dir() {
+        fn the_launched_host_receives_its_state_dir_with_the_config_already_seeded() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = provider_for(dir.path(), "envhost");
 
-            provider.start(&cfg("session-env", None)).unwrap();
+            provider.start(&cfg("session-env", Some("hunter2"))).unwrap();
             let env = marker_of(dir.path(), "envhost", "env");
 
-            assert!(
-                env.contains("RENDEZVOUS_SERVER=relay.example.com:21116"),
-                "host env missing the relay endpoint:\n{env}"
-            );
             let expected = rustdesk_state_dir(dir.path(), "session-env");
             assert!(
                 env.contains(&format!("XDG_CONFIG_HOME={}", expected.display())),
@@ -616,6 +1083,28 @@ mod tests {
                 expected.display()
             );
             assert!(expected.is_dir(), "the state dir must be created on start");
+            for inert in ["RENDEZVOUS_SERVER", "RELAY_SERVER"] {
+                assert!(
+                    !env.contains(inert),
+                    "{inert} is not read by RustDesk at runtime and must not be set:\n{env}"
+                );
+            }
+
+            // The fake host wrote its markers, so it was running by the time
+            // this ran — which makes these files' existence a statement about
+            // ordering, not just about the seeder.
+            let config_dir = rustdesk_config_dir(&expected);
+            assert!(
+                std::fs::read_to_string(config_dir.join("RustDesk2.toml"))
+                    .expect("RustDesk2.toml must exist before the host starts")
+                    .contains("custom-rendezvous-server = \"relay.example.com:21116\""),
+                "the host's config does not name the rendezvous server"
+            );
+            assert_eq!(
+                std::fs::read_to_string(config_dir.join("RustDesk.toml"))
+                    .expect("RustDesk.toml must exist before the host starts"),
+                "password = \"hunter2\"\n"
+            );
 
             provider.stop().unwrap();
         }

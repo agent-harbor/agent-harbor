@@ -30,6 +30,17 @@
 //! Two concurrent desktop sessions own two independent surfaces, and a stop on
 //! one signals only that one's host PIDs — asserted in this module's tests.
 //!
+//! That is a property of *this* layer — the registry keying, the per-session
+//! host identity, the scoped `stop` — and it holds for whatever host the
+//! provider launches. It is not a claim that any given provider's host program
+//! tolerates a second concurrent instance: upstream RustDesk does not, because
+//! its IPC socket path is process-wide, so on one Linux box the second real
+//! host exits at startup no matter how cleanly its session is scoped. That
+//! ceiling is upstream's and is documented where it lives, in
+//! [`rustdesk_provider`](super::rustdesk_provider) (settled limitation 1). The
+//! tests below drive an injected fake host, which has no such singleton, and so
+//! prove this module's scoping rather than that ceiling's absence.
+//!
 //! # Lifetime
 //!
 //! The host is spawned detached (`setsid`) so it outlives the `ah` process that
@@ -235,7 +246,10 @@ impl SurfaceStatusArgs {
 
 /// The RustDesk/wayvnc host identity derived from a desktop session id. The
 /// providers use it to give each session its own state (RustDesk's config
-/// directory, wayvnc's control socket), so two sessions never collide.
+/// directory, wayvnc's control socket), so two sessions never collide *in the
+/// state this layer hands out*. RustDesk additionally owns a process-wide IPC
+/// socket that no session key reaches — see
+/// [`rustdesk_provider`](super::rustdesk_provider).
 pub(crate) fn host_id_for_session(session_id: &str) -> String {
     format!("ah-desktop-{session_id}")
 }
@@ -442,6 +456,17 @@ mod tests {
     ///
     /// This is the property the retired global surface could not have: there
     /// was one state file and one host, so "stop" was unscoped by construction.
+    ///
+    /// The "*real* host process" is a real `fork`/`exec`'d child — the point
+    /// being that this is not state bookkeeping over nothing — but it is the
+    /// injected fake, not `rustdesk`. What is proved is this layer's scoping:
+    /// one registry entry and one PID set per session, and a `stop` that
+    /// reaches only its own. It is *not* proved that two concurrent upstream
+    /// RustDesk hosts can coexist; they cannot, for a reason settled from
+    /// upstream source and recorded in
+    /// [`rustdesk_provider`](super::super::rustdesk_provider). Keep this test
+    /// asserting exactly what it asserts today: the ceiling is upstream's, and
+    /// weakening the scoping check would not move it.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(desktop_remote_view_registry)]

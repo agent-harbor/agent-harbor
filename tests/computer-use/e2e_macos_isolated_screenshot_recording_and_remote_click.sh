@@ -555,14 +555,21 @@ def main():
 
     # Declared is not executed. The tools have to run through the CLI verb's own
     # module, or `tools/list` advertises three verbs that describe themselves.
-    exec_code, exec_masked = read_rust(exec_path)
+    #
+    # These needles are *identifiers*, so they are searched in `masked` — where
+    # string-literal interiors are blanked — and not in `code`. `code` retains
+    # literals because the tools-side JSON needles above live inside them, but
+    # reusing it here would let a file that executes nothing pass: gutting
+    # mcp_exec.rs and re-adding all four names inside one ordinary production
+    # `&str` constant exited 0 before this read `masked`.
+    _, exec_masked = read_rust(exec_path)
     cut = exec_masked.find("#[cfg(test)]")
     if cut >= 0:
-        exec_code = exec_code[:cut]
+        exec_masked = exec_masked[:cut]
     for variant in ("RemoteViewStart", "RemoteViewStop", "RemoteViewStatus"):
-        if not re.search(r"DesktopRequest::%s\b" % variant, exec_code):
+        if not re.search(r"DesktopRequest::%s\b" % variant, exec_masked):
             problems.append("%s is declared but never executed in %s" % (variant, exec_path))
-    if "session_remote_view" not in exec_code:
+    if "session_remote_view" not in exec_masked:
         problems.append(
             "%s does not reach session_remote_view — the MCP tools would be a second "
             "implementation of the CLI verbs rather than the same one" % exec_path
