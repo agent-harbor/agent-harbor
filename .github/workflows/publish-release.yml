@@ -131,10 +131,14 @@ jobs:
             --artifact-dir dist
 
       - name: Stage macOS CLI in Homebrew tap
-        if: ${{ !inputs.dry_run && secrets.HOMEBREW_TAP_SSH_KEY != '' }}
+        if: ${{ !inputs.dry_run }}
         env:
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
         run: |
+          if [[ -z "${HOMEBREW_TAP_SSH_KEY:-}" ]]; then
+            echo "Skipping Homebrew staging (HOMEBREW_TAP_SSH_KEY not set)"
+            exit 0
+          fi
           ./scripts/stage-homebrew-tap-release-assets.sh \
             --version "${{ inputs.tag }}" \
             --tarball-dir dist \
