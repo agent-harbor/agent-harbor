@@ -507,7 +507,7 @@ pub(crate) async fn atomic_write_private_file(path: &Path, data: &[u8]) -> Resul
     Ok(())
 }
 
-fn credential_temp_file_path(path: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn credential_temp_file_path(path: &Path) -> Result<std::path::PathBuf> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -537,7 +537,7 @@ fn reject_unsafe_existing_file(path: &Path) -> Result<()> {
     }
 }
 
-async fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) async fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
     let mut options = async_fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
