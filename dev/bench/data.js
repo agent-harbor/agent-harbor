@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789955302200,
+  "lastUpdate": 1789960524499,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -7343,6 +7343,192 @@ window.BENCHMARK_DATA = {
             "value": 435.49,
             "unit": "ms",
             "extra": "435 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@gmail.com",
+            "name": "zah",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "380c9da58229190767585d5870cae95f95115a2e",
+          "message": "build(platform): reconcile the identity onto dev's TPWI M9 gitlink\n\nProduct `dev` advanced its committed superproject gitlink to the signed\nplatform TPWI M9 merge `4ba59157924277bc7b25bba6ddaf595a229cabab`\n(platform PR #44) but moved the gitlink alone, leaving `flake.lock` and\nthe three identity contracts behind at `d3cdff674`. This reconciles them\nonto the revision `dev` already records; it does not move the pin.\n\n`4ba59157` strictly descends from the reviewed `61012999c` by two commits\nand touches neither `Cargo.toml` nor `Cargo.lock`, so both lock repairs\nthis branch carried are preserved: the SQLx-core pin is still\n`9227e4d9665a4975121b578a5ed4cb981a1e2c04`, there is zero `166dbaa9` in\neither lockfile, and no superproject crate returns to 0.5.0.\n\nThe immutable identity was attested, not assumed: a real GitHub\n`builtins.fetchTree` and an independent `nix hash path --type sha256\n--sri` over the fetched store path agree on\n`narHash sha256-sNGE3W6mDxQI/PjEY+8d1foeQj0M4pfgHFREVsNvIYk=` with\n`lastModified 1789947314`.\n\n`validate_source_identity`, `validate_platform_gitlink_only_advance_regression`\nand `tests/devops_modules_ci_contract.py` all pass on the result, and\n`cargo metadata --locked` exits 0 in both workspaces. The OT8 milestone\ntext records that the 894-test platform qualification was measured on\n`6101299` and does not cover the M9 delta.",
+          "timestamp": "2026-09-21T05:39:38+03:00",
+          "tree_id": "a365a1402a3a29794b93d12a39bcfe1ae4693c36",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/380c9da58229190767585d5870cae95f95115a2e"
+        },
+        "date": 1789960522979,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 1917.7,
+            "unit": "ms",
+            "extra": "1918 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 1917.7,
+            "unit": "ms",
+            "extra": "1918 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 1935.66,
+            "unit": "ms",
+            "extra": "1936 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.87,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1910.95,
+            "unit": "ms",
+            "extra": "1911 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.83,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 264.17,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 264.17,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 497.35,
+            "unit": "ms",
+            "extra": "497 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 85.4,
+            "unit": "ms",
+            "extra": "85 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 117.4,
+            "unit": "ms",
+            "extra": "117 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 286.35,
+            "unit": "ms",
+            "extra": "286 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 63.77,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 63.77,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 505.82,
+            "unit": "ms",
+            "extra": "506 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 87.57,
+            "unit": "ms",
+            "extra": "88 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 129.62,
+            "unit": "ms",
+            "extra": "130 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 285.16,
+            "unit": "ms",
+            "extra": "285 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
