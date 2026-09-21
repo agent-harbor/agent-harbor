@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789895734418,
+  "lastUpdate": 1789953301364,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -6972,6 +6972,191 @@ window.BENCHMARK_DATA = {
             "value": 289.55,
             "unit": "ms",
             "extra": "290 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zaharyk@gmail.com",
+            "name": "Zahary Karadjov"
+          },
+          "committer": {
+            "email": "zahary@gmail.com",
+            "name": "zah",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "788fada9de018fcf93a6fae3f615dbb1c0557a75",
+          "message": "fix(vault,byos): two-factor passkey-PRF unlock under a dedicated vault RP ID (TPWI M9)\n\nThe vault half of TPWI M9, which corrects a SHIPPED invariant of a milestone\nalready marked `completed`, plus the platform submodule pointer carrying the\n`prf`-extension check and the DoS fix.\n\nWhat this corrects\n------------------\n`Platform-Login-and-Credential-Sync` M5 was marked `completed` while\n`crates/ah-vault/src/unlock.rs` derived the root unlock key as\n`HKDF(PRF_output, \"AH/vault/passkey-prf/v1\")` — ONE factor, under NO declared\nRP ID, with NOTHING in the crate parsing `authenticatorData`. All three of the\nspec's requirements were absent, not weakened: there was no\n`local_device_secret`, the string `vault.agent-harbor.com` did not appear, and\nnothing read a signed extension output. Verified in the shipped code at\n`fed1bfc6d` before anything was written.\n\nThat is a broken invariant rather than a missing hardening step. A WebAuthn\nrelying-party script controls the `get()` extensions, so malicious AH-served\nJavaScript on any RP-valid origin could request `prf` with the vault salt, read\n`clientExtensionResults.prf.results.first`, DELETE the property before\nsubmitting, and exfiltrate — and with a single factor that PRF output IS the\nroot unlock key. It is the load-bearing assumption under the entire\noperator-non-exfiltration claim for passkey-PRF users, and it did not hold.\n\nWhat lands\n----------\n* `unlock/rp_id.rs` — a parsed, normalized `RpId` and a LABEL-WISE\n  registrable-domain-suffix rule. `evilagent-harbor.com`.ends_with\n  (\"agent-harbor.com\") is true, and a rule that cannot tell a string suffix\n  from a domain suffix is not a boundary. Two passkeys, not one with two uses,\n  enforced structurally by `CredentialRole` and `CredentialRegistry`.\n* `unlock/prf.rs` — `RUK = HKDF(PRF_output ‖ local_device_secret,\n  \"AH/vault/passkey-prf/v2\")`, both halves fixed-width so `‖` is unambiguous,\n  the label moved to /v2 so a downgrade is a decryption failure rather than a\n  silent success, and `PrfOutput` carrying its provenance. The raw PRF output\n  has no public accessor, so \"the PRF output alone unlocks nothing\" is a\n  property of the API surface. The duplicate HKDF in `vault.rs` is deleted.\n* `unlock/device_secret.rs` — the `LocalDeviceSecretSource` seam M23 fills in,\n  with `release_local_device_secret` the only sanctioned path: it checks the\n  root BEFORE calling `release()`, refuses any request not naming the vault RP\n  ID, and refuses an all-equal block, which is what a stub looks like and which\n  would collapse the combiner back to one factor.\n* `unlock/client_root.rs` — `ClientRoot`, with no `Unknown` arm, because a root\n  nobody can name is replaceable and making that unrepresentable is cheaper\n  than remembering to treat it that way. `https://vault.agent-harbor.com` is a\n  `ServedWebOrigin` with no carve-out: the operator serves that origin too.\n* `unlock/operator_private.rs` — `passkey_prf_disposition` and the\n  `OperatorPrivacyDefect` report; `os-keychain` is deliberately absent from\n  `NON_REPLACEABLE_FALLBACK_METHODS` because it releases to the logged-in\n  session, not to a measured artifact.\n* Migration — `WrappedUnlockEntry` gains `prf_derivation`, `rp_id` and\n  `credential_id`, all `#[serde(default)]`, so a genuine pre-M9 `unlock.json`\n  parses unchanged AS the legacy single-factor entry it is. The `Default` is\n  the UNSAFE variant on purpose. `Vault::migrate_passkey_to_two_factor`\n  re-wraps and REPLACES the entry, because leaving the old one would leave the\n  vault unlockable by the PRF output alone.\n\nThe pre-authentication remote DoS found in M9's own new parser\n--------------------------------------------------------------\nM9 failed its first verification pass on a security blocker in the platform\nhalf committed alongside this: `CtapCborReader::skip_item` recursed with no\ndepth bound over attacker-supplied `authenticatorData`, reached BEFORE\nsignature verification, so ~6 KB of input produced `fatal runtime error: stack\noverflow, aborting` (SIGABRT) — a whole-process abort reachable by a client\nholding no credential and no valid signature. Fixed with `MAX_CBOR_DEPTH`\nthreaded through a single `nested()` helper and a derived\n`MAX_AUTHENTICATOR_DATA_LEN` (3126 = 37 + 16 + 2 + 1023 + 1024 + 1024).\n\nThe fourth census axis\n----------------------\nThe three-axis mutation census scored M9 **62/62 CAUGHT** and called the\nmilestone complete — while the tree shipped that process abort. Axes 1-3 all\ninterrogate predicates and ask whether the code still decides correctly; none\nasks whether it still RETURNS. A fourth resource/DoS axis is added to the\ncensus template, and it is the axis that found the blocker. The census now\nreads 72 distinct / 72 caught, with the table stating in its own words that the\nhonest reading is not 72/72.\n\nTwo user-facing statements were also false as shipped and are corrected in the\ncode rather than walked back in the prose: `ah credentials unlock-method show`\nnow renders `Operator-private: NO` plus one line per defect (and\n`operator_private` / `operator_privacy_defects` in `--json`), both modes from\none `OperatorPrivacyReport`; and `REENROLL_REMEDY` no longer names\n`ah credentials unlock-method rotate passkey`, which bails with \"rotate is only\nwired for os-keychain in this CLI build\" — it names the library call\n`Vault::migrate_passkey_to_two_factor`.\n\nM5 is walked back in both halves: `specs/Platform-Login-and-Credential-Sync.md`\ncarries an `[!IMPORTANT]` block in §Unlock Paths and the milestone ledger\ndowngrades the passkey-PRF deliverable `[X]` -> `[-]` PARTIAL, with `completed`\nretained for the OS-keystore, TPM and `unlock-method` CLI deliverables, which\nare unaffected.\n\nVerification: `just test-rust-package ah-vault` 67/67, 0 skipped;\n`clippy --locked -p ah-vault --all-targets -- -D warnings` clean;\n`cargo fmt --check` clean. `cargo check --workspace` and\n`clippy -p ah-cli` from this workspace are pre-existing broken and were not\nchased.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T02:40:04+03:00",
+          "tree_id": "ec77bf534405f91af7fa4825737aa729bd4aec15",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/788fada9de018fcf93a6fae3f615dbb1c0557a75"
+        },
+        "date": 1789953299781,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2023.18,
+            "unit": "ms",
+            "extra": "2023 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2023.18,
+            "unit": "ms",
+            "extra": "2023 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2066.58,
+            "unit": "ms",
+            "extra": "2067 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 8.67,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2040.78,
+            "unit": "ms",
+            "extra": "2041 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.06,
+            "unit": "ms",
+            "extra": "14 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 417.51,
+            "unit": "ms",
+            "extra": "418 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 417.51,
+            "unit": "ms",
+            "extra": "418 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 565.66,
+            "unit": "ms",
+            "extra": "566 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 87.49,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 197.2,
+            "unit": "ms",
+            "extra": "197 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 285.44,
+            "unit": "ms",
+            "extra": "285 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 416.49,
+            "unit": "ms",
+            "extra": "416 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 416.49,
+            "unit": "ms",
+            "extra": "416 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 512.25,
+            "unit": "ms",
+            "extra": "512 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 86.62,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 143.36,
+            "unit": "ms",
+            "extra": "143 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 278.82,
+            "unit": "ms",
+            "extra": "279 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
