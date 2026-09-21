@@ -11,9 +11,9 @@
 # measure something: it builds a guest, hands it to them, and checks afterwards
 # that they really ran.
 #
-#   build fresh -> reboot exactly once -> run the suites -> tear down, always.
+#   build fresh -> reach the FIRST console login -> run the suites -> tear down.
 #
-# Four rules are load-bearing, all of them paid for in wasted measurements:
+# Five rules are load-bearing, all of them paid for in wasted measurements:
 #
 #   1. BUILD FRESH, NEVER RE-PROVISION. Re-deploying onto a long-lived guest
 #      produced a clean 26/0/0 that later reproduced as 11/1/14 on a fresh one.
@@ -23,19 +23,31 @@
 #      starts from the pinned base (or the published artifact) and always
 #      deletes what it built.
 #
-#   2. EXACTLY ONE REBOOT. Console auto-login takes effect on the next boot and
-#      the provisioner has no reboot of its own, so the guest needs one. A
-#      SECOND boot reaches the executor account's second console login, which
-#      breaks the accessibility tree exactly the way a stale guest does and
-#      with no Setup Assistant process to explain it. The count is asserted,
-#      not assumed.
+#   2. THE RUN HAPPENS IN THE EXECUTOR ACCOUNT'S *FIRST* CONSOLE LOGIN. A
+#      second one breaks the accessibility tree (the -25205 shape) with no
+#      Setup Assistant process left to explain it. The discriminator is
+#      `last <account> | grep -c console` == 1, and nothing else: counting all
+#      of `wtmp` cannot say it, because `wtmp` travels inside the disk image
+#      and the pinned base carries five INHERITED records; kern.boottime cannot
+#      say it either, because the guest's clock can be stepped early in a boot.
 #
-#   3. THE WHOLE RUN LIVES INSIDE ONE BOOT SESSION. kern.bootsessionuuid is the
-#      discriminator - kern.boottime is not reliable here. It is read after the
-#      reboot and again after the last suite; if it moved, something restarted
-#      the guest mid-run and every result above it is void.
+#   3. HOW MANY REBOOTS THAT TAKES DEPENDS ON WHICH PATH GOT US HERE.
+#      Provisioning path: exactly one. Console auto-login takes effect on the
+#      next boot and the provisioner has no reboot of its own, so the guest
+#      needs one, and the reboot is asserted by the DELTA in `last reboot`
+#      (one reboot adds one record) rather than by an absolute count.
+#      Selection path (--from-published): ZERO. The published artifact is the
+#      provisioned-but-never-rebooted guest, so the clone's own first boot
+#      already IS that first console login; rebooting would manufacture the
+#      very defect rule 2 exists to detect.
 #
-#   4. A SUITE THAT SKIPPED ITS LIVE HALF IS NOT A PASS. Each suite has a
+#   4. THE WHOLE RUN LIVES INSIDE ONE BOOT SESSION. kern.bootsessionuuid is the
+#      discriminator - kern.boottime is not reliable here, for the reason in
+#      rule 2. It is read once the guest is in its first console login and
+#      again after the last suite; if it moved, something restarted the guest
+#      mid-run and every result above it is void.
+#
+#   5. A SUITE THAT SKIPPED ITS LIVE HALF IS NOT A PASS. Each suite has a
 #      recorded minimum pass count and a recorded skip allowance (see the table
 #      below). A suite that quietly degenerates to its definition half keeps
 #      exiting 0 and is caught here instead.
@@ -64,10 +76,14 @@ builder="$recipe_dir/build-macos-executor-image.sh"
 # equalities: adding a check to a suite must not turn CI red, but losing one -
 # or silently falling back to the definition half - must.
 # computer-use-macos-managed-executor-image was measured at 21/0/0 before M0.d
-# grew the artifact and CI-wiring checks; its definition half is 19 checks now,
-# so a healthy live run is 29.
+# grew the artifact and CI-wiring checks; its definition half then stood at 19
+# checks (a healthy live run of 29) and is 22 now - the three added are the ones
+# that execute THIS script's first-console-login and clone-auth logic against a
+# stubbed guest - so a healthy live run is 32. Bump this row whenever the
+# definition half grows: it is a minimum, and a stale one only ever makes CI
+# more forgiving.
 default_suites=(
-  "computer-use-macos-managed-executor-image 29 0"
+  "computer-use-macos-managed-executor-image 32 0"
   "computer-use-macos-isolated-session-contract 17 0"
   "computer-use-macos-isolated-listings 26 0"
   "computer-use-macos-isolated-screenshot-recording 24 1"
@@ -103,7 +119,7 @@ while [[ $# -gt 0 ]]; do
     shift 2
     ;;
   -h | --help)
-    sed -n '5,60p' "${BASH_SOURCE[0]}"
+    sed -n '5,63p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
   *) die "unknown argument: $1" ;;
@@ -166,6 +182,18 @@ admin_user="$(python3 -c '
 import json, sys
 print(json.load(open(sys.argv[1]))["base"]["adminUser"])
 ' "$image_json")" || die "could not read base.adminUser from $image_json"
+
+# The executor account, read from the definition rather than spelled out here:
+# the console-login assertion below is about *that* account, and a driver that
+# carried its own copy of the name would keep asserting about `agent-harbor`
+# after image.json renamed it - i.e. would count the console logins of an
+# account that no longer exists and find zero, or worse, find one belonging to
+# somebody else.
+executor_account="$(python3 -c '
+import json, sys
+print(json.load(open(sys.argv[1]))["account"]["name"])
+' "$image_json")" || die "could not read account.name from $image_json"
+[[ -n "$executor_account" ]] || die "account.name is empty in $image_json"
 
 # Resolve the suite list BEFORE anything is built. A typo in --suites must cost
 # a second, not the half hour it takes to provision a guest first.
@@ -249,39 +277,137 @@ echo "==> building the guest from scratch (never re-provisioning an existing one
 vm_ip="$(tart ip "$vm_name" --wait 180 2>&1)" || die "$vm_name never reported an IP: $vm_ip"
 echo "==> $vm_name at $vm_ip"
 
-# --- 2. reboot exactly once --------------------------------------------------
+# --- 2. reach the executor account's FIRST console login ---------------------
+#
+# How many reboots that takes depends on which path built the guest, and
+# getting it wrong in EITHER direction voids the whole run:
+#
+#   * PROVISIONING path (the default). The builder leaves the guest with
+#     `admin` as the console user, because console auto-login only takes effect
+#     on the NEXT boot and the provisioner contains no reboot of its own. So
+#     exactly one reboot belongs here, and the executor account's first console
+#     login is on the far side of it.
+#
+#   * SELECTION path (--from-published). NO reboot, ever. The published
+#     artifact is the guest exactly as the builder leaves it: provisioned,
+#     stopped and never rebooted - see the README, "What state the artifact is
+#     in, and why it needs no reboot". Setup Assistant suppression holds only
+#     until the executor account's first console login, so every clone's own
+#     first boot already IS that login. A reboot here would make it the SECOND
+#     one: the -25205 broken-accessibility shape, i.e. this step would
+#     manufacture precisely the defect the console-login assertion below exists
+#     to detect. build-macos-executor-image.sh --from-published does not reboot
+#     either, and this is the same rule in the same words.
+#
+# Everything between the AH-EXTRACT markers below is lifted verbatim by
+# tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh
+# and EXECUTED there against a stubbed guest, once per branch. That is how this
+# logic is proven without provisioning a VM, and why it is worth the markers:
+# this whole script has never run, so a check that merely reads it proves
+# nothing about which way its branches go. Executing it also settles the
+# comment-versus-code problem outright - a commented-out line executes as
+# nothing, so the stub run simply fails. Keep the region self-contained: it may
+# use only `guest`, `tart`, `sleep`, `seq`, `die` and the variables the harness
+# sets ($vm_name, $vm_ip, $from_published, $executor_account).
+# AH-EXTRACT-BEGIN first-console-login
+
+# `last reboot` on the guest. Read through a helper because it is needed twice
+# and because BOTH reads have to fail closed: `grep -c` exits 1 when the count
+# is zero, so the `|| true` keeps ssh's own failure distinguishable from an
+# empty match, and a read that produced no digits at all is a refusal rather
+# than a zero.
+boot_record_count() {
+  local raw
+  raw="$(guest "last reboot | grep -c '^reboot' || true" 2>/dev/null)" || return 1
+  raw="$(tr -dc '0-9' <<<"$raw")"
+  [[ -n "$raw" ]] || return 1
+  printf '%s\n' "$raw"
+}
 
 boot_before="$(guest sysctl -n kern.bootsessionuuid)" ||
-  die "could not read kern.bootsessionuuid before the reboot"
-[[ -n "$boot_before" ]] || die "kern.bootsessionuuid came back empty before the reboot"
+  die "could not read kern.bootsessionuuid from the guest"
+[[ -n "$boot_before" ]] || die "kern.bootsessionuuid came back empty"
 
-echo "==> rebooting once (console auto-login only takes effect on the next boot)"
-guest sudo shutdown -r now >/dev/null 2>&1 || true
+if ((from_published == 1)); then
+  echo "==> not rebooting: --from-published selected a never-rebooted artifact, so this clone's own first boot already is $executor_account's first console login"
+  boot_after="$boot_before"
+else
+  boot_records_before="$(boot_record_count)" ||
+    die "could not read the guest's boot-record count before the reboot"
 
-# The guest tears its SSH down before it goes; wait for the session to change
-# rather than for SSH to merely answer, or the first successful connection is
-# to the dying pre-reboot system.
-boot_after=""
-for _ in $(seq 1 150); do
-  sleep 8
-  vm_ip="$(tart ip "$vm_name" --wait 30 2>/dev/null || true)"
-  [[ -n "$vm_ip" ]] || continue
-  boot_after="$(guest sysctl -n kern.bootsessionuuid 2>/dev/null || true)"
-  [[ -n "$boot_after" && "$boot_after" != "$boot_before" ]] && break
+  echo "==> rebooting once (console auto-login only takes effect on the next boot)"
+  guest sudo shutdown -r now >/dev/null 2>&1 || true
+
+  # The guest tears its SSH down before it goes; wait for the session to change
+  # rather than for SSH to merely answer, or the first successful connection is
+  # to the dying pre-reboot system.
   boot_after=""
-done
-[[ -n "$boot_after" ]] || die "$vm_name never came back with a new boot session after the reboot"
-echo "==> boot session $boot_before -> $boot_after"
+  for _ in $(seq 1 150); do
+    sleep 8
+    vm_ip="$(tart ip "$vm_name" --wait 30 2>/dev/null || true)"
+    [[ -n "$vm_ip" ]] || continue
+    boot_after="$(guest sysctl -n kern.bootsessionuuid 2>/dev/null || true)"
+    [[ -n "$boot_after" && "$boot_after" != "$boot_before" ]] && break
+    boot_after=""
+  done
+  [[ -n "$boot_after" ]] || die "$vm_name never came back with a new boot session after the reboot"
+  echo "==> boot session $boot_before -> $boot_after"
 
-# Exactly two boot records: the clone's own first boot, plus the one reboot
-# above. A third means something rebooted the guest as well, and the executor
-# account is past its first console login.
-boot_records="$(guest "last reboot | grep -c '^reboot'" 2>/dev/null || true)"
-boot_records="$(tr -dc '0-9' <<<"$boot_records")"
-if [[ "$boot_records" != "2" ]]; then
-  die "expected exactly 2 boot records in the guest (the clone's first boot plus the one documented reboot), saw '${boot_records:-<none>}'. More than two means the executor account is past its FIRST console login and every live result below would be measuring a stale guest."
+  # The DELTA across the reboot, never an absolute count. `wtmp` travels inside
+  # the disk image and the pinned base carries five INHERITED `reboot time`
+  # entries (dated Jul 13, Jun 6 and Jun 4), so a healthy freshly provisioned
+  # guest reads 6 here and 7 after this reboot. An earlier revision asserted the
+  # literal 2 and could therefore never pass on any guest: it was observed
+  # failing at 7 on 2026-09-21, before a single suite had run. Whatever the
+  # inherited baseline is, one reboot adds exactly one record, and that is a
+  # property of a reboot rather than a property of this base image.
+  boot_records_after="$(boot_record_count)" ||
+    die "could not read the guest's boot-record count after the reboot"
+  boot_records_added=$((boot_records_after - boot_records_before))
+  ((boot_records_added == 1)) ||
+    die "the one reboot above added $boot_records_added boot record(s), not 1 (last reboot: $boot_records_before -> $boot_records_after). Anything else means something rebooted the guest as well, which puts $executor_account past its FIRST console login and makes every live result below a measurement of a stale guest."
+  echo "==> boot records: $boot_records_before -> $boot_records_after (+1, as expected)"
 fi
-echo "==> boot records: 2 (as expected)"
+
+# The assertion that actually matters, and the only one that holds on BOTH
+# paths: $executor_account must be in its FIRST console login. Setup Assistant
+# suppression holds only until that login, and a second one breaks the
+# accessibility tree the same way a stale guest does (-25205), with no Setup
+# Assistant process left to explain it.
+#
+# Why this reading and not the two that look equivalent:
+#   * counting ALL of `wtmp` (`last | wc -l`, `last reboot | grep -c`) cannot
+#     express it, because the records ride inside the disk image - see the
+#     inherited entries above;
+#   * kern.boottime cannot express it either: the guest's clock can be stepped
+#     early in a boot, which reads as a reboot that never happened. Hence
+#     kern.bootsessionuuid everywhere above.
+# `last <account> | grep -c console` is immune to both: the inherited entries
+# belong to other users and to `reboot`, and a session identity is not a clock.
+#
+# Polled, not sampled once. On the provisioning path this runs the moment the
+# rebooted guest answers SSH, and console auto-login lands a little after sshd
+# does - so a first reading of 0 is a guest that is still on its way, not a
+# guest that failed. Only 0 is waited out: `wtmp` grows and never shrinks, so a
+# 2 is final and there is nothing to wait for. A window that produced no usable
+# reading at all is a refusal, never a zero.
+console_logins=""
+for _ in $(seq 1 30); do
+  console_sample="$(guest "last $executor_account | grep -c console || true" 2>/dev/null || true)"
+  console_sample="$(tr -dc '0-9' <<<"$console_sample")"
+  if [[ -n "$console_sample" ]]; then
+    console_logins="$console_sample"
+    ((console_logins == 0)) || break
+  fi
+  sleep 6
+done
+[[ -n "$console_logins" ]] ||
+  die "could not read $executor_account's console-login count from the guest at all: three minutes of \`last $executor_account | grep -c console\` came back with nothing usable"
+if [[ "$console_logins" != "1" ]]; then
+  die "expected exactly 1 console login for '$executor_account', saw '${console_logins:-<none>}'. 0 means console auto-login never took effect and the console user is still the admin account; more than 1 means the account is past its FIRST console login, which breaks the accessibility tree exactly the way a stale guest does. Either way every live result below would be measuring a guest the milestone does not describe."
+fi
+echo "==> console logins for $executor_account: 1 (its first, as expected)"
+# AH-EXTRACT-END first-console-login
 
 # --- 3. run the suites -------------------------------------------------------
 

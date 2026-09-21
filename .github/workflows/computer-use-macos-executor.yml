@@ -72,9 +72,16 @@
 #
 #   * a FRESH guest every time — re-provisioning a long-lived one produced a
 #     clean 26/0/0 that later reproduced as 11/1/14;
-#   * EXACTLY ONE reboot, asserted via kern.bootsessionuuid and the guest's boot
-#     record count, because the run has to happen inside the executor account's
-#     first console login;
+#   * the run happens inside the executor account's FIRST console login,
+#     asserted as `last <account> | grep -c console` == 1. The provisioning path
+#     reboots exactly once to get there (asserted as the DELTA in `last reboot`,
+#     because `wtmp` rides inside the disk image and the pinned base carries
+#     five inherited records, so no absolute count means anything); the
+#     `--from-published` path does not reboot at all, because the published
+#     artifact was never rebooted and a clone's first boot already IS that
+#     login;
+#   * kern.bootsessionuuid unchanged across the whole run — kern.boottime is
+#     not usable, the guest's clock can be stepped early in a boot;
 #   * a per-suite minimum pass count and skip allowance, so a suite that falls
 #     back to its definition half fails instead of going green;
 #   * teardown on success, failure and cancellation.
@@ -95,8 +102,13 @@ on:
         description: 'Comma-separated just targets to run (default: all five)'
         type: string
         default: ''
+      # Needs `tart login ghcr.io` to have been run ONCE on the runner: the
+      # package is internal on purpose (a macOS system image cannot be
+      # redistributed publicly under Apple's license), so an anonymous pull is
+      # a 401. The builder names that remedy rather than surfacing tart's raw
+      # AuthFailed.
       from_published:
-        description: 'Select the published artifact instead of provisioning a guest'
+        description: 'Select the published artifact instead of provisioning a guest (needs `tart login ghcr.io` on the runner)'
         type: boolean
         default: false
       keep_guest:

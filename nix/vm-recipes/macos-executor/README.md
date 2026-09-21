@@ -10,13 +10,13 @@ a dedicated `agent-harbor` account, the session-creation method M0.c selected,
 and TCC permissions already granted to the signed Agent Harbor bundle identity
 so that no human ever clicks a consent dialog.
 
-| File                                               | Role                                                                         |
-| -------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `image.json`                                       | The definition. Everything else derives from it.                             |
-| `provision-macos-executor-image.sh`                | In-guest, idempotent provisioner.                                            |
-| `build-macos-executor-image.sh`                    | Host-side builder: clone the pinned base, boot it, provision, stop.          |
-| `ci-macos-executor-suites.sh`                      | Unattended driver: build fresh, reboot once, run the live suites, tear down. |
-| `../../../scripts/publish-macos-executor-image.sh` | Push the built image to ghcr.io and record the tag + digest in `image.json`. |
+| File                                               | Role                                                                                           |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `image.json`                                       | The definition. Everything else derives from it.                                               |
+| `provision-macos-executor-image.sh`                | In-guest, idempotent provisioner.                                                              |
+| `build-macos-executor-image.sh`                    | Host-side builder: clone the pinned base, boot it, provision, stop.                            |
+| `ci-macos-executor-suites.sh`                      | Unattended driver: build fresh, reach the first console login, run the live suites, tear down. |
+| `../../../scripts/publish-macos-executor-image.sh` | Push the built image to ghcr.io and record the tag + digest in `image.json`.                   |
 
 Verified by `just computer-use-macos-managed-executor-image`
 (`tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh`).
@@ -112,9 +112,11 @@ CONSOLE=agent-harbor                       # stat -f%Su /dev/console
 last agent-harbor | grep -c console  -> 1  # exactly one console login
 ```
 
-with all five live suites at their recorded CI minima (29/0/0, 17/0/0, 26/0/0,
-24/0/1, 10/0/0). The consequence is worth stating plainly, because the build
-path's instructions say the opposite: **do not reboot a guest selected with
+with all five live suites at their recorded CI minima as they stood then
+(29/0/0, 17/0/0, 26/0/0, 24/0/1, 10/0/0 — the first suite's definition half has
+since grown by three checks, so its recorded minimum in the driver is 32). The
+consequence is worth stating plainly, because the build path's instructions say
+the opposite: **do not reboot a guest selected with
 `--from-published`.** The one reboot in [Build it](#build-it) belongs to the
 _provisioning_ path, which starts from a base whose console user is `admin`. A
 selected guest is already past it, and rebooting it would be the executor
@@ -190,34 +192,51 @@ just computer-use-macos-executor-ci --from-published      # select the published
 just computer-use-macos-executor-ci --suites computer-use-macos-isolated-listings
 ```
 
-It builds a fresh guest, reboots it exactly once, exports
-`AH_MACOS_EXECUTOR_VM`, runs the suites, and deletes the guest on success,
-failure and cancellation alike. Three assertions carry the weight:
+It builds a fresh guest, brings it to the executor account's first console
+login, exports `AH_MACOS_EXECUTOR_VM`, runs the suites, and deletes the guest on
+success, failure and cancellation alike. Four assertions carry the weight:
 
-- **`kern.bootsessionuuid` before and after the reboot**, and again after the
-  last suite. `kern.boottime` is not reliable here. If the session moved
-  mid-run, something restarted the guest and every result above it is void.
-- **Exactly two boot records** (`last reboot`): the clone's own first boot plus
-  the one documented reboot. A third means the executor account is past its
-  first console login, which breaks the accessibility tree exactly the way a
-  stale guest does.
-
-  **That assertion is wrong as written, and this driver has still never been
-  run.** It compares the count to the literal `2`, but `wtmp` travels inside the
-  disk image and the pinned base carries five inherited `reboot time` entries,
-  so a healthy guest reads 6 before the reboot and 7 after — see
+- **`last <account> | grep -c console` == 1.** This is the one that matters, and
+  the only one that means the same thing on both paths. Setup Assistant
+  suppression holds only until the executor account's _first_ console login; a
+  second one is the `-25205` broken-accessibility shape with no Setup Assistant
+  process left to explain it. The account name is read out of `image.json`, not
+  spelled into the driver.
+- **`kern.bootsessionuuid`** once the guest is in that login and again after the
+  last suite. `kern.boottime` is not usable here — the guest's clock can be
+  stepped early in a boot, which reads as a reboot that never happened. If the
+  session moved mid-run, something restarted the guest and every result above it
+  is void.
+- **The _delta_ in `last reboot`, on the provisioning path only.** One reboot
+  adds exactly one record. The absolute count says nothing: `wtmp` travels
+  inside the disk image and the pinned base carries five inherited `reboot time`
+  entries, so a healthy guest reads 6 before the reboot and 7 after — see
   [Check it with the login count](#check-it-with-the-login-count-not-with-last-reboot).
-  The invariant the driver means is the _delta_ (one reboot adds one record), or
-  better, `last agent-harbor | grep -c console == 1`, which holds in both modes.
-  Its `--from-published` path has a second problem of the same kind: it reboots
-  unconditionally, but a selected guest is already past that reboot, so the
-  reboot would be the executor account's _second_ console login. Both are fixes
-  for whoever takes the CI-wiring item; neither affects
-  `build-macos-executor-image.sh --from-published`, which does not reboot.
 
+  An earlier revision compared that count to the literal `2` and could therefore
+  never pass on any guest. It was observed failing at **7** on 2026-09-21,
+  before a single suite had run. It is fixed; the delta and the console-login
+  count replace it.
+
+- **No reboot at all on `--from-published`.** The published artifact is the
+  provisioned-but-never-rebooted guest, so a clone's own first boot already _is_
+  the executor account's first console login. An earlier revision rebooted
+  unconditionally, which made it the _second_ login — i.e. the step manufactured
+  exactly the stale-guest shape the console-login assertion exists to detect.
+  Also fixed; the driver now reboots only on the provisioning path, matching
+  `build-macos-executor-image.sh --from-published`, which never rebooted.
 - **A minimum pass count and a skip allowance per suite.** A suite whose live
   half stops seeing the guest keeps exiting 0; without these it would be
   recorded as green.
+
+`--from-published` additionally needs the runner to have run `tart login
+ghcr.io` once. `ghcr.io/agent-harbor/macos-executor` is an **internal** package
+and stays one: it is a macOS system image and Apple's license does not permit
+redistributing one publicly. Without a credential the registry answers 401 and
+tart prints a bare `AuthFailed`, which reads like a wrong digest; the builder
+now catches that and names `tart login ghcr.io` (username: a GitHub login or
+`x-access-token`, password: a token with `read:packages`). It handles no token
+itself — the credential is tart's, in the login keychain, one-time per host.
 
 `.github/workflows/computer-use-macos-executor.yml` runs the definition half on
 the Linux fleet and this driver on `[self-hosted, macOS, aarch64-darwin]` — the

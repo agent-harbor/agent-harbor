@@ -993,6 +993,8 @@ else
     'sysctl -n kern.bootsessionuuid' \
     '!kern.boottime' \
     'last reboot | grep -c' \
+    'grep -c console' \
+    '["account"]["name"]' \
     'trap teardown EXIT INT TERM' \
     'tart delete "$vm_name"' \
     '--keep-running'
@@ -1048,6 +1050,391 @@ elif [[ "$suites_report" == OK\ * ]]; then
 else
   ko "every suite the driver runs is a real target with a skip allowance" \
     "$(tr '\n' ';' <<<"$suites_report")"
+fi
+
+# --- 19-21. running the unrun driver, against a stubbed guest ---------------
+#
+# Checks 17 and 18 read the driver. Reading it is not enough and never was: the
+# driver has NEVER been executed, so nothing had ever established which way its
+# branches actually go. Two defects lived there undetected until a guest was
+# built - an assertion that could not pass on any guest, and a reboot on the one
+# path where a reboot is the defect - and both were in code every needle above
+# was perfectly happy with.
+#
+# So the two decisions that cost a guest to get wrong are lifted out of the real
+# files and EXECUTED here, once per branch, against a stub. Executing also
+# settles the comment-versus-code problem for free, in a way no grep can: a
+# commented-out assertion runs as nothing, so the scenario that expects it to
+# fire simply fails.
+
+# Reads the RAW file rather than code_of(), because the markers ARE comments -
+# see above for why that is safe for an executed region and not for a grep.
+# A missing, unbalanced or empty region is a hard failure; it must never come
+# back as an empty region that every scenario then trivially "passes".
+extract_region() { # file marker-name
+  py '
+import pathlib, re, sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+name = re.escape(sys.argv[2])
+begin = re.search(r"^# AH-EXTRACT-BEGIN %s$" % name, text, re.M)
+end = re.search(r"^# AH-EXTRACT-END %s$" % name, text, re.M)
+if not begin or not end or end.start() <= begin.end():
+    raise SystemExit(
+        "no well-formed AH-EXTRACT region %r in %s" % (sys.argv[2], sys.argv[1])
+    )
+body = text[begin.end():end.start()]
+if not body.strip():
+    raise SystemExit("the AH-EXTRACT region %r is empty" % sys.argv[2])
+sys.stdout.write(body)
+' "$@"
+}
+
+# --- 19. the driver reaches the executor account's FIRST console login ------
+#
+# The property, stated once: the suites must run while `last <account> |
+# grep -c console` is 1. Everything else in that region is in service of it.
+#
+# What the scenarios encode, and why each is not optional:
+#
+#   * inherited `wtmp` records must not matter. The pinned base carries FIVE
+#     of them (Jul 13, Jun 6, Jun 4 - they ride inside the disk image), so a
+#     healthy guest reads 6 boot records, and 7 after the one documented
+#     reboot. The superseded assertion compared that count to the literal 2 and
+#     could therefore never pass on any guest; it was observed failing at 7 on
+#     2026-09-21, before a single suite had run. Two healthy scenarios with
+#     DIFFERENT baselines (6 and 11) are what stops a new magic number taking
+#     the old one's place: only the delta can satisfy both.
+#   * one reboot must add exactly one record - 0 or 2 is a guest something else
+#     restarted, and its account is past its first console login.
+#   * --from-published must issue NO reboot. The published artifact is the
+#     provisioned-but-never-rebooted guest, so a clone's own first boot already
+#     IS that first console login; a reboot here would make it the second, i.e.
+#     this step would manufacture the -25205 stale-guest shape it exists to
+#     detect. The scenario asserts the reboot COUNT the stub observed, which is
+#     the only way to catch a reboot that "looks conditional".
+#   * the console-login assertion must fire on BOTH paths, for 0 (auto-login
+#     never took effect, console user is still admin) as well as for 2.
+
+login_problems=""
+driver_region_rc=0
+driver_region="$(extract_region "$driver" first-console-login)" || driver_region_rc=$?
+if ((driver_region_rc != 0)); then
+  login_problems="could not extract the first-console-login region from ${driver#"$repo_root"/}"
+else
+  printf '%s\n' "$driver_region" >"$work_dir/first-console-login-region.sh"
+
+  # The stub guest. One reboot moves the boot session, adds
+  # $STUB_RECORDS_PER_REBOOT boot records and sets the console-login count to
+  # $STUB_CONSOLE_LOGINS_AFTER; everything the region can learn about a guest
+  # goes through here, and a question this model does not answer is an error
+  # rather than an empty string.
+  #
+  # `set -uo pipefail` and no -e, matching the driver: a region that only
+  # behaves under -e would be proven here and still misbehave there.
+  cat >"$work_dir/first-console-login-harness.sh" <<'HARNESS'
+#!/usr/bin/env bash
+set -uo pipefail
+
+vm_name="stub-guest"
+vm_ip="198.51.100.7"
+from_published="$STUB_FROM_PUBLISHED"
+executor_account="$STUB_ACCOUNT"
+
+stub_boot_session="$STUB_BOOT_SESSION"
+stub_boot_records="$STUB_BOOT_RECORDS"
+stub_console_logins="$STUB_CONSOLE_LOGINS"
+stub_reboots=0
+
+die() {
+  echo "DIE: $*"
+  exit 9
+}
+
+guest() {
+  local cmd="$*"
+  case "$cmd" in
+  *"shutdown -r"*)
+    stub_reboots=$((stub_reboots + 1))
+    stub_boot_session="$STUB_BOOT_SESSION_AFTER"
+    stub_boot_records=$((stub_boot_records + STUB_RECORDS_PER_REBOOT))
+    stub_console_logins="$STUB_CONSOLE_LOGINS_AFTER"
+    ;;
+  *kern.bootsessionuuid*) printf '%s\n' "$stub_boot_session" ;;
+  *"grep -c '^reboot'"*) printf '%s\n' "$stub_boot_records" ;;
+  *"grep -c console"*) printf '%s\n' "$stub_console_logins" ;;
+  *)
+    echo "the region asked the stub guest something it does not model: $cmd" >&2
+    return 1
+    ;;
+  esac
+}
+
+tart() {
+  case "${1:-}" in
+  ip) printf '%s\n' "$vm_ip" ;;
+  *)
+    echo "the region called an unmodelled tart subcommand: $*" >&2
+    return 1
+    ;;
+  esac
+}
+
+# The region polls `sleep 8` up to 150 times waiting for the guest to come
+# back; a real sleep would make this suite minutes long for no added coverage.
+sleep() { :; }
+
+. "$1"
+
+echo "REBOOTS=$stub_reboots"
+HARNESS
+
+  login_scenario() { # from_published records per_reboot console_before console_after
+    STUB_FROM_PUBLISHED="$1" \
+      STUB_BOOT_RECORDS="$2" \
+      STUB_RECORDS_PER_REBOOT="$3" \
+      STUB_CONSOLE_LOGINS="$4" \
+      STUB_CONSOLE_LOGINS_AFTER="$5" \
+      STUB_ACCOUNT="$(json_get account.name)" \
+      STUB_BOOT_SESSION="11111111-1111-1111-1111-111111111111" \
+      STUB_BOOT_SESSION_AFTER="22222222-2222-2222-2222-222222222222" \
+      bash "$work_dir/first-console-login-harness.sh" \
+      "$work_dir/first-console-login-region.sh" 2>&1
+  }
+
+  # name | args | expected rc | expected needle in the output
+  #
+  # rc 9 is the harness's `die`; rc 0 with REBOOTS=<n> is a clean run, and the
+  # <n> is asserted because "did it reboot" is the whole of defect 2.
+  while IFS='|' read -r name args want_rc want_text; do
+    [[ -n "$name" ]] || continue
+    got_rc=0
+    # shellcheck disable=SC2086
+    got="$(login_scenario $args)" || got_rc=$?
+    if ((got_rc != want_rc)); then
+      login_problems+="$name: exit $got_rc, wanted $want_rc [${got//$'\n'/ }]"$'\n'
+    elif [[ "$got" != *"$want_text"* ]]; then
+      login_problems+="$name: output does not contain '$want_text' [${got//$'\n'/ }]"$'\n'
+    fi
+  done <<'SCENARIOS'
+provisioning, 5 inherited records|0 6 1 0 1|0|REBOOTS=1
+provisioning, a different inherited baseline|0 11 1 0 1|0|REBOOTS=1
+provisioning, something rebooted it twice|0 6 2 0 1|9|boot record
+provisioning, the reboot never happened|0 6 0 0 1|9|boot record
+provisioning, a second console login|0 6 1 0 2|9|console login
+provisioning, auto-login never took effect|0 6 1 0 0|9|console login
+--from-published, healthy|1 6 1 1 1|0|REBOOTS=0
+--from-published, a second console login|1 6 1 2 2|9|console login
+SCENARIOS
+fi
+
+if [[ -z "$login_problems" ]]; then
+  ok "the driver reaches the executor account's first console login on both paths" \
+    "8 stub scenarios: the reboot is a delta, --from-published does not reboot"
+else
+  ko "the driver reaches the executor account's first console login on both paths" \
+    "$(tr '\n' ';' <<<"$login_problems")"
+fi
+
+# --- 20. no absolute wtmp count survives in the driver ----------------------
+#
+# Check 19 proves the code behaves; this one keeps the superseded SHAPE from
+# coming back in a form 19's scenarios happen not to cover. `wtmp` is part of
+# the disk image, so ANY comparison of a boot-record count against a literal is
+# an assertion about the base image's own build history rather than about this
+# run. The only legitimate use of that count is a difference.
+#
+# Written as dataflow rather than as a needle for the old text, because the old
+# text is exactly what a reintroduction would not reuse: it finds every variable
+# fed from a `last reboot | grep -c` (directly or through a helper), then
+# objects to each one being compared against a number, and requires at least one
+# pair of them to be subtracted.
+
+wtmp_ok=1
+wtmp_report="$(py '
+import pathlib, re, sys
+
+driver = pathlib.Path(sys.argv[1])
+if not driver.exists():
+    print("no driver script")
+    raise SystemExit(0)
+
+text = code_of(str(driver), "shell")
+reader = r"last reboot \| grep -c"
+problems = []
+
+if not re.search(reader, text):
+    print("the driver never reads `last reboot | grep -c`, so the one reboot on the "
+          "provisioning path is no longer asserted at all")
+    raise SystemExit(0)
+
+# Helpers whose body reads the count; a variable fed from one of those carries
+# the count just as directly as a variable fed from the pipeline itself.
+helpers = {
+    name
+    for name, body in re.findall(r"^(\w+)\(\)\s*\{(.*?)^\}", text, re.S | re.M)
+    if re.search(reader, body)
+}
+
+carriers = set()
+for name, expr in re.findall(r"(\w+)=\"\$\((.*?)\)\"", text, re.S):
+    if re.search(reader, expr) or any(
+        re.search(r"(?<![\w-])%s(?![\w-])" % h, expr) for h in helpers
+    ):
+        carriers.add(name)
+
+if not carriers:
+    problems.append(
+        "the boot-record count is read but never captured, so nothing can be "
+        "asserted about it"
+    )
+
+for name in sorted(carriers):
+    v = re.escape(name)
+    absolute = re.search(
+        r"(?:\"?\$\{?%s\}?\"?\s*(?:!=|==|-eq|-ne)\s*\"?\d)"
+        r"|(?:\(\(\s*%s\s*(?:!=|==)\s*\d)" % (v, v),
+        text,
+    )
+    if absolute:
+        problems.append(
+            "%s holds a `last reboot` count and is compared against a literal "
+            "(%r). The pinned base carries five INHERITED reboot records inside "
+            "its disk image, so no absolute count is a property of this run"
+            % (name, absolute.group(0).strip())
+        )
+
+delta = any(
+    re.search(r"\$\(\(\s*%s\s*-\s*%s\s*\)\)" % (re.escape(a), re.escape(b)), text)
+    for a in carriers
+    for b in carriers
+    if a != b
+)
+if carriers and not delta:
+    problems.append(
+        "no two boot-record counts are subtracted, so the one reboot is not "
+        "asserted as a delta"
+    )
+
+print("\n".join(problems))
+' "$driver")" || wtmp_ok=0
+if ((wtmp_ok == 0)); then
+  ko "the driver asserts the reboot as a delta, never as an absolute wtmp count" \
+    "the check could not read the driver"
+elif [[ -z "$wtmp_report" ]]; then
+  ok "the driver asserts the reboot as a delta, never as an absolute wtmp count" \
+    "inherited records cannot move it"
+else
+  ko "the driver asserts the reboot as a delta, never as an absolute wtmp count" \
+    "$(tr '\n' ';' <<<"$wtmp_report")"
+fi
+
+# --- 21. a pull with no credentials names the remedy ------------------------
+#
+# ghcr.io/agent-harbor/macos-executor is an INTERNAL package and stays one: it
+# is a macOS system image, and Apple's license does not allow redistributing
+# one publicly. So a runner that has never run `tart login ghcr.io` gets an
+# HTTP 401, and what tart prints is a bare `AuthFailed ... 401` - which reads
+# like a wrong digest or a deleted tag, not like a missing credential.
+#
+# The scenarios pin both directions, because a classifier that says "log in" to
+# every failure is its own kind of wrong answer: a 401 on the selection path
+# must name `tart login ghcr.io`, an unrelated clone failure must not, and a
+# base-image clone must not either - the base is not the internal package, and
+# that path has no `published_tag` to name. The last one is left UNSET on
+# purpose: under the builder's `set -u` a message that reached for it outside
+# the guard would abort with an unbound-variable error instead of exit 9, and
+# the scenario would not get its expected status.
+
+clone_problems=""
+clone_region_rc=0
+clone_region="$(extract_region "$builder" clone-auth)" || clone_region_rc=$?
+if ((clone_region_rc != 0)); then
+  clone_problems="could not extract the clone-auth region from ${builder#"$repo_root"/}"
+else
+  printf '%s\n' "$clone_region" >"$work_dir/clone-auth-region.sh"
+  cat >"$work_dir/clone-auth-harness.sh" <<'HARNESS'
+#!/usr/bin/env bash
+set -uo pipefail
+
+select_ref="$STUB_SELECT_REF"
+vm_name="stub-guest"
+from_published="$STUB_FROM_PUBLISHED"
+work_dir="$STUB_WORK_DIR"
+if [[ -n "${STUB_PUBLISHED_TAG:-}" ]]; then
+  published_tag="$STUB_PUBLISHED_TAG"
+fi
+
+die() {
+  echo "DIE: $*"
+  exit 9
+}
+
+tart() {
+  case "${1:-}" in
+  clone)
+    if [[ -n "$STUB_CLONE_ERROR" ]]; then
+      printf '%s\n' "$STUB_CLONE_ERROR" >&2
+      return 1
+    fi
+    echo "pulling $2"
+    ;;
+  *)
+    echo "the region called an unmodelled tart subcommand: $*" >&2
+    return 1
+    ;;
+  esac
+}
+
+. "$1"
+
+echo "CLONED"
+HARNESS
+
+  clone_scenario() { # from_published published_tag clone_error
+    STUB_FROM_PUBLISHED="$1" \
+      STUB_PUBLISHED_TAG="$2" \
+      STUB_CLONE_ERROR="$3" \
+      STUB_SELECT_REF="ghcr.io/agent-harbor/macos-executor@sha256:7a273dca" \
+      STUB_WORK_DIR="$work_dir" \
+      bash "$work_dir/clone-auth-harness.sh" "$work_dir/clone-auth-region.sh" 2>&1
+  }
+
+  # The 401 text is tart's own shape for an unauthenticated GHCR pull.
+  ghcr_401='Error: AuthFailed(why: "unexpected HTTP code 401 when fetching a token", details: "")'
+  other_failure='Error: "the VM \"stub-guest\" already exists"'
+  tag='ghcr.io/agent-harbor/macos-executor:v0.1.0'
+
+  clone_expect() { # name expected-rc must-contain must-not-contain from_published tag error
+    local name="$1" want_rc="$2" want="$3" unwanted="$4"
+    shift 4
+    local got got_rc=0
+    got="$(clone_scenario "$@")" || got_rc=$?
+    if ((got_rc != want_rc)); then
+      clone_problems+="$name: exit $got_rc, wanted $want_rc [${got//$'\n'/ }]"$'\n'
+      return
+    fi
+    if [[ -n "$want" && "$got" != *"$want"* ]]; then
+      clone_problems+="$name: output does not name '$want' [${got//$'\n'/ }]"$'\n'
+    fi
+    if [[ -n "$unwanted" && "$got" == *"$unwanted"* ]]; then
+      clone_problems+="$name: output wrongly names '$unwanted' [${got//$'\n'/ }]"$'\n'
+    fi
+  }
+
+  clone_expect "a clean selection clone" 0 "CLONED" "" 1 "$tag" ""
+  clone_expect "a 401 on the selection path" 9 "tart login ghcr.io" "" 1 "$tag" "$ghcr_401"
+  clone_expect "a 401 names the artifact it could not pull" 9 "$tag" "" 1 "$tag" "$ghcr_401"
+  clone_expect "an unrelated clone failure" 9 "" "tart login" 1 "$tag" "$other_failure"
+  clone_expect "a base-image clone failure" 9 "" "tart login" 0 "" "$ghcr_401"
+fi
+
+if [[ -z "$clone_problems" ]]; then
+  ok "an unauthenticated pull of the internal artifact names \`tart login ghcr.io\`" \
+    "5 stub scenarios, both directions"
+else
+  ko "an unauthenticated pull of the internal artifact names \`tart login ghcr.io\`" \
+    "$(tr '\n' ';' <<<"$clone_problems")"
 fi
 
 # --- the live half ----------------------------------------------------------

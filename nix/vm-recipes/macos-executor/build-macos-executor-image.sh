@@ -175,7 +175,42 @@ if tart list --format json 2>/dev/null | grep -q "\"$vm_name\""; then
 fi
 
 echo "==> cloning $vm_name"
-tart clone "$select_ref" "$vm_name"
+# The region between the AH-EXTRACT markers is lifted verbatim and executed
+# against a stubbed `tart` by
+# tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh,
+# once per outcome: a clean clone, a 401, a non-auth failure, and a 401 on the
+# base-image path. It may use only `tart`, `die`, `grep`, `tee` and the
+# variables the harness sets ($select_ref, $vm_name, $from_published,
+# $published_tag, $work_dir).
+# AH-EXTRACT-BEGIN clone-auth
+# Captured rather than run bare, for one failure mode only: the published
+# artifact lives in an INTERNAL GHCR package. That visibility is deliberate and
+# is not something to "fix" by flipping the package public - it is a macOS
+# system image, and Apple's license does not permit redistributing one. The
+# consequence is that an unauthenticated host cannot pull it, and what tart
+# prints then is a bare `AuthFailed ... 401`, which reads like a wrong digest or
+# a deleted tag rather than like a missing credential. Name the remedy instead;
+# nothing here handles or stores a token.
+clone_log="$work_dir/tart-clone.log"
+if ! tart clone "$select_ref" "$vm_name" 2>&1 | tee "$clone_log"; then
+  if ((from_published == 1)) &&
+    grep -qiE 'authfail|unauthorized|denied|401|authentication|credential' "$clone_log"; then
+    die "the registry refused to serve $select_ref (see tart's output above).
+  $published_tag is an INTERNAL GHCR package - it is a macOS system image, and
+  Apple's license does not allow redistributing one publicly - so an anonymous
+  pull is rejected with HTTP 401. Authenticate this host once and re-run:
+
+      tart login ghcr.io
+
+  Username: your GitHub login (or x-access-token); password: a token with
+  read:packages that can see the agent-harbor organisation. On a CI runner,
+  pipe the token in: tart login ghcr.io --username x-access-token --password-stdin.
+  tart stores the credential in the login keychain, so this is a one-time setup
+  per host, not per run."
+  fi
+  die "cloning $select_ref into $vm_name failed (see tart's output above)"
+fi
+# AH-EXTRACT-END clone-auth
 
 echo "==> booting $vm_name headless"
 tart run "$vm_name" --no-graphics >"$work_dir/tart-run.log" 2>&1 &
