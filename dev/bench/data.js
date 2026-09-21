@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789997482374,
+  "lastUpdate": 1790007938258,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -8645,6 +8645,192 @@ window.BENCHMARK_DATA = {
             "value": 287.3,
             "unit": "ms",
             "extra": "287 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "52c079f2130644cf01455bc8d627293ee422d358",
+          "message": "fix(credentials): withhold the registry source from reports and logs\n\n`ah_credentials::Error::Toml` is `#[error(\"TOML parsing error: {0}\")]` over\n`toml::de::Error`, whose Display quotes the offending line of `accounts.toml`\nverbatim -- and that line can itself be a secret. Commit `3d48bd312`\nestablished that this error must not reach user-facing output or logs. These\nare the remaining sites that render it into a shared artifact or a log sink.\nThe interactive `ah credentials ...` commands still propagate the full error to\nthe store owner's own terminal; that is deliberate and is the channel the\nhealth report now points at.\n\n`Error::public_classification() -> &'static str` is the safe projection. The\nvariant (and, for `Io`, the `io::ErrorKind`) is derived from the failure mode,\nnever from file content, so the returned strings are `&'static str` by\nconstruction with no formatting path through which caller data could reach\nthem. The match is deliberately wildcard-free: a new variant must fail to\ncompile so whoever adds it decides what it may disclose. Verified by adding a\nprobe variant -- `error[E0004]: non-exhaustive patterns`. Its test pins both\nhalves: that the classification is clean *and* that `Display` still leaks, so\nthe premise cannot silently rot.\n\n`ah health` is the command the fixed `resolve_account` directs users to, so it\nhas to stay useful, not merely safe. It now says:\n\n  X Credential status could not be determined\n    Path: <storage dir>\n    Error: Failed to load the credential registry at <...>\\accounts.toml:\n           malformed TOML. No account status could be collected.\n\n  Recommendations:\n    - Repair <...>\\accounts.toml (malformed TOML), then re-run 'ah health'. Run\n      'ah credentials list' to see the underlying error in full; it is withheld\n      from this report because the report is meant to be shared and the\n      registry source can contain credentials.\n\nEvery variable part is a path or a `&'static str` classification. Two\nsupporting changes were needed. `collect_credential_health` was split into\n`collect_credential_health_for(config)` so the report is testable against a\nfixture store rather than the invoker's real credentials dir (there is no other\ninjection point; `AH_HOME` would mean mutating process env inside a 2080-test\nbinary). `format_credential_health_human` gained an errors-first branch because\n`storage_accessible: true` plus a load error otherwise rendered as \"No\ncredential accounts stored.\" -- the phantom-empty misreading in prose, with the\nerror never printed at all.\n\n`load_registry` now discriminates `NotFound` via `metadata()` instead of\n`Path::exists()`, which is `metadata().is_ok()` and so answers false for\npermission denied, symlink loops and I/O failure as well as genuine absence --\neach previously becoming `Ok(empty)`, a phantom inventory that sails past the\nfail-closed `--account` guard. `metadata` (follows links) rather than\n`symlink_metadata`, so the probe answers the same question as the\n`read_to_string` that follows it: a dangling symlink stays `NotFound` ->\n`Ok(empty)`, matching today, while a loop or an unreadable target propagates.\nDeliberately not the sibling `create_dir_with_permissions`'s\n`symlink_metadata`-and-reject: that function creates and then trusts a\ndirectory, whereas refusing a symlinked `accounts.toml` would be a new storage\npolicy breaking dotfiles checkouts.\n\nFour negative controls, each reverted alone, rebuilt, and the fix restored\nbyte-exactly (sha256 verified):\n\n  * start.rs `error_kind` -> `error = %error`: canary visible in the WARN, on a\n    continuation line of the multi-line decoder diagnostic -- which is why the\n    assertions are over the whole capture, not line by line.\n  * health classification -> `with_error(format!(\"...: {e}\"))`: canary in the\n    struct's `Debug`, in the `--json` serialization and in the human rendering.\n  * health errors-first branch removed: renders \"No credential accounts\n    stored.\" for a registry that could not be read.\n  * storage.rs `metadata()` -> `Path::exists()`: \"a present but unresolvable\n    registry must not load as empty\", 105 passed / 1 failed.\n\nControls 1 and 2 are independent in both directions: the health tests passed\nwith start.rs reverted, and the start.rs test passed with the health fix\nreverted.\n\nWindows cannot construct the literal permission-denied case: `fs::metadata`\nopens with `dwDesiredAccess = 0`, so even a full `icacls /deny` ACE still\nyields `Ok`. A symlink loop is the faithful Windows model and is what actually\nexercises the fix here (classified \"I/O error\" from\n`ERROR_CANT_RESOLVE_FILENAME`, with `exists()` reporting false -- exactly the\nmisreading). The `#[cfg(unix)]` `chmod 000` case is honestly unexercised on\nthis host.\n\n`review.rs:3306` was found unprompted: the same class, rendering\n`ah_credentials::Error` via `{err:#}` into a `tracing::debug!` on the review\nfan-out path. Fixed identically; it has no dedicated test and is covered only\nby compilation and clippy. A sibling `{err:#}` at review.rs:3323 renders the\nsame error type over `rotation-state.toml` (agent names and integer indices,\nnot credentials) and is left alone.\n\nTests: the resource guard refuses the suite at 4.33 GiB free against a 20 GiB\ngate (exit 78), so binaries were built with `cargo nextest run -p <pkg>\n--offline --no-run` and executed directly, selected by mtime and confirmed by\ntest count (ah-credentials lib 106, ah-cli lib 2080). ah-credentials 135/135\nacross three passes (lib 106 = 104 baseline + 2). ah-cli narrow filters only:\n`health::credentials::tests` 6/6, `agent::account_resolution::tests` 11/11,\n`credentials::` 19/19, `agent_home_ownership` 1/1. `cargo fmt --check` and\n`clippy --all-targets` clean for both crates. The full sweep was not observed\nand no baseline is claimed for it.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T18:36:36+03:00",
+          "tree_id": "be704896dbe970803b0fa247ea52b2e4309ff11a",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/52c079f2130644cf01455bc8d627293ee422d358"
+        },
+        "date": 1790007936660,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2018.59,
+            "unit": "ms",
+            "extra": "2019 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2018.59,
+            "unit": "ms",
+            "extra": "2019 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2022.47,
+            "unit": "ms",
+            "extra": "2022 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.56,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1996.32,
+            "unit": "ms",
+            "extra": "1996 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 15.04,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.38,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.38,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 497.06,
+            "unit": "ms",
+            "extra": "497 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 86.51,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 122.94,
+            "unit": "ms",
+            "extra": "123 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 286.2,
+            "unit": "ms",
+            "extra": "286 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 364.4,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 364.4,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 542.22,
+            "unit": "ms",
+            "extra": "542 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 87.3,
+            "unit": "ms",
+            "extra": "87 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 160.3,
+            "unit": "ms",
+            "extra": "160 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 287.85,
+            "unit": "ms",
+            "extra": "288 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
