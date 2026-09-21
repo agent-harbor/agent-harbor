@@ -1432,11 +1432,10 @@
           =AgentStartArgs::run= rather than =launcher_for_agent= — the flag has
           to be threaded there too — and, for launches that bypass =ah=
           entirely, a catalog realization shipping a wrapper the native launch
-          hits. (The review.rs change is verified by construction: it mirrors
-          the working =extra_args: &["--cloud"]= literal and =--no-auto-update=
-          is a confirmed copilot global flag; a local =cargo check -p ah-cli=
-          timed out, the crate's dep graph being too heavy for this
-          workstation, so it is not CI-green here.)
+          hits. (The review.rs change is compile-verified: a foreground
+          =cargo check -p ah-cli= timed out at ten minutes, but the same check
+          run in the BACKGROUND finished clean, exit 0. =--no-auto-update= is a
+          confirmed copilot global flag.)
     - [X] Keep non-redistributable payloads fetch-on-user-behalf and out of
           the shared cache, enforced by policy rather than by documentation.
           =nonRedistributable = true= on a tarball provisioning entry now
