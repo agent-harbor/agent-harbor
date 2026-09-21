@@ -6082,7 +6082,7 @@ fn openai_responses_declared_tool_namespaces(
     Some(namespaces)
 }
 
-/// Add the advertised namespace to every function-call item in a Responses
+/// Add the advertised namespace to every function/custom-call item in a Responses
 /// event, including the copy nested under `response.completed.response.output`.
 fn apply_openai_responses_tool_namespaces(
     value: &mut serde_json::Value,
@@ -6090,8 +6090,10 @@ fn apply_openai_responses_tool_namespaces(
 ) {
     match value {
         serde_json::Value::Object(object) => {
-            let namespace = (object.get("type").and_then(serde_json::Value::as_str)
-                == Some("function_call"))
+            let namespace = matches!(
+                object.get("type").and_then(serde_json::Value::as_str),
+                Some("function_call" | "custom_tool_call")
+            )
             .then(|| object.get("name").and_then(serde_json::Value::as_str))
             .flatten()
             .and_then(|name| namespaces.get(name))
@@ -7969,6 +7971,110 @@ timeline:
         );
 
         drop(failure_log);
+    }
+
+    /// Custom Codex tools use plain-string input, but still carry the catalog's
+    /// namespace. Preserve it on every JSON/SSE copy without adding a namespace
+    /// to flat catalogs or rewriting already attributed calls.
+    #[test]
+    fn test_openai_responses_custom_tool_namespaces_all_copies() {
+        use std::io::Write as _;
+
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir).expect("create namespace log directory");
+        let log_path = log_dir.join(format!(
+            "custom-tool-namespaces-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create namespace log");
+        for namespaced in [false, true] {
+            let tools = serde_json::json!([
+                {"type": "custom", "name": "exec"},
+                {"type": "function", "name": "shell_command"}
+            ]);
+            let request = if namespaced {
+                serde_json::json!({"input": [{"type": "additional_tools", "role": "developer", "tools": [{"type": "namespace", "name": "functions", "tools": tools}]}]})
+            } else {
+                serde_json::json!({"tools": tools})
+            };
+            let namespaces = openai_responses_declared_tool_namespaces(&request)
+                .expect("declared catalog, including an explicitly flat one");
+            let input = "text(await tools.exec_command({\"cmd\":\"printf marker\"}));";
+            let custom = serde_json::json!({"type": "custom_tool_call", "name": "exec", "call_id": "custom-id", "input": input});
+            let function = serde_json::json!({"type": "function_call", "name": "shell_command", "call_id": "function-id", "arguments": "{}"});
+            let preserved = serde_json::json!({"type": "custom_tool_call", "name": "exec", "namespace": "already-attributed", "input": input});
+            let payload = serde_json::json!({"output": [custom.clone(), function, preserved]});
+            let events = [
+                serde_json::json!({"type": "response.output_item.added", "item": custom.clone()}),
+                serde_json::json!({"type": "response.output_item.done", "item": custom}),
+                serde_json::json!({"type": "response.completed", "response": payload.clone()}),
+            ];
+            let sse = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+            let mut response = ProxyResponse::with_defaults(
+                200,
+                payload,
+                std::collections::HashMap::new(),
+                Some(sse),
+            );
+            apply_openai_responses_tool_namespaces_to_response(&mut response, &namespaces);
+            writeln!(
+                log,
+                "namespaced={namespaced}\npayload={}\nsse={}",
+                response.payload,
+                response.sse_data.as_deref().expect("SSE retained")
+            )
+            .expect("record namespace evidence");
+            log.flush().expect("flush namespace evidence");
+            let hint = format!(
+                "test log: {} ({} bytes)",
+                log_path.display(),
+                log.metadata().expect("log metadata").len()
+            );
+            let expected_namespace = namespaced.then_some("functions");
+            let assert_custom = |item: &serde_json::Value| {
+                assert_eq!(item["type"], "custom_tool_call", "{hint}");
+                assert_eq!(
+                    item["input"], input,
+                    "plain source must be preserved; {hint}"
+                );
+                assert!(
+                    item.get("arguments").is_none(),
+                    "custom input is not JSON function arguments; {hint}"
+                );
+                assert_eq!(
+                    item.get("namespace").and_then(serde_json::Value::as_str),
+                    expected_namespace,
+                    "{hint}"
+                );
+            };
+            assert_custom(&response.payload["output"][0]);
+            assert_eq!(
+                response.payload["output"][1]
+                    .get("namespace")
+                    .and_then(serde_json::Value::as_str),
+                expected_namespace,
+                "legacy functions remain correct; {hint}"
+            );
+            assert_eq!(
+                response.payload["output"][2]["namespace"], "already-attributed",
+                "{hint}"
+            );
+            let output_events = response
+                .sse_data
+                .as_ref()
+                .expect("SSE retained")
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("valid SSE JSON")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(output_events.len(), 3, "all events preserved; {hint}");
+            assert_custom(&output_events[0]["item"]);
+            assert_custom(&output_events[1]["item"]);
+            assert_custom(&output_events[2]["response"]["output"][0]);
+        }
     }
 
     #[derive(Debug, Default)]
