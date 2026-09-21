@@ -1399,17 +1399,33 @@
           digest per slice, and =copilot= likewise; both are
           =provenance_class = "vendor-binary"= with no published source.
           Disabling their self-update paths so upgrades happen through a
-          catalog lock refresh is partially done. The DEV-ENV half is landed
-          for Claude Code: agent-harbor's =repro.nim= now sets
-          =DISABLE_AUTOUPDATER = "1"= in the =devEnv= block, so an agent run
-          from the dev shell does not reach out to upgrade itself out from
-          under its pin (a store-realized prefix is read-only anyway, so this
-          stops the ATTEMPT rather than a silent failure). What REMAINS is the
-          catalog-contract half — a per-package realization that carries the
-          disable regardless of the consuming environment, which needs a way
-          for a vendor realization to declare run-time env (Claude Code is a
-          raw executable with no launcher to hook today) — and Copilot's own
-          updater mechanism, distinct from Claude Code's variable.
+          catalog lock refresh is partially done, and the two agents split on
+          the mechanism in a way a live smoke this session made concrete.
+
+          Claude Code disables via an ENVIRONMENT VARIABLE. =repro.nim= sets
+          =DISABLE_AUTOUPDATER = "1"= in the =devEnv= block; because a child
+          process inherits its parent's environment, this reaches Claude Code
+          however it is launched — including the suites' native (Rust/Python
+          =CreateProcess=) launches, not just an interactive shell. So for
+          Claude Code the env-var route is the complete fix, not a partial one.
+
+          Copilot is the harder case, and the smoke PROVED it is real rather
+          than theoretical: =repro exec -- copilot --version= reported =1.0.85=
+          while the recipe and inventory pin =1.0.83=. Copilot auto-downloads
+          newer builds into a user dir (=~/.copilot= / =%LOCALAPPDATA%\copilot=)
+          and runs those. Its only disable is the =--no-auto-update= CLI flag
+          (verified: it then reports the bundled =1.0.83=); the environment
+          form =COPILOT_NO_AUTO_UPDATE= is ignored (also verified). A flag,
+          unlike an env var, cannot be injected into a NATIVE launch by an
+          environment variable or a =dev-bin= PATH shim — CreateProcess
+          bypasses both — so a dev-env variable cannot fix Copilot the way it
+          fixes Claude Code. (A PATH shim was prototyped and rejected: it
+          catches only shell invocations, not the suites' native launches, and
+          it broke =repro exec -- copilot= because that path spawns the =.cmd=
+          with an empty =%PATH%=.) The correct fix is the agent LAUNCHER
+          (=crates/ah-cli/src/agent_launchers.rs=) passing =--no-auto-update=
+          when it spawns copilot, and/or a catalog realization that ships a
+          wrapper the native launch actually hits; both remain to do.
     - [X] Keep non-redistributable payloads fetch-on-user-behalf and out of
           the shared cache, enforced by policy rather than by documentation.
           =nonRedistributable = true= on a tarball provisioning entry now
@@ -1469,7 +1485,7 @@
 
     - test_name: e2e_agent_harbor_agent_clis_from_catalog
       description: Each provisioned agent CLI reports its pinned version and completes a credential-free local smoke command.
-      status: pending
+      status: verified manually; not yet wired. Ran =repro exec -- <agent> --version= through the real catalog-provisioning path (the realize engine, once an uncontended window opened): =codex-cli 0.154.0=, =claude 2.1.272=, =goose 1.50.1=, =opencode 1.18.31=, =gemini 0.59.0=, =qwen 0.23.4= — each matching its pin, the vendor and npm tiers both realizing and running. The smoke earned its keep by catching one real defect: =copilot= reported =1.0.85= against a =1.0.83= pin (its self-updater; see the binary-agent item above). =codex-acp= has no =--version= (an ACP adapter, as its interface notes). What remains is to WIRE this as the automated test — trivial in substance (it is the loop just run), but its authored form belongs in a harness pass, and the copilot pin-drift is a real assertion it must encode, not paper over.
 
     - test_name: test_nonredistributable_agent_is_not_published_to_cache
       description: License policy keeps restricted vendor payloads out of the shared cache while preserving reproducible metadata and local fetch-on-user-behalf.
