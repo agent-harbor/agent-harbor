@@ -3167,8 +3167,7 @@
 
     - test_name: just test-rust-runner-regression
       description: Agent Session Supervision §9.1 all Windows CLI/daemon/TUI package requests reach the rejecting native parser; missing seed, mixed/broad selectors and explicit parser failure cannot fall through unsafe legacy setup. Existing profile, lock, child-log and alias-authority checks remain; this does not admit arbitrary package selections.
-      file: Justfile
-      status: passing 2026-09-16; independent66189 command exit0, unit-review-routing-6c7c917c85ac493d97040e135cb21d5b.log, source bytes/indices unchanged. The wrapper's pre-existing platform gitlink false positive is retained and explained in unit-review-findings.md.
+      status: pending; demoted 2026-09-21 (abandoned target; see the M1 Verification note). This entry escaped the 2026-09-20 sweep on a technicality: its file property names Justfile, which exists, while the recipe it points at does not, and the script that recipe invoked -- scripts/tests/test-rust-target.sh -- is absent from this tree and from the campaign branch's surviving layout. The file property is removed because no path in it resolves. Prior: passing 2026-09-16; independent66189 command exit0, unit-review-routing-6c7c917c85ac493d97040e135cb21d5b.log, source bytes/indices unchanged. The wrapper's pre-existing platform gitlink false positive is retained and explained in unit-review-findings.md.
 
     - test_name: test_canonical_private_workload_is_nested_without_replacing_postgres_owner
       description: Agent Session Supervision §9.1 lower composition boundary; creates a strict nested AH state/temp namespace without changing the enclosing driver layout or PostgreSQL URL. Real ownership and the outer cold-daemon probe remain required integration gates; equal-depth ambiguity rejection is unchanged.
@@ -3184,8 +3183,7 @@
 
     - test_name: just test-windows-bash-resolution
       description: Agent Session Supervision §9.1 prepared native-test prerequisite; actual production resolver in real PS5.1 selects installed Git Bash for mingw-first/later/cmd/bin layouts without cygpath on PATH, preserves native fallback, rejects installed WSL aliases without execution, and supplements these boundaries with normalized-path classification and Unicode receipts.
-      file: Justfile
-      status: passing 2026-09-14; independently six actual PS5.1 tests2.518s, old resolver body alone produces five assertion failures across four methods2.442s; portable9/9, strict standalone/composed and13 scoped hooks pass. Landedaa5655b63; original runtime/full-suite holds remain.
+      status: pending; demoted 2026-09-21 (abandoned target; see the M1 Verification note). This entry escaped the 2026-09-20 sweep on a technicality: its file property names Justfile, which exists, while the recipe it points at does not, and the script that recipe invoked -- scripts/tests/test-windows-just-shell.py -- is absent from this tree. The file property is removed because no path in it resolves. Prior: passing 2026-09-14; independently six actual PS5.1 tests2.518s, old resolver body alone produces five assertion failures across four methods2.442s; portable9/9, strict standalone/composed and13 scoped hooks pass. Landedaa5655b63; original runtime/full-suite holds remain.
 
     - test_name: e2e_windows_shell_verbatim_without_cygpath
       description: Agent Session Supervision §9.1 real native-owner environment boundary retains the original20s deadline, actual native37/forwarded37, connected console, exact streams, no PATH cygpath, pre-retirement classifier query, transport cleanup and exact namespace absence.
@@ -3201,8 +3199,7 @@
 
     - test_name: just test-windows-spec-tools
       description: Agent Session Supervision §9.1 verification-tool prerequisite: official pinned archive/executable identity and architecture, atomic publication/reuse/failed replacement, actual PowerShell/Git Bash valid and invalid local-link/prose cases, first effective PATH resolution, and isolated real activation failure before command/cache allocation. ARM64 mapping is lower-layer evidence only.
-      file: Justfile
-      status: passing 2026-09-11; independent clean-slice6/6 with0skip and natural exit0, actual shell-transport regression and both unmodified hook configurations pass; landed fc7a4ae9b after original-wiring and returned-activation-failure REDs; not full-spec/M1 acceptance
+      status: pending; demoted 2026-09-21 (abandoned target; see the M1 Verification note). This entry escaped the 2026-09-20 sweep on a technicality: its file property names Justfile, which exists, while the recipe it points at does not, and the script that recipe invoked -- scripts/windows-devenv/test-spec-tools.ps1 -- is absent from this tree. The file property is removed because no path in it resolves. Prior: passing 2026-09-11; independent clean-slice6/6 with0skip and natural exit0, actual shell-transport regression and both unmodified hook configurations pass; landed fc7a4ae9b after original-wiring and returned-activation-failure REDs; not full-spec/M1 acceptance
 
     - test_name: test_publication_fence_forward_receipt_retry_and_late_completion
       description: Agent Session Supervision §9.1 actual sharing-denied receipt rename/readback retains the same lease and original outcome, forward persistence permits exact retry, and an old completer cannot overwrite a replacement generation. Additional same-module schema/native-target/native-pending/query controls and the expanded real copied Cargo campaign are qualified in publication-fence-F1-20260911.md.
