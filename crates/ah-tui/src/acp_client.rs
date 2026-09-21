@@ -44,6 +44,7 @@ use crate::{
     view_model::session_viewer_model::GutterConfig,
     viewer::ViewerConfig,
 };
+use ah_core::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS;
 use ah_core::task_manager::{
     SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager, TaskStopResult,
@@ -629,19 +630,14 @@ const ACP_AGENT_ENV_PASSTHROUGH_KEYS: &[&str] = &[
     "XAI_API_KEY",
 ];
 
-/// AH control-plane variables are capabilities of the recorder/daemon, not of
-/// the untrusted ACP agent process. Keep this boundary defensive even when a
-/// caller accidentally includes one in explicit agent environment overrides.
-const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
-    "AH_HOME",
-    "AH_DAEMON_PID_FILE",
-    "AH_DAEMON_CONTROL_SOCK",
-    "AH_DAEMON_DB_PATH",
-    "AH_SOCKET_DIR",
-    "AH_TASK_MANAGER_DIRECT_SOCKET",
-    "AH_TASK_MANAGER_PIPE",
-    "AH_TASK_MANAGER_SOCKET",
-];
+// AH control-plane variables are capabilities of the recorder/daemon, not of
+// the untrusted ACP agent process; `ACP_AGENT_FORBIDDEN_ENV_KEYS` (imported
+// from `ah_core::agent_paths`) keeps this boundary defensive even when a caller
+// accidentally includes one in explicit agent environment overrides. The single
+// definition lives in `ah-core` because the same list is applied a second time
+// at the actual vendor spawn (`ah_agents::agent_init::spawn_and_initialize`),
+// which strips the INHERITED process environment that this override filter
+// cannot reach.
 
 fn process_agent_env_passthrough() -> Vec<(String, String)> {
     ACP_AGENT_ENV_PASSTHROUGH_KEYS

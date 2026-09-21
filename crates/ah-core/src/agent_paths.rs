@@ -55,6 +55,26 @@
 
 use std::path::{Path, PathBuf};
 
+/// AH control-plane state belongs to the ACP client/recorder, not to the
+/// untrusted vendor subprocess it launches. Both the HOME-projection filter in
+/// the ACP client (`ah-tui`) and the final subprocess builder in
+/// `ah_agents::agent_init::spawn_and_initialize` apply this one policy:
+/// filtering explicit overrides alone cannot remove a value the child would
+/// otherwise INHERIT from the client's own process environment, so the spawn
+/// path must strip these keys again on the `Command`. Remote command routing
+/// (`AH_CMDTRACE_*`, `AH_REMOTE_COMMAND_EXEC_SOCKET`) has a separate,
+/// agent-class-specific policy and is deliberately not listed here.
+pub const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
+    "AH_HOME",
+    "AH_DAEMON_PID_FILE",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_DB_PATH",
+    "AH_SOCKET_DIR",
+    "AH_TASK_MANAGER_DIRECT_SOCKET",
+    "AH_TASK_MANAGER_PIPE",
+    "AH_TASK_MANAGER_SOCKET",
+];
+
 /// Spell `project_path` exactly the way Gemini CLI keys its project registry
 /// and its per-project `.project_root` ownership marker.
 ///
