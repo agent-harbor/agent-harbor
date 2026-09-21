@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789972458826,
+  "lastUpdate": 1789977660050,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -7901,6 +7901,192 @@ window.BENCHMARK_DATA = {
             "value": 286.43,
             "unit": "ms",
             "extra": "286 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "9244a28a41be17c12fbdce5c596c7b1916eda792",
+          "message": "fix(tests): attribute dead children and finish the per-run log-name fix\n\nTwo tasks, both narrowing one failure mode: a test that reports something\nother than what actually went wrong.\n\nTask 1 -- carry the accepted per-run log-name fix (cd5e6846e) to the last\ntwo copies of `TestLog::new`, both in `crates/ah-cli`.\n`<test>-<pid>-<nonce>` is a pure function of (test name, PID):\n`TEST_NONCE` restarts at 0 in every process and Windows recycles PIDs, so\n`create_new(true)` could fail with `AlreadyExists` against a log left by\nan earlier run and abort the test before its body ran. Both files gain\nthe nanosecond run stamp and the `unwrap_or_else` panic that names the\noffending path. The changed lines are byte-identical to the accepted fix.\n`create_new(true)` is retained: the exclusivity was always right, only\nthe name was wrong.\n\nCollision demo, reproduced against the exact `TestLog::new` bodies\nextracted from both files and compiled standalone, with all 16383\nHEAD-shaped names seeded (every multiple-of-4 PID in [4, 65532]), each\nrun verifying its own drawn PID was already occupied:\n\n  HEAD naming, 3/3 runs:\n    create test log: Os { code: 80, kind: AlreadyExists,\n    message: \"The file exists.\" }\n  Fixed naming, 6/6 runs, same seeded state:\n    OK -- `<test>-<pid>-<run_stamp>-<nonce>.log` created every time.\n\nTask 2 -- `wait_for` in `fs_lifetime.rs` polled only `path.exists()`, so a\nchild that died instantly was reported as a deadline expiry naming only\nthe path. It now takes the children that are supposed to produce the\npath and fails the moment one of them is gone, quoting pid, exit status,\nthe child log path and the tail of the child captured output.\n\nBefore/after attribution, measured with an instant-death fault injected\ninto the holder child of `test_activation_cross_process_gate_lifetime`:\n\n  HEAD:  FAIL [5.035s] -- panicked at fs_lifetime.rs:189:9:\n         waiting for <path>                  (the child is not mentioned)\n  This:  FAIL [0.037s] -- panicked at fs_lifetime.rs:224:13:\n         waiting for <path>: owned child exited first without producing\n         it; pid=21380 status=exit code: 101 output=<child log>: ...\n         panicked at fs_lifetime.rs:371:9: instant holder death ...\n\nThe dead-child branch re-checks `path.exists()` after `try_wait`, so a\nchild that creates the file and exits in the same instant is still a\nsuccess. Verified by widening that window to 400ms and running the same\ncreate-then-exit child both ways: without the re-check the run fails\nfalsely at `holder-ready` with `status=exit code: 0`; with it the wait\nreturns and the run proceeds to fail at `held`, which the dead holder\ngenuinely could not produce. The ready/go/held/attempt/done protocol and\nevery assertion are untouched, and `wait_for(path)` still exists and\ndelegates, so call sites without children are unaffected.\n\nThe 5s -> 30s bound is not deadline inflation. It measures liveness, not\nperformance: everything these barriers wait on sits behind a real process\nspawn, image load, on-access AV scan and libtest start-up, none of which\nis asserted about, so a tight bound cannot detect a defect. A dead child\nnow fails in 37ms whatever the bound, so the bound is reached only by a\nchild that is alive and stuck -- exactly when waiting is correct. 30s\nstays well inside nextest kill deadlines for this package (240s default,\n600s single), so it remains an attributed internal failure rather than an\nunattributed TIMEOUT.\n\n`OwnedChild::finish` was raised to 30s on the implementer initiative, not\nby request; reviewed and kept. `finish` already attributes correctly --\n`try_wait` plus an unchanged `assert!(status.success(), ...)` fires the\ninstant the child exits -- so a larger bound can only delay a genuine\nhang. `test_activation_temporary_publication_preserves_foreign_file`\n(fs_lifetime.rs:167-173) and\n`test_activation_immutable_publication_preserves_exact_temporary_collision`\n(obligation_lifetime.rs:511-520) were confirmed to spawn and call\n`finish` with no barrier in between, so there `finish` alone covers the\nspawn cost and was the site most exposed to a false 5s timeout. Leaving\nit at 5s would have kept two contradictory bounds for one phenomenon in\none file. `finish` also stops calling `fs::metadata(..).unwrap()` inside\nits own failure message, which could previously panic and mask the\ntimeout it was reporting.\n\nVerification gap, disclosed. `crates/ah-cli/tests/daemon_installed_version_activation.rs`\nis `#![cfg(unix)]`, so it compiles to zero tests on Windows and is not\ntype-checked here at all, and `ah-cli` cannot cross-compile on this host\nbecause `zstd-sys` needs a C cross-toolchain that is not installed. The\nsubstitute is the standalone extraction above, type-checked with\n`rustc --emit=metadata` for both `x86_64-pc-windows-msvc` and\n`x86_64-unknown-linux-gnu`, with teeth confirmed by a deliberate typo\nproducing 5 errors on each target. That covers the changed code, which is\ntarget-independent std only and byte-identical to an edit already proven\nat runtime, but the file itself stays uncompiled in place on this host\nand is unverified until a Linux run.\n\n`cargo fmt --check`, `cargo check --all-targets` and\n`cargo clippy --all-targets` are clean for `ah-activation-store` on both\n`x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` (the cross-target\nrun is what covers the `#![cfg(unix)]` code), and for `ah-cli` on\nWindows.\n\n`ah-activation-store`, five consecutive runs through\n`scripts/run-test-suite.sh`:\n\n  RUN 1: Summary [ 1.905s] 17 tests run: 17 passed, 0 skipped\n  RUN 2: Summary [ 1.710s] 17 tests run: 17 passed, 0 skipped\n  RUN 3: Summary [ 1.646s] 17 tests run: 17 passed, 0 skipped\n  RUN 4: Summary [ 1.828s] 17 tests run: 17 passed, 0 skipped\n  RUN 5: Summary [ 1.874s] 17 tests run: 17 passed, 0 skipped\n\nCorrected sweep baseline. The 806 / 803 / 3 recorded in cd5e6846e was\nmeasured before `d22c0082d feat(computer-use): expose session-scoped\nremote-view through MCP` landed. That commit added six `ah-domain-types`\nunit tests -- `desktop_requests::tests` x5 and\n`remote_view::tests::the_provider_cli_spelling_is_its_wire_spelling` --\nwhich are the entire difference. The baseline at cd5e6846e is therefore\n812 run / 809 passed / 3 failed over `-p ah-local-db -p ah-domain-types\n-p ah-credentials -p ah-activation-store -p ah-migrate -p\nah-session-supervision --profile single`. The three failures are\nunchanged and pre-existing, all in `ah-session-supervision::m0_baseline`:\n`test_session_supervision_spec_traceability_complete`,\n`test_session_supervision_tlc_model_and_negative_controls`,\n`test_session_supervision_windows_atomic_tool_cache_publication`. This\ndiff adds and removes no tests: `cargo nextest list -p\nah-activation-store` enumerates the same 17 tests line-for-line with this\n`fs_lifetime.rs` and with `git show HEAD:`, and neither `ah-cli` file\nbelongs to a swept package.\n\nKnown and deliberately unfixed: `ah-cli`\n`verify_cli_spec_describes_activate_installed_version` and\n`verify_packaging_spec_describes_installed_version_activation` fail\nbecause `specs/CLI.md` has no `### 0) Daemon Activation and Package\nHooks` section and `specs/Packaging.md` never mentions `ah daemon\nactivate-installed-version`. `specs/` is untouched by this diff and both\nassertions read committed repo docs, so they fail identically at HEAD.\nObserved on this tree: 7 tests run, 5 passed, 2 failed -- exactly those\ntwo.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T10:25:22+03:00",
+          "tree_id": "93a3e427587b5034f3cd5896e837fc0d99478930",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/9244a28a41be17c12fbdce5c596c7b1916eda792"
+        },
+        "date": 1789977658427,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2070.67,
+            "unit": "ms",
+            "extra": "2071 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2070.67,
+            "unit": "ms",
+            "extra": "2071 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2055.04,
+            "unit": "ms",
+            "extra": "2055 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.34,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2031.42,
+            "unit": "ms",
+            "extra": "2031 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.75,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 515.65,
+            "unit": "ms",
+            "extra": "516 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 515.65,
+            "unit": "ms",
+            "extra": "516 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 555.68,
+            "unit": "ms",
+            "extra": "556 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 93.1,
+            "unit": "ms",
+            "extra": "93 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 166.67,
+            "unit": "ms",
+            "extra": "167 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 296.55,
+            "unit": "ms",
+            "extra": "297 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 114.28,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 114.28,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 614.9,
+            "unit": "ms",
+            "extra": "615 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 100.29,
+            "unit": "ms",
+            "extra": "100 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 141.57,
+            "unit": "ms",
+            "extra": "142 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 350.71,
+            "unit": "ms",
+            "extra": "351 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
