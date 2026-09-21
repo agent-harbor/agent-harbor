@@ -1373,17 +1373,23 @@
           workspace-binary target), and run the large offline cargo build
           itself — hundreds of crates, in M1's CI-runner class. The npm channel
           (=gemini-cli=, =qwen-code=) and =opencode='s Bun/TypeScript build
-          remain the other two shapes — and these were traced to ground too:
-          the blocker is not convention code (a JS/TS convention,
-          =javascript_typescript.nim=, already emits =npm ci= → bundle → bin
-          shim), it is that the shared catalog carries NO =node= runtime and
-          NO =bun= — an npm agent's bundle has no interpreter to run under and
-          =opencode= has no Bun to build with. So each channel first needs its
-          runtime provisioned (=node= / =bun=), each itself a native package —
-          from source it is a large C++/Zig build of the same CI-runner class,
-          or as a vendor-binary tarball a provenance-tier decision like the
-          Rust toolchain above. The channels are runtime-blocked, not
-          wiring-blocked.
+          remain the other two shapes, and their runtimes are NOT the blocker
+          — an earlier note here claimed the catalog carried no =node= and no
+          =bun=; that was a search of the wrong tree. The reprobuild STDLIB
+          (=repro_dsl_stdlib/packages/=) already provisions =node=, =npm= and
+          =npx= as direct-download tarballs (node 24.16.0, all three platform
+          slices) beside its Nix and Scoop selectors — the same vendor-binary
+          shape as the Rust toolchain. =bun= was the one real gap: it had ONLY
+          a Nix selector, so it could not provision off Nix (Windows / non-Nix
+          Linux). That gap is now CLOSED — =bun.nim= gained direct-download
+          tarballs for bun 1.4.2 (win-x64, linux-x64, darwin-arm64, darwin-x64;
+          digests verified by download, the Windows binary run to =1.4.2=, the
+          stdlib catalog validator green). So both channels' runtimes are in
+          hand. What actually remains is per-agent recipe work — fetch each
+          agent's published npm package and its locked closure and expose its
+          bin (=gemini-cli= / =qwen-code=), and drive =bun install= / =bun
+          build= for =opencode= — plus running each build, which is where the
+          compute lands.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
