@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790012234626,
+  "lastUpdate": 1790021665344,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -9017,6 +9017,191 @@ window.BENCHMARK_DATA = {
             "value": 286.32,
             "unit": "ms",
             "extra": "286 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zaharyk@gmail.com",
+            "name": "Zahary Karadjov"
+          },
+          "committer": {
+            "email": "zahary@gmail.com",
+            "name": "zah",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "884742ecc6c858a4c7ca3c591cdf3ba98b47f12e",
+          "message": "build(gosti): wire vm-harness onto the ah runtime; keep gosti opt-in\n\nWires the gosti `vm-harness` CLI (the binary `GostiOrchestrator` subprocesses)\ninto the `ah` runtime closure so `--orchestrator gosti` / `AH_VM_ORCHESTRATOR=gosti`\nwork without a manual host install. Additive & reversible: adds `vm-harness`\n(gosti, pinned to gosti/dev — Apache-2.0) as a flake input and puts its default\npackage on the `ah` runtime PATH; `AH_VM_HARNESS_BIN` still overrides.\n\ngosti stays OPT-IN — deliberately NOT the default, NOT in the `auto` sweep. The\nwire-and-default investigation found the production sandbox launcher always sets\n`cloud_init` + `ssh_user`, which the GostiOrchestrator binding currently fails\nclosed on, and gosti does not yet cover the wider `VmOrchestrator` surface\n(image store, recipes, baseline lifecycle). A blanket default would strand those.\nRegression tests lock the posture: gosti_is_not_in_the_auto_sweep +\nenv_default_selects_gosti_when_binary_present.\n\nLifting the binding's fail-closed guards (forwarding cloud_init/ssh_user/exec\nthrough the crud surface gosti now honors on libvirt) is the tracked follow-up\nthat unblocks a scoped default.",
+          "timestamp": "2026-09-21T22:50:07+03:00",
+          "tree_id": "cdf652c1c277d4cfaeb711129baeb73423691b46",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/884742ecc6c858a4c7ca3c591cdf3ba98b47f12e"
+        },
+        "date": 1790021662257,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 1968.12,
+            "unit": "ms",
+            "extra": "1968 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 1968.12,
+            "unit": "ms",
+            "extra": "1968 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2005.84,
+            "unit": "ms",
+            "extra": "2006 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 8.89,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1983.23,
+            "unit": "ms",
+            "extra": "1983 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.62,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 264.43,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 264.43,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 496.81,
+            "unit": "ms",
+            "extra": "497 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 84.95,
+            "unit": "ms",
+            "extra": "85 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 118.41,
+            "unit": "ms",
+            "extra": "118 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 294.61,
+            "unit": "ms",
+            "extra": "295 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 64.07,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 64.07,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 510.99,
+            "unit": "ms",
+            "extra": "511 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 88.24,
+            "unit": "ms",
+            "extra": "88 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 138.17,
+            "unit": "ms",
+            "extra": "138 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 285.24,
+            "unit": "ms",
+            "extra": "285 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
