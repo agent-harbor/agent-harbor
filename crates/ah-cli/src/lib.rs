@@ -44,6 +44,7 @@ pub mod extras_resolve;
 pub mod feedback_cmd;
 pub mod fleet;
 pub mod gc;
+pub mod grants;
 #[cfg(target_os = "linux")]
 pub(crate) mod headless_sway;
 pub mod health;
@@ -376,6 +377,15 @@ pub enum Commands {
     /// Team administration (commercial platform): teams, members, workspace
     /// ownership, and executor enrollment under `/api/v1/orgs/:org/teams…`.
     Team(team_cmd::TeamArgs),
+    /// List and revoke the third-party (BYOS) grants on your account.
+    ///
+    /// Grants are revocable at any time from your own Agent Harbor account,
+    /// **independently of the site that asked for them** — a withdrawal path
+    /// that needed the third party to cooperate would not be a withdrawal path.
+    /// `ah grants list` shows the six things each grant binds, exactly as you
+    /// consented to them; `ah grants revoke` closes the site's relay sockets,
+    /// terminates its in-flight tool calls, and stops it reconnecting.
+    Grants(grants::GrantsArgs),
     /// VM management commands
     Vm(vm::VmArgs),
     /// Voice pipeline debugging commands
@@ -660,6 +670,7 @@ impl Cli {
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
+            Some(Commands::Grants(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}
