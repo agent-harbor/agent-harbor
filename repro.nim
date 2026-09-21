@@ -578,6 +578,21 @@ package agentHarbor:
     ## the single place it belongs.
     setEnv "AH_DEV_MODE", "1"
 
+    ## Disable Claude Code's self-updater inside the dev environment. The
+    ## agents are provisioned at PINNED versions (their store realizations,
+    ## and `.repro/agent-tools` for the npm ones); an agent that reaches out
+    ## to upgrade itself out from under that pin defeats the reproducibility
+    ## the pin exists for — upgrades belong to a catalog/lockfile refresh, not
+    ## to the agent at run time. A store-realized `claude` prefix is read-only
+    ## so the binary cannot overwrite itself anyway, but this stops the
+    ## ATTEMPT (the network check and the writes into a user dir) rather than
+    ## letting it fail quietly. `scripts/probe_agent_credential_reload.py`
+    ## already sets this per-invocation; the dev env is where it belongs once.
+    ## (Codex, Goose, OpenCode and Copilot each disable via their own
+    ## mechanism or not at all; this variable is Claude Code's and is a no-op
+    ## for an agent that does not read it.)
+    setEnv "DISABLE_AUTOUPDATER", "1"
+
     ## ---------------------------------------------------------------
     ## The MSVC link half.
     ## ---------------------------------------------------------------
