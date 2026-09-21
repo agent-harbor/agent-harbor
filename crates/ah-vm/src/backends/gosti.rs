@@ -248,10 +248,7 @@ impl GostiOrchestrator {
     /// Generate a unique VM name when the caller did not provide one (gosti's
     /// `create_vm` requires a name).
     fn generated_name() -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         format!("ah-vm-{}-{nanos}", std::process::id())
     }
 }
@@ -371,7 +368,11 @@ impl GostiOrchestrator {
             ));
         }
 
-        let mut args = vec![name.to_owned(), "--source-image".to_owned(), opts.image.to_owned()];
+        let mut args = vec![
+            name.to_owned(),
+            "--source-image".to_owned(),
+            opts.image.to_owned(),
+        ];
         if let Some(cpus) = opts.cpus {
             args.push("--cpus".to_owned());
             args.push(cpus.to_string());
@@ -413,10 +414,7 @@ impl VmOrchestrator for GostiOrchestrator {
         if self.binary.components().count() > 1 || self.binary.is_absolute() {
             self.binary.is_file()
         } else {
-            self.binary
-                .to_str()
-                .map(|name| locate_program(name).is_some())
-                .unwrap_or(false)
+            self.binary.to_str().map(|name| locate_program(name).is_some()).unwrap_or(false)
         }
     }
 
@@ -466,9 +464,9 @@ impl VmOrchestrator for GostiOrchestrator {
     fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
         let data = self.invoke("list_vms", &[])?;
         let vms = data_field(&data, "vms", "list_vms")?;
-        let array = vms
-            .as_array()
-            .ok_or_else(|| VmError::Other("gosti crud 'list_vms' data.vms is not an array".to_owned()))?;
+        let array = vms.as_array().ok_or_else(|| {
+            VmError::Other("gosti crud 'list_vms' data.vms is not an array".to_owned())
+        })?;
         array.iter().map(parse_vm_info).collect()
     }
 
@@ -512,12 +510,12 @@ impl VmOrchestrator for GostiOrchestrator {
         }
         let data = self.invoke("exec", &args)?;
 
-        let exit_code = data
-            .get("exit_code")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| VmError::Other("gosti crud 'exec' data is missing 'exit_code'".to_owned()))?;
-        let exit_code = i32::try_from(exit_code)
-            .map_err(|_| VmError::Other(format!("gosti exec exit_code {exit_code} is out of range")))?;
+        let exit_code = data.get("exit_code").and_then(Value::as_i64).ok_or_else(|| {
+            VmError::Other("gosti crud 'exec' data is missing 'exit_code'".to_owned())
+        })?;
+        let exit_code = i32::try_from(exit_code).map_err(|_| {
+            VmError::Other(format!("gosti exec exit_code {exit_code} is out of range"))
+        })?;
         let stdout = data
             .get("stdout")
             .and_then(Value::as_str)
@@ -560,7 +558,9 @@ impl VmOrchestrator for GostiOrchestrator {
         Ok(snapshot
             .get("id")
             .and_then(Value::as_str)
-            .ok_or_else(|| VmError::Other("gosti crud 'snapshot' data is missing snapshot.id".to_owned()))?
+            .ok_or_else(|| {
+                VmError::Other("gosti crud 'snapshot' data is missing snapshot.id".to_owned())
+            })?
             .to_owned())
     }
 

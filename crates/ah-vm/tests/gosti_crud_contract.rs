@@ -197,7 +197,10 @@ exit {code}"#
 fn exit_code_3_maps_to_not_found() {
     let (_dir, orch) = orch_for(&error_stub(3, "not-found"));
     let err = orch.get_vm(&"missing".to_string()).expect_err("must fail");
-    assert!(matches!(err, VmError::NotFound(ref msg) if msg.contains("synthetic not-found")), "got {err:?}");
+    assert!(
+        matches!(err, VmError::NotFound(ref msg) if msg.contains("synthetic not-found")),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -211,7 +214,10 @@ fn exit_code_4_maps_to_not_available() {
 fn exit_code_5_maps_to_operation_failed() {
     let (_dir, orch) = orch_for(&error_stub(5, "backend-error"));
     let err = orch.start_vm(&"gate-vm".to_string()).expect_err("must fail");
-    assert!(matches!(err, VmError::OperationFailed(ref msg) if msg.contains("synthetic backend-error")), "got {err:?}");
+    assert!(
+        matches!(err, VmError::OperationFailed(ref msg) if msg.contains("synthetic backend-error")),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -230,14 +236,20 @@ fn exit_code_2_maps_to_operation_failed() {
         cloud_init: None,
     };
     let err = orch.create_vm(&opts).expect_err("must fail");
-    assert!(matches!(err, VmError::OperationFailed(ref msg) if msg.contains("synthetic bad-args")), "got {err:?}");
+    assert!(
+        matches!(err, VmError::OperationFailed(ref msg) if msg.contains("synthetic bad-args")),
+        "got {err:?}"
+    );
 }
 
 #[test]
 fn exit_code_1_maps_to_other() {
     let (_dir, orch) = orch_for(&error_stub(1, "internal"));
     let err = orch.delete_vm(&"gate-vm".to_string(), false).expect_err("must fail");
-    assert!(matches!(err, VmError::Other(ref msg) if msg.contains("synthetic internal")), "got {err:?}");
+    assert!(
+        matches!(err, VmError::Other(ref msg) if msg.contains("synthetic internal")),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -344,21 +356,30 @@ fn exec_rejects_cwd_user_timeout_fail_closed() {
         ..Default::default()
     };
     let err = orch.exec(&vm, &["ls"], &cwd_opts).expect_err("cwd must be rejected");
-    assert!(matches!(err, VmError::OperationFailed(ref m) if m.contains("working directory")), "got {err:?}");
+    assert!(
+        matches!(err, VmError::OperationFailed(ref m) if m.contains("working directory")),
+        "got {err:?}"
+    );
 
     let user_opts = ExecOptions {
         user: Some("root"),
         ..Default::default()
     };
     let err = orch.exec(&vm, &["ls"], &user_opts).expect_err("user must be rejected");
-    assert!(matches!(err, VmError::OperationFailed(ref m) if m.contains("run-as user")), "got {err:?}");
+    assert!(
+        matches!(err, VmError::OperationFailed(ref m) if m.contains("run-as user")),
+        "got {err:?}"
+    );
 
     let timeout_opts = ExecOptions {
         timeout: Some(std::time::Duration::from_secs(5)),
         ..Default::default()
     };
     let err = orch.exec(&vm, &["ls"], &timeout_opts).expect_err("timeout must be rejected");
-    assert!(matches!(err, VmError::OperationFailed(ref m) if m.contains("timeout")), "got {err:?}");
+    assert!(
+        matches!(err, VmError::OperationFailed(ref m) if m.contains("timeout")),
+        "got {err:?}"
+    );
 }
 
 /// N1: confirm the exec argv is `--`-guarded even with an empty env — the `--`
@@ -387,7 +408,11 @@ exit 0
 "#;
     let (_dir, orch) = orch_for(STUB);
     let result = orch
-        .exec(&"myvm".to_string(), &["ls", "-la", "/"], &ExecOptions::default())
+        .exec(
+            &"myvm".to_string(),
+            &["ls", "-la", "/"],
+            &ExecOptions::default(),
+        )
         .expect("exec with empty env must still build a --guarded argv");
     assert_eq!(result.exit_code, 0);
 }
