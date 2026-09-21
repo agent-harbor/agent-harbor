@@ -1341,17 +1341,37 @@
           So the git-vendoring + de-inheriting mechanism is COMPLETE and
           proven on a real agent's closure.
 
+          The intra-workspace =path=-dependency case is now HANDLED, and the
+          fix was pinned empirically rather than guessed. A =cargo vendor= run
+          on a synthetic local git workspace (two members, one =path=-depending
+          on the other, consumed through =workspace = true=) showed exactly
+          what cargo does: it de-inherits the manifest AND keeps the =path=,
+          repointed at the sibling's flat vendor directory — it does NOT
+          convert it to a version reference. Testing the opposite in this same
+          store's =cargo 1.92= proved why: a dependency reduced to a bare
+          =version= is looked up on the crates.io index (=no matching package
+          named `mxc_b` found; location searched: crates.io index=), because a
+          version-only dep defaults to the registry source, not the vendored
+          git source. The =path= is what binds it to the same source. So
+          =rewriteWorkspacePathDeps= (=repro_core/cargo_deinherit=) KEEPS the
+          =path= and repoints it at =../<name>-<version>= — this store's vendor
+          directory naming — with the version kept; the generator applies it
+          after de-inheriting and emits a corrected override for any git crate
+          that had a sibling =path= dep. Verified end to end: the generator's
+          override renders =mxc_b = { path = "../mxc_b-0.4.0", version =
+          "0.4.0" }= and =cargo tree --offline= then resolves the whole tree
+          from the git source, crates.io untouched. Nine unit cases cover the
+          inline, dotted, and =[dependencies.<dep>]= section spellings and the
+          de-inherit-then-repoint composition. (The earlier note here — "rewrite
+          path deps to version references" — was wrong on the mechanism; it is
+          corrected above.)
+
           What is left for =codex= and =goose= is now genuinely per-agent and
           compute-bound: the shared-toolchain 1.94 decision above, commit each
           generated manifest and overrides, write the
           =packages/source/<agent>/repro.nim= (fetch, the rustc floor, the
           workspace-binary target), and run the large offline cargo build
-          itself — hundreds of crates, in M1's CI-runner class. One
-          reproducibility refinement is noted for that recipe work: an
-          intra-workspace =path= dependency between the mxc crates makes cargo
-          re-resolve rather than honour =--locked=; the closure still builds,
-          but a fully =--locked= codex build wants those path deps rewritten
-          to version references, as cargo vendor does. The npm channel
+          itself — hundreds of crates, in M1's CI-runner class. The npm channel
           (=gemini-cli=, =qwen-code=) and =opencode='s Bun/TypeScript build
           remain the other two shapes — and these were traced to ground too:
           the blocker is not convention code (a JS/TS convention,
