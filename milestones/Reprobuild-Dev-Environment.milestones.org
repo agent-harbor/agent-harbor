@@ -1422,6 +1422,23 @@
           source-available JS/bun agents share the monorepo-build shape and
           =codex= / =goose= are the hundreds-of-crates Rust builds (codex still
           on the rustc-1.94 floor).
+
+          A prerequisite MECHANISM was pinned down by studying the from-source
+          recipe shape (=packages/source/just/repro.nim= + its
+          =cargo-vendor.manifest=): the from-source-cargo path works because
+          the crate closure is committed and the build runs =cargo build
+          --offline= against it. The JS/bun agents have no equivalent. Their
+          from-source build needs its own DEV/BUILD dependencies (esbuild, tsc,
+          the workspace tooling) installed to produce the bundle, and
+          reprobuild's build phase is network-denied — but the JS convention's
+          =npm ci --prefer-offline= falls back to the registry on a cache miss,
+          which that phase forbids. So a from-source =gemini-cli= / =qwen-code=
+          / =opencode= first needs an npm/bun BUILD-CLOSURE resolver — the npm
+          analog of the =cargo-vendor.manifest= tool this campaign built for
+          crates — committing every build dependency by URL + digest so the
+          build resolves offline. That resolver does not exist yet; it is the
+          real first task of the JS from-source tier, ahead of any per-agent
+          recipe, and is itself mechanism work of the scale of the cargo one.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
