@@ -1282,12 +1282,44 @@
           fetched by its SHA, because a lockfile can pin a =?rev== on a
           commit no branch tip points at any more.
 
-          So the git-vendoring mechanism is complete: =codex= and =goose='s
-          dependency closures (crates.io + git) can now be pinned and built
-          offline. What is left for the two Rust agents is the per-agent
-          work on top of it — generate each full manifest, write the
-          =packages/source/<agent>/repro.nim=, and run the large offline
-          cargo build (compute-bound, not mechanism-bound). The npm channel
+          The mechanism was then driven against =codex='s REAL closure end
+          to end, which both validated it at scale and surfaced the two
+          remaining cargo-vendor fidelity requirements a synthetic fixture
+          never showed. Generated =codex-rs='s full manifest — 1331 crates,
+          14 git crates across 6 repos, every git subdir resolved correctly
+          (=microsoft/mxc='s eight crates to their deep =src/…= paths); the
+          vendor step fetched and placed all 1331; and the config carried
+          all six git-source blocks. Then =cargo build --offline --locked=
+          got past dependency resolution of the whole closure and stopped on
+          two real gaps:
+
+          1. SUB-PACKAGES. A git crate's subtree carries its own
+             =examples/*=, =fuzz/=, =benches/= — each a Cargo.toml cargo
+             tries to parse, and each routinely inheriting from the repo's
+             workspace, which is gone once the crate is vendored standalone.
+             cargo then rejects the whole source and reaches for the network.
+             FIXED (reprobuild =feat(cargo-vendor): strip a git crate's
+             sub-packages…=): the vendor action now removes nested-Cargo.toml
+             directories, as =cargo vendor= does. This is what let the
+             =tungstenite= (ships a =fuzz/= with its own =[workspace]=) and
+             =crossterm= (an =examples/= sub-package) forks resolve from the
+             vendor.
+
+          2. DE-INHERITING — still open, and the true last piece. A git
+             crate whose OWN Cargo.toml uses =workspace = true= inheritance
+             needs those fields INLINED from the repo's workspace root, which
+             =cargo vendor= does and reprobuild does not yet. =codex='s eight
+             =microsoft/mxc= crates each inherit 4–23 fields this way
+             (=getrandom = { workspace = true }= and the rest), so cargo
+             cannot resolve them standalone. This is a Cargo.toml rewrite
+             that resolves =[workspace.package]=, =[workspace.dependencies]=
+             and =[workspace.lints]= into each vendored crate — matching
+             cargo's inheritance semantics exactly, verified against a build.
+
+          So: the git-vendoring mechanism vendors codex's full closure and
+          the sub-package class is closed; de-inheriting is the one gap left
+          before =codex= and =goose= build, on top of which sits the large
+          offline cargo build itself (compute-bound). The npm channel
           (=gemini-cli=, =qwen-code=) and =opencode='s Bun/TypeScript build
           remain the other two shapes.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
