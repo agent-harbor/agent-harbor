@@ -66,8 +66,8 @@ pub use fragment::{
     option_value, remove_enabled,
 };
 pub use grants::{
-    ApprovalStatus, GrantError, GrantRole, PartGrant, PartGrantState, RepositoryNarrowing,
-    ResolvedPart, RuntimeSupport, TrustedGrants, TrustedScope, resolve_part,
+    ApprovalStatus, GrantBinding, GrantError, GrantRole, PartGrant, PartGrantState,
+    RepositoryNarrowing, ResolvedPart, RuntimeSupport, TrustedGrants, TrustedScope, resolve_part,
 };
 pub use install::{
     FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,

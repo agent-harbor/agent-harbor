@@ -18,8 +18,9 @@ use std::path::Path;
 
 use ah_extras::capability::*;
 use ah_extras::grants::{
-    ApprovalStatus, GrantError, PartGrant, PartGrantState, RepositoryNarrowing, ResolvedPart,
-    RuntimeSupport, TrustedGrants, TrustedScope, effective_update_policy, resolve_part,
+    ANY_REVISION, ApprovalStatus, GrantBinding, GrantError, GrantRole, PartGrant, PartGrantState,
+    RepositoryNarrowing, ResolvedPart, RuntimeSupport, TrustedGrants, TrustedScope,
+    effective_update_policy, resolve_part,
 };
 use ah_extras::install::{
     FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
@@ -2019,6 +2020,145 @@ fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() 
         assert!(
             residue.is_empty(),
             "transaction scratch left behind: {residue:?}"
+        );
+        Ok(())
+    });
+}
+
+/// An administrator ceiling must be expressible so that it does NOT lapse when
+/// the Extra is updated, while an owner approval must remain revision-bound.
+#[test]
+fn an_administrator_ceiling_can_outlive_a_revision_while_an_owner_approval_cannot() {
+    logged("admin-ceiling-binding", |log| {
+        let revision_a = "a".repeat(64);
+        let revision_b = "b".repeat(64);
+        let read = CapabilityAccess::new(CapabilityName::ProjectRead, tree("src"))?;
+        let write = CapabilityAccess::new(CapabilityName::ProjectWrite, tree("src"))?;
+        let requested = envelope(vec![
+            request(CapabilityName::ProjectRead, tree("src"), true),
+            request(CapabilityName::ProjectWrite, tree("src"), true),
+        ]);
+        let key = part(PartType::ActiveProxy, "direnv");
+        let runtime = RuntimeSupport::none().declare_supporting_all_of(&requested);
+        let open = RepositoryNarrowing::unrestricted();
+        let owner_at =
+            |revision: &str| -> R<TrustedGrants> {
+                Ok(
+                    TrustedGrants::empty(TrustedScope::of(Scope::User)?).with_grant(
+                        PartGrant::new(subject(), revision, requested.requested().iter().cloned())?,
+                    ),
+                )
+            };
+
+        // A ceiling that permits reads only, stated once and bound to no
+        // particular revision.
+        let ceiling = TrustedGrants::empty(TrustedScope::of(Scope::DbOrg)?)
+            .with_grant(PartGrant::ceiling(subject(), [read.clone()]));
+        assert_eq!(ceiling.grants()[&key].binding(), &GrantBinding::AnyRevision);
+        assert_eq!(ceiling.grants()[&key].revision(), ANY_REVISION);
+
+        for revision in [&revision_a, &revision_b] {
+            let resolved = resolve_part(
+                &requested,
+                revision,
+                &owner_at(revision)?,
+                &ceiling,
+                &open,
+                &runtime,
+            )?;
+            writeln!(log, "ceiling at {revision} -> {resolved:#?}")?;
+            assert_eq!(
+                resolved.admin_ceiling,
+                ApprovalStatus::Active,
+                "a revision-independent ceiling must stay in force across an update"
+            );
+            assert_eq!(resolved.effective.access(), &BTreeSet::from([read.clone()]));
+            assert_eq!(
+                resolved.state,
+                PartGrantState::GrantBlocked,
+                "the owner cannot re-approve past the administrator's ceiling"
+            );
+            assert_eq!(resolved.missing_required, BTreeSet::from([write.clone()]));
+        }
+
+        // Control, and the documented semantics of the other binding: a ceiling
+        // an administrator bound to ONE revision is a statement about that
+        // revision only, so it is inapplicable — and therefore imposes nothing —
+        // at any other. EX19 may treat the administrator tier as hard only for
+        // records written with the any-revision binding.
+        let bound = TrustedGrants::empty(TrustedScope::of(Scope::DbOrg)?)
+            .with_grant(PartGrant::new(subject(), &revision_a, [read.clone()])?);
+        let at_a = resolve_part(
+            &requested,
+            &revision_a,
+            &owner_at(&revision_a)?,
+            &bound,
+            &open,
+            &runtime,
+        )?;
+        assert_eq!(at_a.admin_ceiling, ApprovalStatus::Active);
+        assert_eq!(at_a.state, PartGrantState::GrantBlocked);
+        let at_b = resolve_part(
+            &requested,
+            &revision_b,
+            &owner_at(&revision_b)?,
+            &bound,
+            &open,
+            &runtime,
+        )?;
+        writeln!(log, "revision-bound ceiling at b -> {at_b:#?}")?;
+        assert_eq!(
+            at_b.admin_ceiling,
+            ApprovalStatus::Inapplicable {
+                recorded_revision: revision_a.clone()
+            }
+        );
+        assert_eq!(at_b.state, PartGrantState::Granted);
+
+        // ---- The owner tier may never hold that binding.
+        let unbound_owner = TrustedGrants::empty(TrustedScope::of(Scope::User)?)
+            .with_grant(PartGrant::ceiling(subject(), [read.clone()]));
+        assert_eq!(
+            resolve_part(
+                &requested,
+                &revision_a,
+                &unbound_owner,
+                &ceiling,
+                &open,
+                &runtime
+            )
+            .unwrap_err(),
+            GrantError::UnboundApproval {
+                role: GrantRole::Owner,
+                part: "direnv".to_string()
+            },
+            "an owner approval that outlived its revision would inherit consent"
+        );
+
+        // ---- And the same refusal applies at the parse boundary, while an
+        //      administrator layer reads the wildcard back faithfully.
+        let mut document = json!({ "extras": {} });
+        let mut enforced = Vec::new();
+        ceiling.write_into(&mut document, &mut enforced, "corrections");
+        let serialized = serde_json::to_string(&document)?;
+        writeln!(log, "persisted ceiling={serialized}")?;
+        assert!(
+            serialized.contains(&format!("\"revision\":\"{ANY_REVISION}\"")),
+            "the ceiling must persist its binding, not a revision it never named"
+        );
+        let admin_readback = TrustedGrants::from_document(
+            &document,
+            "corrections",
+            TrustedScope::of(Scope::DbOrg)?,
+        )?;
+        assert_eq!(admin_readback, ceiling);
+        assert_eq!(
+            TrustedGrants::from_document(&document, "corrections", TrustedScope::of(Scope::User)?)
+                .unwrap_err(),
+            GrantError::UnboundApproval {
+                role: GrantRole::Owner,
+                part: "direnv".to_string()
+            }
         );
         Ok(())
     });
