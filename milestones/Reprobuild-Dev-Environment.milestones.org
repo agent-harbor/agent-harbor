@@ -1439,6 +1439,12 @@
           a wrapper the native launch hits, which reprobuild cannot express for
           a bare exe today (a launcher wrapping a native binary would itself
           have to be a compiled exe). That last gap is the remaining piece.
+          There is no config shortcut for it: a settings.json disable was
+          tested against the real home with the 1.0.85 update cached, and
+          =autoUpdate=, =auto_update=, =noAutoUpdate= and =autoupdate= were all
+          ignored (still 1.0.85), and the env form =COPILOT_NO_AUTO_UPDATE= is
+          ignored too — only the =--no-auto-update= flag works, so a wrapper is
+          genuinely the only lever for the raw path.
 
           Both landed changes are verified: the foreground =cargo check= times
           out at ten minutes on this workstation, but the same checks run in
