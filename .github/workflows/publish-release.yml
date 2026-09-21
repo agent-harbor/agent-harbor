@@ -19,6 +19,10 @@ on:
         description: 'Dry run (do not publish or upload)'
         type: boolean
         default: false
+      r2_only:
+        description: 'Only upload to Cloudflare R2 (skips GitHub release & heavy package downloads)'
+        type: boolean
+        default: false
 
 jobs:
   publish:
@@ -43,21 +47,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p dist
-          echo "Downloading artifacts from Linux/macOS run ${{ inputs.run_id }}..."
-          gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist
-          gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n static-linux-x86_64 --dir dist
-          gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n linux-packages --dir dist
-          gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-x64 --dir dist
-          gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-cli-tarball --dir dist
-          gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n install-script --dir dist
+          if [[ "${{ inputs.r2_only }}" == "true" ]]; then
+            echo "R2-only mode: Downloading portable Linux tarball..."
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist
+          else
+            echo "Downloading artifacts from Linux/macOS run ${{ inputs.run_id }}..."
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n static-linux-x86_64 --dir dist
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n linux-packages --dir dist
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-x64 --dir dist
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-cli-tarball --dir dist
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n install-script --dir dist
 
-          echo "Downloading Windows artifacts from run ${{ inputs.windows_run_id }}..."
-          gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-x64 --dir dist
+            echo "Downloading Windows artifacts from run ${{ inputs.windows_run_id }}..."
+            gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-x64 --dir dist
+          fi
 
           echo "=== Downloaded Artifacts ==="
           ls -la dist/
 
       - name: Exclude oversized assets from GitHub Release
+        if: ${{ !inputs.r2_only }}
         run: |
           mkdir -p dist-oversized
           # Exclude files >= 2 GiB (GitHub release hard limit)
@@ -66,7 +76,7 @@ jobs:
           ls -la dist/
 
       - name: Create GitHub Release in private repo
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.r2_only }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -88,7 +98,7 @@ jobs:
 
       - name: Generate token for public repo
         id: app-token
-        if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE != 'false' }}
+        if: ${{ !inputs.dry_run && !inputs.r2_only && vars.ENABLE_PUBLIC_RELEASE != 'false' }}
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
@@ -96,7 +106,7 @@ jobs:
           owner: agent-harbor
 
       - name: Upload release to public repository
-        if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE != 'false' }}
+        if: ${{ !inputs.dry_run && !inputs.r2_only && vars.ENABLE_PUBLIC_RELEASE != 'false' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -131,7 +141,7 @@ jobs:
             --artifact-dir dist
 
       - name: Stage macOS CLI in Homebrew tap
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && !inputs.r2_only }}
         env:
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
         run: |
