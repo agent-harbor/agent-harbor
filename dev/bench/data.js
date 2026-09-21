@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1789982550301,
+  "lastUpdate": 1789985930176,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -8273,6 +8273,192 @@ window.BENCHMARK_DATA = {
             "value": 301.76,
             "unit": "ms",
             "extra": "302 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "cc26956ecadfcfb39e61759ca73a0b2b8ef23309",
+          "message": "fix(computer-use): measure RustDesk on Linux and guard the shared IPC socket\n\nEverything this tree knew about RustDesk had been read out of upstream\n1.4.6. A real host -- built in an Ubuntu 24.04.4 aarch64 tart guest from\nthis tree's own nixpkgs pin (549bd84d6279, rustdesk 1.4.6) and driven with\nthe provider's own seeding functions -- confirmed the argv/env/config\nspelling and contradicted two of the notes written beside it.\n\n`--get-id` does not need a running host. It was recorded as \"a probe\nagainst a live host, not something derivable here\"; measured, with no\nrustdesk process on the box at all, it answered immediately, because\n`ipc::get_id` falls back to `Config::get_id()` -- the local config -- when\nthe root service's IPC is unreachable.\n\nA failed second host does not merely die; it kills the first. The note\nsaid the second session's host exits at startup and left the incumbent's\nsurvival implied. Measured twice: the second exits 255 with \"ipc is\noccupied by another process\", and in the same millisecond the first logs\n\"Receive close message\" and exits too, leaving neither host running.\nThat is deliberate upstream behaviour -- `start_server`'s failure arm\nruns `stop_main_window_process`, which sends the incumbent `Data::Close`,\n*before* `exit(-1)`, with the upstream comment conceding \"this may also\nkill another --server process, but --server usually can be auto restarted\nby --service, so it is ok\". This deployment runs no root `--service`, so\nnothing restarts it.\n\nWithout a guard, `ah desktop session remote-view start --session B` would\ntherefore have destroyed session A's remote view and then failed anyway.\n`start_surface` now refuses a RustDesk start while another session holds a\nlive RustDesk surface, naming the owner. Declining is the only outcome in\nwhich anyone still has a remote view, and a verb scoped to one session has\nno business tearing down another session's resource silently.\n\nThe id a viewer must dial is now read from the host -- `--get-id` against\nthat session's own `XDG_CONFIG_HOME`, bounded at 5 s with a kill, rejected\nunless the binary exits zero and prints something id-shaped -- and\nsurfaced as `dialableId` on the surface entry and in both the CLI `--json`\nand MCP status payloads. `ah-domain-types` stays at a zero diff: the extra\nmethod lives on an ah-cli-local `SessionProvider` trait extending\n`RemoteViewOperations`, for the same reason `SessionSurfaceEntry` does.\n\nThe id is machine-derived, not per-session: unseeded, upstream hashes the\nNIC MAC (7a:79:ab:dd:65:bd -> 0xabdd65bd & 0x1FFFFFFF = 199058877,\nrecomputed independently), so two sessions on one box would report the\nsame id. That costs nothing while one live host per box is the ceiling,\nwhich the guard now enforces. A seeded plaintext id *is* honoured, a\nnon-numeric one included, and is what the host registers under.\n\nTwo tests that used to start two concurrent RustDesk surfaces through\n`start_surface` -- a shape the CLI must no longer produce -- now start one\nthat way and register the second directly with its own spawned child.\nTheir subjects and assertions are unchanged.\n\nStill needing a live hbbs+hbbr and a client, and recorded rather than\nguessed: whether a real hbbs accepts a non-numeric id and lets a viewer\ndial it, and whether a viewer can authenticate end to end with the seeded\npassword. Both are tracked in the milestone's Outstanding Tasks.\n\nAlso sweeps the stale claims the module doc's correction left behind: the\nM3.d implementation notes still carried \"it is a probe, not something\nderivable here\" verbatim, and still said the second host merely dies.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T12:45:46+03:00",
+          "tree_id": "a29f0410cf1adcd87426d486643a296868691aca",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/cc26956ecadfcfb39e61759ca73a0b2b8ef23309"
+        },
+        "date": 1789985928214,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 1918.63,
+            "unit": "ms",
+            "extra": "1919 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 1918.63,
+            "unit": "ms",
+            "extra": "1919 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 1919.12,
+            "unit": "ms",
+            "extra": "1919 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 8.63,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1896.57,
+            "unit": "ms",
+            "extra": "1897 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 13.02,
+            "unit": "ms",
+            "extra": "13 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 264.21,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 264.21,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 486.22,
+            "unit": "ms",
+            "extra": "486 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 82.33,
+            "unit": "ms",
+            "extra": "82 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 121.79,
+            "unit": "ms",
+            "extra": "122 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 283.73,
+            "unit": "ms",
+            "extra": "284 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 63.91,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 63.91,
+            "unit": "ms",
+            "extra": "64 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 497.65,
+            "unit": "ms",
+            "extra": "498 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 84.76,
+            "unit": "ms",
+            "extra": "85 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 126.29,
+            "unit": "ms",
+            "extra": "126 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 284.09,
+            "unit": "ms",
+            "extra": "284 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
