@@ -1271,14 +1271,23 @@
           the parse, plan, config spelling, checksum, manifest round-trip,
           v1 back-compat and the action's git branch.
 
-          One generation-time refinement remains before =codex= and =goose=
-          themselves build: =vendorPlan= records a git crate's subdirectory
-          as =.= (correct for a single-crate repo), but a repo that ships
-          several crates in subdirectories — =agentclientprotocol/rust-sdk=
-          gives =goose= three — needs each subdir resolved by scanning the
-          cloned tree for the =Cargo.toml= whose name matches. That is the
-          generator's next step, and it is the last thing between the
-          landed mechanism and the two Rust agents. The npm channel
+          Multi-crate git repos are handled too, as of reprobuild
+          =feat(tools): resolve git crate subdirectories…=: the generator
+          fetches each git repo at its pinned commit (once, cached by
+          commit) and records where each crate's =Cargo.toml= lives, via
+          =repro_core='s =cratePackageName=. Verified against the real
+          =agentclientprotocol/rust-sdk=: =goose='s three crates resolve to
+          =src/agent-client-protocol=, =…-derive= and =…-http= from a single
+          clone; a single-crate repo still resolves to =.=. The commit is
+          fetched by its SHA, because a lockfile can pin a =?rev== on a
+          commit no branch tip points at any more.
+
+          So the git-vendoring mechanism is complete: =codex= and =goose='s
+          dependency closures (crates.io + git) can now be pinned and built
+          offline. What is left for the two Rust agents is the per-agent
+          work on top of it — generate each full manifest, write the
+          =packages/source/<agent>/repro.nim=, and run the large offline
+          cargo build (compute-bound, not mechanism-bound). The npm channel
           (=gemini-cli=, =qwen-code=) and =opencode='s Bun/TypeScript build
           remain the other two shapes.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
