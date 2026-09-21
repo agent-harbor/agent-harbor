@@ -1445,12 +1445,25 @@
           (=closureOf= at line 92), so the build tools — esbuild, tsc — are
           absent; and it resolves a single package, whereas every one of these
           agents is a WORKSPACE monorepo whose build deps are spread across
-          =packages/*=. So the JS from-source task is to EXTEND that existing
+          =packages/*=. So the JS from-source task was to EXTEND that existing
           resolver to build+workspace closures (not write one from scratch),
-          then the per-agent recipe, then the build. A naive =--include-dev=
-          on just the root was considered and rejected here: it would handle a
-          plain package but not the workspace layout every actual agent has, so
-          it would be a partial building block with no real consumer.
+          then the per-agent recipe, then the build.
+
+          The resolver extension is now DONE (reprobuild-llm-agent-packages
+          =feat(tools): npm build-closure mode for from-source agent builds=).
+          The tractable form is not a root =--include-dev= traversal — that
+          would miss the workspace layout — but the observation that a
+          lockfileVersion 2/3 lock has ALREADY resolved and hoisted the whole
+          =npm ci= install into its =packages= map, so the build closure is
+          simply every resolvable =node_modules/*= entry (dev tools and every
+          workspace's deps included), skipping =link= workspace symlinks and
+          un-resolved entries. =installClosure= + a =--build-closure= flag do
+          exactly that, with six unit tests wired into =just test=; the runtime
+          =closureOf= path is untouched. What remains for the JS agents is now
+          the per-agent =packages/source/<agent>/repro.nim= (fetch source, run
+          =npm ci= against the build closure, run the project's bundle script,
+          expose the bin) and the build itself — still CI-runner-class, but the
+          resolver blocker beneath it is cleared.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
