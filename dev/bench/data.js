@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790007938258,
+  "lastUpdate": 1790012234626,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -8831,6 +8831,192 @@ window.BENCHMARK_DATA = {
             "value": 287.85,
             "unit": "ms",
             "extra": "288 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "9df9d105b2c0874bdc94426d27f6f2204e9ecf2f",
+          "message": "fix(review): withhold the registry source from the rotation-state fallback log\n\nThe last site in the credential-error class established by 3d48bd312 and\nclosed across four files in 045283a2c. ah_credentials::Error::Toml renders\ntoml::de::Error, whose Display quotes the offending source line verbatim,\nso the error object must not reach a log sink. This one rendered it with\n{err:#} when rotation-state load failed during review fan-out.\n\nLower severity than the accounts.toml sites, and that is why it was left\nuntil last: rotation-state.toml holds agent names and integer rotation\nindices, not credentials. But it is the same error type, the same sink, and\nthe same rule, and public_classification already exists to express it -- so\nthere is no reason to spell it differently here.\n\nUses the classification field rather than dropping the diagnostic entirely,\nmatching the shape used at start.rs and health/credentials.rs.\n\nDeliberately not changed: review.rs:3284 renders an anyhow::Error from\nload_credentials_config (via ah_core::ah_base_config_dir), not an\nah_credentials::Error. It carries no registry content and is correctly\nleft rendering in full.\n\nVerified: cargo check and cargo clippy clean for ah-cli lib, cargo fmt\nclean. No test accompanies this one-line change; the property it upholds is\ncovered by the canary assertions added with the four earlier sites, and the\nbehaviour here is a debug-level diagnostic on a non-fatal fallback path.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-21T20:09:22+03:00",
+          "tree_id": "4ad9db1bcb54d57b1478f0db71559e29bdf9b603",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/9df9d105b2c0874bdc94426d27f6f2204e9ecf2f"
+        },
+        "date": 1790012233008,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 1967.82,
+            "unit": "ms",
+            "extra": "1968 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 1967.82,
+            "unit": "ms",
+            "extra": "1968 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 1958.72,
+            "unit": "ms",
+            "extra": "1959 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.48,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1923.99,
+            "unit": "ms",
+            "extra": "1924 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 16.49,
+            "unit": "ms",
+            "extra": "16 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.31,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.31,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 493.18,
+            "unit": "ms",
+            "extra": "493 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 83.9,
+            "unit": "ms",
+            "extra": "84 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 126.58,
+            "unit": "ms",
+            "extra": "127 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 283.1,
+            "unit": "ms",
+            "extra": "283 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 414.36,
+            "unit": "ms",
+            "extra": "414 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 414.36,
+            "unit": "ms",
+            "extra": "414 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 509.02,
+            "unit": "ms",
+            "extra": "509 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 85.99,
+            "unit": "ms",
+            "extra": "86 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 139.21,
+            "unit": "ms",
+            "extra": "139 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 286.32,
+            "unit": "ms",
+            "extra": "286 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
