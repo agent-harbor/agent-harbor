@@ -58,7 +58,7 @@ use crate::capability::{
     PartType, ResolvedCapabilities, resolve_capabilities_with,
 };
 use crate::fragment::per_extra_entry;
-use crate::update_policy::{PartKey, UpdatePolicy};
+use crate::update_policy::{ExtraRevision, PartKey, UpdatePolicy};
 
 /// `extras.<name>.grants` — owner/administrator approvals. Owner-only.
 pub const GRANTS_KEY: &str = "grants";
@@ -994,18 +994,39 @@ fn pin(enforced: &mut Vec<String>, key: &str) {
 
 /// Write the typed per-part install state into the fragment (used by the atomic
 /// install transaction; exposed so the same projection has one definition).
+///
+/// Each row also records the part's canonical **request** and **content**
+/// digests taken from `snapshot`, which is what lets
+/// [`crate::update::installed_revision`] rebuild the installed
+/// [`crate::update_policy::ExtraRevision`] from this record instead of trusting
+/// a caller's idea of what is installed. Digests rather than the envelopes
+/// themselves: see [`crate::update_policy::PartRevision`] for why the owner's
+/// own document must not accumulate the publisher's withheld optional requests.
+///
+/// A part with no row in `snapshot` is refused, because a record missing a
+/// part's digests would later rebuild as a *different* installed artifact.
 pub(crate) fn write_part_states(
     document: &mut J,
     enforced: &mut Vec<String>,
     extra: &str,
     parts: &[ResolvedPart],
-) {
+    snapshot: &ExtraRevision,
+) -> Result<(), GrantError> {
     let entry = per_extra_entry(document, extra);
     let mut states = Map::new();
     for part in parts {
+        let revision = snapshot.parts().get(&part.part).ok_or_else(|| GrantError::Malformed {
+            key: PARTS_KEY.to_string(),
+            detail: format!(
+                "the artifact snapshot has no entry for installed part {:?}",
+                part.part
+            ),
+        })?;
         let record = serde_json::json!({
             "state": part.state,
             "revision": part.revision,
+            "requests-digest": revision.requests_digest(),
+            "content-digest": revision.content_digest(),
             "effective": part.effective.access().iter().collect::<Vec<_>>(),
             "missing-required": part.missing_required.iter().collect::<Vec<_>>(),
         });
@@ -1013,6 +1034,7 @@ pub(crate) fn write_part_states(
     }
     entry.insert(PARTS_KEY.to_string(), J::Object(states));
     pin(enforced, &format!("extras.{extra}.{PARTS_KEY}"));
+    Ok(())
 }
 
 /// Write the installed-revision record.
