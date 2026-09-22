@@ -2126,6 +2126,235 @@ pub(crate) fn resolve_agent_starting_point(
     None
 }
 
+// ---------------------------------------------------------------------------
+// Execution-target selectors (fail-closed dispatch guard)
+// ---------------------------------------------------------------------------
+
+/// Where an agent session will actually execute.
+///
+/// This is the single source of truth for the dispatch in
+/// [`AgentStartArgs::run`]: the devcontainer and VM branches are taken exactly
+/// when this resolves to [`ExecutionTarget::Devcontainer`] /
+/// [`ExecutionTarget::Vm`], and everything else falls through to the
+/// host-local sandbox (Linux namespaces / macOS Seatbelt) or to a bare host
+/// exec. Validation and dispatch therefore cannot drift apart, which is what
+/// allowed VM-only flags to be accepted and then silently dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionTarget {
+    /// No sandbox at all: the agent is exec'd directly on the host.
+    Host,
+    /// Host-local sandbox. Isolated, but still this host's kernel and network
+    /// namespace tree — not a VM and not a container image.
+    LocalSandbox,
+    /// Container executor driven by the devcontainer session launcher.
+    Devcontainer,
+    /// Virtual-machine executor driven by the VM session launcher.
+    Vm,
+}
+
+impl ExecutionTarget {
+    /// Resolve the execution target from the two flags that select it.
+    ///
+    /// `sandbox_type` is the already-normalized launcher spelling (`local`,
+    /// `devcontainer`, `vm`); `ah review` normalizes its `remote-*` aliases
+    /// through `review_launcher_sandbox_type` before calling in. Unrecognized
+    /// values resolve to [`Self::LocalSandbox`] because that is where the
+    /// dispatch in `run()` sends them (and where `validate_args` rejects them).
+    pub(crate) fn resolve(sandbox_enabled: bool, sandbox_type: &str) -> Self {
+        if !sandbox_enabled {
+            return Self::Host;
+        }
+        match sandbox_type {
+            "vm" => Self::Vm,
+            "devcontainer" => Self::Devcontainer,
+            _ => Self::LocalSandbox,
+        }
+    }
+
+    /// Human-readable description of the resolved target, including the flag
+    /// state that produced it, for the refusal message.
+    fn describe(self, sandbox_type: &str) -> String {
+        match self {
+            Self::Host => "the host itself (no sandbox is enabled)".to_string(),
+            Self::LocalSandbox => {
+                format!("the host-local sandbox (--sandbox-type {sandbox_type})")
+            }
+            Self::Devcontainer => {
+                "a devcontainer executor (--sandbox-type devcontainer)".to_string()
+            }
+            Self::Vm => "a VM executor (--sandbox-type vm)".to_string(),
+        }
+    }
+
+    /// Where the agent's code would actually run on this target.
+    fn execution_locus(self) -> &'static str {
+        match self {
+            Self::Host | Self::LocalSandbox => "on this host",
+            Self::Devcontainer => "inside a container",
+            Self::Vm => "inside a VM",
+        }
+    }
+}
+
+/// True when a starting-point id names an image-backed artifact rather than a
+/// filesystem snapshot, and therefore requires a VM or devcontainer executor.
+///
+/// Only the two image-artifact recorders in `ah-local-db`
+/// (`record_layer3_project_image_artifact` and
+/// `record_layer4_branch_starting_point_artifact`) insert a starting-point row
+/// whose **id** is the deterministic artifact identity minted by
+/// `StartingPointArtifact::compute_identity` (`sp-artifact-sha256-<sha256>`),
+/// and both write `storage_json` of `{"type":"image-artifact", …}`.
+/// Filesystem-snapshot starting points — the only kind the host-local
+/// `ah agent workspace prepare` path can restore, via
+/// `snapshot_ref_from_record`'s `StorageBackend::FsSnapshot` — are stored under
+/// provider-generated ids (`sp-host-…`, `sp-<n>`, …) and never take this shape.
+///
+/// An id in this shape is therefore an unambiguous request for a
+/// VM/devcontainer image, while every other `--starting-point <ID>` stays a
+/// legitimate local filesystem-snapshot restore (the long form of
+/// `--from-snapshot <ID>`) and is left alone.
+pub(crate) fn is_image_artifact_starting_point_id(id: &str) -> bool {
+    const IMAGE_ARTIFACT_ID_PREFIX: &str = "sp-artifact-sha256-";
+    const SHA256_HEX_LEN: usize = 64;
+
+    id.strip_prefix(IMAGE_ARTIFACT_ID_PREFIX).is_some_and(|digest| {
+        digest.len() == SHA256_HEX_LEN && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// The launch flags whose meaning depends on the execution target.
+///
+/// Flags that configure the *host-local* sandbox policy (`--allow-network`,
+/// `--allow-containers`, `--allow-vms`, `--allow-kvm`, `--seccomp`, …) are
+/// deliberately absent: they are consumed by
+/// `crate::sandbox::create_sandbox_from_args_with_cgroup_root` on the local
+/// path, so they are meaningful wherever the agent runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ExecutionTargetSelectors<'a> {
+    /// `--vm-orchestrator`; `"auto"` (or empty) means "not selected".
+    pub vm_orchestrator: &'a str,
+    /// `--vm-guest-os`; `"auto"` (or empty) means "not selected".
+    pub vm_guest_os: &'a str,
+    /// `--vm-name`.
+    pub vm_name: Option<&'a str>,
+    /// `--starting-point`; only the image-artifact id form is target-specific.
+    pub starting_point: Option<&'a StartingPointMode>,
+}
+
+/// Refuse a launch whose execution-target-specific selectors the resolved
+/// execution target cannot honour.
+///
+/// Without this check `--vm-orchestrator`, `--vm-guest-os`, `--vm-name` and an
+/// image-artifact `--starting-point` are parsed, ignored, and the agent runs on
+/// the host anyway — a fail-open that makes an operator believe a reviewer or
+/// agent is isolated in a VM while it executes with host privileges. The
+/// request is refused rather than coerced, because silently upgrading an
+/// invocation to a VM would be just as surprising as silently downgrading it.
+pub(crate) fn ensure_execution_target_honors_selectors(
+    sandbox_enabled: bool,
+    sandbox_type: &str,
+    selectors: ExecutionTargetSelectors<'_>,
+) -> anyhow::Result<()> {
+    let target = ExecutionTarget::resolve(sandbox_enabled, sandbox_type);
+
+    // Selectors only the VM executor reads. Evidence: `--vm-orchestrator` and
+    // `--vm-guest-os` are read by `validate_args` (under `sandbox_type == "vm"`),
+    // `resolve_vm_starting_point_image`, and `create_vm_orchestrator`;
+    // `--vm-name` by `resolve_vm_starting_point_image` and `run_in_vm`. None of
+    // them is read on the devcontainer or host-local paths.
+    let mut vm_only: Vec<String> = Vec::new();
+    // Selectors either image-backed executor can honour.
+    let mut image_only: Vec<String> = Vec::new();
+
+    if !matches!(selectors.vm_orchestrator, "" | "auto") {
+        vm_only.push(format!("--vm-orchestrator {}", selectors.vm_orchestrator));
+    }
+    if !matches!(selectors.vm_guest_os, "" | "auto") {
+        vm_only.push(format!("--vm-guest-os {}", selectors.vm_guest_os));
+    }
+    if let Some(vm_name) = selectors.vm_name {
+        vm_only.push(format!("--vm-name {vm_name}"));
+    }
+    if let Some(StartingPointMode::Specific(id)) = selectors.starting_point {
+        if is_image_artifact_starting_point_id(id.as_str()) {
+            image_only.push(format!("--starting-point {}", id.as_str()));
+        }
+    }
+
+    match target {
+        ExecutionTarget::Vm => {
+            vm_only.clear();
+            image_only.clear();
+        }
+        ExecutionTarget::Devcontainer => image_only.clear(),
+        ExecutionTarget::Host | ExecutionTarget::LocalSandbox => {}
+    }
+
+    if vm_only.is_empty() && image_only.is_empty() {
+        return Ok(());
+    }
+
+    let mut requirements: Vec<String> = Vec::new();
+    if !vm_only.is_empty() {
+        requirements.push(format!(
+            "{} {} a VM execution target",
+            vm_only.join(", "),
+            if vm_only.len() == 1 {
+                "requires"
+            } else {
+                "require"
+            }
+        ));
+    }
+    if !image_only.is_empty() {
+        requirements.push(format!(
+            "{} {} a VM or devcontainer execution target",
+            image_only.join(", "),
+            if image_only.len() == 1 {
+                "requires"
+            } else {
+                "require"
+            }
+        ));
+    }
+
+    // When any VM-only selector is present only `vm` will do; otherwise either
+    // image-backed executor satisfies the request.
+    let needed = if vm_only.is_empty() {
+        "--sandbox-type vm (or --sandbox-type devcontainer)"
+    } else {
+        "--sandbox-type vm"
+    };
+    let remedy = if sandbox_enabled {
+        format!("Pass {needed} to run there")
+    } else {
+        format!(
+            "Enable the sandbox and pass {needed} to run there \
+             (`ah agent start` spells this `--sandbox {needed}`; the direct launchers \
+             such as `ah codex` and `ah review` sandbox by default, so drop `--no-sandbox`)"
+        )
+    };
+
+    let offending_flags: Vec<&str> = vm_only
+        .iter()
+        .chain(image_only.iter())
+        .map(|rendered| rendered.split_whitespace().next().unwrap_or(rendered.as_str()))
+        .collect();
+
+    anyhow::bail!(
+        "refusing to launch: {}, but this session resolves to {}. \
+         Agent Harbor will not silently drop an execution-target request: the agent \
+         would run {} while the requested executor was ignored. \
+         {}, or drop {} to run on the resolved target on purpose.",
+        requirements.join("; "),
+        target.describe(sandbox_type),
+        target.execution_locus(),
+        remedy,
+        offending_flags.join(", ")
+    );
+}
+
 fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
     cwd.map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
@@ -2610,6 +2839,24 @@ impl AgentStartArgs {
 
     fn skips_host_workspace_prep_for_remote_sandbox(&self) -> bool {
         self.sandbox && matches!(self.sandbox_type.as_str(), "vm" | "devcontainer")
+    }
+
+    /// The execution target this invocation dispatches to.
+    ///
+    /// `run()` branches on exactly this value, so a test that pins this pins
+    /// the real dispatch decision without booting anything.
+    pub(crate) fn execution_target(&self) -> ExecutionTarget {
+        ExecutionTarget::resolve(self.sandbox, &self.sandbox_type)
+    }
+
+    /// The execution-target-specific selectors carried by this invocation.
+    fn execution_target_selectors(&self) -> ExecutionTargetSelectors<'_> {
+        ExecutionTargetSelectors {
+            vm_orchestrator: self.vm_orchestrator.as_str(),
+            vm_guest_os: self.vm_guest_os.as_str(),
+            vm_name: self.vm_name.as_deref(),
+            starting_point: self.starting_point.as_ref(),
+        }
     }
 
     fn cwd_for_vm_session_rest(&self, image_workdir: Option<&str>) -> Option<String> {
@@ -4481,7 +4728,7 @@ impl AgentStartArgs {
         // Devcontainer sandbox: handle separately from local/VM sandbox paths.
         // When --sandbox --sandbox-type devcontainer is specified, the agent runs
         // entirely inside a devcontainer with the REST access point managing execution.
-        if self.sandbox && self.sandbox_type == "devcontainer" {
+        if self.execution_target() == ExecutionTarget::Devcontainer {
             tracing::info!("Devcontainer sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
@@ -4512,7 +4759,7 @@ impl AgentStartArgs {
         // VM sandbox: handle separately from local sandbox paths.
         // When --sandbox --sandbox-type vm is specified, the agent runs inside a
         // virtual machine with the REST access point managing execution.
-        if self.sandbox && self.sandbox_type == "vm" {
+        if self.execution_target() == ExecutionTarget::Vm {
             tracing::info!("VM sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
@@ -6068,7 +6315,29 @@ impl AgentStartArgs {
                     }
                 }
             }
+        } else if !matches!(self.sandbox_type.as_str(), "" | "local") {
+            // `--sandbox-type` without `--sandbox` selects an executor that is
+            // never reached: `run()` dispatches on `execution_target()`, which
+            // is `Host` whenever the sandbox is off. Refuse instead of running
+            // on the host under a VM/devcontainer-shaped invocation.
+            return Err(anyhow::anyhow!(
+                "refusing to launch: --sandbox-type {} selects a non-local execution target, \
+                 but no sandbox is enabled, so the agent would run directly on the host. \
+                 Pass --sandbox alongside --sandbox-type {} (the direct launchers such as \
+                 `ah codex` sandbox by default; drop --no-sandbox instead), or drop \
+                 --sandbox-type to run on the host on purpose.",
+                self.sandbox_type,
+                self.sandbox_type
+            ));
         }
+
+        // Fail closed when an execution-target-specific selector cannot be
+        // honoured by the target this invocation actually dispatches to.
+        ensure_execution_target_honors_selectors(
+            self.sandbox,
+            &self.sandbox_type,
+            self.execution_target_selectors(),
+        )?;
 
         Ok(())
     }
@@ -20649,6 +20918,271 @@ trust_level = "trusted"
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Execution-target guard
+    //
+    // `ah agent start` / `ah codex` accept `--vm-orchestrator`,
+    // `--vm-guest-os`, `--vm-name` and an image-artifact `--starting-point`
+    // independently of `--sandbox --sandbox-type vm`. Before the guard those
+    // flags were parsed and then silently dropped, and the agent ran on the
+    // host in a local sandbox while the operator believed it was confined to a
+    // VM. These cells pin the refusal, pin the dispatch decision on the
+    // accepted side (`execution_target()` is what `run()` branches on, so no VM
+    // is booted), and pin that ordinary local selectors are NOT over-refused.
+    // -----------------------------------------------------------------------
+
+    /// Build args with explicit control over the two flags that select the
+    /// execution target (`vm_orch_test_args` ties `sandbox` to `sandbox_type`).
+    fn execution_target_args(
+        sandbox: bool,
+        sandbox_type: &str,
+        vm_orchestrator: &str,
+        vm_guest_os: &str,
+    ) -> AgentStartArgs {
+        let mut args = vm_orch_test_args(sandbox_type, vm_orchestrator, vm_guest_os);
+        args.sandbox = sandbox;
+        args
+    }
+
+    /// A syntactically valid Layer-4 image-artifact starting-point id, in the
+    /// exact shape `StartingPointArtifact::compute_identity` mints.
+    const IMAGE_ARTIFACT_STARTING_POINT_ID: &str =
+        "sp-artifact-sha256-c97aba93962f6aad6afeedd30701086982c7cadd47d93e592d2b96822df337d7";
+
+    #[test]
+    fn image_artifact_starting_point_ids_are_distinguished_from_snapshot_ids() {
+        let log = create_test_log("image-artifact-starting-point-id-shape");
+        let _failure_log = FailureLog(log.clone());
+
+        assert!(is_image_artifact_starting_point_id(
+            IMAGE_ARTIFACT_STARTING_POINT_ID
+        ));
+        // Filesystem-snapshot starting points carry provider-generated ids and
+        // must stay usable on the host-local path.
+        assert!(!is_image_artifact_starting_point_id("sp-host-19af3c-7"));
+        assert!(!is_image_artifact_starting_point_id("sp-7"));
+        assert!(!is_image_artifact_starting_point_id("clean"));
+        // Right prefix, wrong digest length / alphabet: not an artifact id.
+        assert!(!is_image_artifact_starting_point_id(
+            "sp-artifact-sha256-abc"
+        ));
+        assert!(!is_image_artifact_starting_point_id(
+            "sp-artifact-sha256-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        ));
+
+        append_test_log(&log, "artifact ids separated from snapshot ids");
+    }
+
+    #[test]
+    fn vm_selectors_with_local_sandbox_target_are_refused_before_launch() {
+        let log = create_test_log("vm-selectors-refused-on-local-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let mut args = execution_target_args(true, "local", "qemu", "linux");
+        args.vm_name = Some("ah-dev-vm".to_string());
+
+        // Pinning the dispatch decision: `run()` branches on this value, and it
+        // is not the VM branch.
+        assert_eq!(args.execution_target(), ExecutionTarget::LocalSandbox);
+
+        let error = args
+            .validate_args()
+            .expect_err("a VM-only selector on a host-local target must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(message.contains("--vm-guest-os linux"), "{message}");
+        assert!(message.contains("--vm-name ah-dev-vm"), "{message}");
+        assert!(
+            message.contains("require a VM execution target"),
+            "{message}"
+        );
+        assert!(
+            message.contains("the host-local sandbox (--sandbox-type local)"),
+            "{message}"
+        );
+        assert!(message.contains("--sandbox-type vm"), "{message}");
+
+        append_test_log(&log, "local target refused the VM selectors");
+    }
+
+    #[test]
+    fn vm_selectors_without_any_sandbox_are_refused_before_launch() {
+        let log = create_test_log("vm-selectors-refused-on-host-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let args = execution_target_args(false, "local", "qemu", "auto");
+        assert_eq!(args.execution_target(), ExecutionTarget::Host);
+
+        let error = args
+            .validate_args()
+            .expect_err("a VM-only selector with no sandbox must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(
+            message.contains("the host itself (no sandbox is enabled)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Enable the sandbox and pass --sandbox-type vm"),
+            "{message}"
+        );
+
+        append_test_log(&log, "no-sandbox target refused the VM selectors");
+    }
+
+    #[test]
+    fn vm_selectors_with_devcontainer_target_are_refused_before_launch() {
+        let log = create_test_log("vm-selectors-refused-on-devcontainer-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let args = execution_target_args(true, "devcontainer", "qemu", "auto");
+        assert_eq!(args.execution_target(), ExecutionTarget::Devcontainer);
+
+        let error = args
+            .validate_args()
+            .expect_err("a VM-only selector on a devcontainer target must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(
+            message.contains("a devcontainer executor (--sandbox-type devcontainer)"),
+            "{message}"
+        );
+        assert!(message.contains("--sandbox-type vm"), "{message}");
+
+        append_test_log(&log, "devcontainer target refused the VM-only selector");
+    }
+
+    #[test]
+    fn vm_selectors_with_vm_target_are_accepted_and_dispatch_to_the_vm() {
+        let log = create_test_log("vm-selectors-accepted-on-vm-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let mut args = execution_target_args(true, "vm", "qemu", "linux");
+        args.vm_name = Some("ah-dev-vm".to_string());
+
+        args.validate_args().expect("a VM selector on a VM target must be accepted");
+        // The accepted side asserts the dispatch decision rather than booting a
+        // VM: `run()` takes its VM branch on exactly this value.
+        assert_eq!(args.execution_target(), ExecutionTarget::Vm);
+
+        append_test_log(
+            &log,
+            "VM target accepted the VM selectors and dispatches to run_in_vm",
+        );
+    }
+
+    #[test]
+    fn image_artifact_starting_point_with_local_target_is_refused_before_launch() {
+        let log = create_test_log("image-artifact-starting-point-refused-on-local-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let mut args = execution_target_args(true, "local", "auto", "auto");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new(IMAGE_ARTIFACT_STARTING_POINT_ID),
+        ));
+
+        let error = args
+            .validate_args()
+            .expect_err("an image-artifact starting point on a host-local target must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "--starting-point {IMAGE_ARTIFACT_STARTING_POINT_ID}"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains("requires a VM or devcontainer execution target"),
+            "{message}"
+        );
+        assert!(
+            message.contains("--sandbox-type vm (or --sandbox-type devcontainer)"),
+            "{message}"
+        );
+
+        append_test_log(
+            &log,
+            "image-artifact starting point refused on local target",
+        );
+    }
+
+    #[test]
+    fn image_artifact_starting_point_is_accepted_by_both_image_backed_targets() {
+        let log = create_test_log("image-artifact-starting-point-accepted-on-image-targets");
+        let _failure_log = FailureLog(log.clone());
+
+        for (sandbox_type, expected) in [
+            ("vm", ExecutionTarget::Vm),
+            ("devcontainer", ExecutionTarget::Devcontainer),
+        ] {
+            let mut args = execution_target_args(true, sandbox_type, "auto", "auto");
+            args.starting_point = Some(StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new(
+                    IMAGE_ARTIFACT_STARTING_POINT_ID,
+                ),
+            ));
+            args.validate_args()
+                .unwrap_or_else(|error| panic!("{sandbox_type} must accept it: {error:#}"));
+            assert_eq!(args.execution_target(), expected);
+        }
+
+        append_test_log(
+            &log,
+            "image-artifact starting point accepted by vm and devcontainer",
+        );
+    }
+
+    /// The over-refusal guard: `--starting-point` MODE values drive host-local
+    /// workspace provisioning (`resolve_starting_point_record` in
+    /// `agent/workspace.rs` handles `auto`/`clean`/`dirty`), so they must keep
+    /// working on a host-local target.
+    #[test]
+    fn starting_point_modes_and_snapshot_ids_stay_accepted_on_local_targets() {
+        let log = create_test_log("starting-point-modes-accepted-on-local-target");
+        let _failure_log = FailureLog(log.clone());
+
+        for mode in [
+            StartingPointMode::Auto,
+            StartingPointMode::Clean,
+            StartingPointMode::Dirty,
+            StartingPointMode::Specific(ah_domain_types::starting_point::StartingPointId::new(
+                "sp-host-19af3c-7",
+            )),
+        ] {
+            let mut args = execution_target_args(true, "local", "auto", "auto");
+            args.starting_point = Some(mode.clone());
+            args.validate_args()
+                .unwrap_or_else(|error| panic!("{mode:?} must stay accepted locally: {error:#}"));
+            assert_eq!(args.execution_target(), ExecutionTarget::LocalSandbox);
+        }
+
+        append_test_log(&log, "MODE selectors and snapshot ids not over-refused");
+    }
+
+    #[test]
+    fn non_local_sandbox_type_without_a_sandbox_is_refused_before_launch() {
+        let log = create_test_log("non-local-sandbox-type-without-sandbox-refused");
+        let _failure_log = FailureLog(log.clone());
+
+        let args = execution_target_args(false, "vm", "auto", "auto");
+        assert_eq!(args.execution_target(), ExecutionTarget::Host);
+
+        let error = args
+            .validate_args()
+            .expect_err("--sandbox-type vm without --sandbox must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("--sandbox-type vm selects a non-local execution target"),
+            "{message}"
+        );
+        assert!(
+            message.contains("the agent would run directly on the host"),
+            "{message}"
+        );
+
+        append_test_log(&log, "unsandboxed non-local sandbox type refused");
     }
 
     #[tokio::test]

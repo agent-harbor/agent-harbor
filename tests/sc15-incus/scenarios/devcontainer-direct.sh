@@ -11,6 +11,10 @@
 # This is the SC10 in-process test pattern lifted into the Incus
 # substrate so SC15's "everything works end-to-end" claim isn't
 # limited to the cloud-cluster lanes.
+#
+# No `--vm-orchestrator` here: that flag is only read by the VM
+# executor, so passing it with `--sandbox-type devcontainer` is now
+# refused as an unhonourable execution-target request.
 
 SC15_SCENARIO_NAME="devcontainer-direct"
 SCENARIO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +36,6 @@ scenario_log "launching session via devcontainer adapter"
 status_json="$(INCUS_PROJECT="$PROJECT" incus exec ah-host -- \
   "$AH_BIN" codex \
   --sandbox-type devcontainer \
-  --vm-orchestrator devcontainer \
   "say hello and exit" \
   --output-format json 2>&1)" || true
 

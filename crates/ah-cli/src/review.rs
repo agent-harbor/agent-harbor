@@ -458,7 +458,12 @@ pub struct ReviewCommonArgs {
     #[arg(long, default_value = "auto")]
     pub vm_guest_os: String,
 
-    /// Name of an existing VM or devcontainer executor to use.
+    /// Name of an existing VM to use for VM review agents.
+    ///
+    /// Only the VM executor reads this (`ah agent start`'s devcontainer path
+    /// never looks at `--vm-name`; the devcontainer launcher's `vm_name` spec
+    /// field carries the OCI image reference instead), so passing it without
+    /// `--sandbox-type vm` is refused rather than silently ignored.
     #[arg(long)]
     pub vm_name: Option<String>,
 
@@ -1745,8 +1750,34 @@ fn validate_review_configuration(
     common: &ReviewCommonArgs,
     execution: ReviewExecution,
 ) -> anyhow::Result<()> {
+    validate_review_execution_target(common)?;
     validate_review_completion_policy(common, execution)?;
     Ok(())
+}
+
+/// Refuse a review campaign whose execution-target selectors the reviewer
+/// launchers would silently drop.
+///
+/// `build_reviewer_args` forwards `--vm-orchestrator`, `--vm-guest-os`,
+/// `--vm-name` and `--starting-point` to every reviewer regardless of
+/// `review_launcher_sandbox_type`, which defaults to `local`. Without this
+/// check a campaign asking for VM-isolated reviewers gets N reviewers running
+/// on the host instead, with nothing reported. This runs from
+/// `validate_review_configuration`, which `ReviewInvocation::run` calls before
+/// it creates the run directory, starts the recording daemon, prepares any
+/// worktree, or spawns a single reviewer — so the operator gets one clear
+/// error instead of N failing agents.
+fn validate_review_execution_target(common: &ReviewCommonArgs) -> anyhow::Result<()> {
+    crate::agent::start::ensure_execution_target_honors_selectors(
+        !common.no_sandbox,
+        review_launcher_sandbox_type(common),
+        crate::agent::start::ExecutionTargetSelectors {
+            vm_orchestrator: common.vm_orchestrator.as_str(),
+            vm_guest_os: common.vm_guest_os.as_str(),
+            vm_name: common.vm_name.as_deref(),
+            starting_point: common.starting_point.as_ref(),
+        },
+    )
 }
 
 fn validate_review_completion_policy(
@@ -7964,6 +7995,221 @@ mod tests {
                 std::env::remove_var(self.key);
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Execution-target guard for `ah review`
+    //
+    // `build_reviewer_args` forwards `--vm-orchestrator`, `--vm-guest-os`,
+    // `--vm-name` and `--starting-point` to every reviewer while
+    // `review_launcher_sandbox_type` still defaults to `local`, so a campaign
+    // asking for VM-isolated reviewers used to fan out N host-side agents with
+    // nothing reported. `validate_review_configuration` runs in
+    // `ReviewInvocation::run` before the run directory is created, before the
+    // recording daemon starts, and before any worktree or reviewer process
+    // exists, so these cells pin a single refusal at that point.
+    // -----------------------------------------------------------------------
+
+    /// Create a per-test log file. Successful runs stay quiet; `ReviewFailureLog`
+    /// prints the path and size when the test panics.
+    fn create_review_test_log(test_name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ah-cli-review-{test_name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, format!("starting {test_name}\n"))
+            .expect("review test log should be created");
+        path
+    }
+
+    struct ReviewFailureLog(PathBuf);
+
+    impl Drop for ReviewFailureLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.0).map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    fn append_review_test_log(path: &Path, message: &str) {
+        use std::io::Write as _;
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("review test log should remain writable");
+        writeln!(file, "{message}").expect("review test log entry should be written");
+    }
+
+    /// Run the review pre-flight the way `ReviewInvocation::run` does.
+    fn review_preflight(common: &ReviewCommonArgs) -> anyhow::Result<()> {
+        let execution = resolve_review_execution(common, 1)?;
+        validate_review_configuration(common, execution)
+    }
+
+    const REVIEW_IMAGE_ARTIFACT_STARTING_POINT_ID: &str =
+        "sp-artifact-sha256-c97aba93962f6aad6afeedd30701086982c7cadd47d93e592d2b96822df337d7";
+
+    #[test]
+    fn review_refuses_vm_selectors_when_the_launcher_sandbox_is_local() {
+        let log = create_review_test_log("vm-selectors-refused-on-local-launcher");
+        let _failure_log = ReviewFailureLog(log.clone());
+
+        let mut common = common_args();
+        common.vm_orchestrator = "qemu".to_string();
+        common.vm_guest_os = "linux".to_string();
+        common.vm_name = Some("ah-review-vm".to_string());
+        assert_eq!(review_launcher_sandbox_type(&common), "local");
+
+        let error = review_preflight(&common)
+            .expect_err("VM selectors with a local reviewer sandbox must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(message.contains("--vm-guest-os linux"), "{message}");
+        assert!(message.contains("--vm-name ah-review-vm"), "{message}");
+        assert!(
+            message.contains("the host-local sandbox (--sandbox-type local)"),
+            "{message}"
+        );
+        assert!(message.contains("Pass --sandbox-type vm"), "{message}");
+
+        append_review_test_log(&log, "local reviewer sandbox refused the VM selectors");
+    }
+
+    #[test]
+    fn review_refuses_vm_selectors_when_the_reviewer_sandbox_is_disabled() {
+        let log = create_review_test_log("vm-selectors-refused-with-no-sandbox");
+        let _failure_log = ReviewFailureLog(log.clone());
+
+        let mut common = common_args();
+        common.no_sandbox = true;
+        common.vm_orchestrator = "qemu".to_string();
+
+        let error =
+            review_preflight(&common).expect_err("VM selectors with --no-sandbox must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(
+            message.contains("the host itself (no sandbox is enabled)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Enable the sandbox and pass --sandbox-type vm"),
+            "{message}"
+        );
+
+        append_review_test_log(&log, "--no-sandbox reviewer refused the VM selectors");
+    }
+
+    #[test]
+    fn review_refuses_vm_selectors_on_a_devcontainer_launcher() {
+        let log = create_review_test_log("vm-selectors-refused-on-devcontainer-launcher");
+        let _failure_log = ReviewFailureLog(log.clone());
+
+        let mut common = common_args();
+        common.sandbox_type = "devcontainer".to_string();
+        common.vm_orchestrator = "qemu".to_string();
+
+        let error = review_preflight(&common)
+            .expect_err("VM-only selectors on a devcontainer launcher must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(
+            message.contains("a devcontainer executor (--sandbox-type devcontainer)"),
+            "{message}"
+        );
+
+        append_review_test_log(&log, "devcontainer launcher refused the VM-only selector");
+    }
+
+    #[test]
+    fn review_accepts_vm_selectors_on_vm_and_remote_vm_launchers() {
+        let log = create_review_test_log("vm-selectors-accepted-on-vm-launcher");
+        let _failure_log = ReviewFailureLog(log.clone());
+
+        // `remote-vm` is the alias `review_launcher_sandbox_type` normalizes to
+        // `vm`; both spellings must be accepted.
+        for sandbox_type in ["vm", "remote-vm"] {
+            let mut common = common_args();
+            common.sandbox_type = sandbox_type.to_string();
+            common.vm_orchestrator = "qemu".to_string();
+            common.vm_guest_os = "linux".to_string();
+            common.vm_name = Some("ah-review-vm".to_string());
+            common.starting_point = Some(StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new(
+                    REVIEW_IMAGE_ARTIFACT_STARTING_POINT_ID,
+                ),
+            ));
+            review_preflight(&common)
+                .unwrap_or_else(|error| panic!("{sandbox_type} must be accepted: {error:#}"));
+        }
+
+        append_review_test_log(&log, "vm and remote-vm launchers accepted the VM selectors");
+    }
+
+    #[test]
+    fn review_refuses_an_image_artifact_starting_point_on_a_local_launcher() {
+        let log = create_review_test_log("image-artifact-starting-point-refused-on-local-launcher");
+        let _failure_log = ReviewFailureLog(log.clone());
+
+        let mut common = common_args();
+        common.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new(
+                REVIEW_IMAGE_ARTIFACT_STARTING_POINT_ID,
+            ),
+        ));
+
+        let error = review_preflight(&common).expect_err(
+            "an image-artifact starting point with a local reviewer sandbox must be refused",
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "--starting-point {REVIEW_IMAGE_ARTIFACT_STARTING_POINT_ID}"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains("requires a VM or devcontainer execution target"),
+            "{message}"
+        );
+
+        append_review_test_log(
+            &log,
+            "image-artifact starting point refused on local launcher",
+        );
+    }
+
+    /// The over-refusal guard: MODE selectors and filesystem-snapshot ids drive
+    /// host-local workspace provisioning and must survive untouched.
+    #[test]
+    fn review_keeps_accepting_starting_point_modes_on_a_local_launcher() {
+        let log = create_review_test_log("starting-point-modes-accepted-on-local-launcher");
+        let _failure_log = ReviewFailureLog(log.clone());
+
+        for mode in [
+            StartingPointMode::Auto,
+            StartingPointMode::Clean,
+            StartingPointMode::Dirty,
+            StartingPointMode::Specific(ah_domain_types::starting_point::StartingPointId::new(
+                "sp-host-19af3c-7",
+            )),
+        ] {
+            let mut common = common_args();
+            common.starting_point = Some(mode.clone());
+            review_preflight(&common)
+                .unwrap_or_else(|error| panic!("{mode:?} must stay accepted: {error:#}"));
+        }
+
+        append_review_test_log(&log, "MODE selectors and snapshot ids not over-refused");
     }
 
     fn common_args() -> ReviewCommonArgs {

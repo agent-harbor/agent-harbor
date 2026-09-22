@@ -1158,6 +1158,19 @@ Additional CLI flags for VM sandbox mode:
 - `--vm-guest-os <auto|macos|linux>`: Guest operating system to target (default: `auto`). On macOS hosts `auto` resolves to `macos` (so Tart wins under `--vm-orchestrator auto`); elsewhere it resolves to `linux`. Set explicitly to bias auto-detection or to select Tart's `tart-linux-arm` variant over the `tart-macos` variant.
 - `--vm-name <NAME>`: Use a specific existing VM instead of creating a temporary one. When omitted, a temporary VM is created and cleaned up after execution.
 
+These three flags are read only by the VM executor, so they are refused —
+before the agent starts — whenever the invocation does not resolve to the VM
+target (no sandbox, `--sandbox-type local`, or `--sandbox-type devcontainer`).
+The same rule covers `--starting-point <sp-artifact-sha256-…>`, which names an
+image-backed Layer-4 artifact and therefore requires `--sandbox-type vm` or
+`--sandbox-type devcontainer`; the `auto` / `clean` / `dirty` modes and
+filesystem-snapshot starting-point IDs stay valid on every target. An
+execution-target request is never silently dropped and never silently
+upgraded — the command fails with a message naming the offending flags, the
+target the run resolved to, and the flag to add. `ah review` applies the same
+rule to its reviewer launchers, and refuses at startup before any reviewer
+process or worktree is created.
+
 Execution flow:
 
 1. **Select VM orchestrator**: Detects or creates the orchestrator backend based on `--vm-orchestrator` and `--vm-guest-os`. Currently supported: Tart (macOS host; macOS or Linux-ARM guest) and Lima (macOS host; Linux guests). Coming soon: QEMU/KVM (Linux), Hyper-V (Windows), VirtualBox (cross-platform).
