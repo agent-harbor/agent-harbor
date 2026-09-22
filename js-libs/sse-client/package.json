@@ -38,7 +38,7 @@
     "typescript": "5.9.3"
   },
   "peerDependencies": {
-    "@agent-harbor/rest-client": "^0.2.0"
+    "@agent-harbor/rest-client": "^0.6.0"
   },
   "peerDependenciesMeta": {
     "@agent-harbor/rest-client": {

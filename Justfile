@@ -3053,6 +3053,10 @@ webui-build-matrix mode="both":
 webui-admin-build:
     ./scripts/webui-admin-build.sh
 
+# Reject floating registry dependencies in deployable WebUI manifests.
+test-dependency-manifest-contract:
+    python3 tests/dependency_manifest_contract.py
+
 # Build WebUI application in static mode for Electron embedding
 webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
