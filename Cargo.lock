@@ -1028,6 +1028,7 @@ dependencies = [
 name = "ah-billing"
 version = "0.0.1"
 dependencies = [
+ "ah-db-migrations",
  "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
