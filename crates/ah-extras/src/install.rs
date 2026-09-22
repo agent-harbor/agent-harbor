@@ -482,7 +482,15 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
         }
     }
 
-    // 4. Resolve every part. This is pure; nothing is written yet.
+    // 4. Derive the complete comparable snapshot of exactly these signed bytes.
+    //    It is persisted alongside the resolved states so a later update decides
+    //    against what is RECORDED as installed rather than against whatever an
+    //    in-memory caller claims; see [`crate::update`].
+    let snapshot = artifact
+        .revision_snapshot()
+        .map_err(|error| InstallError::Derivation(format!("{error:#}")))?;
+
+    // 5. Resolve every part. This is pure; nothing is written yet.
     let mut parts = Vec::with_capacity(envelopes.len());
     for envelope in &envelopes {
         parts.push(resolve_part(
@@ -496,7 +504,7 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
     }
     let package_policy = effective_update_policy(None, request.owner, request.admin);
 
-    // 5. Build the next fragment. Approvals are pruned to what this revision
+    // 6. Build the next fragment. Approvals are pruned to what this revision
     //    actually contains, so the commit cannot record a grant for a part that
     //    did not install.
     let LoadedFragment {
@@ -516,12 +524,19 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
             "publisher": publisher,
             "publisher-key": artifact.publisher_key(),
             "version-identity": artifact.identity().to_string(),
+            "payload-digest": snapshot.payload_digest(),
         }),
     );
-    write_part_states(&mut next.document, &mut next.enforced, &name, &parts);
+    write_part_states(
+        &mut next.document,
+        &mut next.enforced,
+        &name,
+        &parts,
+        &snapshot,
+    )?;
 
-    // 6. Commit the store and the fragment together. The generation read in
-    //    step 5 is carried through so a fragment that moved underneath this
+    // 7. Commit the store and the fragment together. The generation read in
+    //    step 6 is carried through so a fragment that moved underneath this
     //    install is refused rather than overwritten.
     let store_dir = commit(&name, artifact, &publisher, request, generation, &next)?;
 
