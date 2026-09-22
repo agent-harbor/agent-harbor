@@ -50,6 +50,7 @@ pub mod resolver;
 mod revision;
 pub mod revocation;
 pub mod role;
+pub mod runtime_grant_projection;
 pub mod schema;
 pub mod store;
 pub mod update;
@@ -90,6 +91,11 @@ pub use revocation::{Revocation, RevocationList};
 pub use role::{
     ResolvedRoleExtras, ReviewAgent, RoleExtras, RoleIneligibleExtra, parse_role_with,
     parse_role_without, resolve_role_extras,
+};
+pub use runtime_grant_projection::{
+    BrokeredUse, CollectingGrantAudit, DenialCause, GrantAuditSink, GrantReceipt, GrantState,
+    LayeredGrantState, RuntimeGrant, RuntimeGrantBroker, RuntimeGrantError, RuntimeGrantProjection,
+    UseDecision,
 };
 pub use schema::{
     ActiveProxyPlugin, Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption,

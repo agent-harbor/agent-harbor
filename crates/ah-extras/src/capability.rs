@@ -323,21 +323,48 @@ pub fn resolve_capabilities_with(
     requested: &CapabilityEnvelope,
     terms: &[&CapabilityAuthority],
 ) -> Result<ResolvedCapabilities, CapabilityError> {
-    let mut effective = requested.requested.clone();
+    narrow_capabilities(
+        &requested.subject,
+        &requested.requested,
+        &requested.required,
+        terms,
+    )
+}
+
+/// Narrow an **already-established** base set by further authority terms.
+///
+/// [`resolve_capabilities_with`] starts from a publisher's signed request, which
+/// is correct at install time because that is the moment the request is being
+/// judged. It is the wrong starting point once the part is installed: what a
+/// running part may do is bounded by what the owner approved and the install
+/// transaction *persisted*, never by what the manifest asked for. The runtime
+/// projection therefore starts from the persisted set and narrows it here.
+///
+/// Both entry points are this one implementation, so the install-time decision
+/// and the use-time re-check cannot drift onto two different lattices. `base`
+/// and `required` are independent: a required scope that is not in `base` is
+/// reported as missing rather than being quietly introduced, which is what lets
+/// a persisted `grant-blocked` part stay blocked.
+pub fn narrow_capabilities(
+    subject: &CapabilitySubject,
+    base: &BTreeSet<CapabilityAccess>,
+    required: &BTreeSet<CapabilityAccess>,
+    terms: &[&CapabilityAuthority],
+) -> Result<ResolvedCapabilities, CapabilityError> {
+    let mut effective = base.clone();
     for authority in terms {
-        if authority.subject != requested.subject {
+        if authority.subject != *subject {
             return Err(CapabilityError::SubjectMismatch);
         }
         effective = intersection(&effective, &authority.access);
     }
-    let missing_required = requested
-        .required
+    let missing_required = required
         .iter()
         .filter(|required| !effective.iter().any(|access| access.covers(required)))
         .cloned()
         .collect();
     Ok(ResolvedCapabilities {
-        effective: CapabilityAuthority::new(requested.subject.clone(), effective),
+        effective: CapabilityAuthority::new(subject.clone(), effective),
         missing_required,
     })
 }

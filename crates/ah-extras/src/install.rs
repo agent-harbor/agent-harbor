@@ -42,8 +42,10 @@
 //! not installed.
 //!
 //! Installation is a management-plane operation. Nothing here launches a
-//! runtime, and `Granted` never means "loaded": the runtime projection and the
-//! broker re-check are a later EX18 slice.
+//! runtime, and `Granted` never means "loaded": what a running part may actually
+//! do is re-derived from the record this transaction commits, at every use, by
+//! [`crate::runtime_grant_projection`]. A `Granted` row is therefore an upper
+//! bound on later authority, never a standing permission.
 //!
 //! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
 
