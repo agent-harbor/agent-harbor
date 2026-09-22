@@ -17,6 +17,9 @@
 //! discover installed multiplexers and agents. All diagnostic output is routed
 //! to log files to keep the interactive UI clean.
 
+use ah_core::onboard::connection::OnboardingBackend;
+use tracing::debug;
+
 pub mod backend;
 pub(crate) mod config_writer;
 pub(crate) mod detection;
@@ -39,11 +42,27 @@ use tracing::info;
 )]
 pub struct OnboardArgs;
 
+/// Every mode reported unavailable.
+///
+/// Used when the probe itself failed: the honest answer is "this run cannot
+/// tell", and the step's own rule — ask only when at least one checkbox is
+/// actionable — then skips it rather than offering switches that may not work.
+fn unavailable_modes() -> ah_core::resident::ResidentModes {
+    use ah_core::resident::{ModeStatus, ModeUnavailable, ResidentModes};
+    let unknown = || ModeStatus::unavailable(ModeUnavailable::Unmanaged);
+    ResidentModes {
+        autostart: unknown(),
+        accept_remote_tasks: unknown(),
+        quick_launch_shortcuts: unknown(),
+        always_on_voice: unknown(),
+    }
+}
+
 impl OnboardArgs {
     /// Run the onboarding wizard.
     ///
     /// Orchestrates: header → detection → wizard → persistence.
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(self, config: &crate::config::ConfigResult) -> anyhow::Result<()> {
         // ---- Print header (before entering the TUI) ----
         print_header();
 
@@ -104,12 +123,39 @@ impl OnboardArgs {
         // ---- Read existing config for re-run defaults ----
         let (default_mux, default_agents) = config_writer::read_existing_selections();
 
+        // ---- Resolve the two fleet questions before taking over the terminal ----
+        //
+        // Both probes touch the filesystem and may talk to a running daemon, so
+        // they run here rather than inside the render loop. A probe that fails
+        // is not fatal: the wizard degrades to not asking, which is the same
+        // outcome as a machine where neither mode is available.
+        let backend = backend::CliOnboardingBackend::new(config);
+        let connection = match backend.detect_platform_connection().await {
+            Ok(status) => status,
+            Err(error) => {
+                debug!(%error, "could not resolve the platform connection; treating as signed out");
+                ah_core::onboard::connection::PlatformConnectionStatus::signed_out(
+                    "agent-harbor.com",
+                    "this computer",
+                )
+            }
+        };
+        let modes = match backend.detect_modes().await {
+            Ok(modes) => modes,
+            Err(error) => {
+                debug!(%error, "could not resolve the resident modes; the run-modes step is skipped");
+                unavailable_modes()
+            }
+        };
+
         // ---- Run interactive wizard ----
         let selections = wizard::run_wizard(
             multiplexers,
             agents,
             default_mux.as_deref(),
             &default_agents,
+            connection,
+            modes,
         )?;
 
         let selections = match selections {

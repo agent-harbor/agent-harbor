@@ -25,12 +25,15 @@ use crate::daemon::modes::{ModeVerb, run_autostart, run_remote_tasks};
 /// The default platform this machine signs in to when nothing says otherwise.
 const DEFAULT_SERVER: &str = "agent-harbor.com";
 
-pub struct CliOnboardingBackend {
-    config: ConfigResult,
+/// Borrows the already-merged configuration rather than owning a copy:
+/// `ConfigResult` is not `Clone`, and a second copy could disagree with the one
+/// the rest of the command is using.
+pub struct CliOnboardingBackend<'a> {
+    config: &'a ConfigResult,
 }
 
-impl CliOnboardingBackend {
-    pub fn new(config: ConfigResult) -> Self {
+impl<'a> CliOnboardingBackend<'a> {
+    pub fn new(config: &'a ConfigResult) -> Self {
         Self { config }
     }
 
@@ -141,12 +144,12 @@ pub(crate) fn summarize_enrollments(
 }
 
 #[async_trait::async_trait]
-impl OnboardingBackend for CliOnboardingBackend {
+impl OnboardingBackend for CliOnboardingBackend<'_> {
     async fn detect_platform_connection(&self) -> Result<PlatformConnectionStatus> {
         let server = self.resolved_server();
         let device_name = self.device_name();
 
-        let ctx = crate::daemon::modes::reconciliation_context(&self.config, false)
+        let ctx = crate::daemon::modes::reconciliation_context(self.config, false)
             .context("resolve this host's fleet inputs for the onboarding connection check")?;
         let signed_in = crate::daemon::modes::platform_session_exists(&ctx);
         if !signed_in {
@@ -199,7 +202,7 @@ impl OnboardingBackend for CliOnboardingBackend {
             // failed probe; it is a mode that cannot be offered.
             .unwrap_or_else(|_| ModeStatus::unavailable(ModeUnavailable::UnsupportedPlatform));
 
-        let accept_remote_tasks = run_remote_tasks(ModeVerb::Status, &self.config)
+        let accept_remote_tasks = run_remote_tasks(ModeVerb::Status, self.config)
             .await
             .map(|report| report.mode_status)
             .unwrap_or_else(|_| ModeStatus::unavailable(ModeUnavailable::NotSignedIn));
@@ -225,7 +228,7 @@ impl OnboardingBackend for CliOnboardingBackend {
                 run_autostart(verb).context("apply the autostart mode")?;
             }
             ResidentMode::AcceptRemoteTasks => {
-                run_remote_tasks(verb, &self.config)
+                run_remote_tasks(verb, self.config)
                     .await
                     .context("apply the accept-remote-tasks mode")?;
             }
