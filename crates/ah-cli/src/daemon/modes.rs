@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah daemon autostart` and `ah daemon remote-tasks` — the two user-facing
+//! `ah server autostart` and `ah server remote-tasks` — the two user-facing
 //! switches over software the installer already put on the machine.
 //!
 //! Neither command installs anything. The service artifacts are laid down once
@@ -12,7 +12,7 @@
 //! Neither prompts for a password, in either direction, on any platform.
 //!
 //! The normative contract is `specs/Public/CLI.md`
-//! §`ah daemon autostart / ah daemon remote-tasks`; the model is
+//! §`ah server autostart / ah server remote-tasks`; the model is
 //! `specs/Public/Auto-Daemonization.md` §_Resident modes_.
 
 use std::path::PathBuf;
@@ -40,7 +40,7 @@ pub enum ModeVerb {
     Status,
 }
 
-/// `ah daemon autostart <enable|disable|status> [--json]`.
+/// `ah server autostart <enable|disable|status> [--json]`.
 #[derive(Args, Debug, Clone)]
 pub struct AutostartArgs {
     #[arg(value_enum)]
@@ -51,7 +51,7 @@ pub struct AutostartArgs {
     pub json: bool,
 }
 
-/// `ah daemon remote-tasks <enable|disable|status> [--json]`.
+/// `ah server remote-tasks <enable|disable|status> [--json]`.
 #[derive(Args, Debug, Clone)]
 pub struct RemoteTasksArgs {
     #[arg(value_enum)]
@@ -66,7 +66,7 @@ pub struct RemoteTasksArgs {
 // Rendered answers
 // =============================================================================
 
-/// What `ah daemon autostart` prints.
+/// What `ah server autostart` prints.
 #[derive(Debug, Clone, Serialize)]
 pub struct AutostartReport {
     pub mode: &'static str,
@@ -79,7 +79,7 @@ pub struct AutostartReport {
     pub mode_status: ModeStatus,
 }
 
-/// What `ah daemon remote-tasks` prints.
+/// What `ah server remote-tasks` prints.
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteTasksReport {
     pub mode: &'static str,
@@ -116,7 +116,7 @@ const STATE_NOT_SIGNED_IN: &str = "not-signed-in";
 const STATE_POLICY_DENIED: &str = "policy-denied";
 
 // =============================================================================
-// ah daemon autostart
+// ah server autostart
 // =============================================================================
 
 impl AutostartArgs {
@@ -136,7 +136,7 @@ impl AutostartArgs {
     }
 }
 
-/// The registration `ah daemon autostart` writes.
+/// The registration `ah server autostart` writes.
 ///
 /// The argv is the **production** daemon spawn recipe, taken from the same
 /// builder `ensure_daemon_running` uses, so a daemon started at login is
@@ -201,7 +201,7 @@ fn naming_error(err: AutostartError) -> anyhow::Error {
 }
 
 // =============================================================================
-// ah daemon remote-tasks
+// ah server remote-tasks
 // =============================================================================
 
 impl RemoteTasksArgs {

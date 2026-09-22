@@ -151,7 +151,7 @@ impl CommandRunner for RecordingSupervisor {
 ///    commands must all be rejected, so a classifier that quietly returned
 ///    `None` for everything — which would make layer 1 vacuous — fails here.
 /// 3. **The real binary, both commands, both directions.** `ah daemon
-///    autostart` and `ah daemon remote-tasks` run as real subprocesses with
+///    autostart` and `ah server remote-tasks` run as real subprocesses with
 ///    `sudo`, `doas`, `pkexec`, `osascript`, `runas` and `sc` shimmed onto
 ///    `PATH`. Any of them firing leaves a file behind. This is the layer that
 ///    covers the code the other two do not reach — including the config write
@@ -332,15 +332,15 @@ fn test_resident_mode_toggles_never_elevate() {
     };
 
     let invocations: Vec<Vec<&str>> = vec![
-        vec!["daemon", "autostart", "status", "--json"],
-        vec!["daemon", "autostart", "enable", "--json"],
-        vec!["daemon", "autostart", "disable", "--json"],
-        vec!["daemon", "remote-tasks", "status", "--json"],
+        vec!["server", "autostart", "status", "--json"],
+        vec!["server", "autostart", "enable", "--json"],
+        vec!["server", "autostart", "disable", "--json"],
+        vec!["server", "remote-tasks", "status", "--json"],
         // `remote-tasks disable` first: enabling with no platform session must
         // still not escalate, and running disable last leaves the isolated
         // profile in the state the rest of the suite expects.
-        vec!["daemon", "remote-tasks", "enable", "--json"],
-        vec!["daemon", "remote-tasks", "disable", "--json"],
+        vec!["server", "remote-tasks", "enable", "--json"],
+        vec!["server", "remote-tasks", "disable", "--json"],
     ];
     for args in &invocations {
         let output = run(args);

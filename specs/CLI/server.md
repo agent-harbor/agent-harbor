@@ -461,6 +461,13 @@ ah server remote-tasks
   `status` reports enabled | disabled | not-signed-in | policy-denied, plus the
   live enrollment state when there is one.
 
+OPTIONS
+  --json                     Emit the report as machine-readable JSON instead of
+                             prose. The JSON carries the mode, the action that
+                             was performed (absent for `status`), the platform
+                             registration status, and the shared `mode_status`
+                             shape the onboarding front-ends consume.
+
 SHARED NOTES
   - No privilege escalation, ever. A platform with no non-elevating per-user
     mechanism reports `unsupported` for `autostart`; `enable` then fails with

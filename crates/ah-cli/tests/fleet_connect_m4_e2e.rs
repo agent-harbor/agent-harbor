@@ -27,7 +27,7 @@
 //! `ah server start` at all).
 //!
 //! **What is real, and the one thing that is not.** The registration is written
-//! by the real `ah daemon autostart enable`; the artifact is read back off disk;
+//! by the real `ah server autostart enable`; the artifact is read back off disk;
 //! and the daemon under test is started by executing exactly the argv and
 //! environment that artifact holds, with the process environment cleared first
 //! so nothing can leak in from the test. What the test does *not* do is run
@@ -199,7 +199,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
     // --- The registration -------------------------------------------------
     let report = run_ah_json(
         &user,
-        &["daemon", "autostart", "enable", "--json"],
+        &["server", "autostart", "enable", "--json"],
         &mut log,
     )?;
     log.record(format!("enable report={report}"));
@@ -255,7 +255,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
     // Idempotence, on the real command.
     let again = run_ah_json(
         &user,
-        &["daemon", "autostart", "enable", "--json"],
+        &["server", "autostart", "enable", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -384,7 +384,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
     // --- Status agrees, and disable removes it -----------------------------
     let status_report = run_ah_json(
         &user,
-        &["daemon", "autostart", "status", "--json"],
+        &["server", "autostart", "status", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -404,7 +404,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
 
     let disabled = run_ah_json(
         &user,
-        &["daemon", "autostart", "disable", "--json"],
+        &["server", "autostart", "disable", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -642,7 +642,7 @@ async fn e2e_remote_tasks_disable_keeps_fleet_access() -> Result<()> {
     // --- Turn the mode off -------------------------------------------------
     let report = run_ah_json(
         &user,
-        &["daemon", "remote-tasks", "disable", "--json"],
+        &["server", "remote-tasks", "disable", "--json"],
         &mut log,
     )?;
     log.record(format!("disable report={report}"));
@@ -791,7 +791,7 @@ async fn e2e_remote_tasks_disable_keeps_fleet_access() -> Result<()> {
     // immediate reconnection here would be asserting a timing the server owns.
     let report = run_ah_json(
         &user,
-        &["daemon", "remote-tasks", "enable", "--json"],
+        &["server", "remote-tasks", "enable", "--json"],
         &mut log,
     )?;
     log.record(format!("enable report={report}"));
@@ -960,7 +960,7 @@ async fn test_remote_tasks_does_not_touch_operator_rows() -> Result<()> {
     // --- Off ---------------------------------------------------------------
     run_ah_json(
         &user,
-        &["daemon", "remote-tasks", "disable", "--json"],
+        &["server", "remote-tasks", "disable", "--json"],
         &mut log,
     )?;
     let dropped = wait_until(Duration::from_secs(90), || auto_rows(&user).is_empty()).await;
@@ -998,7 +998,7 @@ async fn test_remote_tasks_does_not_touch_operator_rows() -> Result<()> {
     // --- …and back on ------------------------------------------------------
     run_ah_json(
         &user,
-        &["daemon", "remote-tasks", "enable", "--json"],
+        &["server", "remote-tasks", "enable", "--json"],
         &mut log,
     )?;
     let back = wait_until(Duration::from_secs(120), || !auto_rows(&user).is_empty()).await;
@@ -1050,7 +1050,7 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
     // --- Both modes off ----------------------------------------------------
     let autostart = run_ah_json(
         &user,
-        &["daemon", "autostart", "disable", "--json"],
+        &["server", "autostart", "disable", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -1061,7 +1061,7 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
     );
     let remote = run_ah_json(
         &user,
-        &["daemon", "remote-tasks", "disable", "--json"],
+        &["server", "remote-tasks", "disable", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -1159,7 +1159,7 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
 
     let autostart_status = run_ah_json(
         &user,
-        &["daemon", "autostart", "status", "--json"],
+        &["server", "autostart", "status", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -1183,7 +1183,7 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
 
     let remote_status = run_ah_json(
         &user,
-        &["daemon", "remote-tasks", "status", "--json"],
+        &["server", "remote-tasks", "status", "--json"],
         &mut log,
     )?;
     log.record(format!("remote-tasks status={remote_status}"));
@@ -1204,10 +1204,10 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
     let mut surfaces: BTreeMap<&str, String> = BTreeMap::new();
     for (name, args) in [
         ("daemon status", vec!["daemon", "status"]),
-        ("autostart status", vec!["daemon", "autostart", "status"]),
+        ("autostart status", vec!["server", "autostart", "status"]),
         (
             "remote-tasks status",
-            vec!["daemon", "remote-tasks", "status"],
+            vec!["server", "remote-tasks", "status"],
         ),
         ("enroll list", vec!["enroll", "list"]),
         ("session list", vec!["session", "list"]),
@@ -1253,7 +1253,7 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
 /// Record the user's intent in the profile `AH_HOME` points at.
 ///
 /// `daemon.autostart` is the key the daemon-start self-heal consults, and M4
-/// deliberately never writes it (`ah daemon autostart` writes the registration,
+/// deliberately never writes it (`ah server autostart` writes the registration,
 /// because the supervisor's own registration is that mode's source of truth).
 /// M5's onboarding step is what writes it in production, so a test that wants
 /// the daemon-start path has to stand in for onboarding here. Written as TOML
@@ -1312,7 +1312,7 @@ fn registration_with_program(
 /// ever notice. The daemon running now was spawned on demand from the *current*
 /// binary, which is why it is in a position to fix it.
 ///
-/// The assertion is byte equality against what `ah daemon autostart enable`
+/// The assertion is byte equality against what `ah server autostart enable`
 /// writes, not merely "the program looks right": a heal that produced a
 /// different-but-plausible artifact would leave the next `enable` rewriting it
 /// again forever.
@@ -1334,7 +1334,7 @@ async fn test_daemon_start_heals_a_stale_autostart_registration() -> Result<()> 
     // The registration, written by the real command.
     let report = run_ah_json(
         &user,
-        &["daemon", "autostart", "enable", "--json"],
+        &["server", "autostart", "enable", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -1364,7 +1364,7 @@ async fn test_daemon_start_heals_a_stale_autostart_registration() -> Result<()> 
     // assumption: there IS a registration, and it IS stale.
     let stale_status = run_ah_json(
         &user,
-        &["daemon", "autostart", "status", "--json"],
+        &["server", "autostart", "status", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -1423,7 +1423,7 @@ async fn test_daemon_start_heals_a_stale_autostart_registration() -> Result<()> 
     assert!(
         healed,
         "the daemon must rewrite the stale login registration at {} back to the bytes \
-         `ah daemon autostart enable` writes, or this machine silently stops starting at \
+         `ah server autostart enable` writes, or this machine silently stops starting at \
          startup after an upgrade; found:\n{after}\nexpected:\n{pristine}\n{}",
         documented.display(),
         log.context()
@@ -1470,7 +1470,7 @@ async fn test_daemon_start_heals_a_stale_autostart_registration() -> Result<()> 
 /// profile, and would conclude it is stale.
 ///
 /// The fixture is therefore not an artificial one: the registration here is
-/// exactly what `ah daemon autostart enable` writes for the human, untouched,
+/// exactly what `ah server autostart enable` writes for the human, untouched,
 /// and the scoped daemon is a plain per-user daemon whose `AH_HOME` points
 /// somewhere else. The test asserts the bytes do not move — and, before that,
 /// asserts through the supervisor's own status probe that the scoped daemon
@@ -1493,7 +1493,7 @@ async fn test_a_scoped_daemon_never_rewrites_the_real_users_registration() -> Re
 
     let report = run_ah_json(
         &user,
-        &["daemon", "autostart", "enable", "--json"],
+        &["server", "autostart", "enable", "--json"],
         &mut log,
     )?;
     assert_eq!(
@@ -1544,11 +1544,11 @@ async fn test_a_scoped_daemon_never_rewrites_the_real_users_registration() -> Re
     // never ran for some unrelated reason would pass the test below.
     let seen_from_the_sandbox: Value = {
         let output = scoped_command()
-            .args(["daemon", "autostart", "status", "--json"])
+            .args(["server", "autostart", "status", "--json"])
             .output()
             .context("ask the scoped profile what it sees")?;
         log.record(format!(
-            "scoped `ah daemon autostart status` status={:?}\n{}\n{}",
+            "scoped `ah server autostart status` status={:?}\n{}\n{}",
             output.status.code(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

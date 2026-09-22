@@ -61,7 +61,7 @@ The anchors below ensure existing cross-references from specs, contributor guide
 - <a id="9a-ai-ask--research-ah-bundle-ah-ask-ah-research-ah-spec-ah-plan-ah-implement"></a>**AI Workflows**: see [ai-workflow.md](CLI/ai-workflow.md)
 - <a id="ah-agent-command--agent-invoked-in-session-commands"></a>**ah agent command**: see [server.md](CLI/server.md#ah-agent-command--agent-invoked-in-session-commands)
 - <a id="ah-agent-inject-into-parent--provisional"></a>**ah agent inject-into-parent**: see [server.md](CLI/server.md)
-- <a id="ah-daemon-autostart--ah-daemon-remote-tasks"></a>**Daemon Autostart**: see [server.md](CLI/server.md)
+- <a id="ah-server-autostart--ah-server-remote-tasks"></a><a id="ah-daemon-autostart--ah-daemon-remote-tasks"></a>**Server Autostart & Remote Tasks**: see [server.md](CLI/server.md#ah-server-autostart--ah-server-remote-tasks)
 - <a id="20-direct-agent-launchers-ah-codex-ah-claude-"></a>**Direct Agent Launchers**: see [direct-launchers.md](CLI/direct-launchers.md)
 - <a id="21-code-ah-code"></a>**ah code**: see [code.md](CLI/code.md)
 - <a id="22-review-ah-review"></a>**ah review**: see [review.md](CLI/review.md)
