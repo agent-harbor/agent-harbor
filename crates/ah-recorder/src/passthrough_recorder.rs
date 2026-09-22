@@ -124,11 +124,82 @@ type PipedBackend = (
     std::thread::JoinHandle<Result<()>>,
     Box<dyn portable_pty::ChildKiller + Send + Sync>,
     mpsc::UnboundedReceiver<PtyEvent>,
+    Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>,
 );
+
+#[cfg(windows)]
+enum PipedChild {
+    Uncontained(std::process::Child),
+    Contained(ah_proc_contain::windows::WindowsCommandProcess),
+}
+
+#[cfg(windows)]
+impl PipedChild {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Uncontained(child) => child.id(),
+            Self::Contained(child) => child.id(),
+        }
+    }
+    fn stdout(&mut self) -> Option<std::process::ChildStdout> {
+        match self {
+            Self::Uncontained(child) => child.stdout.take(),
+            Self::Contained(child) => child.stdout.take(),
+        }
+    }
+    fn stderr(&mut self) -> Option<std::process::ChildStderr> {
+        match self {
+            Self::Uncontained(child) => child.stderr.take(),
+            Self::Contained(child) => child.stderr.take(),
+        }
+    }
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Uncontained(child) => child.wait(),
+            Self::Contained(child) => child.wait(),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct CommandJobKiller(ah_proc_contain::windows::WindowsCommandJob);
+
+#[cfg(windows)]
+impl portable_pty::ChildKiller for CommandJobKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.0.terminate_and_wait(Duration::from_secs(10))
+    }
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+        Box::new(self.clone())
+    }
+}
+
+/// Retry a retained allocation failure through its original capabilities.
+/// `None` means the error carries no supported cleanup capability; it is not
+/// proof that an arbitrary failed allocation had no external effects.
+pub fn retry_failed_start_retirement(error: &anyhow::Error) -> Option<Result<()>> {
+    #[cfg(windows)]
+    if let Some(error) = error.downcast_ref::<ah_proc_contain::windows::WindowsCommandSpawnError>()
+    {
+        return Some(error.retire(Duration::from_secs(10)).map_err(Into::into));
+    }
+    let _ = error;
+    None
+}
 
 /// Configuration for the passthrough recorder
 #[derive(Debug, Clone)]
 pub struct PassthroughRecorderConfig {
+    /// Require owned process-tree and capture-task retirement rather than
+    /// best-effort recording finalization. Used for ACP terminal ownership;
+    /// a release timeout must retain the still-running recorder and retry.
+    /// Remote command-exec's legacy exit frame is not a tree-retirement proof.
+    pub require_confirmed_retirement: bool,
+    /// Fault injection at the real piped capture coordinator, before/after
+    /// root retirement. Component tests only; never compiled into production.
+    #[cfg(all(test, windows))]
+    test_capture_failure_before_retirement: Option<bool>,
     /// Command to execute
     pub command: String,
 
@@ -300,6 +371,9 @@ impl PassthroughRecorderShutdown {
 impl Default for PassthroughRecorderConfig {
     fn default() -> Self {
         Self {
+            require_confirmed_retirement: false,
+            #[cfg(all(test, windows))]
+            test_capture_failure_before_retirement: None,
             command: String::new(),
             args: Vec::new(),
             env_vars: Vec::new(),
@@ -549,6 +623,8 @@ struct SessionSocket {
     backlog: Arc<Mutex<SessionBacklog>>,
     tx: broadcast::Sender<Vec<u8>>,
     handle: Option<tokio::task::JoinHandle<()>>,
+    followers: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
+    follower_errors: Arc<Mutex<Option<String>>>,
     path: PathBuf,
 }
 
@@ -594,6 +670,10 @@ impl SessionSocket {
         let backlog_clone = backlog.clone();
         let tx_main = tx.clone();
         let path_clone = path.clone();
+        let followers = Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new()));
+        let accept_followers = followers.clone();
+        let follower_errors = Arc::new(Mutex::new(None));
+        let accept_errors = follower_errors.clone();
 
         // Spawn the accept loop
         let handle = tokio::spawn(async move {
@@ -617,7 +697,18 @@ impl SessionSocket {
                         // [`serve_follower`] over a [`SessionHub`]) and is
                         // identical across UDS and (forthcoming) tunneled
                         // transports.
-                        tokio::spawn(serve_follower_inner(
+                        let mut followers = accept_followers.lock().await;
+                        while let Some(result) = followers.try_join_next() {
+                            if let Err(error) = result {
+                                append_recording_error(
+                                    &mut accept_errors
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner()),
+                                    format!("Session follower failed: {error}"),
+                                );
+                            }
+                        }
+                        followers.spawn(serve_follower_inner(
                             stream,
                             tx_clone,
                             backlog,
@@ -640,6 +731,8 @@ impl SessionSocket {
             backlog,
             tx,
             handle: Some(handle),
+            followers,
+            follower_errors,
             path: path.clone(),
         })
     }
@@ -649,6 +742,53 @@ impl SessionSocket {
             handle.abort();
         }
         let _ = std::fs::remove_file(&self.path);
+    }
+
+    /// Join the acceptor and every owned follower after cancellation. Aborting
+    /// a task alone does not establish that its socket/pipe has been dropped.
+    async fn shutdown_and_wait(&mut self) -> Option<String> {
+        let mut failure = None;
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            if let Err(error) = handle.await {
+                if !error.is_cancelled() {
+                    append_recording_error(
+                        &mut failure,
+                        format!("Session acceptor failed: {error}"),
+                    );
+                }
+            }
+        }
+        let mut followers = self.followers.lock().await;
+        followers.abort_all();
+        while let Some(result) = followers.join_next().await {
+            if let Err(error) = result {
+                if !error.is_cancelled() {
+                    append_recording_error(
+                        &mut failure,
+                        format!("Session follower failed: {error}"),
+                    );
+                }
+            }
+        }
+        if let Some(error) =
+            self.follower_errors.lock().unwrap_or_else(|error| error.into_inner()).take()
+        {
+            append_recording_error(&mut failure, error);
+        }
+        // Retain the path on a filesystem cleanup error. A caller may time out
+        // without cancelling this worker or losing its cleanup capability.
+        loop {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    warn!(%error, path = %self.path.display(), "Session socket retirement remains pending");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        failure
     }
 
     /// Broadcast PTY data to all connected followers
@@ -807,14 +947,14 @@ pub struct SessionHub {
 ///    already-framed bytes (preserving exact pre-refactor byte order on the
 ///    wire — the backlog stores length-prefixed
 ///    [`ah_passthrough_protocol::ServerToFollower`] encodings).
-/// 2. Spawns a writer task that drains the live broadcast channel onto the
+/// 2. Drives an owned writer future that drains the live broadcast channel onto the
 ///    follower; slow followers are dropped on send timeout or `Lagged` recv.
 /// 3. Reads frames from the follower in the current task, dispatching
 ///    `Keystrokes` to `hub.inject_tx` and `Resize` to `hub.resize_tx` (and
 ///    rebroadcasting the resize to peers + backlog so late joiners learn
 ///    the latest geometry).
 ///
-/// The reader returning EOF does **not** abort the writer task — the follower
+/// The reader returning EOF does **not** abort the writer future — the follower
 /// may be read-only (e.g. a piped consumer) and the broadcast continues until
 /// the session ends or the write side breaks.
 pub async fn serve_follower<S>(stream: S, hub: Arc<SessionHub>)
@@ -930,7 +1070,10 @@ async fn serve_follower_inner<S>(
 
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     debug!("Follower subscribed to broadcast channel");
-    let _writer_task = tokio::spawn(async move {
+    // Keep both halves inside this future: dropping/joining the owning
+    // follower must close its stream, including after a reader panic. A
+    // detached writer task otherwise survives SessionSocket's retirement.
+    let writer_future = async move {
         debug!("Follower writer task started");
         // Drop slow followers: if they miss frames (Lagged) or cannot
         // write within the timeout, close the connection.
@@ -962,56 +1105,64 @@ async fn serve_follower_inner<S>(
             }
         }
         debug!("Follower writer task terminated");
-    });
+    };
+    tokio::pin!(writer_future);
 
     // Read injected input / resize instructions from follower (run concurrently with writer).
     // Using the typed [`FollowerToServer`] reader keeps framing identical
     // to the pre-refactor `TaskManagerMessage::read_from` path.
-    loop {
-        match FollowerToServer::read_from(&mut reader).await {
-            Ok(FollowerToServer::Keystrokes(bytes)) => {
-                debug!(
-                    "Received {} bytes of injected input from follower",
-                    bytes.len()
-                );
-                let _ = inject_tx.send(bytes);
-            }
-            Ok(FollowerToServer::Resize { cols, rows }) => {
-                if let Err(error) = crate::validate_terminal_dimensions(cols, rows) {
-                    warn!(%error, "Ignoring invalid resize from follower");
-                    continue;
+    let reader_future = async move {
+        loop {
+            match FollowerToServer::read_from(&mut reader).await {
+                Ok(FollowerToServer::Keystrokes(bytes)) => {
+                    debug!(
+                        "Received {} bytes of injected input from follower",
+                        bytes.len()
+                    );
+                    let _ = inject_tx.send(bytes);
                 }
-                debug!("Received resize from follower: {}x{}", cols, rows);
-                // Re-encode through the typed protocol so the broadcast frame
-                // matches what other followers expect — byte-identical to
-                // `TaskManagerMessage::PtyResize((c, r)).to_length_prefixed_bytes()`.
-                // Same atomicity contract as `broadcast_data` etc.: hold the
-                // backlog lock across both push and `tx.send`.
-                let frame = ServerToFollower::Resize { cols, rows }.to_length_prefixed_bytes();
-                if let Ok(mut bg) = backlog.lock() {
-                    // Control frame — carries no raw PTY output bytes.
-                    bg.push(frame.clone(), 0);
-                    let _ = tx.send(frame);
+                Ok(FollowerToServer::Resize { cols, rows }) => {
+                    if let Err(error) = crate::validate_terminal_dimensions(cols, rows) {
+                        warn!(%error, "Ignoring invalid resize from follower");
+                        continue;
+                    }
+                    debug!("Received resize from follower: {}x{}", cols, rows);
+                    // Re-encode through the typed protocol so the broadcast frame
+                    // matches what other followers expect — byte-identical to
+                    // `TaskManagerMessage::PtyResize((c, r)).to_length_prefixed_bytes()`.
+                    // Same atomicity contract as `broadcast_data` etc.: hold the
+                    // backlog lock across both push and `tx.send`.
+                    let frame = ServerToFollower::Resize { cols, rows }.to_length_prefixed_bytes();
+                    if let Ok(mut bg) = backlog.lock() {
+                        // Control frame — carries no raw PTY output bytes.
+                        bg.push(frame.clone(), 0);
+                        let _ = tx.send(frame);
+                    }
+                    let _ = resize_tx.send((cols, rows));
                 }
-                let _ = resize_tx.send((cols, rows));
-            }
-            Ok(FollowerToServer::Ping(id)) => {
-                debug!(id, "Received passthrough latency ping from follower");
-                let frame = ServerToFollower::Pong(id).to_length_prefixed_bytes();
-                let _ = direct_tx.send(frame);
-            }
-            Ok(FollowerToServer::Other(_)) => {
-                // Ignore other message types from follower (matches
-                // pre-refactor behavior — frames the recorder isn't expecting
-                // are discarded but the framing stays aligned).
-            }
-            Err(_) => {
-                debug!("Follower read error, but writer continues independently");
-                // Don't abort writer_task! The follower might just be read-only.
-                // The writer will terminate when the broadcast channel closes or write fails.
-                break;
+                Ok(FollowerToServer::Ping(id)) => {
+                    debug!(id, "Received passthrough latency ping from follower");
+                    let frame = ServerToFollower::Pong(id).to_length_prefixed_bytes();
+                    let _ = direct_tx.send(frame);
+                }
+                Ok(FollowerToServer::Other(_)) => {
+                    // Ignore other message types from follower (matches
+                    // pre-refactor behavior — frames the recorder isn't expecting
+                    // are discarded but the framing stays aligned).
+                }
+                Err(_) => {
+                    debug!("Follower input closed; owned output future remains active");
+                    // Don't abort the writer! The follower might just be read-only.
+                    // The writer terminates when the broadcast channel closes or the
+                    // write side breaks.
+                    break;
+                }
             }
         }
+    };
+    tokio::select! {
+        _ = &mut writer_future => {},
+        _ = reader_future => writer_future.await,
     }
 }
 
@@ -1062,6 +1213,71 @@ pub struct RecordingResult {
     pub exit_status: ExitStatus,
     /// Statistics accumulated during recording
     pub stats: RecordingStats,
+    /// Independent physical-resource evidence, not inferred from an exit code.
+    pub retirement: RecordingRetirement,
+    /// Recording failure reported separately after physical cleanup. A joined
+    /// failed reader cannot hold a retired command alive as a phantom obligation.
+    pub recording_error: Option<String>,
+}
+
+/// Diagnostics survive successful physical retirement, but cannot themselves
+/// create a never-finishable cleanup obligation for already-joined resources.
+fn append_recording_error(errors: &mut Option<String>, error: String) {
+    match errors {
+        Some(errors) => {
+            errors.push_str("; ");
+            errors.push_str(&error);
+        }
+        None => *errors = Some(error),
+    }
+}
+
+/// Evidence available when a recorder finishes. Legacy remote command-exec
+/// acknowledges root exit before descendant cleanup; it cannot prove retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingRetirement {
+    /// Ordinary recorder finalization was not asked to prove owned cleanup.
+    NotRequested,
+    /// No command was allocated, or a failed launch's exact owned capabilities
+    /// were retired. This does not turn the failed launch into a successful one.
+    NoCommandRemaining,
+    /// Root exit, capture join, and local follower cleanup completed. The scope
+    /// records the *qualified* descendant evidence; none of these values alone
+    /// discharges a durable supervisor assignment or proves crash-safe allocation.
+    LocalCommandRetired {
+        descendant_scope: LocalDescendantScope,
+    },
+    /// Remote root exit is separate from remote tree/assignment retirement.
+    RemoteUnconfirmed { command_exit_observed: bool },
+}
+
+/// Scope of local descendant cleanup, distinct from whole-session containment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalDescendantScope {
+    /// Private Windows Job was empty and retained member handles signaled.
+    /// Spawn-before-assignment is not yet atomic against owner process crashes.
+    JobContained,
+    /// All identity-pinned, discovered Unix members were retired. Discovery is
+    /// best effort: this is NOT escape-proof containment or full-tree evidence.
+    TrackedOwnedMembers,
+    /// The backend never obtained a descendant tracker. Root exit is useful
+    /// evidence, but this cannot silently satisfy a command cleanup contract.
+    TrackerUnavailable,
+}
+
+impl RecordingRetirement {
+    /// Whether the qualified local ACP command cleanup contract was met.
+    /// This deliberately is not a supervisor-obligation discharge predicate.
+    pub fn permits_command_release(self) -> bool {
+        matches!(
+            self,
+            Self::NoCommandRemaining
+                | Self::LocalCommandRetired {
+                    descendant_scope: LocalDescendantScope::JobContained
+                        | LocalDescendantScope::TrackedOwnedMembers,
+                }
+        )
+    }
 }
 
 /// The PTY source for the passthrough recorder.
@@ -1274,7 +1490,8 @@ impl PassthroughRecorder {
         let (pty_writer, recorder_handle, child_killer, rx, residual_process_group) =
             Self::spawn_pty_backend(&config)?;
         #[cfg(windows)]
-        let (pty_writer, recorder_handle, child_killer, rx) = Self::spawn_piped_backend(&config)?;
+        let (pty_writer, recorder_handle, child_killer, rx, reader_threads) =
+            Self::spawn_piped_backend(&config)?;
 
         // Create recording session
         let mut recording_session = RecordingSession::new(
@@ -1285,6 +1502,8 @@ impl PassthroughRecorder {
             writer,
             None, // No terminal state tracking
         );
+        #[cfg(windows)]
+        recording_session.set_auxiliary_capture_threads(reader_threads);
         #[cfg(unix)]
         if let Some(process_group) = residual_process_group {
             recording_session.set_residual_process_group(process_group);
@@ -1537,18 +1756,30 @@ impl PassthroughRecorder {
             cmd.env(key, value);
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn `{}` with piped stdio", config.command))?;
+        let mut child = if config.require_confirmed_retirement {
+            PipedChild::Contained(
+                ah_proc_contain::windows::WindowsCommandJob::spawn(cmd).with_context(|| {
+                    format!("Failed to contain `{}` with piped stdio", config.command)
+                })?,
+            )
+        } else {
+            PipedChild::Uncontained(cmd.spawn().with_context(|| {
+                format!("Failed to spawn `{}` with piped stdio", config.command)
+            })?)
+        };
 
         info!(
             pid = child.id(),
             "Command spawned with piped stdio (Windows)"
         );
 
-        let stdout = child.stdout.take().expect("stdout was configured as piped");
-        let stderr = child.stderr.take().expect("stderr was configured as piped");
-        let child_killer = ChildKiller::clone_killer(&child);
+        let stdout = child.stdout().expect("stdout was configured as piped");
+        let stderr = child.stderr().expect("stderr was configured as piped");
+        let child_killer = match &child {
+            PipedChild::Uncontained(child) => ChildKiller::clone_killer(child),
+            PipedChild::Contained(child) => Box::new(CommandJobKiller(child.control.clone()))
+                as Box<dyn ChildKiller + Send + Sync>,
+        };
 
         // No PTY writer on Windows: stdin is `Stdio::null()` (immediate EOF
         // on read), so input injection from followers becomes a no-op —
@@ -1598,26 +1829,77 @@ impl PassthroughRecorder {
             }
         });
 
+        let reader_threads = Arc::new(std::sync::Mutex::new(vec![stdout_handle, stderr_handle]));
+        let readers_for_capture = reader_threads.clone();
+        #[cfg(test)]
+        let capture_failure = config.test_capture_failure_before_retirement;
         let recorder_handle = std::thread::spawn(move || -> Result<()> {
+            #[cfg(test)]
+            assert!(
+                capture_failure != Some(true),
+                "injected capture failure before root retirement"
+            );
+            // In managed mode, observe the root independently of pipe EOF.
+            // A descendant may keep a pipe open after its parent exits. The
+            // retained Job retires all descendants before the readers join.
+            let confirmed_status = if let PipedChild::Contained(contained) = &child {
+                let status = loop {
+                    match contained.wait() {
+                        Ok(status) => break status,
+                        Err(error) => {
+                            warn!(%error, "Owned command root wait remains pending");
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                };
+                loop {
+                    match contained.control.terminate_and_wait(Duration::from_secs(10)) {
+                        Ok(()) => break,
+                        Err(error) => {
+                            warn!(%error, "Owned command Job cleanup remains pending");
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+                Some(status)
+            } else {
+                None
+            };
             // Reader threads exit on EOF when the child closes its stdio.
             // Joining them before `child.wait()` ensures all buffered output
             // has been forwarded to the event channel before the consumer
             // sees `PtyEvent::Exit` — same ordering invariant the Unix path
             // gives us when ConPTY/PTY EOFs precede child exit.
-            if let Err(e) = stdout_handle.join() {
-                error!("stdout reader thread panicked: {:?}", e);
-            }
-            if let Err(e) = stderr_handle.join() {
-                error!("stderr reader thread panicked: {:?}", e);
-            }
-            let status = child.wait().context("child.wait() failed")?;
+            // Join BOTH readers even if the first panics. A successful root
+            // exit alone must not erase capture failure from strict evidence.
+            let capture = crate::pty::join_capture_readers(&readers_for_capture);
+            let status = match confirmed_status {
+                Some(status) => status,
+                None => child.wait().context("child.wait() failed")?,
+            };
             let exit_code = status.code().map(|c| c as u32);
+            #[cfg(test)]
+            assert!(
+                capture_failure != Some(false),
+                "injected capture failure after root retirement"
+            );
             debug!(?exit_code, "piped child exited");
             let _ = tx.send(PtyEvent::Exit { code: exit_code });
+            if confirmed_status.is_some() {
+                capture?;
+            } else if let Err(error) = capture {
+                error!(%error, "piped recording reader failed");
+            }
             Ok(())
         });
 
-        Ok((pty_writer, recorder_handle, child_killer, rx))
+        Ok((
+            pty_writer,
+            recorder_handle,
+            child_killer,
+            rx,
+            reader_threads,
+        ))
     }
 
     /// Create a passthrough recorder from an externally-provided PTY master.
@@ -1881,7 +2163,7 @@ impl PassthroughRecorder {
     pub async fn run(&mut self) -> Result<RecordingResult> {
         let pty_source = self.pty_source.take().context("PTY source already consumed")?;
 
-        let result = match pty_source {
+        let mut result = match pty_source {
             PtySource::Spawned(session) => self.run_spawned(session).await,
             #[cfg(unix)]
             PtySource::External { reader, writer } => self.run_external_pty(reader, writer).await,
@@ -1893,16 +2175,37 @@ impl PassthroughRecorder {
         };
 
         if let Some(socket) = self.session_socket.as_mut() {
-            if self.config.session_socket_grace_period_ms > 0 {
+            if self.config.session_socket_grace_period_ms > 0
+                && (!self.config.require_confirmed_retirement
+                    || self.running.load(Ordering::SeqCst))
+            {
                 let grace_period =
                     Duration::from_millis(self.config.session_socket_grace_period_ms);
                 info!(
                     grace_period_ms = self.config.session_socket_grace_period_ms,
                     "Keeping session socket open for grace period to allow late-joining followers"
                 );
-                tokio::time::sleep(grace_period).await;
+                if self.config.require_confirmed_retirement {
+                    tokio::select! {
+                        _ = tokio::time::sleep(grace_period) => {}
+                        _ = self.shutdown_notify.notified() => {}
+                    }
+                } else {
+                    tokio::time::sleep(grace_period).await;
+                }
             }
-            socket.shutdown();
+            if self.config.require_confirmed_retirement {
+                if let Some(error) = socket.shutdown_and_wait().await {
+                    match &mut result {
+                        Ok(result) => append_recording_error(&mut result.recording_error, error),
+                        Err(_) => {
+                            warn!(%error, "Session socket tasks failed after physical retirement")
+                        }
+                    }
+                }
+            } else {
+                socket.shutdown();
+            }
             info!("Session socket closed");
         }
 
@@ -1926,6 +2229,13 @@ impl PassthroughRecorder {
         let mut stats = RecordingStats::new();
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
+        let mut termination_requested = false;
+        let mut exit_observed = false;
+        // A quiet command supplies no data/EOF to wake cleanup. Retry a failed
+        // retained kill and observe capture-worker failure without requiring
+        // another client request or an unrelated output frame.
+        let mut cleanup_tick = tokio::time::interval(Duration::from_millis(100));
+        cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Session-Sharing M16: externally-injected terminal snapshot-moments
         // (in-VM AgentHarborFS-snapshot correlation). Taken out of `self` so the
         // select loop can borrow it mutably; `None` for the host/leader path.
@@ -1949,24 +2259,40 @@ impl PassthroughRecorder {
         // Main event loop - process PTY events, injected input, and resize events
         loop {
             trace!("Recorder event loop tick");
+            if self.config.require_confirmed_retirement && session.capture_failure_observed() {
+                // A dead coordinator can leave live writers keeping rx open.
+                // Transition to owned physical cleanup; never wait for a
+                // channel EOF that those surviving processes cannot produce.
+                break;
+            }
 
             // Check for shutdown signal
-            if !self.running.load(Ordering::SeqCst) {
+            if !self.running.load(Ordering::SeqCst) && !termination_requested {
                 info!("Received shutdown signal, terminating");
-                if let Err(e) = session.kill_child() {
-                    error!("Failed to kill child process: {}", e);
+                match session.kill_child() {
+                    Ok(()) => termination_requested = true,
+                    Err(e) => error!(
+                        "Failed to kill child process; retained retry pending: {}",
+                        e
+                    ),
                 }
-                break;
+                if !self.config.require_confirmed_retirement {
+                    break;
+                }
             }
 
             let recording_flush_deadline = session.recording_flush_deadline();
             tokio::select! {
+                _ = cleanup_tick.tick(), if self.config.require_confirmed_retirement => {}
                 _ = self.shutdown_notify.notified() => {
-                    info!("Received shutdown notification, terminating");
-                    if let Err(e) = session.kill_child() {
-                        error!("Failed to kill child process: {}", e);
+                    info!("Received shutdown notification");
+                    self.running.store(false, Ordering::SeqCst);
+                    if !self.config.require_confirmed_retirement {
+                        if let Err(e) = session.kill_child() {
+                            error!("Failed to kill child process: {}", e);
+                        }
+                        break;
                     }
-                    break;
                 }
 
                 // Handle injected input from followers
@@ -2094,6 +2420,7 @@ impl PassthroughRecorder {
                 pty_event = session.next_event() => {
                     match pty_event {
                         Some(PtyEvent::Exit { code }) => {
+                            exit_observed = true;
                             info!(?code, "Process exited");
                             exit_status = ExitStatus { code };
                             // Notify followers that command has exited so they can terminate
@@ -2202,9 +2529,51 @@ impl PassthroughRecorder {
 
         // Finalize recording
         info!("Finalizing recording");
-        session.finalize().await.context("Failed to finalize recording")?;
+        let mut recording_error = None;
+        let retirement = if self.config.require_confirmed_retirement {
+            #[cfg(windows)]
+            let descendant_scope = LocalDescendantScope::JobContained;
+            #[cfg(unix)]
+            let descendant_scope = if session.has_residual_tracker() {
+                LocalDescendantScope::TrackedOwnedMembers
+            } else {
+                LocalDescendantScope::TrackerUnavailable
+            };
+            // Retain actual session capabilities across cleanup errors. A
+            // bounded release caller must not detach/drop this owned worker.
+            recording_error = loop {
+                match session.retire_capture().await {
+                    Ok(recording_error) => break recording_error,
+                    Err(error) => {
+                        warn!(%error, "Owned recording physical cleanup remains pending");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            };
+            anyhow::ensure!(
+                exit_observed
+                    || (recording_error.is_some()
+                        && descendant_scope != LocalDescendantScope::TrackerUnavailable),
+                "Owned command capture ended without process-exit evidence"
+            );
+            if let Err(error) = session.finalize().await {
+                append_recording_error(
+                    &mut recording_error,
+                    format!("Failed to finalize retired recording: {error:#}"),
+                );
+            }
+            RecordingRetirement::LocalCommandRetired { descendant_scope }
+        } else {
+            session.finalize().await.context("Failed to finalize recording")?;
+            RecordingRetirement::NotRequested
+        };
 
-        Ok(RecordingResult { exit_status, stats })
+        Ok(RecordingResult {
+            exit_status,
+            stats,
+            retirement,
+            recording_error,
+        })
     }
 
     /// Run the event loop for an external PTY master.
@@ -2330,7 +2699,12 @@ impl PassthroughRecorder {
             }
         }
 
-        Ok(RecordingResult { exit_status, stats })
+        Ok(RecordingResult {
+            exit_status,
+            stats,
+            retirement: RecordingRetirement::NotRequested,
+            recording_error: None,
+        })
     }
 
     /// Run the event loop for a *remote* command-exec source (M3, §4.5).
@@ -2360,6 +2734,7 @@ impl PassthroughRecorder {
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
         let mut shutdown_requested = false;
+        let mut command_exit_observed = false;
         let event_loop_result = loop {
             trace!("Remote recorder event loop tick");
 
@@ -2437,6 +2812,10 @@ impl PassthroughRecorder {
                 pty_event = session.next_event() => {
                     match pty_event {
                         Some(PtyEvent::Exit { code }) => {
+                            // An explicit wire PtyExit — including the
+                            // `u32::MAX` "status unknown" encoding — is
+                            // root-command exit evidence. Transport EOF is not.
+                            command_exit_observed = true;
                             info!(?code, "Remote process exited");
                             exit_status = ExitStatus { code };
                             if let Some(sock) = self.session_socket.as_ref() {
@@ -2445,7 +2824,14 @@ impl PassthroughRecorder {
                             break Ok(());
                         }
                         Some(PtyEvent::Error(err)) => {
-                            break Err(anyhow::anyhow!("Remote PTY error: {err}"));
+                            if !self.config.require_confirmed_retirement {
+                                break Err(anyhow::anyhow!("Remote PTY error: {err}"));
+                            }
+                            // Strict remote owners report the transport failure
+                            // as unconfirmed retirement rather than as a fatal
+                            // recorder error; the legacy path keeps erroring so
+                            // a stream close is never mistaken for a child exit.
+                            error!(error = %err, "Remote PTY error");
                         }
                         Some(pty_event) => {
                             if let PtyEvent::Data(ref data) = pty_event {
@@ -2472,6 +2858,10 @@ impl PassthroughRecorder {
                             }
                         }
                         None => {
+                            if self.config.require_confirmed_retirement {
+                                debug!("Remote PTY event channel closed");
+                                break Ok(());
+                            }
                             break Err(anyhow::anyhow!(
                                 "Remote PTY event channel closed before PtyExit"
                             ));
@@ -2495,13 +2885,28 @@ impl PassthroughRecorder {
         }
 
         info!("Finalizing remote recording");
+        if self.config.require_confirmed_retirement {
+            while let Err(error) = session.retire_capture().await {
+                warn!(%error, "Remote recording capture retirement remains unconfirmed");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
         let finalize_result =
             session.finalize().await.context("Failed to finalize remote recording");
 
         event_loop_result?;
         finalize_result?;
 
-        Ok(RecordingResult { exit_status, stats })
+        Ok(RecordingResult {
+            exit_status,
+            stats,
+            // Remote root exit is not remote tree/assignment retirement, so this
+            // never permits command release regardless of the observed frame.
+            retirement: RecordingRetirement::RemoteUnconfirmed {
+                command_exit_observed,
+            },
+            recording_error: None,
+        })
     }
 
     async fn request_remote_shutdown(
@@ -2726,6 +3131,492 @@ mod tests {
         assert!(
             error.to_string().contains("closed before PtyExit"),
             "unexpected remote shutdown error: {error:#}"
+        );
+    }
+
+    /// Wire/component coverage, NOT an agent/daemon integration test. The
+    /// actual decoder must distinguish an explicit unknown exit from EOF,
+    /// and neither legacy message may acknowledge remote resource retirement.
+    #[tokio::test]
+    async fn test_remote_retirement_distinguishes_exit_unknown_from_eof() {
+        let mut log = TestLog::new("remote-retirement-evidence");
+        for exit_frame in [Some(0), Some(u32::MAX), None] {
+            let (client, mut peer) = tokio::io::duplex(4096);
+            let serve = async move {
+                let request =
+                    SpawnRequest::read_from(&mut peer).await.expect("read real decoder request");
+                assert_eq!(request.program(), "wire-component-only");
+                SpawnAck::ok(42).write_to(&mut peer).await.expect("write protocol ack");
+                TaskManagerMessage::PtyData(b"preserved-output\n".to_vec())
+                    .write_to(&mut peer)
+                    .await
+                    .expect("write data");
+                if let Some(code) = exit_frame {
+                    TaskManagerMessage::PtyExit(code)
+                        .write_to(&mut peer)
+                        .await
+                        .expect("write explicit exit");
+                }
+            };
+            let run = async {
+                let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut recorder = PassthroughRecorder::from_remote_command_exec(
+                    client,
+                    PassthroughRecorderConfig {
+                        command: "wire-component-only".into(),
+                        require_confirmed_retirement: true,
+                        output_buffer: Some(output.clone()),
+                        session_socket_grace_period_ms: 0,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("start real remote recorder decoder");
+                let result = recorder.run().await.expect("join real recorder tasks");
+                (result, output)
+            };
+            let ((), (result, output)) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, run) })
+                    .await
+                    .expect("wire fixture must finish");
+            log.record(format!(
+                "wire={exit_frame:?} evidence={:?} output={:?}",
+                result.retirement,
+                output.lock().unwrap()
+            ));
+            assert_eq!(
+                result.exit_status.code,
+                exit_frame.filter(|code| *code != u32::MAX)
+            );
+            assert_eq!(
+                result.retirement,
+                RecordingRetirement::RemoteUnconfirmed {
+                    command_exit_observed: exit_frame.is_some()
+                }
+            );
+            assert!(!result.retirement.permits_command_release());
+            assert_eq!(&*output.lock().unwrap(), b"preserved-output\n");
+        }
+    }
+
+    #[test]
+    fn test_recording_retirement_does_not_promote_missing_tracker() {
+        let mut log = TestLog::new("qualified-local-retirement");
+        for (scope, accepted) in [
+            (LocalDescendantScope::JobContained, true),
+            (LocalDescendantScope::TrackedOwnedMembers, true),
+            (LocalDescendantScope::TrackerUnavailable, false),
+        ] {
+            let evidence = RecordingRetirement::LocalCommandRetired {
+                descendant_scope: scope,
+            };
+            log.record(format!(
+                "scope={scope:?}, ACP command release={accepted}, supervisor discharge never implied"
+            ));
+            assert_eq!(evidence.permits_command_release(), accepted);
+        }
+        assert!(!RecordingRetirement::NotRequested.permits_command_release());
+    }
+
+    /// Actual strict piped processes/readers/Job, with a fault injected only in
+    /// the capture coordinator. This is component fault coverage, not a vendor
+    /// agent or daemon integration test.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_owned_capture_failure_retires_real_command_without_phantom_worker() {
+        let mut log = TestLog::new("owned-capture-failure");
+        for before_retirement in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let marker = temp.path().join("ready.pid");
+            let script = "import os,sys,threading\nwith open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\nprint('CAPTURE_WORKLOAD_READY',flush=True)\nthreading.Event().wait()";
+            let mut recorder = PassthroughRecorder::start(PassthroughRecorderConfig {
+                command: "python.exe".into(),
+                args: vec![
+                    "-u".into(),
+                    "-c".into(),
+                    script.into(),
+                    marker.to_string_lossy().into_owned(),
+                ],
+                require_confirmed_retirement: true,
+                test_capture_failure_before_retirement: Some(before_retirement),
+                session_socket_grace_period_ms: 0,
+                ..Default::default()
+            })
+            .await
+            .expect("start actual owned command");
+            let _cleanup = OwnedRecorderTestCleanup::new(&recorder);
+            let ready = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&marker) {
+                        if let Ok(pid) = pid.parse::<u32>() {
+                            break pid;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            let was_alive = ready.as_ref().is_ok_and(|pid| {
+                sysinfo::System::new_all().process(sysinfo::Pid::from_u32(*pid)).is_some()
+            });
+            // Before-retirement failure receives NO external stop: the recorder
+            // itself must detect its dead capture worker and retire the child.
+            if !before_retirement || ready.is_err() {
+                recorder.shutdown();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(10), recorder.run()).await;
+            log.record(format!(
+                "before={before_retirement} readiness={ready:?}, alive={was_alive}, result={result:?}"
+            ));
+            // Exact Job/reader retirement is the decisive production proof;
+            // PID observation corroborates that this exercised a real workload.
+            let result = result
+                .expect("capture failure must not create a phantom worker")
+                .expect("physical cleanup should finish");
+            assert!(was_alive);
+            assert!(result.retirement.permits_command_release());
+            assert!(
+                result.recording_error.is_some(),
+                "recording failure must remain visible"
+            );
+            let pid = ready.unwrap();
+            assert!(sysinfo::System::new_all().process(sysinfo::Pid::from_u32(pid)).is_none());
+        }
+    }
+
+    /// Actual recorder-run retirement must close real IPC followers even when
+    /// another task panics, keeping the diagnostic separate from cleanup proof.
+    #[tokio::test]
+    async fn test_session_socket_retirement_drains_followers_after_task_failure() {
+        use tokio::io::AsyncReadExt as _;
+        let mut log = TestLog::new("session-socket-retirement");
+        let temp = tempfile::Builder::new().prefix("ahsf-").tempdir().unwrap();
+        let path = temp.path().join("f.sock");
+        let mut recorder = PassthroughRecorder::start(PassthroughRecorderConfig {
+            session_socket_path: Some(path.clone()),
+            ..owned_test_config()
+        })
+        .await
+        .expect("start actual recorder and IPC acceptor");
+        let _cleanup = OwnedRecorderTestCleanup::new(&recorder);
+        let mut follower = ah_ipc::connect(&path).await.expect("connect actual follower");
+        let socket = recorder.session_socket.as_mut().expect("actual session socket");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while socket.followers.lock().await.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "follower not accepted"
+            );
+            tokio::task::yield_now().await;
+        }
+        socket
+            .followers
+            .lock()
+            .await
+            .spawn(async { panic!("intentional owned follower task failure") });
+        tokio::task::yield_now().await;
+        let mut later_follower = ah_ipc::connect(&path).await.expect("connect later follower");
+        let reaped = tokio::time::timeout(Duration::from_secs(5), async {
+            while socket.follower_errors.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        socket
+            .followers
+            .lock()
+            .await
+            .spawn(async { panic!("intentional final follower task failure") });
+        tokio::task::yield_now().await;
+        recorder.shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(10), recorder.run()).await;
+        let mut remaining = Vec::new();
+        let eof =
+            tokio::time::timeout(Duration::from_secs(5), follower.read_to_end(&mut remaining))
+                .await;
+        let mut later_remaining = Vec::new();
+        let later_eof = tokio::time::timeout(
+            Duration::from_secs(5),
+            later_follower.read_to_end(&mut later_remaining),
+        )
+        .await;
+        log.record(format!(
+            "shutdown={result:?}, reaped={reaped:?}, follower_eof={eof:?}, later_eof={later_eof:?}, bytes={remaining:?}, later_bytes={later_remaining:?}"
+        ));
+        let result = result.expect("retirement deadline").expect("retired command keeps its proof");
+        assert!(result.retirement.permits_command_release());
+        assert!(
+            reaped.is_ok(),
+            "later accept must reap the first failed task"
+        );
+        assert!(
+            result
+                .recording_error
+                .as_deref()
+                .is_some_and(|error| error.contains("intentional owned follower task failure")),
+            "owned task panic must be reported separately"
+        );
+        assert!(
+            result
+                .recording_error
+                .as_deref()
+                .is_some_and(|error| error.contains("intentional final follower task failure"))
+        );
+        eof.expect("follower must close").expect("read actual follower EOF");
+        later_eof.expect("later follower must close").expect("read later follower EOF");
+        let socket = recorder.session_socket.as_ref().unwrap();
+        assert!(socket.handle.is_none());
+        assert!(socket.followers.lock().await.is_empty());
+        assert!(!path.exists());
+    }
+
+    fn owned_test_config() -> PassthroughRecorderConfig {
+        PassthroughRecorderConfig {
+            command: if cfg!(windows) {
+                "python.exe"
+            } else {
+                "python3"
+            }
+            .into(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                "import threading; print('OWNED_READY',flush=True); threading.Event().wait()"
+                    .into(),
+            ],
+            require_confirmed_retirement: true,
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        }
+    }
+
+    /// Observes the real stream's EOF without replacing its bytes or behavior.
+    struct EofWitness {
+        stream: tokio::io::DuplexStream,
+        eof: Arc<Notify>,
+    }
+
+    impl AsyncRead for EofWitness {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let capacity = buf.remaining();
+            let result = std::pin::Pin::new(&mut self.stream).poll_read(cx, buf);
+            if capacity > 0
+                && matches!(result, std::task::Poll::Ready(Ok(())))
+                && buf.filled().len() == before
+            {
+                self.eof.notify_one();
+            }
+            result
+        }
+    }
+
+    impl AsyncWrite for EofWitness {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.stream).poll_write(cx, bytes)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    /// EOF on the follower's input keeps live output streaming. Cancelling and
+    /// joining the whole owner then closes BOTH stream halves, not only input.
+    #[tokio::test]
+    async fn test_session_socket_retirement_preserves_half_closed_follower_output() {
+        use tokio::io::AsyncReadExt as _;
+        let mut log = TestLog::new("follower-half-close-ownership");
+        let (tx, _) = broadcast::channel(16);
+        let (inject_tx, _inject_rx) = mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(SessionHub {
+            tx: tx.clone(),
+            backlog: Arc::new(Mutex::new(SessionBacklog::new(16, 4096))),
+            inject_tx,
+            resize_tx,
+            send_timeout_ms: 1000,
+        });
+        let (server, mut follower) = tokio::io::duplex(4096);
+        let eof_seen = Arc::new(Notify::new());
+        let mut owner = tokio::task::JoinSet::new();
+        owner.spawn(serve_follower(
+            EofWitness {
+                stream: server,
+                eof: eof_seen.clone(),
+            },
+            hub,
+        ));
+        let floor = tokio::time::timeout(
+            Duration::from_secs(5),
+            ServerToFollower::read_from(&mut follower),
+        )
+        .await;
+        follower.shutdown().await.unwrap();
+        let half_close = tokio::time::timeout(Duration::from_secs(5), eof_seen.notified()).await;
+        // Current-thread runtime: the EOF-observing poll has returned before
+        // this task resumes, so this output cannot race ahead of input EOF.
+        let payload = b"LIVE_AFTER_INPUT_EOF".to_vec();
+        let published =
+            tx.send(ServerToFollower::PtyData(payload.clone()).to_length_prefixed_bytes());
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            ServerToFollower::read_from(&mut follower),
+        )
+        .await;
+        owner.abort_all();
+        let joined = owner.join_next().await;
+        let mut remaining = Vec::new();
+        let eof =
+            tokio::time::timeout(Duration::from_secs(5), follower.read_to_end(&mut remaining))
+                .await;
+        log.record(format!(
+            "floor={floor:?} half_close={half_close:?} published={published:?} output={output:?} joined={joined:?} eof={eof:?}"
+        ));
+        assert!(matches!(
+            floor,
+            Ok(Ok(ServerToFollower::BacklogFloor { .. }))
+        ));
+        assert!(half_close.is_ok());
+        assert!(published.is_ok());
+        assert_eq!(output.unwrap().unwrap(), ServerToFollower::PtyData(payload));
+        assert!(matches!(joined, Some(Err(error)) if error.is_cancelled()));
+        eof.expect("all stream halves must retire").expect("actual EOF");
+        assert!(remaining.is_empty());
+    }
+
+    /// Retain cleanup before readiness parsing, awaits, or assertions. No PID
+    /// lookup/signalling is permitted in fixture teardown.
+    struct OwnedRecorderTestCleanup(Box<dyn portable_pty::ChildKiller + Send + Sync>);
+
+    impl OwnedRecorderTestCleanup {
+        fn new(recorder: &PassthroughRecorder) -> Self {
+            match recorder.pty_source.as_ref() {
+                Some(PtySource::Spawned(session)) => {
+                    Self(session.test_child_killer().expect("actual owned killer"))
+                }
+                _ => panic!("fixture must be a real spawned command"),
+            }
+        }
+    }
+
+    impl Drop for OwnedRecorderTestCleanup {
+        fn drop(&mut self) {
+            if let Err(error) = self.0.kill() {
+                // The repo bans `eprintln!`; this is the same diagnostic through
+                // the locked stderr handle the local convention requires.
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Owned recorder fixture cleanup failed: {error}"
+                );
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailOnceKiller {
+        actual: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl portable_pty::ChildKiller for FailOnceKiller {
+        fn kill(&mut self) -> std::io::Result<()> {
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(std::io::Error::other(
+                    "injected transient owned-kill failure",
+                ))
+            } else {
+                self.actual.kill()
+            }
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(Self {
+                actual: self.actual.clone_killer(),
+                attempts: self.attempts.clone(),
+            })
+        }
+    }
+
+    /// One shutdown request must retry a transient kill failure using the same
+    /// real command capability; a second client request cannot supply the retry.
+    #[tokio::test]
+    async fn test_owned_retirement_retries_kill_without_second_shutdown() {
+        let mut log = TestLog::new("owned-kill-retry");
+        let mut recorder = PassthroughRecorder::start(owned_test_config()).await.unwrap();
+        let _cleanup = OwnedRecorderTestCleanup::new(&recorder);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if let Some(PtySource::Spawned(session)) = recorder.pty_source.as_mut() {
+            session.test_wrap_child_killer(|actual| {
+                Box::new(FailOnceKiller {
+                    actual,
+                    attempts: attempts.clone(),
+                })
+            });
+        }
+        recorder.shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(10), recorder.run()).await;
+        let attempts = attempts.load(Ordering::SeqCst);
+        log.record(format!("attempts={attempts} result={result:?}"));
+        assert!(
+            result
+                .expect("retry must be autonomous")
+                .expect("owned cleanup")
+                .retirement
+                .permits_command_release()
+        );
+        assert_eq!(
+            attempts, 2,
+            "one injected failure and one actual successful kill"
+        );
+    }
+
+    /// An actual AHR ownership/finalization error remains visible after process
+    /// cleanup, without erasing the already-established command-retirement proof.
+    #[tokio::test]
+    async fn test_owned_retirement_preserves_proof_after_writer_finalization_failure() {
+        let mut log = TestLog::new("owned-finalization-error");
+        let temp = tempfile::tempdir().unwrap();
+        let mut recorder = PassthroughRecorder::start(PassthroughRecorderConfig {
+            out_file: Some(temp.path().join("command.ahr")),
+            ..owned_test_config()
+        })
+        .await
+        .unwrap();
+        let _cleanup = OwnedRecorderTestCleanup::new(&recorder);
+        let writer = match recorder.pty_source.as_ref() {
+            Some(PtySource::Spawned(session)) => {
+                session.test_writer_reference().expect("actual AHR writer")
+            }
+            _ => panic!("fixture must use owned recording"),
+        };
+        recorder.shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(10), recorder.run()).await;
+        drop(writer); // Release the test's deliberate extra writer owner before assertions.
+        log.record(format!("result={result:?}"));
+        let result = result.expect("finalization must terminate").expect("physical cleanup proof");
+        assert!(result.retirement.permits_command_release());
+        assert!(
+            result
+                .recording_error
+                .as_deref()
+                .is_some_and(|error| error.contains("Writer still has references"))
         );
     }
 
