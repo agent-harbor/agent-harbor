@@ -783,7 +783,9 @@ async fn user_actor_credentials(
     body: String,
 ) -> impl IntoResponse {
     capture_origin(&state, &headers);
-    tracing::info!(%body, "user_actor_credentials");
+    // This request is credential-bearing. Keep enough metadata to diagnose
+    // malformed/oversized requests without copying tokens into persistent logs.
+    log_user_actor_credentials_request(body.len());
     Json(json!({
         "userId": "auth-bypass-user",
         "wsToken": "poc-ws-token",
@@ -791,6 +793,10 @@ async fn user_actor_credentials(
         "threadId": state.thread_id.as_str(),
         "threadVersion": 1
     }))
+}
+
+fn log_user_actor_credentials_request(body_bytes: usize) {
+    tracing::info!(body_bytes, "user_actor_credentials");
 }
 
 /// GET /actors/metadata?namespace=default
@@ -1659,6 +1665,70 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct SharedLog(Arc<Mutex<Vec<u8>>>);
+
+    struct SharedLogGuard(SharedLog);
+
+    impl std::io::Write for SharedLogGuard {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.0.lock().expect("log mutex poisoned").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLog {
+        type Writer = SharedLogGuard;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedLogGuard(self.clone())
+        }
+    }
+
+    #[test]
+    fn credential_request_log_redacts_request_body() {
+        let secret = "amp-secret-access-token-do-not-log";
+        let body = format!(r#"{{"accessToken":"{secret}"}}"#);
+        let captured = SharedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            log_user_actor_credentials_request(body.len());
+        });
+
+        let rendered = String::from_utf8(captured.0.lock().expect("log mutex poisoned").clone())
+            .expect("tracing output is UTF-8");
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/amp-poc-backend");
+        std::fs::create_dir_all(&log_dir).expect("create credential-redaction test log directory");
+        let log_path = log_dir.join(format!(
+            "credential-request-redaction-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create credential-redaction log");
+        log.write_all(rendered.as_bytes()).expect("write credential-redaction log");
+
+        assert!(
+            rendered.contains(&format!("body_bytes={}", body.len())),
+            "safe request-size metadata should remain available; log={}",
+            log_path.display()
+        );
+        assert!(
+            !rendered.contains(secret) && !rendered.contains("accessToken"),
+            "credential-bearing request body leaked into tracing output; log={}",
+            log_path.display()
+        );
+    }
 
     fn tool(path: &str) -> AmpScenarioTool {
         AmpScenarioTool {
