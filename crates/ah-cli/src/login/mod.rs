@@ -96,6 +96,131 @@ pub struct LoginArgs {
     pub json: bool,
 }
 
+/// What a successful sign-in produced.
+#[derive(Debug, Clone)]
+pub struct SignInOutcome {
+    pub session_path: std::path::PathBuf,
+    /// True when an existing session's refresh token was exchanged rather than
+    /// the human being sent through a fresh grant.
+    pub refreshed: bool,
+    /// The daemon's reconcile summary, when one was reachable.
+    pub fleet_summary: Option<String>,
+    /// Things worth telling the user that are not failures, such as a browser
+    /// flow that did not complete and fell back to the device grant.
+    pub notes: Vec<String>,
+}
+
+/// Sign in to `server`, persist the session, and let the daemon join the fleet.
+///
+/// This is `ah login`'s core with its stdout factored out. The onboarding
+/// wizard drives the same function so the two cannot drift: a TUI that
+/// reimplemented the token exchange would be a second opinion about refresh
+/// semantics, about where the session file lives, and about whether signing in
+/// is what makes a machine join the fleet.
+///
+/// `reporter` receives the device-grant prompt, so a caller that owns the
+/// screen can render the verification URL and user code itself instead of
+/// having them printed over its UI.
+pub async fn sign_in<R: device_flow::DeviceFlowReporter>(
+    server: &str,
+    device_name: String,
+    credentials_dir: &std::path::Path,
+    use_browser: bool,
+    reporter: &R,
+) -> Result<SignInOutcome> {
+    let mut notes = Vec::new();
+    let session_path = SessionStore::path_in(credentials_dir);
+    let mut store = SessionStore::load(&session_path)?;
+
+    // Idempotent re-login: an existing session's refresh token is exchanged for
+    // a fresh pair rather than re-prompting the human. Any refresh failure
+    // (revoked or expired) falls back to a full grant.
+    let now = chrono::Utc::now().timestamp();
+    let (access_token, refresh_token, expires_at, refreshed) =
+        match store.get(server).map(|e| e.refresh_token.clone()) {
+            Some(existing_refresh) => match device_flow::refresh_tokens(server, &existing_refresh)
+                .await
+            {
+                // The refresh endpoint returns no TTL; the prior expiry is not
+                // carried forward, which simply disables the early-refresh skew.
+                Ok(pair) => (pair.access_token, pair.refresh_token, None, true),
+                Err(_) => {
+                    let tokens = acquire_tokens(server, use_browser, reporter, &mut notes).await?;
+                    let expires = tokens.expires_in.map(|ttl| now + ttl);
+                    (tokens.access_token, tokens.refresh_token, expires, false)
+                }
+            },
+            None => {
+                let tokens = acquire_tokens(server, use_browser, reporter, &mut notes).await?;
+                let expires = tokens.expires_in.map(|ttl| now + ttl);
+                (tokens.access_token, tokens.refresh_token, expires, false)
+            }
+        };
+
+    store.upsert(SessionEntry {
+        server: server.to_owned(),
+        access_token,
+        refresh_token,
+        access_token_expires_at: expires_at,
+        device_name: Some(device_name),
+    });
+    store.save(&session_path)?;
+
+    // Fleet Connect M2: poke the per-user daemon so this machine joins the
+    // fleet now rather than at the next daemon start. Signing in is precisely
+    // the moment the user asked to be reachable. Best-effort by construction —
+    // an unreachable fleet does not un-sign-in the user.
+    let fleet_summary =
+        crate::fleet::poke_daemon_reconcile_best_effort(crate::fleet::DaemonSpawn::IfAbsent).await;
+
+    write_unlock_marker(credentials_dir)?;
+
+    Ok(SignInOutcome {
+        session_path,
+        refreshed,
+        fleet_summary,
+        notes,
+    })
+}
+
+/// Obtain a fresh token pair, preferring the local-browser PKCE flow and
+/// falling back to the device grant on any failure, so a flaky browser or
+/// loopback never blocks signing in.
+async fn acquire_tokens<R: device_flow::DeviceFlowReporter>(
+    server: &str,
+    use_browser: bool,
+    reporter: &R,
+    notes: &mut Vec<String>,
+) -> Result<device_flow::DeviceTokenResponse> {
+    if use_browser {
+        notes.push("Opening your browser to sign in...".to_owned());
+        match browser_flow::run_browser_flow(server, &browser_flow::SystemBrowserOpener).await {
+            Ok(tokens) => {
+                return Ok(device_flow::DeviceTokenResponse {
+                    access_token: tokens.access_token,
+                    refresh_token: tokens.refresh_token,
+                    token_type: tokens.token_type,
+                    expires_in: tokens.expires_in,
+                });
+            }
+            Err(err) => notes.push(format!(
+                "Browser sign-in did not complete ({err}); falling back to device flow."
+            )),
+        }
+    }
+    device_flow::run_device_flow(server, Some(device_name_hint()), reporter, |d: Duration| {
+        tokio::time::sleep(d)
+    })
+    .await
+    .context("device authorization flow failed")
+}
+
+/// The device name sent with a device-grant request when the caller did not
+/// pin one. Display metadata only; no fleet identity derives from it.
+fn device_name_hint() -> String {
+    ah_device_id::resolve_device_name(None)
+}
+
 impl LoginArgs {
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
         let server = resolve_server(self.server.as_deref(), config)?;
@@ -125,76 +250,27 @@ impl LoginArgs {
             );
         }
 
-        let session_path = SessionStore::path_in(&credentials_dir);
-        let mut store = SessionStore::load(&session_path)?;
-
-        // Idempotent re-login (design §"`ah login` is idempotent: re-running on
-        // an already-enrolled device refreshes the platform token"). If we
-        // already hold a session for this server, exchange its refresh token for
-        // a fresh pair instead of re-prompting the human through the full device
-        // grant. On any refresh failure (revoked/expired refresh token) we fall
-        // back to a fresh device-flow login.
-        let now = chrono::Utc::now().timestamp();
-        let (access_token, refresh_token, expires_at, refreshed) =
-            match store.get(&server).map(|e| e.refresh_token.clone()) {
-                Some(existing_refresh) => {
-                    match device_flow::refresh_tokens(&server, &existing_refresh).await {
-                        Ok(pair) => {
-                            // The refresh endpoint does not return a TTL; carry
-                            // the prior expiry forward only as a hint (None is
-                            // acceptable and simply disables the early-refresh
-                            // skew on the next run).
-                            (pair.access_token, pair.refresh_token, None, true)
-                        }
-                        Err(_) => {
-                            let tokens = self.acquire_tokens(&server, use_browser).await?;
-                            (
-                                tokens.access_token,
-                                tokens.refresh_token,
-                                tokens.expires_in.map(|ttl| now + ttl),
-                                false,
-                            )
-                        }
-                    }
-                }
-                None => {
-                    let tokens = self.acquire_tokens(&server, use_browser).await?;
-                    (
-                        tokens.access_token,
-                        tokens.refresh_token,
-                        tokens.expires_in.map(|ttl| now + ttl),
-                        false,
-                    )
-                }
-            };
-
-        // Persist (idempotent: replace any existing entry for this server).
-        let entry = SessionEntry {
-            server: server.clone(),
-            access_token,
-            refresh_token,
-            access_token_expires_at: expires_at,
-            device_name: Some(device_name),
-        };
-        store.upsert(entry);
-        store.save(&session_path)?;
-
-        // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet
-        // enrollment_ step 2: poke the per-user daemon so this machine joins
-        // the fleet now rather than at the next daemon start, spawning one if
-        // none is running — logging in is precisely the moment the user asked
-        // to be reachable. Best-effort by construction: a fleet that cannot be
-        // reached does not un-sign-in the user (§2.4.2).
-        let fleet_summary =
-            crate::fleet::poke_daemon_reconcile_best_effort(crate::fleet::DaemonSpawn::IfAbsent)
-                .await;
-
-        // Mark the vault (if one exists locally) as "unlocked since login" so
-        // `ah logout` has an observable lock action to undo. M2 has no
-        // persistent unlock-key keystore (that is M5); this marker is the
-        // forward-compatible stand-in the design's lock step (drop the cached
-        // unlock key "from any session keystore entry") will replace.
-        write_unlock_marker(&credentials_dir)?;
+        // One implementation, shared with the onboarding wizard: see [`sign_in`].
+        let reporter = device_flow::StdoutReporter { quiet: self.json };
+        let outcome = sign_in(
+            &server,
+            device_name,
+            &credentials_dir,
+            use_browser,
+            &reporter,
+        )
+        .await?;
+        let SignInOutcome {
+            session_path,
+            refreshed,
+            fleet_summary,
+            notes,
+        } = outcome;
+        if !self.json {
+            for note in &notes {
+                print_line(note);
+            }
+        }
 
         let synced = !self.no_sync;
         // M2 ships authentication only; enrollment + sync are M3/M4. Even
@@ -227,59 +303,6 @@ impl LoginArgs {
             }
         }
         Ok(())
-    }
-
-    /// Obtain a fresh token pair, choosing the local-browser PKCE flow when
-    /// `use_browser` is set and falling back to the device flow on any failure
-    /// (so a flaky browser/loopback never blocks login). The browser result is
-    /// normalised into the same [`device_flow::DeviceTokenResponse`] carrier so
-    /// callers handle one type.
-    async fn acquire_tokens(
-        &self,
-        server: &str,
-        use_browser: bool,
-    ) -> Result<device_flow::DeviceTokenResponse> {
-        if use_browser {
-            if !self.json {
-                print_line("Opening your browser to sign in...");
-            }
-            match browser_flow::run_browser_flow(server, &browser_flow::SystemBrowserOpener).await {
-                Ok(tokens) => {
-                    return Ok(device_flow::DeviceTokenResponse {
-                        access_token: tokens.access_token,
-                        refresh_token: tokens.refresh_token,
-                        token_type: tokens.token_type,
-                        expires_in: tokens.expires_in,
-                    });
-                }
-                Err(err) => {
-                    if !self.json {
-                        print_line(&format!(
-                            "Browser sign-in did not complete ({err}); falling back to device flow."
-                        ));
-                    }
-                    // Fall through to the device grant below.
-                }
-            }
-        }
-        self.acquire_via_device_flow(server).await
-    }
-
-    /// Drive the RFC 8628 device-authorization grant to obtain a fresh token
-    /// pair, honouring the verbosity (`--json`) by silencing the human prompt.
-    async fn acquire_via_device_flow(
-        &self,
-        server: &str,
-    ) -> Result<device_flow::DeviceTokenResponse> {
-        let reporter = device_flow::StdoutReporter { quiet: self.json };
-        device_flow::run_device_flow(
-            server,
-            Some(self.resolved_device_name()),
-            &reporter,
-            |d: Duration| tokio::time::sleep(d),
-        )
-        .await
-        .context("device authorization flow failed")
     }
 
     /// The human-facing device name for this login: `--device-name` when
