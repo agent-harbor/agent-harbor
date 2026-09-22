@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1's full `just test-rust` now runs end to end under the dev env on this workstation -- 21065/21202 workspace tests pass plus the platform leg's 909, with every red a live-agent / WinFsp-sandbox / non-Windows-platform / contract-snapshot test that CI itself runs `continue-on-error` on Windows. What unblocked it was a provider-compile crash fix (io-mon shim `-d:useMalloc`, shipped and flake-pinned) plus reclaiming disk; neither was a CI-runner requirement after all. The remaining infrastructure work: a worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs; sharing one realized Rust distribution between rustc, cargo, clippy and rustfmt reclaims ~2.9 GB of store (M8). The npm provisioning channel that this note once listed as remaining is DONE: all ten coding agents now carry both an interface and a vendor realization (the catalog's `inventory/upstream.toml`), with gemini-cli/qwen-code realized from their npm bundles and claude-code-acp/amp with committed dependency closures. What remains for the agents is the from-source tier (`packages/source/<agent>/`, not yet started) — compute-bound builds atop the mechanisms now in place (cargo git-vendoring/de-inheriting/path-dep for codex/goose, the bun runtime for opencode).
+  :next_steps: M1's full `just test-rust` now runs end to end under the dev env on this workstation -- 21065/21202 workspace tests pass plus the platform leg's 909, with every red a live-agent / WinFsp-sandbox / non-Windows-platform / contract-snapshot test that CI itself runs `continue-on-error` on Windows. What unblocked it was a provider-compile crash fix (io-mon shim `-d:useMalloc`, shipped and flake-pinned) plus reclaiming disk; neither was a CI-runner requirement after all. The remaining infrastructure work: a worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. Store dedup of the shared Rust distribution across rustc/cargo/clippy/rustfmt is now DELIVERED: the materialize-time sibling clone handled the sequential case, and the concurrent-realize race it cannot catch is closed by the post-hoc `repro store optimise` pass (landed in reprobuild), measured reclaiming 2.17 GiB across the four Rust prefixes on the live store (M8). The npm provisioning channel that this note once listed as remaining is DONE: all ten coding agents now carry both an interface and a vendor realization (the catalog's `inventory/upstream.toml`), with gemini-cli/qwen-code realized from their npm bundles and claude-code-acp/amp with committed dependency closures. The from-source tier (`packages/source/<agent>/`) is now STARTED: a `from-source-npm` convention (fetch -> offline `file:` mirror of the committed npm build closure -> `npm ci --offline` -> upstream bundle -> node launcher), its `node_package` constructor and the first recipe (`gemini-cli` from source, 1356-archive closure manifest) are landed and compile into the provider; the rust agents (codex/goose) reuse the existing from-source-cargo convention atop the Rust 1.94 toolchain floor (bumped this session). What remains there is compute-bound: authoring each recipe's committed vendor manifest and running the heavy builds.
   :last_updated: 2026-09-21
   :current_milestone: M8
   :executive_summary: M0, M2, M3, M4 and M9 are complete; M1, M5, M6, M7 and M8 are partially complete with every residue named. All four test legs pass on Windows with env.ps1 absent, `prek run --all-files` is green across 27 hooks, and the Electron MSI target builds under the activated environment. The pinned CLI tool tier is realized from source end to end: all eight tools were fetched from a pinned digest, had their closures materialised from a committed manifest, compiled with no network access, and then run. All 35 packages are in the shared cache, and a generated coverage report now says, for every package and platform, whether a gap is upstream's or ours.
@@ -1491,6 +1491,42 @@
           (codex/goose) is the =from-source-cargo= convention that already
           exists plus the hundreds-of-crates build and, for codex, the
           rustc-1.94 floor.
+
+          That from-source-NPM convention is now LANDED (reprobuild +
+          reprobuild-packages, this session), the npm analog of
+          =from-source-cargo= end to end:
+          - =libs/repro_project_dsl/.../npm_vendor.nim= emits the vendor
+            action — curl each closure archive to a verified cache, copy into
+            =tarballs/=, then sed-rewrite the fetched lockfile's =resolved=
+            URLs to =file:tarballs/<name>.tgz= and drop =integrity=, the
+            offline =file:= mirror =npm ci --offline= installs from. (This is
+            the working offline path: =npm cache add= is broken in npm 11,
+            which reads a local tarball path as a git spec.)
+          - =libs/repro_standard_provider/.../conventions/from_source_npm.nim=
+            recognises an npm source recipe (no in-tree =package.json= build
+            driver, a committed build-closure manifest, =node= in
+            =nativeBuildDeps=, no competing cargo/cmake/meson driver) and emits
+            fetch -> vendor -> synthesis sentinel; registered before the
+            in-tree jsts convention so it wins for a source recipe.
+          - =libs/repro_dsl_stdlib/.../constructors/node_package.nim= is the
+            =build:=-block pipeline: depend on the convention's vendor by id +
+            stamp, =npm ci --offline= + =npm run <bundle>=, then install the
+            bundle under =usr/lib/<name>/= with a bash + =.cmd= launcher pair
+            at =usr/bin/<name>= that execs =node= on it (a JS bundle only runs
+            under node, so the installed entry is a launcher, not a copied
+            binary).
+          - =reprobuild-packages/packages/source/gemini-cli/repro.nim= is the
+            first recipe, with its 1356-archive =npm-build-closure.manifest=
+            committed beside it (the same closure =installClosure= validated).
+
+          All four compile, and the provider binary builds with the convention
+          registered (=nim c -d:reproProviderMode= exit 0). What remains for
+          gemini is the heavy integration RUN — 1356 fetches + the monorepo
+          bundle — which needs the rebuilt engine installed and is
+          compute/engine-bound, not a further mechanism. =codex= reuses the
+          existing =from-source-cargo= convention on the Rust 1.94 floor and
+          needs only its committed =cargo-vendor.manifest= authored plus the
+          crates build; no new mechanism.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
@@ -2156,6 +2192,31 @@
           removes. What it would still fix is what the cache STORES: four
           entries exist server-side for one tree, and =repro store= reports
           four. That is the remaining reason to want it.
+
+          **The race the clone-first ordering cannot catch, and its
+          complement.** Shape 1 only fires when a sibling prefix ALREADY
+          exists — it hardlinks against one. When the four tools realize
+          CONCURRENTLY (nothing serializes same-=lockIdentity= realizations),
+          each starts before any sibling is on disk, so all four race to a
+          fresh unpack and land as four full copies; the clone never gets a
+          sibling to clone. Observed exactly this session: the Rust
+          =1.92 -> 1.94= bump forced a re-realize and left =cargo=, =rustc=,
+          =clippy= and =rustfmt= each holding a fresh =2e65904a...= 1.94 tree
+          (mtimes seconds apart), 1.9 GB per tool counting both versions —
+          Shape 1 did not dedup them. Closed from the other side by a
+          post-hoc pass, =repro store optimise= (=feat(store): add `repro
+          store optimise` hardlink dedup pass=, landed in reprobuild): it
+          groups every file under =<store>/prefixes= by size then SHA-256 and
+          hardlinks byte-identical duplicates onto one inode via a temp-name +
+          atomic rename, whatever realize path produced them, safe because a
+          published prefix is immutable. Run on the live tool-store it
+          reclaimed **2.17 GiB** across the four Rust prefixes (524 files
+          linked; the rest were already inode-shared), =rustc --version= still
+          reports =1.94.0=, and a second run links zero. This is the
+          nix-store-=--optimise= complement to the materialize-time clone;
+          the two together cover both the sequential (clone) and concurrent
+          (optimise) cases. Unit coverage is
+          =reprobuild/libs/repro_local_store/tests/t_store_optimise_dedup.nim=.
 
     - [ ] The clean-machine rehearsal. It needs the same thing M2's
           =e2e_cargo_built_tool_tier_from_source= needs — a worker whose
