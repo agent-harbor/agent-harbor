@@ -37,6 +37,7 @@
 //! ```
 
 pub mod config;
+pub mod connection;
 pub mod detection;
 pub mod types;
 
