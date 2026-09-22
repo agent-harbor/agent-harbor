@@ -81,6 +81,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::remote_view_registry::{self, SessionSurfaceEntry};
+use super::rustdesk_host_claim;
 
 /// The remote-view provider selected on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -306,14 +307,45 @@ pub(crate) fn start_surface(
         remote_view_registry::teardown(session_id)?;
     }
 
-    if let Some(other) = live_rustdesk_surface_elsewhere(session_id, &config.provider) {
-        bail!(
+    // The machine-wide claim comes *first*, and before anything is spawned.
+    //
+    // The check below used to be the whole guard, and a check is not a claim:
+    // the registry entry that would make a second caller refuse is not written
+    // until the host has been spawned and has survived its settle window,
+    // hundreds of milliseconds later. Two `ah` processes that both looked in
+    // that window both passed it, both spawned, and upstream's destructive
+    // path — the second host closing the first — ran anyway. Claiming the
+    // machine atomically before the spawn is what makes that unreachable
+    // rather than merely unlikely. See
+    // [`rustdesk_host_claim`](super::rustdesk_host_claim).
+    //
+    // Only RustDesk claims: `wayvnc` has no singleton IPC socket, and two
+    // wayvnc surfaces share nothing.
+    let claim = match config.provider {
+        RemoteViewProvider::Rustdesk => Some(rustdesk_host_claim::acquire(session_id)?),
+        _ => None,
+    };
+
+    // Still asked, because the claim only covers surfaces this code path
+    // started: an entry written by an older build, or one restored by hand,
+    // holds no claim but may hold a live host.
+    match rustdesk_conflict_elsewhere(session_id, &config.provider) {
+        Some(RustdeskConflict::LiveSurface(other)) => bail!(
             "desktop session {other} already has a live RustDesk remote view, and upstream \
              RustDesk allows only one host per machine: its IPC socket path is process-wide. \
              Measured on Linux at RustDesk 1.4.6 — a second host does not merely fail, it sends \
              the running one a close message and *both* exit, so starting this one would destroy \
              session {other}'s remote view too. Stop that session's remote view first."
-        );
+        ),
+        Some(RustdeskConflict::UnreadableEntry { session_id, path }) => bail!(
+            "the remote-view surface entry for desktop session {session_id} at {} cannot be \
+             read, so there is no way to tell whether that session's RustDesk host is live. \
+             Refusing to start a second RustDesk host: upstream allows only one per machine, and \
+             a second one closes the first rather than merely failing. Stop that session's \
+             remote view, or remove that file once no `rustdesk --server` is running.",
+            path.display()
+        ),
+        None => {}
     }
 
     let mut provider = build_provider(config.provider.clone());
@@ -341,6 +373,13 @@ pub(crate) fn start_surface(
         dialable_id,
     };
     remote_view_registry::register(&entry)?;
+
+    // The entry is on disk, so the registry — not this process — now vouches
+    // for the claim. Everything before this point releases it on any early
+    // return, through `ClaimGuard::drop`.
+    if let Some(claim) = claim {
+        claim.keep();
+    }
 
     // The provider handle is dropped here, and that is deliberately harmless:
     // `std::process::Child`'s `Drop` neither kills nor waits, so the detached
@@ -429,6 +468,18 @@ pub(crate) fn status_payload(
 /// resolves, so "the registry has no such id" means the session is over. A
 /// registry that cannot be read is never treated as an orphan — on doubt,
 /// nothing is killed.
+///
+/// This sweep therefore reads the surface registry through
+/// [`remote_view_registry::list`], which **skips** entries it cannot parse.
+/// That is the safe direction *here*, and only here: this function terminates
+/// processes, so an entry whose contents are unintelligible must not be acted
+/// on. The start guard needs the opposite answer from the same directory and
+/// gets it from [`remote_view_registry::scan`] — see
+/// [`rustdesk_conflict_elsewhere`].
+///
+/// Releasing the machine-wide RustDesk claim is not a separate step: reaping
+/// goes through [`remote_view_registry::teardown`], which releases a claim
+/// naming the session it is tearing down.
 pub(crate) fn reap_orphaned_surfaces() -> Result<usize> {
     let registry = Registry::open(EntityKind::Desktop)
         .context("failed to open the desktop session registry")?;
@@ -447,29 +498,69 @@ pub(crate) fn reap_orphaned_surfaces() -> Result<usize> {
     Ok(reaped)
 }
 
-/// The session id of a *different* session holding a live RustDesk surface, if
-/// the surface about to start is a RustDesk one and such a session exists.
+/// A reason another session's registry entry forbids starting a RustDesk host
+/// here.
+enum RustdeskConflict {
+    /// That session's RustDesk host is demonstrably alive.
+    LiveSurface(String),
+    /// That session's entry cannot be read, so its host cannot be probed.
+    UnreadableEntry {
+        session_id: String,
+        path: std::path::PathBuf,
+    },
+}
+
+/// Whether some *other* session's registry entry forbids starting a RustDesk
+/// host, when the surface about to start is a RustDesk one.
 ///
 /// Upstream RustDesk's IPC socket is process-wide, and a second host does not
 /// just fail — it closes the first (measured; see
 /// [`rustdesk_provider`](super::rustdesk_provider), finding 6). Only RustDesk
 /// surfaces are considered on both sides: `wayvnc` has no such singleton, and
 /// a RustDesk host and a wayvnc host share nothing.
-fn live_rustdesk_surface_elsewhere(
+///
+/// # Why this one fails *closed*
+///
+/// [`remote_view_registry::list`] drops entries it cannot parse, and for
+/// [`reap_orphaned_surfaces`] that is the safe direction: the reaper kills
+/// processes, so an entry it cannot understand must not be acted on. Here the
+/// safe direction is the opposite one. An unparseable entry may belong to a
+/// live RustDesk session, and skipping it would let this start proceed and
+/// destroy that session's remote view — the exact outcome the guard exists to
+/// prevent. Refusing instead costs an error message and names the file to fix.
+/// The two callers therefore read the registry through two different
+/// functions, [`remote_view_registry::scan`] and [`remote_view_registry::list`].
+///
+/// An unreadable entry for *this* session is not a conflict: the session id is
+/// legible in the file name whatever the contents are, and a session cannot
+/// block itself.
+///
+/// An unreadable entry could in principle be a `wayvnc` surface, which shares
+/// nothing with RustDesk and would not need to block anything. That cannot be
+/// told apart from a RustDesk one without parsing the file, and guessing in
+/// the permissive direction is what this function exists not to do.
+fn rustdesk_conflict_elsewhere(
     session_id: &str,
     provider: &RemoteViewProvider,
-) -> Option<String> {
+) -> Option<RustdeskConflict> {
     if *provider != RemoteViewProvider::Rustdesk {
         return None;
     }
-    remote_view_registry::list()
+    let scan = remote_view_registry::scan();
+    if let Some(entry) = scan.entries.iter().find(|entry| {
+        entry.session_id != session_id
+            && entry.provider == RemoteViewProvider::Rustdesk
+            && entry.is_live()
+    }) {
+        return Some(RustdeskConflict::LiveSurface(entry.session_id.clone()));
+    }
+    scan.unreadable
         .into_iter()
-        .find(|entry| {
-            entry.session_id != session_id
-                && entry.provider == RemoteViewProvider::Rustdesk
-                && entry.is_live()
+        .find(|entry| entry.session_id != session_id)
+        .map(|entry| RustdeskConflict::UnreadableEntry {
+            session_id: entry.session_id,
+            path: entry.path,
         })
-        .map(|entry| entry.session_id)
 }
 
 /// The operations this layer needs from a remote-view provider: the
@@ -694,6 +785,282 @@ mod tests {
 
         assert!(stop_surface("rd-first").unwrap());
         assert_eq!(child_state(pid_first), ChildState::Exited);
+    }
+
+    /// Two *genuinely concurrent* starts must leave exactly one RustDesk host
+    /// on the machine, and the one that is refused must not have disturbed the
+    /// one that won.
+    ///
+    /// This is the property
+    /// [`a_second_rustdesk_surface_is_refused_while_another_sessions_host_is_live`]
+    /// does **not** establish. That test starts the two surfaces in sequence,
+    /// so the first one's registry entry is already on disk when the second
+    /// one looks — and a check against an entry that is already there is the
+    /// easy case. The case that mattered in production is the other one: the
+    /// entry is not written until the host has been spawned and has survived
+    /// its settle window, hundreds of milliseconds after the check, so two
+    /// `ah` processes that both looked inside that window both passed, both
+    /// spawned, and upstream's destructive path ran anyway.
+    ///
+    /// The overlap is not left to luck in two ways. A [`Barrier`] releases
+    /// both attempts at the same instant, and the test then *asserts* that the
+    /// refused attempt began before the successful one had returned — i.e.
+    /// before its surface entry existed — so a run in which the two happened
+    /// not to overlap fails loudly instead of passing vacuously. That window
+    /// is real and wide: the winner spends
+    /// [`STARTUP_SETTLE`](super::super::rustdesk_provider) inside
+    /// `start_surface` while the loser is refused in microseconds.
+    ///
+    /// Repeated, because one race proves nothing about a race.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn concurrent_starts_leave_exactly_one_rustdesk_host() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, write_fake_host,
+        };
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        let _guard = RegistryDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        let config_for = |session: &str| RemoteViewConfig {
+            provider: RemoteViewProvider::Rustdesk,
+            server_endpoint: "relay.example.com:21116".to_string(),
+            host_id: host_id_for_session(session),
+            access_token: None,
+            web_client_url: None,
+        };
+
+        /// Enough rounds that a mechanism which merely narrows the window
+        /// cannot get through all of them; the test binary is also run
+        /// repeatedly in CI for the same reason.
+        const ROUNDS: usize = 8;
+
+        for round in 0..ROUNDS {
+            let sessions = [format!("race-{round}-a"), format!("race-{round}-b")];
+            let barrier = Barrier::new(sessions.len());
+
+            let attempts: Vec<(String, Instant, Instant, Result<SessionSurfaceEntry>)> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = sessions
+                        .iter()
+                        .map(|session| {
+                            let barrier = &barrier;
+                            let config_for = &config_for;
+                            scope.spawn(move || {
+                                barrier.wait();
+                                let entered = Instant::now();
+                                let result = start_surface(session, &config_for(session));
+                                (session.clone(), entered, Instant::now(), result)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().expect("attempt")).collect()
+                });
+
+            let (winners, losers): (Vec<_>, Vec<_>) =
+                attempts.iter().partition(|(_, _, _, result)| result.is_ok());
+            assert_eq!(
+                winners.len(),
+                1,
+                "round {round}: {} of {} concurrent RustDesk starts succeeded; exactly one \
+                 host may exist per machine, because upstream's second host closes the first",
+                winners.len(),
+                attempts.len()
+            );
+
+            let (winner, _, winner_finished, winner_result) = winners[0];
+            let (loser, loser_entered, _, loser_result) = losers[0];
+            assert!(
+                loser_entered < winner_finished,
+                "round {round}: the refused attempt only began after the successful one had \
+                 already registered its surface, so this round raced nothing"
+            );
+
+            let error = loser_result.as_ref().expect_err("the refused attempt");
+            assert!(
+                error.to_string().contains(winner.as_str()),
+                "round {round}: the refusal must name the session holding the machine: {error}"
+            );
+
+            let winner_pid = *winner_result
+                .as_ref()
+                .expect("the winning entry")
+                .pids
+                .first()
+                .expect("the winner's host PID");
+            assert_eq!(
+                child_state(winner_pid),
+                ChildState::Running,
+                "round {round}: the refused start killed the winner's host — the very outcome \
+                 the machine-wide claim exists to prevent"
+            );
+            assert_eq!(
+                surface_state(winner).unwrap().unwrap().pids,
+                vec![winner_pid],
+                "round {round}: the winner's surface entry did not survive the refusal"
+            );
+            assert!(
+                surface_state(loser).unwrap().is_none(),
+                "round {round}: the refused start left a surface entry behind"
+            );
+
+            assert!(stop_surface(winner).unwrap());
+            assert_eq!(child_state(winner_pid), ChildState::Exited);
+        }
+    }
+
+    /// The machine-wide claim must survive the `ah` process that made it — a
+    /// CLI that exits seconds later while the detached host runs on — and must
+    /// **not** survive its host. Both halves in one test, because getting
+    /// either one alone is easy and useless: a claim that dies with `ah`
+    /// guards nothing, and a claim that never dies wedges the machine for
+    /// good the first time a host crashes.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry)]
+    fn the_claim_outlives_its_ah_process_but_not_its_host() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, child_exited, write_fake_host,
+        };
+        use super::super::rustdesk_host_claim::tests::{A_DEAD_STARTER, plant_claim};
+
+        let _guard = RegistryDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        let config_for = |session: &str| RemoteViewConfig {
+            provider: RemoteViewProvider::Rustdesk,
+            server_endpoint: "relay.example.com:21116".to_string(),
+            host_id: host_id_for_session(session),
+            access_token: None,
+            web_client_url: None,
+        };
+
+        let holder = start_surface("d-holder", &config_for("d-holder")).unwrap();
+        let holder_pid = *holder.pids.first().expect("the holder's host PID");
+
+        // Stand in for the `ah` process that made the claim having exited:
+        // rewrite the claim with a starter that no longer runs, leaving the
+        // live surface entry as the only thing vouching for it.
+        plant_claim("d-holder", std::process::id(), A_DEAD_STARTER);
+
+        let refused = start_surface("d-next", &config_for("d-next"))
+            .expect_err("the claim must outlive the process that made it");
+        assert!(
+            refused.to_string().contains("d-holder"),
+            "the refusal must name the holder: {refused}"
+        );
+        assert_eq!(
+            child_state(holder_pid),
+            ChildState::Running,
+            "the refused start killed the holder's host"
+        );
+        // And the incumbent must still *hold* the machine afterwards. A rule
+        // that trusted only the claim's maker would have let this refused
+        // attempt take the claim from `d-holder` and then release it on its
+        // way out, leaving a live host that owns nothing — so the next caller
+        // would be gated by the entry check alone, which is the check this
+        // whole mechanism exists to stop relying on.
+        assert_eq!(
+            super::super::rustdesk_host_claim::holder().as_deref(),
+            Some("d-holder"),
+            "the refused start took the machine claim away from the live session"
+        );
+
+        // Now the host dies without any teardown running — a crash, or the
+        // machine's `rustdesk` being killed from outside. The entry is left
+        // behind, stale, and the claim's maker is still gone. Nothing will
+        // ever run a teardown for `d-holder`, so if the claim were not
+        // reclaimable the machine would be wedged permanently.
+        remote_view_registry::terminate_pids(&[holder_pid]);
+        assert!(child_exited(holder_pid), "leaked host {holder_pid}");
+
+        let recovered = start_surface("d-after-crash", &config_for("d-after-crash"))
+            .expect("a claim whose host is gone must not wedge the machine");
+        let recovered_pid = *recovered.pids.first().expect("the new host's PID");
+        assert_eq!(child_state(recovered_pid), ChildState::Running);
+        assert_eq!(
+            surface_state("d-after-crash").unwrap().unwrap().pids,
+            vec![recovered_pid]
+        );
+
+        assert!(stop_surface("d-after-crash").unwrap());
+        assert_eq!(child_state(recovered_pid), ChildState::Exited);
+        // The holder's stale entry is the crash's other leftover.
+        assert!(stop_surface("d-holder").unwrap());
+    }
+
+    /// An entry that cannot be parsed must **block a start** and must **never
+    /// be acted on by the reaper**. The two are opposite answers to the same
+    /// doubt, and both are correct: refusing to start costs an error message,
+    /// while reaping an entry nobody can read means signalling PIDs read out
+    /// of a file whose contents are not trustworthy.
+    ///
+    /// Before this, `list()` dropped unparseable entries for both callers, so
+    /// a corrupted entry belonging to a live RustDesk session did not block a
+    /// start — and starting is what closes the incumbent's host.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn a_corrupt_entry_blocks_a_start_but_is_never_reaped() {
+        use super::super::remote_view_registry::tests::{
+            RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, write_fake_host,
+        };
+
+        let surfaces = RegistryDirGuard::new();
+        let _sessions = SessionsDirGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _bin = RustdeskBinGuard::new(&write_fake_host(dir.path()));
+
+        let config_for = |session: &str| RemoteViewConfig {
+            provider: RemoteViewProvider::Rustdesk,
+            server_endpoint: "relay.example.com:21116".to_string(),
+            host_id: host_id_for_session(session),
+            access_token: None,
+            web_client_url: None,
+        };
+
+        // Exactly what a half-written or tampered entry looks like: the
+        // session id is still legible in the file name, the contents are not.
+        let corrupt = surfaces.path().join("remote-view-d-corrupt.json");
+        std::fs::write(&corrupt, "{\"sessionId\": \"d-corrupt\", \"pids\": [").unwrap();
+
+        let refused = start_surface("d-mine", &config_for("d-mine"))
+            .expect_err("an unreadable entry must not be assumed harmless");
+        assert!(
+            refused.to_string().contains("d-corrupt"),
+            "the refusal must name the entry that cannot be read: {refused}"
+        );
+        assert!(
+            surface_state("d-mine").unwrap().is_none(),
+            "a refused start left a surface entry behind"
+        );
+
+        // The reaper reads the same directory and must reach the opposite
+        // conclusion: it kills, so it acts only on what it understands.
+        assert_eq!(
+            reap_orphaned_surfaces().expect("sweep"),
+            0,
+            "the reaper acted on an entry it could not read"
+        );
+        assert!(
+            corrupt.exists(),
+            "the reaper removed an entry it could not read"
+        );
+
+        // The refused start released the machine-wide claim on its way out, so
+        // once the unreadable entry is gone a start succeeds — the refusal is
+        // a refusal, not a wedge.
+        std::fs::remove_file(&corrupt).unwrap();
+        let mine = start_surface("d-mine", &config_for("d-mine"))
+            .expect("the refused start held on to the machine");
+        let mine_pid = *mine.pids.first().expect("host PID");
+        assert!(stop_surface("d-mine").unwrap());
+        assert_eq!(child_state(mine_pid), ChildState::Exited);
     }
 
     /// A started RustDesk surface records the id a viewer must dial, asked of

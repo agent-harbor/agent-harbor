@@ -1537,6 +1537,46 @@
       status: passing
       file: crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs
 
+    - test_name: session_remote_view::tests::concurrent_starts_leave_exactly_one_rustdesk_host
+      description: The racing test, and the reason the guard above is not enough on its own. =a_second_rustdesk_surface_is_refused_...= starts its two surfaces in sequence, so the incumbent's registry entry is already on disk when the second start looks — the easy case. The case that mattered in production is the other one: the entry is not written until the host has survived its settle window, hundreds of milliseconds after the check, so two =ah= processes that both looked inside that window both passed and both spawned. This test releases two =start_surface= calls from a =Barrier=, repeats the race eight times, and requires exactly one success and one refusal per round, with the refusal naming the winner, the winner's host still running and its entry intact, and no entry for the loser. The overlap is asserted, not assumed: each attempt records when it entered and when it returned, and the round fails unless the refused attempt *began before the successful one returned* — i.e. inside the window in which no entry existed — so a round that happened not to race fails loudly instead of passing vacuously. Demonstrated red under a mutation reverting the atomic claim to the bare check (two successes per round) and green when restored.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs
+
+    - test_name: session_remote_view::tests::the_claim_outlives_its_ah_process_but_not_its_host
+      description: The machine-wide claim's lifetime, both halves in one test because either half alone is easy and useless. It must outlive the =ah= process that made it — that process is a CLI which exits seconds later while the detached host runs on — so the test rewrites a live surface's claim with a starter that no longer runs and requires a second start to still be refused by name, with the incumbent's host untouched *and the incumbent still holding the machine afterwards*. That last assertion is what makes the first half bite: it is the invariant a maker-only rule breaks, by letting the refused attempt take the claim and then release it on its way out, leaving a live host that owns nothing. It must *not* outlive its host — otherwise the first crash wedges the machine for good — so the test then kills the incumbent's host without running any teardown, leaving a stale entry and a dead starter, and requires the next start to succeed. Demonstrated red in both directions: with =claim_is_live= reduced to its maker's liveness it fails on "the refused start took the machine claim away from the live session", and with =claim_is_live= hardwired to =true= it fails on "a claim whose host is gone must not wedge the machine" (as does =a_claim_from_a_killed_starter_is_reclaimed=).
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs
+
+    - test_name: session_remote_view::tests::a_corrupt_entry_blocks_a_start_but_is_never_reaped
+      description: The same doubt, two opposite and both-correct answers. A surface entry that cannot be parsed must block a RustDesk start — it may belong to a live session, and starting is what closes that session's host — and must never be acted on by =reap_orphaned_surfaces=, which signals PIDs and so must act only on entries it understands. The test plants an entry whose session id is legible in the file name and whose contents are truncated, requires the start to be refused *naming that session*, requires the sweep to reap nothing and remove nothing, and then — with the file gone — requires a start to succeed, which is what proves the refused attempt released the machine-wide claim on its way out rather than wedging it. Demonstrated red under a mutation restoring the shared =list()= for the guard (the start then succeeded), and green when restored.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/session_remote_view.rs
+
+    - test_name: rustdesk_host_claim::tests::the_claim_is_exclusive_and_names_its_holder
+      description: Unit test, below the surface lifecycle. At most one session holds the machine's RustDesk slot at a time; the refusal names the holder rather than saying only that something is in the way; and releasing it hands the machine to the next caller, so the claim is a gate and not a one-way latch.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/rustdesk_host_claim.rs
+
+    - test_name: rustdesk_host_claim::tests::releasing_a_session_that_does_not_hold_the_claim_is_a_no_op
+      description: Unit test. The claim's analogue of "a stop signals only its own PIDs": a teardown scoped to one session must not release another session's hold on the machine. Asserted by observable effect — the holder is unchanged and a third party's =acquire= is still refused — not by inspecting the file.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/rustdesk_host_claim.rs
+
+    - test_name: rustdesk_host_claim::tests::a_claim_from_a_killed_starter_is_reclaimed
+      description: Unit test. A starter =SIGKILL=ed before it registered anything leaves a claim with no surface entry behind it and no live process named on it. That must be reclaimed by the next start rather than refused forever — a stale claim that wedged the feature permanently would be a worse bug than the race it closes.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/rustdesk_host_claim.rs
+
+    - test_name: rustdesk_host_claim::tests::an_in_flight_claim_from_a_running_starter_holds
+      description: Unit test, and the other half of the staleness rule: the same shape — a claim with no surface entry behind it — must *hold* while the =ah= process named on it is still running, matched on =(pid, start_time)=. That is exactly the in-flight window a racing second caller lands in, and a rule that could not tell it from a killed starter would hand the machine to both.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/rustdesk_host_claim.rs
+
+    - test_name: rustdesk_host_claim::tests::an_unreadable_claim_is_refused_rather_than_stolen
+      description: Unit test. A claim that cannot be parsed may name a session whose host is live, so it is refused, not stolen — the same fail-closed direction the start guard takes for an unreadable surface entry. The test also asserts the remedy the error message names actually works, so failing closed here is recoverable by hand rather than terminal.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/rustdesk_host_claim.rs
+
     - test_name: session_remote_view::tests::a_started_surface_records_the_id_a_viewer_dials
       description: Unit test. The gap the provider docs used to record as unanswerable: the surface was registered with no address on it, which is a remote view nobody can reach. A started RustDesk surface must now carry the id =rustdesk --get-id= reports for *that session's* config root, on the returned entry, on the persisted entry a later =status= from another process reads, and in the =dialableId= field of the status payload the CLI and MCP surfaces both print. The value is printed by the injected fake host, exactly as the measured RustDesk 1.4.6 does, so nothing is synthesised by the test. Demonstrated red under a mutation changing the probe's argv from =--get-id= to =--id= (the id then comes back absent), and green when restored.
       status: passing
@@ -3854,12 +3894,94 @@
     anyway. The two-session scoping test keeps its subject and its assertions
     verbatim; only the way session B's entry is created changed, from a second
     =start_surface= call --- a shape the CLI must no longer produce --- to a
-    direct registration backed by its own spawned child. (2) A root =rustdesk
-    --service= on the same box overwrites the seeded config, because
-    =sync_and_watch_config_dir= (upstream server.rs line 724, applying at lines
-    745-755) pulls =Config=/=Config2= from the root service over the =_service=
-    IPC and applies them. That one is still settled-from-source and unmeasured:
-    the guest ran no such service.
+    direct registration backed by its own spawned child.
+
+    *That guard left two residuals, and both are closed here.* Its own review
+    named them; both were confirmed before being fixed.
+
+    /R1: the guard was a check, and a check is not a claim./ The check and the
+    subsequent start were not atomic, and the registry took no lock at all ---
+    no =flock=, no =O_EXCL=, nothing. The entry that would make a second caller
+    refuse is not written until the host has been spawned and has survived its
+    settle window, hundreds of milliseconds later, so two concurrent =ah=
+    processes could both look inside that window, both pass, and both spawn ---
+    reproducing exactly the destructive case the guard was added for. The
+    window was narrowed, not closed.
+
+    What closes it models the resource that is actually contended. It is not
+    the per-session registry: it is *the machine*, because upstream's IPC
+    socket path is the fixed =/tmp/RustDesk/ipc= (hbb_common config.rs lines
+    724, 743, 746) that no session key reaches. =rustdesk_host_claim.rs=
+    therefore keeps one machine-wide claim file naming the owning session, next
+    to the surface entries --- the claim's scope must be exactly the registry's
+    scope, because the registry is what answers the claim's liveness question.
+    It is published by writing a temporary file and =link(2)=-ing it into
+    place, which fails with =EEXIST= if the claim exists and never follows a
+    symlink, so the claim is atomic in *content* as well as in existence: a
+    process killed mid-start cannot leave a truncated claim behind, which
+    matters because an unparseable claim is refused rather than reclaimed. A
+    short =flock(2)= serialises the read-decide-replace that stale-claim
+    recovery needs; being descriptor-scoped, the kernel drops it even when its
+    holder is =SIGKILL=ed, and it never spans a spawn. =start_surface= takes
+    the claim *before* anything is launched, and only for
+    =RemoteViewProvider::Rustdesk= --- =wayvnc= has no singleton IPC socket and
+    is deliberately not gated.
+
+    /The claim's lifetime rules, which are the part worth writing down./
+    Ownership stays in the surface registry; the claim is the atomic gate, not
+    a second source of truth. A claim is live when its session has a live
+    surface entry (the steady state --- the detached host outlives everyone),
+    or when that entry exists but cannot be parsed (nothing can be proven, so
+    refuse), or when its session has *no* entry at all and the =ah= process
+    named on the claim is still running, matched on =(pid, start_time)= so a
+    recycled PID cannot impersonate it. That last clause is exactly the
+    in-flight window between the claim and the registration and nothing else,
+    which is what keeps a long-lived =ah= --- the MCP server --- from wedging
+    the machine by holding a claim for a host that has since crashed. Every
+    other shape is stale and is reclaimed in place: a starter killed before it
+    registered anything leaves no entry and no process, and a crashed host
+    leaves an entry whose PIDs are dead. Release is not a list of call sites:
+    it happens in =remote_view_registry::teardown=, the single funnel the
+    explicit =stop= verb, =session kill=, the lifecycle host's exit, the Linux
+    =Drop= and =reap_orphaned_surfaces= already pass through, and only for a
+    claim naming the session being torn down. In-flight failures are covered by
+    an RAII guard whose =Drop= releases unless the surface entry was
+    registered, so every =?= between the claim and the registration hands the
+    machine back.
+
+    /One shape no claim rule can close, and this does not claim to close it./
+    An =ah= that is =SIGKILL=ed *after* it has spawned the host but *before* it
+    registers the surface leaves a claim whose session has no entry and whose
+    maker is gone --- which every rule above cannot tell apart from a starter
+    killed before it spawned anything --- while the live, =setsid=-detached
+    host it did start is still on the machine. The claim is therefore
+    reclaimed, the next start spawns a second host, and upstream's destructive
+    path runs. =reap_orphaned_surfaces= cannot see that orphan either, because
+    the entry that would have named its PIDs was never written. Nothing here
+    asserts otherwise: no test claims this case, and it is recorded rather than
+    papered over. Closing it needs evidence of the spawn that outlives the
+    starter without depending on it --- the claim carrying the host's PIDs from
+    before the settle window rather than only after it, or probing upstream's
+    =/tmp/RustDesk/ipc= for a live peer --- and neither is done here.
+
+    /R2: the guard failed open on an entry it could not parse./
+    =remote_view_registry::list()= skips entries that do not deserialize. For
+    =reap_orphaned_surfaces= that is the *safe* direction --- the reaper
+    terminates processes, so an entry it cannot understand must not be acted on
+    --- but for the start guard it is the *unsafe* one: a corrupted entry
+    belonging to another live RustDesk session would not have blocked a start,
+    and starting is what closes the incumbent's host. The two callers now read
+    the same directory through two functions, =scan()= (fails closed) and
+    =list()= (fails open), with the asymmetry stated at both definitions rather
+    than left to be inferred. The session id is recovered from the *file name*,
+    which stays legible however mangled the contents are, so an unreadable
+    entry can be named in the refusal and a session cannot block itself.
+
+    (2) A root =rustdesk --service= on the same box overwrites the seeded
+    config, because =sync_and_watch_config_dir= (upstream server.rs line 724,
+    applying at lines 745-755) pulls =Config=/=Config2= from the root service
+    over the =_service= IPC and applies them. That one is still
+    settled-from-source and unmeasured: the guest ran no such service.
 
     *The id a viewer dials: recorded here as needing a live host, and that was
     wrong too.* This entry used to say the provider never learns it, because

@@ -38,6 +38,7 @@ pub mod ocr;
 pub mod pointer;
 pub mod provider;
 pub mod remote_view_registry;
+pub mod rustdesk_host_claim;
 pub mod rustdesk_provider;
 pub mod script_runner;
 pub mod session;

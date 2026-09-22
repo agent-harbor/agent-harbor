@@ -35,6 +35,13 @@
 //! `session_id` is validated as a single path segment, so a caller-supplied id
 //! can never escape the registry directory.
 //!
+//! One other file shares that directory and is not an entry: the machine-wide
+//! RustDesk host claim (see [`rustdesk_host_claim`](super::rustdesk_host_claim))
+//! and its reclaim lock. They live here because the claim's scope must be
+//! exactly this registry's scope — the claim's liveness rule is answered from
+//! these entries. Nothing in this module treats them as entries: the scan
+//! matches on the `remote-view-…json` name shape.
+//!
 //! The entry type lives here rather than in `ah-domain-types` on purpose: the
 //! provider-neutral remote-view vocabulary
 //! (`RemoteViewConfig`/`RemoteViewStatus`/`RemoteViewProvider`) is already
@@ -137,23 +144,117 @@ pub(crate) fn load(session_id: &str) -> Result<Option<SessionSurfaceEntry>> {
     Ok(read_entry_file(&entry_path(session_id)?))
 }
 
-/// Every currently-registered surface entry, one per session.
-pub(crate) fn list() -> Vec<SessionSurfaceEntry> {
+/// A registry file that is shaped like an entry but could not be read as one —
+/// truncated, corrupted, or replaced by something this module refuses to read
+/// through, such as a symlink.
+///
+/// The `session_id` comes from the *file name*, which stays legible however
+/// mangled the contents are. That matters: it is what lets a caller tell "an
+/// entry I cannot parse that belongs to somebody else" from "an entry I cannot
+/// parse that is my own".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnreadableEntry {
+    pub session_id: String,
+    pub path: PathBuf,
+}
+
+/// Everything the registry directory holds: the entries that parsed, and the
+/// ones that did not.
+///
+/// The split is deliberately forced on callers rather than swallowed here,
+/// because the two consumers need *opposite* answers for an unreadable entry —
+/// see [`list`] and [`scan`]'s users.
+#[derive(Debug, Default)]
+pub(crate) struct RegistryScan {
+    pub entries: Vec<SessionSurfaceEntry>,
+    pub unreadable: Vec<UnreadableEntry>,
+}
+
+/// Every registry file, parsed or not.
+///
+/// Callers that must **fail closed** on doubt use this: refusing to start a
+/// second RustDesk host because of an entry that might belong to a live
+/// session costs nothing but an error message, while ignoring it can destroy
+/// that session's remote view.
+pub(crate) fn scan() -> RegistryScan {
     let Ok(read) = std::fs::read_dir(registry_dir()) else {
-        return Vec::new();
+        return RegistryScan::default();
     };
-    let mut entries = Vec::new();
+    let mut scan = RegistryScan::default();
     for item in read.flatten() {
         let name = item.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with(ENTRY_PREFIX) || !name.ends_with(ENTRY_SUFFIX) {
+        let Some(session_id) = session_id_from_entry_file_name(&name) else {
             continue;
-        }
-        if let Some(entry) = read_entry_file(&item.path()) {
-            entries.push(entry);
+        };
+        match read_entry_file(&item.path()) {
+            Some(entry) => scan.entries.push(entry),
+            None => scan.unreadable.push(UnreadableEntry {
+                session_id,
+                path: item.path(),
+            }),
         }
     }
-    entries
+    scan
+}
+
+/// Every currently-registered surface entry, one per session, **skipping** any
+/// file that could not be parsed.
+///
+/// Callers that must **fail open** on doubt use this. The reaper is the one:
+/// it terminates processes, so an entry it cannot understand must not be acted
+/// on — on doubt, kill nothing. That is the opposite of the start guard's
+/// correct behaviour, and both are right for their own purpose, which is why
+/// the two live behind two different functions instead of one with a flag.
+pub(crate) fn list() -> Vec<SessionSurfaceEntry> {
+    scan().entries
+}
+
+/// The session id encoded in a registry file name, or `None` when the file is
+/// not a registry entry at all (the claim file and its lock share the
+/// directory).
+fn session_id_from_entry_file_name(name: &str) -> Option<String> {
+    let rest = name.strip_prefix(ENTRY_PREFIX)?;
+    let session_id = rest.strip_suffix(ENTRY_SUFFIX)?;
+    if session_id.is_empty() {
+        return None;
+    }
+    Some(session_id.to_string())
+}
+
+/// What the registry can say about one session's surface.
+///
+/// Four states rather than a boolean because the fourth — "there is a file
+/// here and it cannot be read" — is the one a fail-closed caller must not
+/// collapse into "no surface".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceLiveness {
+    /// No entry for this session.
+    Absent,
+    /// An entry exists but could not be parsed, so its hosts cannot be
+    /// probed — the state in which nothing can be proven either way.
+    Unreadable,
+    /// An entry exists and none of its host PIDs is alive.
+    Dead,
+    /// An entry exists and at least one host PID is alive.
+    Live,
+}
+
+/// Probe one session's surface. See [`SurfaceLiveness`].
+pub(crate) fn surface_liveness(session_id: &str) -> SurfaceLiveness {
+    let Ok(path) = entry_path(session_id) else {
+        return SurfaceLiveness::Absent;
+    };
+    match read_entry_file(&path) {
+        Some(entry) if entry.is_live() => SurfaceLiveness::Live,
+        Some(_) => SurfaceLiveness::Dead,
+        // `read_entry_file` returns `None` both for "not there" and for
+        // "there but unreadable"; only the second is a doubt.
+        None => match std::fs::symlink_metadata(&path) {
+            Ok(_) => SurfaceLiveness::Unreadable,
+            Err(_) => SurfaceLiveness::Absent,
+        },
+    }
 }
 
 /// Tear down one session's surface: terminate exactly that session's host PIDs
@@ -162,6 +263,15 @@ pub(crate) fn list() -> Vec<SessionSurfaceEntry> {
 ///
 /// The scoping is the point: the PIDs signalled come from the named session's
 /// own entry, so a teardown can never reach a sibling session's host.
+///
+/// This is also where the machine-wide RustDesk claim is released. Every path
+/// that ends a session's surface — the `stop` verb, `session kill`, the
+/// lifecycle host's exit, the Linux `Drop`, the orphan sweep — already funnels
+/// through here, so releasing the claim at this one point is what makes "the
+/// claim never outlives the surface" a property of the code rather than of a
+/// list of call sites someone has to keep complete. Only a claim naming *this*
+/// session is released; see
+/// [`rustdesk_host_claim`](super::rustdesk_host_claim).
 pub(crate) fn teardown(session_id: &str) -> Result<bool> {
     let path = entry_path(session_id)?;
     let existed = match read_entry_file(&path) {
@@ -171,9 +281,18 @@ pub(crate) fn teardown(session_id: &str) -> Result<bool> {
         }
         None => path.exists(),
     };
+    // Released after the hosts are signalled and the entry is gone, so the
+    // machine is only handed on once this session has genuinely let go of it.
+    let release_claim = || super::rustdesk_host_claim::release_if_owned(session_id);
     match std::fs::remove_file(&path) {
-        Ok(()) => Ok(existed),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(existed),
+        Ok(()) => {
+            release_claim();
+            Ok(existed)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            release_claim();
+            Ok(existed)
+        }
         Err(err) => Err(err).with_context(|| {
             format!(
                 "failed to remove the remote-view surface entry {}",
@@ -187,7 +306,7 @@ pub(crate) fn teardown(session_id: &str) -> Result<bool> {
 // Internals
 // ---------------------------------------------------------------------------
 
-fn ensure_registry_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_registry_dir(dir: &Path) -> Result<()> {
     if let Ok(metadata) = std::fs::symlink_metadata(dir) {
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             anyhow::bail!(
