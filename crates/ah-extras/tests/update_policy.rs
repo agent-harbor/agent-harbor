@@ -35,13 +35,12 @@ fn subject(part_type: PartType, id: &str) -> CapabilitySubject {
     CapabilitySubject::new("corrections", part_type, id, "publisher", "ab".repeat(32)).unwrap()
 }
 
-fn part(
+fn envelope_of(
     part_type: PartType,
     id: &str,
     paths: &[&str],
     required: bool,
-    content: &str,
-) -> PartRevision {
+) -> CapabilityEnvelope {
     let requests = paths.iter().map(|path| CapabilityRequest {
         name: CapabilityName::ProjectRead,
         scope: CapabilityScope::ProjectSubtree {
@@ -50,8 +49,18 @@ fn part(
         required,
         reason: "explanation".into(),
     });
+    CapabilityEnvelope::new(subject(part_type, id), requests).unwrap()
+}
+
+fn part(
+    part_type: PartType,
+    id: &str,
+    paths: &[&str],
+    required: bool,
+    content: &str,
+) -> PartRevision {
     PartRevision::new(
-        CapabilityEnvelope::new(subject(part_type, id), requests).unwrap(),
+        envelope_of(part_type, id, paths, required),
         &content.repeat(64),
     )
     .unwrap()
@@ -422,7 +431,10 @@ fn update_complete_snapshot_rejects_malformed_and_duplicate_identities() {
         );
         for invalid in ["", "short", &"x".repeat(64)] {
             assert_eq!(
-                PartRevision::new(pilot.requests().clone(), invalid),
+                PartRevision::new(
+                    envelope_of(PartType::ActiveProxy, "pilot", &["src"], true),
+                    invalid
+                ),
                 Err(UpdateInputError::Digest)
             );
         }

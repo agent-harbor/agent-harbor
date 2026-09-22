@@ -48,10 +48,25 @@ impl PartKey {
     }
 }
 
-/// Verified-input part description, including bytes and normalized requests.
+/// Verified-input part description: the typed subject plus canonical digests of
+/// the part's signed capability requests and of its bytes.
+///
+/// # Why the requests are held as a digest
+///
+/// This type is what an *installed* Extra is reconstructed from, and the
+/// installed record lives in the machine owner's own `extras` fragment. Copying
+/// the publisher's full request envelope there would write the publisher's
+/// **optional** requests — including ones the owner deliberately withheld — into
+/// the owner's approval document, where a later reader could mistake a request
+/// for a grant. A digest avoids that while losing nothing the comparator needs:
+/// [`envelope_digest`] is taken over the envelope's canonical serialization,
+/// which round-trips an envelope exactly, so two envelopes share a digest if and
+/// only if they are equal under [`CapabilityEnvelope`]'s own semantics
+/// (order, duplication and reason already normalized away, requiredness kept).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartRevision {
-    requests: CapabilityEnvelope,
+    subject: CapabilitySubject,
+    requests_digest: String,
     content_digest: String,
 }
 
@@ -62,14 +77,58 @@ impl PartRevision {
         content_digest: &str,
     ) -> Result<Self, UpdateInputError> {
         Ok(Self {
-            requests,
+            subject: requests.subject().clone(),
+            requests_digest: envelope_digest(&requests)?,
             content_digest: digest(content_digest)?,
         })
     }
-    /// Canonical requests for this exact typed part and publisher.
-    pub fn requests(&self) -> &CapabilityEnvelope {
-        &self.requests
+
+    /// Rebuild a part from an installed record's persisted digests.
+    ///
+    /// The caller must have read `subject`, `requests_digest` and
+    /// `content_digest` out of the same durable record; this constructor
+    /// validates their shape and nothing else. It is not a claim that the bytes
+    /// those digests describe are still on disk.
+    pub fn from_persisted(
+        subject: CapabilitySubject,
+        requests_digest: &str,
+        content_digest: &str,
+    ) -> Result<Self, UpdateInputError> {
+        Ok(Self {
+            subject,
+            requests_digest: digest(requests_digest)?,
+            content_digest: digest(content_digest)?,
+        })
     }
+
+    /// Typed identity this part belongs to, including publisher account and key.
+    pub fn subject(&self) -> &CapabilitySubject {
+        &self.subject
+    }
+
+    /// Canonical digest of this part's signed request envelope.
+    pub fn requests_digest(&self) -> &str {
+        &self.requests_digest
+    }
+
+    /// Canonical digest of this part's declaration and bytes.
+    pub fn content_digest(&self) -> &str {
+        &self.content_digest
+    }
+}
+
+/// Canonical digest of a request envelope, used wherever an envelope must be
+/// compared or persisted without retaining the requests themselves.
+///
+/// Domain-separated so the value can never be confused with a payload, artifact
+/// or revision hash computed elsewhere in this crate.
+pub fn envelope_digest(envelope: &CapabilityEnvelope) -> Result<String, UpdateInputError> {
+    let canonical = serde_json::to_vec(envelope).map_err(|_| UpdateInputError::Canonicalization)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ah.extra.capability-envelope.v1");
+    hasher.update(&(canonical.len() as u64).to_le_bytes());
+    hasher.update(&canonical);
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// A complete immutable Extra candidate, not a mix of independently chosen parts.
@@ -106,7 +165,7 @@ impl ExtraRevision {
         }
         let mut indexed = BTreeMap::new();
         for part in parts {
-            let subject = part.requests.subject();
+            let subject = &part.subject;
             if subject.extra() != identity.extra()
                 || subject.publisher() != identity.publisher()
                 || subject.publisher_key() != identity.publisher_key()
@@ -126,6 +185,31 @@ impl ExtraRevision {
             payload_digest: digest(payload_digest)?,
             parts: indexed,
         })
+    }
+
+    /// The reserved `payload` / `package` subject this snapshot is rooted at.
+    pub fn identity(&self) -> &CapabilitySubject {
+        &self.identity
+    }
+
+    /// Declared release version.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Verified content hash of the whole signed artifact.
+    pub fn artifact_digest(&self) -> &str {
+        &self.artifact_digest
+    }
+
+    /// Digest of every byte and every metadata field no part owns.
+    pub fn payload_digest(&self) -> &str {
+        &self.payload_digest
+    }
+
+    /// Every capability-bearing part, in typed registry order.
+    pub fn parts(&self) -> &BTreeMap<PartKey, PartRevision> {
+        &self.parts
     }
 }
 
@@ -311,8 +395,10 @@ pub fn evaluate_update(
         } else {
             policies.package_default
         };
-        let same_capabilities =
-            matches!((before, after), (Some(a), Some(b)) if a.requests == b.requests);
+        let same_capabilities = matches!(
+            (before, after),
+            (Some(a), Some(b)) if a.requests_digest == b.requests_digest
+        );
         decision.subjects.push(subject_decision(Some(key), policy, same_capabilities));
     }
     if installed.payload_digest != candidate.payload_digest {
@@ -365,6 +451,11 @@ pub enum UpdateInputError {
     /// Two different entries claim the same typed part identity.
     #[error("duplicate update part identity")]
     DuplicatePart,
+    /// A capability envelope could not be canonically serialized, so no
+    /// comparable digest exists for it. Refused rather than substituting an
+    /// arbitrary value that would compare equal to some other envelope.
+    #[error("capability envelope could not be canonically serialized")]
+    Canonicalization,
 }
 
 fn digest(value: &str) -> Result<String, UpdateInputError> {
