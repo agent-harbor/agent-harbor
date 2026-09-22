@@ -118,7 +118,7 @@ run_webui_smoke() {
   docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   # shellcheck disable=SC2086 # net_args is intentionally word-split
   if ! docker run -d --name "${CONTAINER_NAME}" ${net_args} \
-    "${IMAGE}" server start --no-access-point-loop --rest-host "${rest_host}" --rest-port "${rest_port}" \
+    "${IMAGE}" server start --no-access-point-loop --no-recording --rest-host "${rest_host}" --rest-port "${rest_port}" \
     >/dev/null 2>"${CONTAINER_NAME}.runerr"; then
     echo "      docker run failed (${net_args}):" >&2
     sed 's/^/        /' "${CONTAINER_NAME}.runerr" >&2 || true
