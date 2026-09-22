@@ -80,7 +80,7 @@ pub const TIER1_APP: AutostartApp = AutostartApp {
     systemd_unit_name: "agent-harbor-tier1.service",
 };
 
-/// The per-user daemon's identity — what `ah daemon autostart` registers.
+/// The per-user daemon's identity — what `ah server autostart` registers.
 ///
 /// Deliberately distinct from [`TIER1_APP`]: the two are independent
 /// registrations for two independent programs, and collapsing them onto one
@@ -271,7 +271,7 @@ pub const DAEMON_IDENTITY_ENV: &[&str] = &[
 ///
 /// This exists for the daemon-start self-heal, which must be able to ask "is the
 /// registration I am looking at the one *I* was started from?" before it
-/// rewrites it. The user's own `ah daemon autostart enable` needs no such
+/// rewrites it. The user's own `ah server autostart enable` needs no such
 /// question — a user running that command in a scoped shell is asking for the
 /// scoped registration on purpose — but a *daemon* resolves the login items of
 /// the real OS user (see [`AutostartPaths::from_env`]) while capturing its own,
@@ -687,7 +687,7 @@ impl LingerState {
     }
 }
 
-/// The honest answer to `ah daemon autostart status`.
+/// The honest answer to `ah server autostart status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutostartStatus {
     pub platform: AutostartPlatform,

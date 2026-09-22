@@ -312,7 +312,7 @@ fn write_config_value(path: &std::path::Path, key: &str, value: &str) -> Result<
 /// Typed rather than string-only, because a boolean key written as the string
 /// `"true"` reads back as a non-boolean and every consumer that pointer-reads it
 /// falls through to its default — a setting that reports success and does
-/// nothing. `ah daemon remote-tasks` writes `daemon.accept-remote-tasks` through
+/// nothing. `ah server remote-tasks` writes `daemon.accept-remote-tasks` through
 /// here for exactly that reason.
 ///
 /// The write is atomic (temp file in the same directory, then rename), so an
@@ -1253,7 +1253,7 @@ mod tests {
     /// `write_config_key` preserves the value's TOML type, leaves every other
     /// key alone, and does not widen the file's permissions.
     ///
-    /// The typing half is the bug `ah daemon remote-tasks` hit: the string-only
+    /// The typing half is the bug `ah server remote-tasks` hit: the string-only
     /// writer produced `accept-remote-tasks = "false"`, which every
     /// pointer-reading consumer treats as "not a boolean" and answers with its
     /// default — a setting that reports success and changes nothing.

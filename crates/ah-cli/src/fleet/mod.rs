@@ -55,7 +55,7 @@ use crate::server::enrollment_pool::{EnrollmentPool, RemintRefusal};
 
 /// Config key governing the "Let me start tasks on this computer from
 /// anywhere" mode (Configuration.md §Keys, Auto-Daemonization.md §_Resident
-/// modes_). The user-facing surface (`ah daemon remote-tasks`) lands in M4;
+/// modes_). The user-facing surface (`ah server remote-tasks`) lands in M4;
 /// M2 honors the key.
 pub const ACCEPT_REMOTE_TASKS_POINTER: &str = "/daemon/accept-remote-tasks";
 

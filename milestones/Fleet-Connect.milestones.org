@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0-M4 are landed. The two resident modes are real switches over software the installer already put on the machine: `ah daemon autostart` writes a per-user login registration through one generalized backend — one renderer, one parser and one status probe per platform, keyed by app identity, so the Tier-1 launcher and the daemon share a template rather than a copy — and `ah daemon remote-tasks` writes `daemon.accept-remote-tasks` and pokes the daemon, which now re-reads that key on every pass instead of the value it started with. Status reports what the supervisor says rather than what AH last wrote, `enable` rewrites a stale program path in place, Linux lingering is explained and never applied, and no command in either direction on any platform can escalate: `elevation_reason` is a guard every external call goes through, not a convention. Packaging installs software and activates nothing, and uninstall now removes the login registration it never created. Next is M5 — the shared onboarding backend and the TUI sign-in and run-modes steps, which consume the `ResidentModes` surface this milestone landed.
+  :next_steps: M0-M4 are landed. The two resident modes are real switches over software the installer already put on the machine: `ah server autostart` writes a per-user login registration through one generalized backend — one renderer, one parser and one status probe per platform, keyed by app identity, so the Tier-1 launcher and the daemon share a template rather than a copy — and `ah server remote-tasks` writes `daemon.accept-remote-tasks` and pokes the daemon, which now re-reads that key on every pass instead of the value it started with. Status reports what the supervisor says rather than what AH last wrote, `enable` rewrites a stale program path in place, Linux lingering is explained and never applied, and no command in either direction on any platform can escalate: `elevation_reason` is a guard every external call goes through, not a convention. Packaging installs software and activates nothing, and uninstall now removes the login registration it never created. Next is M5 — the shared onboarding backend and the TUI sign-in and run-modes steps, which consume the `ResidentModes` surface this milestone landed.
   :last_updated: 2026-09-19
   :current_milestone: M5
   :executive_summary: Replaces explicit executor enrollment with daemon-owned automatic enrollment, reduces the user-facing choice to two resident-mode checkboxes, widens the tray to the whole fleet, and makes `ah session attach` work across machines.
@@ -632,7 +632,7 @@
 
 *** Out of scope
     - Revocation recovery and the transparent re-mint on a revoked SVID (M3)
-    - The `ah daemon remote-tasks` CLI surface (M4)
+    - The `ah server remote-tasks` CLI surface (M4)
     - Onboarding UI (M5/M6)
 
 *** Deviations: which process holds the `auto` connection loops
@@ -879,7 +879,7 @@
 
     **`daemon.accept-remote-tasks`.** Read straight out of the merged
     configuration (`/daemon/accept-remote-tasks`), the way `acp.*` is read,
-    rather than added to `SchemaRoot`; M4 owns the `ah daemon remote-tasks`
+    rather than added to `SchemaRoot`; M4 owns the `ah server remote-tasks`
     surface and can land the typed section with it. Default **true**, per
     Auto-Daemonization.md §_The mode matrix_. Off, the pass removes every auto
     row and adds none, and — this is the part that makes the mode honest rather
@@ -1031,7 +1031,7 @@
       file: crates/ah-cli/tests/fleet_connect_m3.rs
 
 *** Out of scope
-    - The `ah daemon remote-tasks` CLI surface and the two resident-mode
+    - The `ah server remote-tasks` CLI surface and the two resident-mode
       checkboxes (M4)
     - Rendering the "this machine is offline" phrasing in the tray and the
       WebUI; M3 fixes the decision and the constant, M8 renders the fleet
@@ -1356,10 +1356,10 @@
     - [X] A single `ResidentMode` surface in `ah-core` covering `Autostart`,
       `AcceptRemoteTasks`, `QuickLaunchShortcuts`, and `AlwaysOnVoice`, with a
       `ModeStatus { enabled, unavailable_reason, registration }` per mode
-    - [X] `ah daemon autostart enable|disable|status [--json]` activating the
+    - [X] `ah server autostart enable|disable|status [--json]` activating the
       per-user login registration, generalizing `ah-tier1::autostart` rather
       than growing a fourth backend
-    - [X] `ah daemon remote-tasks enable|disable|status [--json]` setting
+    - [X] `ah server remote-tasks enable|disable|status [--json]` setting
       `daemon.accept-remote-tasks` and poking the daemon to reconcile now
     - [X] Linux lingering is detected and *explained* (login-scoped vs
       boot-scoped start, with the `loginctl enable-linger` command printed),
@@ -1427,7 +1427,7 @@
       file: crates/ah-cli/tests/fleet_connect_m4.rs
 
     - test_name: test_daemon_start_heals_a_stale_autostart_registration
-      description: A daemon that starts while its own login registration names a program that is gone rewrites it in place, back to the bytes `ah daemon autostart enable` writes, leaving one registration rather than two
+      description: A daemon that starts while its own login registration names a program that is gone rewrites it in place, back to the bytes `ah server autostart enable` writes, leaving one registration rather than two
       status: passing
       file: crates/ah-cli/tests/fleet_connect_m4_e2e.rs
 
@@ -1533,7 +1533,7 @@
 
     **`remote-tasks` needed the daemon to re-read the key it had just been told
     about.** The daemon captured `accept_remote_tasks` into its `FleetContext` at
-    startup, and `ah daemon remote-tasks disable` writes the key and *then* pokes
+    startup, and `ah server remote-tasks disable` writes the key and *then* pokes
     the `ReconcileFleet` RPC — so the pass would have run against the value the
     user had just changed and left the machine contributing capacity it was told
     to stop contributing. The RPC now refreshes that one field from configuration
@@ -1671,7 +1671,7 @@
     upgrade legitimately moves, `AH_BIN` (`AUTOSTART_HEALABLE_ENV`). The heal
     proceeds only when the registration's recorded profile equals the running
     daemon's, and then rewrites the program path and `AH_BIN`, which is exactly
-    the drift a new Nix generation produces. `ah daemon autostart enable` is
+    the drift a new Nix generation produces. `ah server autostart enable` is
     deliberately *not* gated this way: a person running it from a scoped shell is
     asking for the scoped registration, and an unattended self-heal is not asking
     anybody. A backend whose artifact cannot carry an environment at all (the
@@ -1690,7 +1690,7 @@
 
     **`daemon.autostart` is read but never written by this milestone.** The key
     records the user's intent and is what the daemon-start self-heal consults;
-    the surface that writes it is the onboarding step in M5. `ah daemon autostart`
+    the surface that writes it is the onboarding step in M5. `ah server autostart`
     itself writes the registration, because for this mode the supervisor's own
     registration is the source of truth and a config key that disagreed with it
     would be a second answer.
@@ -1700,7 +1700,7 @@
     - crates/ah-core/src/resident/autostart.rs - The generalized login-registration engine: one renderer and one parser per platform keyed by AutostartApp, the supervisor-backed status probe, the idempotent self-healing enable, linger detection, elevation_reason with the guard every command goes through, and the DAEMON_PROFILE_ENV / AUTOSTART_HEALABLE_ENV partition plus registration_environment that the daemon-start ownership gate is built on.
     - crates/ah-tier1/src/autostart.rs - Reduced to the Tier-1 launcher's identity applied to that engine, re-exporting the types it used to own.
     - crates/ah-tier1/src/lib.rs - Re-exports follow the generalized types; install and uninstall report the action alongside the status.
-    - crates/ah-cli/src/daemon/modes.rs - ah daemon autostart and ah daemon remote-tasks: the verbs, the JSON and text reports, daemon_autostart_spec built from the production daemon spawn recipe, and the remote-tasks state machine including not-signed-in and policy-denied.
+    - crates/ah-cli/src/daemon/modes.rs - ah server autostart and ah server remote-tasks: the verbs, the JSON and text reports, daemon_autostart_spec built from the production daemon spawn recipe, and the remote-tasks state machine including not-signed-in and policy-denied.
     - crates/ah-cli/src/daemon/mod.rs - The two new subcommands, and the config threading they need.
     - crates/ah-cli/src/main.rs - ah daemon receives the merged configuration, as ah login and ah logout already did.
     - crates/ah-cli/src/daemon/runtime.rs - heal_stale_autostart_registration at daemon start, its ownership gate (autostart_self_heal_targets_this_daemon) so a scoped daemon never touches the real user's login item, and the ReconcileFleet RPC re-reading daemon.accept-remote-tasks on every pass instead of using the value the daemon started with.
@@ -1749,7 +1749,7 @@
     - [ ] `daemon.autostart` and `daemon.accept-remote-tasks` persisted;
       `remote-server` written only when previously unset
     - [ ] Skips recorded so a re-run does not nag, while `ah login`,
-      `ah daemon autostart`, and `ah daemon remote-tasks` remain the paths in
+      `ah server autostart`, and `ah server remote-tasks` remain the paths in
 
 *** Verification
     - test_name: e2e_onboard_sign_in_enrolls_machine

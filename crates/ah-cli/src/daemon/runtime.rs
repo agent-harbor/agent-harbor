@@ -1846,7 +1846,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     };
 
     // Fleet Connect M4: the login registration is self-healing on daemon start
-    // as well as on `ah daemon autostart enable` (Auto-Daemonization.md
+    // as well as on `ah server autostart enable` (Auto-Daemonization.md
     // §_Resident modes_). The case this covers is an upgrade or a new Nix
     // generation: the daemon that is running now was started by a registration
     // naming a path that no longer exists, and nothing would fix it before the
@@ -1924,7 +1924,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 let pool = pool.clone();
                 Box::pin(async move {
                     // Fleet Connect M4: re-read `daemon.accept-remote-tasks`
-                    // on every pass. `ah daemon remote-tasks disable` writes
+                    // on every pass. `ah server remote-tasks disable` writes
                     // the key and *then* pokes this RPC, so a context frozen
                     // at daemon start would reconcile against the value the
                     // user just changed and leave the machine contributing
@@ -2555,7 +2555,7 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
         warn!(
             registration = ?status.registration,
             "the login registration on this machine names a different profile than the \
-             daemon that is running; leaving it alone. `ah daemon autostart enable` from \
+             daemon that is running; leaving it alone. `ah server autostart enable` from \
              the profile that owns it is what rewrites it"
         );
         return;
@@ -2569,7 +2569,7 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
         Err(err) => warn!(
             error = %format!("{err}"),
             "could not rewrite the stale login registration; \
-             `ah daemon autostart enable` will"
+             `ah server autostart enable` will"
         ),
     }
 }
@@ -2621,7 +2621,7 @@ fn autostart_self_heal_applies(status: &ah_core::resident::AutostartStatus) -> b
 /// process's* identity environment. A daemon running under an AH-managed
 /// `AH_HOME` therefore reads the human's registration, finds that it names a
 /// different `AH_HOME`, and — with no gate — concludes it is stale and rewrites
-/// it to start a daemon against the sandbox profile. `ah daemon autostart
+/// it to start a daemon against the sandbox profile. `ah server autostart
 /// enable` is safe from this by construction: a person running it from a scoped
 /// shell is asking for the scoped registration. An unattended self-heal is not
 /// asking anybody.

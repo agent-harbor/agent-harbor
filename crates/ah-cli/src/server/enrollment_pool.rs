@@ -293,7 +293,7 @@ pub enum RemintRefusal {
 
 /// The sentence a recorded [`RemintRefusal::PolicyDenied`] starts with.
 ///
-/// `ah daemon remote-tasks status` has to tell "the tenant withholds this verb"
+/// `ah server remote-tasks status` has to tell "the tenant withholds this verb"
 /// apart from "the network was down" while reading a row that only carries the
 /// rendered string. A shared constant is what keeps the writer and the reader
 /// from drifting into two different sentences.

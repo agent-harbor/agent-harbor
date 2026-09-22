@@ -752,6 +752,10 @@ fn test_package_postinstall_activates_no_resident_mode() {
         ".config/autostart",
         "ah enroll install",
         "ah login",
+        // Both spellings: `ah server autostart` is the documented surface and
+        // `ah daemon autostart` the legacy alias, and a package activating a
+        // mode behind the user's back is equally forbidden through either.
+        "ah server autostart enable",
         "ah daemon autostart enable",
         "ah-tier1 install",
         "ah server install",

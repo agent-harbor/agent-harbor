@@ -50,7 +50,7 @@ fi
 # Packaging.md §"Installed Services vs. Activated Modes": a postinstall MUST NOT
 # register a login item, and uninstall MUST remove one, "since nothing else
 # will". The asymmetry is deliberate — the registration is written by
-# `ah daemon autostart enable` / `ah-tier1 install` under the user's own
+# `ah server autostart enable` / `ah-tier1 install` under the user's own
 # ~/.config, so nothing in the package's file list covers it and it would
 # otherwise survive as a unit pointing at a binary that is gone.
 #

@@ -730,7 +730,7 @@ fn test_linux_autostart_explains_linger_without_applying_it() {
 
 /// The two apps must not collide on any of the four platform-visible names.
 ///
-/// Collapsing them would make `ah daemon autostart disable` silently unregister
+/// Collapsing them would make `ah server autostart disable` silently unregister
 /// the Tier-1 launcher too.
 #[test]
 fn daemon_and_tier1_registrations_are_independent() {
