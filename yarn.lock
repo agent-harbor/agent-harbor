@@ -200,7 +200,7 @@ __metadata:
     eventsource: "npm:^3.0.6"
     typescript: "npm:5.9.3"
   peerDependencies:
-    "@agent-harbor/rest-client": ^0.6.0
+    "@agent-harbor/rest-client": ^0.6.1
   peerDependenciesMeta:
     "@agent-harbor/rest-client":
       optional: true
