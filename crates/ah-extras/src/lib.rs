@@ -52,6 +52,7 @@ pub mod revocation;
 pub mod role;
 pub mod schema;
 pub mod store;
+pub mod update;
 pub mod update_policy;
 
 pub use enablement::{
@@ -96,3 +97,6 @@ pub use schema::{
     VersionIdentity, interpolate_options, load_extra,
 };
 pub use store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots};
+pub use update::{
+    InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
+};
