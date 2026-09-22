@@ -3265,11 +3265,133 @@
     projection, and no version-ordering implementation — =ReleaseRelation= and
     every =HardCheck= remain trusted caller inputs. EX18 stays open.
 
+    2026-09-22, runtime grant projection and use-time broker re-check (branched
+    from dev =e816b57f9=). Slices 1 and 2 both decide at INSTALL time. This one
+    adds what a running part may do, and enforces it on every brokered call.
+    New =runtime_grant_projection= module projects the persisted per-part grants
+    into runtime form: it starts from the =effective= set the install
+    transaction committed into the OWNER's fragment — never from the publisher's
+    signed request, which is not a parameter of the projection at all — and
+    narrows it by the CURRENT owner approval, administrator ceiling, runtime
+    support and repository narrowing. Every term is intersected, so no input can
+    add an atom the install did not already record; a later, broader owner
+    approval resolves to the recorded scope, not the approved one.
+    =RuntimeGrantBroker::authorize= re-reads all four layers through a
+    =GrantState= on EVERY call rather than caching a projection, which is what
+    makes a grant revoked, narrowed or capped after the install refuse at the
+    next use instead of at the next install. A revoked approval is =Absent=, and
+    an absent owner approval denies, so revocation is refusal rather than a
+    smaller grant; a revoked MANDATORY scope re-blocks the whole part, and a
+    part that is not loadable authorizes nothing at all. Allowed and denied
+    decisions are both reported to a =GrantAuditSink=. There is deliberately no
+    =privileged= parameter anywhere in the API, so the coarse flag cannot
+    authorize a brokered call even by accident.
+    Install now also persists each part's =required= scopes beside =effective=
+    and =missing-required=. Recording WHICH atoms are mandatory is what lets the
+    use-time re-check decide, after a revocation, whether the part is still
+    loadable rather than guessing; a resolved row whose =required= set is
+    explained by neither column is refused. =required= is the publisher's
+    mandatory set verbatim and is NOT in general a subset of
+    =effective ∪ missing-required=: "explained by =effective=" is the lattice
+    cover order rather than set membership, and a part the repository DESELECTED
+    is recorded with both columns empty while =required= still names its
+    mandatory scopes. It can never carry an OPTIONAL request, so a facility the
+    owner declined still leaves no trace in the owner's document — the slice-1
+    privacy property is unaffected by recording requiredness. =capability::narrow_capabilities= is the one
+    lattice both entry points share, so the install-time decision and the
+    use-time re-check cannot drift apart.
+    The enforcement point is this crate. As of this slice NO code outside
+    =ah-extras= consumes a =CapabilityAccess=, so there is no pre-existing place
+    a revision-bound envelope could be re-checked. =ah-sudo-broker= brokers sudo
+    argv allowlists and holds no per-part grant. =ah-plugin-protocol='s X2
+    =CapabilityBroker= uses a different frozen vocabulary whose =network= grant
+    names a host but no port, so projecting registry v1 into it would WIDEN every
+    endpoint grant to all ports; that mapping was deliberately not written, and
+    bridging the two vocabularies stays an outstanding task for the runtime
+    adapters.
+    Six new integration tests in
+    =crates/ah-extras/tests/runtime_grant_projection.rs= publish, sign and
+    install real artifacts, then revoke/narrow/cap approvals against the live
+    fragment. Native focused package run passes 143/143 with zero skips via the
+    real =test-rust-package-focused ah-extras= recipe (137 pre-existing plus six
+    new); no test is ignored, none was removed and no assertion was weakened.
+    Every refusal is paired with a positive control. Six deliberate production
+    mutations were each killed against the shipped bytes and the exact SHA-256
+    of the module restored after each: basing the projection on the live
+    approval instead of the record (1 failure), failing open when an owner
+    approval is absent (2), ignoring the administrator ceiling (1), dropping the
+    runtime-support term (1), dropping the repository-narrowing term (1), and
+    letting a grant-blocked part authorize anyway (5). Scoped Clippy passes at
+    exit 0 for =ah-extras= (also with =-D warnings=, after the new error type was
+    shrunk below the =result_large_err= threshold the baseline never tripped);
+    =ah-cli=, =ah-agents= and =ah-rest-server= still check clean;
+    =just fmt-rust-check= passes.
+    NOT established by this slice: no runtime actually loads a part or receives a
+    fingerprint, so the =every_plugin_runtime_receives_only_the_effective_grants=
+    verification stays =pending= — its "fixture handlers receive" clause needs the
+    runtime adapters, even though the privileged-flag and revocation clauses are
+    now covered. No CLI/REST surface, no root or platform regression run, no
+    full-spec gate, and no caller is yet obliged to route through the broker.
+    EX18 stays open; this is slice 3 of the milestone, not its completion.
+
+    Independent review (2026-09-22) of the slice above found and fixed one
+    production defect, closed two mutation-coverage gaps, and corrected one false
+    statement; the landed numbers below supersede the author's.
+    DEFECT: a part the repository DESELECTS at install time is persisted by
+    =resolve_part= with an empty =effective= AND an empty =missing-required=
+    while =required= still names the publisher's mandatory scopes, so for that
+    row =required= is NOT a subset of =effective ∪ missing-required=. The
+    projection ran its required-set consistency check BEFORE the not-selected
+    early return and refused the row as edited; because a projection fails as a
+    unit, deselecting ONE part made every OTHER part of that Extra permanently
+    unauthorizable through =RuntimeGrantBroker=. Reproduced end to end against a
+    real signed install before fixing: the persisted row was
+    =effective=[] required=[secret.use, secret.plaintext.read] missing-required=[]=
+    and =RuntimeGrantProjection::project= returned =Malformed=. The check now runs
+    AFTER the not-selected return, so it still refuses an edited row that WAS
+    resolved; a new regression test asserts both halves plus the untouched parts.
+    The subset claim that motivated the check was wrong in the source doc, this
+    file and the reasoning behind it, and is corrected in all three: "explained by
+    =effective=" is the lattice cover order, not set membership, and a deselected
+    row explains nothing. The slice-1 privacy property is unaffected and was
+    re-verified — requiredness comes from the signed manifest, so =required= can
+    never carry an OPTIONAL request and a declined facility still leaves no trace.
+    MUTATIONS: six review-chosen oracles, three of them not tried by the author,
+    each applied to the shipped bytes with =cargo clean -p ah-extras=, run
+    serially through the real recipe wrapper, and the exact SHA-256 of every
+    mutated module restored and verified afterwards. Against the author's bytes
+    four were killed — =narrow_capabilities= ignoring all four terms (13),
+    dropping the required-set refusal (1), forcing =Granted= regardless of
+    =missing-required= (5), and a revoked approval returning an empty-but-present
+    grant instead of =Absent= (9) — and TWO SURVIVED: dropping the =is_loadable=
+    guard inside =RuntimeGrant::permits=, and collapsing =DenialCause::from= to a
+    single cause. Both are public API whose documented contracts those mutations
+    break, so neither is an equivalent mutant; =authorize= merely short-circuits
+    before =permits=, and no test asserted a denial cause at all. Two tests were
+    added and all six oracles are now killed.
+    GATES at the landed tree: focused package run 145/145 with zero skips via the
+    real recipe (137 pre-existing, six from the slice, two from review); scoped
+    Clippy =--locked -p ah-extras --all-targets -D warnings= exit 0;
+    =cargo check -p ah-cli -p ah-rest-server -p ah-agents= exit 0 with only the
+    pre-existing =ah-cli/src/daemon/runtime.rs:153/:160= dead-code warnings;
+    Rustfmt clean. Claim checks: the X2 =network=-grant-has-no-port justification
+    is accurate (=CapabilityGrants.network= is a =BTreeSet<String>= of bare hosts,
+    matched by exact equality, against registry v1's =NetworkEndpoint{host, port}=)
+    and is recorded as an outstanding task rather than dropped; no code outside
+    =ah-extras= consumes a =CapabilityAccess=; and =authorize= memoizes nothing —
+    every layer is re-read from its store on each call.
+    NOT established by this review: no root or platform regression run, no
+    full-spec gate, and no runtime adapter routes through the broker, so
+    =every_plugin_runtime_receives_only_the_effective_grants= correctly stays
+    =pending=. EX18 remains open.
+
 *** Key Source Files
     - crates/ah-extras/src/capability.rs - Strict typed envelope and four-way resolver.
     - crates/ah-extras/src/update_policy.rs - Whole-artifact update-policy decision core.
     - crates/ah-extras/src/revision.rs - Verified-artifact snapshot and package/part partition.
     - crates/ah-extras/src/update.rs - Installed-record reconstruction and atomic update planning.
+    - crates/ah-extras/src/runtime_grant_projection.rs - Record-derived runtime grants and the use-time broker re-check.
+    - crates/ah-extras/src/grants.rs - Persisted per-part approvals, ceilings and the install-state projection.
     - crates/ah-extras/src/payload.rs - Bounded immutable byte/mode capture and materialization.
     - crates/ah-extras/src/market.rs - Signed verification evidence and immutable publication.
     - crates/ah-extras/src/revocation.rs - Shared bounded fail-closed install/launch policy reads.
@@ -3280,6 +3402,7 @@
     - crates/ah-extras/tests/capability_grants.rs - Canonicalization, isolation, and intersection tests.
     - crates/ah-extras/tests/update_policy.rs - Policy matrix and independent hard-block oracle.
     - crates/ah-extras/tests/installed_update.rs - Real installed-artifact atomicity, ceiling and hard-check regressions.
+    - crates/ah-extras/tests/runtime_grant_projection.rs - Revocation, narrowing and ceiling refusals at use time.
     - crates/ah-extras/tests/support/mod.rs - Unique retained test output and panic/error logging.
 
 *** Outstanding Tasks
@@ -3290,9 +3413,18 @@
       approval/provenance and policy in the shared extras fragment with ordinary pins.
     - [ ] Connect install/info/grants/update-policy CLI and REST workflows, collect
       explicit high-risk advance consent, and migrate old installs without widening.
-    - [ ] Project revision-bound effective grants into every runtime, re-check broker
-      use, audit, and enforce revocation; then prove the signed mixed-Extra install
-      and repository-cannot-grant integration cases. These remain unimplemented.
+    - [ ] Deliver the runtime half of the projection: make the agent-native, UI and
+      Active Proxy adapters load only what =runtime_grant_projection= reports, hand
+      each handler its effective grant fingerprint, and route their brokered calls
+      through =RuntimeGrantBroker= so no caller can reach a facility without one.
+      The record-derived projection, the use-time re-check, the audit sink and the
+      revocation/narrowing/ceiling refusals exist; no runtime consumes them yet.
+    - [ ] Bridge registry v1 to =ah-plugin-protocol='s frozen X2 capability
+      vocabulary without widening: its =network= grant names a host but no port,
+      so an endpoint grant cannot be projected into it faithfully today. Either
+      teach X2 about ports or keep the two brokers separate deliberately.
+    - [ ] Prove the signed mixed-Extra install and repository-cannot-grant
+      integration cases end to end. These remain unimplemented.
     - [ ] EX18 remains open until all original deliverables and verification pass;
       this library slice does not close the milestone or its EX17 dependencies.
 
