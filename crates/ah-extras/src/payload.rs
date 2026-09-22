@@ -589,6 +589,16 @@ impl PayloadSnapshot {
         &self.extra
     }
 
+    /// Captured payload bytes, keyed by package-relative path.
+    pub(crate) fn files(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.files
+    }
+
+    /// Package-relative paths whose canonical Unix execution intent is set.
+    pub(crate) fn executables(&self) -> &BTreeSet<String> {
+        &self.executables
+    }
+
     pub(crate) fn materialize(&self, root: &Dir) -> Result<()> {
         ensure!(
             root.entries().context("enumerate payload destination")?.next().is_none(),

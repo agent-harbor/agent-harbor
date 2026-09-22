@@ -47,6 +47,7 @@ pub mod part_requests;
 mod payload;
 pub mod provenance;
 pub mod resolver;
+mod revision;
 pub mod revocation;
 pub mod role;
 pub mod schema;

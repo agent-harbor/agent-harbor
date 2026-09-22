@@ -390,6 +390,31 @@ impl VerifiedArtifact {
             .collect()
     }
 
+    /// The complete [`ExtraRevision`] snapshot these signed bytes constitute.
+    ///
+    /// This is the *candidate* side of every EX18 update decision: one package
+    /// subject, one subject per capability-bearing part, and a payload digest
+    /// over everything no part owns. Like [`Self::part_envelopes`] it refuses
+    /// legacy v1 evidence, because a snapshot names the publisher account the
+    /// decision's continuity check is made against.
+    ///
+    /// A snapshot is a description, never an authorization: comparing two of
+    /// them decides whether an update *may* be applied automatically, and the
+    /// install transaction still revalidates everything before it commits.
+    pub fn revision_snapshot(&self) -> Result<crate::update_policy::ExtraRevision> {
+        let account = self.authenticated_publisher_id().ok_or_else(|| {
+            anyhow::anyhow!("account-authenticated v2 signature required for a revision snapshot")
+        })?;
+        crate::revision::derive(
+            self.snapshot.extra(),
+            &self.identity,
+            account,
+            self.publisher_key(),
+            self.snapshot.files(),
+            self.snapshot.executables(),
+        )
+    }
+
     /// Shared captured audit view; this does not imply an approved grant.
     pub fn info(&self) -> ExtraInfoData {
         ExtraInfoData::from_extra(self.snapshot.extra())
