@@ -547,6 +547,8 @@ jobs:
             target: test-loop-driver
           - name: sdk
             target: test-sdk
+          - name: embed-protocol
+            target: test-embed-protocol
           - name: workflow-sdk
             target: test-workflow-sdk
 

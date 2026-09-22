@@ -15,6 +15,7 @@
       "js-libs/platform-contract",
       "js-libs/rest-client",
       "js-libs/sdk",
+      "js-libs/embed-protocol",
       "js-libs/sse-client",
       "js-libs/milestones-file",
       "js-libs/plugin-host",

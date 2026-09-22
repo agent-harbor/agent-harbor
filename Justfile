@@ -5364,6 +5364,21 @@ test-sdk:
     cd js-libs/sdk && node ../../node_modules/vitest/vitest.mjs run
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
 
+# Run the @agent-harbor/embed-protocol suite (TPWI M11).
+#
+# This package is the SDK<->embed `postMessage` protocol: the inverted
+# handshake, peer pinning, the type allowlist, and the framed re-auth red-team
+# suite. Its three tests are M11's named verification entries
+# (`t_postmessage_binding_matrix`, `t_embed_never_reads_parent_origin`,
+# `t_framed_reauth_redteam_suite`).
+#
+# Two runners, for the same reason `test-sdk` has two: vitest for the runtime
+# behaviour, and `tsc -p tsconfig.tests.json` because the tests are outside the
+# build tsconfig's `rootDir` and would otherwise be type-checked by nothing.
+test-embed-protocol:
+    cd js-libs/embed-protocol && node ../../node_modules/vitest/vitest.mjs run
+    cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
+
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
 # the real agent CLI, with only the LLM provider mocked by `llm-api-proxy
 # test-server`. The agents do not share an argv contract — nor even an API
@@ -5431,6 +5446,7 @@ test-milestones-file:
 # sdk ~13s, loop-driver ~1min, ah-lib ~8min, milestones-file ~20min.
 test-typescript: build-loop-driver
     just test-workflow-sdk
+    just test-embed-protocol
     just test-sdk
     just test-loop-driver
     just test-ah-lib
