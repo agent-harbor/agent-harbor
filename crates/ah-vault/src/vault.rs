@@ -1751,13 +1751,42 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
         create_dir_private(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data).map_err(|e| VaultError::io(&tmp, e))?;
+    // Create the temp inode with `0600` already applied, and with
+    // `create_new` (`O_CREAT | O_EXCL`) so the sibling path can neither be a
+    // symlink we follow nor an existing file whose looser mode we inherit.
+    // Writing first and tightening afterwards would publish vault material at
+    // the process umask for the duration of the write. The temp name is
+    // deterministic, so a leftover *regular* file from a crashed run is
+    // reclaimed; anything else at that path is refused rather than removed.
+    match fs::symlink_metadata(&tmp) {
+        Ok(meta) if meta.file_type().is_file() => {
+            fs::remove_file(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
+        }
+        Ok(_) => {
+            return Err(VaultError::io(
+                &tmp,
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "temporary path exists and is not a regular file",
+                ),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(VaultError::io(&tmp, e)),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        let meta = fs::metadata(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
-        let mut perms = meta.permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp, perms).map_err(|e| VaultError::io(&tmp, e))?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write as _;
+
+        let mut file = options.open(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
+        file.write_all(data).map_err(|e| VaultError::io(&tmp, e))?;
+        file.sync_all().map_err(|e| VaultError::io(&tmp, e))?;
     }
     fs::rename(&tmp, path).map_err(|e| VaultError::io(path, e))?;
     Ok(())

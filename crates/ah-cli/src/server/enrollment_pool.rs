@@ -2497,6 +2497,87 @@ pub mod production_connector {
         })
     }
 
+    /// Create `path` as a fresh inode with exactly `mode`, then write
+    /// `contents` into it.
+    ///
+    /// Both properties are load-bearing for the redemption path, which
+    /// persists a PEM **private key** into a directory whose traversability
+    /// depends on how the deployment provisioned the enclosing state tree:
+    ///
+    /// * The inode is created *with* its final permissions (the `O_CREAT`
+    ///   mode argument), never created loose and tightened afterwards. A
+    ///   `write()`-then-`chmod()` sequence leaves the key readable to every
+    ///   local user for the whole window between the two syscalls, because
+    ///   the creating `open()` applies the process umask (commonly `0022`,
+    ///   yielding `0644`).
+    /// * `create_new(true)` is `O_CREAT | O_EXCL`, which by POSIX never
+    ///   follows a symlink and never adopts an existing inode. A temporary
+    ///   path pre-planted by another local user therefore cannot redirect
+    ///   key material somewhere of their choosing, and cannot donate its own
+    ///   looser mode to our write. See
+    ///   <https://pubs.opengroup.org/onlinepubs/9699919799/functions/open.html>.
+    ///
+    /// The temporary names are deterministic (`cert.pem.tmp` and friends) so
+    /// that a crash-looping daemon reclaims one known leftover per file
+    /// instead of littering the identity dir with unbounded unique temps.
+    /// The cost is that a run which died between create and rename would
+    /// otherwise wedge every later attempt on `EEXIST`, so a leftover
+    /// *regular* file is unlinked first. That reclaim stays fail-closed: an
+    /// attacker who wins the race between the unlink and the exclusive
+    /// create can only make the create fail, never make it follow a symlink.
+    /// Anything that is not a regular file — a symlink, a directory, a FIFO
+    /// — is refused outright rather than unlinked, so this never deletes a
+    /// path whose meaning it does not own.
+    async fn write_identity_material(
+        path: &std::path::Path,
+        contents: &str,
+        mode: u32,
+    ) -> Result<(), anyhow::Error> {
+        use tokio::io::AsyncWriteExt as _;
+
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(meta) if meta.file_type().is_file() => {
+                tokio::fs::remove_file(path).await.with_context(|| {
+                    format!("reclaim stale temporary file `{}`", path.display())
+                })?;
+            }
+            Ok(meta) => {
+                let kind = if meta.file_type().is_symlink() {
+                    "a symlink"
+                } else if meta.is_dir() {
+                    "a directory"
+                } else {
+                    "not a regular file"
+                };
+                anyhow::bail!(
+                    "refusing to write identity material to `{}`: it already exists and is {kind}",
+                    path.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("stat temporary path `{}`", path.display()));
+            }
+        }
+
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = options
+            .open(path)
+            .await
+            .with_context(|| format!("exclusively create `{}`", path.display()))?;
+        file.write_all(contents.as_bytes())
+            .await
+            .with_context(|| format!("write `{}`", path.display()))?;
+        file.sync_all().await.with_context(|| format!("sync `{}`", path.display()))?;
+        Ok(())
+    }
+
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
     /// POST its JWT to the access point's
     /// `/api/v1/executors/enroll` endpoint, and persist the returned
@@ -2606,27 +2687,31 @@ pub mod production_connector {
         tokio::fs::create_dir_all(identity_dir)
             .await
             .with_context(|| format!("create identity dir `{}`", identity_dir.display()))?;
-        // Write to a tempfile + rename so a crash mid-write leaves no
-        // half-populated cert/key on disk.
-        let tmp_cert = cert_path.with_extension("pem.tmp");
-        let tmp_key = key_path.with_extension("pem.tmp");
-        let tmp_ca = ca_path.with_extension("pem.tmp");
-        tokio::fs::write(&tmp_cert, cert_pem)
-            .await
-            .with_context(|| format!("write {}", tmp_cert.display()))?;
-        tokio::fs::write(&tmp_key, key_pem)
-            .await
-            .with_context(|| format!("write {}", tmp_key.display()))?;
-        tokio::fs::write(&tmp_ca, ca_cert_pem)
-            .await
-            .with_context(|| format!("write {}", tmp_ca.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600))
+            // `create_dir_all` applies the process umask, so a stock `0022`
+            // umask publishes the directory that holds the executor's
+            // private key as world-traversable `0755`. Tighten it to `0700`
+            // while it is still empty — before any key material lands in it
+            // — matching the mode `ah enroll` already gives its
+            // per-enrollment state dirs (see `enroll::write_bootstrap_source`
+            // and `fleet::write_bootstrap_source`).
+            tokio::fs::set_permissions(identity_dir, std::fs::Permissions::from_mode(0o700))
                 .await
-                .with_context(|| format!("chmod 0600 {}", tmp_key.display()))?;
+                .with_context(|| format!("chmod 0700 {}", identity_dir.display()))?;
         }
+        // Write to a tempfile + rename so a crash mid-write leaves no
+        // half-populated cert/key on disk. `rename` carries the temporary
+        // inode's mode across, so the modes requested here are the modes the
+        // published `cert.pem` / `key.pem` / `ca.pem` end up with; nothing
+        // chmods them afterwards.
+        let tmp_cert = cert_path.with_extension("pem.tmp");
+        let tmp_key = key_path.with_extension("pem.tmp");
+        let tmp_ca = ca_path.with_extension("pem.tmp");
+        write_identity_material(&tmp_cert, cert_pem, 0o644).await?;
+        write_identity_material(&tmp_key, key_pem, 0o600).await?;
+        write_identity_material(&tmp_ca, ca_cert_pem, 0o644).await?;
         tokio::fs::rename(&tmp_cert, cert_path)
             .await
             .with_context(|| format!("rename {} -> {}", tmp_cert.display(), cert_path.display()))?;
@@ -3232,6 +3317,402 @@ pub mod production_connector {
             );
 
             server.abort();
+        }
+
+        // ---------------------------------------------------------------
+        // Identity-material permission regressions.
+        //
+        // The redemption path persists a PEM *private key* into a directory
+        // under the service state tree. Two properties are security-relevant
+        // and neither is observable from the happy path's final bytes alone,
+        // so these tests drive the real `redeem_bootstrap_jwt` boundary and
+        // inspect inodes:
+        //
+        // 1. The key inode must never exist with group/other permission bits,
+        //    not even transiently. `write()`-then-`chmod()` creates it with
+        //    the process umask first, so the whole window between the two
+        //    syscalls is readable by any local user.
+        // 2. The temporary paths must be created exclusively. A plain
+        //    `write()` follows symlinks, so a pre-planted `key.pem.tmp` sends
+        //    key material wherever the planter chose.
+        // ---------------------------------------------------------------
+
+        /// RAII `umask(2)` override.
+        ///
+        /// Redemption's inode modes must not depend on the caller's umask, so
+        /// these tests run under the most permissive umask there is (`0o000`)
+        /// — the setting under which a create-loose-then-tighten sequence is
+        /// most visibly wrong.
+        ///
+        /// `umask` is process-global. `cargo nextest` runs every test in its
+        /// own process, and `#[serial]` keeps the override safe under a
+        /// thread-per-test `cargo test` run too.
+        #[cfg(unix)]
+        struct UmaskGuard(libc::mode_t);
+
+        #[cfg(unix)]
+        impl UmaskGuard {
+            fn permissive() -> Self {
+                // SAFETY: `umask` only swaps a per-process value, cannot
+                // fail, and has no memory safety implications.
+                Self(unsafe { libc::umask(0o000) })
+            }
+        }
+
+        #[cfg(unix)]
+        impl Drop for UmaskGuard {
+            fn drop(&mut self) {
+                // SAFETY: as above; restores whatever the harness had set.
+                unsafe { libc::umask(self.0) };
+            }
+        }
+
+        #[cfg(unix)]
+        fn mode_of(path: &Path) -> u32 {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            std::fs::symlink_metadata(path)
+                .unwrap_or_else(|err| panic!("stat {}: {err}", path.display()))
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+
+        /// Mock access point plus a staged bootstrap payload, wired exactly
+        /// the way the daemon wires them, so the tests exercise the real
+        /// redemption code path rather than a transcription of it.
+        #[cfg(unix)]
+        struct RedemptionFixture {
+            _tmp: tempfile::TempDir,
+            base_url: String,
+            server: tokio::task::JoinHandle<()>,
+            bootstrap_path: PathBuf,
+            identity_dir: PathBuf,
+        }
+
+        #[cfg(unix)]
+        impl RedemptionFixture {
+            async fn new() -> Self {
+                let identity = token_identity();
+                let response_identity = identity.clone();
+                let app = axum::Router::new().route(
+                    "/api/v1/executors/enroll",
+                    axum::routing::post(move || {
+                        let response_identity = response_identity.clone();
+                        async move { axum::Json(valid_enrollment_response(&response_identity)) }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind enrollment permission test server");
+                let base_url = format!("http://{}", listener.local_addr().expect("server address"));
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, app).await.expect("serve enrollment response");
+                });
+
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let profile_dir = tmp.path().join("enrollment-daemon");
+                tokio::fs::create_dir_all(&profile_dir).await.expect("create profile dir");
+                let bootstrap_path = profile_dir.join("bootstrap.json");
+                tokio::fs::write(
+                    &bootstrap_path,
+                    serde_json::to_vec(&serde_json::json!({
+                        "vm_id": identity.vm_id,
+                        "enrollment": { "token": bootstrap_token(&identity) }
+                    }))
+                    .expect("serialize bootstrap"),
+                )
+                .await
+                .expect("write bootstrap");
+
+                Self {
+                    identity_dir: profile_dir.join("identity"),
+                    _tmp: tmp,
+                    base_url,
+                    server,
+                    bootstrap_path,
+                }
+            }
+
+            fn cert_path(&self) -> PathBuf {
+                self.identity_dir.join("cert.pem")
+            }
+
+            fn key_path(&self) -> PathBuf {
+                self.identity_dir.join("key.pem")
+            }
+
+            fn ca_path(&self) -> PathBuf {
+                self.identity_dir.join("ca.pem")
+            }
+
+            fn tmp_key_path(&self) -> PathBuf {
+                self.key_path().with_extension("pem.tmp")
+            }
+
+            fn tmp_ca_path(&self) -> PathBuf {
+                self.ca_path().with_extension("pem.tmp")
+            }
+
+            async fn redeem(&self) -> Result<(), anyhow::Error> {
+                redeem_bootstrap_jwt(
+                    &self.bootstrap_path,
+                    &self.base_url,
+                    &self.identity_dir,
+                    &self.cert_path(),
+                    &self.key_path(),
+                    &self.ca_path(),
+                )
+                .await
+            }
+
+            /// Wedge the *last* of the three temp writes so redemption aborts
+            /// after the private key's temp inode has been created. A
+            /// directory at the CA temp path makes `open(O_WRONLY|O_CREAT)`
+            /// fail with `EISDIR`, which is the cheapest deterministic stand-in
+            /// for "the daemon died mid-sequence" — and it is exactly the
+            /// instant at which the pre-fix code has the key on disk with
+            /// umask permissions and has not yet run its `chmod`.
+            async fn block_ca_write(&self) {
+                tokio::fs::create_dir_all(self.tmp_ca_path()).await.expect("block ca temp path");
+            }
+        }
+
+        #[cfg(unix)]
+        impl Drop for RedemptionFixture {
+            fn drop(&mut self) {
+                self.server.abort();
+            }
+        }
+
+        /// Defect 1: the key inode must carry its final `0600` from creation.
+        ///
+        /// Pre-fix this observes `0666` (umask `0o000`) because
+        /// `tokio::fs::write` creates the inode before the `chmod` that
+        /// tightens it, and the `chmod` never runs when the sequence aborts.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn interrupted_redemption_never_exposes_the_private_key_to_other_users() {
+            let mut log = TestLog::new("interrupted_redemption_never_exposes_the_private_key");
+            let _umask = UmaskGuard::permissive();
+            let fixture = RedemptionFixture::new().await;
+            tokio::fs::create_dir_all(&fixture.identity_dir)
+                .await
+                .expect("pre-create identity dir");
+            fixture.block_ca_write().await;
+
+            let err =
+                fixture.redeem().await.expect_err("blocked CA temp path must abort redemption");
+            log.record(format!("redemption_error={err:#}"));
+
+            let tmp_key = fixture.tmp_key_path();
+            assert!(
+                tmp_key.exists(),
+                "the abort must happen after the key temp inode exists, otherwise this test proves nothing"
+            );
+            let mode = mode_of(&tmp_key);
+            log.record(format!("tmp_key_mode={mode:#o}"));
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "private key temp {} was left readable to group/other: observed mode {:#o} (want no bits in 0o077)",
+                tmp_key.display(),
+                mode
+            );
+            assert_eq!(
+                mode,
+                0o600,
+                "private key temp {} must be created as 0600, observed {:#o}",
+                tmp_key.display(),
+                mode
+            );
+        }
+
+        /// Defect 2: a pre-planted symlink at a temp path must be refused,
+        /// never followed.
+        ///
+        /// Pre-fix `tokio::fs::write` follows it, so the victim file is
+        /// overwritten with the executor's private key (and `chmod`ed to
+        /// `0600` through the link), and redemption reports success.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path() {
+            let mut log = TestLog::new("redemption_refuses_a_pre_planted_symlink");
+            let _umask = UmaskGuard::permissive();
+            let fixture = RedemptionFixture::new().await;
+            tokio::fs::create_dir_all(&fixture.identity_dir)
+                .await
+                .expect("pre-create identity dir");
+
+            // Stand-in for any path the planter can reach — in the real
+            // attack this is a file under the attacker's control, or a file
+            // whose contents they want to replace.
+            let victim = fixture.identity_dir.join("victim.txt");
+            tokio::fs::write(&victim, "attacker-owned contents").await.expect("seed victim");
+            let victim_mode_before = mode_of(&victim);
+            let tmp_key = fixture.tmp_key_path();
+            std::os::unix::fs::symlink(&victim, &tmp_key).expect("plant symlink at key temp path");
+
+            let outcome = fixture.redeem().await;
+            log.record(format!("redemption_outcome={outcome:?}"));
+
+            // The load-bearing property is checked first so a regression
+            // reports the actual leak rather than a missing error.
+            let victim_contents =
+                tokio::fs::read_to_string(&victim).await.expect("victim must still be readable");
+            log.record(format!("victim_contents={victim_contents}"));
+            assert_eq!(
+                victim_contents,
+                "attacker-owned contents",
+                "key material was written through the planted symlink into {}",
+                victim.display()
+            );
+            assert_eq!(
+                mode_of(&victim),
+                victim_mode_before,
+                "the symlink target's mode was changed through the link"
+            );
+
+            let err = outcome.expect_err("a symlink at the key temp path must abort redemption");
+            log.record(format!("redemption_error={err:#}"));
+            assert!(
+                format!("{err:#}").contains("symlink"),
+                "the refusal must name the symlink it declined to follow, got: {err:#}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&tmp_key)
+                    .expect("planted symlink must still be there")
+                    .file_type()
+                    .is_symlink(),
+                "the planted symlink must be left alone, not replaced or renamed"
+            );
+            assert!(
+                !fixture.key_path().exists(),
+                "no SVID key may be published when the temp path was hostile"
+            );
+        }
+
+        /// Deterministic temp names mean a crashed run leaves real leftovers.
+        /// Redemption must reclaim them instead of wedging forever on
+        /// `EEXIST` — this is the guard on the recovery half of the fix, and
+        /// it is why the exclusive create is paired with a regular-file
+        /// unlink rather than used bare.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn redemption_recovers_from_temp_files_left_by_a_crashed_run() {
+            let mut log = TestLog::new("redemption_recovers_from_crashed_run_temp_files");
+            let _umask = UmaskGuard::permissive();
+            let fixture = RedemptionFixture::new().await;
+            tokio::fs::create_dir_all(&fixture.identity_dir)
+                .await
+                .expect("pre-create identity dir");
+
+            // First attempt dies partway through, exactly as a killed daemon
+            // would, leaving cert+key temps behind.
+            fixture.block_ca_write().await;
+            let err = fixture.redeem().await.expect_err("first attempt must abort");
+            log.record(format!("first_attempt_error={err:#}"));
+            let tmp_key = fixture.tmp_key_path();
+            assert!(
+                tmp_key.exists(),
+                "the crashed run must leave a stale key temp to reclaim"
+            );
+
+            // The operator (or the next boot) clears whatever wedged the run;
+            // the stale temps stay.
+            tokio::fs::remove_dir_all(fixture.tmp_ca_path())
+                .await
+                .expect("unblock ca temp path");
+
+            fixture
+                .redeem()
+                .await
+                .expect("a stale temp file must not wedge redemption forever");
+
+            assert_eq!(
+                tokio::fs::read_to_string(fixture.key_path()).await.expect("read key"),
+                "test-key"
+            );
+            let key_mode = mode_of(&fixture.key_path());
+            log.record(format!("recovered_key_mode={key_mode:#o}"));
+            assert_eq!(
+                key_mode, 0o600,
+                "the reclaimed key must still land at 0600, observed {key_mode:#o}"
+            );
+            assert!(
+                !tmp_key.exists(),
+                "the temp path must be consumed by the rename, not left behind"
+            );
+        }
+
+        /// The happy path still yields a usable identity, and every inode it
+        /// publishes has the mode the product intends regardless of umask.
+        ///
+        /// The directory assertion is defect 3: `create_dir_all` applies the
+        /// umask too, so pre-fix this observes `0777` for the directory that
+        /// holds the private key.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn redeemed_identity_modes_do_not_depend_on_the_process_umask() {
+            let mut log = TestLog::new("redeemed_identity_modes_ignore_umask");
+            let _umask = UmaskGuard::permissive();
+            let fixture = RedemptionFixture::new().await;
+
+            fixture.redeem().await.expect("redemption should succeed");
+
+            let (cert, key, ca) = (fixture.cert_path(), fixture.key_path(), fixture.ca_path());
+            assert_eq!(
+                tokio::fs::read_to_string(&cert).await.expect("read cert"),
+                "test-cert"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&key).await.expect("read key"),
+                "test-key"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&ca).await.expect("read ca"),
+                "test-ca"
+            );
+
+            let dir_mode = mode_of(&fixture.identity_dir);
+            let key_mode = mode_of(&key);
+            let cert_mode = mode_of(&cert);
+            let ca_mode = mode_of(&ca);
+            log.record(format!(
+                "dir={dir_mode:#o} key={key_mode:#o} cert={cert_mode:#o} ca={ca_mode:#o}"
+            ));
+
+            assert_eq!(
+                dir_mode,
+                0o700,
+                "identity dir {} holds a private key and must be 0700, observed {:#o}",
+                fixture.identity_dir.display(),
+                dir_mode
+            );
+            assert_eq!(
+                key_mode,
+                0o600,
+                "published key {} must be 0600, observed {:#o}",
+                key.display(),
+                key_mode
+            );
+            assert_eq!(
+                key_mode & 0o077,
+                0,
+                "published key must have no group/other bits"
+            );
+            assert_eq!(
+                cert_mode, 0o644,
+                "published cert must be 0644, observed {cert_mode:#o}"
+            );
+            assert_eq!(
+                ca_mode, 0o644,
+                "published CA must be 0644, observed {ca_mode:#o}"
+            );
         }
     }
 }

@@ -485,13 +485,74 @@ pub fn generate_ca(common_name: &str) -> Result<GeneratedCa> {
     })
 }
 
+/// Create `path` afresh with exactly `mode` and write `bytes` into it.
+///
+/// `create_new` is `O_CREAT | O_EXCL`, which never follows a symlink and never
+/// adopts an existing inode's permissions, and the mode is supplied to the
+/// creating `open(2)` so the file is never momentarily readable at the process
+/// umask. A leftover *regular* file is unlinked first so a re-run can replace
+/// it; anything else at the path (a symlink, a directory) is refused rather
+/// than removed. See
+/// <https://pubs.opengroup.org/onlinepubs/9699919799/functions/open.html>.
+fn write_ca_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write as _;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(path)
+            .with_context(|| format!("replace existing CA file {}", path.display()))?,
+        Ok(meta) => bail!(
+            "refusing to write CA material to {}: it already exists and is {}",
+            path.display(),
+            if meta.file_type().is_symlink() {
+                "a symlink"
+            } else if meta.is_dir() {
+                "a directory"
+            } else {
+                "not a regular file"
+            }
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("exclusively create {}", path.display()))?;
+    file.write_all(bytes).with_context(|| format!("write {}", path.display()))?;
+    file.sync_all().with_context(|| format!("sync {}", path.display()))?;
+    Ok(())
+}
+
 /// Write generated CA material to a directory as `ca.pem` and `ca-key.pem`.
+///
+/// `ca-key.pem` is an interception CA's **signing key**: whoever reads it can
+/// mint a certificate that every client trusting this CA will accept. It is
+/// therefore created with `0600` already in place, rather than written at the
+/// process umask (commonly `0644`) and tightened afterwards — the caller in
+/// `llm-api-proxy`'s own `main` did tighten it, but only after the bytes were
+/// on disk, and `ah-cli`'s `spawn_session_mitm_proxy` never tightened it at
+/// all.
+///
+/// The *directory* mode is deliberately left to the caller. `ca.pem` is
+/// handed to the intercepted process through `SSL_CERT_FILE` /
+/// `NODE_EXTRA_CA_CERTS`, which may run under a different uid, so this
+/// function must not unilaterally make the directory owner-only; the `0600`
+/// on the key is what keeps the signing material private either way.
 pub fn write_ca_to_dir(ca: &GeneratedCa, dir: &Path) -> Result<(PathBuf, PathBuf)> {
     std::fs::create_dir_all(dir)?;
     let cert_path = dir.join("ca.pem");
     let key_path = dir.join("ca-key.pem");
-    std::fs::write(&cert_path, ca.cert_pem.as_bytes())?;
-    std::fs::write(&key_path, ca.key_pem.as_bytes())?;
+    write_ca_file(&cert_path, ca.cert_pem.as_bytes(), 0o644)?;
+    write_ca_file(&key_path, ca.key_pem.as_bytes(), 0o600)?;
     Ok((cert_path, key_path))
 }
 
