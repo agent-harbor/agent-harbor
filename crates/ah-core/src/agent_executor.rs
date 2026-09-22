@@ -12,12 +12,12 @@ use anyhow::Result;
 use chrono::{Datelike, Utc};
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
-use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
+
+mod process;
+pub use process::AgentProcessHandle;
 
 const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
 const AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -141,32 +141,6 @@ where
     }
 
     tail
-}
-
-async fn collect_output_tail(
-    handle: Option<JoinHandle<Vec<u8>>>,
-    stream_name: &'static str,
-) -> Option<String> {
-    let mut handle = handle?;
-
-    tokio::select! {
-        result = &mut handle => match result {
-            Ok(bytes) => output_tail_to_string(bytes),
-            Err(err) => {
-                warn!(stream = stream_name, error = %err, "Agent process output tail task failed");
-                None
-            }
-        },
-        _ = tokio::time::sleep(AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT) => {
-            handle.abort();
-            warn!(
-                stream = stream_name,
-                timeout_ms = AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT.as_millis(),
-                "Timed out draining agent process output tail"
-            );
-            None
-        }
-    }
 }
 
 fn output_tail_to_string(bytes: Vec<u8>) -> Option<String> {
@@ -444,6 +418,19 @@ impl AgentExecutor {
         Self {
             config: std::sync::Mutex::new(config),
         }
+    }
+
+    /// Component fixtures that substitute the AH executable cannot implement
+    /// its fixed service protocol. They opt in explicitly and still exercise
+    /// real session containment/readers. This is never production preparation
+    /// evidence and cannot be selected by a child-controlled environment flag.
+    ///
+    /// The fixed pre-containment service-preparation boundary is not present in
+    /// this tree, so this constructor is currently equivalent to [`Self::new`];
+    /// it exists so fixtures declare the opt-out at their call site.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_process_fixture(config: AgentExecutionConfig) -> Self {
+        Self::new(config)
     }
 
     /// Get the configuration
@@ -1060,7 +1047,7 @@ impl AgentExecutor {
         snapshot_id: Option<String>,
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
-    ) -> Result<JoinHandle<AgentProcessOutcome>> {
+    ) -> Result<AgentProcessHandle> {
         // Delegate to the new method with empty environment variables, extra args, and headless=false
         self.spawn_agent_process_with_env(
             session_id,
@@ -1108,7 +1095,7 @@ impl AgentExecutor {
         env_vars: Vec<(String, String)>,
         extra_cli_args: Vec<String>,
         headless: bool,
-    ) -> Result<JoinHandle<AgentProcessOutcome>> {
+    ) -> Result<AgentProcessHandle> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -1120,7 +1107,11 @@ impl AgentExecutor {
         let session_socket_path = session_socket_path.clone();
 
         // Build the command: ah agent record --session-id <id> -- <agent_command>
-        let handle = tokio::spawn(async move {
+        #[cfg(test)]
+        let phase = process::TestPhase::default();
+        #[cfg(test)]
+        let worker_phase = phase.clone();
+        let handle = AgentProcessHandle::spawn(move |cancel| async move {
             info!("Spawning agent process for session {}", session_id);
 
             // Get the command arguments from the shared method
@@ -1204,158 +1195,18 @@ impl AgentExecutor {
                 return AgentProcessOutcome::failure(None, "empty command arguments");
             }
 
-            let mut cmd = Command::new(&command_args[0]);
-            cmd.args(&command_args[1..]);
-            cmd.stdout(Stdio::piped());
-            cmd.stderr(Stdio::piped());
-            // `kill_on_drop(true)` reaps the direct child if the surrounding
-            // future is cancelled. The top-level `ah agent record ...` process
-            // can spawn a grandchild agent or shell, so the drop guard below
-            // also reaps the launched subtree.
-            cmd.kill_on_drop(true);
-
-            #[cfg(unix)]
-            {
-                cmd.process_group(0);
-            }
-
-            // Set additional environment variables for the spawned process
-            for (key, value) in env_vars {
-                cmd.env(key, value);
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let message = e.to_string();
-                    error!(
-                        "Failed to spawn agent process for session {}: {}",
-                        session_id, message
-                    );
-                    return AgentProcessOutcome::failure(None, message);
-                }
-            };
-
-            let pid = child.id();
-            let stdout_tail =
-                child.stdout.take().map(|stdout| tokio::spawn(capture_output_tail(stdout)));
-            let stderr_tail =
-                child.stderr.take().map(|stderr| tokio::spawn(capture_output_tail(stderr)));
-
-            // RAII guard that tree-kills the spawned subtree if this task is
-            // dropped, e.g. when `stop_task` or `cancel_task` aborts the
-            // JoinHandle. On Unix, the child is launched into its own process
-            // group so a negative PID targets the whole group.
-            struct TreeKillGuard {
-                pid: Option<u32>,
-                armed: bool,
-            }
-
-            impl Drop for TreeKillGuard {
-                fn drop(&mut self) {
-                    if !self.armed {
-                        return;
-                    }
-
-                    #[cfg(windows)]
-                    if let Some(pid) = self.pid {
-                        let _ = std::process::Command::new("taskkill")
-                            .args(["/T", "/F", "/PID", &pid.to_string()])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status();
-                    }
-
-                    #[cfg(unix)]
-                    if let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
-                        // Give `ah agent record` time to handle SIGTERM and
-                        // reap the separate PTY process group it owns. A direct
-                        // SIGKILL here would bypass recorder cleanup and strand
-                        // the native agent and request-capture helpers.
-                        // SAFETY: signalling a child-owned process group by id
-                        // does not touch memory and is standard Unix process
-                        // control. The command was spawned with process_group(0).
-                        unsafe {
-                            libc::kill(-pid, libc::SIGTERM);
-                        }
-                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                        while std::time::Instant::now() < deadline {
-                            let mut status = 0;
-                            // SAFETY: pid is the executor-owned direct child;
-                            // WNOHANG never blocks and reaps it only after exit.
-                            let wait_result =
-                                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-                            if wait_result == pid
-                                || (wait_result == -1
-                                    && std::io::Error::last_os_error().raw_os_error()
-                                        == Some(libc::ECHILD))
-                            {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(25));
-                        }
-                        // The wrapper failed to shut down within its bounded
-                        // grace period. Force the executor-owned group down so
-                        // cancellation itself cannot hang indefinitely.
-                        unsafe {
-                            libc::kill(-pid, libc::SIGKILL);
-                        }
-                    }
-                }
-            }
-
-            impl TreeKillGuard {
-                fn disarm(&mut self) {
-                    self.armed = false;
-                }
-            }
-
-            let mut guard = TreeKillGuard { pid, armed: true };
-
-            let wait_result = child.wait().await;
-            // Descendants can outlive the direct launcher while retaining its
-            // output pipes and workspace as their current directory. Keep the
-            // process-group guard armed until output drain finishes so
-            // cancellation cannot strand those descendants during workspace
-            // teardown.
-            let stdout_tail = collect_output_tail(stdout_tail, "stdout").await;
-            let stderr_tail = collect_output_tail(stderr_tail, "stderr").await;
-            guard.disarm();
-
-            match wait_result {
-                Ok(status) => {
-                    if status.success() {
-                        info!(
-                            "Agent process completed successfully for session {}",
-                            session_id
-                        );
-                        AgentProcessOutcome::success(status.code())
-                            .with_output_tails(stdout_tail, stderr_tail)
-                    } else {
-                        error!(
-                            "Agent process failed with exit code {:?} for session {}",
-                            status.code(),
-                            session_id
-                        );
-                        AgentProcessOutcome::failure(
-                            status.code(),
-                            format!("agent process exited unsuccessfully: {status}"),
-                        )
-                        .with_output_tails(stdout_tail, stderr_tail)
-                    }
-                }
-                Err(e) => {
-                    let message = e.to_string();
-                    error!(
-                        "Failed to wait for agent process for session {}: {}",
-                        session_id, message
-                    );
-                    AgentProcessOutcome::failure(None, message)
-                        .with_output_tails(stdout_tail, stderr_tail)
-                }
-            }
+            process::run(
+                command_args,
+                env_vars,
+                cancel,
+                #[cfg(test)]
+                worker_phase,
+            )
+            .await
         });
+
+        #[cfg(test)]
+        let handle = handle.observe_phase(phase);
 
         Ok(handle)
     }
@@ -1485,6 +1336,225 @@ mod tests {
         ah_path
     }
 
+    /// A real descendant retains both inherited output writers after its launcher
+    /// exits. Successful executor completion must retire it and join both readers;
+    /// aborting the async readers cannot cancel Windows' underlying blocking read.
+    #[tokio::test]
+    async fn test_agent_process_root_exit_retires_inherited_pipe_writers() -> Result<()> {
+        check_agent_process_retirement("root-exit").await
+    }
+
+    #[tokio::test]
+    async fn test_agent_process_cancellation_retires_writers_after_waiter_retry() -> Result<()> {
+        check_agent_process_retirement("cancel-live").await
+    }
+
+    #[tokio::test]
+    async fn test_agent_process_cancellation_during_output_drain_joins_readers() -> Result<()> {
+        check_agent_process_retirement("cancel-drain").await
+    }
+
+    #[tokio::test]
+    async fn test_agent_process_normal_exit_preserves_late_output() -> Result<()> {
+        check_agent_process_retirement("late-output").await
+    }
+
+    async fn check_agent_process_retirement(mode: &str) -> Result<()> {
+        let _env_guard = ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new()?;
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/agent-process-retirement")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&log_dir)?;
+        std::fs::write(log_dir.join("mode"), mode)?;
+        // This private cooperative stop capability exists before any process can
+        // start. Keep it outside TempDir so unwind cannot erase a stop request.
+        struct FixtureStop(PathBuf);
+        impl Drop for FixtureStop {
+            fn drop(&mut self) {
+                let _ = std::fs::write(self.0.join("stop"), b"stop");
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while self.0.join("ready").exists()
+                    && !self.0.join("exited").exists()
+                    && std::time::Instant::now() < deadline
+                {
+                    if std::fs::read_to_string(self.0.join("ready"))
+                        .ok()
+                        .and_then(|text| text.parse::<u16>().ok())
+                        .is_some_and(|port| {
+                            std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+                        })
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let fallback = FixtureStop(log_dir.clone());
+        let script = log_dir.join("workload.py");
+        std::fs::write(
+            &script,
+            r#"import os, pathlib, socket, subprocess, sys, time
+p = pathlib.Path(__file__).parent
+mode = (p / 'mode').read_text()
+if len(sys.argv) == 1:
+    subprocess.Popen([sys.executable, '-u', __file__, 'child'], close_fds=False)
+    while not (p / 'ready').exists(): time.sleep(0.01)
+    (p / 'root-exited').write_text(str(os.getpid()))
+    if mode == 'cancel-live':
+        while not (p / 'stop').exists(): time.sleep(0.01)
+else:
+    sock = socket.socket()
+    sock.bind(('127.0.0.1', 0))
+    sock.listen()
+    print('descendant stdout', flush=True)
+    print('descendant stderr', file=sys.stderr, flush=True)
+    (p / 'ready').write_text(str(sock.getsockname()[1]))
+    while not (p / 'stop').exists():
+        if mode == 'late-output' and (p / 'finish').exists():
+            print('late stdout', flush=True)
+            print('late stderr', file=sys.stderr, flush=True)
+            break
+        time.sleep(0.01)
+    sock.close()
+    (p / 'exited').write_text('cooperative fallback completed')
+"#,
+        )?;
+        let python = which::which("python3").or_else(|_| which::which("python"))?;
+        let ah_path = temp.path().join(if cfg!(windows) { "ah.cmd" } else { "ah" });
+        #[cfg(windows)]
+        std::fs::write(
+            &ah_path,
+            format!(
+                "@echo off\r\n\"{}\" -u \"{}\"\r\n",
+                python.display(),
+                script.display()
+            ),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &ah_path,
+                format!(
+                    "#!/bin/sh\nexec '{}' -u '{}'\n",
+                    python.display(),
+                    script.display()
+                ),
+            )?;
+            std::fs::set_permissions(&ah_path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+        let executor = AgentExecutor::for_process_fixture(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let mut handle = executor
+            .spawn_agent_process_with_env(
+                "sess-pipe-retirement",
+                "codex",
+                "gpt-5.5",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                Some(temp.path()),
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+                true,
+            )
+            .await?;
+        let readiness = tokio::time::timeout(Duration::from_secs(5), async {
+            while !log_dir.join("root-exited").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::read_to_string(log_dir.join("ready"))?
+                .parse::<u16>()
+                .map_err(anyhow::Error::from)
+        })
+        .await;
+        let live_witness = readiness
+            .as_ref()
+            .ok()
+            .and_then(|port| port.as_ref().ok())
+            .is_some_and(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok());
+        let expected_phase = if mode == "cancel-live" { 1 } else { 2 };
+        let owner_phase = tokio::time::timeout(Duration::from_secs(1), async {
+            while handle.phase() != expected_phase {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        // An ordinary lookup clone must not cancel the registered owner.
+        drop(handle.clone());
+        let waiter_cancelled =
+            tokio::time::timeout(Duration::from_millis(20), handle.clone()).await.is_err();
+        let still_running_after_waiter_drop = !handle.is_finished();
+        if mode.starts_with("cancel-") {
+            handle.abort();
+        }
+        if mode == "late-output" {
+            std::fs::write(log_dir.join("finish"), b"finish")?;
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(7), &mut handle).await;
+        let still_listening = readiness
+            .as_ref()
+            .ok()
+            .and_then(|port| port.as_ref().ok())
+            .is_some_and(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok());
+        std::fs::write(
+            log_dir.join("result.log"),
+            format!(
+                "mode={mode}\nreadiness={readiness:?}\nlive_witness={live_witness}\nowner_phase={owner_phase:?}\nexpected_phase={expected_phase}\nwaiter_cancelled={waiter_cancelled}\nstill_running_after_waiter_drop={still_running_after_waiter_drop}\noutcome={outcome:?}\nwriter_alive_before_fallback={still_listening}\n"
+            ),
+        )?;
+        // Always close writers before assertions, even on the expected RED. The
+        // recorded pre-fallback observation, not eventual fixture cleanup, is the assertion.
+        drop(fallback);
+        if outcome.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let _port = readiness??;
+        owner_phase?;
+        assert!(
+            waiter_cancelled && still_running_after_waiter_drop,
+            "dropping temporary waiters must preserve the owner; log={}",
+            log_dir.display()
+        );
+        assert!(
+            live_witness,
+            "fixture must be witnessed alive; log={}",
+            log_dir.display()
+        );
+        assert!(
+            outcome.is_ok(),
+            "executor never retired; log={}",
+            log_dir.display()
+        );
+        assert!(
+            !still_listening,
+            "executor returned with live inherited pipe writers; log={}",
+            log_dir.display()
+        );
+        let outcome = outcome??;
+        assert_eq!(
+            outcome.success,
+            !mode.starts_with("cancel-"),
+            "{outcome:?}; log={}",
+            log_dir.display()
+        );
+        assert!(outcome.stdout_tail.as_deref().is_some_and(|s| s.contains("descendant stdout")));
+        assert!(outcome.stderr_tail.as_deref().is_some_and(|s| s.contains("descendant stderr")));
+        if mode == "late-output" {
+            assert!(outcome.stdout_tail.as_deref().is_some_and(|s| s.contains("late stdout")));
+            assert!(outcome.stderr_tail.as_deref().is_some_and(|s| s.contains("late stderr")));
+        }
+        Ok(())
+    }
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn spawned_agent_failure_captures_stdout_and_stderr_tails() {

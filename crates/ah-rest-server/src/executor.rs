@@ -81,6 +81,153 @@ const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cleanup_completed";
 
+/// Upper bound on how long an aborted [`join_agent_process_owner`] wrapper
+/// blocks its caller while cooperative retirement finishes.
+///
+/// `ah-core`'s retirement retries OS failures forever (`Process::retire` keeps
+/// re-issuing the Job termination / group `SIGKILL` until it is confirmed), so
+/// an unbounded barrier could pin one runtime thread for the lifetime of the
+/// server. That would be strictly worse than the blocking `Drop` tree-kill this
+/// barrier restores, which was itself bounded (`taskkill /T /F`, or
+/// `SIGTERM` -> 2s -> `SIGKILL`). The bound is an order of magnitude above the
+/// 2s graceful-drain window `ah-core` allows before escalating, so a healthy
+/// retirement never approaches it. Expiry is never a silent degradation: it is
+/// logged at `error` and the retained handle is handed to a live joiner instead
+/// of being dropped, so the owner task still cannot become detached.
+const AGENT_PROCESS_RETIREMENT_JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Adapt the executor's cooperative process owner to this server's existing
+/// `JoinHandle` registry, preserving the ordering guarantee the registry's
+/// callers depend on.
+///
+/// `AgentProcessHandle::abort` only *requests* retirement, whereas aborting a
+/// `JoinHandle` used to run the blocking tree-kill in the aborted future's
+/// `Drop` and therefore resolved only once the process tree was gone. Both
+/// callers of [`abort_and_join_agent_process_task`] (`stop_task`, `cancel_task`)
+/// proceed directly to `cleanup_provisioned_workspace`, which shells out to
+/// `ah agent workspace cleanup`, so the wrapper must not resolve while agent
+/// processes can still touch that workspace. The wrapper therefore carries an
+/// [`AgentProcessRetirementBarrier`] that blocks its own teardown on the
+/// retained handle.
+///
+/// Migrating this registry to [`ah_core::agent_executor::AgentProcessHandle`]
+/// remains the session-supervision work's job; this only restores the barrier.
+fn join_agent_process_owner(
+    session_id: &str,
+    handle: ah_core::agent_executor::AgentProcessHandle,
+) -> tokio::task::JoinHandle<AgentProcessOutcome> {
+    let mut barrier = AgentProcessRetirementBarrier {
+        session_id: session_id.to_string(),
+        handle: Some(handle.clone()),
+    };
+    tokio::spawn(async move {
+        let outcome = match handle.await {
+            Ok(outcome) => outcome,
+            Err(error) => AgentProcessOutcome::failure(
+                None,
+                format!("agent process owner did not join normally: {error}"),
+            ),
+        };
+        // The owner already joined; there is nothing left to wait for.
+        barrier.disarm();
+        outcome
+    })
+}
+
+/// Re-establishes "aborting the registry handle joins real retirement".
+///
+/// The wrapper task cannot observe its own `JoinHandle::abort`, so the only
+/// place left to re-impose the ordering is the dropped future's `Drop` — which
+/// is exactly where the pre-port `TreeKillGuard` imposed it. Dropping this
+/// barrier requests cooperative stop and then blocks until the retained
+/// `AgentProcessHandle` reports a joined outcome, so the wrapper's `JoinHandle`
+/// resolves only afterwards.
+struct AgentProcessRetirementBarrier {
+    session_id: String,
+    handle: Option<ah_core::agent_executor::AgentProcessHandle>,
+}
+
+impl AgentProcessRetirementBarrier {
+    fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+
+impl Drop for AgentProcessRetirementBarrier {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        // This barrier still holds an external owner clone, so the wrapper
+        // future's own drop is no longer what requests retirement. Request it
+        // explicitly; `AgentProcessHandle::abort` only cancels the token.
+        handle.abort();
+        if handle.is_finished() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Runtime teardown drops tasks outside any runtime context. There
+            // is no executor left to drive retirement and no workspace teardown
+            // follows, so record it rather than pretending to wait.
+            error!(
+                session_id = %self.session_id,
+                "agent process retirement could not be joined: no runtime context during drop"
+            );
+            return;
+        };
+        // Hand the retained handle to a joiner task *first*. That task owns the
+        // handle for as long as retirement takes, so the owner task cannot be
+        // left detached no matter which way the blocking wait below ends.
+        let session_id = self.session_id.clone();
+        let (retired_tx, retired_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        runtime.spawn(async move {
+            let joined = handle.await.is_ok();
+            // An `Err` here means the barrier stopped waiting first, i.e. the
+            // bound expired: report the late completion instead of losing it.
+            if retired_tx.send(()).is_err() {
+                warn!(
+                    %session_id,
+                    joined,
+                    "agent process retirement finished after the cancellation bound expired"
+                );
+            }
+        });
+        // On a current-thread runtime the joiner can only run on the very
+        // thread this drop occupies, so blocking would deadlock rather than
+        // wait (and `block_in_place` would panic). The REST server's runtime is
+        // multi-threaded (`#[tokio::main]` in `main.rs`); this arm exists so an
+        // unusual embedding degrades loudly instead of hanging.
+        if matches!(
+            runtime.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        ) {
+            error!(
+                session_id = %self.session_id,
+                "agent process retirement cannot be joined on a current-thread runtime; \
+                 workspace teardown may race surviving agent processes"
+            );
+            return;
+        }
+        // `block_in_place` hands this worker's queue to a replacement thread,
+        // so the joiner and the owner stay schedulable while this thread waits.
+        // The owner (`ah-core`'s `process::run`) only awaits its own child, its
+        // pipes and timers; it never waits on the aborting task nor on any lock
+        // the aborting task holds, so this wait cannot depend on its own
+        // completion.
+        let waited = tokio::task::block_in_place(|| {
+            retired_rx.recv_timeout(AGENT_PROCESS_RETIREMENT_JOIN_TIMEOUT)
+        });
+        if waited.is_err() {
+            error!(
+                session_id = %self.session_id,
+                timeout_secs = AGENT_PROCESS_RETIREMENT_JOIN_TIMEOUT.as_secs(),
+                "agent process retirement did not finish within the cancellation bound; \
+                 workspace teardown may race surviving agent processes"
+            );
+        }
+    }
+}
+
 async fn abort_and_join_agent_process_task(
     session_id: &str,
     handle: tokio::task::JoinHandle<AgentProcessOutcome>,
@@ -2564,7 +2711,7 @@ impl TaskExecutor {
             )
             .await
         {
-            Ok(handle) => handle,
+            Ok(handle) => join_agent_process_owner(session_id, handle),
             Err(error) => {
                 drop(running_tasks);
                 self.cleanup_session_socket(session_id).await;
@@ -3463,7 +3610,10 @@ impl TaskExecutor {
             .await?;
 
         // Store the running task handle
-        self.running_tasks.write().await.insert(session_id.to_string(), handle);
+        self.running_tasks.write().await.insert(
+            session_id.to_string(),
+            join_agent_process_owner(session_id, handle),
+        );
 
         // Native discovery is owned exclusively by the recorder process. It
         // forwards the same ownership-proven event to AHR fusion and this
@@ -8478,6 +8628,188 @@ mod tests {
         );
         std::fs::write(&log_path, "status=drop-observed-before-return\n")
             .expect("finalize cancellation log");
+    }
+
+    /// Build the fixture command line: a root process that records its own PID,
+    /// starts one long-lived descendant inside the same containment, records
+    /// that PID too, and then blocks. Killing this tree requires the real
+    /// platform containment (Windows Job object / Unix process group).
+    fn retirement_barrier_fixture_argv(
+        root_pid_path: &Path,
+        descendant_pid_path: &Path,
+    ) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                format!(
+                    "$PID | Set-Content -LiteralPath '{root}'; \
+                     $child = Start-Process -NoNewWindow -PassThru -FilePath 'cmd.exe' \
+                     -ArgumentList '/c','ping -n 600 127.0.0.1 > nul'; \
+                     $child.Id | Set-Content -LiteralPath '{descendant}'; \
+                     Start-Sleep -Seconds 600",
+                    root = root_pid_path.display(),
+                    descendant = descendant_pid_path.display(),
+                ),
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "echo $$ > '{root}'; sleep 600 & echo $! > '{descendant}'; wait",
+                    root = root_pid_path.display(),
+                    descendant = descendant_pid_path.display(),
+                ),
+            ]
+        }
+    }
+
+    fn read_recorded_pid(path: &Path) -> Option<u32> {
+        // PowerShell may prefix a BOM; keep only the digits it wrote.
+        let raw = std::fs::read_to_string(path).ok()?;
+        let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    }
+
+    /// The agent-process cancellation barrier: once
+    /// [`abort_and_join_agent_process_task`] returns for a handle produced by
+    /// [`join_agent_process_owner`], the spawned process tree must *already* be
+    /// gone -- not merely on its way out.
+    ///
+    /// This is the ordering `stop_task` and `cancel_task` depend on: both call
+    /// `abort_and_join_agent_process_task` and then run
+    /// `cleanup_session_snapshots` -> `cleanup_provisioned_workspace`, which
+    /// shells out to `ah agent workspace cleanup`. A tree that is still alive at
+    /// that instant races the workspace teardown. The port to
+    /// `AgentProcessHandle` briefly lost this because aborting the wrapper only
+    /// *requested* cooperative retirement; the barrier in
+    /// `AgentProcessRetirementBarrier::drop` restores it.
+    ///
+    /// The probe runs with no intervening `.await`, so "already dead" is what is
+    /// asserted, never "eventually dead". A real contained process is used so
+    /// the platform tree-kill is genuinely exercised. The runtime is
+    /// multi-threaded to match production (`#[tokio::main]` in `main.rs`); the
+    /// barrier deliberately refuses to block a current-thread runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_process_cancellation_joins_process_tree_retirement_before_returning() {
+        let log_path = m64_log_path("agent-process-retirement-barrier")
+            .expect("create unique retirement barrier log path");
+        std::fs::write(&log_path, "status=starting\n").expect("write initial retirement log");
+
+        let pid_dir = tempfile::tempdir().expect("create retirement fixture pid dir");
+        let root_pid_path = pid_dir.path().join("root.pid");
+        let descendant_pid_path = pid_dir.path().join("descendant.pid");
+        let argv = retirement_barrier_fixture_argv(&root_pid_path, &descendant_pid_path);
+
+        let handle = ah_core::agent_executor::AgentProcessHandle::spawn_contained_command_for_test(
+            argv.clone(),
+        );
+
+        // Wait for the tree to actually exist before cancelling it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let (root_pid, descendant_pid) = loop {
+            if let (Some(root), Some(descendant)) = (
+                read_recorded_pid(&root_pid_path),
+                read_recorded_pid(&descendant_pid_path),
+            ) {
+                break (root, descendant);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture process tree never reported its PIDs; argv={argv:?} log={}",
+                log_path.display()
+            );
+            sleep(Duration::from_millis(50)).await;
+        };
+        let log_hint = format!(
+            "log={} root_pid={root_pid} descendant_pid={descendant_pid}",
+            log_path.display()
+        );
+        std::fs::write(
+            &log_path,
+            format!("status=tree-live\nroot={root_pid}\ndescendant={descendant_pid}\n"),
+        )
+        .expect("record live retirement fixture tree");
+        assert!(
+            crate::handlers::remote_view::any_pid_alive(&[root_pid]),
+            "fixture root must be alive before cancellation; {log_hint}"
+        );
+        assert!(
+            crate::handlers::remote_view::any_pid_alive(&[descendant_pid]),
+            "fixture descendant must be alive before cancellation; {log_hint}"
+        );
+
+        let registry_handle =
+            join_agent_process_owner("agent-process-retirement-barrier", handle.clone());
+        abort_and_join_agent_process_task("agent-process-retirement-barrier", registry_handle)
+            .await;
+        // No `.await` between the join returning and the probe: this is the
+        // ordering assertion, so it must observe the instant of return.
+        let root_alive_at_return = crate::handlers::remote_view::any_pid_alive(&[root_pid]);
+        let descendant_alive_at_return =
+            crate::handlers::remote_view::any_pid_alive(&[descendant_pid]);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "status=probed\nroot={root_pid} alive_at_return={root_alive_at_return}\n\
+                 descendant={descendant_pid} alive_at_return={descendant_alive_at_return}\n"
+            ),
+        )
+        .expect("record retirement probe result");
+
+        assert!(
+            !root_alive_at_return,
+            "agent process root must already be retired when cancellation returns, \
+             otherwise workspace teardown races it; {log_hint}"
+        );
+        #[cfg(windows)]
+        assert!(
+            !descendant_alive_at_return,
+            "contained descendant must already be retired when cancellation returns; {log_hint}"
+        );
+        #[cfg(not(windows))]
+        {
+            // `kill(pid, 0)` cannot tell a terminated-but-unreaped orphan from a
+            // running process. The group `SIGKILL` has certainly been delivered
+            // by the time the root is reaped (asserted above, immediately), but
+            // clearing the orphan's zombie entry is init's asynchronous job, so
+            // only that reaping is given a bound here.
+            let reap_deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while crate::handlers::remote_view::any_pid_alive(&[descendant_pid]) {
+                assert!(
+                    std::time::Instant::now() < reap_deadline,
+                    "contained descendant survived cancellation; {log_hint}"
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        // The owner really joined rather than being left to finish later.
+        assert!(
+            handle.is_finished(),
+            "agent process owner must have joined before cancellation returned; {log_hint}"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "status=retired-before-return\n\
+                 root={root_pid} killed_before_join_returned={}\n\
+                 descendant={descendant_pid} killed_before_join_returned={}\n\
+                 owner_joined_before_return={}\n",
+                !root_alive_at_return,
+                !descendant_alive_at_return,
+                handle.is_finished(),
+            ),
+        )
+        .expect("finalize retirement barrier log");
     }
 
     #[test]

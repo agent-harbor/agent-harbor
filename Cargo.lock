@@ -1569,6 +1569,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-local-db",
+ "ah-proc-contain",
  "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",

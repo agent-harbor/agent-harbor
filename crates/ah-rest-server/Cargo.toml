@@ -310,6 +310,10 @@ ah-access-pointd = { workspace = true }
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
 ah-cli = { workspace = true }
+# The agent-process cancellation barrier regression test needs a real
+# contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
+# so the platform tree-kill is genuinely exercised rather than mocked.
+ah-core = { workspace = true, features = ["test-support"] }
 ah-domain-types = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }
