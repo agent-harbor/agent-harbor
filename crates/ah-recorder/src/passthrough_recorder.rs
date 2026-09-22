@@ -3496,9 +3496,15 @@ mod tests {
         assert!(half_close.is_ok());
         assert!(published.is_ok());
         assert_eq!(output.unwrap().unwrap(), ServerToFollower::PtyData(payload));
-        assert!(matches!(joined, Some(Err(error)) if error.is_cancelled()));
+        // Production behavior first: output survives the half-close, and
+        // retiring the owner closes BOTH stream halves. The `joined` check below
+        // is harness-shape bookkeeping about the `JoinSet`, not a claim about the
+        // recorder; asserting it first let any change that merely lets
+        // `serve_follower` return normally trip it before the both-halves-EOF
+        // claim was ever evaluated.
         eof.expect("all stream halves must retire").expect("actual EOF");
         assert!(remaining.is_empty());
+        assert!(matches!(joined, Some(Err(error)) if error.is_cancelled()));
     }
 
     /// Retain cleanup before readiness parsing, awaits, or assertions. No PID
