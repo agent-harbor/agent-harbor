@@ -24,9 +24,8 @@
 //! - Connection strings should never be logged with credentials included
 
 use crate::migrations::{
-    LegacyEvidence, POSTGRES_MIGRATOR, SQLITE_MIGRATOR, SchemaGeneration,
-    recreate_legacy_postgres_database, run_postgres_migrations, run_sqlite_migrations,
-    sqlite_schema_generation,
+    POSTGRES_MIGRATOR, SQLITE_MIGRATOR, SchemaGeneration, recreate_legacy_postgres_database,
+    run_postgres_migrations, run_sqlite_migrations, sqlite_schema_generation,
 };
 use fs2::FileExt;
 use sqlx::{
@@ -258,57 +257,6 @@ fn sqlite_journal_mode_requires_wal_transition(current_mode: &str) -> bool {
     !current_mode.eq_ignore_ascii_case("wal")
 }
 
-/// Sibling files SQLite may keep next to a database file: the write-ahead log
-/// and shared-memory index of WAL mode, and the rollback journal of the legacy
-/// DELETE journal mode. A legacy database is removed together with all of them
-/// so no stale WAL frames can be replayed into the recreated file.
-///
-/// The `.migrate.lock` sibling is deliberately *not* on this list: it is not
-/// database state (it is always empty) and it is the very file whose `flock`
-/// serializes concurrent openers, this deletion included. Unlinking it while
-/// held would let a later opener create a fresh lock file and race the
-/// recreation. See <https://www.sqlite.org/tempfiles.html>.
-const SQLITE_SIBLING_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
-
-/// Delete a legacy SQLite database file and its siblings.
-///
-/// Called with the migration lock held and no connection open on the file.
-/// Logs every path it removed at `warn`, because a user-visible database
-/// vanishing must never be silent even though it is expected and intended.
-fn delete_legacy_sqlite_database(db_path: &Path, evidence: LegacyEvidence) -> crate::Result<()> {
-    let file_name = db_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| crate::Error::generic("SQLite database path has no file name"))?;
-    let mut candidates = vec![db_path.to_path_buf()];
-    candidates.extend(
-        SQLITE_SIBLING_SUFFIXES
-            .iter()
-            .map(|suffix| db_path.with_file_name(format!("{file_name}{suffix}"))),
-    );
-    tracing::warn!(
-        database = %db_path.display(),
-        reason = %evidence,
-        "deleting legacy SQLite database: it was migrated by the retired incremental migration \
-         chain and is recreated from the genesis migration (docs/Database-Migrations.md)"
-    );
-    let mut deleted = Vec::new();
-    for candidate in candidates {
-        match std::fs::remove_file(&candidate) {
-            Ok(()) => deleted.push(candidate.display().to_string()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(crate::Error::generic(format!(
-                    "failed to delete legacy SQLite database file {}: {error}",
-                    candidate.display()
-                )));
-            }
-        }
-    }
-    tracing::warn!(deleted = ?deleted, "legacy SQLite database files deleted");
-    Ok(())
-}
-
 /// The connect options every SQLite migration connection is established with.
 ///
 /// File databases are transitioned to WAL explicitly by the caller, after
@@ -406,9 +354,12 @@ async fn recreate_legacy_sqlite_database(
     })?;
     // Every connection must be closed before the file is unlinked, otherwise
     // SQLite keeps writing into the orphaned inode and the WAL siblings would
-    // be recreated behind our back.
+    // be recreated behind our back. The deletion runs with the migration lock
+    // held; the `.migrate.lock` sibling itself is never deleted (see the
+    // helper's documentation), because it is the very file whose `flock`
+    // serializes concurrent openers, this deletion included.
     pool.close().await;
-    delete_legacy_sqlite_database(&db_path, evidence)?;
+    ah_db_migrations::delete_legacy_sqlite_database(&db_path, &evidence)?;
     connect_sqlite_migration_pool(migration_url, config).await
 }
 
@@ -2403,38 +2354,6 @@ mod tests {
 
         first.close().await;
         second.close().await;
-    }
-
-    #[test]
-    fn delete_legacy_sqlite_database_removes_exactly_the_database_and_its_siblings() {
-        let mut log = TestLog::new("delete-legacy-sqlite-siblings");
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = dir.path().join("daemon.sqlite");
-        let removed = ["", "-wal", "-shm", "-journal"]
-            .map(|suffix| dir.path().join(format!("daemon.sqlite{suffix}")));
-        let kept = [
-            dir.path().join("daemon.sqlite.migrate.lock"),
-            dir.path().join("other.sqlite"),
-            dir.path().join("daemon.sqlite.bak"),
-        ];
-        for path in removed.iter().chain(kept.iter()) {
-            std::fs::write(path, b"x").expect("write fixture file");
-        }
-
-        delete_legacy_sqlite_database(&db, LegacyEvidence::SqlxMigrationsTable)
-            .expect("delete legacy database");
-
-        for path in &removed {
-            log.record(format!("removed {}", path.display()));
-            assert!(!path.exists(), "{} must be deleted", path.display());
-        }
-        for path in &kept {
-            log.record(format!("kept {}", path.display()));
-            assert!(path.exists(), "{} must be left alone", path.display());
-        }
-        // Idempotent: a second deletion with nothing left is not an error.
-        delete_legacy_sqlite_database(&db, LegacyEvidence::SqlxMigrationsTable)
-            .expect("deleting an already-deleted database is a no-op");
     }
 
     #[test]

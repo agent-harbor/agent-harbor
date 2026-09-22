@@ -102,9 +102,10 @@ async fn write_legacy_sqlite_specimen(path: &Path) {
     // Do not close cleanly: a clean close checkpoints and removes the WAL.
     // Dropping without `close()` leaves the WAL/SHM behind like a crashed
     // process would. (The exact sibling set the deletion removes is covered
-    // by the unit test of `delete_legacy_sqlite_database` in `connection.rs`;
-    // SQLite itself rewrites siblings on every open, so an integration test
-    // cannot observe them reliably.)
+    // by the `delete_legacy_sqlite_database` test in
+    // `crates/ah-db-migrations/tests/runner.rs`; SQLite itself rewrites
+    // siblings on every open, so an integration test cannot observe them
+    // reliably.)
     drop(connection);
 }
 

@@ -1657,6 +1657,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-db-migrations"
+version = "0.6.0"
+dependencies = [
+ "hex",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ah-delegated-agent-session"
 version = "0.6.0"
 dependencies = [
@@ -2180,6 +2194,7 @@ version = "0.6.0"
 dependencies = [
  "ah-activation-store",
  "ah-connectivity",
+ "ah-db-migrations",
  "ah-domain-types",
  "ah-vault-crypto",
  "anyhow",

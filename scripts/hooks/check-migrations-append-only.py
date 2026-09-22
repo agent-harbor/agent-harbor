@@ -35,7 +35,7 @@
 #
 # `normalize_sql` below is a line-for-line port of
 # `ah_local_db::migrations::normalize_migration_sql`
-# (crates/ah-local-db/src/migrations.rs), where the rules are documented. Both
+# (crates/ah-db-migrations/src/normalize.rs), where the rules are documented. Both
 # implementations are run over `tests/fixtures/sql-normalization/` by their
 # respective test suites; change them together.
 #
@@ -102,7 +102,7 @@ def normalize_sql(sql: str) -> str:
     trimmed; string literals, E-strings, dollar-quoted strings and quoted
     identifiers (`"`, backtick, `[]`) copied verbatim. Block comments do not
     nest; an unterminated comment or literal runs to the end of the input.
-    See `normalize_migration_sql` in crates/ah-local-db/src/migrations.rs for
+    See `normalize_migration_sql` in crates/ah-db-migrations/src/normalize.rs for
     the rationale behind every rule."""
     n = len(sql)
     out: list[str] = []

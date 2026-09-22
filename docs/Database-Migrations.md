@@ -8,13 +8,51 @@ same file as the daemon database). It is enforced by
 `migrations-append-only` pre-commit hook; read both when changing anything
 under a migration directory.
 
+## The shared runner: `ah-db-migrations`
+
+There is one implementation of this policy, the `ah-db-migrations` crate
+(`crates/ah-db-migrations`). It normalizes and checksums SQL, plans what is
+pending against the recorded history (refusing dirty, unknown, modified and
+back-dated rows), applies each pending migration with its tracking row in one
+transaction, classifies a database as empty / current / legacy, and recreates
+legacy databases (SQLite file deletion, PostgreSQL `DROP`/`CREATE DATABASE`).
+Every consumer hands it data only:
+
+- its migration files, embedded with `sqlx::migrate!` (a `Migrator`);
+- a `MigrationConfig`: the **tracking table** it records into, the **product
+  marker tables** that identify a legacy database of its product when no
+  tracking table exists, the **legacy tracking tables** (by default SQLx's
+  `_sqlx_migrations`) whose presence marks a legacy database, and a
+  `TransitionPolicy` listing the versions a retired runner of its own once
+  recorded with raw-byte checksums (empty for every new consumer).
+
+`ah-local-db` is one consumer (`crates/ah-local-db/src/migrations.rs`:
+`MIGRATION_CONFIG`, the two migrators and thin wrappers that map the runner's
+errors onto `ah_local_db::Error`); the billing database in the platform
+repository (`platform/crates/ah-billing`, its own database behind
+`BILLING_DATABASE_URL`) is the second.
+
+### Tracking-table rule for shared databases
+
+The tracking table defaults to `ah_schema_migrations`
+(`ah_db_migrations::DEFAULT_TRACKING_TABLE`). A consumer that **owns its
+database outright** keeps the default. Consumers that **share one database or
+one SQLite file must each use a distinct tracking table**
+(`MigrationConfig::with_tracking_table`), because the runner refuses a history
+that mentions versions it does not embed (`was previously applied but is
+missing in the resolved migrations`): two migration sets recorded in the same
+table would refuse each other on every open. The runner validates the name
+(`[A-Za-z_][A-Za-z0-9_]*`; it is interpolated into DDL) and refuses a name
+that is also listed as a legacy tracking table or a product marker table. Both
+cases are covered by `crates/ah-db-migrations/tests/runner.rs`.
+
 ## Layout
 
-| Root                                           | Backend    | Applied by                                                                                    |
-| ---------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------- |
-| `crates/ah-local-db/migrations/*.sql`          | SQLite     | `ah_local_db::migrations::run_sqlite_migrations` on every open                                |
-| `crates/ah-local-db/migrations/postgres/*.sql` | PostgreSQL | `ah_local_db::migrations::run_postgres_migrations` (open paths and the `ah-migrate` one-shot) |
-| `crates/ah-notification-routing/migrations/`   | SQLite     | `NotificationStore::run_migrations` (raw DDL, no tracking table)                              |
+| Root                                           | Backend    | Applied by                                                                                                                                                                   |
+| ---------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/ah-local-db/migrations/*.sql`          | SQLite     | `ah_db_migrations::run_sqlite_migrations` via `ah_local_db::migrations::run_sqlite_migrations` on every open                                                                 |
+| `crates/ah-local-db/migrations/postgres/*.sql` | PostgreSQL | `ah_db_migrations::run_postgres_migrations` via `ah_local_db::migrations::run_postgres_migrations` (open paths and the `ah-migrate` one-shot)                                |
+| `crates/ah-notification-routing/migrations/`   | SQLite     | `NotificationStore::run_migrations` (raw DDL applied to an empty database and validated against the catalog on every start; no tracking table, not yet on the shared runner) |
 
 `ah-local-db` migration files follow SQLx's reversible naming,
 `<version>_<description>.up.sql` plus a matching `.down.sql`, and are embedded
@@ -74,9 +112,10 @@ commit message, and still has to update the pin manifest.
 ## Checksums
 
 Three places have to agree on what "the meat" of a migration is — the runner
-(`ah_local_db::migrations::normalize_migration_sql` / `migration_checksum`),
-the pin test, and the pre-commit hook (`normalize_sql` in
-`scripts/hooks/check-migrations-append-only.py`, a line-for-line port). The
+(`ah_db_migrations::normalize_sql` / `checksum`, re-exported by
+`ah_local_db::migrations` as `normalize_migration_sql` /
+`migration_checksum`), the pin test, and the pre-commit hook (`normalize_sql`
+in `scripts/hooks/check-migrations-append-only.py`, a line-for-line port). The
 checksum is the SHA-384 of the UTF-8 bytes of the normalized SQL, where
 normalization is:
 
@@ -103,7 +142,7 @@ normalization is:
 The corpus `tests/fixtures/sql-normalization/` holds inputs and expected
 outputs that both implementations must reproduce byte for byte; the Rust half
 of that proof is `normalization_corpus_agrees_with_expected_outputs` in
-`migration_policy.rs`, the Python half is
+`crates/ah-db-migrations/tests/sql_normalization_corpus.rs`, the Python half is
 `scripts/test_check_migrations_append_only.py`, and the pin test additionally
 runs the hook's `--checksum` mode over the real migration files and compares.
 
@@ -119,6 +158,11 @@ comment edits), it rewrites the row to the normalized checksum once, logs the
 rewrite at `warn` level, and continues. Only the genesis version is eligible
 — no later migration was ever recorded with a raw-byte checksum — and any
 other checksum is refused as modified, exactly as before.
+
+In the shared runner this is data, not code: `ah-local-db` passes a
+`TransitionPolicy` with one `RawChecksumTransition { version: GENESIS_VERSION,
+raw_checksums_hex: &GENESIS_RAW_BYTE_CHECKSUMS_2026_09_21 }` in its
+`MIGRATION_CONFIG`. Other consumers pass `TransitionPolicy::NONE`.
 
 ## Adding a migration
 
@@ -149,7 +193,10 @@ hosted test fixtures relocate the product schema.
 Databases migrated by the retired incremental chain still carry SQLx's
 `_sqlx_migrations` tracking table (the genesis runner uses
 `ah_schema_migrations`). They predate the product's first release and hold no
-data anyone needs, so they are **recreated automatically**:
+data anyone needs, so they are **recreated automatically** (the helpers are
+`ah_db_migrations::delete_legacy_sqlite_database` and
+`ah_db_migrations::recreate_legacy_postgres_database`; `ah-local-db` decides
+_when_ to call them):
 
 - **SQLite:** `Database::open` deletes the database file together with its
   `-wal`, `-shm` and `-journal` siblings and recreates it from genesis. It logs
@@ -163,11 +210,14 @@ data anyone needs, so they are **recreated automatically**:
   `connect_existing_postgres` (the runtime role) refuses a legacy database
   instead of serving from it.
 
-Detection is conservative: a database is legacy if it has `_sqlx_migrations`,
-or the product's core tables (`sessions`, `tasks`) without any tracking table.
-A database that already has `ah_schema_migrations` is never recreated; one
-that has both tracking tables is refused rather than guessed at. A database
-with only foreign (platform-owned) tables is treated as empty.
+Detection is conservative: a database is legacy if it has a configured legacy
+tracking table (`_sqlx_migrations`), or all of the consumer's product marker
+tables (`sessions`, `tasks` for `ah-local-db`) without any tracking table.
+A database that already has the consumer's tracking table is never recreated;
+one that has both tracking tables is refused rather than guessed at. A
+database with only foreign tables (another consumer's, or platform-owned) is
+treated as empty — which is also why a consumer sharing a database must list
+only tables _it_ owns as product markers.
 
 The in-place hosted upgrade machinery this replaced — the tenants→orgs schema
 expansion, the pre-rebrand→`agentharborfs` column bridge, checksum-rewrite

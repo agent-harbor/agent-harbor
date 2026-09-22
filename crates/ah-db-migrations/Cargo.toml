@@ -1,0 +1,40 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-db-migrations"
+description = "Shared schema-migration runner for Agent Harbor databases: normalized-SQL checksums, forward-only planning, per-consumer tracking tables and legacy-database recreation (SQLite + PostgreSQL)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Checksums are rendered as lowercase hex in tracking-table diagnostics, the
+# pin manifest and the raw-checksum transition data consumers pass in.
+hex = { workspace = true }
+# SHA-384 over the normalized SQL, the same digest SQLx uses for its raw-byte
+# checksum so the two are directly comparable during the one-time transition.
+sha2 = { workspace = true }
+# The migration *files* are resolved and embedded by consumers with
+# `sqlx::migrate!`; this crate applies them over concrete SQLite / PostgreSQL
+# connections. No `any` feature: the tracking-table DDL and the placeholder
+# syntax differ per backend, so the runner is monomorphic per backend.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "sqlite",
+  "postgres",
+  "migrate",
+] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Integration tests open per-test on-disk SQLite files and a per-test
+# PostgreSQL database (DATABASE_URL from scripts/with-ephemeral-postgres.sh).
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Unique per-test log file names (tests/support/test_log.rs).
+uuid = { workspace = true }
