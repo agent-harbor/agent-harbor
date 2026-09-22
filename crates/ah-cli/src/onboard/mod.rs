@@ -17,6 +17,7 @@
 //! discover installed multiplexers and agents. All diagnostic output is routed
 //! to log files to keep the interactive UI clean.
 
+pub mod backend;
 pub(crate) mod config_writer;
 pub(crate) mod detection;
 pub(crate) mod wizard;

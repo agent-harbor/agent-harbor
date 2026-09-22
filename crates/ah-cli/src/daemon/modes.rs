@@ -162,7 +162,7 @@ pub fn daemon_autostart_spec() -> Result<AutostartSpec> {
         .with_environment(daemon_identity_environment()))
 }
 
-fn run_autostart(verb: ModeVerb) -> Result<AutostartReport> {
+pub(crate) fn run_autostart(verb: ModeVerb) -> Result<AutostartReport> {
     let engine = AutostartEngine::for_current_host(DAEMON_APP)
         .context("resolve the per-user login registration paths")?;
     let spec = daemon_autostart_spec()?;
@@ -239,7 +239,10 @@ impl RemoteTasksArgs {
     }
 }
 
-async fn run_remote_tasks(verb: ModeVerb, config: &ConfigResult) -> Result<RemoteTasksReport> {
+pub(crate) async fn run_remote_tasks(
+    verb: ModeVerb,
+    config: &ConfigResult,
+) -> Result<RemoteTasksReport> {
     let key = ResidentMode::AcceptRemoteTasks.config_key();
     let mut notes = Vec::new();
     let mut config_file = None;
@@ -366,7 +369,7 @@ async fn run_remote_tasks(verb: ModeVerb, config: &ConfigResult) -> Result<Remot
 /// A [`fleet::FleetContext`] whose `accept_remote_tasks` is the value this
 /// invocation just decided, rather than the one the on-disk config had when the
 /// process started.
-fn reconciliation_context(
+pub(crate) fn reconciliation_context(
     config: &ConfigResult,
     accept_remote_tasks: bool,
 ) -> Result<fleet::FleetContext> {
@@ -381,7 +384,7 @@ fn reconciliation_context(
 /// "Signed in" is the availability precondition for this mode; the session's
 /// freshness is the daemon's problem, and reporting `not-signed-in` for a merely
 /// expired token would tell the user to do the wrong thing.
-fn platform_session_exists(ctx: &fleet::FleetContext) -> bool {
+pub(crate) fn platform_session_exists(ctx: &fleet::FleetContext) -> bool {
     crate::login::session::SessionStore::load(&ctx.session_path)
         .map(|store| !store.is_empty())
         .unwrap_or(false)
