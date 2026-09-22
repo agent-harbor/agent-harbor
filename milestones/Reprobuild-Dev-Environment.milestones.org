@@ -1519,14 +1519,32 @@
             first recipe, with its 1356-archive =npm-build-closure.manifest=
             committed beside it (the same closure =installClosure= validated).
 
-          All four compile, and the provider binary builds with the convention
-          registered (=nim c -d:reproProviderMode= exit 0). What remains for
-          gemini is the heavy integration RUN — 1356 fetches + the monorepo
-          bundle — which needs the rebuilt engine installed and is
-          compute/engine-bound, not a further mechanism. =codex= reuses the
-          existing =from-source-cargo= convention on the Rust 1.94 floor and
-          needs only its committed =cargo-vendor.manifest= authored plus the
-          crates build; no new mechanism.
+          All four compile, and — beyond compilation — the tier is verified
+          THROUGH THE REAL ENGINE at graph-emission depth, which is what
+          caught the one composition bug the unit tests could not. Rebuilding
+          the engine (=scripts/build_apps.sh=) so its per-project
+          provider-compile hosts the new convention, then =repro graph
+          packages/source/gemini-cli --tool-provisioning=path= emits the whole
+          from-source-npm chain with zero out-of-fragment errors:
+          =npm-fetch-geminiCliSource= (deps []) -> =npm-vendor-geminiCliSource=
+          (deps [npm-fetch]) -> =node-build-geminiCliSource= (deps [npm-vendor])
+          -> =node-install-geminiCliSource= (deps [node-build]). The bug it
+          surfaced: =node_package= referenced the vendor action by id without
+          emitting it, so the build-block fragment carried an edge whose
+          dependency lived only in the convention's separate fragment, which
+          the engine rejects ("graph edge references a node outside its
+          fragment"). Fixed by mirroring =cargo_package= — =node_package= now
+          emits its OWN fetch (shared =.repro/fetch= path) and vendor, which
+          coalesce with the convention's same-output / same-id nodes, exactly
+          as =from-source-cargo= composes with =cargo_package= (reprobuild
+          =fix(node_package): emit fetch+vendor so the build-block fragment is
+          self-contained=). So the mechanism is proven to produce a correct,
+          well-formed action graph end to end; what remains for gemini is only
+          the heavy integration RUN — 1356 fetches + the monorepo bundle —
+          which is compute/network-bound, not a further mechanism. =codex=
+          reuses the existing =from-source-cargo= convention on the Rust 1.94
+          floor and needs only its committed =cargo-vendor.manifest= authored
+          plus the crates build; no new mechanism.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
