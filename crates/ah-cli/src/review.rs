@@ -5736,6 +5736,11 @@ async fn merge_review_branches(
     targets: &[ReviewMergeBranch],
     mode: CoordinatorBranchMode,
 ) -> anyhow::Result<ReviewMergeOutcome> {
+    // Refuse before touching the repository when a reviewer branch would land a
+    // submodule pointer that only exists inside that reviewer's workspace. This
+    // runs first so nothing is created, switched, or merged on a refusal.
+    ensure_reviewer_gitlinks_published(repo_root, base, targets)?;
+
     // Capture where the user was BEFORE we move HEAD. We need this to
     // restore them on success (Bug G in the 2026-05-30 platform security
     // campaign findings).
@@ -6237,6 +6242,10 @@ async fn push_current_branch(repo_root: &Path) -> anyhow::Result<()> {
         );
     }
 
+    // Defence in depth: whatever route a submodule pointer bump took to this
+    // branch, a submodule commit that only exists locally must not be published.
+    ensure_pushed_gitlinks_published(repo_root)?;
+
     let push = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -6291,6 +6300,510 @@ fn unmerged_paths(repo_root: &Path) -> anyhow::Result<Vec<String>> {
         .filter(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Submodule publication guard
+//
+// A reviewer that runs inside a VM or a devcontainer owns a private clone of
+// the superproject *and* of every submodule. When such a reviewer fixes
+// something inside a submodule it commits there and bumps the superproject
+// gitlink (tree entry mode 160000) to a commit that exists ONLY inside that
+// reviewer's workspace. Merging that branch records a superproject pointer
+// nobody else can fetch: `git submodule update` then fails for every consumer,
+// and the fix itself is lost with the reviewer's workspace. Observed twice on
+// this repository (`review(idioms)` landing gitlink `b70e3afbc6` and
+// `review(test-integrity)` landing `627c7d2d36cc`, both unreachable); only a
+// simultaneous reviewer failure kept `--push-policy on-pass` from publishing
+// the broken superproject.
+//
+// The guard therefore runs on both completion paths:
+//   * before the coordinator merge builds `ah-review/<run-id>` (so nothing is
+//     merged and every reviewer branch survives for a retry), and
+//   * before a policy-driven push, as defence in depth: a submodule commit
+//     that exists only on this machine must never leave it, no matter how the
+//     gitlink reached the branch.
+//
+// Reachability formulation: a gitlink target counts as published when its
+// object exists in the submodule clone AND
+// `git -C <sub> rev-list --count <sha> --not --remotes` reports 0 — i.e. every
+// commit reachable from the target is also reachable from some `refs/remotes/*`
+// ref. That plumbing form is preferred over
+// `git -C <sub> branch -r --contains <sha>` because:
+//   * it is plumbing with a machine-readable count, so it does not depend on
+//     `git branch` porcelain (`column.ui`, `branch.sort`, i18n, pager);
+//   * `--remotes` covers every ref under `refs/remotes/`, including refs that a
+//     non-default fetch refspec created and that `git branch -r` would not list;
+//   * `git branch -r --contains <local-only-sha>` exits ZERO with empty stdout,
+//     so any caller that inspects the exit status instead of the output would
+//     silently pass exactly the dangerous case, whereas a count is unambiguous;
+//   * it walks only the target's own ancestry instead of every remote tip.
+// A missing object makes `rev-list` fail with `fatal: bad object`, so the
+// cheaper `git cat-file -e <sha>^{commit}` existence probe runs first and the
+// two failure modes are reported distinctly. Every unverifiable case (submodule
+// not initialized, git failure, unparsable output) refuses as well: the guard
+// fails closed.
+// ---------------------------------------------------------------------------
+
+/// Tree entry mode git uses for a submodule pointer (gitlink).
+const GITLINK_TREE_MODE: &str = "160000";
+
+/// One gitlink value that a set of commits would introduce into the
+/// superproject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GitlinkBump {
+    /// Submodule directory exactly as recorded in the superproject tree.
+    pub submodule_path: String,
+    /// Commit the superproject tree would point at.
+    pub target_sha: String,
+}
+
+/// Publication verdict for a single gitlink target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GitlinkPublication {
+    /// The object exists in the submodule clone and is reachable from at least
+    /// one remote-tracking ref, so every consumer can fetch it.
+    Published,
+    /// The object is not in the submodule clone at all — the classic
+    /// "the reviewer's VM is gone" case.
+    MissingObject,
+    /// The object exists locally but no remote-tracking ref contains it.
+    LocalOnly,
+    /// Publication could not be determined (submodule not initialized, git
+    /// failure). Treated as a refusal so the guard fails closed.
+    Unverifiable(String),
+}
+
+impl GitlinkPublication {
+    fn is_published(&self) -> bool {
+        matches!(self, Self::Published)
+    }
+
+    /// Operator-facing explanation naming the submodule clone that was probed.
+    fn explain(&self, submodule_dir: &Path, sha: &str) -> String {
+        let dir = submodule_dir.display();
+        match self {
+            Self::Published => "reachable from a remote-tracking ref".to_string(),
+            Self::MissingObject => format!(
+                "the commit object does not exist in the submodule clone at {dir}; \
+                 it only ever existed in the workspace that created it"
+            ),
+            Self::LocalOnly => format!(
+                "the commit exists in {dir} but is not reachable from any remote-tracking ref \
+                 (`git -C {dir} rev-list --count {sha} --not --remotes` is non-zero)"
+            ),
+            Self::Unverifiable(reason) => {
+                format!("publication could not be verified for {dir}: {reason}")
+            }
+        }
+    }
+}
+
+/// A refused gitlink together with the context it came from (which reviewer
+/// branch, or which not-yet-published commit).
+struct GitlinkRefusal {
+    origin: String,
+    bump: GitlinkBump,
+    verdict: GitlinkPublication,
+}
+
+/// Run a read-only git command in `repo` and return stdout, failing with the
+/// command's stderr. `GIT_TERMINAL_PROMPT=0` keeps a partial/promisor clone
+/// from blocking the coordinator on a credential prompt.
+fn run_git_read(repo: &Path, args: &[&str], what: &str) -> anyhow::Result<Vec<u8>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .with_context(|| format!("failed to run `git {what}` in {}", repo.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "`git {what}` failed in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// Parse `--raw -z` diff records and return the gitlink values their
+/// *destination* side introduces.
+///
+/// The `-z` record layout is `:<src-mode> <dst-mode> <src-sha> <dst-sha>
+/// <status>\0<path>\0`, with a second path field for rename/copy statuses. NUL
+/// separation is used instead of the newline form so a submodule path
+/// containing a space, a quote, or a non-ASCII byte cannot be mis-parsed.
+fn parse_raw_gitlink_bumps(raw: &[u8], what: &str) -> anyhow::Result<Vec<GitlinkBump>> {
+    let text = String::from_utf8_lossy(raw);
+    let mut fields = text.split('\0').filter(|field| !field.is_empty());
+    let mut bumps = Vec::new();
+    while let Some(info) = fields.next() {
+        anyhow::ensure!(
+            info.starts_with(':'),
+            "unexpected `git {what}` raw record {info:?}: expected a metadata field starting with ':'"
+        );
+        anyhow::ensure!(
+            !info.starts_with("::"),
+            "unexpected combined-diff record {info:?} from `git {what}`: \
+             the submodule guard needs per-parent records to attribute a gitlink change"
+        );
+        let meta: Vec<&str> = info[1..].split(' ').filter(|field| !field.is_empty()).collect();
+        anyhow::ensure!(
+            meta.len() >= 5,
+            "unexpected `git {what}` raw record {info:?}: expected at least 5 metadata fields"
+        );
+        let (dst_mode, src_sha, dst_sha, status) = (meta[1], meta[2], meta[3], meta[4]);
+        let path = fields.next().with_context(|| {
+            format!("truncated `git {what}` raw record {info:?}: missing path field")
+        })?;
+        // Rename/copy records carry `<src-path>\0<dst-path>`; the destination
+        // path is the one the resulting tree uses.
+        let dst_path = if status.starts_with('R') || status.starts_with('C') {
+            fields.next().with_context(|| {
+                format!("truncated `git {what}` raw record {info:?}: missing destination path")
+            })?
+        } else {
+            path
+        };
+        // Only a gitlink the destination tree actually carries can poison the
+        // superproject: a removed submodule (all-zero destination) or an
+        // unchanged pointer needs no publication check.
+        if dst_mode != GITLINK_TREE_MODE || dst_sha == src_sha {
+            continue;
+        }
+        if dst_sha.bytes().all(|byte| byte == b'0') {
+            continue;
+        }
+        bumps.push(GitlinkBump {
+            submodule_path: dst_path.to_string(),
+            target_sha: dst_sha.to_string(),
+        });
+    }
+    Ok(bumps)
+}
+
+fn git_merge_base(repo: &Path, first: &str, second: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", first, second])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
+}
+
+/// Gitlink values `branch` introduces relative to `base`.
+///
+/// The comparison point is `git merge-base <base> <branch>` (falling back to
+/// `base`) so a pointer that moved on the *base* side is never misattributed to
+/// the reviewer; the push guard is what catches an unpublished gitlink that was
+/// already sitting on the invoking branch.
+fn gitlink_bumps_introduced_by_branch(
+    repo: &Path,
+    base: &str,
+    branch: &str,
+) -> anyhow::Result<Vec<GitlinkBump>> {
+    let comparison_base = git_merge_base(repo, base, branch).unwrap_or_else(|| base.to_string());
+    let what = format!("diff --raw {comparison_base} {branch}");
+    let raw = run_git_read(
+        repo,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            &comparison_base,
+            branch,
+            "--",
+        ],
+        &what,
+    )?;
+    parse_raw_gitlink_bumps(&raw, &what)
+}
+
+/// Gitlink values `commit` introduces relative to its parents (or the empty
+/// tree for a root commit). `-m` splits merge commits into per-parent diffs so
+/// a pointer that arrived through either side is inspected.
+fn gitlink_bumps_introduced_by_commit(
+    repo: &Path,
+    commit: &str,
+) -> anyhow::Result<Vec<GitlinkBump>> {
+    let what = format!("diff-tree --raw {commit}");
+    let raw = run_git_read(
+        repo,
+        &[
+            "diff-tree",
+            "--raw",
+            "-z",
+            "-r",
+            "-m",
+            "--root",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-commit-id",
+            commit,
+            "--",
+        ],
+        &what,
+    )?;
+    parse_raw_gitlink_bumps(&raw, &what)
+}
+
+/// Commits a push would publish: everything reachable from `HEAD` that no
+/// remote-tracking ref already contains.
+///
+/// This is deliberately not `@{u}..HEAD`: it stays correct when the upstream
+/// ref has never been fetched, it covers the case where the branch is pushed to
+/// a remote other than the configured upstream, and it asks the same "not on
+/// any remote" question the per-submodule check asks.
+fn commits_pending_publication(repo: &Path) -> anyhow::Result<Vec<String>> {
+    let raw = run_git_read(
+        repo,
+        ["rev-list", "--reverse", "HEAD", "--not", "--remotes", "--"].as_slice(),
+        "rev-list --reverse HEAD --not --remotes",
+    )?;
+    Ok(String::from_utf8_lossy(&raw)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+/// Decide whether the submodule commit a gitlink points at is fetchable by
+/// anyone else. See the module-section comment above for why reachability is
+/// expressed as `rev-list --count <sha> --not --remotes`.
+fn verify_gitlink_publication(repo_root: &Path, bump: &GitlinkBump) -> GitlinkPublication {
+    let submodule_dir = repo_root.join(&bump.submodule_path);
+    // The submodule must be a repository in its own right. `rev-parse
+    // --show-toplevel` is the discriminating probe: for an uninitialized
+    // submodule (an empty placeholder directory inside the superproject
+    // worktree) git walks UP and answers with the *superproject*, so a bare
+    // `--git-dir` success would silently make every later probe inspect the
+    // wrong object store. Comparing the answer with the submodule directory
+    // catches that, and it still works for submodules whose real git dir lives
+    // in `.git/modules/<name>` because `--show-toplevel` reports the worktree.
+    match std::process::Command::new("git")
+        .arg("-C")
+        .arg(&submodule_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let toplevel = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            let same_repo = match (toplevel.canonicalize(), submodule_dir.canonicalize()) {
+                (Ok(found), Ok(expected)) => found == expected,
+                // Fall back to a textual comparison when canonicalization fails
+                // (e.g. a path we may not stat); a mismatch still refuses.
+                _ => toplevel == submodule_dir,
+            };
+            if !same_repo {
+                return GitlinkPublication::Unverifiable(format!(
+                    "{} is not an initialized submodule clone (git resolves it to the repository \
+                     at {}); run `git -C {} submodule update --init {}` and retry",
+                    submodule_dir.display(),
+                    toplevel.display(),
+                    repo_root.display(),
+                    bump.submodule_path
+                ));
+            }
+        }
+        Ok(_) => {
+            return GitlinkPublication::Unverifiable(format!(
+                "no initialized submodule clone at {}; run \
+                 `git -C {} submodule update --init {}` and retry",
+                submodule_dir.display(),
+                repo_root.display(),
+                bump.submodule_path
+            ));
+        }
+        Err(error) => {
+            return GitlinkPublication::Unverifiable(format!("failed to run git: {error}"));
+        }
+    }
+
+    // Existence first, so a vanished object is reported as such instead of as
+    // `fatal: bad object` from the reachability walk below.
+    let commitish = format!("{}^{{commit}}", bump.target_sha);
+    match std::process::Command::new("git")
+        .arg("-C")
+        .arg(&submodule_dir)
+        .args(["cat-file", "-e", &commitish])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    {
+        Ok(output) if output.status.success() => {}
+        Ok(_) => return GitlinkPublication::MissingObject,
+        Err(error) => {
+            return GitlinkPublication::Unverifiable(format!(
+                "failed to run git cat-file: {error}"
+            ));
+        }
+    }
+
+    let count = match std::process::Command::new("git")
+        .arg("-C")
+        .arg(&submodule_dir)
+        .args([
+            "rev-list",
+            "--count",
+            &bump.target_sha,
+            "--not",
+            "--remotes",
+            "--",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        Ok(output) => {
+            return GitlinkPublication::Unverifiable(format!(
+                "`git rev-list --count {} --not --remotes` failed: {}",
+                bump.target_sha,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Err(error) => {
+            return GitlinkPublication::Unverifiable(format!(
+                "failed to run git rev-list: {error}"
+            ));
+        }
+    };
+    match count.parse::<u64>() {
+        Ok(0) => GitlinkPublication::Published,
+        Ok(_) => GitlinkPublication::LocalOnly,
+        Err(error) => GitlinkPublication::Unverifiable(format!(
+            "could not parse `git rev-list --count` output {count:?}: {error}"
+        )),
+    }
+}
+
+fn format_gitlink_refusals(repo_root: &Path, refusals: &[GitlinkRefusal]) -> String {
+    refusals
+        .iter()
+        .map(|refusal| {
+            let submodule_dir = repo_root.join(&refusal.bump.submodule_path);
+            format!(
+                "  - {}: submodule {} -> {}: {}",
+                refusal.origin,
+                refusal.bump.submodule_path,
+                refusal.bump.target_sha,
+                refusal.verdict.explain(&submodule_dir, &refusal.bump.target_sha)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Merge-path guard: refuse the coordinator merge when any reviewer branch
+/// would land a submodule pointer that no submodule remote can serve.
+///
+/// Refusal is per-run rather than per-reviewer on purpose. `merge_review_branches`
+/// merges the reviewer branches sequentially into one coordinator branch and has
+/// no "skip this reviewer and keep going" outcome — its only partial outcome is
+/// `ReviewMergeOutcome::Conflict`, which stops the run and hands the half-built
+/// merge to the operator. Dropping just the offending reviewer would produce a
+/// coordinator branch that silently lacks that reviewer's fixes while the run
+/// still reports success, and merging "everything but the gitlink" would land a
+/// superproject whose submodule state contradicts the code that was merged.
+/// Refusing before the coordinator worktree exists leaves every reviewer branch
+/// (and its workspace, because the coordinator treats a merge failure as a
+/// reason to keep workspaces) intact, so the operator can publish the submodule
+/// commit and re-run `ah review merge <RUN_DIR>`.
+fn ensure_reviewer_gitlinks_published(
+    repo_root: &Path,
+    base: &str,
+    targets: &[ReviewMergeBranch],
+) -> anyhow::Result<()> {
+    let mut refusals: Vec<GitlinkRefusal> = Vec::new();
+    for target in targets {
+        for bump in gitlink_bumps_introduced_by_branch(repo_root, base, &target.task_branch)? {
+            let verdict = verify_gitlink_publication(repo_root, &bump);
+            if verdict.is_published() {
+                continue;
+            }
+            refusals.push(GitlinkRefusal {
+                origin: format!(
+                    "reviewer {} (branch {})",
+                    target.reviewer, target.task_branch
+                ),
+                bump,
+                verdict,
+            });
+        }
+    }
+    if refusals.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing the coordinator merge: {count} submodule pointer bump(s) on reviewer branches \
+         target a commit that is not published on any submodule remote:\n{details}\n\
+         Merging them would record a superproject that points at a submodule commit nobody can \
+         fetch, breaking `git submodule update` for every consumer. No reviewer branch was merged \
+         and no coordinator branch was created; every reviewer branch is left intact.\n\
+         Fix it either by (a) publishing the submodule commit from the workspace that created it \
+         (`git -C <that-workspace>/<submodule> push <remote> <sha>:refs/heads/<branch>`, then \
+         `git -C {repo}/<submodule> fetch <remote>`) and re-running `ah review merge <RUN_DIR>`, \
+         or (b) dropping the gitlink change from the reviewer branch \
+         (`git -C {repo} switch <reviewer-branch>`, `git checkout {base} -- <submodule>`, commit) \
+         so the reviewer's fix stays inside the superproject.",
+        count = refusals.len(),
+        details = format_gitlink_refusals(repo_root, &refusals),
+        repo = repo_root.display(),
+    );
+}
+
+/// Push-path guard: refuse to publish the current branch while any commit it
+/// would add to a remote bumps a submodule pointer to a commit that is not on a
+/// submodule remote. This repeats the merge-path check by design — the gitlink
+/// can also arrive through a manual merge, a pre-existing local commit, or the
+/// no-branch patch-handoff path that pushes without a coordinator merge.
+fn ensure_pushed_gitlinks_published(repo_root: &Path) -> anyhow::Result<()> {
+    let pending = commits_pending_publication(repo_root)?;
+    let mut inspected: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut refusals: Vec<GitlinkRefusal> = Vec::new();
+    for commit in &pending {
+        for bump in gitlink_bumps_introduced_by_commit(repo_root, commit)? {
+            // The same pointer can appear in several pending commits; report it
+            // once, attributed to the earliest commit that introduced it.
+            if !inspected.insert((bump.submodule_path.clone(), bump.target_sha.clone())) {
+                continue;
+            }
+            let verdict = verify_gitlink_publication(repo_root, &bump);
+            if verdict.is_published() {
+                continue;
+            }
+            refusals.push(GitlinkRefusal {
+                origin: format!("commit {commit}"),
+                bump,
+                verdict,
+            });
+        }
+    }
+    if refusals.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to push: {count} submodule pointer bump(s) in the commits this push would \
+         publish target a commit that is not published on any submodule remote:\n{details}\n\
+         A submodule commit that exists only on this machine must never leave it: the pushed \
+         superproject would break `git submodule update` for every consumer. Publish the \
+         submodule commit first (`git -C {repo}/<submodule> push <remote> <sha>:refs/heads/<branch>`), \
+         or remove the gitlink change from the commits being pushed, then retry the push.",
+        count = refusals.len(),
+        details = format_gitlink_refusals(repo_root, &refusals),
+        repo = repo_root.display(),
+    );
 }
 
 fn build_review_shell_command(
@@ -15463,6 +15976,629 @@ mod tests {
             String::from_utf8_lossy(&remote_head.stdout).trim(),
             "remote branch should match local auto-merged branch"
         );
+    }
+
+    // =========================================================================
+    // Submodule publication guard: a reviewer that runs in a VM/devcontainer can
+    // bump a superproject gitlink to a submodule commit that exists only inside
+    // its own workspace. Merging or pushing that pointer breaks
+    // `git submodule update` for every consumer and loses the reviewer's real
+    // fix. These fixtures build a real superproject + submodule pair with a bare
+    // submodule remote, so "reachable from a remote-tracking ref" is exercised
+    // for real rather than simulated.
+    // =========================================================================
+
+    struct SubmoduleGitlinkFixture {
+        /// Kept alive so the fixture's directories outlive the test body.
+        _temp: tempfile::TempDir,
+        /// Superproject working copy (the coordinator's repo root).
+        repo: PathBuf,
+        /// The submodule clone checked out inside the superproject.
+        submodule: PathBuf,
+        /// Bare remote backing the submodule.
+        submodule_remote: PathBuf,
+        /// Bare remote backing the superproject (push-path tests).
+        superproject_remote: PathBuf,
+        /// Superproject commit every reviewer branch starts from.
+        base: String,
+    }
+
+    /// Build a superproject whose `sub` directory is a real submodule with its
+    /// own bare remote. The submodule's initial commit is pushed and fetched
+    /// back, so `refs/remotes/origin/main` genuinely contains it.
+    ///
+    /// The gitlink is recorded with `git update-index --cacheinfo` rather than
+    /// `git submodule add` so the fixture does not depend on
+    /// `protocol.file.allow`, which modern git refuses for `file://` submodules.
+    fn init_superproject_with_submodule() -> SubmoduleGitlinkFixture {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().to_path_buf();
+        let submodule_remote = root.join("sub-remote.git");
+        let superproject_remote = root.join("super-remote.git");
+        init_bare_remote(&submodule_remote);
+        init_bare_remote(&superproject_remote);
+
+        let repo = root.join("repo");
+        init_one_commit_repo(&repo);
+
+        let submodule = repo.join("sub");
+        fs::create_dir_all(&submodule).expect("submodule dir");
+        run_git_sync(&submodule, &["init", "-q", "-b", "main"]);
+        run_git_sync(
+            &submodule,
+            &["config", "user.email", "submodule@example.invalid"],
+        );
+        run_git_sync(&submodule, &["config", "user.name", "Submodule Author"]);
+        fs::write(submodule.join("sub.txt"), "submodule base\n").expect("write submodule base");
+        run_git_sync(&submodule, &["add", "sub.txt"]);
+        run_git_sync(&submodule, &["commit", "-qm", "submodule base"]);
+        run_git_sync(
+            &submodule,
+            &[
+                "remote",
+                "add",
+                "origin",
+                submodule_remote.to_str().expect("submodule remote path"),
+            ],
+        );
+        run_git_sync(&submodule, &["push", "-q", "-u", "origin", "main"]);
+        run_git_sync(&submodule, &["fetch", "-q", "origin"]);
+        let published_sub_sha = rev_parse_sync(&submodule, "HEAD");
+
+        fs::write(
+            repo.join(".gitmodules"),
+            format!(
+                "[submodule \"sub\"]\n\tpath = sub\n\turl = {}\n",
+                submodule_remote.display()
+            ),
+        )
+        .expect("write .gitmodules");
+        run_git_sync(&repo, &["add", ".gitmodules"]);
+        record_gitlink(&repo, &published_sub_sha);
+        run_git_sync(&repo, &["commit", "-qm", "add sub submodule"]);
+        let base = rev_parse_sync(&repo, "HEAD");
+        run_git_sync(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                superproject_remote.to_str().expect("superproject remote path"),
+            ],
+        );
+        run_git_sync(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        SubmoduleGitlinkFixture {
+            _temp: temp,
+            repo,
+            submodule,
+            submodule_remote,
+            superproject_remote,
+            base,
+        }
+    }
+
+    /// Stage the superproject gitlink for `sub` at `sub_sha`. git deliberately
+    /// does not require the object to exist locally — that is precisely the hole
+    /// the guard closes.
+    fn record_gitlink(repo: &Path, sub_sha: &str) {
+        run_git_sync(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_sha},sub"),
+            ],
+        );
+    }
+
+    /// Commit inside the submodule clone without pushing: the resulting commit
+    /// exists only on this machine.
+    fn commit_in_submodule(submodule: &Path, file: &str, body: &str) -> String {
+        fs::write(submodule.join(file), body).expect("write submodule file");
+        run_git_sync(submodule, &["add", file]);
+        run_git_sync(
+            submodule,
+            &["commit", "-qm", &format!("submodule: edit {file}")],
+        );
+        rev_parse_sync(submodule, "HEAD")
+    }
+
+    /// Create a reviewer branch whose only change is a gitlink bump to
+    /// `sub_sha`, then park the superproject back on `main`.
+    fn create_gitlink_bump_branch(
+        repo: &Path,
+        base: &str,
+        branch: &str,
+        reviewer: &str,
+        sub_sha: &str,
+    ) {
+        run_git_sync(repo, &["switch", "-q", "-C", branch, base]);
+        record_gitlink(repo, sub_sha);
+        run_git_sync(
+            repo,
+            &[
+                "commit",
+                "-qm",
+                &format!("review({reviewer}): bump sub gitlink"),
+            ],
+        );
+        run_git_sync(repo, &["switch", "-q", "main"]);
+    }
+
+    fn branch_exists(repo: &Path, branch: &str) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .output()
+            .expect("rev-parse --verify")
+            .status
+            .success()
+    }
+
+    #[tokio::test]
+    async fn coordinator_merge_refuses_unpublished_submodule_gitlink() {
+        let log_path = write_test_log(
+            "coordinator-merge-unpublished-submodule-gitlink",
+            "verifies the coordinator refuses to merge a reviewer branch whose gitlink bump \
+             targets a submodule commit that no remote-tracking ref contains\n",
+        );
+        let fixture = init_superproject_with_submodule();
+        // The reviewer's submodule fix exists only in this clone.
+        let local_only_sha = commit_in_submodule(&fixture.submodule, "fix.txt", "vm-only fix\n");
+        create_gitlink_bump_branch(
+            &fixture.repo,
+            &fixture.base,
+            "ah-review-idioms-1",
+            "idioms",
+            &local_only_sha,
+        );
+
+        let targets = vec![ReviewMergeBranch {
+            reviewer: "idioms".to_string(),
+            task_branch: "ah-review-idioms-1".to_string(),
+        }];
+        let error = merge_review_branches(
+            &fixture.repo,
+            "ah-review/run-GITLINK-LOCAL",
+            &fixture.base,
+            &targets,
+            CoordinatorBranchMode::AutoLanding,
+        )
+        .await
+        .expect_err("coordinator merge must refuse an unpublished gitlink bump");
+        let message = format!("{error:#}");
+
+        let hint = log_failure_hint(&log_path);
+        assert!(
+            message.contains("refusing the coordinator merge"),
+            "refusal must be explicit; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains("reviewer idioms (branch ah-review-idioms-1)"),
+            "refusal must name the reviewer and its branch; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains(&format!("submodule sub -> {local_only_sha}")),
+            "refusal must name the submodule and the sha; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains("not reachable from any remote-tracking ref"),
+            "refusal must state why the commit is unpublished; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains("push <remote> <sha>:refs/heads/<branch>")
+                && message.contains("dropping the gitlink change"),
+            "refusal must tell the operator what to do; got: {message}; {hint}"
+        );
+
+        assert_eq!(
+            current_branch_name(&fixture.repo).expect("current branch"),
+            "main",
+            "the invoking checkout must be untouched; {hint}"
+        );
+        assert_eq!(
+            rev_parse_sync(&fixture.repo, "main"),
+            fixture.base,
+            "the invoking branch must not advance on a refusal; {hint}"
+        );
+        assert!(
+            !branch_exists(&fixture.repo, "ah-review/run-GITLINK-LOCAL"),
+            "no coordinator branch may be created on a refusal; {hint}"
+        );
+        assert!(
+            !coordinator_worktree_path(&fixture.repo, "ah-review/run-GITLINK-LOCAL").exists(),
+            "no coordinator worktree may be created on a refusal; {hint}"
+        );
+        assert!(
+            branch_exists(&fixture.repo, "ah-review-idioms-1"),
+            "the reviewer branch must survive so the operator can publish and retry; {hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_merge_refuses_missing_submodule_gitlink_object() {
+        let log_path = write_test_log(
+            "coordinator-merge-missing-submodule-gitlink-object",
+            "verifies the coordinator refuses a gitlink bump whose submodule commit object is \
+             absent from the superproject's submodule clone (the reviewer workspace is gone)\n",
+        );
+        let fixture = init_superproject_with_submodule();
+
+        // Simulate the reviewer's VM: a separate clone of the submodule, whose
+        // commit is discarded together with the workspace.
+        let vm_clone = fixture.repo.parent().expect("repo parent").join("reviewer-vm-sub");
+        let clone = std::process::Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&fixture.submodule_remote)
+            .arg(&vm_clone)
+            .output()
+            .expect("clone submodule remote");
+        assert!(
+            clone.status.success(),
+            "clone failed: {}; {}",
+            String::from_utf8_lossy(&clone.stderr),
+            log_failure_hint(&log_path)
+        );
+        run_git_sync(&vm_clone, &["config", "user.email", "vm@example.invalid"]);
+        run_git_sync(&vm_clone, &["config", "user.name", "VM Reviewer"]);
+        let vanished_sha = commit_in_submodule(&vm_clone, "vm.txt", "fix made inside the VM\n");
+        fs::remove_dir_all(&vm_clone).expect("discard the reviewer VM clone");
+
+        create_gitlink_bump_branch(
+            &fixture.repo,
+            &fixture.base,
+            "ah-review-test-integrity-2",
+            "test-integrity",
+            &vanished_sha,
+        );
+
+        let targets = vec![ReviewMergeBranch {
+            reviewer: "test-integrity".to_string(),
+            task_branch: "ah-review-test-integrity-2".to_string(),
+        }];
+        let error = merge_review_branches(
+            &fixture.repo,
+            "ah-review/run-GITLINK-MISSING",
+            &fixture.base,
+            &targets,
+            CoordinatorBranchMode::AutoLanding,
+        )
+        .await
+        .expect_err("coordinator merge must refuse a gitlink whose object is missing");
+        let message = format!("{error:#}");
+        let hint = log_failure_hint(&log_path);
+
+        assert!(
+            message.contains("refusing the coordinator merge")
+                && message.contains("reviewer test-integrity (branch ah-review-test-integrity-2)")
+                && message.contains(&format!("submodule sub -> {vanished_sha}")),
+            "refusal must name the reviewer, submodule and sha; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains("does not exist in the submodule clone"),
+            "refusal must distinguish a missing object from an unpushed one; got: {message}; {hint}"
+        );
+        assert_eq!(
+            rev_parse_sync(&fixture.repo, "main"),
+            fixture.base,
+            "the invoking branch must not advance on a refusal; {hint}"
+        );
+        assert!(
+            !branch_exists(&fixture.repo, "ah-review/run-GITLINK-MISSING"),
+            "no coordinator branch may be created on a refusal; {hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_merge_refuses_submodule_gitlink_without_initialized_clone() {
+        let log_path = write_test_log(
+            "coordinator-merge-uninitialized-submodule-gitlink",
+            "verifies the guard fails closed when the submodule is only an empty placeholder \
+             directory, where `git -C <sub>` would otherwise resolve to the superproject\n",
+        );
+        let fixture = init_superproject_with_submodule();
+        let local_only_sha = commit_in_submodule(&fixture.submodule, "fix.txt", "vm-only fix\n");
+        create_gitlink_bump_branch(
+            &fixture.repo,
+            &fixture.base,
+            "ah-review-idioms-5",
+            "idioms",
+            &local_only_sha,
+        );
+        // Leave the placeholder directory behind, as an uninitialized submodule
+        // does: `git -C sub rev-parse --git-dir` then answers for the
+        // superproject instead of failing.
+        fs::remove_dir_all(&fixture.submodule).expect("remove submodule clone");
+        fs::create_dir_all(&fixture.submodule).expect("recreate placeholder dir");
+
+        let targets = vec![ReviewMergeBranch {
+            reviewer: "idioms".to_string(),
+            task_branch: "ah-review-idioms-5".to_string(),
+        }];
+        let error = merge_review_branches(
+            &fixture.repo,
+            "ah-review/run-GITLINK-UNINITIALIZED",
+            &fixture.base,
+            &targets,
+            CoordinatorBranchMode::AutoLanding,
+        )
+        .await
+        .expect_err("an unverifiable gitlink must refuse rather than merge");
+        let message = format!("{error:#}");
+        let hint = log_failure_hint(&log_path);
+
+        assert!(
+            message.contains("refusing the coordinator merge")
+                && message.contains(&format!("submodule sub -> {local_only_sha}")),
+            "refusal must name the submodule and the sha; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains("not an initialized submodule clone"),
+            "refusal must say the submodule could not be inspected; got: {message}; {hint}"
+        );
+        assert!(
+            !branch_exists(&fixture.repo, "ah-review/run-GITLINK-UNINITIALIZED"),
+            "no coordinator branch may be created on a refusal; {hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_merge_accepts_published_submodule_gitlink() {
+        let log_path = write_test_log(
+            "coordinator-merge-published-submodule-gitlink",
+            "verifies a gitlink bump whose submodule commit is on a remote-tracking ref merges \
+             normally (control against over-refusal)\n",
+        );
+        let fixture = init_superproject_with_submodule();
+        let published_sha = commit_in_submodule(&fixture.submodule, "shared.txt", "shared fix\n");
+        // Publish the submodule commit exactly as the operator would, then fetch
+        // so the superproject's submodule clone has a remote-tracking ref for it.
+        run_git_sync(
+            &fixture.submodule,
+            &["push", "-q", "origin", "HEAD:refs/heads/main"],
+        );
+        run_git_sync(&fixture.submodule, &["fetch", "-q", "origin"]);
+        create_gitlink_bump_branch(
+            &fixture.repo,
+            &fixture.base,
+            "ah-review-idioms-3",
+            "idioms",
+            &published_sha,
+        );
+
+        let targets = vec![ReviewMergeBranch {
+            reviewer: "idioms".to_string(),
+            task_branch: "ah-review-idioms-3".to_string(),
+        }];
+        let outcome = merge_review_branches(
+            &fixture.repo,
+            "ah-review/run-GITLINK-PUBLISHED",
+            &fixture.base,
+            &targets,
+            CoordinatorBranchMode::AutoLanding,
+        )
+        .await
+        .expect("a published gitlink bump must merge");
+        let hint = log_failure_hint(&log_path);
+
+        assert!(
+            matches!(outcome, ReviewMergeOutcome::Success { .. }),
+            "expected a successful coordinator merge, got {outcome:?}; {hint}"
+        );
+        let merged_gitlink =
+            read_submodule_sha(&fixture.repo, "ah-review/run-GITLINK-PUBLISHED", "sub")
+                .expect("read coordinator gitlink")
+                .expect("coordinator branch must record a gitlink");
+        assert_eq!(
+            merged_gitlink, published_sha,
+            "the coordinator branch must carry the published submodule commit; {hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_merge_accepts_reviewer_branch_without_submodule_gitlink_change() {
+        let log_path = write_test_log(
+            "coordinator-merge-no-submodule-gitlink-change",
+            "over-refusal control: a reviewer branch that touches no gitlink merges even while \
+             the submodule clone holds an unpublished commit\n",
+        );
+        let fixture = init_superproject_with_submodule();
+        // An unpublished submodule commit exists, but no branch points at it.
+        let unreferenced = commit_in_submodule(&fixture.submodule, "stray.txt", "unreferenced\n");
+        create_reviewer_branch(
+            &fixture.repo,
+            &fixture.base,
+            "ah-review-corner-cases-4",
+            "superproject-fix.txt",
+            "fix that stays in the superproject\n",
+        );
+        run_git_sync(&fixture.repo, &["switch", "-q", "main"]);
+
+        let targets = vec![ReviewMergeBranch {
+            reviewer: "corner-cases".to_string(),
+            task_branch: "ah-review-corner-cases-4".to_string(),
+        }];
+        let outcome = merge_review_branches(
+            &fixture.repo,
+            "ah-review/run-GITLINK-UNTOUCHED",
+            &fixture.base,
+            &targets,
+            CoordinatorBranchMode::AutoLanding,
+        )
+        .await
+        .expect("a reviewer branch without a gitlink change must merge");
+        let hint = log_failure_hint(&log_path);
+
+        assert!(
+            matches!(outcome, ReviewMergeOutcome::Success { .. }),
+            "expected a successful coordinator merge, got {outcome:?}; {hint}"
+        );
+        let merged_gitlink =
+            read_submodule_sha(&fixture.repo, "ah-review/run-GITLINK-UNTOUCHED", "sub")
+                .expect("read coordinator gitlink")
+                .expect("coordinator branch must record a gitlink");
+        assert_ne!(
+            merged_gitlink, unreferenced,
+            "the untouched gitlink must stay at its base value; {hint}"
+        );
+        assert_eq!(
+            merged_gitlink,
+            read_submodule_sha(&fixture.repo, &fixture.base, "sub")
+                .expect("read base gitlink")
+                .expect("base must record a gitlink"),
+            "the untouched gitlink must stay at its base value; {hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_policy_refuses_unpublished_submodule_gitlink() {
+        let log_path = write_test_log(
+            "push-policy-unpublished-submodule-gitlink",
+            "verifies --push-policy on-pass refuses to publish a branch whose commits bump a \
+             gitlink to a local-only submodule commit\n",
+        );
+        let fixture = init_superproject_with_submodule();
+        let local_only_sha =
+            commit_in_submodule(&fixture.submodule, "local.txt", "local-only fix\n");
+        let review_start_head = read_workspace_head(&fixture.repo);
+
+        // The bad gitlink is already committed on the invoking branch (e.g. it
+        // arrived through a manual merge), so only the push guard can stop it.
+        record_gitlink(&fixture.repo, &local_only_sha);
+        run_git_sync(
+            &fixture.repo,
+            &["commit", "-qm", "review(idioms): bump sub gitlink"],
+        );
+        let local_head = rev_parse_sync(&fixture.repo, "main");
+        let original_head = capture_original_head(&fixture.repo);
+
+        let error = apply_review_completion_policy(
+            &fixture.repo,
+            &Ok(ReviewMergeOutcome::NothingToMerge),
+            original_head.as_ref(),
+            review_start_head.as_deref(),
+            ReviewMergePolicy::OnPass,
+            ReviewPushPolicy::OnPass,
+        )
+        .await
+        .expect_err("push policy must refuse an unpublished gitlink");
+        let message = format!("{error:#}");
+        let hint = log_failure_hint(&log_path);
+
+        assert!(
+            message.contains("refusing to push"),
+            "refusal must be explicit; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains(&format!("commit {local_head}")),
+            "refusal must name the commit carrying the bump; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains(&format!("submodule sub -> {local_only_sha}")),
+            "refusal must name the submodule and the sha; got: {message}; {hint}"
+        );
+        assert!(
+            message.contains("not reachable from any remote-tracking ref"),
+            "refusal must state why the commit is unpublished; got: {message}; {hint}"
+        );
+
+        let remote_head = rev_parse_sync(&fixture.superproject_remote, "refs/heads/main");
+        assert_eq!(
+            remote_head, fixture.base,
+            "nothing may reach the remote when the gitlink is unpublished; {hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_policy_pushes_published_submodule_gitlink() {
+        let log_path = write_test_log(
+            "push-policy-published-submodule-gitlink",
+            "over-refusal control for the push path: a gitlink bump whose submodule commit is on \
+             a remote-tracking ref is pushed normally\n",
+        );
+        let fixture = init_superproject_with_submodule();
+        let published_sha = commit_in_submodule(&fixture.submodule, "shared.txt", "shared fix\n");
+        run_git_sync(
+            &fixture.submodule,
+            &["push", "-q", "origin", "HEAD:refs/heads/main"],
+        );
+        run_git_sync(&fixture.submodule, &["fetch", "-q", "origin"]);
+        let review_start_head = read_workspace_head(&fixture.repo);
+
+        record_gitlink(&fixture.repo, &published_sha);
+        run_git_sync(
+            &fixture.repo,
+            &["commit", "-qm", "review(idioms): bump sub gitlink"],
+        );
+        let local_head = rev_parse_sync(&fixture.repo, "main");
+        let original_head = capture_original_head(&fixture.repo);
+
+        apply_review_completion_policy(
+            &fixture.repo,
+            &Ok(ReviewMergeOutcome::NothingToMerge),
+            original_head.as_ref(),
+            review_start_head.as_deref(),
+            ReviewMergePolicy::OnPass,
+            ReviewPushPolicy::OnPass,
+        )
+        .await
+        .expect("a published gitlink bump must push");
+
+        let hint = log_failure_hint(&log_path);
+        let remote_head = rev_parse_sync(&fixture.superproject_remote, "refs/heads/main");
+        assert_eq!(
+            remote_head, local_head,
+            "the published gitlink bump should reach the remote; {hint}"
+        );
+    }
+
+    #[test]
+    fn gitlink_raw_parser_reports_only_new_submodule_gitlink_targets() {
+        let log_path = write_test_log(
+            "gitlink-raw-parser-new-targets-only",
+            "unit-covers the `--raw -z` parser: new and added gitlinks are reported, unchanged \
+             pointers, deletions, and regular files are not\n",
+        );
+        let bumped = "1111111111111111111111111111111111111111";
+        let added = "2222222222222222222222222222222222222222";
+        let zero = "0".repeat(40);
+        let raw = format!(
+            ":160000 160000 {old} {bumped} M\0platform\0\
+             :000000 160000 {zero} {added} A\0vendor/with space\0\
+             :160000 160000 {added} {added} M\0agent-harbor-public\0\
+             :160000 000000 {old} {zero} D\0removed-sub\0\
+             :100644 100644 {old} {bumped} M\0src/lib.rs\0",
+            old = "3333333333333333333333333333333333333333",
+        );
+
+        let bumps = parse_raw_gitlink_bumps(raw.as_bytes(), "diff --raw")
+            .expect("parser must accept well-formed raw records");
+        let hint = log_failure_hint(&log_path);
+        assert_eq!(
+            bumps,
+            vec![
+                GitlinkBump {
+                    submodule_path: "platform".to_string(),
+                    target_sha: bumped.to_string(),
+                },
+                GitlinkBump {
+                    submodule_path: "vendor/with space".to_string(),
+                    target_sha: added.to_string(),
+                },
+            ],
+            "only newly recorded gitlink targets need a publication check; {hint}"
+        );
+
+        parse_raw_gitlink_bumps(b"platform\0", "diff --raw")
+            .expect_err("a record that is not metadata must be rejected rather than ignored");
     }
 
     // =========================================================================

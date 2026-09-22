@@ -135,6 +135,25 @@ OPTIONS
   --dry-run               Generate prompts and command lines without launching
                            review agents
 
+SUBMODULE PUBLICATION GUARD
+  Reviewers that run in a VM or a devcontainer have private clones of the review
+  target's submodules, and those clones disappear with the session. Before the
+  coordinator merges reviewer branches, and again before a policy-driven push,
+  `ah review` inspects every submodule pointer (gitlink) the candidate commits
+  introduce and requires its target commit to exist in that submodule's clone
+  and to be reachable from at least one remote-tracking ref there.
+
+  A pointer whose target is missing, local-only, or not verifiable (for example
+  an uninitialized submodule) refuses the operation: the coordinator merge is
+  refused as a whole before any branch, worktree, or merge commit is created, so
+  every reviewer branch stays available for a retry, and `--push-policy on-pass`
+  refuses to publish a branch that carries such a pointer. The refusal names the
+  submodule, the target commit, the reviewer branch or commit that introduced
+  it, and the two ways out: publish the submodule commit and retry, or drop the
+  gitlink change so the fix stays inside the superproject. Without the guard a
+  merged superproject would point at a submodule commit nobody can fetch, which
+  breaks `git submodule update` for every consumer.
+
 PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES
   `ah review` loads its shared harness, role prompts, and optional fragments
   through ah-lib. All review prompt templates are overridable by the global
