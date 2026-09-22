@@ -3875,7 +3875,7 @@
     - test_name: test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence
       file: crates/ah-cli/src/agent/start.rs
       description: Real registry/projection preparation for eight native payload shapes and native/custom endpoints promotes only API-key material, preserves native payloads/model omission and existing explicit-key builder precedence, and exercises admitted references; this component test does not implement one-off admission or prove live OAuth authentication (§3).
-      status: passing
+      status: passing 2026-09-22; nine payload shapes (the described eight plus a top-level-token shape added to make the auth-mode filter mutation-detectable) x native/custom endpoints, 1/1 plus agent::start 199/199, 0 skips; mutation controls on all three load-bearing conditions fail as required. Scope caveat: the description's "exercises admitted references" clause is NOT exercised, because ResolvedCredentials::AdmittedAccount does not exist at HEAD (campaign-only variant) and the port uses ResolvedCredentials::Account; that clause remains pending. Not full-suite or M1 acceptance.
 
     - test_name: test_codex_explicit_corrupt_account_cannot_launch_with_ambient_key
       file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs

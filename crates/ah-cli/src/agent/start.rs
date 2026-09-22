@@ -6837,6 +6837,28 @@ impl AgentStartArgs {
                                     credential_path.to_string_lossy().to_string(),
                                 );
                             }
+                            if account.agent == AgentSoftware::Codex
+                                && (config.api_key.is_none() || config.api_key_is_placeholder)
+                                && ah_agents::codex::auth_value_allows_api_key_projection(
+                                    &projection.credentials,
+                                )
+                            {
+                                if let Some(credential) =
+                                    Self::codex_proxy_credential_info(&projection.credentials)
+                                        .filter(|credential| {
+                                            credential.auth_mode == AgentAuthMode::ApiKey
+                                        })
+                                {
+                                    // Codex strips native auth.json when a custom
+                                    // endpoint is selected, to exclude OAuth's
+                                    // fixed provider routing. Carry this already
+                                    // validated API-key account through the shared
+                                    // configured-credential path so ambient keys
+                                    // cannot replace it. Never promote OAuth or
+                                    // override an explicit deployment/session key.
+                                    config = config.api_key(credential.token);
+                                }
+                            }
                             if account.agent == AgentSoftware::Grok {
                                 if let Some(credential) =
                                     Self::grok_proxy_credential_info(&projection.credentials)
@@ -14411,9 +14433,10 @@ mod tests {
         );
         assert_eq!(
             config.api_key.as_deref(),
-            None,
-            "stored-account launches must not retain the placeholder API key"
+            Some("stored-account-secret"),
+            "stored-account launches must carry the selected API key, not a placeholder"
         );
+        assert!(!config.api_key_is_placeholder);
         assert!(
             !config.copy_credentials,
             "stored account credentials are copied explicitly, not via ambient fallback"
@@ -17501,6 +17524,148 @@ trust_level = "trusted"
         )
         .expect("copied credentials should be valid JSON");
         assert_eq!(copied_credentials, stored_credentials);
+    }
+
+    /// The validated stored API-key projection is a configured launch
+    /// credential, while native OAuth (including mixed legacy files) is not.
+    /// This component test complements the real recorded Codex HTTP test; the
+    /// explicit-key cases test config precedence, not one-off admission.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence() {
+        let log = create_test_log("codex-stored-account-api-key-precedence");
+        let _failure_log = FailureLog(log.clone());
+        let host_home = tempfile::TempDir::new().unwrap();
+        let _host_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        let _credential_override = EnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV);
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "ambient-openai-canary");
+        let _codex_key = EnvVarGuard::set("CODEX_API_KEY", "ambient-codex-canary");
+        let _key_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        for (name, payload, expected_key) in [
+            (
+                "api-key",
+                json!({"OPENAI_API_KEY": "stored-api-key-canary"}),
+                Some("stored-api-key-canary"),
+            ),
+            (
+                "native-api-key",
+                json!({"auth_mode": "apikey", "OPENAI_API_KEY": "stored-api-key-canary", "tokens": null}),
+                Some("stored-api-key-canary"),
+            ),
+            (
+                "oauth",
+                json!({"auth_mode": "chatgpt", "tokens": {"access_token": "oauth-canary", "id_token": "id-canary"}}),
+                None,
+            ),
+            (
+                "incomplete-oauth",
+                json!({"auth_mode": "chatgpt", "OPENAI_API_KEY": "stored-api-key-canary"}),
+                None,
+            ),
+            (
+                "malformed-oauth",
+                json!({"OPENAI_API_KEY": "stored-api-key-canary", "oauth": {"access_token": 7}}),
+                None,
+            ),
+            (
+                "malformed-tokens",
+                json!({"OPENAI_API_KEY": "stored-api-key-canary", "tokens": "invalid"}),
+                None,
+            ),
+            (
+                "unknown-auth-mode",
+                json!({"auth_mode": "future-auth-mode", "OPENAI_API_KEY": "stored-api-key-canary"}),
+                None,
+            ),
+            (
+                "mixed-oauth",
+                json!({"auth_mode": "chatgpt", "OPENAI_API_KEY": "test-api-key", "tokens": {"access_token": "oauth-canary", "id_token": "id-canary"}}),
+                None,
+            ),
+            // A bare top-level `access_token` sits outside the `oauth`/`tokens`
+            // containers the shape guard inspects, so the guard admits it and
+            // credential extraction still yields an OAuth subscription token.
+            // The auth-mode filter is the only control that stops that token
+            // from being promoted to API-key authority.
+            (
+                "top-level-oauth-token",
+                json!({"access_token": "oauth-canary"}),
+                None,
+            ),
+        ] {
+            for custom_endpoint in [false, true] {
+                let isolated = tempfile::TempDir::new().unwrap();
+                let _ah_home = EnvVarGuard::set_path("AH_HOME", isolated.path());
+                let mut args = Wrapper::parse_from([
+                    "cmd",
+                    "--agent",
+                    "codex",
+                    "--account",
+                    name,
+                    "--non-interactive",
+                    "--cwd",
+                    isolated.path().to_str().unwrap(),
+                ])
+                .args;
+                if custom_endpoint {
+                    args.llm_api = Some("http://127.0.0.1:52795/v1".into());
+                }
+                let storage = args.load_credentials_config().unwrap();
+                let account = ah_credentials::Account::new(name.into(), AgentSoftware::Codex);
+                let registry = ah_credentials::AccountRegistry::new(storage.clone());
+                registry.add_account(account.clone()).await.unwrap();
+                registry.save().await.unwrap();
+                ah_credentials::storage::write_account_credentials(
+                    &storage, &account, &payload, None, None,
+                )
+                .await
+                .unwrap();
+                let credentials = ResolvedCredentials::Account(Box::new(account));
+                let config =
+                    args.build_agent_config(AgentSoftware::Codex, &credentials).await.unwrap();
+                assert!(
+                    config.api_key.as_deref() == expected_key,
+                    "stored auth mode lost; case={name} custom_endpoint={custom_endpoint}"
+                );
+                assert!(!config.api_key_is_placeholder);
+                assert!(!config.copy_credentials);
+                assert!(
+                    config.model.is_none(),
+                    "credential propagation must not choose a model"
+                );
+                let projected: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(config.home_dir.join(".codex/auth.json")).unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    projected == payload,
+                    "native credential projection must remain intact"
+                );
+
+                // --llm-api-key is already deliberate configured authority at
+                // this boundary; an account must not displace it. Proxy-issued
+                // session keys use the same builder after account projection.
+                args.llm_api_key = Some("explicit-configured-key-canary".into());
+                let config =
+                    args.build_agent_config(AgentSoftware::Codex, &credentials).await.unwrap();
+                assert!(config.api_key.as_deref() == Some("explicit-configured-key-canary"));
+                assert!(!config.api_key_is_placeholder);
+                append_test_log(
+                    &log,
+                    &format!(
+                        "case={name} custom_endpoint={custom_endpoint}: native projection/auth mode and explicit key precedence verified"
+                    ),
+                );
+            }
+        }
     }
 
     /// Verifies explicit API keys win over the custom-endpoint placeholder.
