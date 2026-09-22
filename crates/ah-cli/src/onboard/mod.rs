@@ -58,6 +58,65 @@ fn unavailable_modes() -> ah_core::resident::ResidentModes {
     }
 }
 
+/// Apply the run-modes answers the wizard collected.
+///
+/// A mode the user was never shown (`None`) is left alone entirely. An answer
+/// that cannot be applied is reported and skipped rather than aborting: the
+/// rest of onboarding has already succeeded, and a machine that could not
+/// switch on autostart is still a working install.
+async fn apply_mode_answers(
+    backend: &backend::CliOnboardingBackend<'_>,
+    config: &crate::config::ConfigResult,
+    answers: [Option<bool>; 2],
+) {
+    use ah_core::resident::ResidentMode;
+
+    for (mode, answer) in [ResidentMode::Autostart, ResidentMode::AcceptRemoteTasks]
+        .into_iter()
+        .zip(answers)
+    {
+        let Some(enabled) = answer else { continue };
+        if let Err(error) = backend.set_mode(mode, enabled).await {
+            debug!(%error, mode = mode.as_str(), "could not apply the onboarding mode answer");
+            println!(
+                "Could not turn {} {}: {error:#}",
+                mode.as_str(),
+                if enabled { "on" } else { "off" }
+            );
+        }
+    }
+
+    // Record the autostart intent as well as the registration.
+    //
+    // The registration is that mode's source of truth, so `ah server autostart`
+    // writes only that. But the daemon-start self-heal consults
+    // `daemon.autostart` to decide whether a stale registration is one the user
+    // asked for, and onboarding is where that intent is recorded
+    // (Fleet-Connect M4 leaves this to M5 by design).
+    //
+    // It MUST be a boolean. `ah config set` renders every value as a string,
+    // and `autostart = "true"` is not a boolean — the gate would read it as
+    // "not asked for" and never heal the registration.
+    if let Some(enabled) = answers[0] {
+        if let Err(error) = record_autostart_intent(&config.paths.user, enabled) {
+            debug!(%error, "could not record the autostart intent");
+        }
+    }
+}
+
+/// Write `daemon.autostart` as the boolean the self-heal gate reads.
+///
+/// Extracted so the production write is the one under test: a test that called
+/// `write_config_key` itself proved only that the helper works, and a mutation
+/// swapping this call to `toml::Value::String` survived it.
+fn record_autostart_intent(target: &std::path::Path, enabled: bool) -> anyhow::Result<()> {
+    crate::config_commands::write_config_key(
+        target,
+        ah_core::resident::ResidentMode::Autostart.config_key(),
+        toml::Value::Boolean(enabled),
+    )
+}
+
 impl OnboardArgs {
     /// Run the onboarding wizard.
     ///
@@ -158,7 +217,7 @@ impl OnboardArgs {
             modes,
         )?;
 
-        let selections = match selections {
+        let outcome = match selections {
             Some(s) => s,
             None => {
                 // User cancelled the wizard.
@@ -167,7 +226,15 @@ impl OnboardArgs {
             }
         };
 
+        // ---- Apply the run-mode answers ----
+        //
+        // Only answers the user was actually shown are applied: a step that did
+        // not run leaves `None`, and switching a mode off because it was never
+        // offered would be a decision the user did not make.
+        apply_mode_answers(&backend, config, outcome.mode_answers).await;
+
         // ---- Persist selections ----
+        let selections = outcome.selections;
         config_writer::persist_selections(&selections).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to write configuration: {e}\n\n\
@@ -228,6 +295,38 @@ fn print_header() {
 
 #[cfg(test)]
 mod tests {
+
+    /// The autostart intent must land as a TOML **boolean**.
+    ///
+    /// Fleet-Connect M4 leaves this key to M5 and warns why in
+    /// `fleet_connect_m4_e2e.rs`: `ah config set` renders every value as a
+    /// string, and `autostart = "true"` is not a boolean, so the daemon-start
+    /// self-heal gate reads it as "not asked for" and never repairs a stale
+    /// registration. A string here would break the feature silently — nothing
+    /// errors, the machine just quietly stops starting at login.
+    #[test]
+    fn the_autostart_intent_is_written_as_a_boolean_not_a_string() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        record_autostart_intent(&path, true).expect("write the autostart intent");
+
+        let written = std::fs::read_to_string(&path).expect("read back");
+        let parsed: toml::Value = written.parse().expect("valid TOML");
+        let value = parsed
+            .get("daemon")
+            .and_then(|d| d.get("autostart"))
+            .expect("daemon.autostart is present");
+        assert_eq!(
+            value.as_bool(),
+            Some(true),
+            "the gate reads a boolean; got {value:?} from:\n{written}"
+        );
+        assert!(
+            !written.contains("\"true\""),
+            "a quoted value is the failure this test exists for:\n{written}"
+        );
+    }
     use super::*;
 
     /// Ensure the header function doesn't panic (smoke test).

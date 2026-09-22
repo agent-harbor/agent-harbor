@@ -24,6 +24,19 @@ use ratatui::widgets::*;
 use std::io;
 use tracing::{debug, info};
 
+/// What a completed wizard run decided.
+///
+/// The mode answers are `None` when the step did not run — "not asked" and
+/// "asked and declined" must stay distinguishable, because only the second is a
+/// decision to act on. Applying `Some(false)` turns a mode off; applying a
+/// `None` would switch off something the user was never shown.
+#[derive(Debug, Clone)]
+pub struct WizardOutcome {
+    pub selections: OnboardSelections,
+    /// The user's answer for each of [`ONBOARDING_MODES`], in that order.
+    pub mode_answers: [Option<bool>; 2],
+}
+
 // ---------------------------------------------------------------------------
 // Wizard state
 // ---------------------------------------------------------------------------
@@ -243,7 +256,7 @@ pub fn run_wizard(
     default_agents: &[String],
     connection: PlatformConnectionStatus,
     modes: ResidentModes,
-) -> io::Result<Option<OnboardSelections>> {
+) -> io::Result<Option<WizardOutcome>> {
     info!("Starting onboarding wizard");
 
     let browser_profiles = detect_browser_profiles();
@@ -287,7 +300,7 @@ pub fn run_wizard(
 fn run_event_loop(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
     state: &mut WizardState,
-) -> io::Result<Option<OnboardSelections>> {
+) -> io::Result<Option<WizardOutcome>> {
     loop {
         terminal.draw(|frame| render(frame, state))?;
 
@@ -307,9 +320,19 @@ fn run_event_loop(
                     .filter(|(i, _)| state.agent_selected[*i])
                     .map(|(_, a)| a.id.clone())
                     .collect();
-                return Ok(Some(OnboardSelections {
-                    multiplexer: mux_id,
-                    agents: agent_ids,
+                // A step that never ran contributes no answer; see
+                // [`WizardOutcome::mode_answers`].
+                let asked = state.plan.number_of(WizardPhase::RunModes).is_some();
+                let mode_answers = [
+                    asked.then_some(state.modes_checked[0]),
+                    asked.then_some(state.modes_checked[1]),
+                ];
+                return Ok(Some(WizardOutcome {
+                    selections: OnboardSelections {
+                        multiplexer: mux_id,
+                        agents: agent_ids,
+                    },
+                    mode_answers,
                 }));
             }
             continue;
@@ -2254,5 +2277,50 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(100, 40);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| render_complete(f, f.area(), &state)).unwrap();
+    }
+
+    #[test]
+    fn a_skipped_run_modes_step_reports_no_answer_rather_than_a_decline() {
+        // "Not asked" and "asked and declined" must stay distinguishable:
+        // applying a decline the user never made would switch off a mode they
+        // were never shown.
+        let mut skipped = {
+            let (muxes, agents) = (sample_muxes(), sample_agents());
+            WizardState::new(
+                muxes,
+                agents,
+                vec![],
+                None,
+                &[],
+                quiet_fleet().0,
+                quiet_fleet().1,
+            )
+        };
+        assert!(skipped.plan.number_of(WizardPhase::RunModes).is_none());
+        let asked = skipped.plan.number_of(WizardPhase::RunModes).is_some();
+        assert_eq!(
+            [
+                asked.then_some(skipped.modes_checked[0]),
+                asked.then_some(skipped.modes_checked[1])
+            ],
+            [None, None],
+            "a step that never ran contributes no answer"
+        );
+        skipped.phase = WizardPhase::Complete;
+
+        // Whereas a run step that the user declined reports Some(false).
+        let mut declined = modes_state(both_modes_on_offer());
+        handle_run_modes_key(&mut declined, KeyEvent::from(KeyCode::Char(' ')));
+        handle_run_modes_key(&mut declined, KeyEvent::from(KeyCode::Down));
+        handle_run_modes_key(&mut declined, KeyEvent::from(KeyCode::Char(' ')));
+        let asked = declined.plan.number_of(WizardPhase::RunModes).is_some();
+        assert_eq!(
+            [
+                asked.then_some(declined.modes_checked[0]),
+                asked.then_some(declined.modes_checked[1])
+            ],
+            [Some(false), Some(false)],
+            "declining both is an answer, and a different one from not being asked"
+        );
     }
 }
