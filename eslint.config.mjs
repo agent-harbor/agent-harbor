@@ -135,6 +135,9 @@ export default defineConfig(
             '@agent-harbor/sdk$': [
               fileURLToPath(new URL('./js-libs/sdk/src/index.ts', import.meta.url)),
             ],
+            '@agent-harbor/embed-protocol$': [
+              fileURLToPath(new URL('./js-libs/embed-protocol/src/index.ts', import.meta.url)),
+            ],
             '@agent-harbor/workflow-sdk$': [
               fileURLToPath(new URL('./packages/workflow-sdk/src/index.ts', import.meta.url)),
             ],
