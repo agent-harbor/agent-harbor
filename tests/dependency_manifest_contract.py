@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 
@@ -42,6 +43,17 @@ def main() -> None:
             "@agent-harbor/sse-client peer range for @agent-harbor/rest-client "
             f"is {actual_peer!r}, expected {expected_peer!r}"
         )
+
+    # Runtime deployment inputs must be reproducible. A floating `latest` tag
+    # lets a registry replace executable code without any repository change or
+    # review, including for services hidden behind optional Compose profiles.
+    image_pattern = re.compile(r"^\s*image:\s*['\"]?([^\s'\"]+)", re.MULTILINE)
+    for deployment in sorted((ROOT / "deploy").rglob("*.y*ml")):
+        for image in image_pattern.findall(deployment.read_text(encoding="utf-8")):
+            if image.endswith(":latest"):
+                violations.append(
+                    f"{deployment.relative_to(ROOT)} uses floating image {image}"
+                )
 
     LOG_PATH.write_text("\n".join(violations) + "\n", encoding="utf-8")
     if violations:
