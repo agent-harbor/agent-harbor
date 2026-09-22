@@ -18,9 +18,12 @@
 -- `ah_local_db::connection::Database::open`; see
 -- `docs/Database-Migrations.md` for the policy.
 --
--- THIS FILE IS IMMUTABLE. Schema changes are appended as new migrations whose
--- version exceeds every existing one; `tests/migration_policy.rs` pins its
--- SHA-384 and the pre-commit hook refuses edits.
+-- THE STATEMENTS IN THIS FILE ARE IMMUTABLE; only comments and formatting may
+-- change. Schema changes are appended as new migrations whose version exceeds
+-- every existing one. `tests/migration_policy.rs` pins the SHA-384 of the
+-- normalized SQL (comments stripped, whitespace collapsed, literals verbatim)
+-- and the pre-commit hook refuses any edit that is not comment-only; see
+-- `docs/Database-Migrations.md`.
 
 CREATE FUNCTION ah_hosted_parity_dual_key_fn() RETURNS trigger
     LANGUAGE plpgsql

@@ -1,0 +1,1 @@
+INSERT INTO settings (key, value) VALUES ('open', '/* keep */ me'); INSERT INTO settings (key, value) VALUES ('close', 'x */ y');

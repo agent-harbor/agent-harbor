@@ -1,0 +1,1 @@
+INSERT INTO t (v) VALUES ('it''s'); INSERT INTO t (v) VALUES (''''); INSERT INTO t (v) VALUES ('', 'a  b');

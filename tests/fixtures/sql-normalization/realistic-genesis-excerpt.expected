@@ -1,0 +1,1 @@
+CREATE TABLE orgs ( id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ); INSERT INTO orgs (id, name) VALUES ('default', 'Default Org'); CREATE INDEX idx_orgs_status ON orgs(status);

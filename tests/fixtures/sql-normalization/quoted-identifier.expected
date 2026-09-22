@@ -1,0 +1,1 @@
+CREATE TABLE "odd -- table" ( "col /* one */" TEXT, "say ""hi"" -- there" TEXT, `tick -- name` TEXT, [bracket -- name] TEXT );

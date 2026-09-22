@@ -20,7 +20,8 @@ under a migration directory.
 `<version>_<description>.up.sql` plus a matching `.down.sql`, and are embedded
 by `sqlx::migrate!`. `<version>` is `YYYYMMDD` followed by a six-digit sequence (date plus a six-digit
 sequence). Applied migrations are recorded in the `ah_schema_migrations` table
-with the SHA-384 of the file that was applied.
+with the checksum of the migration's normalized SQL (see
+[Checksums](#checksums)).
 
 The first migration of both sets is `20260921000001_genesis`: the complete
 schema, generated from the incremental chain that preceded it (2026-02-08 ..
@@ -31,11 +32,15 @@ catalog on every run and compares it line by line.
 
 ## Rules
 
-1. **Migrations are immutable once committed.** The runner records the SHA-384
-   of a migration when it applies it and refuses to open a database whose file
-   no longer hashes the same (`was previously applied but has been modified`).
-   Editing a committed migration, even a comment, breaks every database that
-   already applied it. Never edit, rename or delete a committed migration file.
+1. **The meat of a migration is immutable once committed; its comments are
+   not.** The runner records the checksum of a migration's _normalized_ SQL
+   when it applies it and refuses to open a database whose file no longer
+   normalizes to the same text (`was previously applied but has been
+modified`). Changing a statement, keyword, literal or identifier of a
+   committed migration therefore breaks every database that already applied
+   it; rewording, adding or removing `--`/`/* */` comments, or reformatting
+   whitespace between tokens, does not and is allowed. Never rename or delete
+   a committed migration file.
 2. **Forward-only.** A schema change is a new migration appended after every
    existing one. The runner refuses to apply a migration whose version is below
    an already-applied version (`is back-dated`), and the pin test refuses such
@@ -49,19 +54,71 @@ catalog on every run and compares it line by line.
    stores gets a SQLite and a PostgreSQL migration with the same version and
    description.
 5. **Every migration is pinned.** Adding a migration appends its
-   `<sha384>  <repository-relative path>` line to
+   `<normalized sha384>  <repository-relative path>` line to
    `crates/ah-local-db/tests/fixtures/migration_checksums.sha384` (keep each
    directory's entries in version order) and updates
    `MIGRATION_CHECKSUM_MANIFEST_SHA384` in `migration_policy.rs` to the
    manifest's new SHA-384. Any other change to the manifest is a visible,
-   reviewed act. The two chain snapshots are pinned in the same manifest and
-   are never regenerated.
+   reviewed act. The two chain snapshots are pinned in the same manifest (by
+   raw bytes; they are not SQL) and are never regenerated.
 
 The pre-commit hook `migrations-append-only`
 (`scripts/hooks/check-migrations-append-only.py`) refuses a commit that
-modifies, deletes or renames an existing file under a migration root. A
-deliberate schema reset is committed with `SKIP=migrations-append-only`, must
-say so in the commit message, and still has to update the pin manifest.
+deletes or renames an existing file under a migration root, adds a file whose
+version is not above every existing one in its directory, or modifies an
+existing file in any way that is not comment-only (it normalizes the committed
+and the staged content and requires them to be identical). A deliberate schema
+reset is committed with `SKIP=migrations-append-only`, must say so in the
+commit message, and still has to update the pin manifest.
+
+## Checksums
+
+Three places have to agree on what "the meat" of a migration is — the runner
+(`ah_local_db::migrations::normalize_migration_sql` / `migration_checksum`),
+the pin test, and the pre-commit hook (`normalize_sql` in
+`scripts/hooks/check-migrations-append-only.py`, a line-for-line port). The
+checksum is the SHA-384 of the UTF-8 bytes of the normalized SQL, where
+normalization is:
+
+- outside literals, `-- ...` (to end of line) and `/* ... */` (to the **first**
+  `*/`) are comments and are removed. Block comments do not nest: PostgreSQL
+  nests them, SQLite does not, and the non-nesting rule is the conservative
+  choice — whatever PostgreSQL would treat as the tail of a nested comment is
+  still treated as meat, whereas the nesting rule would let text SQLite
+  executes be edited as if it were a comment. An unterminated `/*` comments out
+  the rest of the file (SQLite semantics; PostgreSQL rejects such a file);
+- a comment counts as whitespace, and every run of whitespace (space, tab, LF,
+  CR, VT, FF) outside literals becomes one space; leading and trailing
+  whitespace is dropped. Keyword case, quoting style and the presence or
+  absence of a space next to punctuation are all meat;
+- string literals (`'...'` with `''`), PostgreSQL escape strings
+  (`E'...'`, backslash escapes) and dollar-quoted strings (`$$...$$`,
+  `$tag$...$tag$`), and quoted identifiers (`"..."`, `` `...` ``, `[...]`) are
+  copied byte for byte, comment markers and whitespace included. A PL/pgSQL
+  function body is dollar-quoted, so a comment _inside_ a function body is
+  meat: the body is stored in the catalog and changing it changes the
+  database;
+- an unterminated literal runs to the end of the file.
+
+The corpus `tests/fixtures/sql-normalization/` holds inputs and expected
+outputs that both implementations must reproduce byte for byte; the Rust half
+of that proof is `normalization_corpus_agrees_with_expected_outputs` in
+`migration_policy.rs`, the Python half is
+`scripts/test_check_migrations_append_only.py`, and the pin test additionally
+runs the hook's `--checksum` mode over the real migration files and compares.
+
+### Transition from the 2026-09-21 runner
+
+The runner introduced on 2026-09-21 (commit eba16fe9d5) recorded SQLx's
+raw-byte SHA-384 of the genesis file. A database it created is **not** treated
+as legacy and is never recreated: when the runner finds a genesis row whose
+checksum is the raw-byte hash of the current genesis file, or the raw-byte
+hash of the genesis file as committed on 2026-09-21 (pinned in
+`GENESIS_RAW_BYTE_CHECKSUMS_2026_09_21`, so the transition survives later
+comment edits), it rewrites the row to the normalized checksum once, logs the
+rewrite at `warn` level, and continues. Only the genesis version is eligible
+— no later migration was ever recorded with a raw-byte checksum — and any
+other checksum is refused as modified, exactly as before.
 
 ## Adding a migration
 
@@ -72,9 +129,10 @@ $EDITOR crates/ah-local-db/migrations/20260925000001_add_widgets.down.sql
 $EDITOR crates/ah-local-db/migrations/postgres/20260925000001_add_widgets.up.sql
 $EDITOR crates/ah-local-db/migrations/postgres/20260925000001_add_widgets.down.sql
 
-# 2. Pin them.
-sha384sum crates/ah-local-db/migrations/20260925000001_add_widgets.*.sql \
-          crates/ah-local-db/migrations/postgres/20260925000001_add_widgets.*.sql
+# 2. Pin them (normalized checksums; plain sha384sum would pin the raw bytes).
+python3 scripts/hooks/check-migrations-append-only.py --checksum \
+    crates/ah-local-db/migrations/20260925000001_add_widgets.*.sql \
+    crates/ah-local-db/migrations/postgres/20260925000001_add_widgets.*.sql
 #    -> append the lines to crates/ah-local-db/tests/fixtures/migration_checksums.sha384
 sha384sum crates/ah-local-db/tests/fixtures/migration_checksums.sha384
 #    -> MIGRATION_CHECKSUM_MANIFEST_SHA384 in crates/ah-local-db/tests/migration_policy.rs

@@ -1,0 +1,2 @@
+CREATE TABLE crlf ( id TEXT PRIMARY KEY, v TEXT DEFAULT 'a
+b' );

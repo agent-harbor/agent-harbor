@@ -23,6 +23,14 @@
 *.bat                text eol=crlf
 *.cmd                text eol=crlf
 
+# The SQL normalization corpus (tests/fixtures/sql-normalization) exists to pin
+# how comments and whitespace are treated, so its inputs deliberately contain
+# trailing whitespace, tabs, blank lines at EOF and, in the `*.crlf.*` case,
+# CRLF terminators; those bytes must survive checkout untouched and must not
+# be reported by `git diff --check`.
+tests/fixtures/sql-normalization/* -whitespace
+tests/fixtures/sql-normalization/*.crlf.* -text
+
 # Never line-ending-translate these, regardless of what the content heuristic
 # would guess.
 *.png                binary

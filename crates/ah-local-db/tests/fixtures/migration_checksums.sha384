@@ -1,17 +1,20 @@
-# Immutable bytes of every database migration file in this workspace (SHA-384, two spaces, path).
+# Pinned checksums of every database migration file in this workspace (SHA-384, two spaces, path).
 #
-# The migration runner records a migration's SHA-384 when it applies it and refuses to open a
-# database whose file no longer hashes the same, so a committed migration must never change:
-# schema changes are appended as a NEW migration whose version exceeds every existing one.
+# For a migration file (`.sql` under a migration root) the checksum is of its NORMALIZED SQL —
+# comments stripped, whitespace collapsed, literals and quoted identifiers kept byte for byte —
+# exactly what the runner records in `ah_schema_migrations` and validates on every open. The
+# meat of a committed migration must therefore never change; its comments may. Schema changes
+# are appended as a NEW migration whose version exceeds every existing one.
+# Compute a line with: python3 scripts/hooks/check-migrations-append-only.py --checksum <file>
 # Adding a migration appends one line here (keep each directory's entries in version order) and
 # updates MIGRATION_CHECKSUM_MANIFEST_SHA384 in crates/ah-local-db/tests/migration_policy.rs.
 # The two schema snapshots at the end are the recorded proof that the genesis migration
-# reproduces the retired 2026-02-08..2026-09-19 migration chain; they are never regenerated.
-# See docs/Database-Migrations.md.
-68cb1db5478b0acc4f2ab6ee99ce1d8c99f4920929b3576affacc91701b5bf52110bf052ba1fb17f2cebeb17ade22c54  crates/ah-local-db/migrations/20260921000001_genesis.down.sql
-0ccf36d4e64963195e0e7dbc47794f4354276a6d74465de14d7be260a140ff49a3a4367bdf2da8db0c4bf9f35cacdc9e  crates/ah-local-db/migrations/20260921000001_genesis.up.sql
-519283601ddf4db5e81f94a5ede4a85b4784df494414d8a5d473546727cf1d36cee2b15da28bedc9ba85cb428e36d9b5  crates/ah-local-db/migrations/postgres/20260921000001_genesis.down.sql
-9801d5e95123763554538ec792d6b29527a5ea47a503ded45dfab7d33cff0535d16a09bc2913ef8d5928c2daf7a8f3a9  crates/ah-local-db/migrations/postgres/20260921000001_genesis.up.sql
-6a9e55e4b9fef2549c319bf6d07b47256c939efbfe4088f581a8aa3a718f2fa6205cb4d467f19eeaac2ce36adfd7afaa  crates/ah-notification-routing/migrations/0001_notifications.sql
+# reproduces the retired 2026-02-08..2026-09-19 migration chain; they are pinned by their raw
+# bytes and are never regenerated. See docs/Database-Migrations.md.
+a1763447f4fc5889210d41140dbce777d38e3766d318defdf7631edfd891ee52bcc3256371268e484f2fc048808c1c2d  crates/ah-local-db/migrations/20260921000001_genesis.down.sql
+056afc9fea99bcea2d0b9bb1d24ffb5bbe1ff6f2a05ad37a9d414ab997d47f613200d67ff94fdd151dbe5216d7d5de32  crates/ah-local-db/migrations/20260921000001_genesis.up.sql
+b370e759eb51eff76be695a1237c63fc7e063420bfdcf998981a782898c4e9114cd192184360b3a95379bfb66f5642f1  crates/ah-local-db/migrations/postgres/20260921000001_genesis.down.sql
+4d1901f7f8d62e1b99002dbfa26b065f06ec29d7594f3c00826f77a58bb6cb5270c69eb579603b4a5426a851585dbafa  crates/ah-local-db/migrations/postgres/20260921000001_genesis.up.sql
+322b0ff112d9d839ac267cc47e29988e3691693a5089c12021818fe1b068fd685ffc2cd585c7d2c200ba1c4728829ea6  crates/ah-notification-routing/migrations/0001_notifications.sql
 055bf4d0add7104bf97244f44947e006d2692c8c7e5969e5a45e6cbbefbe36e034867384900f70b7e9312813ff476760  crates/ah-local-db/tests/fixtures/schema/chain-sqlite.snapshot
 d7233771ba5d09f7ffcdadfa2a4833aefa24a73ecc86613cac846a0ec58978565558b80dfff8f880c6c834429150d167  crates/ah-local-db/tests/fixtures/schema/chain-postgres.snapshot

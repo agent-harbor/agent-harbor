@@ -116,15 +116,18 @@ repos:
         pass_filenames: false
 
       - id: migrations-append-only
-        name: database migrations are append-only
-        # Refuses a commit that modifies, deletes or renames an existing file
-        # under a database migration root (crates/ah-local-db/migrations,
-        # crates/ah-notification-routing/migrations). The migration runner
-        # validates the recorded SHA-384 of every applied migration on each
-        # open, so an edited file makes every already-migrated database
-        # unopenable; schema changes are shipped as a NEW, higher-numbered
-        # migration instead. See docs/Database-Migrations.md and the pin test
-        # in crates/ah-local-db/tests/migration_policy.rs.
+        name: database migrations are append-only (comment edits excepted)
+        # Refuses a commit that deletes or renames an existing file under a
+        # database migration root (crates/ah-local-db/migrations,
+        # crates/ah-notification-routing/migrations), adds one whose version
+        # is not above every existing one, or edits one beyond its comments
+        # and whitespace. The migration runner validates the recorded
+        # checksum of every applied migration's NORMALIZED SQL on each open,
+        # so a changed statement makes every already-migrated database
+        # unopenable while a reworded comment does not; schema changes are
+        # shipped as a NEW, higher-numbered migration instead. See
+        # docs/Database-Migrations.md and the pin test in
+        # crates/ah-local-db/tests/migration_policy.rs.
         entry: python3 scripts/hooks/check-migrations-append-only.py
         language: system
         # `always_run`: pre-commit's changed-file list excludes deletions, and
@@ -138,7 +141,9 @@ repos:
         name: verify the append-only migrations guard
         entry: python3 -m unittest scripts.test_check_migrations_append_only
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py)$
+        # The corpus is the cross-implementation agreement proof with the Rust
+        # normalizer, so a corpus change re-runs the Python half here.
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py|tests/fixtures/sql-normalization/.*)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
