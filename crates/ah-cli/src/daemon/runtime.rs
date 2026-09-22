@@ -150,6 +150,10 @@ fn nonempty_env(name: &str) -> Option<String> {
 /// Scoped to the sandbox/`vm-sessions/launch` path only, deliberately distinct
 /// from the `ah vm` CLI's `AH_VM_ORCHESTRATOR` so a developer's CLI convenience
 /// setting cannot silently flip a production daemon's backend.
+// Consumed by the sandbox VM launch path, which is `#[cfg(target_os =
+// "linux")]`, and by this module's tests. Gated to match, so a macOS or
+// Windows build does not carry it as dead code.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const SANDBOX_VM_ORCHESTRATOR_ENV: &str = "AH_SANDBOX_VM_ORCHESTRATOR";
 
 /// Whether the deployment has opted this host's sandbox VM path onto gosti.
@@ -157,6 +161,10 @@ pub(crate) const SANDBOX_VM_ORCHESTRATOR_ENV: &str = "AH_SANDBOX_VM_ORCHESTRATOR
 /// `gosti` (case-insensitive) selects the gosti `vm-harness` binding; unset,
 /// `qemu`, and `auto` all keep the default `QemuKvmOrchestrator`. Any other
 /// value is treated as "not gosti" and leaves the default in place.
+// Consumed by the sandbox VM launch path, which is `#[cfg(target_os =
+// "linux")]`, and by this module's tests. Gated to match, so a macOS or
+// Windows build does not carry it as dead code.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn sandbox_vm_orchestrator_is_gosti() -> bool {
     nonempty_env(SANDBOX_VM_ORCHESTRATOR_ENV)
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("gosti"))
