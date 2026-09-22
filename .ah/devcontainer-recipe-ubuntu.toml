@@ -65,6 +65,7 @@ cache_key_inputs = [
   "electron-app/package.json",
   "fixtures/computer-use/electron/package.json",
   "ide-plugins/vscode/package.json",
+  "js-libs/embed-protocol/package.json",
   "js-libs/milestones-file/package.json",
   "js-libs/platform-contract/package.json",
   "js-libs/plugin-host/package.json",

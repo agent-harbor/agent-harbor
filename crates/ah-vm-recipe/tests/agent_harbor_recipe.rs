@@ -1805,6 +1805,98 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
 /// which keeps them hermetic but makes them structurally incapable of noticing
 /// a glob that matches nothing here. This one therefore runs against
 /// `repo_root()` itself, which is the only place the rot is observable.
+/// Every yarn workspace member's `package.json` must be a declared Layer-3
+/// dependency input.
+///
+/// `yarn.lock` records one entry per workspace member. If a member's manifest
+/// is missing from the dependency context, yarn inside the image does not see
+/// that workspace, wants to drop its lock entry, and the immutable install
+/// fails with YN0028 — which is how a new member added to `package.json`
+/// without touching the recipes broke every starting-point build.
+///
+/// The sibling glob test cannot catch this: every declared glob still matches
+/// a tracked file: the problem is a file nothing declares at all.
+#[test]
+fn production_recipe_declares_every_yarn_workspace_manifest() {
+    run_logged_dependency_recipe_test("production-recipe-yarn-workspace-manifests", |log| {
+        let repo = repo_root();
+        let root_manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(repo.join("package.json"))?)?;
+        let members: Vec<String> = root_manifest["workspaces"]["packages"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("package.json has no workspaces.packages array"))?
+            .iter()
+            .filter_map(|member| member.as_str())
+            // `platform` is the submodule; the recipes overlay its manifest
+            // from the locked flake input rather than this checkout.
+            .filter(|member| *member != "platform")
+            .map(str::to_string)
+            .collect();
+        anyhow::ensure!(
+            !members.is_empty(),
+            "no yarn workspace members were discovered"
+        );
+
+        let mut recipe_paths = fs::read_dir(repo.join(".ah"))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        recipe_paths.sort();
+
+        let mut checked = BTreeSet::new();
+        for recipe_path in recipe_paths {
+            if recipe_path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let recipe_text = fs::read_to_string(&recipe_path)?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            if recipe.layer3_source.is_none() {
+                continue;
+            }
+            // Only recipes whose warmup actually installs yarn dependencies
+            // need the workspace manifests.
+            if !recipe.layer3_stages().iter().any(|stage| {
+                stage.script == "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
+            }) {
+                continue;
+            }
+            let relative_recipe = recipe_path.strip_prefix(&repo)?.to_path_buf();
+
+            let declared: BTreeSet<&str> = recipe
+                .layer3_stages()
+                .iter()
+                .flat_map(|stage| stage.cache_key_inputs.iter())
+                .map(String::as_str)
+                .collect();
+            let missing: Vec<&String> = members
+                .iter()
+                .filter(|member| !declared.contains(format!("{member}/package.json").as_str()))
+                .collect();
+            anyhow::ensure!(
+                missing.is_empty(),
+                "{} does not declare the package.json of yarn workspace member(s) {missing:?}; \
+                 the Layer-3 dependency context would hold a yarn.lock entry for a workspace it \
+                 cannot see, and the immutable install fails with YN0028 inside the image",
+                relative_recipe.display()
+            );
+
+            writeln!(
+                log,
+                "recipe={} workspace_members={}",
+                relative_recipe.display(),
+                members.len()
+            )?;
+            checked.insert(relative_recipe);
+        }
+
+        anyhow::ensure!(
+            !checked.is_empty(),
+            "no yarn-warmup recipe was checked; the workspace manifest surface would be unguarded"
+        );
+        Ok(())
+    });
+}
+
+/// Every declared dependency-input glob must match at least one tracked file.
 #[test]
 fn production_recipe_dependency_inputs_match_tracked_files() {
     run_logged_dependency_recipe_test("production-recipe-dependency-inputs-tracked", |log| {
