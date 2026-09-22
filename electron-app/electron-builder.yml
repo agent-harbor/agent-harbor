@@ -216,9 +216,11 @@ win:
     - target: nsis
       arch:
         - x64
+        - arm64
     - target: msi
       arch:
         - x64
+        - arm64
   icon: assets/icon.ico
   # Code signing is intentionally NOT configured here. Setting
   # `win.signtoolOptions.sign` to a custom hook makes electron-builder use
@@ -238,7 +240,7 @@ win:
   # Bundle CLI binaries for ah webui subprocess, AgentHarborFS WinFSP host, and the
   # Windows sandbox interpose shim DLL (required for sandbox sessions per
   # specs/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components).
-  # Built by: cargo build --release --target x86_64-pc-windows-msvc \
+  # Built by: cargo build --release --target <arch>-pc-windows-msvc \
   #   -p ah-cli -p agentharborfs-winfsp-host -p llm-api-proxy -p ah-sandbox-interpose-shim
   extraResources:
     # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
@@ -250,7 +252,15 @@ win:
       to: cli/ah.exe
       filter:
         - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/ah.exe
+      to: cli/ah.exe
+      filter:
+        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/llm-api-proxy.exe
+      to: cli/llm-api-proxy.exe
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/llm-api-proxy.exe
       to: cli/llm-api-proxy.exe
       filter:
         - '**/*'
@@ -258,10 +268,18 @@ win:
       to: cli/agentharborfs-winfsp-host.exe
       filter:
         - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/agentharborfs-winfsp-host.exe
+      to: cli/agentharborfs-winfsp-host.exe
+      filter:
+        - '**/*'
     # Sandbox interpose DLL injected into sandboxed processes for filesystem,
     # network, and process API hooks. The cdylib produced by cargo is named
     # ah_sandbox_interpose_shim.dll (underscores per Rust convention).
     - from: ../target/x86_64-pc-windows-msvc/release/ah_sandbox_interpose_shim.dll
+      to: cli/ah_sandbox_interpose_shim.dll
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/ah_sandbox_interpose_shim.dll
       to: cli/ah_sandbox_interpose_shim.dll
       filter:
         - '**/*'

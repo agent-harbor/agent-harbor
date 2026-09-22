@@ -51,19 +51,24 @@ jobs:
         run: |
           mkdir -p dist
           if [[ "${{ inputs.r2_only }}" == "true" ]]; then
-            echo "R2-only mode: Downloading portable Linux tarball..."
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist
+            echo "R2-only mode: Downloading portable Linux tarballs..."
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-aarch64 --dir dist || true
           else
             echo "Downloading artifacts from Linux/macOS run ${{ inputs.run_id }}..."
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n static-linux-x86_64 --dir dist
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n linux-packages --dir dist
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-x64 --dir dist
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-cli-tarball --dir dist
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n install-script --dir dist
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-aarch64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n static-linux-x86_64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n linux-packages --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-x64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-arm64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-dmg --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-cli-tarball --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n install-script --dir dist || true
 
             echo "Downloading Windows artifacts from run ${{ inputs.windows_run_id }}..."
-            gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-x64 --dir dist
+            gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-x64 --dir dist || true
+            gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-arm64 --dir dist || true
           fi
 
           echo "=== Downloaded Artifacts ==="

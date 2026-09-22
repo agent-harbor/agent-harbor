@@ -40,15 +40,17 @@ const os = module.require('node:os');
 
 // Locate the Azure.CodeSigning.Dlib.dll
 function findDlib() {
-  // Check WinGet install location first
-  const wingetPath = path.join(
-    process.env.LOCALAPPDATA || '',
-    'Microsoft',
-    'MicrosoftTrustedSigningClientTools',
-    'x64',
-    'Azure.CodeSigning.Dlib.dll',
-  );
-  if (fs.existsSync(wingetPath)) return wingetPath;
+  // Check WinGet install location first (both arm64 and x64)
+  for (const arch of ['arm64', 'x64']) {
+    const wingetPath = path.join(
+      process.env.LOCALAPPDATA || '',
+      'Microsoft',
+      'MicrosoftTrustedSigningClientTools',
+      arch,
+      'Azure.CodeSigning.Dlib.dll',
+    );
+    if (fs.existsSync(wingetPath)) return wingetPath;
+  }
 
   // Check AZURE_DLIB_PATH override
   if (process.env.AZURE_DLIB_PATH && fs.existsSync(process.env.AZURE_DLIB_PATH)) {

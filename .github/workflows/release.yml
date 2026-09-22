@@ -393,13 +393,25 @@ jobs:
   # --------------------------------------------------------------------------
   build-portable-linux-aarch64:
     name: Build portable Linux binaries (aarch64)
-    if: false # Disabled: no arm64 runner available yet
-    runs-on: [self-hosted, nixos, aarch64]
+    runs-on: eph-linux-arm64
 
     steps:
+      # The `platform` workspace (required by `yarn install --immutable`, which the
+      # WebUI CSR embed runs) lives in an internal org submodule the default
+      # GITHUB_TOKEN cannot clone. Mint a CI Token Provider app token so checkout
+      # can fetch the submodules.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
       - uses: actions/checkout@v5
         with:
-          submodules: false
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
@@ -410,10 +422,6 @@ jobs:
 
       # Build + git-add the WebUI CSR bundle before the portable `ah` so it is
       # embedded via rust-embed (same rationale as the x86_64 build-linux job).
-      # NOTE: this checkout uses `submodules: false`; when this job is re-enabled
-      # it must mint the CI submodule token and check out submodules recursively
-      # (mirroring build-linux), because the CSR build runs `yarn install` which
-      # needs the internal `platform` workspace.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 
@@ -509,8 +517,7 @@ jobs:
 
   build-electron-linux-arm64:
     name: Build Electron Linux (arm64)
-    if: false # Disabled: no arm64 runner available yet
-    runs-on: [self-hosted, nixos, aarch64]
+    runs-on: eph-linux-arm64
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -660,8 +667,7 @@ jobs:
 
   build-docker-arm64:
     name: Build Docker image (arm64)
-    if: false # Disabled: no arm64 runner available yet
-    runs-on: [self-hosted, nixos, aarch64]
+    runs-on: eph-linux-arm64
     permissions:
       contents: read
       packages: write
@@ -719,7 +725,7 @@ jobs:
   # --------------------------------------------------------------------------
   create-docker-manifest:
     name: Create Docker multi-arch manifest
-    needs: [build-docker-amd64]
+    needs: [build-docker-amd64, build-docker-arm64]
     if: ${{ !inputs.dry_run }}
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     permissions:
@@ -738,22 +744,19 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           IMAGE_BASE="ghcr.io/${{ github.repository_owner }}/agent-harbor"
 
-          # Only amd64 is built today (build-docker-arm64 is disabled — no arm64
-          # runner). Point the friendly tags at the amd64 image so users can
-          # `docker pull ...:${VERSION}` / `:latest` without the -amd64 suffix.
-          # When arm64 returns: re-add build-docker-arm64 to `needs`, and add
-          # "${IMAGE_BASE}:${VERSION}-arm64" to each `docker manifest create`.
           docker manifest rm "${IMAGE_BASE}:${VERSION}" 2>/dev/null || true
           docker manifest create "${IMAGE_BASE}:${VERSION}" \
-            "${IMAGE_BASE}:${VERSION}-amd64"
+            "${IMAGE_BASE}:${VERSION}-amd64" \
+            "${IMAGE_BASE}:${VERSION}-arm64"
           docker manifest push "${IMAGE_BASE}:${VERSION}"
 
           docker manifest rm "${IMAGE_BASE}:latest" 2>/dev/null || true
           docker manifest create "${IMAGE_BASE}:latest" \
-            "${IMAGE_BASE}:${VERSION}-amd64"
+            "${IMAGE_BASE}:${VERSION}-amd64" \
+            "${IMAGE_BASE}:${VERSION}-arm64"
           docker manifest push "${IMAGE_BASE}:latest"
 
-          echo "Tagged ${IMAGE_BASE}:${VERSION} and :latest from ${VERSION}-amd64"
+          echo "Tagged ${IMAGE_BASE}:${VERSION} and :latest with amd64 and arm64 manifests"
 
   # --------------------------------------------------------------------------
   # macOS Electron App Bundle (Agent Harbor.app)
@@ -1358,8 +1361,8 @@ jobs:
   # The hook is never hard-wired into electron-builder.yml — see
   # specs/Packaging.md §Code Signing.
   # --------------------------------------------------------------------------
-  build-windows:
-    name: Build Windows installers
+  build-windows-x64:
+    name: Build Windows installers (x64)
     runs-on: windows-latest
     # Surface the Azure signing endpoint as a job-level env var so the
     # post-build signing step can gate on it. Secrets cannot be referenced
@@ -1485,7 +1488,7 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        run: dev-exec bash scripts/sign-windows-local.sh
+        run: dev-exec bash scripts/sign-windows-local.sh --x64 --skip-build
 
       - name: Collect Windows artifacts
         run: |
@@ -1495,6 +1498,101 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: electron-windows-x64
+          path: dist/*
+          retention-days: 7
+
+  build-windows-arm64:
+    name: Build Windows installers (arm64)
+    runs-on: eph-win-arm64
+    env:
+      AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+
+    steps:
+      # `yarn install` needs the internal `platform` submodule workspace; mint a
+      # CI Token Provider app token so checkout can clone it (default token cannot).
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions from $ws to $parentWs..."
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              $target = $_.FullName
+              $junctionPath = Join-Path $parentWs $siblingName
+              if (-not (Test-Path -LiteralPath $junctionPath)) {
+                Write-Host "Creating junction: $junctionPath -> $target"
+                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+          }
+
+      - name: Install JS dependencies
+        shell: bash
+        run: dev-exec yarn install --immutable
+
+      - name: Verify MSVC and Windows SDK tools
+        shell: bash
+        run: |
+          echo "=== Verifying MSVC toolchain in dev-exec ==="
+          dev-exec which cl.exe || echo "cl.exe not in PATH"
+          dev-exec which nmake || echo "nmake not in PATH"
+          dev-exec which link.exe || echo "link.exe not in PATH"
+
+      - name: Build Windows Electron installers (NSIS + MSI)
+        shell: bash
+        run: dev-exec just build-electron-windows-arm64
+
+      # Prove the freshly built ah.exe serves the embedded WebUI.
+      - name: Verify Windows ah.exe serves the embedded WebUI
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-embedded.ps1 -AhBin target\aarch64-pc-windows-msvc\release\ah.exe
+
+      # Verify NSIS installation on Windows ARM64.
+      - name: Verify Windows NSIS install serves the embedded WebUI
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
+
+      - name: Sign Windows installers (Azure Artifact Signing)
+        if: ${{ env.AZURE_CODE_SIGNING_ENDPOINT != '' }}
+        shell: bash
+        env:
+          AZURE_CODE_SIGNING_NAME: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+          AZURE_CERT_PROFILE_NAME: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: dev-exec bash scripts/sign-windows-local.sh --arm64 --skip-build
+
+      - name: Collect Windows artifacts
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-windows-arm64
           path: dist/*
           retention-days: 7
 
@@ -1595,7 +1693,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-and-upload-repos:
     name: Build and upload package repositories
-    needs: [build-linux, build-electron-linux-x64, verify-electron-linux]
+    needs: [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
     if: ${{ !inputs.dry_run }}
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
@@ -1621,12 +1719,11 @@ jobs:
           name: electron-linux-x64
           path: dist/packages/
 
-      # arm64 packages disabled — no arm64 runner available yet
-      # - name: Download Electron Linux arm64 packages
-      #   uses: actions/download-artifact@v4
-      #   with:
-      #     name: electron-linux-arm64
-      #     path: dist/packages/
+      - name: Download Electron Linux arm64 packages
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-arm64
+          path: dist/packages/
 
       - name: List downloaded packages
         run: ls -la dist/packages/
@@ -1865,11 +1962,15 @@ jobs:
     needs:
       [
         build-linux,
+        build-portable-linux-aarch64,
         build-electron-linux-x64,
+        build-electron-linux-arm64,
         verify-electron-linux,
         build-docker-amd64,
+        build-docker-arm64,
         build-macos,
-        build-windows,
+        build-windows-x64,
+        build-windows-arm64,
         stage-homebrew-tap-release-assets,
         build-and-upload-repos,
         generate-install-script,
@@ -1882,11 +1983,14 @@ jobs:
       && !inputs.dry_run
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-linux.result == 'success'
+      && needs.build-portable-linux-aarch64.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
+      && needs.build-electron-linux-arm64.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
       && needs.build-macos.result == 'success'
       && needs.stage-homebrew-tap-release-assets.result == 'success'
-      && needs.build-windows.result == 'success'
+      && needs.build-windows-x64.result == 'success'
+      && needs.build-windows-arm64.result == 'success'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     permissions:
       contents: write
@@ -1906,12 +2010,11 @@ jobs:
           name: electron-linux-x64
           path: dist/
 
-      # arm64 artifacts disabled — no arm64 runner available yet
-      # - name: Download Electron Linux arm64 artifacts
-      #   uses: actions/download-artifact@v4
-      #   with:
-      #     name: electron-linux-arm64
-      #     path: dist/
+      - name: Download Electron Linux arm64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-linux-arm64
+          path: dist/
 
       - name: Download macOS artifact
         if: needs.build-macos.result == 'success'
@@ -1927,11 +2030,18 @@ jobs:
           name: macos-cli-tarball
           path: dist/
 
-      - name: Download Windows installers
-        if: needs.build-windows.result == 'success'
+      - name: Download Windows x64 installers
+        if: needs.build-windows-x64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: electron-windows-x64
+          path: dist/
+
+      - name: Download Windows arm64 installers
+        if: needs.build-windows-arm64.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-windows-arm64
           path: dist/
 
       - name: Download install script
@@ -1946,12 +2056,11 @@ jobs:
           name: portable-linux-x86_64
           path: dist/
 
-      # aarch64 portable artifacts disabled — no arm64 runner available yet
-      # - name: Download portable Linux binaries (aarch64)
-      #   uses: actions/download-artifact@v4
-      #   with:
-      #     name: portable-linux-aarch64
-      #     path: dist/
+      - name: Download portable Linux binaries (aarch64)
+        uses: actions/download-artifact@v4
+        with:
+          name: portable-linux-aarch64
+          path: dist/
 
       - name: List release artifacts
         run: ls -la dist/
@@ -2070,10 +2179,14 @@ jobs:
     needs:
       [
         build-linux,
+        build-portable-linux-aarch64,
         build-electron-linux-x64,
+        build-electron-linux-arm64,
         build-docker-amd64,
+        build-docker-arm64,
         build-macos,
-        build-windows,
+        build-windows-x64,
+        build-windows-arm64,
         generate-install-script,
       ]
     if: >-
