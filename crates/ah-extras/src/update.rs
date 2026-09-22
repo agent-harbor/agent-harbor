@@ -454,6 +454,11 @@ struct PartStateDocument {
     effective: Vec<CapabilityAccess>,
     #[allow(
         dead_code,
+        reason = "requiredness is resolution input for the runtime projection, not artifact identity"
+    )]
+    required: Vec<CapabilityAccess>,
+    #[allow(
+        dead_code,
         reason = "missing scopes are resolution output, not artifact identity"
     )]
     missing_required: Vec<CapabilityAccess>,

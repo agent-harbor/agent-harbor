@@ -569,11 +569,25 @@ impl RepositoryNarrowing {
     /// deny list can only subtract, and an atom that is not requested has
     /// nowhere to enter the result from.
     pub fn term(&self, requested: &CapabilityEnvelope) -> CapabilityAuthority {
+        self.term_from(requested.subject(), requested.requested())
+    }
+
+    /// The narrowing term for one subject over an arbitrary already-established
+    /// `base` set.
+    ///
+    /// The use-time projection passes the *persisted* effective set rather than
+    /// the signed request, so a repository deny list subtracts from what the
+    /// owner actually approved. Widening stays impossible for the same reason it
+    /// is impossible in [`Self::term`]: the result is a filter of `base`, and an
+    /// atom that is not in `base` has nowhere to enter the result from.
+    pub(crate) fn term_from(
+        &self,
+        subject: &CapabilitySubject,
+        base: &BTreeSet<CapabilityAccess>,
+    ) -> CapabilityAuthority {
         CapabilityAuthority::new(
-            requested.subject().clone(),
-            requested
-                .requested()
-                .iter()
+            subject.clone(),
+            base.iter()
                 .filter(|access| !self.denied.iter().any(|deny| deny.covers(access)))
                 .cloned(),
         )
@@ -583,9 +597,11 @@ impl RepositoryNarrowing {
 /// What each runtime declares it can actually confine for a part.
 ///
 /// A part with no declaration is UNSUPPORTED and resolves to an empty effective
-/// envelope: a missing runtime is never read as "unrestricted". Projecting the
-/// resolved grants into the runtimes themselves is a later EX18 slice; this type
-/// is the management plane's input to resolution, not proof a runtime exists.
+/// envelope: a missing runtime is never read as "unrestricted". This type is a
+/// declaration of what a runtime *can confine*, not proof that one exists; it is
+/// an input to install-time resolution and, through
+/// [`crate::runtime_grant_projection`], to every use-time re-check, where
+/// withdrawing a declaration narrows the live grant just like any other term.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeSupport {
     parts: BTreeMap<PartKey, BTreeSet<CapabilityAccess>>,
@@ -621,8 +637,22 @@ impl RuntimeSupport {
     }
 
     fn term(&self, requested: &CapabilityEnvelope, part: &PartKey) -> CapabilityAuthority {
+        self.term_for(requested.subject(), part)
+    }
+
+    /// The runtime term for one part of one subject.
+    ///
+    /// The use-time projection has no signed envelope to take the subject from —
+    /// deliberately, since taking it from the publisher's manifest is exactly
+    /// what this slice removes — so it supplies the subject rebuilt from the
+    /// persisted install record instead. Both paths build the same term.
+    pub(crate) fn term_for(
+        &self,
+        subject: &CapabilitySubject,
+        part: &PartKey,
+    ) -> CapabilityAuthority {
         CapabilityAuthority::new(
-            requested.subject().clone(),
+            subject.clone(),
             self.parts.get(part).into_iter().flatten().cloned(),
         )
     }
@@ -646,7 +676,9 @@ pub enum ApprovalStatus {
 /// The management plane's resolved state for one part of one revision.
 ///
 /// `Granted` reports that authorization resolved completely; it is not a claim
-/// that a runtime loaded the part. The runtime projection is a later slice.
+/// that a runtime loaded the part, and it does not survive a later revocation —
+/// [`crate::runtime_grant_projection`] recomputes this state from the persisted
+/// record on every brokered use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PartGrantState {
@@ -671,6 +703,11 @@ pub struct ResolvedPart {
     pub state: PartGrantState,
     /// `requested ∩ owner ∩ admin ceiling ∩ runtime ∩ repository narrowing`.
     pub effective: CapabilityAuthority,
+    /// The signed request's mandatory scopes, i.e. the scopes this resolution
+    /// was judged against. Persisted alongside `effective` so a later use-time
+    /// re-check knows which of the surviving atoms the part cannot run without;
+    /// see [`crate::runtime_grant_projection`].
+    pub required: BTreeSet<CapabilityAccess>,
     /// Required scopes not fully covered by `effective`.
     pub missing_required: BTreeSet<CapabilityAccess>,
     /// Whether the owner's stored approval applied to this revision.
@@ -755,6 +792,7 @@ pub fn resolve_part(
             revision,
             state: PartGrantState::NotSelected,
             effective: CapabilityAuthority::new(subject, []),
+            required: requested.required().clone(),
             missing_required: BTreeSet::new(),
             owner_approval: owner_status,
             admin_ceiling: admin_status,
@@ -780,6 +818,7 @@ pub fn resolve_part(
             PartGrantState::GrantBlocked
         },
         effective,
+        required: requested.required().clone(),
         missing_required,
         owner_approval: owner_status,
         admin_ceiling: admin_status,
@@ -822,7 +861,7 @@ fn restrictiveness(policy: UpdatePolicy) -> u8 {
 }
 
 /// Decide whether a stored record applies to this exact subject and revision.
-fn applicable(
+pub(crate) fn applicable(
     view: &TrustedGrants,
     part: &PartKey,
     subject: &CapabilitySubject,
@@ -995,6 +1034,28 @@ fn pin(enforced: &mut Vec<String>, key: &str) {
 /// Write the typed per-part install state into the fragment (used by the atomic
 /// install transaction; exposed so the same projection has one definition).
 ///
+/// Each row records the resolved `effective` authority, the `required` scopes
+/// the resolution was judged against and the `missing-required` remainder.
+/// Recording *which* atoms are mandatory is what lets
+/// [`crate::runtime_grant_projection`] decide, after a later revocation,
+/// whether the part is still loadable at all instead of guessing.
+///
+/// `required` is the publisher's mandatory set verbatim, so it is NOT in
+/// general a subset of `effective ∪ missing-required`:
+///
+/// - For a part this install actually resolved, every required atom is
+///   *covered by* `effective` or listed in `missing-required` — but "covered
+///   by" is the lattice order, not set membership, so a required subtree may be
+///   recorded here while only its broader parent appears in `effective`.
+/// - For a part the repository DESELECTED, nothing was resolved at all:
+///   `effective` and `missing-required` are both empty while `required` still
+///   names the publisher's mandatory scopes.
+///
+/// What it can never contain is an OPTIONAL request. Requiredness is decided by
+/// the signed manifest, so a facility the owner declined stays absent from every
+/// column of this row — the privacy property the install transaction owes the
+/// owner's document is unaffected by recording requiredness.
+///
 /// Each row also records the part's canonical **request** and **content**
 /// digests taken from `snapshot`, which is what lets
 /// [`crate::update::installed_revision`] rebuild the installed
@@ -1028,6 +1089,7 @@ pub(crate) fn write_part_states(
             "requests-digest": revision.requests_digest(),
             "content-digest": revision.content_digest(),
             "effective": part.effective.access().iter().collect::<Vec<_>>(),
+            "required": part.required.iter().collect::<Vec<_>>(),
             "missing-required": part.missing_required.iter().collect::<Vec<_>>(),
         });
         typed_part_slot(&mut states, &part.part).insert(part.part.part_id.clone(), record);
