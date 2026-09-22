@@ -1,0 +1,1014 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! EX18 update decisions made against the **installed artifact**.
+//!
+//! Every Extra here is really published, really signed and really installed, so
+//! "what is installed" is the record the atomic install transaction committed
+//! rather than a value the test hands to the decision engine. The regressions
+//! below are about three things the pure comparator cannot express on its own:
+//!
+//! 1. the installed side is reconstructed from the persisted record, and a
+//!    record that cannot be read back exactly is refused rather than defaulted;
+//! 2. an Extra moves as one artifact — one refusing part keeps the WHOLE Extra
+//!    at its current version, with no half-applied tree and no transaction
+//!    residue;
+//! 3. the administrator ceiling and the hard checks still outrank the owner's
+//!    delegation once the decision is about a real installed artifact.
+
+#[path = "support/active_proxy_fixture.rs"]
+#[allow(
+    dead_code,
+    reason = "this suite writes its own source trees and uses only the nested Active Proxy manifest"
+)]
+mod fixture;
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use ah_extras::active_proxy::payload_digest;
+use ah_extras::capability::{CapabilityEnvelope, PartType};
+use ah_extras::grants::{
+    PartGrant, RepositoryNarrowing, RuntimeSupport, TrustedGrants, TrustedScope,
+};
+use ah_extras::install::{
+    FileFragmentStore, FragmentStore, InstallOutcome, InstallRequest, install_verified_extra,
+    pending_installs, recover_interrupted_installs,
+};
+use ah_extras::update::{
+    InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
+};
+use ah_extras::update_policy::{
+    CheckStatus, HardCheck, PartKey, ReleaseRelation, UpdateBlocker, UpdatePolicy,
+};
+use ah_extras::{PublisherIdentity, Registry, VerifiedArtifact, load_extra};
+use config_core::Scope;
+use serde_json::{Value as J, json};
+use support::logged;
+
+type R<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const EXTRA: &str = "mixed-updates";
+
+/// The five capability-bearing parts the fixture Extra always declares.
+fn key(part_type: PartType, part_id: &str) -> PartKey {
+    PartKey {
+        part_type,
+        part_id: part_id.to_string(),
+    }
+}
+
+fn credential_key() -> PartKey {
+    key(PartType::Credential, "figma-token")
+}
+fn mcp_key() -> PartKey {
+    key(PartType::McpServer, "figma-mcp")
+}
+fn ui_key() -> PartKey {
+    key(PartType::UiPlugin, "ui-panel")
+}
+fn proxy_key() -> PartKey {
+    key(PartType::ActiveProxy, "corrector")
+}
+
+/// Exactly which pieces of the Extra a published version carries.
+///
+/// One field per independently changeable subject, so a test can publish a
+/// release that changes precisely one part and nothing else — which is what
+/// makes "only this part blocked the update" a real assertion rather than a
+/// side effect of everything changing at once.
+#[derive(Clone, Copy)]
+struct Shape {
+    version: &'static str,
+    /// Non-part payload: a skill file governed by the package subject.
+    skill: &'static str,
+    /// MCP endpoint — changing it changes that part's *capability envelope*.
+    mcp_url: &'static str,
+    /// UI plugin bytes — changed content, identical capability envelope.
+    ui_body: &'static str,
+    /// Active Proxy executable bytes — changed content, identical envelope.
+    proxy_code: &'static [u8],
+}
+
+const V1: Shape = Shape {
+    version: "1.0.0",
+    skill: "v1 skill",
+    mcp_url: "https://api.figma.com/mcp",
+    ui_body: "v1-ui",
+    proxy_code: b"v1-proxy",
+};
+
+fn write_source(root: &Path, shape: &Shape) -> R {
+    fs::create_dir_all(root.join("active"))?;
+    fs::create_dir_all(root.join("ui-panel"))?;
+    fs::write(
+        root.join("extra.toml"),
+        format!(
+            "name='{EXTRA}'\nversion='{}'\ndescription='Signed mixed Extra'\n\n\
+             [[skills]]\npath='skill.md'\n\n\
+             [[credentials]]\nname='figma-token'\nkind='api_key'\n\
+             inject_as={{ env = 'FIGMA_API_KEY' }}\n\n\
+             [[mcp_servers]]\nname='figma-mcp'\ntype='http'\nurl='{}'\n\n\
+             [[plugins]]\nname='native-fixture'\n\n\
+             [[active_proxy_plugins]]\nid='corrector'\nmanifest='active/plugin.toml'\n\n\
+             [[ui_plugins]]\npath='ui-panel'\n",
+            shape.version, shape.mcp_url
+        ),
+    )?;
+    fs::write(root.join("skill.md"), shape.skill)?;
+    fs::write(
+        root.join("ui-panel/ah-plugin.json"),
+        format!(r#"{{"id":"audit-panel","build":"{}"}}"#, shape.ui_body),
+    )?;
+    fs::write(root.join("active/plugin.exe"), shape.proxy_code)?;
+    fs::write(root.join("active/data.json"), b"")?;
+    // The nested manifest declares the entrypoint's digest, and capture refuses
+    // a mismatch, so the declared digest must follow the bytes.
+    let mut manifest = fixture::manifest();
+    manifest.entrypoints[0].digest = payload_digest(shape.proxy_code);
+    fs::write(root.join("active/plugin.toml"), toml::to_string(&manifest)?)?;
+    Ok(())
+}
+
+fn publish(
+    workdir: &Path,
+    registry: &Registry,
+    publisher: &PublisherIdentity,
+    shape: &Shape,
+) -> R<VerifiedArtifact> {
+    let source = workdir.join(format!("source-{}", shape.version));
+    write_source(&source, shape)?;
+    registry.publish(&load_extra(&source)?, &source, publisher)?;
+    Ok(registry.verify(EXTRA, shape.version)?)
+}
+
+fn envelope_map(artifact: &VerifiedArtifact) -> R<BTreeMap<PartKey, CapabilityEnvelope>> {
+    Ok(artifact
+        .part_envelopes()?
+        .into_iter()
+        .map(|envelope| {
+            (
+                key(envelope.subject().part_type(), envelope.subject().part_id()),
+                envelope,
+            )
+        })
+        .collect())
+}
+
+/// An owner view that approves everything this revision asks for.
+fn owner_approving_all(artifact: &VerifiedArtifact, package: UpdatePolicy) -> R<TrustedGrants> {
+    let mut owner =
+        TrustedGrants::empty(TrustedScope::of(Scope::User)?).with_package_policy(package);
+    for envelope in envelope_map(artifact)?.values() {
+        owner = owner.with_grant(PartGrant::new(
+            envelope.subject().clone(),
+            artifact.revision(),
+            envelope.requested().iter().cloned(),
+        )?);
+    }
+    Ok(owner)
+}
+
+fn administrator(package: UpdatePolicy) -> R<TrustedGrants> {
+    Ok(TrustedGrants::empty(TrustedScope::of(Scope::DbOrg)?).with_package_policy(package))
+}
+
+fn passing_checks() -> BTreeMap<HardCheck, CheckStatus> {
+    HardCheck::ALL.into_iter().map(|check| (check, CheckStatus::Passed)).collect()
+}
+
+fn runtime_for(envelopes: &BTreeMap<PartKey, CapabilityEnvelope>) -> RuntimeSupport {
+    envelopes.values().fold(RuntimeSupport::none(), |support, envelope| {
+        support.declare_supporting_all_of(envelope)
+    })
+}
+
+fn install(
+    artifact: &VerifiedArtifact,
+    store: &Path,
+    fragment: &FileFragmentStore,
+    owner: &TrustedGrants,
+    admin: &TrustedGrants,
+) -> R<InstallOutcome> {
+    let envelopes = envelope_map(artifact)?;
+    Ok(install_verified_extra(InstallRequest {
+        artifact,
+        store_root: store,
+        fragment,
+        owner,
+        admin,
+        repository: &RepositoryNarrowing::unrestricted(),
+        runtime: &runtime_for(&envelopes),
+        checks: &passing_checks(),
+    })?)
+}
+
+fn plan(
+    fragment: &FileFragmentStore,
+    candidate: &VerifiedArtifact,
+    owner: &TrustedGrants,
+    admin: &TrustedGrants,
+    checks: &BTreeMap<HardCheck, CheckStatus>,
+) -> R<PlannedUpdate> {
+    Ok(plan_update(
+        &fragment.load()?.fragment,
+        EXTRA,
+        candidate,
+        owner,
+        admin,
+        ReleaseRelation::Upgrade,
+        checks,
+    )?)
+}
+
+fn apply(
+    plan: &PlannedUpdate,
+    artifact: &VerifiedArtifact,
+    store: &Path,
+    fragment: &FileFragmentStore,
+    owner: &TrustedGrants,
+    admin: &TrustedGrants,
+) -> std::result::Result<InstallOutcome, UpdateError> {
+    let envelopes = envelope_map(artifact).expect("fixture envelopes");
+    apply_update(
+        plan,
+        InstallRequest {
+            artifact,
+            store_root: store,
+            fragment,
+            owner,
+            admin,
+            repository: &RepositoryNarrowing::unrestricted(),
+            runtime: &runtime_for(&envelopes),
+            checks: &passing_checks(),
+        },
+    )
+}
+
+/// The exact bytes the live installed tree currently holds for each shape-bound
+/// file. A mixed-version tree shows up here as a row from the wrong release.
+fn live_tree(store: &Path) -> R<(String, String, Vec<u8>)> {
+    let live = store.join(EXTRA);
+    Ok((
+        fs::read_to_string(live.join("skill.md"))?,
+        fs::read_to_string(live.join("ui-panel/ah-plugin.json"))?,
+        fs::read(live.join("active/plugin.exe"))?,
+    ))
+}
+
+/// Assert the store holds exactly `shape`'s bytes and nothing from any other
+/// release.
+fn assert_tree_is(store: &Path, shape: &Shape) -> R {
+    let (skill, ui, proxy) = live_tree(store)?;
+    assert_eq!(
+        skill, shape.skill,
+        "package payload is from another release"
+    );
+    assert!(
+        ui.contains(shape.ui_body),
+        "UI plugin bytes are from another release: {ui}"
+    );
+    assert_eq!(
+        proxy, shape.proxy_code,
+        "Active Proxy bytes are from another release"
+    );
+    Ok(())
+}
+
+/// Assert the install transaction left nothing behind: no journal, no scratch,
+/// and a recovery sweep that finds nothing to do and commits nothing.
+fn assert_no_transaction_residue(
+    store: &Path,
+    fragment: &FileFragmentStore,
+    log: &mut fs::File,
+) -> R {
+    assert!(
+        pending_installs(store)?.is_empty(),
+        "a refused update must leave no pending journal"
+    );
+    let scratch = store.join(".ah-install");
+    if scratch.exists() {
+        let residue: Vec<_> =
+            fs::read_dir(&scratch)?.flatten().map(|entry| entry.file_name()).collect();
+        assert!(
+            residue.is_empty(),
+            "a refused update must leave no staging/backup scratch: {residue:?}"
+        );
+    }
+    let before = fragment.load()?;
+    let report = recover_interrupted_installs(store, fragment)?;
+    writeln!(log, "recovery sweep after refusal: {report:?}")?;
+    assert!(report.is_complete());
+    assert!(
+        report.recovered.is_empty() && report.rolled_forward.is_empty(),
+        "there was nothing to recover, so the sweep must have committed nothing"
+    );
+    assert_eq!(
+        fragment.load()?,
+        before,
+        "a recovery sweep with nothing to do must not touch the fragment"
+    );
+    Ok(())
+}
+
+/// A test world with v1 installed and the store/fragment ready.
+struct World {
+    _temp: tempfile::TempDir,
+    workdir: std::path::PathBuf,
+    store: std::path::PathBuf,
+    registry: Registry,
+    publisher: PublisherIdentity,
+    fragment: FileFragmentStore,
+    v1: VerifiedArtifact,
+}
+
+impl World {
+    fn new(owner_policy: UpdatePolicy, admin_policy: UpdatePolicy) -> R<Self> {
+        let temp = tempfile::tempdir()?;
+        let workdir = temp.path().join("work");
+        let store = temp.path().join("store");
+        fs::create_dir_all(&store)?;
+        let registry = Registry::new(temp.path().join("market"));
+        let publisher = PublisherIdentity::from_seed("figma-labs", [11; 32]);
+        let fragment = FileFragmentStore::new(temp.path().join("config/extras.json"));
+        let v1 = publish(&workdir, &registry, &publisher, &V1)?;
+        install(
+            &v1,
+            &store,
+            &fragment,
+            &owner_approving_all(&v1, owner_policy)?,
+            &administrator(admin_policy)?,
+        )?;
+        Ok(Self {
+            _temp: temp,
+            workdir,
+            store,
+            registry,
+            publisher,
+            fragment,
+            v1,
+        })
+    }
+
+    fn publish(&self, shape: &Shape) -> R<VerifiedArtifact> {
+        publish(&self.workdir, &self.registry, &self.publisher, shape)
+    }
+
+    fn document(&self) -> R<J> {
+        Ok(self.fragment.load()?.fragment.document)
+    }
+}
+
+#[test]
+fn installed_revision_is_rebuilt_from_the_committed_record_and_fails_closed() {
+    logged("installed-record-roundtrip", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let document = world.document()?;
+        writeln!(log, "fragment={}", serde_json::to_string_pretty(&document)?)?;
+
+        // The record round-trips to exactly the artifact that was installed.
+        let rebuilt = installed_revision(&document, EXTRA)?;
+        assert_eq!(
+            rebuilt,
+            world.v1.revision_snapshot()?,
+            "the persisted record must rebuild the artifact that was installed"
+        );
+        assert_eq!(rebuilt.version(), "1.0.0");
+        assert_eq!(rebuilt.artifact_digest(), world.v1.revision());
+        assert_eq!(
+            rebuilt.parts().keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                credential_key(),
+                mcp_key(),
+                key(PartType::AgentNative, "native-fixture"),
+                ui_key(),
+                proxy_key(),
+            ]),
+            "every capability-bearing part must be reconstructable"
+        );
+
+        // A different release is a different artifact, part for part.
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ui_body: "v2-ui",
+            proxy_code: b"v2-proxy",
+            ..V1
+        })?;
+        let candidate = v2.revision_snapshot()?;
+        assert_ne!(rebuilt, candidate);
+        assert_ne!(rebuilt.payload_digest(), candidate.payload_digest());
+        for changed in [ui_key(), proxy_key()] {
+            assert_ne!(
+                rebuilt.parts()[&changed].content_digest(),
+                candidate.parts()[&changed].content_digest(),
+                "{changed:?} changed its bytes and must change its content digest"
+            );
+            assert_eq!(
+                rebuilt.parts()[&changed].requests_digest(),
+                candidate.parts()[&changed].requests_digest(),
+                "{changed:?} did not change what it asks for"
+            );
+        }
+        for untouched in [
+            credential_key(),
+            key(PartType::AgentNative, "native-fixture"),
+        ] {
+            assert_eq!(
+                rebuilt.parts()[&untouched],
+                candidate.parts()[&untouched],
+                "{untouched:?} was not republished and must compare equal"
+            );
+        }
+
+        // ---- Fail closed. Each mutation below is a record the reconstruction
+        //      must REFUSE, because silently defaulting any of them produces an
+        //      installed revision that compares "unchanged" against bytes the
+        //      owner never saw.
+        let extras = |mutate: &dyn Fn(&mut J)| -> J {
+            let mut document = document.clone();
+            mutate(&mut document);
+            document
+        };
+        assert_eq!(
+            installed_revision(
+                &extras(&|d| {
+                    d["extras"][EXTRA].as_object_mut().unwrap().remove("installed");
+                }),
+                EXTRA
+            )
+            .unwrap_err(),
+            InstalledRecordError::NotInstalled {
+                extra: EXTRA.to_string()
+            },
+            "an Extra with no install record has no installed revision at all"
+        );
+        for missing in [
+            "payload-digest",
+            "revision",
+            "version",
+            "publisher",
+            "publisher-key",
+        ] {
+            let result = installed_revision(
+                &extras(&|d| {
+                    d["extras"][EXTRA]["installed"].as_object_mut().unwrap().remove(missing);
+                }),
+                EXTRA,
+            );
+            writeln!(log, "installed without '{missing}': {result:?}")?;
+            assert!(
+                matches!(result, Err(InstalledRecordError::Malformed { .. })),
+                "a record missing '{missing}' must be refused, not defaulted"
+            );
+        }
+        for missing in ["requests-digest", "content-digest", "revision"] {
+            let result = installed_revision(
+                &extras(&|d| {
+                    d["extras"][EXTRA]["parts"]["ui-plugin"]["ui-panel"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(missing);
+                }),
+                EXTRA,
+            );
+            writeln!(log, "part row without '{missing}': {result:?}")?;
+            assert!(
+                matches!(result, Err(InstalledRecordError::Malformed { .. })),
+                "a part row missing '{missing}' must be refused, not defaulted"
+            );
+        }
+        let unknown = installed_revision(
+            &extras(&|d| {
+                d["extras"][EXTRA]["installed"]["surprise"] = json!(true);
+            }),
+            EXTRA,
+        );
+        writeln!(log, "unknown installed field: {unknown:?}")?;
+        assert!(
+            matches!(unknown, Err(InstalledRecordError::Malformed { .. })),
+            "a record written by a build with a different projection must be surfaced"
+        );
+
+        // A record whose rows disagree describes a mixed-version tree, which the
+        // atomic transaction cannot produce. Refuse rather than believe half.
+        let mixed = installed_revision(
+            &extras(&|d| {
+                d["extras"][EXTRA]["parts"]["ui-plugin"]["ui-panel"]["revision"] =
+                    json!(v2.revision());
+            }),
+            EXTRA,
+        );
+        writeln!(log, "mixed-revision record: {mixed:?}")?;
+        assert_eq!(
+            mixed.unwrap_err(),
+            InstalledRecordError::MixedRevisions {
+                part: ui_key(),
+                recorded: v2.revision().to_string(),
+                installed: world.v1.revision().to_string(),
+            }
+        );
+        Ok(())
+    });
+}
+
+#[test]
+fn an_update_decision_reads_the_persisted_record_not_a_caller_supplied_value() {
+    logged("installed-record-is-authoritative", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let owner = owner_approving_all(&world.v1, UpdatePolicy::AutoUpdateAlways)?;
+        let admin = administrator(UpdatePolicy::AutoUpdateAlways)?;
+
+        // A release that changes exactly one part: the UI plugin's bytes.
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            ui_body: "v2-ui",
+            ..V1
+        })?;
+        let honest = plan(&world.fragment, &v2, &owner, &admin, &passing_checks())?;
+        writeln!(log, "against the real record: {:#?}", honest.decision)?;
+        assert_eq!(
+            honest.decision.subjects.iter().map(|s| s.part.clone()).collect::<Vec<_>>(),
+            vec![Some(ui_key())],
+            "only the part whose bytes changed is a changed subject"
+        );
+        assert_eq!(honest.installed.version(), "1.0.0");
+        assert_eq!(honest.installed.artifact_digest(), world.v1.revision());
+
+        // ---- Now move ONLY the persisted record, leaving every input to
+        //      `plan_update` byte-identical: the same candidate artifact, the
+        //      same owner view, the same administrator view, the same checks.
+        //      The UI row is rewritten with the CANDIDATE's digests, i.e. a
+        //      record claiming that part is already at v2.
+        let candidate = v2.revision_snapshot()?;
+        let mut loaded = world.fragment.load()?;
+        let row = &mut loaded.fragment.document["extras"][EXTRA]["parts"]["ui-plugin"]["ui-panel"];
+        row["requests-digest"] = json!(candidate.parts()[&ui_key()].requests_digest());
+        row["content-digest"] = json!(candidate.parts()[&ui_key()].content_digest());
+        world.fragment.commit(loaded.generation, &loaded.fragment)?;
+
+        let tampered = plan(&world.fragment, &v2, &owner, &admin, &passing_checks())?;
+        writeln!(log, "against the moved record: {:#?}", tampered.decision)?;
+        assert_eq!(
+            tampered.decision.subjects.iter().map(|s| s.part.clone()).collect::<Vec<_>>(),
+            vec![None],
+            "with the record claiming the UI part is already at v2, the only remaining \
+             subject is the package's own consent — a decision that trusted a caller's \
+             idea of 'installed' could not have changed here"
+        );
+        assert_ne!(
+            honest.installed, tampered.installed,
+            "the two plans were built from two different persisted records"
+        );
+
+        // And the record decides the version a refusal reports staying at.
+        let mut loaded = world.fragment.load()?;
+        loaded.fragment.document["extras"][EXTRA]["installed"]["version"] = json!("0.9.9");
+        world.fragment.commit(loaded.generation, &loaded.fragment)?;
+        let relabelled = plan(&world.fragment, &v2, &owner, &admin, &passing_checks())?;
+        assert_eq!(relabelled.installed.version(), "0.9.9");
+        assert!(relabelled.explain().contains("0.9.9"));
+        Ok(())
+    });
+}
+
+#[test]
+fn one_refusing_part_keeps_the_whole_extra_at_its_installed_version() {
+    logged("atomic-whole-artifact-update", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let admin = administrator(UpdatePolicy::AutoUpdateAlways)?;
+
+        // The owner delegates everything EXCEPT the Active Proxy plugin, which
+        // stays on exact-candidate manual approval.
+        let refusing = owner_approving_all(&world.v1, UpdatePolicy::AutoUpdateAlways)?
+            .with_plugin_policy(proxy_key(), UpdatePolicy::OnlyManualUpdate)?;
+
+        // A release that changes three subjects at once: the package payload,
+        // the UI plugin and the Active Proxy plugin.
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ui_body: "v2-ui",
+            proxy_code: b"v2-proxy",
+            ..V1
+        })?;
+
+        let blocked = plan(&world.fragment, &v2, &refusing, &admin, &passing_checks())?;
+        writeln!(log, "blocked plan:\n{}", blocked.explain())?;
+        assert!(!blocked.permits_automatic_update());
+        assert!(
+            blocked.decision.blockers.is_empty(),
+            "nothing about the artifact itself is wrong; only one part refuses"
+        );
+
+        // Exactly one part blocks, it is named, and the reason is its policy.
+        assert_eq!(blocked.blocking_parts(), vec![proxy_key()]);
+        let subject = blocked.blocking_subjects()[0];
+        assert_eq!(subject.policy, UpdatePolicy::OnlyManualUpdate);
+        assert_eq!(subject.blockers, vec![UpdateBlocker::ManualPolicy]);
+        // The other changed subjects really did permit it — so the refusal is
+        // the Active Proxy override and not a blanket denial.
+        let permitted: Vec<_> = blocked
+            .decision
+            .subjects
+            .iter()
+            .filter(|s| s.blockers.is_empty())
+            .map(|s| s.part.clone())
+            .collect();
+        assert_eq!(
+            permitted,
+            vec![Some(ui_key()), None],
+            "the UI plugin and the package payload both permitted this update"
+        );
+
+        // ---- Applying it changes nothing at all.
+        let before = world.fragment.load()?;
+        let refused = apply(
+            &blocked,
+            &v2,
+            &world.store,
+            &world.fragment,
+            &owner_approving_all(&v2, UpdatePolicy::AutoUpdateAlways)?,
+            &admin,
+        );
+        writeln!(log, "apply refused: {refused:?}")?;
+        match refused {
+            Err(UpdateError::Blocked {
+                ref extra,
+                ref version,
+                ref parts,
+                ..
+            }) => {
+                assert_eq!(extra, EXTRA);
+                assert_eq!(version, "1.0.0", "the Extra stays at its installed version");
+                assert_eq!(parts, &vec![proxy_key()]);
+            }
+            other => panic!("expected a blocked update, got {other:?}"),
+        }
+
+        // No part was upgraded: the live tree is still exactly v1's bytes, the
+        // record still names v1, and the fragment did not move.
+        assert_tree_is(&world.store, &V1)?;
+        assert_eq!(
+            installed_revision(&world.document()?, EXTRA)?,
+            world.v1.revision_snapshot()?
+        );
+        assert_eq!(
+            world.fragment.load()?,
+            before,
+            "a refused update must not move the fragment, not even its generation"
+        );
+        assert_no_transaction_residue(&world.store, &world.fragment, log)?;
+
+        // ---- Positive control: the SAME candidate, the same store, the same
+        //      fragment — with the one refusing override lifted — installs
+        //      completely. Without this the assertions above could be satisfied
+        //      by an update path that simply never works.
+        let consenting = owner_approving_all(&v2, UpdatePolicy::AutoUpdateAlways)?
+            .with_plugin_policy(proxy_key(), UpdatePolicy::AutoUpdateAlways)?;
+        let permitted = plan(&world.fragment, &v2, &consenting, &admin, &passing_checks())?;
+        writeln!(log, "permitted plan: {:#?}", permitted.decision)?;
+        assert!(permitted.permits_automatic_update());
+        assert!(permitted.blocking_parts().is_empty());
+        let outcome = apply(
+            &permitted,
+            &v2,
+            &world.store,
+            &world.fragment,
+            &consenting,
+            &admin,
+        )?;
+        assert_eq!(outcome.version, "2.0.0");
+        assert_tree_is(
+            &world.store,
+            &Shape {
+                version: "2.0.0",
+                skill: "v2 skill",
+                ui_body: "v2-ui",
+                proxy_code: b"v2-proxy",
+                ..V1
+            },
+        )?;
+        assert_eq!(
+            installed_revision(&world.document()?, EXTRA)?,
+            v2.revision_snapshot()?,
+            "the record moves as one artifact, together with the tree"
+        );
+        assert_no_transaction_residue(&world.store, &world.fragment, log)?;
+        Ok(())
+    });
+}
+
+#[test]
+fn the_administrator_ceiling_clamps_the_owner_policy_against_the_installed_artifact() {
+    logged("installed-admin-ceiling", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        // The owner delegates as far as the model allows.
+        let owner = owner_approving_all(&world.v1, UpdatePolicy::AutoUpdateAlways)?;
+        // A release that changes bytes AND one part's capability envelope.
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ui_body: "v2-ui",
+            proxy_code: b"v2-proxy",
+            mcp_url: "https://beta.figma.com/mcp",
+        })?;
+        let widened = v2.revision_snapshot()?;
+        assert_ne!(
+            world.v1.revision_snapshot()?.parts()[&mcp_key()].requests_digest(),
+            widened.parts()[&mcp_key()].requests_digest(),
+            "the fixture must really change one part's capability envelope"
+        );
+
+        for (ceiling, expected_default, expected_blocked) in [
+            (
+                UpdatePolicy::AutoUpdateAlways,
+                UpdatePolicy::AutoUpdateAlways,
+                Vec::new(),
+            ),
+            (
+                UpdatePolicy::AutoUpdateOnlyWithTheSameCapabilities,
+                UpdatePolicy::AutoUpdateOnlyWithTheSameCapabilities,
+                vec![mcp_key()],
+            ),
+            (
+                UpdatePolicy::OnlyManualUpdate,
+                UpdatePolicy::OnlyManualUpdate,
+                vec![mcp_key(), ui_key(), proxy_key()],
+            ),
+        ] {
+            let admin = administrator(ceiling)?;
+            let decided = plan(&world.fragment, &v2, &owner, &admin, &passing_checks())?;
+            writeln!(log, "ceiling {ceiling:?}:\n{}", decided.explain())?;
+            assert_eq!(
+                decided.policies.package_default, expected_default,
+                "the administrator ceiling decides the effective package policy, \
+                 whatever the owner delegated"
+            );
+            assert_eq!(decided.blocking_parts(), expected_blocked);
+            assert_eq!(
+                decided.permits_automatic_update(),
+                expected_blocked.is_empty()
+            );
+            if !expected_blocked.is_empty() {
+                let refused = apply(&decided, &v2, &world.store, &world.fragment, &owner, &admin);
+                assert!(matches!(refused, Err(UpdateError::Blocked { .. })));
+                assert_tree_is(&world.store, &V1)?;
+            }
+        }
+
+        // A per-plugin ceiling clamps just that plugin, under a permissive
+        // package ceiling.
+        let clamped = administrator(UpdatePolicy::AutoUpdateAlways)?
+            .with_plugin_policy(ui_key(), UpdatePolicy::OnlyManualUpdate)?;
+        let decided = plan(&world.fragment, &v2, &owner, &clamped, &passing_checks())?;
+        writeln!(log, "per-plugin ceiling:\n{}", decided.explain())?;
+        assert_eq!(decided.blocking_parts(), vec![ui_key()]);
+        assert_eq!(
+            decided.policies.plugins[&ui_key()],
+            UpdatePolicy::OnlyManualUpdate
+        );
+        assert_eq!(
+            decided.policies.plugins[&proxy_key()],
+            UpdatePolicy::AutoUpdateAlways
+        );
+
+        // The ceiling never widens: a permissive administrator cannot speed up
+        // an owner who chose exact-candidate manual approval.
+        let cautious = owner_approving_all(&world.v1, UpdatePolicy::OnlyManualUpdate)?;
+        let decided = plan(
+            &world.fragment,
+            &v2,
+            &cautious,
+            &administrator(UpdatePolicy::AutoUpdateAlways)?,
+            &passing_checks(),
+        )?;
+        writeln!(
+            log,
+            "permissive ceiling over a manual owner:\n{}",
+            decided.explain()
+        )?;
+        assert_eq!(
+            decided.policies.package_default,
+            UpdatePolicy::OnlyManualUpdate
+        );
+        assert!(!decided.permits_automatic_update());
+        assert!(
+            decided
+                .blocking_subjects()
+                .iter()
+                .all(|s| s.blockers == vec![UpdateBlocker::ManualPolicy])
+        );
+        assert_tree_is(&world.store, &V1)?;
+        assert_no_transaction_residue(&world.store, &world.fragment, log)?;
+        Ok(())
+    });
+}
+
+#[test]
+fn a_failing_hard_check_blocks_an_update_every_policy_would_allow() {
+    logged("installed-hard-checks", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let owner = owner_approving_all(&world.v1, UpdatePolicy::AutoUpdateAlways)?;
+        let admin = administrator(UpdatePolicy::AutoUpdateAlways)?;
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            skill: "v2 skill",
+            ui_body: "v2-ui",
+            proxy_code: b"v2-proxy",
+            ..V1
+        })?;
+
+        // Positive control: with every check fresh and passing, this exact
+        // update is permitted. Every refusal below is therefore the check.
+        let permitted = plan(&world.fragment, &v2, &owner, &admin, &passing_checks())?;
+        assert!(permitted.permits_automatic_update());
+
+        for check in HardCheck::ALL {
+            for status in [
+                Some(CheckStatus::Blocked),
+                Some(CheckStatus::Unchecked),
+                None,
+            ] {
+                let mut checks = passing_checks();
+                match status {
+                    Some(status) => {
+                        checks.insert(check, status);
+                    }
+                    None => {
+                        checks.remove(&check);
+                    }
+                }
+                let decided = plan(&world.fragment, &v2, &owner, &admin, &checks)?;
+                writeln!(log, "{check:?}/{status:?}: {:?}", decided.decision.blockers)?;
+                assert!(
+                    !decided.permits_automatic_update(),
+                    "no policy may outrank {check:?}"
+                );
+                assert!(
+                    decided.decision.blockers.contains(&UpdateBlocker::HardCheck {
+                        check,
+                        status: status.unwrap_or_default(),
+                    })
+                );
+                assert!(
+                    decided.blocking_parts().is_empty(),
+                    "a hard check is an artifact-level blocker, not a part's refusal"
+                );
+                let refused = apply(&decided, &v2, &world.store, &world.fragment, &owner, &admin);
+                assert!(matches!(refused, Err(UpdateError::Blocked { .. })));
+            }
+        }
+
+        // Ordering is equally non-negotiable.
+        for relation in [ReleaseRelation::Downgrade, ReleaseRelation::Unknown] {
+            let decided = plan_update(
+                &world.fragment.load()?.fragment,
+                EXTRA,
+                &v2,
+                &owner,
+                &admin,
+                relation,
+                &passing_checks(),
+            )?;
+            assert!(!decided.permits_automatic_update());
+            assert!(decided.decision.blockers.contains(&UpdateBlocker::ReleaseOrdering(relation)));
+        }
+
+        assert_tree_is(&world.store, &V1)?;
+        assert_eq!(
+            installed_revision(&world.document()?, EXTRA)?,
+            world.v1.revision_snapshot()?
+        );
+        assert_no_transaction_residue(&world.store, &world.fragment, log)?;
+        Ok(())
+    });
+}
+
+#[test]
+fn applying_revalidates_the_candidate_and_the_record_it_was_planned_against() {
+    logged("installed-apply-revalidation", |log| {
+        let world = World::new(
+            UpdatePolicy::AutoUpdateAlways,
+            UpdatePolicy::AutoUpdateAlways,
+        )?;
+        let owner = owner_approving_all(&world.v1, UpdatePolicy::AutoUpdateAlways)?;
+        let admin = administrator(UpdatePolicy::AutoUpdateAlways)?;
+        let v2 = world.publish(&Shape {
+            version: "2.0.0",
+            ui_body: "v2-ui",
+            ..V1
+        })?;
+        let v3 = world.publish(&Shape {
+            version: "3.0.0",
+            ui_body: "v3-ui",
+            ..V1
+        })?;
+
+        // A plan is not an installation token for some OTHER artifact.
+        let planned = plan(&world.fragment, &v2, &owner, &admin, &passing_checks())?;
+        assert!(planned.permits_automatic_update());
+        let swapped = apply(&planned, &v3, &world.store, &world.fragment, &owner, &admin);
+        writeln!(log, "candidate swap: {swapped:?}")?;
+        match swapped {
+            Err(UpdateError::CandidateMismatch {
+                ref planned,
+                ref supplied,
+            }) => {
+                assert_eq!(planned, v2.revision());
+                assert_eq!(supplied, v3.revision());
+            }
+            other => panic!("expected a candidate mismatch, got {other:?}"),
+        }
+        assert_tree_is(&world.store, &V1)?;
+        assert_no_transaction_residue(&world.store, &world.fragment, log)?;
+
+        // An Extra the plan is not about cannot be planned at all.
+        let foreign = plan_update(
+            &world.fragment.load()?.fragment,
+            "some-other-extra",
+            &v2,
+            &owner,
+            &admin,
+            ReleaseRelation::Upgrade,
+            &passing_checks(),
+        );
+        assert!(matches!(foreign, Err(UpdateError::ExtraMismatch { .. })));
+
+        // The record moving underneath a plan invalidates it: v3 is installed
+        // by another path, and the still-pending v2 plan refuses rather than
+        // rolling the tree backwards onto a decision about a record that is
+        // no longer current.
+        let v3_owner = owner_approving_all(&v3, UpdatePolicy::AutoUpdateAlways)?;
+        let v3_plan = plan(&world.fragment, &v3, &owner, &admin, &passing_checks())?;
+        apply(
+            &v3_plan,
+            &v3,
+            &world.store,
+            &world.fragment,
+            &v3_owner,
+            &admin,
+        )?;
+        assert_eq!(
+            installed_revision(&world.document()?, EXTRA)?,
+            v3.revision_snapshot()?
+        );
+        let stale = apply(&planned, &v2, &world.store, &world.fragment, &owner, &admin);
+        writeln!(log, "stale plan: {stale:?}")?;
+        match stale {
+            Err(UpdateError::Stale {
+                ref planned,
+                ref current,
+            }) => {
+                assert_eq!(planned, world.v1.revision());
+                assert_eq!(current, v3.revision());
+            }
+            other => panic!("expected a stale plan, got {other:?}"),
+        }
+        assert_tree_is(
+            &world.store,
+            &Shape {
+                version: "3.0.0",
+                ui_body: "v3-ui",
+                ..V1
+            },
+        )?;
+
+        // Re-planning the same installed artifact is honest about it.
+        let identical = plan(&world.fragment, &v3, &owner, &admin, &passing_checks())?;
+        assert!(identical.already_installed());
+        assert!(!identical.permits_automatic_update());
+        let reinstall = apply(
+            &identical,
+            &v3,
+            &world.store,
+            &world.fragment,
+            &owner,
+            &admin,
+        );
+        assert!(matches!(
+            reinstall,
+            Err(UpdateError::AlreadyInstalled { .. })
+        ));
+        assert_no_transaction_residue(&world.store, &world.fragment, log)?;
+        Ok(())
+    });
+}

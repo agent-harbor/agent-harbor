@@ -3221,9 +3221,55 @@
     filesystem cause or justify relaxing link policy/retrying publication; no
     speculative race fix is part of EX18e.
 
+    2026-09-22, installed-artifact update slice (branched from dev =b237ab4dd=).
+    The update matrix is now evaluated against what is RECORDED as installed
+    rather than against a caller-supplied revision. New =revision= module derives
+    the complete =ExtraRevision= partition of one verified artifact (UI plugins
+    own their declared directory; Active Proxy parts own their nested manifest
+    plus every entrypoint/resource/fixture it declares; credentials, MCP servers
+    and agent-native plugins carry their typed declaration; the package payload
+    is everything left, with the per-part tables and the version string removed).
+    A file claimed twice, or a declared path that was never captured, is an error
+    rather than a dropped input. =PartRevision= now holds =(subject,
+    requests_digest, content_digest)= instead of the full envelope, so the
+    installed record persisted into the OWNER's fragment never accumulates the
+    publisher's withheld optional requests; canonical envelope serialization is
+    injective, so digest equality is exactly the previous envelope equality. The
+    install transaction persists those digests plus the package =payload-digest=
+    in the same atomic commit, and new =update::installed_revision= rebuilds the
+    installed snapshot from them under strict =deny_unknown_fields=, refusing a
+    record that is absent, incomplete, unknown-shaped, or whose part rows name
+    different revisions — never defaulting one, because a defaulted revision
+    would compare "unchanged" against bytes the owner never saw.
+    =update::plan_update= resolves the package default and every applicable
+    per-plugin override through =grants::effective_update_policy=, so both the
+    owner delegation and the administrator ceiling apply, then evaluates the
+    candidate with the existing comparator. =update::apply_update= performs every
+    refusal BEFORE entering the install transaction, so a blocked update reserves
+    no transaction, writes no journal, materializes no staging tree and commits
+    no fragment; it also revalidates the candidate artifact and re-reads the
+    installed record, refusing a swapped candidate or a record that moved.
+    Six new integration tests in =crates/ah-extras/tests/installed_update.rs=
+    publish, sign and install real artifacts. Native focused package run passes
+    137/137 with zero skips via the real
+    =test-rust-package-focused ah-extras= recipe (131 pre-existing plus six new);
+    no test is ignored and no assertion was weakened. Four deliberate production
+    mutations were each killed and the exact SHA-256 of the mutated module was
+    restored: skipping the block guard in =apply_update= (3 failures), ignoring
+    the administrator view in policy resolution (1), taking the installed side
+    from the candidate's own bytes (5), and making the record reader fail open
+    (1). Scoped Clippy passes at exit 0 for =ah-extras= (also with =-D warnings=),
+    =ah-cli=, =ah-agents= and =ah-rest-server=; =just fmt-rust-check= passes.
+    NOT established by this slice: no root or platform regression run, no
+    full-spec gate, no CLI/REST surface for these decisions, no runtime grant
+    projection, and no version-ordering implementation — =ReleaseRelation= and
+    every =HardCheck= remain trusted caller inputs. EX18 stays open.
+
 *** Key Source Files
     - crates/ah-extras/src/capability.rs - Strict typed envelope and four-way resolver.
     - crates/ah-extras/src/update_policy.rs - Whole-artifact update-policy decision core.
+    - crates/ah-extras/src/revision.rs - Verified-artifact snapshot and package/part partition.
+    - crates/ah-extras/src/update.rs - Installed-record reconstruction and atomic update planning.
     - crates/ah-extras/src/payload.rs - Bounded immutable byte/mode capture and materialization.
     - crates/ah-extras/src/market.rs - Signed verification evidence and immutable publication.
     - crates/ah-extras/src/revocation.rs - Shared bounded fail-closed install/launch policy reads.
@@ -3233,6 +3279,7 @@
     - crates/ah-vault-crypto/tests/extra_signatures.rs - Independent wire vectors and real weak-key verification controls.
     - crates/ah-extras/tests/capability_grants.rs - Canonicalization, isolation, and intersection tests.
     - crates/ah-extras/tests/update_policy.rs - Policy matrix and independent hard-block oracle.
+    - crates/ah-extras/tests/installed_update.rs - Real installed-artifact atomicity, ceiling and hard-check regressions.
     - crates/ah-extras/tests/support/mod.rs - Unique retained test output and panic/error logging.
 
 *** Outstanding Tasks
