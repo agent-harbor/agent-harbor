@@ -148,6 +148,18 @@ jobs:
             --version "${{ inputs.tag }}" \
             --artifact-dir dist
 
+      - name: Upload macOS artifacts to Cloudflare R2
+        if: ${{ !inputs.dry_run }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-macos-cloudflare.sh \
+            --version "${{ inputs.tag }}" \
+            --artifact-dir dist
+
       - name: Stage macOS CLI in Homebrew tap
         if: ${{ !inputs.dry_run && !inputs.r2_only }}
         env:
