@@ -145,6 +145,23 @@ fn nonempty_env(name: &str) -> Option<String> {
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
 }
 
+/// Environment variable selecting the daemon's production sandbox VM backend.
+///
+/// Scoped to the sandbox/`vm-sessions/launch` path only, deliberately distinct
+/// from the `ah vm` CLI's `AH_VM_ORCHESTRATOR` so a developer's CLI convenience
+/// setting cannot silently flip a production daemon's backend.
+pub(crate) const SANDBOX_VM_ORCHESTRATOR_ENV: &str = "AH_SANDBOX_VM_ORCHESTRATOR";
+
+/// Whether the deployment has opted this host's sandbox VM path onto gosti.
+///
+/// `gosti` (case-insensitive) selects the gosti `vm-harness` binding; unset,
+/// `qemu`, and `auto` all keep the default `QemuKvmOrchestrator`. Any other
+/// value is treated as "not gosti" and leaves the default in place.
+pub(crate) fn sandbox_vm_orchestrator_is_gosti() -> bool {
+    nonempty_env(SANDBOX_VM_ORCHESTRATOR_ENV)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("gosti"))
+}
+
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
@@ -1020,23 +1037,54 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             {
                 #[cfg(target_os = "linux")]
                 {
-                    match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
-                        Ok(orch) => {
-                            let l =
+                    // GOSTI opt-in: a deployment can point the production
+                    // sandbox VM path at the gosti `vm-harness` binding by
+                    // setting `AH_SANDBOX_VM_ORCHESTRATOR=gosti` on the daemon
+                    // host. This is per-deployment and additive: unset (or
+                    // `qemu`/`auto`) keeps the historical QemuKvmOrchestrator,
+                    // so hosts without libvirt/cloud-init are unaffected.
+                    //
+                    // PRECONDITION (deployment's responsibility, not enforced
+                    // here): a gosti-selected host must run a cloud-init-capable
+                    // gosti backend (libvirt/NoCloud) and have the `vm-harness`
+                    // binary (`AH_VM_HARNESS_BIN`/`AH_VM_HARNESS_BACKEND`).
+                    // Otherwise gosti's `create_vm` returns `NotAvailable`
+                    // LOUDLY at launch — deliberately never a silent boot — so
+                    // we do NOT fall back to the unconfigured launcher for the
+                    // gosti selection.
+                    if sandbox_vm_orchestrator_is_gosti() {
+                        let orch = ah_vm::backends::gosti::GostiOrchestrator::new();
+                        tracing::info!(
+                            orchestrator = "gosti",
+                            "LR3: sandbox VM backend selected via \
+                             AH_SANDBOX_VM_ORCHESTRATOR=gosti; wrapping the gosti \
+                             vm-harness binding in the cloud-init VM launcher"
+                        );
+                        let l = crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                            std::sync::Arc::new(orch),
+                        );
+                        l as std::sync::Arc<
+                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                        >
+                    } else {
+                        match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+                            Ok(orch) => {
+                                let l =
                                 crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
                                     std::sync::Arc::new(orch),
                                 );
-                            l as std::sync::Arc<
-                                dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-                            >
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                error = %err,
-                                "LR3: QemuKvmOrchestrator unavailable; falling back to \
-                                 UnconfiguredVmSessionLauncher for local VM requests"
-                            );
-                            state.vm_session_launcher.clone()
+                                l as std::sync::Arc<
+                                    dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                                >
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "LR3: QemuKvmOrchestrator unavailable; falling back to \
+                                     UnconfiguredVmSessionLauncher for local VM requests"
+                                );
+                                state.vm_session_launcher.clone()
+                            }
                         }
                     }
                 }
@@ -2618,6 +2666,66 @@ mod tests {
         std::fs::write(&path, format!("test={test_name}\n"))
             .expect("write daemon runtime test log");
         path
+    }
+
+    /// RAII guard that sets/removes `AH_SANDBOX_VM_ORCHESTRATOR` for one test
+    /// and restores the prior value on drop, so the process-global env does not
+    /// leak between cases.
+    struct SandboxOrchestratorEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl SandboxOrchestratorEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var_os(SANDBOX_VM_ORCHESTRATOR_ENV);
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(SANDBOX_VM_ORCHESTRATOR_ENV, v),
+                    None => std::env::remove_var(SANDBOX_VM_ORCHESTRATOR_ENV),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for SandboxOrchestratorEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var(SANDBOX_VM_ORCHESTRATOR_ENV, v),
+                    None => std::env::remove_var(SANDBOX_VM_ORCHESTRATOR_ENV),
+                }
+            }
+        }
+    }
+
+    /// The sandbox VM backend selection signal is opt-in and defaults to QEMU.
+    ///
+    /// `AH_SANDBOX_VM_ORCHESTRATOR=gosti` (case-insensitive) is the ONLY value
+    /// that flips the production sandbox launcher onto the gosti `vm-harness`
+    /// binding; unset, `qemu`, and `auto` all preserve the historical
+    /// `QemuKvmOrchestrator`, so hosts without libvirt/cloud-init are
+    /// unaffected. An unrelated value is treated as "not gosti".
+    #[test]
+    #[serial_test::serial(sandbox_vm_orchestrator_env)]
+    fn sandbox_vm_orchestrator_selects_gosti_only_on_explicit_opt_in() {
+        for (value, expected) in [
+            (Some("gosti"), true),
+            (Some("GOSTI"), true),
+            (Some("  gosti  "), true),
+            (None, false),
+            (Some(""), false),
+            (Some("qemu"), false),
+            (Some("auto"), false),
+            (Some("tart"), false),
+        ] {
+            let _guard = SandboxOrchestratorEnvGuard::set(value);
+            assert_eq!(
+                sandbox_vm_orchestrator_is_gosti(),
+                expected,
+                "AH_SANDBOX_VM_ORCHESTRATOR={value:?} must resolve gosti-selection to {expected}"
+            );
+        }
     }
 
     /// The daemon-start self-heal acts on exactly one situation, and its three
