@@ -3211,25 +3211,48 @@ impl AcpAgentSession {
                         .unwrap_or("")
                         .to_string();
 
-                    let mut executor = terminal_executor.lock().await;
-                    executor.release(&terminal_id).await;
-                    drop(executor);
+                    let release_result = {
+                        let mut executor = terminal_executor.lock().await;
+                        executor.release(&terminal_id).await
+                    };
 
-                    let response = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": {}
-                    });
+                    // An empty `ReleaseTerminalResponse` tells the Agent the id
+                    // is gone AND its command was retired. Release now reports
+                    // unconfirmed cleanup, so that acknowledgement must not be
+                    // sent for a terminal whose ownership was retained.
+                    let response = match &release_result {
+                        Ok(()) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {}
+                        }),
+                        Err(error) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("terminal/release failed: {error}")
+                            }
+                        }),
+                    };
 
                     use futures::SinkExt;
                     let mut process_guard = agent_process.lock().await;
                     if let Some(process) = process_guard.as_mut() {
                         let _ = process.stdin_writer.send(response.to_string()).await;
-                        debug!(
-                            session_id = %session_id,
-                            terminal_id = %terminal_id,
-                            "Sent terminal/release response"
-                        );
+                        match &release_result {
+                            Ok(()) => debug!(
+                                session_id = %session_id,
+                                terminal_id = %terminal_id,
+                                "Sent terminal/release response"
+                            ),
+                            Err(error) => warn!(
+                                session_id = %session_id,
+                                terminal_id = %terminal_id,
+                                error = %error,
+                                "Sent terminal/release error response"
+                            ),
+                        }
                     }
                     drop(process_guard);
                 }
@@ -5609,7 +5632,12 @@ done
             log_path.display(),
         );
 
-        executor.lock().await.release(&term_id).await;
+        executor
+            .lock()
+            .await
+            .release(&term_id)
+            .await
+            .expect("terminal cleanup must succeed");
     }
 
     /// terminal/wait_for_exit (correct snake_case) replies with a FLATTENED
@@ -5664,7 +5692,12 @@ done
             "wait_for_exit result must carry a top-level signal field: {result}"
         );
 
-        executor.lock().await.release(&term_id).await;
+        executor
+            .lock()
+            .await
+            .release(&term_id)
+            .await
+            .expect("terminal cleanup must succeed");
     }
 
     /// An unknown REQUEST method (has an `id`) gets a JSON-RPC -32601

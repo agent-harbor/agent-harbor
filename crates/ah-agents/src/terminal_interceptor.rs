@@ -717,7 +717,10 @@ mod tests {
             );
 
             // Cleanup
-            executor.release(&intercept_result.execution_id).await;
+            executor
+                .release(&intercept_result.execution_id)
+                .await
+                .expect("terminal cleanup must succeed");
         });
     }
 
@@ -832,6 +835,9 @@ mod tests {
             "terminal launch must not mutate the host process cwd; log={hint}"
         );
 
-        executor.release(&intercepted.execution_id).await;
+        executor
+            .release(&intercepted.execution_id)
+            .await
+            .expect("terminal cleanup must succeed");
     }
 }

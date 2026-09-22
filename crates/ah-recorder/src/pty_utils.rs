@@ -175,7 +175,18 @@ pub(crate) fn signal_pty_target(target: PtySignalTarget, signal: libc::c_int) ->
 #[derive(Clone, Debug)]
 struct PtyProcessIdentity {
     pid: libc::pid_t,
-    start_time: u64,
+    /// The observed process start time, or `None` when the process had already
+    /// exited without being reaped when the identity was captured and the
+    /// platform can therefore no longer report one.
+    ///
+    /// `None` is deliberately *not* a wildcard: every comparison is written as
+    /// `identity.start_time == Some(observed)`, so an unknown start time can
+    /// never match an observed one. An identity captured this way is therefore
+    /// never proven current, never counted as a survivor, and never signalled —
+    /// which is exactly right for a process that is already dead. The
+    /// continuity proof that makes a group scan safe is supplied separately by
+    /// [`pid_is_pinned_unreaped_child`], which pins the PID itself.
+    start_time: Option<u64>,
     #[cfg(target_os = "linux")]
     pidfd: Result<
         Arc<ah_proc_contain::linux::pidfd::PidFd>,
@@ -184,7 +195,7 @@ struct PtyProcessIdentity {
 }
 
 impl PtyProcessIdentity {
-    fn capture(pid: libc::pid_t, start_time: u64) -> Self {
+    fn capture(pid: libc::pid_t, start_time: Option<u64>) -> Self {
         Self {
             pid,
             start_time,
@@ -213,6 +224,14 @@ impl PtyProcessIdentity {
 /// [`ResidualPtyProcessGroup::identity_is_current`] cannot ever be satisfied on
 /// Darwin, and the group scan is skipped in exactly the window this tracker
 /// exists to cover: the session leader has gone but its descendants have not.
+/// The same two syscall limitations also reach
+/// [`ResidualPtyProcessGroup::capture`], which is called at spawn time and can
+/// therefore find the leader already gone: a fixture command such as `true`
+/// lives one to three milliseconds, while `System::new_all()` is a full-system
+/// scan costing tens of milliseconds. Without the proof below, `capture` loses
+/// both the process-group ID (`getpgid` → `ESRCH`) and the leader start time
+/// (`sysinfo` does not enumerate the zombie), so the tracker is never built at
+/// all and the command can never be released as retired.
 ///
 /// `waitid` with `WNOWAIT` is the portable replacement. It reports on a direct
 /// child *without* consuming it, and it succeeds both while the child runs and
@@ -296,17 +315,124 @@ pub(crate) struct ResidualPtyProcessGroup {
 
 impl ResidualPtyProcessGroup {
     pub(crate) fn capture(child_pid: u32) -> io::Result<Option<Self>> {
-        let PtySignalTarget::ProcessGroup(pgid) = validated_pty_signal_target(child_pid)? else {
-            return Ok(None);
+        let pgid = match validated_pty_signal_target(child_pid) {
+            Ok(PtySignalTarget::ProcessGroup(pgid)) => pgid,
+            Ok(PtySignalTarget::Process(_)) => return Ok(None),
+            // `getpgid(2)` or `getsid(2)` refused the child. On Linux that is
+            // a genuine refusal; on Darwin it is also what a leader that
+            // exited microseconds ago looks like. See `capture_exited_leader`.
+            Err(error) => return Self::capture_exited_leader(child_pid, error),
         };
 
         #[cfg(target_os = "linux")]
-        let leader_start_time = linux_process_snapshot(pgid)?.start_time;
+        let leader_start_time = Some(linux_process_snapshot(pgid)?.start_time);
         #[cfg(not(target_os = "linux"))]
-        let leader_start_time = System::new_all()
-            .process(SysPid::from_u32(child_pid))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PTY leader disappeared"))?
-            .start_time();
+        let leader_start_time = match System::new_all().process(SysPid::from_u32(child_pid)) {
+            Some(process) => Some(process.start_time()),
+            // `getpgid` answered a moment ago, so the leader was alive then
+            // and has exited since; Darwin's `proc_pidinfo` stops enumerating
+            // it as soon as it becomes a zombie. An unreaped direct child
+            // still pins its PID, and therefore its process-group ID, so the
+            // tracker stays usable — with an unknown, never-matching leader
+            // start time rather than a fabricated one.
+            None if pid_is_pinned_unreaped_child(pgid) => None,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "PTY leader disappeared",
+                ));
+            }
+        };
+        Ok(Some(Self::from_leader(pgid, leader_start_time)))
+    }
+
+    /// Linux answers `getpgid(2)`, `getsid(2)` and `/proc/<pid>/stat` for a
+    /// zombie, so a refusal from [`validated_pty_signal_target`] there means
+    /// the PID is genuinely gone, malformed, or the caller's own. It must stay
+    /// an error instead of being second-guessed.
+    #[cfg(target_os = "linux")]
+    fn capture_exited_leader(_child_pid: u32, error: io::Error) -> io::Result<Option<Self>> {
+        Err(error)
+    }
+
+    /// Recover a tracker for a PTY leader that exited before it could be
+    /// validated.
+    ///
+    /// `getpgid(2)` fails with `ESRCH` for a zombie on Darwin (XNU resolves the
+    /// PID through `proc_ref_locked`, which rejects `p_stat == SZOMB`), so
+    /// [`validated_pty_signal_target`] cannot classify a leader that has just
+    /// exited. Without this path a short-lived command loses its tracker
+    /// entirely, which is precisely the window in which surviving descendants
+    /// need one.
+    ///
+    /// Two properties are re-established here without `getpgid`:
+    ///
+    /// * **The process-group ID cannot have been recycled.**
+    ///   [`pid_is_pinned_unreaped_child`] proves the kernel is still holding
+    ///   `child_pid` on this process's behalf. A process group with numeric ID
+    ///   `P` can only come into existence through `setpgid`, which requires
+    ///   either the process with PID `P` making itself a leader or an existing
+    ///   group `P` in the caller's session — both of which require PID `P` to
+    ///   have been allocated. While the PID is pinned it cannot be reallocated,
+    ///   so group `P` is still the one this child created, or it does not
+    ///   exist at all (in which case the scan below matches nothing).
+    /// * **The caller is never selected.** `getsid(child)` is equally
+    ///   unavailable, so session-leadership is not proven; instead the half of
+    ///   [`validated_pty_signal_target`]'s refusal that protects the caller is
+    ///   re-applied directly against the caller's own PID, process group and
+    ///   session. PID wraparound is the reason this is checked rather than
+    ///   assumed: the caller's group leader may itself have exited and had its
+    ///   PID reused by this child.
+    ///
+    /// The leader's start time is not recoverable, so the identity carries
+    /// `None` and can never be proven current — the zombie is never signalled
+    /// and never counted as a survivor, while the members discovered by
+    /// [`Self::refresh`] each carry their own observed start time.
+    ///
+    /// What this path deliberately does NOT prove is that the exited child was
+    /// a process-group leader at all; `getsid`/`getpgid` are the only way to
+    /// establish that and both are unavailable for a zombie. A child that
+    /// never left the caller's process group therefore yields a tracker whose
+    /// scan matches nothing (its own group ID exists only if it created it),
+    /// which is safe — nothing unrelated can be signalled — but reports
+    /// `LocalDescendantScope::TrackedOwnedMembers` where the same child,
+    /// observed one millisecond earlier, would have been classified
+    /// `PtySignalTarget::Process` and left the recorder with
+    /// `TrackerUnavailable`. Every PTY backend used here makes the child a
+    /// session leader (a PTY slave cannot become a controlling terminal
+    /// otherwise), so that difference is not reachable through this crate's
+    /// spawn paths; `TrackedOwnedMembers` already documents discovery as best
+    /// effort rather than as full-tree evidence.
+    #[cfg(not(target_os = "linux"))]
+    fn capture_exited_leader(child_pid: u32, error: io::Error) -> io::Result<Option<Self>> {
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+        let Ok(pid) = libc::pid_t::try_from(child_pid) else {
+            return Err(error);
+        };
+        if !pid_is_pinned_unreaped_child(pid) {
+            return Err(error);
+        }
+
+        // SAFETY: these three take no pointer arguments. `getsid(0)` reports
+        // the caller's own session and is the only one that can fail.
+        let caller_pid = unsafe { libc::getpid() };
+        let caller_pgid = unsafe { libc::getpgrp() };
+        let caller_sid = unsafe { libc::getsid(0) };
+        if caller_sid == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid <= 1 || pid == caller_pid || pid == caller_pgid || pid == caller_sid {
+            return Err(error);
+        }
+
+        Ok(Some(Self::from_leader(pid, None)))
+    }
+
+    /// Build a tracker around a leader identity and discover its current
+    /// group members.
+    fn from_leader(pgid: libc::pid_t, leader_start_time: Option<u64>) -> Self {
         let leader = PtyProcessIdentity::capture(pgid, leader_start_time);
         let group = Self {
             pgid,
@@ -314,7 +440,7 @@ impl ResidualPtyProcessGroup {
             members: Arc::new(Mutex::new(vec![leader])),
         };
         group.refresh();
-        Ok(Some(group))
+        group
     }
 
     /// Add current group members only while the original leader identity is
@@ -325,7 +451,7 @@ impl ResidualPtyProcessGroup {
             let Ok(leader_snapshot) = linux_process_snapshot(self.leader.pid) else {
                 return;
             };
-            if leader_snapshot.start_time != self.leader.start_time
+            if self.leader.start_time != Some(leader_snapshot.start_time)
                 || leader_snapshot.pgrp != self.pgid
             {
                 return;
@@ -355,10 +481,10 @@ impl ResidualPtyProcessGroup {
                     };
                     if snapshot.pgrp == self.pgid
                         && !members.iter().any(|member| {
-                            member.pid == pid && member.start_time == snapshot.start_time
+                            member.pid == pid && member.start_time == Some(snapshot.start_time)
                         })
                     {
-                        members.push(PtyProcessIdentity::capture(pid, snapshot.start_time));
+                        members.push(PtyProcessIdentity::capture(pid, Some(snapshot.start_time)));
                     }
                 }
                 return;
@@ -379,12 +505,12 @@ impl ResidualPtyProcessGroup {
                     };
                     if snapshot.pgrp != self.pgid
                         || members.iter().any(|member| {
-                            member.pid == pid && member.start_time == snapshot.start_time
+                            member.pid == pid && member.start_time == Some(snapshot.start_time)
                         })
                     {
                         continue;
                     }
-                    members.push(PtyProcessIdentity::capture(pid, snapshot.start_time));
+                    members.push(PtyProcessIdentity::capture(pid, Some(snapshot.start_time)));
                 }
             }
         }
@@ -417,11 +543,14 @@ impl ResidualPtyProcessGroup {
                     continue;
                 }
                 if members.iter().any(|member| {
-                    member.pid == raw_pid && member.start_time == process.start_time()
+                    member.pid == raw_pid && member.start_time == Some(process.start_time())
                 }) {
                     continue;
                 }
-                members.push(PtyProcessIdentity::capture(raw_pid, process.start_time()));
+                members.push(PtyProcessIdentity::capture(
+                    raw_pid,
+                    Some(process.start_time()),
+                ));
             }
         }
     }
@@ -434,7 +563,7 @@ impl ResidualPtyProcessGroup {
         #[cfg(target_os = "linux")]
         {
             linux_process_snapshot(identity.pid).is_ok_and(|snapshot| {
-                snapshot.start_time == identity.start_time
+                identity.start_time == Some(snapshot.start_time)
                     && snapshot.pgrp == self.pgid
                     && (include_zombie || !matches!(snapshot.state, b'X' | b'Z'))
             })
@@ -446,7 +575,7 @@ impl ResidualPtyProcessGroup {
             let Some(process) = system.process(SysPid::from_u32(identity.pid as u32)) else {
                 return false;
             };
-            if process.start_time() != identity.start_time
+            if identity.start_time != Some(process.start_time())
                 || (!include_zombie
                     && matches!(
                         process.status(),
@@ -1775,6 +1904,170 @@ mod tests {
         assert!(
             !pid_is_pinned_unreaped_child(0),
             "PID 0 is not a signalable child"
+        );
+    }
+
+    /// Spawn a direct child that owns its own session and process group, the
+    /// ownership a PTY backend establishes and the only shape
+    /// [`validated_pty_signal_target`] classifies as a group owner.
+    fn spawn_session_leader(script: &str) -> std::process::Child {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        // SAFETY: `setsid` is async-signal-safe and runs in the freshly forked
+        // child, which cannot already be a process-group leader.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().expect("spawn session-leader fixture")
+    }
+
+    /// The platform's own view of a process start time — the exact value
+    /// [`ResidualPtyProcessGroup::identity_is_current`] compares against.
+    fn observed_start_time(pid: libc::pid_t) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            linux_process_snapshot(pid).ok().map(|snapshot| snapshot.start_time)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            System::new_all()
+                .process(SysPid::from_u32(pid as u32))
+                .map(|process| process.start_time())
+        }
+    }
+
+    /// A command that exits before `capture` runs must still yield a tracker.
+    ///
+    /// `ResidualPtyProcessGroup::capture` is called at spawn time and a short
+    /// fixture command (`true`, `sh -c "exit 0"`) outlives it by one to three
+    /// milliseconds, while the non-Linux leader lookup is a full-system scan.
+    /// Losing the tracker there degrades the recorder's `LocalDescendantScope`
+    /// to `TrackerUnavailable`, which makes ACP `terminal/release` refuse every
+    /// short-lived command. The exit is observed through EOF on the child's
+    /// piped stdout — delivered when the last write end closes at process exit
+    /// — so this runs inside the unreaped window deterministically rather than
+    /// after a hopeful sleep.
+    #[test]
+    fn capture_of_a_just_exited_session_leader_still_yields_a_tracker() {
+        use std::io::Read as _;
+
+        let mut child = spawn_session_leader("exit 0");
+        let pid = child.id();
+        let mut stdout = child.stdout.take().expect("session-leader fixture stdout");
+        let mut drained = Vec::new();
+        stdout
+            .read_to_end(&mut drained)
+            .expect("await session-leader fixture exit through EOF");
+        drop(stdout);
+
+        let captured = ResidualPtyProcessGroup::capture(pid)
+            .expect("a pinned, unreaped leader must not fail capture")
+            .expect("a session-leading child must yield a process-group tracker");
+        assert_eq!(
+            captured.pgid, pid as libc::pid_t,
+            "the tracker must scan the exited leader's own process group"
+        );
+        captured.terminate().expect("residual group retirement");
+
+        child.wait().expect("reap session-leader fixture");
+    }
+
+    /// The unknown start time a zombie leader is captured with must never act
+    /// as a wildcard. "Cannot be proven current" is the only safe reading,
+    /// because that comparison is what stops a recycled process-group ID or a
+    /// recycled PID from being signalled.
+    #[test]
+    fn an_unknown_start_time_never_proves_an_identity_current() {
+        let mut child = spawn_session_leader("exec cat");
+        let pid = child.id() as libc::pid_t;
+
+        // The child is alive, so its start time IS observable. Wait for the
+        // kernel to publish the post-`setsid` process group first, otherwise
+        // the pgid comparison inside `identity_is_current` races the fixture.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let observed = loop {
+            // SAFETY: `getpgid` only inspects the fixture's positive PID.
+            if unsafe { libc::getpgid(pid) } == pid {
+                if let Some(start_time) = observed_start_time(pid) {
+                    break start_time;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "session-leader fixture never became observable"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let group = ResidualPtyProcessGroup::from_leader(pid, None);
+        assert!(
+            !group.identity_is_current(&group.leader, true),
+            "an unknown start time must never match an observed one"
+        );
+        let known = PtyProcessIdentity::capture(pid, Some(observed));
+        assert!(
+            group.identity_is_current(&known, true),
+            "the same live leader with its observed start time must be current"
+        );
+
+        let _ = child.kill();
+        child.wait().expect("reap session-leader fixture");
+    }
+
+    /// The exited-leader recovery is a narrow exception, not a bypass: any
+    /// refusal that is not `ESRCH` stands, a PID this process does not hold as
+    /// an unreaped child is never recovered, and the caller is never selected.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn an_exited_leader_is_recovered_only_for_a_pinned_esrch_child() {
+        use std::io::Read as _;
+
+        let esrch = || io::Error::from_raw_os_error(libc::ESRCH);
+
+        // A reaped child no longer pins its PID, so its process-group ID could
+        // have been recycled and the refusal has to stand.
+        let mut reaped = spawn_session_leader("exit 0");
+        let reaped_pid = reaped.id();
+        let mut stdout = reaped.stdout.take().expect("session-leader fixture stdout");
+        let mut drained = Vec::new();
+        stdout.read_to_end(&mut drained).expect("await fixture exit through EOF");
+        drop(stdout);
+        reaped.wait().expect("reap session-leader fixture");
+        assert!(
+            ResidualPtyProcessGroup::capture_exited_leader(reaped_pid, esrch()).is_err(),
+            "a reaped child no longer pins its process-group ID"
+        );
+
+        // A refusal that is not `ESRCH` is never second-guessed, even for a
+        // live child that would otherwise qualify.
+        let mut live = spawn_session_leader("exec cat");
+        assert!(
+            ResidualPtyProcessGroup::capture_exited_leader(
+                live.id(),
+                io::Error::from_raw_os_error(libc::EPERM),
+            )
+            .is_err(),
+            "only an ESRCH refusal describes a just-exited leader"
+        );
+        let _ = live.kill();
+        live.wait().expect("reap live session-leader fixture");
+
+        // SAFETY: `getpid` takes no arguments and cannot fail.
+        let own_pid = unsafe { libc::getpid() } as u32;
+        assert!(
+            ResidualPtyProcessGroup::capture_exited_leader(own_pid, esrch()).is_err(),
+            "this process is never its own child"
         );
     }
 

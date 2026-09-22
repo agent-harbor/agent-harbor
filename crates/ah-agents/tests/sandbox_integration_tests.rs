@@ -140,7 +140,7 @@ async fn test_backward_compatibility_no_sandbox() {
         "Command should exit with code 0"
     );
 
-    executor.release(&execution_id).await;
+    executor.release(&execution_id).await.expect("terminal cleanup must succeed");
 }
 
 /// Test sandbox configuration is properly passed through.
@@ -276,7 +276,7 @@ async fn test_sandboxed_terminal_network_isolation() {
         code
     );
 
-    executor.release(&execution_id).await;
+    executor.release(&execution_id).await.expect("terminal cleanup must succeed");
 }
 
 /// E2E test: Verify commands execute successfully inside sandbox.
@@ -344,7 +344,7 @@ async fn test_terminal_executor_sandbox_enforcement() {
         "Simple command should succeed in sandbox"
     );
 
-    executor.release(&execution_id).await;
+    executor.release(&execution_id).await.expect("terminal cleanup must succeed");
 }
 
 /// E2E test: Verify network access works when allow_network is true.
@@ -431,7 +431,7 @@ async fn test_sandboxed_terminal_with_network_enabled() {
         code
     );
 
-    executor.release(&execution_id).await;
+    executor.release(&execution_id).await.expect("terminal cleanup must succeed");
 }
 
 // ============================================================================

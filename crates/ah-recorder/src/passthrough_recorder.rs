@@ -175,9 +175,36 @@ impl portable_pty::ChildKiller for CommandJobKiller {
     }
 }
 
+/// Whether [`retry_failed_start_retirement`] has any cleanup capability to act
+/// on for this error.
+///
+/// This is the pure classification half, performing no cleanup, so a caller can
+/// account for a failed launch *before* — or without — attempting retirement.
+/// `retry_failed_start_retirement` cannot be used for that: it retires as a
+/// side effect of answering, so calling it merely to classify would consume the
+/// very capability the caller still intends to drive.
+///
+/// `false` means the error carries no supported cleanup capability. As with
+/// [`retry_failed_start_retirement`], that is not proof that the failed
+/// allocation had no external effects.
+pub fn failed_start_carries_retirement_capability(error: &anyhow::Error) -> bool {
+    #[cfg(windows)]
+    if error
+        .downcast_ref::<ah_proc_contain::windows::WindowsCommandSpawnError>()
+        .is_some()
+    {
+        return true;
+    }
+    let _ = error;
+    false
+}
+
 /// Retry a retained allocation failure through its original capabilities.
 /// `None` means the error carries no supported cleanup capability; it is not
 /// proof that an arbitrary failed allocation had no external effects.
+///
+/// The set of errors answered here must stay in agreement with
+/// [`failed_start_carries_retirement_capability`].
 pub fn retry_failed_start_retirement(error: &anyhow::Error) -> Option<Result<()>> {
     #[cfg(windows)]
     if let Some(error) = error.downcast_ref::<ah_proc_contain::windows::WindowsCommandSpawnError>()
