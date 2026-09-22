@@ -5126,6 +5126,10 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         let config = PassthroughRecorderConfig {
             command: String::new(), // Not used for external PTY mode
             args: Vec::new(),
+            // External-PTY mode does not own the agent's process tree, so it
+            // cannot produce the retirement proof this flag demands; the
+            // best-effort finalization is the only honest option here.
+            require_confirmed_retirement: false,
             env_vars: Vec::new(),
             // External-PTY mode does not spawn a child, so there is no cwd to
             // set; the externally-managed PTY owns the agent process.
