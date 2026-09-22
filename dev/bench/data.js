@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790021665344,
+  "lastUpdate": 1790039953250,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -9202,6 +9202,192 @@ window.BENCHMARK_DATA = {
             "value": 285.24,
             "unit": "ms",
             "extra": "285 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "5a6daa3422abfd8951cad5a50a82d928c9c41c9a",
+          "message": "style(ah-cli): drop two needless borrows that held the clippy gate red\n\n`cargo clippy -p ah-cli --all-targets -- -D warnings` failed with two\n`needless_borrows_for_generic_args` errors at grants.rs:297 and :342. Both\npassed `&format!(...)` to `write_stdout_line`, whose parameter is\n`impl AsRef<str>` (rest_cli.rs:318). `String` already satisfies that bound,\nso the borrow is redundant and the temporary `&String` buys nothing.\n\nNo behavior change: both `String` and `&String` resolve to the same\n`AsRef<str>` implementation, and the formatted text is byte-identical.\n\nThe neighbouring `write_stdout_line(&line)` at :288 is deliberately left\nalone -- `line` is a binding rather than an inline temporary, so the lint\ndoes not fire and removing the borrow would move out of a value the\nsurrounding loop still owns.\n\nFound while reviewing an unrelated change: this gate was red before that\nwork and was wrongly attributable to it, so it is fixed on its own rather\nthan folded into a feature commit.\n\nVerified: clippy `-p ah-cli --all-targets -- -D warnings` now exits 0,\n`cargo fmt -p ah-cli -- --check` clean, and the grants unit tests pass\n7/7 via scripts/run-test-suite.sh.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-22T03:53:43+03:00",
+          "tree_id": "b4c0eb0e708ffde7f6b299bf240751a6ba05713b",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/5a6daa3422abfd8951cad5a50a82d928c9c41c9a"
+        },
+        "date": 1790039951699,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2426.5,
+            "unit": "ms",
+            "extra": "2426 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2426.5,
+            "unit": "ms",
+            "extra": "2426 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2118.38,
+            "unit": "ms",
+            "extra": "2118 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.5,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2094.09,
+            "unit": "ms",
+            "extra": "2094 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.39,
+            "unit": "ms",
+            "extra": "14 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 414.52,
+            "unit": "ms",
+            "extra": "415 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 414.52,
+            "unit": "ms",
+            "extra": "415 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 534.89,
+            "unit": "ms",
+            "extra": "535 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 93.69,
+            "unit": "ms",
+            "extra": "94 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 156.47,
+            "unit": "ms",
+            "extra": "156 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 288.06,
+            "unit": "ms",
+            "extra": "288 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 164.25,
+            "unit": "ms",
+            "extra": "164 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 164.25,
+            "unit": "ms",
+            "extra": "164 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 606.8,
+            "unit": "ms",
+            "extra": "607 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 90.56,
+            "unit": "ms",
+            "extra": "91 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 173,
+            "unit": "ms",
+            "extra": "173 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 308.12,
+            "unit": "ms",
+            "extra": "308 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
