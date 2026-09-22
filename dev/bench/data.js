@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790045873813,
+  "lastUpdate": 1790081350591,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -9573,6 +9573,192 @@ window.BENCHMARK_DATA = {
             "value": 289.58,
             "unit": "ms",
             "extra": "290 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "f14d4aaa54cb36dab27fe97df43a010f405764e1",
+          "message": "fix(packaging): repin the WebUI fingerprint and cache for the dependency-hygiene review\n\nThe review(dependency-hygiene) commit changed yarn.lock and three workspace\npackage.json files without repinning nix/webui-csr.nix, so\n`nix build .#agent-harbor` refused to evaluate:\n\n  WebUI dependency inputs changed: expected fingerprint 70cd7537..., got\n  553b35a0...\n\nUnlike the three previous repins this session, the fixed-output cache hash\nmoved too: forcing a genuine re-fetch produced\nsha256-+e5j4asCGPzdR8h8zYQS/w7RDwYRbb0zS6LlFby0cK8= rather than reproducing\nthe old value. That is correct — the change drops 662 lines from yarn.lock,\nso the dependency closure really is different. Both pins move together, which\nis exactly the discipline the guard exists to enforce, and the first time\nthis session that the cache half was actually required.\n\nVerification:\n- forced FOD re-fetch produced the new hash; the pinned value is that hash\n- nix build .#agent-harbor: succeeds, ./result/bin/ah --version -> 0.6.0-dev\n- tests/webui_csr_deps_contract.py: passed, 25 hostile mutations rejected\n- git diff --check: passed\n\nClippy hook skipped for the pre-existing non-compiling ah-session-supervision.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-22T15:01:02+03:00",
+          "tree_id": "3e4479c5a0ca66305d3d584be21c938e0589cdea",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/f14d4aaa54cb36dab27fe97df43a010f405764e1"
+        },
+        "date": 1790081348572,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2677.66,
+            "unit": "ms",
+            "extra": "2678 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2677.66,
+            "unit": "ms",
+            "extra": "2678 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2699.13,
+            "unit": "ms",
+            "extra": "2699 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 9.41,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2673.04,
+            "unit": "ms",
+            "extra": "2673 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 15.48,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 216.84,
+            "unit": "ms",
+            "extra": "217 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 216.84,
+            "unit": "ms",
+            "extra": "217 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 716.69,
+            "unit": "ms",
+            "extra": "717 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 134.3,
+            "unit": "ms",
+            "extra": "134 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 133.41,
+            "unit": "ms",
+            "extra": "133 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 448.43,
+            "unit": "ms",
+            "extra": "448 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 236.96,
+            "unit": "ms",
+            "extra": "237 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 236.96,
+            "unit": "ms",
+            "extra": "237 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 762.49,
+            "unit": "ms",
+            "extra": "762 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 137.28,
+            "unit": "ms",
+            "extra": "137 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 179.19,
+            "unit": "ms",
+            "extra": "179 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 450.54,
+            "unit": "ms",
+            "extra": "451 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
