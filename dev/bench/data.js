@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790039953250,
+  "lastUpdate": 1790045873813,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -9388,6 +9388,191 @@ window.BENCHMARK_DATA = {
             "value": 308.12,
             "unit": "ms",
             "extra": "308 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zaharyk@gmail.com",
+            "name": "Zahary Karadjov"
+          },
+          "committer": {
+            "email": "zahary@gmail.com",
+            "name": "zah",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "5ec56597f001059b649116c32d56c872d60c36c0",
+          "message": "feat(ah-cli): make the sandbox VM backend gosti-selectable (opt-in, default qemu)\n\nLet a deployment opt a daemon host's production sandbox VM path onto the\ngosti `vm-harness` binding by setting `AH_SANDBOX_VM_ORCHESTRATOR=gosti`.\nUnset (or `qemu`/`auto`) preserves the historical `QemuKvmOrchestrator`,\nso hosts without libvirt/cloud-init are unaffected.\n\nThe signal is a dedicated env var scoped to the sandbox path, kept\ndistinct from the `ah vm` CLI's `AH_VM_ORCHESTRATOR` so a developer's CLI\nconvenience setting cannot silently flip a production daemon's backend.\n\n- daemon/runtime.rs: when the signal selects gosti, wrap\n  `GostiOrchestrator::new()` in the same `CloudInitVmSessionLauncher`.\n  No silent fallback for the gosti selection -- a host that is not\n  cloud-init-ready surfaces gosti's `NotAvailable` LOUDLY at launch\n  (documented deployment precondition, honoring AH_VM_HARNESS_BIN/BACKEND).\n- vm_session_launcher.rs: widen the cloud-init launcher accept-check to\n  [\"qemu\",\"auto\",\"gosti\"], preserving the contract. Arm the failsafe\n  cleanup watchdog from the WRAPPED orchestrator's real `id()` rather than\n  the request token, so a gosti-created VM is reaped by\n  `ah vm --orchestrator gosti cleanup-watchdog` even when the request still\n  arrives as `qemu`/`auto` -- otherwise a daemon death mid-session would\n  leak the gosti VM. Unchanged for the default QEMU path (id is `qemu`).\n- start.rs: add a `gosti` arm to the in-process `create_vm_orchestrator`\n  fallback and the `--vm-orchestrator` whitelist. gosti stays out of the\n  `auto` sweep and keeps `supports_legacy_linux_vm_starting_points == false`.\n\nmacOS/Tart and the `ah vm` resolver are untouched. Adds focused selection\nand watchdog-tracking tests; existing tests stay green.\n\nCo-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>",
+          "timestamp": "2026-09-22T05:29:35+03:00",
+          "tree_id": "b9a4645f246cb4f61562676c6bbd30e9a59be746",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/5ec56597f001059b649116c32d56c872d60c36c0"
+        },
+        "date": 1790045871214,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2024.22,
+            "unit": "ms",
+            "extra": "2024 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2024.22,
+            "unit": "ms",
+            "extra": "2024 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2045.86,
+            "unit": "ms",
+            "extra": "2046 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 8.73,
+            "unit": "ms",
+            "extra": "9 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2014.99,
+            "unit": "ms",
+            "extra": "2015 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 21.58,
+            "unit": "ms",
+            "extra": "22 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.38,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.38,
+            "unit": "ms",
+            "extra": "364 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 496.24,
+            "unit": "ms",
+            "extra": "496 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 89.03,
+            "unit": "ms",
+            "extra": "89 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 121.75,
+            "unit": "ms",
+            "extra": "122 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 288.35,
+            "unit": "ms",
+            "extra": "288 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 414.59,
+            "unit": "ms",
+            "extra": "415 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 414.59,
+            "unit": "ms",
+            "extra": "415 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 513.24,
+            "unit": "ms",
+            "extra": "513 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 83.27,
+            "unit": "ms",
+            "extra": "83 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 136.55,
+            "unit": "ms",
+            "extra": "137 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 289.58,
+            "unit": "ms",
+            "extra": "290 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
