@@ -294,7 +294,7 @@ impl GrantsArgs {
                 }
                 if !defects.is_empty() {
                     for defect in &defects {
-                        write_stdout_line(&format!("WARNING: {defect}"))?;
+                        write_stdout_line(format!("WARNING: {defect}"))?;
                     }
                     bail!(
                         "{} of {} grants could not be displayed in full; \
@@ -339,7 +339,7 @@ impl GrantsArgs {
                         "revoked_at": response.revoked_at,
                     }));
                 }
-                write_stdout_line(&format!(
+                write_stdout_line(format!(
                     "Revoked {} (grant {}). Epoch is now {}; {} relay socket(s) closed.",
                     grant.client_id, response.grant_id, response.new_epoch, response.sockets_closed
                 ))?;
