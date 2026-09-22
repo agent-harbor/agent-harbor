@@ -2167,6 +2167,27 @@ jobs:
             --version "${GITHUB_REF_NAME#v}" \
             --artifact-dir dist
 
+      # The macOS counterpart. Both macOS artifacts (the CLI tarball and the
+      # DMG) are already in dist/ from the download steps above, and
+      # upload-macos-cloudflare.sh writes them to macos/v<version>/ and
+      # macos/latest/ -- the paths install.sh and the nixpkgs package expect.
+      #
+      # Guarded on build-macos the same way its download steps are: without a
+      # mac build there is nothing in dist/ to upload and the script exits 1,
+      # which would fail the whole publish job.
+      - name: Upload macOS artifacts to Cloudflare R2
+        if: needs.build-macos.result == 'success'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          # Run via the dev shell so rclone (used by the script) is on PATH.
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-macos-cloudflare.sh \
+            --version "${GITHUB_REF_NAME#v}" \
+            --artifact-dir dist
+
   # --------------------------------------------------------------------------
   # Dry-Run Summary (M5)
   #
