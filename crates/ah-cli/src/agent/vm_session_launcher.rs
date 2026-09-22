@@ -251,9 +251,16 @@ impl CloudInitVmSessionLauncher {
 #[async_trait]
 impl VmSessionLauncher for CloudInitVmSessionLauncher {
     async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
-        if !matches!(spec.vm_orchestrator.as_str(), "qemu" | "auto") {
+        // `gosti` is accepted alongside `qemu`/`auto`: this launcher is
+        // orchestrator-agnostic in mechanism (it stages cloud-init and drives a
+        // `VmOrchestrator`), and gosti forwards the same cloud-init/ssh-user
+        // inputs. When the daemon is opted onto gosti
+        // (`AH_SANDBOX_VM_ORCHESTRATOR=gosti`) the underlying orchestrator is a
+        // `GostiOrchestrator`; requests still arriving as `qemu`/`auto` remain
+        // serviced by whichever orchestrator this launcher wraps.
+        if !matches!(spec.vm_orchestrator.as_str(), "qemu" | "auto" | "gosti") {
             return Err(format!(
-                "cloud-init VM launcher supports [\"qemu\", \"auto\"]; got '{}'",
+                "cloud-init VM launcher supports [\"qemu\", \"auto\", \"gosti\"]; got '{}'",
                 spec.vm_orchestrator
             ));
         }
@@ -321,11 +328,22 @@ impl VmSessionLauncher for CloudInitVmSessionLauncher {
             }
             return Err(detail);
         }
-        let orchestrator_arg = if spec.vm_orchestrator == "auto" {
-            "qemu"
-        } else {
-            spec.vm_orchestrator.as_str()
-        };
+        // The cleanup watchdog is a separate `ah vm --orchestrator <id>`
+        // failsafe reaper that force-deletes the VM if the daemon dies
+        // mid-session. It MUST name the orchestrator that actually created the
+        // VM — the wrapped instance's real `id()` — not the request token.
+        //
+        // This is load-bearing for leak-proof cleanup under the gosti opt-in:
+        // when the daemon is opted onto gosti
+        // (`AH_SANDBOX_VM_ORCHESTRATOR=gosti`), requests still arrive as
+        // `qemu`/`auto`, but the VM is created by gosti. Arming the reaper from
+        // the request token would spawn `ah vm --orchestrator qemu
+        // cleanup-watchdog` against a gosti-created VM, which cannot delete it
+        // and would LEAK the VM on daemon death. Deriving from
+        // `self.orchestrator.id()` arms `gosti` for a gosti-backed launcher and
+        // `qemu` for a QEMU-backed one, so the reaper always targets the real
+        // backend. (For the default QEMU path the id is `"qemu"`, unchanged.)
+        let orchestrator_arg = self.orchestrator.id();
         let cleanup_cancel_file = match self.cleanup_watchdog.register(&vm_id, orchestrator_arg) {
             Ok(path) => path,
             Err(err) => {
@@ -935,12 +953,18 @@ mod tests {
             vm_session_cleanup_watchdog_cancel_file(watchdog_root.path(), &backend_vm_id, 4242);
         let watchdog_args: Vec<&OsStr> =
             watchdog_calls[0].iter().map(OsString::as_os_str).collect();
+        // The failsafe reaper must name the orchestrator that actually created
+        // the VM — the wrapped instance's `id()` — so the orphan-reap can delete
+        // it. Here the wrapped orchestrator is the mock (id "mock"); asserting
+        // against `mock.id()` (rather than a hardcoded "qemu") pins that the
+        // watchdog tracks the real backend, which is what keeps gosti-created
+        // VMs from leaking on daemon death.
         assert_eq!(
             watchdog_args,
             vec![
                 OsStr::new("vm"),
                 OsStr::new("--orchestrator"),
-                OsStr::new("qemu"),
+                OsStr::new(mock.id()),
                 OsStr::new("cleanup-watchdog"),
                 OsStr::new(backend_vm_id.as_str()),
                 OsStr::new("--parent-pid"),
@@ -975,6 +999,53 @@ mod tests {
         );
     }
 
+    /// Leak-proof cleanup under the gosti opt-in: when the launcher wraps a
+    /// gosti orchestrator (as it does with `AH_SANDBOX_VM_ORCHESTRATOR=gosti`),
+    /// the failsafe cleanup watchdog must be armed with `--orchestrator gosti`
+    /// even though the launch request still arrives with the `qemu` token —
+    /// because the VM was created by gosti and only `ah vm --orchestrator gosti`
+    /// can reap it if the daemon dies mid-session. Arming it from the request
+    /// token would leak the gosti VM.
+    #[tokio::test]
+    async fn cloud_init_launcher_arms_watchdog_with_gosti_when_backend_is_gosti() {
+        let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
+        // A gosti-backed launcher, modeled by a mock whose id is "gosti".
+        let mock = Arc::new(MockVmOrchestrator::new().with_id("gosti").with_image(image));
+        let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
+        let watchdog_root = tempfile::tempdir().expect("watchdog root");
+        let watchdog_calls = Arc::new(Mutex::new(Vec::new()));
+        let cleanup_watchdog = VmSessionCleanupWatchdog::recording_for_tests(
+            watchdog_root.path().to_path_buf(),
+            4242,
+            watchdog_calls.clone(),
+        );
+        let launcher =
+            CloudInitVmSessionLauncher::new_with_test_runtime(orchestrator, None, cleanup_watchdog);
+        // The request still carries the `qemu` token — exactly the daemon
+        // opt-in case where the swap happens under the covers.
+        let spec = sample_spec();
+        assert_eq!(
+            spec.vm_orchestrator, "qemu",
+            "test premise: the request token is qemu while the backend is gosti"
+        );
+
+        launcher.launch(&spec).await.expect("launch through mock");
+
+        let watchdog_calls = watchdog_calls.lock().expect("watchdog calls").clone();
+        assert_eq!(watchdog_calls.len(), 1, "launch must arm one watchdog");
+        let orchestrator_arg = watchdog_calls[0]
+            .iter()
+            .skip_while(|arg| arg.as_os_str() != OsStr::new("--orchestrator"))
+            .nth(1)
+            .cloned()
+            .expect("watchdog invocation must carry --orchestrator <id>");
+        assert_eq!(
+            orchestrator_arg,
+            OsString::from("gosti"),
+            "gosti-backed launcher must arm the reaper with gosti (not the qemu request token) so the gosti VM cannot leak; got {watchdog_calls:?}"
+        );
+    }
+
     #[tokio::test]
     async fn cloud_init_launcher_rejects_explicit_kvm_denial() {
         let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
@@ -1004,6 +1075,60 @@ mod tests {
         assert!(
             mock.calls_for("start_vm").is_empty(),
             "launcher must reject before starting a VM"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_init_launcher_accepts_gosti_request_token() {
+        // GOSTI opt-in: when the daemon wraps a gosti orchestrator in this
+        // launcher, a request whose token is `gosti` (or `qemu`/`auto`) must be
+        // accepted, not rejected by the accept-check. Prove `gosti` reaches the
+        // create/start chain against a mock orchestrator.
+        let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
+        let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
+        let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
+        let launcher = CloudInitVmSessionLauncher::new_with_test_runtime(
+            orchestrator,
+            None,
+            VmSessionCleanupWatchdog::noop_for_tests(),
+        );
+        let mut spec = sample_spec();
+        spec.vm_orchestrator = "gosti".to_string();
+
+        launcher
+            .launch(&spec)
+            .await
+            .expect("cloud-init launcher must accept the gosti request token");
+        assert!(
+            !mock.calls_for("create_vm").is_empty(),
+            "accepted gosti request must reach create_vm"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_init_launcher_rejects_unsupported_orchestrator_token() {
+        let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
+        let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
+        let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
+        let launcher = CloudInitVmSessionLauncher::new_with_test_runtime(
+            orchestrator,
+            None,
+            VmSessionCleanupWatchdog::noop_for_tests(),
+        );
+        let mut spec = sample_spec();
+        spec.vm_orchestrator = "lima".to_string();
+
+        let err = launcher
+            .launch(&spec)
+            .await
+            .expect_err("cloud-init launcher must reject non-qemu/auto/gosti tokens");
+        assert!(
+            err.contains("qemu") && err.contains("gosti") && err.contains("lima"),
+            "rejection must name the supported set and the offending token, got: {err}"
+        );
+        assert!(
+            mock.calls_for("create_vm").is_empty(),
+            "launcher must reject before creating a VM"
         );
     }
 

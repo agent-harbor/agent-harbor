@@ -6038,6 +6038,9 @@ impl AgentStartArgs {
                 match self.vm_orchestrator.as_str() {
                     // Local backends.
                     "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox"
+                    // gosti `vm-harness` subprocess binding (opt-in; not in the
+                    // `auto` sweep). Constructed in `create_vm_orchestrator`.
+                    | "gosti"
                     // SC13 cloud adapters + SC14 Kubernetes/Nomad adapters.
                     // These are constructed in `create_vm_orchestrator`; keep
                     // this whitelist in sync with that match's arms.
@@ -6048,7 +6051,7 @@ impl AgentStartArgs {
                         return Err(anyhow::anyhow!(
                             "Unsupported --vm-orchestrator '{}'. \
                              Supported values: auto, tart, lima, qemu, hyperv, virtualbox, \
-                             aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
+                             gosti, aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
                              digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
                             other
                         ));
@@ -10372,6 +10375,16 @@ impl AgentStartArgs {
                 })?;
                 Ok(Box::new(qemu))
             }
+            // gosti — the `vm-harness` subprocess binding. Selected explicitly
+            // (`--vm-orchestrator gosti`); it is NOT part of the `auto` sweep,
+            // so existing hosts are unaffected. Construction is infallible;
+            // per-host usability (a cloud-init-capable backend + the
+            // `vm-harness` binary, via `AH_VM_HARNESS_BIN`/`AH_VM_HARNESS_BACKEND`)
+            // is a deployment precondition surfaced LOUDLY as `NotAvailable` at
+            // create time, never a silent boot. `gosti` reports
+            // `supports_legacy_linux_vm_starting_points == false` (it is absent
+            // from that match's arms), which is intentional — do not regress it.
+            "gosti" => Ok(Box::new(ah_vm::backends::gosti::GostiOrchestrator::new())),
             "hyperv" => {
                 anyhow::bail!(
                     "Hyper-V orchestrator is not yet implemented. \
@@ -20799,6 +20812,54 @@ trust_level = "trusted"
                     "explicit qemu must not be rejected as unimplemented; got: {message}"
                 );
             }
+        }
+    }
+
+    /// `--vm-orchestrator gosti` selects the gosti `vm-harness` binding in the
+    /// in-process `create_vm_orchestrator` path. Construction is infallible
+    /// (per-host readiness is a runtime `NotAvailable`, not a construction
+    /// failure), so this always resolves to the gosti orchestrator.
+    #[test]
+    fn gosti_vm_orchestrator_selects_the_gosti_binding() {
+        let args = vm_orch_test_args("vm", "gosti", "linux");
+
+        let orch = args
+            .create_vm_orchestrator()
+            .expect("gosti orchestrator construction is infallible");
+        assert_eq!(
+            orch.id(),
+            "gosti",
+            "--vm-orchestrator gosti must resolve to the gosti binding"
+        );
+    }
+
+    /// The default sandbox VM backend is unchanged: an unset selection resolves
+    /// to QEMU on Linux, never gosti. `create_vm_orchestrator` for the default
+    /// `auto`/`qemu` tokens never yields a gosti orchestrator.
+    #[test]
+    fn default_vm_orchestrator_is_not_gosti() {
+        for token in ["qemu", "auto"] {
+            let args = vm_orch_test_args("vm", token, "linux");
+            if let Ok(orch) = args.create_vm_orchestrator() {
+                assert_ne!(
+                    orch.id(),
+                    "gosti",
+                    "default token '{token}' must never resolve to gosti; gosti is opt-in only"
+                );
+            }
+        }
+    }
+
+    /// gosti must NOT claim the legacy Linux VM starting-point path — that stays
+    /// the QEMU/Tart contract. A regression here would wrongly route gosti
+    /// sessions through the legacy provisioning gate.
+    #[test]
+    fn gosti_does_not_support_legacy_linux_vm_starting_points() {
+        for guest in ["linux", "auto", "macos"] {
+            assert!(
+                !super::supports_legacy_linux_vm_starting_points("gosti", guest),
+                "gosti must report no legacy Linux VM starting-point support (guest={guest})"
+            );
         }
     }
 
