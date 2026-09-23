@@ -384,20 +384,96 @@
 //!     not. The seat-less path does the same (`:160`-`:161`). So the literal
 //!     string `"tty"` can only have come **out of `XDG_SESSION_TYPE`** — which
 //!     the host inherited from the ssh session that started it, because
-//!     [`rustdesk_env`] sets only `XDG_CONFIG_HOME` and passes everything else
-//!     through. The gate is therefore a property of *the environment this
+//!     [`rustdesk_env`] then set only `XDG_CONFIG_HOME` and passed everything
+//!     else through. The gate is therefore a property of *the environment this
 //!     provider hands the host*, not a ceiling of the substrate: declaring
 //!     `XDG_SESSION_TYPE=x11` (or forcing `RUSTDESK_FORCED_DISPLAY_SERVER`)
-//!     would pass it. **That was not tried** — whether capture then yields a
-//!     frame against an `Xvfb` is a separate and still unmeasured question, and
-//!     changing `rustdesk_env` is a behaviour change this measurement did not
-//!     make. Its practical consequence for this provider is recorded in the
-//!     milestone's Outstanding Tasks: `start` can report a live surface with a
-//!     `dialableId` on a box where, as configured today, no viewer gets past
-//!     login.
+//!     would pass it. That prediction was tested on 2026-09-23 and is finding
+//!     12; [`rustdesk_env`] no longer passes the caller's session type through
+//!     unexamined.
 //!
-//! Two things were **attempted and remain unanswered**, and are named here so
-//! they are not mistaken for settled:
+//!     Note also what this finding does *not* say, because the earlier write-up
+//!     read as if it did: `DISPLAY` being irrelevant is a statement about
+//!     `get_display_server`, which never reads it. It is not a statement about
+//!     capture, which does.
+//!
+//! # What declaring the session type actually did
+//!
+//! Finding 12 was measured on **2026-09-23** on a fresh throwaway `tart` clone
+//! of `ghcr.io/cirruslabs/ubuntu:latest` — Ubuntu 24.04 aarch64, kernel
+//! `7.0.0-30-generic`, 8 vCPU / 10 GB — with the same components as findings
+//! 8-11: `hbbs` + `hbbr` **1.1.14**
+//! (`/nix/store/vymb9zdj7mr2qyaqnivr5pd3ppfkpis6-rustdesk-server-1.1.14`), the
+//! host being
+//! `/nix/store/f54i7qhz7p2bk4q70w5hdhb2415nlvg3-rustdesk-1.4.6` — the same store
+//! path as before, from the same pin — and upstream's official Flutter
+//! `rustdesk-1.4.6-aarch64.deb` as the viewer, its systemd unit masked. The
+//! host was seeded and launched with the files, argv and environment
+//! [`rustdesk_args`], [`rustdesk_env`], [`rustdesk_server_config`] and
+//! [`rustdesk_identity_config`] render, dumped from this crate rather than
+//! retyped, and it was spawned from an ssh shell whose own `XDG_SESSION_TYPE`
+//! was `tty` and which had no `DISPLAY` — the non-graphical parent the whole
+//! question is about.
+//!
+//! *One deliberate deviation:* `hbbs` was run with an **empty** `KEY`, which
+//! disables the licence check at the source (`rendezvous_server.rs:682` guards
+//! it with `if !key.is_empty()`). Finding 10's method — seeding hbbs's public
+//! key into the *viewer's* `RustDesk2.toml` — is not usable when the viewer
+//! shares a box with the host under test: `rustdesk --connect` talks to whatever
+//! owns `/tmp/RustDesk/ipc`, which is that host, and pulls its options back over
+//! the socket. The viewer's seeded `key` was observed being replaced (and the
+//! host's `verification-method`/`local-ip-addr` imported) before the first
+//! punch-hole request, giving `Connection error — Key mismatch`. The licence key
+//! is orthogonal to the gate below — it is refused by hbbs, before the host sees
+//! anything — and finding 10 already settled it.
+//!
+//! 12. **Declaring the session type is what admits the viewer, and behind an X
+//!     display it yields a real frame.** Three runs, same guest, same binaries,
+//!     same seeded config, differing *only* in what [`rustdesk_env`] emitted:
+//!
+//!     - **No declaration** (`XDG_CONFIG_HOME` alone, as this file used to
+//!       emit) — with a live `Xvfb` at `:98` on the same box, confirmed by
+//!       `xdpyinfo` (`X.Org version: 21.1.11`, `name of display: :98`). The
+//!       viewer's own dialog: **`Login error — Unsupported display server type
+//!       "tty", x11 or wayland expected`**. The display existed; the host was
+//!       never told about it, so it reported the ssh session's `tty`. This
+//!       reproduces finding 11 and isolates its cause: the refusal survives the
+//!       presence of a display, and dies with the declaration.
+//!     - **`DISPLAY=:98` + `XDG_SESSION_TYPE=x11`** — no dialog at all. The
+//!       viewer window showed **the host's `:98` screen**, and it was live: at
+//!       35 s it carried an `xterm` printing timestamps up to `01:55:31`, at
+//!       60 s the same window up to `01:56:01`, and an `import -display :98`
+//!       taken on the host at that instant shows the identical content. The
+//!       viewer logged `EventToUI_Texture display:0` / `setTextureType:
+//!       display=0`. **So the gate was the only thing between an authenticated
+//!       viewer and a frame**, and capture against an `Xvfb` works — the
+//!       question finding 11 left open.
+//!     - **`WAYLAND_DISPLAY=<socket>` + `XDG_SESSION_TYPE=wayland`**, against a
+//!       real headless `sway` (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman` —
+//!       the same spelling `linux_substrate.rs:420`-`:432` uses) publishing
+//!       `/run/user/1000/ahwl/wayland-1`. The `tty` refusal is **gone**; the
+//!       viewer fails at the *next* step instead: **`Login error — No such
+//!       interface "org.freedesktop.portal.ScreenCast" on object at path
+//!       /org/freedesktop/portal/desktop`**. That is not the declaration being
+//!       wrong — a compositor really was at that socket — it is the measurement
+//!       image lacking a working screencast portal:
+//!       `xdg-desktop-portal-wlr` logged `pipewire: couldn't connect to
+//!       context` and `xdpw: failed to initialize screencast`, so the interface
+//!       was never exported. **Wayland capture therefore needs
+//!       pipewire + `xdg-desktop-portal-wlr` actually running in the session,
+//!       which is the image's job and not this provider's**; the X11 arm needs
+//!       only the X server. The failure is now specific and actionable rather
+//!       than a blanket refusal, which is the whole point of declaring what is
+//!       true instead of what is convenient.
+//!
+//!     What this does **not** license is declaring a session type with nothing
+//!     behind it. [`rustdesk_env`] emits the pair only when it was given a
+//!     display, and the display comes from the session's own persisted
+//!     [`DesktopSession::display_handle`] — see
+//!     [`RustdeskProvider::with_session_display`].
+//!
+//! One thing was **attempted and remains unanswered**, and is named here so it
+//! is not mistaken for settled:
 //!
 //! - **The relay path was never established, and the cause was not isolated.**
 //!   Forcing it (`ALWAYS_USE_RELAY=Y` on hbbs, plus host and viewer reaching
@@ -412,7 +488,11 @@
 //!   falls back to an *empty* `KEY`, and `relay_server.rs:430` only checks a
 //!   non-empty one. Everything above was therefore measured over the
 //!   direct/`intranet` path.
-//! - **Screen capture was still not exercised**, for the reason in finding 11.
+//!
+//! Screen capture *was* exercised on 2026-09-23, and is finding 12: a frame of
+//! the host's X display reached the viewer. Wayland capture reached the
+//! screencast portal and stopped there, for an image reason named in that
+//! finding.
 //!
 //! Still **settled from upstream source and not measured**: a root `rustdesk
 //! --service` on the same box overwrites the seeded config, because
@@ -541,17 +621,142 @@ pub(crate) fn rustdesk_args(_config: &RemoteViewConfig) -> Vec<String> {
     vec!["--server".to_string()]
 }
 
+/// The display server a RustDesk host is being pointed at, as this provider was
+/// able to observe it.
+///
+/// There is deliberately no "headless" or "none" arm: the absence of a display
+/// is represented by `Option::None`, because the whole point of this type is
+/// that it is only ever constructed when something real was seen. A variant
+/// meaning "no display" would be a value this provider could hand to
+/// [`rustdesk_env`], and there is nothing truthful to declare in that case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostDisplay {
+    /// A Wayland compositor's socket, spelled as `WAYLAND_DISPLAY` takes it:
+    /// either a bare `wayland-N` name resolved against `XDG_RUNTIME_DIR`, or an
+    /// absolute socket path. The Linux substrate publishes the absolute form
+    /// (`linux_substrate.rs:316`-`:319`) precisely so a client started by a
+    /// different process need not inherit its runtime directory.
+    Wayland(String),
+    /// An X server's display, spelled as `DISPLAY` takes it (`:N`).
+    X11(String),
+}
+
+impl HostDisplay {
+    /// Classify a [`DesktopSession::display_handle`] into the display it names,
+    /// or `None` when it names no display at all.
+    ///
+    /// The rule is **not invented here**: it is the one every other consumer of
+    /// that field already applies — a handle beginning with `:` is an X display
+    /// and anything else is a Wayland socket (`convenience.rs:655`-`:662`,
+    /// mirrored at `convenience.rs:483`-`:500` and `actions.rs:1098`-`:1125`).
+    /// Using a second rule here would mean a session whose surface is pointed at
+    /// one display while its screenshots come from another.
+    ///
+    /// The two rejected strings are the two sentinels `session.rs` writes when
+    /// there *is* no display to name: `"unknown-display"` when the Linux
+    /// substrate had no compositor and neither `WAYLAND_DISPLAY` nor `DISPLAY`
+    /// was set (`session.rs:1016`-`:1021`), and `"macos-aqua"` for the Darwin
+    /// substrate (`session.rs:754`), which names the window server rather than
+    /// an X or Wayland display. Neither is something a RustDesk host can be
+    /// pointed at, so neither may be declared as one — and rejecting them here,
+    /// rather than at the call site, is what keeps this function total: it
+    /// cannot be handed a session handle it would misclassify.
+    pub(crate) fn from_session_handle(handle: &str) -> Option<Self> {
+        let handle = handle.trim();
+        if handle.is_empty() || handle == "unknown-display" || handle == "macos-aqua" {
+            return None;
+        }
+        if handle.starts_with(':') {
+            Some(Self::X11(handle.to_string()))
+        } else {
+            Some(Self::Wayland(handle.to_string()))
+        }
+    }
+}
+
 /// Build the RustDesk host environment (pure; testable).
 ///
-/// Only `XDG_CONFIG_HOME`, pointing at the per-session state directory.
-/// RustDesk resolves its config root from it through `directories_next`
-/// (upstream `hbb_common/src/config.rs:662`, `directories-next-2.0.0/src/lin.rs:61`),
-/// and reads **no other environment variable** anywhere in its config layer.
-pub(crate) fn rustdesk_env(state_dir: &Path) -> Vec<(String, String)> {
-    vec![(
+/// `XDG_CONFIG_HOME` points at the per-session state directory. RustDesk
+/// resolves its config root from it through `directories_next` (upstream
+/// `hbb_common/src/config.rs:662`, `directories-next-2.0.0/src/lin.rs:61`), and
+/// reads **no other environment variable** anywhere in its *config* layer.
+///
+/// # Why a session type is declared, and only sometimes
+///
+/// RustDesk's config layer is not the only thing in the host that reads the
+/// environment. `send_logon_response_and_keep_alive` refuses every
+/// *authenticated* remote-control login whose
+/// `platform::linux::get_display_server()` is neither `x11` nor `wayland`
+/// (`src/server/connection.rs:1562`-`:1574`), and that function
+/// (`hbb_common/src/platform/linux.rs:135`-`:188`) answers from
+/// **`XDG_SESSION_TYPE`** whenever logind cannot: the seat-less path reads it
+/// directly (`:160`-`:161`), and `get_display_server_of_session` *discards* a
+/// logind `Type=` of `tty`, empty or `unspecified` and reads it instead
+/// (`:179`-`:186`). A host spawned from an ssh session therefore inherits
+/// `XDG_SESSION_TYPE=tty` and refuses every viewer that has just successfully
+/// authenticated — measured, twice, in the module docs' finding 11.
+///
+/// So the missing variable is `XDG_SESSION_TYPE`, and this function declares
+/// it — but **only when it was given a display to name**, and it names that
+/// display in the same breath (`DISPLAY` or `WAYLAND_DISPLAY`). Three things
+/// make that the truthful thing to assert rather than merely the effective one:
+///
+/// - **It answers the question RustDesk is actually asking.** `XDG_SESSION_TYPE`
+///   is the freedesktop variable by which the thing that *constructed* a session
+///   tells that session's processes what kind of session it is, and RustDesk
+///   consults it only in the case where logind has declined to say — i.e.
+///   exactly when the caller is the only one who knows. This provider is that
+///   caller: the display named here is the session's own, carried from
+///   [`DesktopSession::display_handle`] through
+///   [`RustdeskProvider::with_session_display`]. Declaring it is answering, not
+///   overriding: where logind *does* report a graphical seat session, upstream
+///   returns that and this declaration is inert.
+/// - **It is the declaration this tree already makes.** `LinuxSubstrate` exports
+///   `WAYLAND_DISPLAY` together with `XDG_SESSION_TYPE=wayland` to every child
+///   it launches (`linux_substrate.rs:167`-`:201`), and `convenience.rs:655`-
+///   `:662` re-applies the same pair from the persisted handle. A RustDesk host
+///   that is handed the same pair is being told what every other client of that
+///   session is told.
+/// - **`RUSTDESK_FORCED_DISPLAY_SERVER` is not used, deliberately.** It would be
+///   cheaper — one variable, no display needed — and it is the wrong tool: it
+///   short-circuits `get_display_server` before the logind probe
+///   (`linux.rs:136`-`:139`), so it overrides even a box that *does* have a real
+///   graphical seat session, and it asserts a display server rather than a
+///   display. It is an override; `XDG_SESSION_TYPE` is an answer.
+///
+/// # Why nothing is declared without a display
+///
+/// `None` emits `XDG_CONFIG_HOME` and nothing else, leaving the host to report
+/// the truth and the viewer to be refused with the accurate reason. That is not
+/// timidity. Passing the gate with no display behind it does not produce a
+/// remote view — it produces a viewer that is *admitted* and then handed
+/// whatever a capture against a nonexistent display yields, which is a worse
+/// failure and a later one. The refusal at login at least names its cause.
+///
+/// Starting a display is not this provider's job either: the display belongs to
+/// the desktop session (`LinuxSubstrate` starts headless sway;
+/// `linux_substrate.rs:223`-`:322`), and a remote *view* of a session must show
+/// that session, not a second display this provider invented for itself.
+pub(crate) fn rustdesk_env(
+    state_dir: &Path,
+    display: Option<&HostDisplay>,
+) -> Vec<(String, String)> {
+    let mut env = vec![(
         "XDG_CONFIG_HOME".to_string(),
         state_dir.to_string_lossy().into_owned(),
-    )]
+    )];
+    match display {
+        Some(HostDisplay::X11(value)) => {
+            env.push(("DISPLAY".to_string(), value.clone()));
+            env.push(("XDG_SESSION_TYPE".to_string(), "x11".to_string()));
+        }
+        Some(HostDisplay::Wayland(value)) => {
+            env.push(("WAYLAND_DISPLAY".to_string(), value.clone()));
+            env.push(("XDG_SESSION_TYPE".to_string(), "wayland".to_string()));
+        }
+        None => {}
+    }
+    env
 }
 
 /// Build the argument vector that asks RustDesk for its id (pure; testable).
@@ -607,7 +812,17 @@ const GET_ID_TIMEOUT: Duration = Duration::from_secs(5);
 /// deliberately best-effort: the host process is already running and gating its
 /// registration on a probe would trade a working surface for an unknown
 /// address.
-pub(crate) fn rustdesk_dialable_id(executable: &Path, state_dir: &Path) -> Option<String> {
+///
+/// `display` is threaded through only so this probe runs in the *same*
+/// environment as the host whose id it is reading. `--get-id` itself needs no
+/// display — it reads the config root — but a probe that ran in a different
+/// environment from the process it describes would be a second thing to reason
+/// about for no benefit.
+pub(crate) fn rustdesk_dialable_id(
+    executable: &Path,
+    state_dir: &Path,
+    display: Option<&HostDisplay>,
+) -> Option<String> {
     // Collect stdout through a file rather than `output()`, so the wait can be
     // bounded: `wait_with_output` cannot be polled.
     let capture = tempfile::NamedTempFile::new().ok()?;
@@ -618,7 +833,7 @@ pub(crate) fn rustdesk_dialable_id(executable: &Path, state_dir: &Path) -> Optio
         .stdin(Stdio::null())
         .stdout(Stdio::from(sink))
         .stderr(Stdio::null());
-    for (key, value) in rustdesk_env(state_dir) {
+    for (key, value) in rustdesk_env(state_dir, display) {
         cmd.env(key, value);
     }
 
@@ -814,6 +1029,10 @@ pub struct RustdeskProvider {
     child: Option<Child>,
     host_pid: Option<u32>,
     state_dir: Option<PathBuf>,
+    /// The display the owning desktop session runs on, when the caller could
+    /// name one. `None` means no display was seen, and the host is left to
+    /// report the truth — see [`rustdesk_env`].
+    session_display: Option<HostDisplay>,
 }
 
 impl RustdeskProvider {
@@ -832,7 +1051,28 @@ impl RustdeskProvider {
             child: None,
             host_pid: None,
             state_dir: None,
+            session_display: None,
         }
+    }
+
+    /// Point the host at the display the owning desktop session runs on.
+    ///
+    /// `handle` is a [`DesktopSession::display_handle`] verbatim; it is
+    /// classified by [`HostDisplay::from_session_handle`], which answers `None`
+    /// for the sentinels that name no display. A provider that is never given
+    /// one declares no session type, which is the honest default for a caller
+    /// that cannot see a display — see [`rustdesk_env`].
+    ///
+    /// The ambient environment is deliberately **not** consulted as a fallback.
+    /// The `ah` process running `remote-view start` is an operator's shell,
+    /// typically over ssh; its `DISPLAY`/`WAYLAND_DISPLAY` — if it has any at
+    /// all — name the *operator's* desktop, not the session being served, and
+    /// serving the wrong desktop is a worse answer than serving none. This
+    /// mirrors [`WayvncProvider::with_session_env`], except that that provider
+    /// does still fall back to the ambient `WAYLAND_DISPLAY`.
+    pub fn with_session_display(mut self, handle: &str) -> Self {
+        self.session_display = HostDisplay::from_session_handle(handle);
+        self
     }
 
     /// Point the provider at a specific host executable.
@@ -911,7 +1151,7 @@ impl RustdeskProvider {
     /// public key — the last of which this provider never sees; see finding 10.
     pub(crate) fn dialable_id(&self) -> Option<String> {
         let state_dir = self.state_dir.as_ref()?;
-        rustdesk_dialable_id(&self.executable, state_dir)
+        rustdesk_dialable_id(&self.executable, state_dir, self.session_display.as_ref())
     }
 
     /// Wait out the startup settle window, failing if the child exits inside
@@ -990,7 +1230,7 @@ impl RemoteViewOperations for RustdeskProvider {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for (key, value) in rustdesk_env(&state_dir) {
+        for (key, value) in rustdesk_env(&state_dir, self.session_display.as_ref()) {
             cmd.env(key, value);
         }
         detach(&mut cmd);
@@ -1130,24 +1370,146 @@ mod tests {
         );
     }
 
-    /// RustDesk's config layer reads exactly one environment variable that
-    /// matters here. At tag `1.4.6` the name `RENDEZVOUS_SERVER` does not occur
-    /// in the Rust source at all (its sole tree occurrence is
-    /// `.github/workflows/playground.yml:27`), and `RELAY_SERVER` occurs
-    /// nowhere as a variable or identifier — only `OPTION_RELAY_SERVER`
-    /// (`hbb_common/src/config.rs:2665`), which names a *config option*, not an
-    /// env var. So neither may be emitted as if it configured anything.
+    /// With no display to name, the environment is the per-session config root
+    /// and **nothing else** — the host is left to report the truth.
+    ///
+    /// This is the successor to `rustdesk_env_is_only_the_per_session_config_root`,
+    /// and it keeps that test's whole subject: RustDesk's *config* layer reads
+    /// exactly one environment variable, and the two this provider used to emit
+    /// are not read at all. At tag `1.4.6` the name `RENDEZVOUS_SERVER` does not
+    /// occur in the Rust source (its sole tree occurrence is
+    /// `.github/workflows/playground.yml:27`), and `RELAY_SERVER` occurs nowhere
+    /// as a variable or identifier — only `OPTION_RELAY_SERVER`
+    /// (`hbb_common/src/config.rs:2665`), which names a *config option*. So
+    /// neither may be emitted as if it configured anything, and the exact
+    /// equality below is what stops one coming back.
+    ///
+    /// What the predecessor additionally asserted — that a session type is
+    /// *never* declared — is the clause that had to change, and the two tests
+    /// below say what replaced it.
     #[test]
-    fn rustdesk_env_is_only_the_per_session_config_root() {
+    fn without_a_display_rustdesk_env_is_only_the_per_session_config_root() {
         let state = PathBuf::from("/run/ah/ah-rustdesk-s1");
-        let env = rustdesk_env(&state);
         assert_eq!(
-            env,
+            rustdesk_env(&state, None),
             vec![(
                 "XDG_CONFIG_HOME".to_string(),
                 "/run/ah/ah-rustdesk-s1".to_string()
             )]
         );
+    }
+
+    /// Given a display, the host is told **both** halves: where the display is,
+    /// and what kind of session this is.
+    ///
+    /// The second half is what an authenticated viewer's admission turns on.
+    /// `send_logon_response_and_keep_alive` refuses any remote-control login
+    /// whose `get_display_server()` is neither `x11` nor `wayland`
+    /// (`src/server/connection.rs:1562`-`:1574`), and that function answers from
+    /// `XDG_SESSION_TYPE` whenever logind cannot — the seat-less path reads it
+    /// directly (`hbb_common/src/platform/linux.rs:160`-`:161`) and
+    /// `get_display_server_of_session` discards a `Type=` of `tty`/empty/
+    /// `unspecified` and reads it instead (`:179`-`:186`). Measured on a Linux
+    /// guest: without this pair the host inherits `XDG_SESSION_TYPE=tty` from
+    /// the ssh session that spawned it and refuses every viewer *after* the
+    /// password was accepted; with it, the same viewer is admitted.
+    ///
+    /// The exact equality is the point. Declaring a session type without naming
+    /// the display it refers to would be an assertion with nothing behind it,
+    /// and naming a display without the session type leaves the gate shut — the
+    /// pair is the contract, in both orders of the match.
+    #[test]
+    fn a_display_is_declared_together_with_the_session_type_it_implies() {
+        let state = PathBuf::from("/run/ah/ah-rustdesk-s1");
+        assert_eq!(
+            rustdesk_env(&state, Some(&HostDisplay::X11(":98".to_string()))),
+            vec![
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    "/run/ah/ah-rustdesk-s1".to_string()
+                ),
+                ("DISPLAY".to_string(), ":98".to_string()),
+                ("XDG_SESSION_TYPE".to_string(), "x11".to_string()),
+            ]
+        );
+        assert_eq!(
+            rustdesk_env(
+                &state,
+                Some(&HostDisplay::Wayland("/run/ah/s1/wayland-0".to_string()))
+            ),
+            vec![
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    "/run/ah/ah-rustdesk-s1".to_string()
+                ),
+                (
+                    "WAYLAND_DISPLAY".to_string(),
+                    "/run/ah/s1/wayland-0".to_string()
+                ),
+                ("XDG_SESSION_TYPE".to_string(), "wayland".to_string()),
+            ]
+        );
+    }
+
+    /// `RUSTDESK_FORCED_DISPLAY_SERVER` is never emitted, in any arm.
+    ///
+    /// It would pass the same gate more cheaply — it short-circuits
+    /// `get_display_server` ahead of the logind probe
+    /// (`hbb_common/src/platform/linux.rs:136`-`:139`), so it needs no display
+    /// and no `XDG_SESSION_TYPE` — and that is exactly why it is refused: it
+    /// overrides even a box that *does* have a real graphical seat session, and
+    /// it asserts a display *server* rather than the display this provider was
+    /// given. The variable is the shortcut a future reader will find in the
+    /// upstream source and reach for; this test is what stops it.
+    #[test]
+    fn the_display_server_is_never_forced() {
+        let state = PathBuf::from("/run/ah/ah-rustdesk-s1");
+        for display in [
+            None,
+            Some(HostDisplay::X11(":98".to_string())),
+            Some(HostDisplay::Wayland("wayland-1".to_string())),
+        ] {
+            let env = rustdesk_env(&state, display.as_ref());
+            assert!(
+                !env.iter().any(|(key, _)| key == "RUSTDESK_FORCED_DISPLAY_SERVER"),
+                "the display server must be answered, not forced: {env:?}"
+            );
+        }
+    }
+
+    /// A session handle is classified by the *same* rule every other consumer of
+    /// `DesktopSession::display_handle` applies — leading `:` is an X display,
+    /// anything else is a Wayland socket (`convenience.rs:655`-`:662`,
+    /// `convenience.rs:483`-`:500`, `actions.rs:1098`-`:1125`). A second rule
+    /// here would point the remote view at one display while the session's
+    /// screenshots came from another.
+    ///
+    /// Both sentinels that name *no* display must be rejected, because they are
+    /// what a session writes when it has none: `"unknown-display"`
+    /// (`session.rs:1016`-`:1021`) and `"macos-aqua"` (`session.rs:754`). Either
+    /// one classified as a Wayland socket would make this provider declare a
+    /// graphical session that does not exist — the precise failure this whole
+    /// change exists to avoid.
+    #[test]
+    fn a_session_handle_names_a_display_only_when_it_is_one() {
+        assert_eq!(
+            HostDisplay::from_session_handle(":98"),
+            Some(HostDisplay::X11(":98".to_string()))
+        );
+        assert_eq!(
+            HostDisplay::from_session_handle("wayland-0"),
+            Some(HostDisplay::Wayland("wayland-0".to_string()))
+        );
+        assert_eq!(
+            HostDisplay::from_session_handle("  /run/user/1000/ah/wayland-1 \n"),
+            Some(HostDisplay::Wayland(
+                "/run/user/1000/ah/wayland-1".to_string()
+            ))
+        );
+        assert_eq!(HostDisplay::from_session_handle("unknown-display"), None);
+        assert_eq!(HostDisplay::from_session_handle("macos-aqua"), None);
+        assert_eq!(HostDisplay::from_session_handle(""), None);
+        assert_eq!(HostDisplay::from_session_handle("   "), None);
     }
 
     /// `$XDG_CONFIG_HOME/rustdesk` — `directories_next` lowercases the app name
@@ -1557,6 +1919,76 @@ mod tests {
             );
 
             provider.stop().unwrap();
+        }
+
+        /// The session's display reaches the host *process*, or nothing does.
+        ///
+        /// [`rustdesk_env`]'s own tests pin what it renders; this one pins that
+        /// the rendering is actually applied to the spawned child, which is the
+        /// only thing an authenticated viewer's admission depends on. Both
+        /// halves matter and they are asserted together, on two hosts started
+        /// from the same parent environment:
+        ///
+        /// - given a handle, the child carries `DISPLAY` **and**
+        ///   `XDG_SESSION_TYPE=x11`;
+        /// - given none, it carries neither — the provider does not invent a
+        ///   session type, and does not fall back to whatever display the
+        ///   *caller's* shell happens to have.
+        ///
+        /// `RUSTDESK_FORCED_DISPLAY_SERVER` must be absent from both, for the
+        /// reason [`the_display_server_is_never_forced`] gives.
+        #[test]
+        fn the_launched_host_is_told_about_the_sessions_display_or_about_no_display() {
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            let mut declared = RustdeskProvider::new()
+                .with_executable(long_lived(dir.path(), "displayhost"))
+                .with_state_base(dir.path())
+                .with_session_display(":98");
+            declared.start(&cfg("session-display", None)).unwrap();
+            let env = marker_of(dir.path(), "displayhost", "env");
+            declared.stop().unwrap();
+
+            assert!(
+                env.lines().any(|line| line == "DISPLAY=:98"),
+                "host env missing the session's display:\n{env}"
+            );
+            assert!(
+                env.lines().any(|line| line == "XDG_SESSION_TYPE=x11"),
+                "host env missing the session type the display implies:\n{env}"
+            );
+            assert!(
+                !env.contains("RUSTDESK_FORCED_DISPLAY_SERVER"),
+                "the display server must be answered, not forced:\n{env}"
+            );
+
+            let mut silent = RustdeskProvider::new()
+                .with_executable(long_lived(dir.path(), "blindhost"))
+                .with_state_base(dir.path())
+                .with_session_display("unknown-display");
+            silent.start(&cfg("session-blind", None)).unwrap();
+            let env = marker_of(dir.path(), "blindhost", "env");
+            silent.stop().unwrap();
+
+            // Asserted as *inheritance*, not as absence, because absence is not
+            // this provider's to guarantee: the child inherits the test
+            // process's environment, and on a Linux developer box that already
+            // carries `XDG_SESSION_TYPE=tty`. What must hold is that the
+            // provider added nothing — so whatever the child sees is exactly
+            // what this process sees, including seeing nothing.
+            let inherited = std::env::var("XDG_SESSION_TYPE").ok();
+            let child = env
+                .lines()
+                .find_map(|line| line.strip_prefix("XDG_SESSION_TYPE="))
+                .map(str::to_string);
+            assert_eq!(
+                child, inherited,
+                "a session with no display must have XDG_SESSION_TYPE passed through untouched:\n{env}"
+            );
+            assert!(
+                !env.contains("RUSTDESK_FORCED_DISPLAY_SERVER"),
+                "the display server must be answered, not forced:\n{env}"
+            );
         }
 
         /// `pids()` is the hook the surface registry persists so a *different*

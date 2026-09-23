@@ -348,7 +348,7 @@ pub(crate) fn start_surface(
         None => {}
     }
 
-    let mut provider = build_provider(config.provider.clone());
+    let mut provider = build_provider(config.provider.clone(), session_id);
     let status: RemoteViewStatus = provider
         .start(config)
         .map_err(|error| anyhow::anyhow!("failed to start the remote-view host: {error}"))?;
@@ -592,9 +592,37 @@ impl SessionProvider for super::rustdesk_provider::RustdeskProvider {
 
 impl SessionProvider for super::wayvnc_provider::WayvncProvider {}
 
-fn build_provider(provider: RemoteViewProvider) -> Box<dyn SessionProvider> {
+/// The display the named session runs on, as its own metadata records it, or
+/// `None` when there is no metadata, no display in it, or it cannot be read.
+///
+/// The session's *persisted* handle is the only honest source here. The `ah`
+/// process serving this verb is an operator's shell — usually over ssh — and
+/// its own `DISPLAY`/`WAYLAND_DISPLAY` name the operator's desktop, not the
+/// session's: the session's compositor lives in the detached
+/// `internal-session-host` process (`session.rs:696`), which writes the handle
+/// to metadata (`session.rs:809`) precisely so other processes can find it.
+/// That is how every other cross-process consumer of this session's display
+/// already works (`convenience.rs:651`, `actions.rs:1098`, `capture.rs:250`).
+///
+/// A missing or unreadable metadata file is *not* an error. This value only
+/// makes a remote view work better when it is known; a surface that could be
+/// started before must not stop starting because a metadata file went missing.
+fn session_display_handle(session_id: &str) -> Option<String> {
+    super::session::load_metadata(session_id)
+        .ok()
+        .flatten()
+        .map(|session| session.display_handle)
+}
+
+fn build_provider(provider: RemoteViewProvider, session_id: &str) -> Box<dyn SessionProvider> {
     match provider {
-        RemoteViewProvider::Rustdesk => Box::new(super::rustdesk_provider::RustdeskProvider::new()),
+        RemoteViewProvider::Rustdesk => {
+            let mut rustdesk = super::rustdesk_provider::RustdeskProvider::new();
+            if let Some(handle) = session_display_handle(session_id) {
+                rustdesk = rustdesk.with_session_display(&handle);
+            }
+            Box::new(rustdesk)
+        }
         RemoteViewProvider::Wayvnc => Box::new(super::wayvnc_provider::WayvncProvider::new()),
     }
 }

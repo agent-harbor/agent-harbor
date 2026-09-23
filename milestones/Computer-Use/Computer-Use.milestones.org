@@ -1835,12 +1835,13 @@
       falling back to =x11= when it is not; the seat-less path does the same
       (lines 160-161). So the literal string =tty= can only have come **out of
       =XDG_SESSION_TYPE===, which the host inherited from the ssh session that
-      started it, because =rustdesk_env= sets only =XDG_CONFIG_HOME= and passes
-      everything else through. The gate is a property of *the environment the
-      provider hands the host*, not a ceiling of the substrate. It means
-      =remote-view start= can report a live surface with a =dialableId= on a box
-      where, as configured today, no viewer gets past login. See Outstanding
-      Tasks.
+      started it, because =rustdesk_env= then set only =XDG_CONFIG_HOME= and
+      passed everything else through. The gate is a property of *the environment
+      the provider hands the host*, not a ceiling of the substrate. *That
+      prediction was tested on 2026-09-23 and held* — see the Outstanding Task,
+      which is now closed: =rustdesk_env= declares the session's display and its
+      session type when it has one, the refusal disappears, and behind an X
+      display a real frame reaches the viewer.
     - *Attempted and still unanswered: the relay path.* Forcing it
       (=ALWAYS_USE_RELAY=Y= on hbbs, plus host and viewer reaching hbbs from
       different source addresses so its same-IP =Handle intranet= shortcut does
@@ -1852,8 +1853,11 @@
       options it failed byte-identically, which matches =hbbr='s own default —
       hbbr.rs lines 40-42 fall back to an *empty* =KEY= and relay_server.rs line
       430 only checks a non-empty one. Everything above was therefore measured
-      over the direct/intranet path. Screen capture remains unexercised, for the
-      display-server reason above.
+      over the direct/intranet path. *Screen capture was exercised on
+      2026-09-23*, once the display-server gate above was answered: a live frame
+      of the host's X display reached the viewer. Wayland capture reached the
+      screencast portal and stopped there, for an image reason recorded in the
+      Outstanding Task.
 
 *** Key Source Files
     - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — screenshot and recording
@@ -1870,7 +1874,85 @@
     - [ ] Rewrite =tests/computer-use/e2e_linux_remote_view_start_stop_preserves_session_identity.sh= against the session-scoped verbs and run it on a Linux host. The file still drives the deleted global =ah desktop remote-view-start= / =-stop= / =-status=, so it cannot pass on any tree and has not since 2026-07-16; its verification entry is =pending=, which is why nothing reported it. *This no longer carries any RustDesk unknown with it.* The argv/env spelling was settled from upstream source at tag =1.4.6= on 2026-09-21; the three things then recorded as needing a live host — the id a viewer dials, whether the seeded config takes effect, and the single-host-per-machine limit — were all measured on 2026-09-21 against a real =rustdesk --server= built from this tree's own nixpkgs pin, and two of them contradicted what had been reasoned from source (see Implementation Details). What is left here is this shell test's own subject: that starting and stopping a session's surface leaves the session's PID, Wayland socket, AT-SPI bus and =sessionId= untouched. Until this and =e2e_linux_screenshot_recording_pipeline= are measured, this milestone's =:status:= stays =partially_completed= — every deliverable box is now =[X]=, but a milestone whose verification entries are both =pending= has not been verified, and one of them named a surface that no longer existed.
     - [X] Measure whether a real hbbs accepts a *non-numeric* RustDesk id. *Done 2026-09-22 against real =hbbs= + =hbbr= 1.1.14 from this tree's own pin, and the answer is yes.* hbbs stored =ah-desktop-probe-1= verbatim (=update_pk ah-desktop-probe-1 …=, one =peer= row =ah-desktop-probe-1|32|…=) and routed a viewer that dialled that exact string to the host (=TCP Hole Punched ah-desktop-probe-1 = 127.0.0.1:44391=, host: =#1569 Connection opened=), with the default MAC-derived numeric id as a control behaving identically. *This removes the stated reason for reading the id rather than seeding one, but not the decision:* a per-session id is now known to be routable, and the remaining objection is the one that was always the real one — upstream allows a single live host per box (measured finding 6, enforced by =start_surface=), so a per-session id buys nothing until that ceiling is lifted. The provider is unchanged and =dialable_id='s doc now says so in those terms. Full topology, versions, store paths and logs in Implementation Details.
     - [X] Measure whether a viewer can authenticate end to end with the seeded permanent password and no human approval. *Done 2026-09-22, and the answer is yes.* With =verification-method = "use-permanent-password"= and the seeded =password=, a real viewer got past login with nothing clicked anywhere — proved differentially rather than by reachability: the same host answered =Wrong password= with the wrong password and the display-server refusal with the right one, which is exactly the two mutually exclusive arms of =if !self.validate_password()= (connection.rs lines 2338-2358) — the reachability form of this argument does *not* hold, because the refusal is also sent from the human-Accept path (line 563), so the unattendedness is an observation about the run, not a property of the code — against three controls that each produce a *different* dialog (wrong password → =Wrong password=; no-token host + no password → =Password required=; no-token host + the would-be password → =Wrong password=). *One source-derived claim was contradicted and the code comments now say so:* a token-less host is not left click-gated, it is OTP-gated, because the default =UseBothPasswords= keeps =has_valid_password()= true via a one-time password. The conclusion (nothing connects unattended without the token) is unchanged.
-    - [ ] *Decide what =remote-view start= should do on a substrate with no graphical seat session, because today it reports a surface that cannot serve one.* Measured 2026-09-22: on a Linux box whose logind seat0 session type is =tty= — exactly the headless substrate this provider's own module docs describe — every *authenticated* remote-control login is refused by the host with =Unsupported display server type "tty", x11 or wayland expected= (connection.rs lines 1562-1574). =DISPLAY= is not consulted; pointing the host at a private =Xvfb= changes nothing. So =ah desktop session remote-view start= can return =Connected= with a =dialableId= for a surface from which, as configured today, no viewer gets past login. *Read the source before choosing an option, because the obvious reading of the measurement is wrong:* =get_display_server= (hbb_common/src/platform/linux.rs lines 135-188) discards a logind =Type== of =tty= and answers from =XDG_SESSION_TYPE= (lines 179-186), and short-circuits entirely on =RUSTDESK_FORCED_DISPLAY_SERVER= (line 137) — so the =tty= that was measured came out of the environment =rustdesk_env= passes through from the caller, not out of logind. The options are therefore: (a) have =rustdesk_env= declare a display server, which is the cheapest and is the one the measurement did *not* try — it would need a real X or Wayland server behind it and a decision about whether the provider owns starting one, and it changes =rustdesk_env_is_only_the_per_session_config_root=; (b) probe the display server before registering the surface and fail the start with that reason; (c) report it as a degraded state on the entry; (d) declare it out of scope until the Linux desktop-session work supplies a real seat session. Nothing was implemented here, because the measurement's job was to answer the two questions above and a new gate on — or a new variable in — =start= deserves its own change. Note that whether capture yields a frame once the gate passes is itself unmeasured.
+    - [X] *Decide what =remote-view start= should do on a substrate with no graphical seat session, because today it reports a surface that cannot serve one.* *Done 2026-09-23: option (a) — =rustdesk_env= declares a display server, conditionally, and the prediction it rested on was tested rather than assumed.* The refusal measured on 2026-09-22 (=Unsupported display server type "tty", x11 or wayland expected=, connection.rs lines 1562-1574) came out of =XDG_SESSION_TYPE=, which the provider passed through from the ssh shell that spawned the host; =get_display_server= reads that variable whenever logind declines to answer (hbb_common/src/platform/linux.rs lines 160-161 and 179-186).
+
+      *What the provider now declares.* =rustdesk_env(state_dir, display)= emits
+      =XDG_CONFIG_HOME= as before, plus — *only when it was handed a display* —
+      that display (=DISPLAY= or =WAYLAND_DISPLAY=) together with the matching
+      =XDG_SESSION_TYPE= (=x11= / =wayland=). With no display it emits nothing
+      further and the host reports the truth. The display is the session's own:
+      =RustdeskProvider::with_session_display= takes a =DesktopSession::display_handle=
+      verbatim and classifies it with the rule every other consumer of that field
+      already uses (leading =:= is X, anything else is a Wayland socket;
+      convenience.rs lines 655-662, actions.rs lines 1098-1125), rejecting the two
+      sentinels that name no display (=unknown-display=, =macos-aqua=).
+      =start_surface= reads it from the session's persisted metadata rather than
+      from the ambient environment, because the =ah= process serving the verb is
+      an operator's shell whose display — if any — is the *operator's* desktop.
+
+      *Why that is truthful and not merely effective.* =XDG_SESSION_TYPE= is how
+      the thing that constructed a session tells that session's processes what it
+      is, and RustDesk consults it only where logind has declined to say — so
+      declaring it is answering, not overriding: where logind does report a
+      graphical seat session, upstream returns that and this declaration is inert.
+      It is also the declaration this tree already makes everywhere else:
+      =LinuxSubstrate= exports =WAYLAND_DISPLAY= + =XDG_SESSION_TYPE=wayland= to
+      every child it launches (linux_substrate.rs lines 167-201).
+      =RUSTDESK_FORCED_DISPLAY_SERVER= was rejected deliberately and a test pins
+      its absence: it short-circuits =get_display_server= ahead of the logind
+      probe (linux.rs lines 136-139), so it would override even a box that *does*
+      have a real graphical seat session, and it asserts a display server rather
+      than a display. Starting a display is not the provider's job either — the
+      display belongs to the desktop session, and a remote *view* of a session
+      must show that session.
+
+      *Measured on 2026-09-23*, one throwaway Ubuntu 24.04 aarch64 =tart= guest,
+      hbbs+hbbr 1.1.14 and host =/nix/store/f54i7qhz7p2bk4q70w5hdhb2415nlvg3-rustdesk-1.4.6=
+      from the same pin as the earlier findings, upstream's official Flutter
+      =rustdesk-1.4.6-aarch64.deb= as the viewer, the host spawned from an ssh
+      shell whose own =XDG_SESSION_TYPE= was =tty=. Three runs differing *only* in
+      what =rustdesk_env= emitted:
+      - no declaration, with a live =Xvfb= at =:98= on the same box (=xdpyinfo=:
+        =X.Org version: 21.1.11=): viewer dialog =Login error — Unsupported
+        display server type "tty", x11 or wayland expected=. The display existed;
+        the host was never told, so the refusal survives the display's presence.
+      - =DISPLAY=:98= + =XDG_SESSION_TYPE=x11=: no dialog, and **a real frame** —
+        the viewer window showed the host's =:98= screen with an =xterm= printing
+        timestamps, advancing between the 35 s and 60 s captures, matching an
+        =import -display :98= taken on the host at that instant
+        (=EventToUI_Texture display:0= in the viewer log). *This also answers the
+        question finding 11 left open: capture against an Xvfb yields a frame.*
+      - =WAYLAND_DISPLAY=<socket>= + =XDG_SESSION_TYPE=wayland= against a real
+        headless =sway= (=WLR_BACKENDS=headless=, =WLR_RENDERER=pixman=): the
+        =tty= refusal is gone and the viewer fails at the *next* step instead,
+        =Login error — No such interface "org.freedesktop.portal.ScreenCast" on
+        object at path /org/freedesktop/portal/desktop=. Reported as the real
+        result rather than as success: it is not the declaration being wrong — a
+        compositor really was at that socket — but the image lacking a working
+        screencast portal (=xdg-desktop-portal-wlr= logged =pipewire: couldn't
+        connect to context=, =xdpw: failed to initialize screencast=). **Wayland
+        capture needs pipewire + xdg-desktop-portal-wlr running in the session,
+        which is the image's job; the X11 arm needs only the X server.**
+      One deliberate deviation: hbbs ran with an *empty* =KEY=, disabling the
+      licence check at the source (rendezvous_server.rs line 682 guards it with
+      =if !key.is_empty()=). Finding 10's method — seeding hbbs's public key into
+      the viewer's config — is unusable when viewer and host share a box:
+      =rustdesk --connect= talks to whatever owns =/tmp/RustDesk/ipc=, which is
+      the host under test, and pulls its options back over the socket, replacing
+      the viewer's seeded =key= (observed: =Connection error — Key mismatch=).
+      The licence key is refused by hbbs before the host sees anything, so it is
+      orthogonal to this gate, and finding 10 already settled it.
+
+      =rustdesk_env_is_only_the_per_session_config_root= is replaced, not deleted,
+      by =without_a_display_rustdesk_env_is_only_the_per_session_config_root=,
+      which keeps its whole subject (exact equality; =RENDEZVOUS_SERVER= and
+      =RELAY_SERVER= stay unemitted) and drops only the clause that had to change.
+      Four tests now pin the new contract: the display and its session type are
+      emitted as a pair in both arms, the display server is never *forced*, a
+      session handle names a display only when it is one, and — against a fake
+      host that dumps its own environment — the rendered pair actually reaches
+      the spawned child, while a session with no display has its
+      =XDG_SESSION_TYPE= passed through untouched rather than invented.
     - [ ] *Surface the hbbs public key, or decide deliberately not to.* Measured 2026-09-22: a stock =hbbs= (no =-k=) enforces a licence key equal to its generated =id_ed25519= public half, and refuses a viewer's punch-hole with =LICENSE_MISMATCH= without it — so a viewer needs *four* things and the surface publishes three (endpoint, =dialableId=, permanent password). The host needs no key, which is why =rustdesk_server_config= writes none and a test now pins that absence. Carrying the key would mean a new field in =RemoteViewConfig=, i.e. widening =crates/ah-domain-types/=, for a value the host never reads — so it was left alone and written down instead. Revisit if AH ever hands a viewer its config rather than expecting the hbbs operator to supply the key.
     - [ ] *=pkgs.rustdesk= cannot act as a viewer on =aarch64-linux=.* Measured 2026-09-22: the packaged sciter UI segfaults inside =libsciter-gtk.so= while loading =remote.html= (=index.html= renders fine), before any =LoginRequest=; and upstream's headless =cli= feature no longer compiles (=src/cli.rs= has bit-rotted against the current =Interface= trait). The live measurement used upstream's official aarch64 Flutter =.deb= as the viewer instead. This does not affect the *host* role, which is all this provider plays, but any future test that needs a viewer on arm64 Linux has to solve it.
     - [X] Give =RustdeskProvider= a real implementation before wiring it to a public verb. *Done 2026-09-21, and this ordering was honoured:* the provider was made real *first*, so the verb has never routed to a stub. It now spawns the host detached, captures the real child PID, fails the start when the child exits inside its settle window, reports the live PIDs through =RemoteViewOperations::pids=, and terminates *and reaps* on stop. The surface layer refuses to register an entry for a provider that reports no host process, so "start succeeded" can no longer mean "nothing is running". The launch/track/stop/reap logic is unit-tested against an injected fake host binary because RustDesk cannot be installed on Darwin at all. *The argv/env spelling, recorded here on 2026-09-21 as needing a Linux measurement, needed none and was wrong in every clause; it was corrected on 2026-09-21 by reading upstream RustDesk at tag =1.4.6= --- the version this tree's =flake.lock= pins, via the root =nixpkgs= that follows =nixos-modules/nixpkgs-unstable= at rev =549bd84d6279f9852cae6225e372cc67fb91a4c1= --- and its =hbb_common= submodule at =48c37de3e6c4e399af6f51ca20e8e3e1fd037976=.* *Then measured against a live host on 2026-09-21*, which confirmed the argv/env/config spelling and contradicted two of the notes written beside it: =--get-id= needs no running host, and a second host does not merely fail — it closes the first, so both die. The provider now learns and publishes the id a viewer dials (=dialableId= on the surface entry and in both public payloads), and =start_surface= refuses a second concurrent RustDesk host. See this milestone's Implementation Details for the guest, the binary, and the verbatim findings.
