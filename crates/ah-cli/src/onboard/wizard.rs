@@ -15,6 +15,10 @@ use super::detection::{
     BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
     detect_browser_profiles, migrate_browser_cookies,
 };
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::login::device_flow as ah_cli_device_flow;
 use ah_core::onboard::connection::PlatformConnectionStatus;
 use ah_core::resident::{ModeUnavailable, ResidentMode, ResidentModes};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
@@ -23,6 +27,25 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::io;
 use tracing::{debug, info};
+
+/// Everything a wizard run needs, resolved before it takes over the terminal.
+///
+/// Grouped rather than passed as eight positional arguments: the detection
+/// results and the two fleet answers all have to be gathered up front anyway
+/// (the probes touch the filesystem and may talk to a daemon), and a call site
+/// with eight positions is one where two `Vec`s of the same shape can be
+/// swapped without the compiler noticing.
+pub struct WizardInputs {
+    pub multiplexers: Vec<DetectedMultiplexer>,
+    pub agents: Vec<DetectedAgent>,
+    pub browser_profiles: Vec<DetectedBrowserProfile>,
+    /// Whether this machine is signed in, and to what.
+    pub connection: PlatformConnectionStatus,
+    /// The resident modes and their availability.
+    pub modes: ResidentModes,
+    /// Where the session the connect step writes lives.
+    pub credentials_dir: PathBuf,
+}
 
 /// What a completed wizard run decided.
 ///
@@ -35,6 +58,11 @@ pub struct WizardOutcome {
     pub selections: OnboardSelections,
     /// The user's answer for each of [`ONBOARDING_MODES`], in that order.
     pub mode_answers: [Option<bool>; 2],
+    /// The server the user signed in to during this run, if they did.
+    ///
+    /// `None` when they were already signed in or chose to skip — in both
+    /// cases this run has no new server to record.
+    pub signed_in_to: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -50,6 +78,11 @@ enum WizardPhase {
     Agents,
     /// Step 3: Migrate browser credentials (optional).
     BrowserMigration,
+    /// Connect this computer to Agent Harbor (Fleet-Connect M5).
+    ///
+    /// Skipped when a platform session already exists: there is nothing to ask
+    /// someone who is already signed in.
+    Connect,
     /// How Agent Harbor should run on this computer (Fleet-Connect M5).
     ///
     /// Skipped only when BOTH of its checkboxes would be unavailable; one
@@ -77,10 +110,17 @@ impl StepPlan {
     ///
     /// `Complete` is not a step: it is what follows the last one, and counting
     /// it would make every wizard claim one more step than it asks about.
-    fn compute(has_browser_profiles: bool, modes: &ResidentModes) -> Self {
+    fn compute(
+        has_browser_profiles: bool,
+        connection: &PlatformConnectionStatus,
+        modes: &ResidentModes,
+    ) -> Self {
         let mut steps = vec![WizardPhase::Multiplexer, WizardPhase::Agents];
         if has_browser_profiles {
             steps.push(WizardPhase::BrowserMigration);
+        }
+        if !connection.signed_in {
+            steps.push(WizardPhase::Connect);
         }
         if modes.onboarding_step_has_a_question() {
             steps.push(WizardPhase::RunModes);
@@ -134,6 +174,16 @@ pub struct WizardState {
 
     // Fleet-Connect M5: the two remaining questions.
     plan: StepPlan,
+    /// Which of [`CONNECT_CHOICES`] the cursor is on.
+    connect_cursor: usize,
+    /// Progress of an in-flight sign-in, shared with the task running it.
+    connect: Arc<Mutex<ConnectProgress>>,
+    /// `Some` while the user is typing a different server address.
+    server_input: Option<String>,
+    /// Set when the user chose to skip signing in, so a re-run does not nag.
+    sign_in_skipped: bool,
+    /// Where the session this step writes lives.
+    credentials_dir: PathBuf,
     connection: PlatformConnectionStatus,
     modes: ResidentModes,
     /// Which run-modes checkbox the cursor is on.
@@ -169,15 +219,15 @@ impl WizardState {
     ///
     /// `default_mux` and `default_agents` come from a previous `ah onboard` run
     /// and are used to pre-select values when re-running.
-    pub fn new(
-        multiplexers: Vec<DetectedMultiplexer>,
-        agents: Vec<DetectedAgent>,
-        browser_profiles: Vec<DetectedBrowserProfile>,
-        default_mux: Option<&str>,
-        default_agents: &[String],
-        connection: PlatformConnectionStatus,
-        modes: ResidentModes,
-    ) -> Self {
+    pub fn new(inputs: WizardInputs, default_mux: Option<&str>, default_agents: &[String]) -> Self {
+        let WizardInputs {
+            multiplexers,
+            agents,
+            browser_profiles,
+            connection,
+            modes,
+            credentials_dir,
+        } = inputs;
         // Pre-select the default multiplexer if it exists and is available.
         let mux_selected =
             default_mux.and_then(|dm| multiplexers.iter().position(|m| m.id == dm && m.available));
@@ -194,7 +244,7 @@ impl WizardState {
 
         let browser_selected = vec![false; browser_profiles.len()];
 
-        let plan = StepPlan::compute(!browser_profiles.is_empty(), &modes);
+        let plan = StepPlan::compute(!browser_profiles.is_empty(), &connection, &modes);
 
         // Both checkboxes are on by default (User-Onboarding.md): the
         // recommended answer is preselected, and an unavailable mode is never
@@ -210,6 +260,11 @@ impl WizardState {
         Self {
             phase: WizardPhase::Multiplexer,
             plan,
+            connect_cursor: 0,
+            connect: Arc::new(Mutex::new(ConnectProgress::Idle)),
+            server_input: None,
+            sign_in_skipped: false,
+            credentials_dir,
             connection,
             modes,
             modes_cursor,
@@ -256,19 +311,19 @@ pub fn run_wizard(
     default_agents: &[String],
     connection: PlatformConnectionStatus,
     modes: ResidentModes,
+    credentials_dir: PathBuf,
 ) -> io::Result<Option<WizardOutcome>> {
-    info!("Starting onboarding wizard");
-
-    let browser_profiles = detect_browser_profiles();
-    let mut state = WizardState::new(
+    let inputs = WizardInputs {
         multiplexers,
         agents,
-        browser_profiles,
-        default_mux,
-        default_agents,
+        browser_profiles: detect_browser_profiles(),
         connection,
         modes,
-    );
+        credentials_dir,
+    };
+    info!("Starting onboarding wizard");
+
+    let mut state = WizardState::new(inputs, default_mux, default_agents);
 
     // Enter raw mode and set up the terminal.
     enable_raw_mode()?;
@@ -327,19 +382,36 @@ fn run_event_loop(
                     asked.then_some(state.modes_checked[0]),
                     asked.then_some(state.modes_checked[1]),
                 ];
+                // Only a sign-in that happened during THIS run names a server
+                // to record; a skip and an already-signed-in machine both name
+                // nothing.
+                let signed_in_to = (state.connection.signed_in
+                    && !state.sign_in_skipped
+                    && state.plan.number_of(WizardPhase::Connect).is_some())
+                .then(|| state.connection.server.clone());
+
                 return Ok(Some(WizardOutcome {
                     selections: OnboardSelections {
                         multiplexer: mux_id,
                         agents: agent_ids,
                     },
                     mode_answers,
+                    signed_in_to,
                 }));
             }
             continue;
         }
 
-        if let Event::Key(key) = event::read()? {
-            handle_key(state, key);
+        // Poll rather than block: a sign-in in flight has to keep its code on
+        // screen and notice when the server answers. A blocking read would
+        // freeze the last frame until the user pressed something.
+        if event::poll(std::time::Duration::from_millis(120))? {
+            if let Event::Key(key) = event::read()? {
+                handle_key(state, key);
+            }
+        }
+        if state.phase == WizardPhase::Connect {
+            settle_connect(state);
         }
     }
 }
@@ -362,6 +434,7 @@ fn handle_key(state: &mut WizardState, key: KeyEvent) {
         WizardPhase::Multiplexer => handle_mux_key(state, key),
         WizardPhase::Agents => handle_agent_key(state, key),
         WizardPhase::BrowserMigration => handle_browser_key(state, key),
+        WizardPhase::Connect => handle_connect_key(state, key),
         WizardPhase::RunModes => handle_run_modes_key(state, key),
         WizardPhase::Complete => {} // handled in event loop
     }
@@ -561,6 +634,7 @@ fn step_title(state: &WizardState) -> String {
         WizardPhase::Multiplexer => label(WizardPhase::Multiplexer, "required"),
         WizardPhase::Agents => label(WizardPhase::Agents, "required"),
         WizardPhase::BrowserMigration => label(WizardPhase::BrowserMigration, "optional"),
+        WizardPhase::Connect => label(WizardPhase::Connect, "optional"),
         WizardPhase::RunModes => label(WizardPhase::RunModes, "optional"),
         WizardPhase::Complete => " Onboarding — Complete ".to_string(),
     }
@@ -606,6 +680,7 @@ fn render(frame: &mut Frame<'_>, state: &WizardState) {
         WizardPhase::Multiplexer => render_mux_step(frame, chunks[1], state),
         WizardPhase::Agents => render_agent_step(frame, chunks[1], state),
         WizardPhase::BrowserMigration => render_browser_step(frame, chunks[1], state),
+        WizardPhase::Connect => render_connect_step(frame, chunks[1], state),
         WizardPhase::RunModes => render_run_modes_step(frame, chunks[1], state),
         WizardPhase::Complete => render_complete(frame, chunks[1], state),
     }
@@ -916,6 +991,308 @@ fn render_agent_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
         ])
     };
     frame.render_widget(Paragraph::new(help), chunks[4]);
+}
+
+// ---- Step: connect this computer to Agent Harbor ---------------------------
+//
+// Fleet-Connect M5. Sign in, use a different server, or skip — and skipping is
+// a first-class answer that leaves a fully working local install.
+
+/// How far an in-flight sign-in has got.
+///
+/// Shared with the task driving the flow, because the device grant has to
+/// display a code and then wait: the wizard owns the screen, so the flow
+/// reports progress here instead of printing over it.
+#[derive(Debug, Clone)]
+enum ConnectProgress {
+    /// Nothing started yet.
+    Idle,
+    /// The grant has been requested but the server has not answered.
+    Starting,
+    /// The human has to visit a URL and type a code.
+    AwaitingApproval {
+        verification_uri: String,
+        /// The pre-filled link, when the server offered one.
+        verification_uri_complete: Option<String>,
+        user_code: String,
+    },
+    /// Signed in; `account` is whatever the token could be read for.
+    Succeeded { account: Option<String> },
+    /// The flow failed. Not fatal: the step can be retried or skipped.
+    Failed(String),
+}
+
+/// The choices on the connect step, in the order they are shown.
+const CONNECT_CHOICES: [&str; 3] = ["Sign in", "Use a different server", "Skip for now"];
+
+/// Reports the device-grant prompt into the wizard's shared progress.
+struct WizardReporter {
+    progress: Arc<Mutex<ConnectProgress>>,
+}
+
+impl ah_cli_device_flow::DeviceFlowReporter for WizardReporter {
+    fn prompt(&self, resp: &ah_cli_device_flow::DeviceCodeResponse) {
+        if let Ok(mut progress) = self.progress.lock() {
+            *progress = ConnectProgress::AwaitingApproval {
+                verification_uri: resp.verification_uri.clone(),
+                verification_uri_complete: resp.verification_uri_complete.clone(),
+                user_code: resp.user_code.clone(),
+            };
+        }
+    }
+}
+
+/// Start a sign-in against `server` on the runtime, reporting into `progress`.
+///
+/// Spawned rather than awaited because the wizard's loop is synchronous: it
+/// keeps drawing (and keeps the code on screen) while the grant is pending.
+fn spawn_sign_in(progress: Arc<Mutex<ConnectProgress>>, server: String, credentials_dir: PathBuf) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if let Ok(mut slot) = progress.lock() {
+            *slot = ConnectProgress::Failed("no async runtime available".to_owned());
+        }
+        return;
+    };
+
+    if let Ok(mut slot) = progress.lock() {
+        *slot = ConnectProgress::Starting;
+    }
+
+    let shared = Arc::clone(&progress);
+    handle.spawn(async move {
+        let reporter = WizardReporter {
+            progress: Arc::clone(&shared),
+        };
+        let device_name = ah_device_id::resolve_device_name(None);
+        // The browser flow is not offered from inside the wizard: it owns the
+        // terminal, and a PKCE redirect would land behind the alternate screen
+        // with nothing telling the user where it went. The device grant shows
+        // the user exactly what to do, on screen, which is what this step needs.
+        let outcome =
+            crate::login::sign_in(&server, device_name, &credentials_dir, false, &reporter).await;
+        if let Ok(mut slot) = shared.lock() {
+            *slot = match outcome {
+                Ok(_) => {
+                    let account = crate::login::session::SessionStore::load(
+                        &crate::login::session::SessionStore::path_in(&credentials_dir),
+                    )
+                    .ok()
+                    .and_then(|store| store.get(&server).map(|e| e.access_token.clone()))
+                    .as_deref()
+                    .and_then(crate::onboard::backend::account_from_access_token);
+                    ConnectProgress::Succeeded { account }
+                }
+                Err(error) => ConnectProgress::Failed(format!("{error:#}")),
+            };
+        }
+    });
+}
+
+/// Handle keys on the connect step.
+fn handle_connect_key(state: &mut WizardState, key: KeyEvent) {
+    state.error_message = None;
+
+    // Editing a server address swallows the keys it needs, including Esc,
+    // which cancels the edit rather than the whole wizard.
+    if let Some(buffer) = state.server_input.as_mut() {
+        match key.code {
+            KeyCode::Char(c) => buffer.push(c),
+            KeyCode::Backspace => {
+                buffer.pop();
+            }
+            KeyCode::Enter => {
+                let server = buffer.trim().to_owned();
+                if server.is_empty() {
+                    state.error_message = Some("Enter a server address, or press Esc".to_owned());
+                    return;
+                }
+                state.server_input = None;
+                state.connection.server = server.clone();
+                spawn_sign_in(
+                    Arc::clone(&state.connect),
+                    server,
+                    state.credentials_dir.clone(),
+                );
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // A sign-in in flight owns the step until it resolves; the only way out is
+    // the global cancel, which the dispatcher handles before this runs.
+    let in_flight = matches!(
+        &*state.connect.lock().expect("connect progress"),
+        ConnectProgress::Starting | ConnectProgress::AwaitingApproval { .. }
+    );
+    if in_flight {
+        return;
+    }
+
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.connect_cursor = if state.connect_cursor == 0 {
+                CONNECT_CHOICES.len() - 1
+            } else {
+                state.connect_cursor - 1
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.connect_cursor = (state.connect_cursor + 1) % CONNECT_CHOICES.len();
+        }
+        KeyCode::Enter => match state.connect_cursor {
+            0 => spawn_sign_in(
+                Arc::clone(&state.connect),
+                state.connection.server.clone(),
+                state.credentials_dir.clone(),
+            ),
+            1 => state.server_input = Some(state.connection.server.clone()),
+            _ => {
+                // Skipping is recorded, not penalized: a re-run should not nag,
+                // and every local feature keeps working.
+                state.sign_in_skipped = true;
+                state.advance();
+            }
+        },
+        KeyCode::Backspace => state.go_back(),
+        _ => {}
+    }
+}
+
+/// Fold a finished sign-in into the wizard's own state.
+///
+/// Called from the event loop rather than the spawned task so that all state
+/// mutation stays on one thread; the task only ever writes its progress.
+fn settle_connect(state: &mut WizardState) {
+    let finished = {
+        let progress = state.connect.lock().expect("connect progress");
+        match &*progress {
+            ConnectProgress::Succeeded { account } => Some(account.clone()),
+            _ => None,
+        }
+    };
+    if let Some(account) = finished {
+        state.connection.signed_in = true;
+        state.connection.account = account;
+        state.advance();
+    }
+}
+
+/// Render the connect step.
+fn render_connect_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Connect this computer to Agent Harbor",
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    if let Some(buffer) = &state.server_input {
+        lines.push(Line::from(Span::styled(
+            "Server address:",
+            Style::default().fg(Color::White),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("  {buffer}_"),
+            Style::default().fg(Color::Cyan),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Enter to sign in there   Esc to go back",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+
+    let progress = state.connect.lock().expect("connect progress").clone();
+    match progress {
+        ConnectProgress::AwaitingApproval {
+            verification_uri,
+            verification_uri_complete,
+            user_code,
+        } => {
+            lines.push(Line::from(Span::styled(
+                "Open this address on any device:",
+                Style::default().fg(Color::White),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  {verification_uri}"),
+                Style::default().fg(Color::Cyan),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "and enter this code:",
+                Style::default().fg(Color::White),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  {user_code}"),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            if let Some(complete) = verification_uri_complete {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("  (or open the pre-filled link: {complete})"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Waiting for approval...",
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        ConnectProgress::Starting => {
+            lines.push(Line::from(Span::styled(
+                "Contacting the server...",
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        other => {
+            if let ConnectProgress::Failed(error) = &other {
+                lines.push(Line::from(Span::styled(
+                    format!("Sign-in did not complete: {error}"),
+                    Style::default().fg(Color::Red),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "You can try again, or skip — skipping costs you nothing local.",
+                    Style::default().fg(Color::Gray),
+                )));
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("Server: {}", state.connection.server),
+                    Style::default().fg(Color::Gray),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "Signing in lets you reach this machine from anywhere.                      Skipping keeps everything local and working.",
+                    Style::default().fg(Color::Gray),
+                )));
+                lines.push(Line::from(""));
+            }
+
+            for (index, choice) in CONNECT_CHOICES.iter().enumerate() {
+                let selected = index == state.connect_cursor;
+                let style = if selected {
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{} {choice}", if selected { ">" } else { " " }),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ move   Enter choose   Backspace back",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 // ---- Step: how Agent Harbor should run on this computer --------------------
@@ -1338,6 +1715,35 @@ fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
 #[cfg(test)]
 mod tests {
+    /// Inputs for a test wizard.
+    ///
+    /// The multiplexers and agents are passed in rather than defaulted: several
+    /// tests build a *specific* fixture (an unauthenticated agent, a second
+    /// multiplexer to pre-select), and defaulting them here would quietly
+    /// change what those tests exercise.
+    fn inputs(
+        multiplexers: Vec<DetectedMultiplexer>,
+        agents: Vec<DetectedAgent>,
+        connection: PlatformConnectionStatus,
+        modes: ResidentModes,
+        browser_profiles: Vec<DetectedBrowserProfile>,
+    ) -> WizardInputs {
+        WizardInputs {
+            multiplexers,
+            agents,
+            browser_profiles,
+            connection,
+            modes,
+            credentials_dir: test_credentials_dir(),
+        }
+    }
+
+    /// Where a test wizard would write a session. No test signs in, so this
+    /// path is never created — it exists to satisfy the constructor.
+    fn test_credentials_dir() -> PathBuf {
+        PathBuf::from("/nonexistent/ah-onboard-test")
+    }
+
     fn sample_muxes() -> Vec<DetectedMultiplexer> {
         vec![DetectedMultiplexer {
             id: "tmux".into(),
@@ -1447,13 +1853,9 @@ mod tests {
             },
         ];
         WizardState::new(
-            muxes,
-            agents,
-            vec![],
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
             None,
             &[],
-            quiet_fleet().0,
-            quiet_fleet().1,
         )
     }
 
@@ -1579,13 +1981,9 @@ mod tests {
         ];
 
         let state = WizardState::new(
-            muxes,
-            agents,
-            vec![],
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
             Some("zellij"),
             &["codex".to_string()],
-            quiet_fleet().0,
-            quiet_fleet().1,
         );
 
         // Multiplexer should be pre-selected to zellij (index 1).
@@ -1623,13 +2021,9 @@ mod tests {
         ];
 
         let state = WizardState::new(
-            muxes,
-            agents,
-            vec![],
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
             None,
             &["codex".to_string()],
-            quiet_fleet().0,
-            quiet_fleet().1,
         );
 
         // Codex should NOT be pre-selected because it's not authenticated.
@@ -1671,13 +2065,9 @@ mod tests {
         ];
 
         let mut state = WizardState::new(
-            muxes,
-            agents,
-            vec![],
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
             None,
             &[],
-            quiet_fleet().0,
-            quiet_fleet().1,
         );
         state.phase = WizardPhase::Agents;
 
@@ -1710,13 +2100,9 @@ mod tests {
         }];
 
         let mut state = WizardState::new(
-            muxes,
-            agents,
-            vec![],
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
             None,
             &[],
-            quiet_fleet().0,
-            quiet_fleet().1,
         );
         state.phase = WizardPhase::Agents;
         // Force cursor onto the unauthenticated agent.
@@ -1776,13 +2162,9 @@ mod tests {
             },
         ];
         WizardState::new(
-            muxes,
-            agents,
-            browsers,
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, browsers),
             None,
             &[],
-            quiet_fleet().0,
-            quiet_fleet().1,
         )
     }
 
@@ -2008,7 +2390,8 @@ mod tests {
         let mut connection =
             PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
         connection.signed_in = true;
-        let mut state = WizardState::new(muxes, agents, vec![], None, &[], connection, modes);
+        let mut state =
+            WizardState::new(inputs(muxes, agents, connection, modes, vec![]), None, &[]);
         state.phase = WizardPhase::RunModes;
         state
     }
@@ -2067,13 +2450,9 @@ mod tests {
         let state = {
             let (muxes, agents) = (sample_muxes(), sample_agents());
             WizardState::new(
-                muxes,
-                agents,
-                vec![],
+                inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
                 None,
                 &[],
-                quiet_fleet().0,
-                quiet_fleet().1,
             )
         };
         assert_eq!(state.plan.len(), 2);
@@ -2093,13 +2472,15 @@ mod tests {
                 PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
             connection.signed_in = true;
             WizardState::new(
-                muxes,
-                agents,
-                sample_browser_profiles(),
+                inputs(
+                    muxes,
+                    agents,
+                    connection,
+                    both_modes_on_offer(),
+                    sample_browser_profiles(),
+                ),
                 None,
                 &[],
-                connection,
-                both_modes_on_offer(),
             )
         };
         assert_eq!(state.plan.len(), 4);
@@ -2115,13 +2496,9 @@ mod tests {
         let two = {
             let (muxes, agents) = (sample_muxes(), sample_agents());
             WizardState::new(
-                muxes,
-                agents,
-                vec![],
+                inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
                 None,
                 &[],
-                quiet_fleet().0,
-                quiet_fleet().1,
             )
         };
         let three = modes_state(both_modes_on_offer());
@@ -2131,13 +2508,15 @@ mod tests {
                 PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
             connection.signed_in = true;
             WizardState::new(
-                muxes,
-                agents,
-                sample_browser_profiles(),
+                inputs(
+                    muxes,
+                    agents,
+                    connection,
+                    both_modes_on_offer(),
+                    sample_browser_profiles(),
+                ),
                 None,
                 &[],
-                connection,
-                both_modes_on_offer(),
             )
         };
 
@@ -2224,13 +2603,9 @@ mod tests {
         connection.enrollment = EnrollmentSummary::denied("executor.self_enroll withheld");
 
         let mut state = WizardState::new(
-            muxes,
-            agents,
-            vec![],
+            inputs(muxes, agents, connection, both_modes_on_offer(), vec![]),
             None,
             &[],
-            connection,
-            both_modes_on_offer(),
         );
 
         // The wizard completes: a refusal is an outcome to report, not a step
@@ -2263,13 +2638,9 @@ mod tests {
             let connection =
                 PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
             WizardState::new(
-                muxes,
-                agents,
-                vec![],
+                inputs(muxes, agents, connection, no_modes_on_offer(), vec![]),
                 None,
                 &[],
-                connection,
-                no_modes_on_offer(),
             )
         };
         assert!(state.connection.fleet_summary().is_none());
@@ -2287,13 +2658,9 @@ mod tests {
         let mut skipped = {
             let (muxes, agents) = (sample_muxes(), sample_agents());
             WizardState::new(
-                muxes,
-                agents,
-                vec![],
+                inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
                 None,
                 &[],
-                quiet_fleet().0,
-                quiet_fleet().1,
             )
         };
         assert!(skipped.plan.number_of(WizardPhase::RunModes).is_none());
@@ -2322,5 +2689,172 @@ mod tests {
             [Some(false), Some(false)],
             "declining both is an answer, and a different one from not being asked"
         );
+    }
+
+    // ---- Fleet-Connect M5: the connect step --------------------------------
+
+    fn signed_out_state() -> WizardState {
+        let (muxes, agents) = (sample_muxes(), sample_agents());
+        let connection = PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+        let mut state = WizardState::new(
+            inputs(muxes, agents, connection, both_modes_on_offer(), vec![]),
+            None,
+            &[],
+        );
+        state.phase = WizardPhase::Connect;
+        state
+    }
+
+    #[test]
+    fn a_signed_out_machine_is_asked_to_connect_and_a_signed_in_one_is_not() {
+        let state = signed_out_state();
+        assert_eq!(
+            state.plan.number_of(WizardPhase::Connect),
+            Some(3),
+            "a signed-out machine gets the connect step"
+        );
+
+        // Already signed in: nothing to ask, so the step is not in the plan and
+        // does not inflate the count.
+        let signed_in = modes_state(both_modes_on_offer());
+        assert_eq!(signed_in.plan.number_of(WizardPhase::Connect), None);
+        assert_eq!(signed_in.plan.len(), 3);
+    }
+
+    #[test]
+    fn skipping_sign_in_is_recorded_and_moves_on() {
+        let mut state = signed_out_state();
+        // Third choice is "Skip for now".
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        assert_eq!(CONNECT_CHOICES[state.connect_cursor], "Skip for now");
+
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert!(
+            state.sign_in_skipped,
+            "the skip is recorded so a re-run does not nag"
+        );
+        assert_eq!(
+            state.phase,
+            WizardPhase::RunModes,
+            "and the wizard moves on"
+        );
+        assert!(state.error_message.is_none(), "skipping is not an error");
+        assert!(
+            !state.cancelled,
+            "skipping sign-in is not cancelling onboarding"
+        );
+        assert!(!state.connection.signed_in);
+    }
+
+    #[test]
+    fn choosing_a_different_server_edits_it_without_leaving_the_step() {
+        let mut state = signed_out_state();
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        assert_eq!(
+            CONNECT_CHOICES[state.connect_cursor],
+            "Use a different server"
+        );
+
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            state.server_input.as_deref(),
+            Some("agent-harbor.com"),
+            "the field starts from the current server rather than empty"
+        );
+
+        // Typing edits the buffer; the step does not advance underneath it.
+        for c in ".test".chars() {
+            handle_connect_key(&mut state, KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert_eq!(state.server_input.as_deref(), Some("agent-harbor.com.test"));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Backspace));
+        assert_eq!(state.server_input.as_deref(), Some("agent-harbor.com.tes"));
+        assert_eq!(state.phase, WizardPhase::Connect);
+
+        // An empty address is refused rather than silently signing in nowhere.
+        state.server_input = Some(String::new());
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert!(state.error_message.is_some());
+        assert!(
+            state.server_input.is_some(),
+            "the field stays open to be corrected"
+        );
+    }
+
+    #[test]
+    fn a_sign_in_in_flight_owns_the_step() {
+        let mut state = signed_out_state();
+        *state.connect.lock().unwrap() = ConnectProgress::AwaitingApproval {
+            verification_uri: "https://example.test/device".into(),
+            verification_uri_complete: None,
+            user_code: "ABCD-EFGH".into(),
+        };
+
+        // Navigation and choosing are inert while the grant is pending; only
+        // the global cancel gets out, and that is handled before this runs.
+        let before = state.connect_cursor;
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(state.connect_cursor, before);
+        assert_eq!(state.phase, WizardPhase::Connect);
+        assert!(!state.sign_in_skipped);
+
+        // The code is on screen rather than printed past the alternate screen.
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_connect_step(f, f.area(), &state)).unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("ABCD-EFGH"),
+            "the user code must be visible"
+        );
+        assert!(
+            rendered.contains("example.test"),
+            "so must the verification URL"
+        );
+    }
+
+    #[test]
+    fn a_completed_sign_in_advances_and_records_the_account() {
+        let mut state = signed_out_state();
+        *state.connect.lock().unwrap() = ConnectProgress::Succeeded {
+            account: Some("user@example.com".into()),
+        };
+
+        settle_connect(&mut state);
+        assert!(state.connection.signed_in);
+        assert_eq!(
+            state.connection.account.as_deref(),
+            Some("user@example.com")
+        );
+        assert_eq!(state.phase, WizardPhase::RunModes);
+    }
+
+    #[test]
+    fn a_failed_sign_in_offers_the_choices_again_rather_than_ending_onboarding() {
+        let mut state = signed_out_state();
+        *state.connect.lock().unwrap() = ConnectProgress::Failed("network unreachable".into());
+
+        // Not fatal, not advanced, and still skippable.
+        settle_connect(&mut state);
+        assert_eq!(state.phase, WizardPhase::Connect);
+        assert!(!state.cancelled);
+
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_connect_step(f, f.area(), &state)).unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("did not complete"),
+            "the failure is reported plainly"
+        );
+        assert!(rendered.contains("Skip"), "and skipping is still offered");
+
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert!(state.sign_in_skipped);
+        assert_eq!(state.phase, WizardPhase::RunModes);
     }
 }

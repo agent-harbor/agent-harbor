@@ -88,7 +88,11 @@ pub struct TokenResponse {
 
 /// Abstraction over "open this URL in the user's browser" so the loopback flow
 /// can be driven in tests / headless automation without a GUI.
-pub trait BrowserOpener {
+/// `Send + Sync` because the whole sign-in flow is spawned onto the runtime by
+/// the onboarding wizard, and an opener held across an await would otherwise
+/// make that future `!Send`. Every opener is stateless or internally
+/// synchronized, so this costs nothing.
+pub trait BrowserOpener: Send + Sync {
     /// Open `url`. Returns once the browser has been launched (not once the
     /// user finishes); the loopback listener observes completion.
     fn open(&self, url: &str) -> Result<()>;

@@ -117,6 +117,31 @@ fn record_autostart_intent(target: &std::path::Path, enabled: bool) -> anyhow::R
     )
 }
 
+/// Write `remote-server` only when the user config does not already set it.
+///
+/// Reads the user-scope file directly rather than the merged view: the merged
+/// value can come from a system or repo layer, and "someone else configured a
+/// server" is not the same question as "does this user's own file pin one".
+/// Overwriting the user's own choice is the failure this guards against.
+fn record_remote_server_if_unset(target: &std::path::Path, server: &str) -> anyhow::Result<()> {
+    const KEY: &str = "remote-server";
+
+    if target.exists() {
+        let existing = std::fs::read_to_string(target)?;
+        if let Ok(document) = existing.parse::<toml::Value>() {
+            let already_set = document.get(KEY).is_some()
+                // The wizard writes its own keys under `[general]`, which the
+                // loader hoists to the root, so a value there counts as set.
+                || document.get("general").and_then(|g| g.get(KEY)).is_some();
+            if already_set {
+                return Ok(());
+            }
+        }
+    }
+
+    crate::config_commands::write_config_key(target, KEY, toml::Value::String(server.to_owned()))
+}
+
 impl OnboardArgs {
     /// Run the onboarding wizard.
     ///
@@ -215,6 +240,7 @@ impl OnboardArgs {
             &default_agents,
             connection,
             modes,
+            crate::login::credentials_dir(config)?,
         )?;
 
         let outcome = match selections {
@@ -232,6 +258,16 @@ impl OnboardArgs {
         // not run leaves `None`, and switching a mode off because it was never
         // offered would be a decision the user did not make.
         apply_mode_answers(&backend, config, outcome.mode_answers).await;
+
+        // `remote-server` is recorded only when this run signed in AND the key
+        // was previously unset (User-Onboarding.md §Step 4): a machine that
+        // already points somewhere keeps pointing there, and onboarding never
+        // silently repoints it.
+        if let Some(server) = outcome.signed_in_to.as_deref() {
+            if let Err(error) = record_remote_server_if_unset(&config.paths.user, server) {
+                debug!(%error, "could not record the platform server");
+            }
+        }
 
         // ---- Persist selections ----
         let selections = outcome.selections;
@@ -295,6 +331,52 @@ fn print_header() {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_onboard_does_not_overwrite_existing_remote_server() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        // A config that already points somewhere keeps pointing there.
+        std::fs::write(&path, "remote-server = \"my.server.example\"\n").expect("seed");
+        record_remote_server_if_unset(&path, "agent-harbor.com").expect("write");
+        let after: toml::Value =
+            std::fs::read_to_string(&path).unwrap().parse().expect("valid TOML");
+        assert_eq!(
+            after.get("remote-server").and_then(|v| v.as_str()),
+            Some("my.server.example"),
+            "onboarding must never silently repoint a server the user already chose"
+        );
+
+        // The same when the value sits under `[general]`, which the loader
+        // hoists to the root — it is set, whichever table it is written in.
+        let general = dir.path().join("general.toml");
+        std::fs::write(&general, "[general]\nremote-server = \"other.example\"\n").expect("seed");
+        record_remote_server_if_unset(&general, "agent-harbor.com").expect("write");
+        let after: toml::Value =
+            std::fs::read_to_string(&general).unwrap().parse().expect("valid TOML");
+        assert_eq!(
+            after
+                .get("general")
+                .and_then(|g| g.get("remote-server"))
+                .and_then(|v| v.as_str()),
+            Some("other.example")
+        );
+        assert!(
+            after.get("remote-server").is_none(),
+            "and no duplicate is written at the root"
+        );
+
+        // An unset key IS recorded — the guard must not be a blanket refusal.
+        let fresh = dir.path().join("fresh.toml");
+        record_remote_server_if_unset(&fresh, "agent-harbor.com").expect("write");
+        let after: toml::Value =
+            std::fs::read_to_string(&fresh).unwrap().parse().expect("valid TOML");
+        assert_eq!(
+            after.get("remote-server").and_then(|v| v.as_str()),
+            Some("agent-harbor.com")
+        );
+    }
 
     /// The autostart intent must land as a TOML **boolean**.
     ///
