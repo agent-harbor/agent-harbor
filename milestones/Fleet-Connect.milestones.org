@@ -1846,17 +1846,16 @@
     `onboarding-wizard.spec.ts` fails identically with `firstWindow: Timeout
     30000ms exceeded`.
 
-    This is specific to Electron. Chromium launches here and the WebUI
-    Playwright suite drives it, which is how M12's browser leg runs. The two
-    runtimes had to be checked separately; generalizing from one to the other
-    is how this was previously mis-scoped.
-
     This is specific to Electron, not to browsers: Chromium launches here and
-    the WebUI Playwright suite drives it, which is how M12's browser leg runs. Its
-    server-side half was verified directly against a real `ah server` — the
-    device grant issues a code, the machine reaches `enrollmentState:
-    connected`, and the remote-tasks toggle unlocks — so what is unverified is
-    the Electron layer, not the behavior underneath it.
+    the WebUI Playwright suite drives it, which is how M12's browser leg runs.
+    The two runtimes had to be checked separately; generalizing from one to
+    the other is how this was previously mis-scoped.
+
+    The test's server-side half was verified directly against a real `ah
+    server` — the device grant issues a code, the machine reaches
+    `enrollmentState: connected`, and the remote-tasks toggle unlocks — so
+    what is unverified is the Electron layer, not the behavior underneath
+    it.
 
     The platform-roster assertion that test's description names is made by
     `e2e_onboard_sign_in_enrolls_machine` in
