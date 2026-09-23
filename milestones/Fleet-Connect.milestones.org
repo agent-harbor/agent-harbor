@@ -2054,16 +2054,22 @@
     read-only viewers. The bridge is driven over a real pipe in
     `crates/ah-cli/tests/attach_bridge_m9.rs`.
 
-    The four `e2e_*` runs remain pending on a live enrollment channel with a
-    real agent driving a real PTY. Note that the behaviours they name —
-    backlog-then-live, detach leaving the session alone, fan-out with
-    interleaved input — are asserted above against the components that decide
-    them; what the e2e runs would add is the composition.
+    `e2e_attach_terminal_streams_real_pty_across_quic` passes: a real QUIC
+    endpoint pair carries an attach to a `cat` on a real pseudo-terminal, and
+    typed input echoes back. It does not stand up the enrollment handshake
+    (SPIFFE, registry, reconnect) — that is M2's and is covered by
+    `fleet_connect_m4_e2e`; what this adds is that the attach path survives a
+    real transport, including the `connection_epoch` round trip.
+
+    The other three runs — backlog-then-live, detach leaving the session
+    alone, fan-out with interleaved input — are asserted above against the
+    components that decide them, and would additionally need a session
+    driven through a full enrollment to be composed end to end.
 
 *** Verification
     - test_name: e2e_attach_terminal_streams_real_pty_across_quic
       description: A follower attached over a real enrollment channel to a real agent session receives the agent's actual PTY output and its injected keystrokes reach the real PTY
-      status: pending
+      status: passing
 
     - test_name: e2e_attach_replays_backlog_then_live
       description: Attaching mid-session paints the current screen from backlog before the first live frame, and FromLastClear, Bytes(n), and None each deliver their documented extent

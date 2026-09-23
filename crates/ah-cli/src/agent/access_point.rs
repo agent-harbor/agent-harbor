@@ -3291,6 +3291,49 @@ async fn find_executor_by_hostname(
     None
 }
 
+/// Open an `AttachSessionTerminal` stream to an executor (Fleet-Connect M9/M10).
+///
+/// The server's half of the attach path. It opens a stream on the executor's
+/// existing enrollment connection, states what it wants, and hands back the
+/// stream once the executor accepts — after which the server is a byte pump
+/// and nothing here looks at a frame again.
+///
+/// Returns the stream halves plus the negotiated size, or the executor's
+/// refusal. A refusal is a VALUE rather than an error because the codes are
+/// the ones the client renders: `session_not_found` and `no_live_execution`
+/// mean different things to a user, and collapsing them into "attach failed"
+/// throws that away.
+pub async fn open_attach_stream(
+    connection: &quinn::Connection,
+    request: ah_connectivity::control_messages::AttachSessionTerminal,
+) -> Result<
+    std::result::Result<
+        (
+            quinn::SendStream,
+            quinn::RecvStream,
+            ah_connectivity::control_messages::AttachOk,
+        ),
+        ah_connectivity::control_messages::AttachErr,
+    >,
+> {
+    let (mut send, mut recv) =
+        connection.open_bi().await.context("open an attach stream to the executor")?;
+
+    let message = ControlMessage::AttachSessionTerminal(request);
+    let encoded = serde_json::to_vec(&message).context("serialize the attach request")?;
+    send.write_all(&encoded).await.context("send the attach request")?;
+    send.flush().await.context("flush the attach request")?;
+
+    match read_tunnel_response(&mut recv).await? {
+        ControlMessage::AttachOk(ok) => Ok(Ok((send, recv, ok))),
+        ControlMessage::AttachErr(err) => Ok(Err(err)),
+        other => bail!(
+            "the executor answered an attach with {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+}
+
 /// Read a tunnel response message from a QUIC receive stream.
 async fn read_tunnel_response(recv: &mut quinn::RecvStream) -> Result<ControlMessage> {
     let mut buf = Vec::new();
