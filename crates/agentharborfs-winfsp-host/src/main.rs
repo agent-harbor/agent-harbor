@@ -1864,6 +1864,15 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 },
             );
         }
+        // Escape census: attribute this operation to the object it named,
+        // so the § 5.8 device map's pass-through traffic is enumerable by
+        // path rather than only countable in aggregate.  See the
+        // `op_counters::census` module docs.
+        op_counters::census::record_named(
+            op_counters::census::CensusOp::GetSecurityByName,
+            &path,
+            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+        );
         // M3: Blacklisted read-time enforcement (spec §5.2 row 5).  Deny
         // before we hand any attributes back — otherwise a probing agent
         // could enumerate the presence + type of a blacklisted target from
@@ -1979,6 +1988,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             );
         }
         op_counters::record_watched(op_counters::Op::OpenWatched, &path.to_string_lossy());
+        op_counters::census::record_named(
+            op_counters::census::CensusOp::Open,
+            &path,
+            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+        );
         // M3: Blacklisted read-time enforcement.  We deny unconditionally
         // (regardless of read/write intent — see M3 brief) so no handle to
         // a blacklisted target ever escapes, whether the caller asked for
@@ -2185,6 +2199,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // subsequent rename IRP, breaking `std::fs::rename` after
         // create.
         Self::set_normalized_open_name(file_info, file_name);
+        op_counters::census::record_named(
+            op_counters::census::CensusOp::Create,
+            &path,
+            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+        );
 
         // M4: WinFsp's `create` handler is only invoked for write-
         // creating dispositions (`FILE_CREATE`, `FILE_OPEN_IF` where the
@@ -2438,6 +2457,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             });
         }
         op_counters::record_watched(op_counters::Op::GetFileInfoWatched, &context.path);
+        op_counters::census::record(
+            op_counters::census::CensusOp::GetFileInfo,
+            &context.path,
+            context.passthrough.is_some(),
+        );
         let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
             context.path.clone()
         } else {
@@ -2530,6 +2554,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             });
         }
         op_counters::record_watched(op_counters::Op::ReadWatched, &context.path);
+        op_counters::census::record(
+            op_counters::census::CensusOp::Read,
+            &context.path,
+            context.passthrough.is_some(),
+        );
         // Read-only host passthrough (spec section 5.2 row 3): serve
         // straight from the real file this handle was opened on.
         if let Some(ref pt) = context.passthrough {
@@ -2594,6 +2623,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             });
         }
         op_counters::record_watched(op_counters::Op::WriteWatched, &context.path);
+        op_counters::census::record(
+            op_counters::census::CensusOp::Write,
+            &context.path,
+            context.passthrough.is_some(),
+        );
         // M4: handle-based write path.  The `create` / `open` guards
         // above should have already denied any write handle to a
         // ROPassthrough target, but we re-check defensively — the
@@ -2654,6 +2688,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 op_counters::Op::ReadDirectoryOverlay
             });
         }
+        op_counters::census::record(
+            op_counters::census::CensusOp::ReadDirectory,
+            &context.path,
+            context.passthrough.is_some(),
+        );
         let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
             context.path.clone()
         } else {
@@ -2957,6 +2996,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         op_counters::record(op_counters::Op::GetDirInfoByName);
         let path = Self::to_virtual_path(file_name);
         let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        op_counters::census::record_named(
+            op_counters::census::CensusOp::GetDirInfoByName,
+            &path,
+            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+        );
         // M3: Blacklisted read-time enforcement.  Deny before populating
         // any DirInfo fields — otherwise a probing agent could infer
         // presence/type of a blacklisted entry from the returned
@@ -3711,6 +3755,21 @@ fn main() -> Result<()> {
                 "agentharborfs-winfsp-host: operation counters disabled (set {} to a file path \
                  to enable)",
                 op_counters::COUNTERS_PATH_ENV
+            ),
+        }
+        // The escape census is a separate gate on purpose: it must be
+        // possible to enable it without enabling the aggregate counters
+        // (so T4 observes nothing new) and to ablate it independently.
+        match op_counters::census::init(&args.mount_point) {
+            Some(path) => eprintln!(
+                "agentharborfs-winfsp-host: publishing the per-PATH escape census to {} \
+                 (every >= 1 s; see the `op_counters::census` module docs)",
+                path.display()
+            ),
+            None => eprintln!(
+                "agentharborfs-winfsp-host: escape census disabled (set {} to a file path \
+                 to enable)",
+                op_counters::CENSUS_PATH_ENV
             ),
         }
 

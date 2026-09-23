@@ -40,6 +40,14 @@ windows-sys = { version = "0.59", features = [
   # required (FORMAT_MESSAGE_FROM_SYSTEM alone does not cover NTSTATUS).
   "Win32_System_Diagnostics_Debug",
   "Win32_System_LibraryLoader",
+  # `OpenProcess` + `QueryFullProcessImageNameW`: the escape census names
+  # the image of every process whose request reached the adapter, because
+  # an unshimmed process leaves no other record of what it was.
+  "Win32_System_Threading",
+  # `NtQueryInformationProcess(ProcessBasicInformation)`: the census also
+  # records each originating process's PARENT, to place unshimmed processes
+  # inside or outside the sandbox tree.
+  "Wdk_System_Threading",
 ] }
 winfsp = { version = "0.11", default-features = false, features = [
   "stable",
