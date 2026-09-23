@@ -382,10 +382,21 @@ fn run_event_loop(
                     .collect();
                 // A step that never ran contributes no answer; see
                 // [`WizardOutcome::mode_answers`].
+                //
+                // A checkbox the user could not act on contributes no answer
+                // either. It rendered disabled precisely because the machine
+                // cannot honour it, so reporting `Some(false)` for it would
+                // send onboarding off to switch OFF a mode that was never
+                // available — work that cannot succeed and that the user never
+                // asked for.
                 let asked = state.plan.number_of(WizardPhase::RunModes).is_some();
+                let answer = |index: usize, mode: ResidentMode| {
+                    (asked && state.modes.get(mode).available())
+                        .then_some(state.modes_checked[index])
+                };
                 let mode_answers = [
-                    asked.then_some(state.modes_checked[0]),
-                    asked.then_some(state.modes_checked[1]),
+                    answer(0, ResidentMode::Autostart),
+                    answer(1, ResidentMode::AcceptRemoteTasks),
                 ];
                 // Only a sign-in that happened during THIS run names a server
                 // to record; a skip and an already-signed-in machine both name

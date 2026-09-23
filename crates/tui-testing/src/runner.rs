@@ -178,6 +178,20 @@ impl TestedTerminalProgram {
 }
 
 /// Manages an active TUI testing session with IPC-based screenshot capture and terminal emulation
+/// The exit code in a `WaitStatus` debug string, or `-1` when it carries none.
+///
+/// `expectrl` exposes the child's status only as a `Debug` rendering, so this
+/// reads the code back out of `Exited(Pid(123), 0)`. A signal death
+/// (`Signaled(...)`) has no exit code; `-1` marks "ended, but not with a code
+/// of its own" rather than pretending it succeeded.
+fn exit_code_from_status(status: &str) -> i32 {
+    status
+        .rsplit_once(',')
+        .map(|(_, tail)| tail.trim_end_matches(')').trim())
+        .and_then(|code| code.parse::<i32>().ok())
+        .unwrap_or(-1)
+}
+
 pub struct TuiTestRunner {
     endpoint: String,
     screenshots: Arc<Mutex<HashMap<String, String>>>,
@@ -411,10 +425,22 @@ impl TuiTestRunner {
                         }
                     }
                 }
-                // Check if the process has exited normally
+                // Check whether the process has exited on its own.
+                //
+                // This branch used to do nothing but loop, with a note saying
+                // process monitoring could be added "for now". The effect was
+                // that `wait_for_exit` never returned for any program that was
+                // not instrumented to send an IPC exit signal: an ordinary
+                // binary that ran to completion left the caller waiting until
+                // its own timeout, reporting a hang that had already exited
+                // cleanly. It now reaps the child the same way
+                // [`Self::child_is_alive`] observes it.
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                    // Check if the session is still active
-                    // For now, just continue - we could add more sophisticated process monitoring
+                    if !self.child_is_alive() {
+                        let status = self.child_last_status().unwrap_or("").to_string();
+                        info!("Child exited on its own: {status}");
+                        return Ok(exit_code_from_status(&status));
+                    }
                 }
             }
         }
@@ -967,5 +993,29 @@ impl TuiTestRunner {
 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod exit_status_tests {
+    use super::exit_code_from_status;
+
+    #[test]
+    fn reads_the_code_out_of_an_exited_status() {
+        assert_eq!(exit_code_from_status("Exited(Pid(21423), 0)"), 0);
+        assert_eq!(exit_code_from_status("Exited(Pid(7), 2)"), 2);
+        assert_eq!(exit_code_from_status("Exited(Pid(7), 101)"), 101);
+    }
+
+    #[test]
+    fn a_status_without_a_code_is_not_reported_as_success() {
+        // A signal death and an unparseable status must not read as 0; a test
+        // asserting `code == 0` would otherwise pass for a crashed child.
+        assert_eq!(
+            exit_code_from_status("Signaled(Pid(7), SIGKILL, false)"),
+            -1
+        );
+        assert_eq!(exit_code_from_status("StillAlive"), -1);
+        assert_eq!(exit_code_from_status(""), -1);
     }
 }

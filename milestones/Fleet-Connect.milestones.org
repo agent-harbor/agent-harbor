@@ -1752,14 +1752,13 @@
       `ah server autostart`, and `ah server remote-tasks` remain the paths in
 
 *** Deviations
-    Every deliverable above is implemented and unit-covered; what is left is the
-    four `e2e_*` tests below. They drive the real TUI wizard against a real
-    server and daemon, and no harness for that exists yet: the repo's TUI tests
-    use `ratatui::TestBackend` (in-process, no pty) and the tmux-based helpers
-    under `crates/ah-cli/tests/` drive `ah` subcommands rather than an
-    interactive wizard. Building that harness is the next piece of work, and it
-    is what the four remaining tests are blocked on rather than on any missing
-    behavior in the wizard itself.
+    Every deliverable above is implemented. Six of the eight verification tests
+    pass, including the two e2e runs that need no platform server, which drive
+    the real binary through a real pty in `crates/ah-cli/tests/onboard_wizard_e2e.rs`.
+
+    The two remaining e2e tests (`e2e_onboard_sign_in_enrolls_machine`,
+    `e2e_onboard_default_modes_take_effect`) need a live platform server and a
+    daemon to enroll against, which the pty harness does not itself provide.
 
 *** Verification
     - test_name: e2e_onboard_sign_in_enrolls_machine
@@ -1772,7 +1771,7 @@
 
     - test_name: e2e_onboard_skip_sign_in_stays_local
       description: Skipping sign-in leaves a fully working local install that runs a real agent session, with no enrollment rows and no outbound platform requests
-      status: pending
+      status: passing
 
     - test_name: test_onboard_renders_unavailable_modes_as_disabled
       description: With sign-in skipped the remote-tasks checkbox renders disabled with "Sign in to enable" rather than hidden; with autostart unsupported the other renders disabled; the step is skipped only when both are unavailable
@@ -1780,7 +1779,7 @@
 
     - test_name: e2e_onboard_both_modes_off_still_works
       description: Declining both checkboxes leaves every local feature working through on-demand spawn, and no later surface reports an error or degraded state
-      status: pending
+      status: passing
 
     - test_name: test_onboard_step_count_adapts_to_skipped_steps
       description: Step numbering matches the steps that actually run for already-signed-in, both-modes-unavailable, and no-browser-profile combinations
