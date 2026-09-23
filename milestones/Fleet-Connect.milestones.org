@@ -2512,15 +2512,33 @@
       `/private/var/run/m3-phase/builder-admission` itself when first run as
       root, and the complaint is gone once it exists.
 
-      Everything points at reservation rather than breakage:
-      `/private/var/run/m3-phase/phase` contains `ci`, the gate is named
-      `ci-admission-closed`, and the refusal is errorless. The builder is held
-      for this host's CI phase.
+      It is a BUG in the proxy, not a reservation. `proxy_session` forwards
+      with
 
-      Not done here, deliberately: creating the gate file or overriding
-      `M3_PHASE_BUILDER_ADMISSION_STATE` / `M3_BUILDER_ADMISSION_EXPECTED_UID`
-      would forge a "CI has released the builder" signal while CI may be using
-      the machine.
+        "$nc_cmd" "$host" "$port" &
+        child=$!
+        wait "$child"
+
+      and a background job in a non-interactive shell without job control gets
+      its stdin from `/dev/null`. So `nc` connects, reads EOF immediately, and
+      drops the connection — which is precisely the
+      `kex_exchange_identification: Connection closed by remote host` that ssh
+      reports. Reproducible in two lines, independent of any of this:
+
+        printf 'hello\n' | bash -c 'cat & wait'   # prints nothing
+        printf 'hello\n' | bash -c 'cat'          # prints hello
+
+      Ruled out along the way: the gate is open (a closed gate prints
+      "m3 CI admission is temporarily closed for deployment" and returns 75,
+      which never appeared); the tool never reads the `phase` file at all, so
+      the `ci` value in it is irrelevant here; `nc` reaches the VM and gets
+      `SSH-2.0-OpenSSH_10.3` on both `localhost` and `127.0.0.1`, so neither
+      IPv6 fallback nor reachability is at fault; and admission itself passes
+      every check it makes when run as root.
+
+      An earlier revision of this note claimed the builder was "reserved for
+      this host's CI phase". That was wrong, and wrong in the direction that
+      would have left the bug undiscovered.
 
       Once admission opens — the phase clears, or whatever claim step the host
       intends — `nix build .#packages.aarch64-linux.default` yields the guest
