@@ -138,7 +138,18 @@ export type DropReason =
   /** The payload exceeded a structural bound (depth, node count, string size). */
   | 'payload_bounds'
   /** The protocol version did not match exactly. */
-  | 'protocol_version';
+  | 'protocol_version'
+  /**
+   * The embed holds no verified-origin list, so it cannot tell a registered
+   * origin from any other (TPWI M12 / M11 residual 1).
+   *
+   * Distinct from `origin`, and deliberately so: `origin` means "we checked and
+   * this origin is not on the list", while this means "there is no list". They
+   * are different operational problems — the first is a misconfigured embedder,
+   * the second is a platform the embed could not reach — and collapsing them
+   * would hide an outage behind a stream of ordinary rejections.
+   */
+  | 'origin_policy';
 
 /**
  * A peer that can be posted to.

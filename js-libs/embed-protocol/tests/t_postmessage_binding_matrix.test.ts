@@ -41,6 +41,7 @@ import {
   validateEnvelope,
   createSdkChannel,
   type DropReason,
+  type EmbedOriginPolicy,
   type IncomingMessage,
   type MessagePeer,
 } from '../src/index.js';
@@ -64,13 +65,26 @@ function recordingPeer(): MessagePeer & {
   };
 }
 
+/**
+ * The verified-origin list, as M12 delivers it.
+ *
+ * M11 passed a bare `readonly string[]`; M12 (M11 residual 1) made it a typed
+ * policy whose ABSENT case is distinguishable from an empty list, so every call
+ * site is re-spelled. Nothing these tests assert changed.
+ */
+function originPolicy(verifiedOrigins: readonly string[]): EmbedOriginPolicy {
+  return { clientId: CLIENT_ID, verifiedOrigins, originPolicyVersion: 1 };
+}
+
 /** A harness around one embed channel, with drop recording. */
 function harness(overrides: { verifiedOrigins?: readonly string[] } = {}) {
   const peer = recordingPeer();
   const drops: Array<{ reason: DropReason; detail: string | undefined }> = [];
   const channel = createEmbedChannel({
     clientId: CLIENT_ID,
-    verifiedOrigins: overrides.verifiedOrigins ?? [REGISTERED_ORIGIN, OTHER_REGISTERED_ORIGIN],
+    originPolicy: originPolicy(
+      overrides.verifiedOrigins ?? [REGISTERED_ORIGIN, OTHER_REGISTERED_ORIGIN],
+    ),
     mintEmbedNonce: () => 'embed-nonce-1',
     observer: { onDrop: (reason, detail) => drops.push({ reason, detail }) },
   });
@@ -438,7 +452,7 @@ describe('t_postmessage_binding_matrix', () => {
     const teardowns: string[] = [];
     const channel = createEmbedChannel({
       clientId: CLIENT_ID,
-      verifiedOrigins: [REGISTERED_ORIGIN, OTHER_REGISTERED_ORIGIN],
+      originPolicy: originPolicy([REGISTERED_ORIGIN, OTHER_REGISTERED_ORIGIN]),
       mintEmbedNonce: () => 'embed-nonce-1',
       observer: {
         onDrop: (reason, detail) => drops.push({ reason, detail }),
@@ -488,7 +502,7 @@ describe('t_postmessage_binding_matrix', () => {
     const flow = { state: 'state-abc', channelId: 'channel-resumed', embedNonce: 'nonce-resumed' };
     const base = {
       clientId: CLIENT_ID,
-      verifiedOrigins: [REGISTERED_ORIGIN],
+      originPolicy: originPolicy([REGISTERED_ORIGIN]),
       mintEmbedNonce: () => 'fresh-nonce',
     };
 
@@ -527,7 +541,7 @@ describe('t_postmessage_binding_matrix', () => {
     const peer = recordingPeer();
     const channel = createEmbedChannel({
       clientId: CLIENT_ID,
-      verifiedOrigins: [REGISTERED_ORIGIN],
+      originPolicy: originPolicy([REGISTERED_ORIGIN]),
       mintEmbedNonce: () => 'fresh-nonce',
       pendingAuthResumption: { returnedState: flow.state, flow },
     });
@@ -580,7 +594,7 @@ describe('t_postmessage_binding_matrix', () => {
     const drops: Array<{ reason: DropReason; detail: string | undefined }> = [];
     const channel = createEmbedChannel({
       clientId: CLIENT_ID,
-      verifiedOrigins: [REGISTERED_ORIGIN],
+      originPolicy: originPolicy([REGISTERED_ORIGIN]),
       mintEmbedNonce: () => 'embed-nonce-1',
       observer: { onDrop: (reason, detail) => drops.push({ reason, detail }) },
     });
