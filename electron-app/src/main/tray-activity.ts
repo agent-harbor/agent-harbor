@@ -44,6 +44,55 @@ export interface TrayActivity {
    * brightness). When absent, every dot renders at full brightness.
    */
   rateHistory?: number[];
+
+  // Fleet-Connect M7/M8. All optional, so a snapshot from a pre-M7 server
+  // renders exactly as it does today.
+  /**
+   * Whether these numbers describe this machine or the whole fleet.
+   *
+   * An absent value means `local`, which is what every pre-M7 server sends.
+   */
+  scope?: 'local' | 'fleet';
+  /**
+   * Set when a fleet feed has fallen back to local data.
+   *
+   * Disclosed in the tooltip and NOWHERE ELSE. It must never reach activity
+   * classification: a reporting fallback is not a change in what the agents
+   * are doing, and an icon that changed colour because the upstream feed
+   * hiccuped would be telling the user something false.
+   */
+  degraded?: boolean;
+  /** Per-executor breakdown, when a fleet frame carries one. */
+  executors?: ExecutorActivity[];
+}
+
+/** One machine's contribution to a fleet snapshot. */
+export interface ExecutorActivity {
+  deviceName: string;
+  activeAgents: number;
+  tokensPerSec: number;
+  online: boolean;
+}
+
+/**
+ * Whether a snapshot describes the fleet.
+ *
+ * An unknown or absent scope is local: the tray must render a frame from an
+ * older server exactly as it does today rather than guessing.
+ */
+export function isFleetScope(activity: TrayActivity): boolean {
+  return activity.scope === 'fleet';
+}
+
+/**
+ * How many machines a fleet snapshot spans.
+ *
+ * Counts every executor the roll-up listed, online or not: an asleep machine
+ * with a running agent is still part of what the number covers, and omitting
+ * it would make the breadth disagree with the menu below it.
+ */
+export function fleetMachineCount(activity: TrayActivity): number {
+  return activity.executors?.length ?? 0;
 }
 
 export type ActivityState =
@@ -169,23 +218,43 @@ export function formatRate(tokensPerSec: number): string {
 export function formatTooltip(activity: TrayActivity, state: ActivityState): string {
   const { activeAgents, tokensPerSec, targetTokensPerSec } = activity;
   if (state === 'idleFresh') {
-    return 'Agent Harbor — Idle (no agents running — start something?)';
+    return 'Agent Harbor — Idle (no agents running — start something?)' + fleetSuffix(activity);
   }
   if (state === 'idleSettling') {
-    return 'Agent Harbor — Idle (winding down)';
+    return 'Agent Harbor — Idle (winding down)' + fleetSuffix(activity);
   }
   if (state === 'idleCalm') {
-    return 'Agent Harbor — Idle (no active agents)';
+    return 'Agent Harbor — Idle (no active agents)' + fleetSuffix(activity);
   }
   if (state === 'stalled') {
-    return `Agent Harbor — ${activeAgents} active · stalled (no token activity)`;
+    return `Agent Harbor — ${activeAgents} active · stalled (no token activity)${fleetSuffix(activity)}`;
   }
   const ratePart = `${formatRate(tokensPerSec)} tok/s`;
   const targetPart =
     targetTokensPerSec > 0
       ? ` · ${Math.round((tokensPerSec / targetTokensPerSec) * 100)}% of target`
       : '';
-  return `Agent Harbor — ${activeAgents} active · ${ratePart}${targetPart}`;
+  return `Agent Harbor — ${activeAgents} active · ${ratePart}${targetPart}${fleetSuffix(activity)}`;
+}
+
+/**
+ * What the tooltip adds for a fleet snapshot.
+ *
+ * Names the breadth, so "3 active" cannot be misread as three agents on this
+ * laptop, and discloses a fallback when one is in effect — the tooltip is the
+ * only place `degraded` is allowed to show up, because it is a statement about
+ * the reporting rather than about the agents.
+ */
+export function fleetSuffix(activity: TrayActivity): string {
+  const parts: string[] = [];
+  if (isFleetScope(activity)) {
+    const machines = fleetMachineCount(activity);
+    parts.push(machines === 1 ? ' · across 1 machine' : ` · across ${machines} machines`);
+  }
+  if (activity.degraded) {
+    parts.push(' · showing this machine only (fleet reporting unavailable)');
+  }
+  return parts.join('');
 }
 
 export interface RenderOptions {
@@ -424,4 +493,52 @@ export function svgToDataUrl(svg: string): string {
   }
   // Node.js path
   return `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
+}
+
+/**
+ * One row of the tray menu's fleet section.
+ *
+ * A plain shape rather than Electron's `MenuItemConstructorOptions`, so the
+ * section can be built and asserted without an Electron runtime — the menu
+ * builder maps these onto the real type. Read-only by construction: there is
+ * no action here beyond opening the fleet view, because the tray is not where
+ * a machine gets administered.
+ */
+export interface FleetMenuRow {
+  label: string;
+  /** False for an offline machine, which renders dimmed rather than hidden. */
+  enabled: boolean;
+  /** The executor this row stands for, or undefined for the heading. */
+  deviceName?: string;
+}
+
+/**
+ * The fleet section of the tray menu, or an empty list when there is none.
+ *
+ * Offline machines are listed and DIMMED rather than dropped: a machine that
+ * went to sleep with an agent on it is exactly what a user opens this menu to
+ * find, and hiding it would answer "where is my agent?" with silence.
+ */
+export function fleetMenuSection(activity: TrayActivity): FleetMenuRow[] {
+  if (!isFleetScope(activity)) return [];
+  const executors = activity.executors ?? [];
+  if (executors.length === 0) return [];
+
+  const rows: FleetMenuRow[] = [
+    {
+      label: `Fleet — ${executors.length === 1 ? '1 machine' : `${executors.length} machines`}`,
+      enabled: false,
+    },
+  ];
+  for (const executor of executors) {
+    const agents = executor.activeAgents === 1 ? '1 agent' : `${executor.activeAgents} agents`;
+    rows.push({
+      label: executor.online
+        ? `${executor.deviceName} — ${agents}`
+        : `${executor.deviceName} — ${agents} (offline)`,
+      enabled: executor.online,
+      deviceName: executor.deviceName,
+    });
+  }
+  return rows;
 }

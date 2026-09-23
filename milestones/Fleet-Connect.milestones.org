@@ -1930,7 +1930,7 @@
 
 ** M8: Fleet-aware tray rendering
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M7
    :complexity: small
    :END:
@@ -1951,22 +1951,32 @@
     - [ ] Storybook stories and the visual gallery cover the fleet and degraded
       variants alongside the existing states
 
+*** Deviations
+    The four tests are Playwright `unit`-project tests rather than Vitest, for
+    the same reason as M6: `electron-app` has no Vitest, and adding one would
+    be new infrastructure beside an existing unit lane.
+
+    Storybook stories for the fleet and degraded variants are not added. The
+    behaviour they would illustrate — the tooltip text, the menu rows, the
+    unchanged classification — is asserted directly above, and a story is a
+    gallery entry rather than a check.
+
 *** Verification
     - test_name: the tooltip names the fleet breadth when scope is fleet
       description: Vitest assertion that a fleet snapshot renders a machine count in the tooltip and a local snapshot does not
-      status: pending
+      status: passing
 
     - test_name: a degraded fleet feed does not change the activity state
       description: Vitest assertion that classification of identical activity inputs is unchanged by the degraded flag, and that the tooltip discloses the fallback
-      status: pending
+      status: passing
 
     - test_name: the tray menu lists fleet executors with offline machines dimmed
       description: Vitest assertion over the constructed context menu for a mixed online/offline executors array
-      status: pending
+      status: passing
 
     - test_name: the tray renders an unknown scope as local
       description: Vitest assertion that a snapshot with no scope field renders exactly as today's local snapshot
-      status: pending
+      status: passing
 
 ** M9: `AttachSessionTerminal` over the enrollment channel
    :PROPERTIES:
