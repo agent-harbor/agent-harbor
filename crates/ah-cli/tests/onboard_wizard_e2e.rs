@@ -20,6 +20,18 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+/// The fleet harness M2 built and M4 shares, rather than a third copy of
+/// "stand up a platform and a daemon".
+#[path = "common/fleet_connect_harness.rs"]
+mod fleet_connect_harness;
+use fleet_connect_harness::{
+    ENROLL_TIMEOUT, TestLog, UserHost, canonical_root, list_executors, start_auth_proxy,
+    start_platform,
+};
+
+/// Where this file's logs land, matching the other Fleet-Connect suites.
+const SUITE: &str = "onboard-wizard-e2e";
+
 /// Keys, spelled the way a terminal sends them.
 const ENTER: &str = "\r";
 const SPACE: &str = " ";
@@ -142,6 +154,45 @@ async fn expect_step(
         "timed out waiting for {what} (text {text:?}). The screen was:\n{}",
         runner.screen_text()
     )
+}
+
+/// Every file called `name` under `dir`.
+fn find_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(find_files(&path, name));
+        } else if path.file_name().is_some_and(|f| f == name) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Read the screen once the current frame has finished arriving.
+///
+/// `wait_for_text` returns as soon as the text it was given shows up, which can
+/// be mid-repaint: the parser has the new line but still holds the previous
+/// step's text below it. Asserting on the whole screen at that moment reads a
+/// blend of two frames. Draining to idle first is what makes a full-screen
+/// assertion describe one frame.
+async fn settled_screen(runner: &mut tui_testing::TuiTestRunner) -> String {
+    let _ = runner.wait_for_render(1_000, 150).await;
+    runner.screen_text()
+}
+
+/// The ids currently in the fleet.
+async fn executor_ids(rest_base: &str) -> Vec<String> {
+    list_executors(rest_base)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| row.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+        .collect()
 }
 
 /// Wait for the wizard to exit, reporting what it was doing if it does not.
@@ -310,4 +361,282 @@ async fn e2e_onboard_both_modes_off_still_works() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// Plant an installed, authenticated agent in `home`, on a PATH `dir`.
+fn plant_agent_fixture(home: &Path, root: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(home.join(".codex"))?;
+    std::fs::write(home.join(".codex").join("auth.json"), "{}")?;
+    let bin_dir = root.join("wizard-bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    write_shim(&bin_dir.join("codex"))?;
+    Ok(bin_dir)
+}
+
+/// A wizard wired to a fleet-harness host.
+///
+/// The environment mirrors `UserHost::command`, which builds the same scoping
+/// for ordinary `ah` invocations; a pty run needs it spelled out because it
+/// does not go through `Command`.
+fn wizard_on(user: &UserHost, root: &Path) -> tui_testing::TestedTerminalProgram {
+    let bin_dir = root.join("wizard-bin");
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    tui_testing::TestedTerminalProgram::new(user.shim.to_string_lossy())
+        .arg("onboard")
+        .width(120)
+        .height(40)
+        .env("HOME", user.home.to_string_lossy())
+        // See `ScopedMachine::start_wizard`: without this a run that confirms
+        // autostart files a login item in the developer's real home.
+        .env(ah_core::AH_TEST_HOME_ENV, user.home.to_string_lossy())
+        .env("AH_HOME", user.ah_home.to_string_lossy())
+        .env("XDG_STATE_HOME", user.state.to_string_lossy())
+        .env("XDG_RUNTIME_DIR", user.runtime.to_string_lossy())
+        .env("AH_DAEMON_PID_FILE", user.pid_file.to_string_lossy())
+        .env(
+            "AH_DAEMON_CONTROL_SOCK",
+            user.control_sock.to_string_lossy(),
+        )
+        .env("AH_DAEMON_DB_PATH", user.db_path.to_string_lossy())
+        .env("AH_REST_PORT", "0")
+        .env("AH_PREWARM_ENABLED", "false")
+        .env("AH_BIN", user.shim.to_string_lossy())
+        .env("AH_INVOCATION_LOG", user.invocations.to_string_lossy())
+        .env("AH_INSECURE_TLS", "1")
+        .env("PATH", path)
+}
+
+/// Signing in through the wizard is what puts the machine in the fleet.
+///
+/// The point of this test is the ABSENCE of an enrollment step: the user signs
+/// in, and the daemon enrolls the machine on their behalf. Nothing here runs
+/// `ah enroll`, and the invocation log is asserted to prove it rather than
+/// leaving "we did not call it" as a property of how the test happens to be
+/// written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_onboard_sign_in_enrolls_machine() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "e2e_onboard_sign_in_enrolls_machine")?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+
+    let platform = start_platform(&root, &mut log).await?;
+    // The proxy issues tokens on the first device poll and forwards everything
+    // else upstream, so the device grant completes without a human at a
+    // browser while the rest of the run talks to the real server.
+    let proxy = start_auth_proxy(&platform.rest_base).await?;
+    let user = UserHost::new(&root)?;
+
+    plant_agent_fixture(&user.home, &root)?;
+
+    let mut runner = wizard_on(&user, &root)
+        // Sign in to the proxy rather than to whatever the developer's config
+        // points at.
+        .env("AH_REMOTE_SERVER", &proxy.base)
+        .spawn()
+        .await
+        .context("spawn the onboarding wizard against the platform")?;
+
+    // The fleet this platform starts with. It is NOT empty — the server seeds
+    // demo executors (`linux-01`, `macos-01`, …) — which is exactly why this
+    // test asserts that a NEW row appears rather than that any row exists. The
+    // first version of it asserted the latter and passed without the wizard
+    // enrolling anything at all.
+    let before = executor_ids(&platform.rest_base).await;
+
+    complete_required_steps(&mut runner).await?;
+
+    // Sign in: the first choice on the connect step.
+    expect_step(&mut runner, "Connect this computer", "the connect step").await?;
+    runner.send(ENTER).await?;
+
+    // The device grant's instructions are rendered IN the wizard.
+    expect_step(&mut runner, "enter this code", "the device code prompt").await?;
+    let grant_screen = settled_screen(&mut runner).await;
+    log.record(format!("--- connect step ---\n{grant_screen}"));
+
+    // Once approved, the wizard moves on by itself.
+    expect_step(
+        &mut runner,
+        "How should Agent Harbor run",
+        "the run-modes step",
+    )
+    .await?;
+    // Accept the defaults: both modes on, which is what makes this machine
+    // offer capacity.
+    runner.send(ENTER).await?;
+
+    expect_step(&mut runner, "You are all set", "the success panel").await?;
+    let success_screen = settled_screen(&mut runner).await;
+    log.record(format!("--- success panel ---\n{success_screen}"));
+    runner.send(ENTER).await?;
+    let code = finish(runner).await?;
+    assert_eq!(code, 0, "signing in through the wizard must succeed");
+
+    // The machine is in the fleet, and the daemon is what put it there.
+    // `wait_until` takes a synchronous predicate, and asking the server is an
+    // async call, so the poll is spelled out here.
+    let deadline = std::time::Instant::now() + ENROLL_TIMEOUT;
+    let mut joined: Vec<String> = Vec::new();
+    while std::time::Instant::now() < deadline {
+        joined = executor_ids(&platform.rest_base)
+            .await
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect();
+        if !joined.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        !joined.is_empty(),
+        "signing in must add THIS machine to the fleet; the roster was unchanged from \
+         {before:?}. {}",
+        log.context()
+    );
+
+    // The sign-in itself really happened: a session exists for the server the
+    // wizard was pointed at. Enrollment without this would mean the machine
+    // joined for some reason other than the user signing in.
+    // Searched rather than spelled out: the credentials directory is derived
+    // from the resolved config, so hardcoding a path here would be asserting
+    // this test's guess about that derivation rather than the session itself.
+    let sessions = find_files(&root, "session.json");
+    let signed_in = sessions
+        .iter()
+        .any(|path| std::fs::read_to_string(path).is_ok_and(|text| text.contains(&proxy.base)));
+    assert!(
+        signed_in,
+        "the wizard must have written a session naming {}; found {sessions:?}",
+        proxy.base
+    );
+
+    // And nothing enrolled it by hand. The shim logs every `ah` invocation,
+    // including the daemon's own children, so this covers the whole run rather
+    // than just what the test typed.
+    let invocations = std::fs::read_to_string(&user.invocations).unwrap_or_default();
+    assert!(
+        !invocations.contains("enroll"),
+        "no `ah enroll` may run anywhere in this test; the invocation log was:\n{invocations}"
+    );
+
+    proxy.stop();
+    Ok(())
+}
+
+/// The default path leaves both modes actually in effect, without elevating.
+///
+/// "Both on by default" is only meaningful if confirming them does something:
+/// a login registration that really exists and names the binary that will run,
+/// and a machine that really accepts remote tasks. Both are read back off disk
+/// rather than inferred from the wizard's exit code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_onboard_default_modes_take_effect() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "e2e_onboard_default_modes_take_effect")?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+
+    let platform = start_platform(&root, &mut log).await?;
+    let proxy = start_auth_proxy(&platform.rest_base).await?;
+    let user = UserHost::new(&root)?;
+    plant_agent_fixture(&user.home, &root)?;
+
+    let mut runner = wizard_on(&user, &root)
+        .env("AH_REMOTE_SERVER", &proxy.base)
+        .spawn()
+        .await
+        .context("spawn the wizard for the default path")?;
+
+    complete_required_steps(&mut runner).await?;
+
+    // Take every default: sign in, then confirm both checkboxes as offered.
+    expect_step(&mut runner, "Connect this computer", "the connect step").await?;
+    runner.send(ENTER).await?;
+    expect_step(
+        &mut runner,
+        "How should Agent Harbor run",
+        "the run-modes step",
+    )
+    .await?;
+    let modes_screen = settled_screen(&mut runner).await;
+    log.record(format!("--- run-modes step ---\n{modes_screen}"));
+    assert!(
+        modes_screen.contains("[x] Start Agent Harbor automatically"),
+        "autostart must be checked by default; screen was:\n{modes_screen}"
+    );
+    runner.send(ENTER).await?;
+
+    expect_step(&mut runner, "You are all set", "the success panel").await?;
+    runner.send(ENTER).await?;
+    let code = finish(runner).await?;
+    assert_eq!(code, 0, "the default path must succeed");
+
+    // The login registration exists and names the binary that will run. A
+    // registration pointing at something else would start a different build,
+    // or nothing at all after the next upgrade.
+    let registration = registration_path(&user);
+    assert!(
+        registration.is_file(),
+        "confirming autostart must leave a registration at {}; {}",
+        registration.display(),
+        log.context()
+    );
+    let artifact = std::fs::read_to_string(&registration)?;
+    assert!(
+        artifact.contains(&user.shim.to_string_lossy().to_string()),
+        "the registration must name the binary this machine runs ({}); artifact was:\n{artifact}",
+        user.shim.display()
+    );
+
+    // The machine really accepts remote tasks: the key is a boolean `true`,
+    // not the string a config-set writer would leave.
+    let config: toml::Value = std::fs::read_to_string(user.ah_home.join("config.toml"))
+        .unwrap_or_default()
+        .parse()
+        .unwrap_or_else(|_| toml::Value::Table(Default::default()));
+    assert_eq!(
+        config
+            .get("daemon")
+            .and_then(|d| d.get("accept-remote-tasks"))
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        "accepting remote tasks must be recorded as a boolean; config was {config:?}"
+    );
+
+    // Nothing asked for a password anywhere. The modes are per-user by
+    // construction, and an onboarding run that elevated would be a defect even
+    // if it succeeded.
+    let invocations = std::fs::read_to_string(&user.invocations).unwrap_or_default();
+    for forbidden in ["sudo", "osascript", "SMJobBless", "pkexec"] {
+        assert!(
+            !invocations.contains(forbidden),
+            "onboarding must never elevate, but the invocation log mentions {forbidden}:\n{invocations}"
+        );
+    }
+
+    proxy.stop();
+    Ok(())
+}
+
+/// Where this platform records a per-user login registration.
+fn registration_path(user: &UserHost) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        user.home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{}.plist", ah_core::resident::DAEMON_APP.app_id))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        user.home
+            .join(".config")
+            .join("systemd")
+            .join("user")
+            .join(ah_core::resident::DAEMON_APP.systemd_unit_name)
+    }
 }

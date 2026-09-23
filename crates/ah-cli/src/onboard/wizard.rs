@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::login::device_flow as ah_cli_device_flow;
 use ah_core::onboard::connection::PlatformConnectionStatus;
-use ah_core::resident::{ModeUnavailable, ResidentMode, ResidentModes};
+use ah_core::resident::{ModeStatus, ModeUnavailable, ResidentMode, ResidentModes};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::prelude::*;
@@ -361,8 +361,21 @@ fn run_event_loop(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
     state: &mut WizardState,
 ) -> io::Result<Option<WizardOutcome>> {
+    // Repaint only when something changed.
+    //
+    // The loop polls so a sign-in in flight can notice the server's answer,
+    // and an unconditional draw on every poll would repaint eight times a
+    // second forever. That burns CPU for nothing, and it makes the pty output
+    // never go idle, which hangs any test tooling that drains to idle — the
+    // e2e runs for this wizard deadlocked on exactly that.
+    let mut needs_redraw = true;
+    let mut last_progress = state.connect.lock().expect("connect progress").clone();
+
     loop {
-        terminal.draw(|frame| render(frame, state))?;
+        if needs_redraw {
+            terminal.draw(|frame| render(frame, state))?;
+            needs_redraw = false;
+        }
 
         if state.cancelled {
             return Ok(None);
@@ -425,10 +438,22 @@ fn run_event_loop(
         if event::poll(std::time::Duration::from_millis(120))? {
             if let Event::Key(key) = event::read()? {
                 handle_key(state, key);
+                needs_redraw = true;
             }
         }
         if state.phase == WizardPhase::Connect {
+            // A grant that moved on — a code to show, an approval, a failure —
+            // is the other thing worth a repaint.
+            let progress = state.connect.lock().expect("connect progress").clone();
+            if progress != last_progress {
+                last_progress = progress;
+                needs_redraw = true;
+            }
+            let before = state.phase;
             settle_connect(state);
+            if state.phase != before {
+                needs_redraw = true;
+            }
         }
     }
 }
@@ -1020,7 +1045,7 @@ fn render_agent_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 /// Shared with the task driving the flow, because the device grant has to
 /// display a code and then wait: the wizard owns the screen, so the flow
 /// reports progress here instead of printing over it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectProgress {
     /// Nothing started yet.
     Idle,
@@ -1191,6 +1216,20 @@ fn settle_connect(state: &mut WizardState) {
     if let Some(account) = finished {
         state.connection.signed_in = true;
         state.connection.account = account;
+
+        // The modes were probed before the wizard started, when this machine
+        // was signed out — so remote-tasks came back `not-signed-in`. The user
+        // has just fixed that, in this very run, and a step that still told
+        // them to "sign in to enable" would be asking for something they had
+        // already done. `NotSignedIn` is the one reason a sign-in can clear,
+        // so it is the only one cleared here.
+        if state.modes.accept_remote_tasks.unavailable_reason == Some(ModeUnavailable::NotSignedIn)
+        {
+            let enabled = ResidentMode::AcceptRemoteTasks.default_enabled();
+            state.modes.accept_remote_tasks = ModeStatus::enabled(false);
+            state.modes_checked[1] = enabled;
+        }
+
         state.advance();
     }
 }

@@ -1715,7 +1715,7 @@
 
 ** M5: Onboarding backend and TUI sign-in / run-modes steps
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2 M4
    :complexity: medium
    :END:
@@ -1752,22 +1752,19 @@
       `ah server autostart`, and `ah server remote-tasks` remain the paths in
 
 *** Deviations
-    Every deliverable above is implemented. Six of the eight verification tests
-    pass, including the two e2e runs that need no platform server, which drive
-    the real binary through a real pty in `crates/ah-cli/tests/onboard_wizard_e2e.rs`.
-
-    The two remaining e2e tests (`e2e_onboard_sign_in_enrolls_machine`,
-    `e2e_onboard_default_modes_take_effect`) need a live platform server and a
-    daemon to enroll against, which the pty harness does not itself provide.
+    None. All eight verification tests pass, including four e2e runs in
+    `crates/ah-cli/tests/onboard_wizard_e2e.rs` that drive the real binary
+    through a real pty — two of them against a real platform server, auth proxy
+    and per-user daemon from the M2 fleet harness.
 
 *** Verification
     - test_name: e2e_onboard_sign_in_enrolls_machine
       description: Driving the real TUI wizard against a real server and daemon through the device flow makes the machine appear in the fleet, with no `ah enroll` invoked anywhere in the test
-      status: pending
+      status: passing
 
     - test_name: e2e_onboard_default_modes_take_effect
       description: A default-path wizard run leaves the login registration in place pointing at the current binary and the machine accepting remote tasks, with no elevation requested at any step
-      status: pending
+      status: passing
 
     - test_name: e2e_onboard_skip_sign_in_stays_local
       description: Skipping sign-in leaves a fully working local install that runs a real agent session, with no enrollment rows and no outbound platform requests

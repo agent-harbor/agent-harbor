@@ -378,6 +378,17 @@ filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_sour
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
+# platform server, an auth proxy and a per-user daemon, then drive the wizard
+# through the device grant on a pty and wait for the machine to appear in the
+# fleet. That is minutes of real work on a loaded machine, and the 30s default
+# terminates it mid-enrollment — reporting a timeout for a run that was making
+# progress. The two local-only tests in the same binary finish in seconds and
+# lose nothing by sharing the longer wall.
+filter = 'binary(onboard_wizard_e2e)'
+slow-timeout = { period = "120s", terminate-after = 3, grace-period = "15s" }
+
+[[profile.default.overrides]]
 # The production-derived Layer-4 budget test evaluates the shipped Nix Layer-2
 # expression and renders every downstream production recipe. Under the full
 # workspace schedule, unrelated Nix, Cargo, and host-heavy tests can starve that
