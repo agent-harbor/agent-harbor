@@ -29,9 +29,9 @@ to work identically regardless of agent type.
 │                                │                                             │
 │                                ▼                                             │
 │  ┌──────────────────────────────────────────────────────────────────────┐   │
-│  │                         TaskEvent (enum)                              │   │
-│  │                      [Defined in ah-core]                             │   │
-│  │                                                                       │   │
+│  │                        SessionEvent (enum)                           │   │
+│  │                  [Defined in ah-domain-types]                        │   │
+│  │                                                                      │   │
 │  │  Status, Log, Thought, ToolUse, ToolResult, FileEdit, UserInput,     │   │
 │  │  SandboxCommandStarted, SandboxCommandCompleted, RawAcpMessage...    │   │
 │  └──────────────────────────────────────────────────────────────────────┘   │
@@ -52,20 +52,22 @@ to work identically regardless of agent type.
 
 ## Crate Organization
 
-| Component                   | Location                           | Notes                                  |
-| --------------------------- | ---------------------------------- | -------------------------------------- |
-| `AgentActivitySource` trait | `ah-domain-types`                  | Producer interface                     |
-| `AgentActivitySink` trait   | `ah-domain-types`                  | Consumer interface                     |
-| `TaskEvent` enum            | `ah-core`                          | Existing event type (extend if needed) |
-| ACP client implementation   | `ah-agents/src/acp.rs`             | Shared by access point and TUI         |
-| Access point server         | `ah-cli/src/agent/access_point.rs` | Uses `ah-agents`                       |
-| ACP TUI client              | `ah-tui/src/acp_client.rs`         | Add dependency on `ah-agents`          |
+| Component                   | Location                           | Notes                                                         |
+| --------------------------- | ---------------------------------- | ------------------------------------------------------------- |
+| `AgentActivitySource` trait | `ah-domain-types`                  | Producer interface (parameterized with `Event = SessionEvent`)|
+| `AgentActivitySink` trait   | `ah-domain-types`                  | Consumer interface (parameterized with `Event = SessionEvent`)|
+| `SessionEvent` enum         | `ah-domain-types`                  | Canonical domain event enum (re-exported by `ah-core`)        |
+| Wire `SessionEvent` union   | `ah-rest-api-contract`             | Flat SSZ/JSON wire schema for REST and SSE                    |
+| ACP client implementation   | `ah-agents/src/acp.rs`             | Shared by access point and TUI                                |
+| Access point server         | `ah-cli/src/agent/access_point.rs` | Uses `ah-agents`                                              |
+| ACP TUI client              | `ah-tui/src/acp_client.rs`         | Consumes `SessionEvent` for view model rendering              |
 
 ### Dependency Graph
 
 ```
 ah-cli → ah-agents → ah-core → ah-domain-types
-ah-tui → ah-agents → ah-core → ah-domain-types  (add ah-agents dependency)
+ah-tui → ah-agents → ah-core → ah-domain-types
+ah-rest-api-contract → ah-domain-types
 ```
 
 No circular dependencies: `ah-agents` does not depend on `ah-cli` or `ah-tui`.
@@ -105,7 +107,7 @@ pub trait AgentActivitySource {
     /// Poll for the next buffered event (non-blocking).
     /// Returns `None` when no buffered events remain.
     /// Use `wait_for_events()` first to ensure events are available.
-    fn poll_event(&mut self) -> Option<TaskEvent>;
+    fn poll_event(&mut self) -> Option<SessionEvent>;
 
     /// Attach a sink to receive events immediately (push mode).
     /// When sinks are attached, events are forwarded to them and not buffered.
@@ -155,16 +157,17 @@ pub trait AgentActivitySink {
     ///
     /// The session_id identifies which agent session produced the event.
     /// Returns `true` to continue receiving events, `false` to detach this sink.
-    fn on_event(&mut self, session_id: &str, event: &TaskEvent) -> bool;
+    fn on_event(&mut self, session_id: &str, event: &SessionEvent) -> bool;
 
     /// Called when a session ends (agent process exited).
     fn on_session_ended(&mut self, session_id: &str, exit_code: Option<i32>);
 }
 ```
 
-## TaskEvent Extensions
+## SessionEvent Variants
 
-The existing `TaskEvent` in `ah-core` may need additional variants. Note that
+`SessionEvent` is canonically defined in `ah-domain-types` (re-exported by `ah-core`
+for backwards compatibility). Note that
 **terminal/create handling is internal** to the ACP client - it intercepts these
 requests, executes commands in the sandbox, and emits abstract events about
 command execution.
@@ -181,10 +184,10 @@ command execution.
 6. When command exits, ACP client emits `SandboxCommandCompleted` with exit status
 
 ```rust
-// Potential additions to TaskEvent in ah-core/src/task_manager.rs
+// Defined in ah-domain-types/src/session_event.rs
 
-pub enum TaskEvent {
-    // ... existing variants (Status, Log, Thought, ToolUse, ToolResult, FileEdit, UserInput) ...
+pub enum SessionEvent {
+    // Canonical variants (Status, Log, Thought, ToolUse, ToolResult, FileEdit, UserInput, etc.)
 
     /// A command or pipeline was started in the sandbox.
     /// This is an abstract event - the underlying ACP terminal/create is handled
@@ -254,7 +257,7 @@ pub struct PipelineSegmentStatus {
 Command output is delivered via the existing `Log` event with refinements:
 
 ```rust
-TaskEvent::Log {
+SessionEvent::Log {
     level: LogLevel::Info,  // or Debug for verbose output
     message: "<output line>",
     tool_execution_id: Some("<execution_id>"),  // Links to SandboxCommandStarted
@@ -314,7 +317,7 @@ impl AcpAgentSession {
 impl AgentActivitySource for AcpAgentSession {
     fn session_id(&self) -> &str { &self.session_id }
     fn state(&self) -> SessionState { self.state }
-    fn poll_event(&mut self) -> Option<TaskEvent> { /* ... */ }
+    fn poll_event(&mut self) -> Option<SessionEvent> { /* ... */ }
     fn is_ended(&self) -> bool { /* ... */ }
 }
 ```
@@ -346,7 +349,7 @@ impl AcpAgentPool {
 
     /// Poll all sessions for events.
     /// Returns (session_id, event) pairs.
-    pub fn poll_all(&mut self) -> Vec<(String, TaskEvent)>;
+    pub fn poll_all(&mut self) -> Vec<(String, SessionEvent)>;
 }
 ```
 
@@ -431,10 +434,10 @@ impl TerminalCommandExecutor {
 
     /// Poll terminal for output updates.
     /// Returns TerminalOutput event if new output available.
-    pub fn poll_output(&mut self, terminal_id: &str) -> Option<TaskEvent>;
+    pub fn poll_output(&mut self, terminal_id: &str) -> Option<SessionEvent>;
 
     /// Wait for terminal to exit (async).
-    pub async fn wait_for_exit(&mut self, terminal_id: &str) -> Option<TaskEvent>;
+    pub async fn wait_for_exit(&mut self, terminal_id: &str) -> Option<SessionEvent>;
 
     /// Release terminal (kill if running).
     pub async fn release(&mut self, terminal_id: &str);
@@ -463,22 +466,22 @@ loop {
     // Consume buffered events (non-blocking)
     while let Some((sid, event)) = pool.poll_event() {
         match &event {
-            TaskEvent::RawAcpMessage { raw_json, method, .. } => {
+            SessionEvent::RawAcpMessage { raw_json, method, .. } => {
                 // Passthrough: forward raw message (with ID rewriting)
                 let mut msg: serde_json::Value = serde_json::from_str(raw_json)?;
                 rewriter.restore_response(&mut msg);
                 session_registry.broadcast(&sid, &serde_json::to_string(&msg)?);
             }
-            TaskEvent::SandboxCommandStarted { execution_id, command, session_socket_path, .. } => {
+            SessionEvent::SandboxCommandStarted { execution_id, command, session_socket_path, .. } => {
                 // Translate to show-sandbox-execution terminal/create for downstream clients
                 let follower_cmd = build_follower_command(execution_id, command, session_socket_path);
                 session_registry.broadcast(&sid, &follower_cmd);
             }
-            TaskEvent::Log { tool_execution_id: Some(exec_id), message, .. } => {
+            SessionEvent::Log { tool_execution_id: Some(exec_id), message, .. } => {
                 // Command output - forward as session/update
                 session_registry.broadcast(&sid, &format_output_event(exec_id, message));
             }
-            TaskEvent::SandboxCommandCompleted { execution_id, exit_code, .. } => {
+            SessionEvent::SandboxCommandCompleted { execution_id, exit_code, .. } => {
                 // Command finished - notify downstream
                 session_registry.broadcast(&sid, &format_completion_event(execution_id, exit_code));
             }
@@ -525,7 +528,7 @@ struct TuiActivitySink {
 }
 
 impl AgentActivitySink for TuiActivitySink {
-    fn on_event(&mut self, session_id: &str, event: &TaskEvent) -> bool {
+    fn on_event(&mut self, session_id: &str, event: &SessionEvent) -> bool {
         let row = convert_to_activity_row(event);
         self.activity_tx.send(row).is_ok()
     }
@@ -555,11 +558,11 @@ struct ClaudeOutputParser {
 impl AgentActivitySource for ClaudeOutputParser {
     fn session_id(&self) -> &str { &self.session_id }
 
-    fn poll_event(&mut self) -> Option<TaskEvent> {
+    fn poll_event(&mut self) -> Option<SessionEvent> {
         // Parse stdout/stderr to detect:
-        // - "Thinking..." → TaskEvent::Thought
-        // - "Running: <cmd>" → TaskEvent::ToolUse
-        // - File edit markers → TaskEvent::FileEdit
+        // - "Thinking..." → SessionEvent::Thought
+        // - "Running: <cmd>" → SessionEvent::ToolUse
+        // - File edit markers → SessionEvent::FileEdit
         // etc.
     }
 }
@@ -579,9 +582,9 @@ while let Some(event) = parser.poll_event() {
 2. ✅ Defined `AgentActivitySource` and `AgentActivitySink` traits
 3. ✅ Defined `SessionState` enum (Created, Initializing, Active, WaitingForInput, Completed, Failed)
 
-### Phase 2: Extend TaskEvent in ah-core ✅ (completed in commit 825ef947)
+### Phase 2: Consolidate SessionEvent in ah-domain-types ✅
 
-**Extended code:** `crates/ah-core/src/task_manager.rs` now includes:
+**Canonical code:** `crates/ah-domain-types/src/session_event.rs` (re-exported by `crates/ah-core/src/task_manager.rs` and `crates/ah-rest-api-contract`):
 
 1. ✅ `SandboxCommandStarted` variant (execution_id, command, cwd, session_socket_path, ts)
 2. ✅ `SandboxCommandCompleted` variant (execution_id, exit_code, signal, stats, pipeline_status, ts)
@@ -625,7 +628,7 @@ _Implementation status (completed in commit 825ef947):_
    - Implements `AgentActivitySource` trait for unified event interface
    - Integrates terminal execution via `TerminalCommandExecutor`
    - Uses `MessageRewriter` for ID rewriting
-   - ⚠️ **Gap**: ACP message → TaskEvent translation is incomplete (see gaps below)
+   - ⚠️ **Gap**: ACP message → SessionEvent translation is incomplete (see gaps below)
 2. ✅ `AcpAgentPool` implemented in `crates/ah-agents/src/acp_pool.rs`
    - Multi-session pool management
    - Cross-session event polling
@@ -641,12 +644,12 @@ _Implementation status (completed in commit 825ef947):_
 
 _Known implementation gaps in `AcpAgentSession`:_
 
-1. **Incomplete ACP → TaskEvent translation** (`acp_session.rs:775-792`)
+1. **Incomplete ACP → SessionEvent translation** (`acp_session.rs:775-792`)
    - Currently only extracts `thought` field from `session/update` messages
    - All other message types produce only `RawAcpMessage` events
    - Missing translations: tool calls, tool results, errors, status changes, etc.
-   - The `ah-acp-bridge` crate has `task_event_to_notification()` (TaskEvent → ACP) but the reverse direction needs implementation
-   - Consider adding `acp_notification_to_task_event()` to `ah-acp-bridge` and calling it from `AcpAgentSession`
+   - The `ah-acp-bridge` crate has `session_event_to_notification()` (SessionEvent → ACP) but the reverse direction needs implementation
+   - Consider adding `acp_notification_to_session_event()` to `ah-acp-bridge` and calling it from `AcpAgentSession`
 
 2. **Hardcoded exit code and output stats** (`acp_session.rs:707-714`)
    - `SandboxCommandCompleted` always reports `exit_code: Some(0)` and zero output stats
@@ -675,7 +678,7 @@ _Integration status (completed in commit 825ef947):_
 1. ✅ `access_point.rs` now imports `MessageRewriter` and `TerminalCommandExecutor` from `ah-agents`
 2. ✅ `MessageRewriter` used for all ID rewriting (replaces inline code)
 3. ✅ `TerminalCommandExecutor` used for terminal/create interception (replaces direct `PassthroughRecorder` usage)
-4. Raw ACP passthrough still preserves all data via `RawAcpMessage` TaskEvent variant
+4. Raw ACP passthrough still preserves all data via `RawAcpMessage` SessionEvent variant
 5. Existing tests continue to pass with shared components
 
 _Remaining work:_
@@ -691,19 +694,19 @@ which feeds the REST server's SSE event stream. This enables consistent event de
 regardless of consumption mode:
 
 ```
-AcpAgentSession → TaskEvents → Local TaskManager → REST Server → SSE Events
+AcpAgentSession → SessionEvents → Local TaskManager → REST Server → SSE Events
                                       ↓
                               Dashboard TUI (local)
 
                               Dashboard TUI (remote) ← SSE Events ← REST Server
 ```
 
-**Completed in commit 825ef947:**
+**Completed:**
 
 - ✅ `TaskManagerSink` implemented in `ah-agents` - adapter from `AgentActivitySource` to TaskManager broadcast channels
-- ✅ New `TaskEvent` variants (`SandboxCommandStarted`, `SandboxCommandCompleted`, `RawAcpMessage`) added to `ah-core`
-- ✅ `ah-acp-bridge` updated to translate new `TaskEvent` variants to ACP notifications
-- ✅ `ah-tui/src/acp_client.rs` handles new `TaskEvent` variants in `task_event_to_session_event()`
+- ✅ New `SessionEvent` variants (`SandboxCommandStarted`, `SandboxCommandCompleted`, `RawAcpMessage`) added to `ah-domain-types`
+- ✅ `ah-acp-bridge` updated to translate `SessionEvent` variants to ACP notifications
+- ✅ `ah-tui/src/acp_client.rs` handles `SessionEvent` variants in `task_event_to_session_event()`
 
 **Existing code (still to refactor):**
 
@@ -712,15 +715,15 @@ AcpAgentSession → TaskEvents → Local TaskManager → REST Server → SSE Eve
 
 **Existing tests to update:**
 
-- `crates/ah-tui/tests/event_processing_tests.rs` - TaskEvent processing and activity line generation
+- `crates/ah-tui/tests/event_processing_tests.rs` - SessionEvent processing and activity line generation
 - `crates/ah-tui/tests/prd_input_tests.rs` - Input handling tests
 
 _Remaining integration tasks:_
 
 1. ~~Implement `AgentActivitySink` for local TaskManager~~ ✅ Done via `TaskManagerSink`
-2. Update REST server SSE endpoints to stream the new `SandboxCommandStarted`/`Completed` TaskEvent variants
+2. Update REST server SSE endpoints to stream the new `SandboxCommandStarted`/`Completed` SessionEvent variants
 3. **Refactor `ah-tui/src/acp_client.rs` to use `AcpAgentSession`** - Currently duplicates ACP client logic (implements `acp::Client` directly). Should instead use `AcpAgentSession` from `ah-agents` and consume events via the push API or `TaskManagerSink` adapter.
-4. ✅ Convert `TaskEvent` → `AgentActivityRow` for TUI rendering (handled in view model)
+4. ✅ Convert `SessionEvent` → `AgentActivityRow` for TUI rendering (handled in view model)
 
 _Design goal:_ `AcpAgentSession` should be the **single ACP client implementation** that handles:
 
@@ -749,11 +752,11 @@ This section consolidates all known implementation gaps for easy tracking:
 
 ### High Priority (Core Functionality)
 
-| Gap                                    | Location                 | Description                                                                                                                                            |
-| -------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Incomplete ACP → TaskEvent translation | `acp_session.rs:775-792` | Only extracts `thought` from `session/update`; all other message types produce `RawAcpMessage`. Need to implement full translation in `ah-acp-bridge`. |
-| Hardcoded exit code                    | `acp_session.rs:707-708` | `SandboxCommandCompleted` always reports `exit_code: Some(0)`. Need to propagate from `PassthroughRecorder::run()`.                                    |
-| Hardcoded output stats                 | `acp_session.rs:709-714` | Output stats (stdout_bytes, stderr_bytes, etc.) are zeros. `TerminalCommandExecutor` needs to expose this data.                                        |
+| Gap                                       | Location                 | Description                                                                                                                                               |
+| ----------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Incomplete ACP → SessionEvent translation | `acp_session.rs:775-792` | Only extracts `thought` from `session/update`; all other message types produce `RawAcpMessage`. Need to implement full translation in `ah-acp-bridge`.    |
+| Hardcoded exit code                       | `acp_session.rs:707-708` | `SandboxCommandCompleted` always reports `exit_code: Some(0)`. Need to propagate from `PassthroughRecorder::run()`.                                       |
+| Hardcoded output stats                    | `acp_session.rs:709-714` | Output stats (stdout_bytes, stderr_bytes, etc.) are zeros. `TerminalCommandExecutor` needs to expose this data.                                           |
 
 ### Migration Work
 
@@ -765,9 +768,9 @@ This section consolidates all known implementation gaps for easy tracking:
 
 ### REST/SSE Integration
 
-| Gap                                     | Location    | Description                                                       |
-| --------------------------------------- | ----------- | ----------------------------------------------------------------- |
-| SSE streaming of new TaskEvent variants | REST server | `SandboxCommandStarted`/`Completed` events need SSE serialization |
+| Gap                                        | Location    | Description                                                          |
+| ------------------------------------------ | ----------- | -------------------------------------------------------------------- |
+| SSE streaming of new SessionEvent variants | REST server | `SandboxCommandStarted`/`Completed` events need SSE serialization    |
 
 ### Code Duplication to Consolidate
 
@@ -784,6 +787,7 @@ The following functionality currently exists in multiple places and should use t
 - `crates/ah-cli/src/agent/access_point.rs` - Current access point implementation
 - `crates/ah-tui/src/acp_client.rs` - Current ACP client implementation
 - `crates/ah-tui/src/view_model/task_execution.rs` - Current `AgentActivityRow`
-- `crates/ah-core/src/task_manager.rs` - `TaskEvent` and `TaskManager` trait
+- `crates/ah-domain-types/src/session_event.rs` - Canonical `SessionEvent` definition
+- `crates/ah-core/src/task_manager.rs` - `SessionEvent` re-export and `TaskManager` trait
 - `crates/ah-recorder/src/passthrough_recorder.rs` - PassthroughRecorder for terminal execution
 - `crates/ah-acp-bridge/src/lib.rs` - Existing event translation utilities

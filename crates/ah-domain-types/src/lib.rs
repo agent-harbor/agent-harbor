@@ -33,6 +33,7 @@ pub mod remote_view;
 pub mod repository;
 pub mod scheduled_task;
 pub mod session;
+pub mod session_event;
 pub mod session_spec;
 pub mod session_supervision;
 pub mod speech_events;
@@ -62,6 +63,11 @@ pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransp
 pub use multi_os::*;
 pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionLiveness, SessionState};
+pub use session_event::{
+    DelegationKind, ModalityTokenUsage, OrchestrationKind, OutputStats, PipelineSegmentStatus,
+    PlanEntry, PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
+    TokenUsage, TokenUsagePhase, TokenUsageSource,
+};
 pub use session_spec::SessionSpec;
 pub use session_supervision::{
     ActivationPayloadIdentity, ActivationPayloadSource, AhrContinuationCheckpoint, AhrImportMode,

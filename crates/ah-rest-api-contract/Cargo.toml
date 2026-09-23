@@ -16,7 +16,7 @@ utoipa = ["dep:utoipa"]
 
 [dependencies]
 ah-config-types = { workspace = true, features = ["utoipa"] }
-ah-domain-types = { workspace = true, features = ["utoipa"] }
+ah-domain-types = { workspace = true, features = ["utoipa", "ssz"] }
 chrono = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }

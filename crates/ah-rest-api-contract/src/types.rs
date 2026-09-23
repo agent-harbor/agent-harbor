@@ -3689,6 +3689,140 @@ impl Default for TokenUsage {
     }
 }
 
+impl From<&ah_domain_types::TokenUsageSource> for TokenUsageSource {
+    fn from(source: &ah_domain_types::TokenUsageSource) -> Self {
+        match source {
+            ah_domain_types::TokenUsageSource::Unknown => Self::Unknown,
+            ah_domain_types::TokenUsageSource::ProviderReported => Self::ProviderReported,
+            ah_domain_types::TokenUsageSource::SessionFile => Self::SessionFile,
+            ah_domain_types::TokenUsageSource::ProxyResponse => Self::ProxyResponse,
+            ah_domain_types::TokenUsageSource::TokenizerEstimate => Self::TokenizerEstimate,
+        }
+    }
+}
+
+impl From<&TokenUsageSource> for ah_domain_types::TokenUsageSource {
+    fn from(source: &TokenUsageSource) -> Self {
+        match source {
+            TokenUsageSource::Unknown => Self::Unknown,
+            TokenUsageSource::ProviderReported => Self::ProviderReported,
+            TokenUsageSource::SessionFile => Self::SessionFile,
+            TokenUsageSource::ProxyResponse => Self::ProxyResponse,
+            TokenUsageSource::TokenizerEstimate => Self::TokenizerEstimate,
+        }
+    }
+}
+
+impl From<&ah_domain_types::TokenUsagePhase> for TokenUsagePhase {
+    fn from(phase: &ah_domain_types::TokenUsagePhase) -> Self {
+        match phase {
+            ah_domain_types::TokenUsagePhase::Input => Self::Input,
+            ah_domain_types::TokenUsagePhase::Cache => Self::Cache,
+            ah_domain_types::TokenUsagePhase::Output => Self::Output,
+            ah_domain_types::TokenUsagePhase::ToolInput => Self::ToolInput,
+        }
+    }
+}
+
+impl From<&TokenUsagePhase> for ah_domain_types::TokenUsagePhase {
+    fn from(phase: &TokenUsagePhase) -> Self {
+        match phase {
+            TokenUsagePhase::Input => Self::Input,
+            TokenUsagePhase::Cache => Self::Cache,
+            TokenUsagePhase::Output => Self::Output,
+            TokenUsagePhase::ToolInput => Self::ToolInput,
+        }
+    }
+}
+
+impl From<&ah_domain_types::ModalityTokenUsage> for ModalityTokenUsage {
+    fn from(detail: &ah_domain_types::ModalityTokenUsage) -> Self {
+        Self {
+            phase: TokenUsagePhase::from(&detail.phase),
+            modality: detail.modality.as_bytes().to_vec(),
+            tokens: detail.tokens,
+        }
+    }
+}
+
+impl From<&ModalityTokenUsage> for ah_domain_types::ModalityTokenUsage {
+    fn from(detail: &ModalityTokenUsage) -> Self {
+        Self {
+            phase: ah_domain_types::TokenUsagePhase::from(&detail.phase),
+            modality: String::from_utf8_lossy(&detail.modality).to_string(),
+            tokens: detail.tokens,
+        }
+    }
+}
+
+impl From<&ah_domain_types::TokenUsage> for TokenUsage {
+    fn from(usage: &ah_domain_types::TokenUsage) -> Self {
+        Self {
+            source: TokenUsageSource::from(&usage.source),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            input_cached_tokens: usage.input_cached_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_creation_ephemeral_5m_input_tokens: usage
+                .cache_creation_ephemeral_5m_input_tokens,
+            cache_creation_ephemeral_1h_input_tokens: usage
+                .cache_creation_ephemeral_1h_input_tokens,
+            cached_content_tokens: usage.cached_content_tokens,
+            input_audio_tokens: usage.input_audio_tokens,
+            output_audio_tokens: usage.output_audio_tokens,
+            output_reasoning_tokens: usage.output_reasoning_tokens,
+            output_thoughts_tokens: usage.output_thoughts_tokens,
+            accepted_prediction_tokens: usage.accepted_prediction_tokens,
+            rejected_prediction_tokens: usage.rejected_prediction_tokens,
+            tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
+            server_web_search_requests: usage.server_web_search_requests,
+            modality_details: usage.modality_details.iter().map(ModalityTokenUsage::from).collect(),
+            raw_provider_usage_json: usage
+                .raw_provider_usage_json
+                .as_ref()
+                .map(|json| json.as_bytes().to_vec()),
+        }
+    }
+}
+
+impl From<&TokenUsage> for ah_domain_types::TokenUsage {
+    fn from(usage: &TokenUsage) -> Self {
+        Self {
+            source: ah_domain_types::TokenUsageSource::from(&usage.source),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            input_cached_tokens: usage.input_cached_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_creation_ephemeral_5m_input_tokens: usage
+                .cache_creation_ephemeral_5m_input_tokens,
+            cache_creation_ephemeral_1h_input_tokens: usage
+                .cache_creation_ephemeral_1h_input_tokens,
+            cached_content_tokens: usage.cached_content_tokens,
+            input_audio_tokens: usage.input_audio_tokens,
+            output_audio_tokens: usage.output_audio_tokens,
+            output_reasoning_tokens: usage.output_reasoning_tokens,
+            output_thoughts_tokens: usage.output_thoughts_tokens,
+            accepted_prediction_tokens: usage.accepted_prediction_tokens,
+            rejected_prediction_tokens: usage.rejected_prediction_tokens,
+            tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
+            server_web_search_requests: usage.server_web_search_requests,
+            modality_details: usage
+                .modality_details
+                .iter()
+                .map(ah_domain_types::ModalityTokenUsage::from)
+                .collect(),
+            raw_provider_usage_json: usage
+                .raw_provider_usage_json
+                .as_ref()
+                .map(|json| String::from_utf8_lossy(json).to_string()),
+        }
+    }
+}
+
 /// LLM API request event — captured when request tracking is enabled
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -4353,58 +4487,8 @@ pub struct SessionLeadershipMigratedEvent {
 ///
 /// See `specs/Agent-Question-Automation.md` §"Synchronous Blocking
 /// Questions vs. Async Feedback Requests".
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    ssz_derive::Encode,
-    ssz_derive::Decode,
-)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-#[ssz(enum_behaviour = "tag")]
-pub enum SessionAgentQuestionKind {
-    /// A bare free-form text prompt.
-    FreeForm,
-    /// Pick exactly one option.
-    SingleChoice,
-    /// Pick one or more options.
-    MultiChoice,
-    /// A yes/no approval.
-    Confirmation,
-}
-
-/// A single selectable option carried by a [`SessionAgentQuestionEvent`] for a
-/// choice-kind question, mirroring `QuestionOption` in
-/// `crates/ah-scenario-format/src/model.rs` (same field names / camelCase serde)
-/// so the contract event and the scenario-format event stay consistent.
-///
-/// This is the value-level shape the [`crate::SessionEvent::agent_question`]
-/// constructor takes; it is JSON-encoded into
-/// [`SessionAgentQuestionEvent::options_json`] for the SSZ wire.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct SessionAgentQuestionOption {
-    /// Optional stable id (used by Codex/ACP; else keyed by label).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// Human-readable label (required).
-    pub label: String,
-    /// Optional longer description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Optional example/artifact preview.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<String>,
-    /// Optional recommendation hint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recommended: Option<bool>,
-}
+// Re-exported canonically from `ah-domain-types`
+pub use ah_domain_types::session_event::{SessionAgentQuestionKind, SessionAgentQuestionOption};
 
 /// Session-lifecycle event: the native/third-party agent is **blocked on a
 /// question** and the session has parked awaiting an answer.

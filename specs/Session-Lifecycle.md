@@ -1,7 +1,7 @@
 ---
 title: Session Lifecycle and the Session Abstraction
-status: Draft
-last_updated: 2026-09-11
+status: Implemented
+last_updated: 2026-09-23
 ---
 
 # Session Lifecycle and the Session Abstraction
@@ -10,21 +10,15 @@ last_updated: 2026-09-11
 
 Agent Harbor's core promise is that **a session keeps making progress** — the user starts a
 task once and the system continues it across as many agent processes, restarts, and even
-machines as needed. Today the codebase has no abstraction that expresses this directly:
-[`RunningAgent`](RunningAgent.md) is purely a handle to a _live agent process_, and a session's
-_persisted_ state (the AHR recording and the agent's native session file) is handled by a
-separate set of types (`AgentExecutor`, `AgentSessionWriter`, `SessionForker`). Message
-delivery is split across two unmerged paths (push to a live recorder vs. an append-only
-instructions inbox read on the next iteration), and there is no state that says "this session
-has no live process; deliver by resuming it."
+machines as needed.
 
-This spec introduces the **`Session`** abstraction: the durable identity of a unit of agent
+This spec defines the **`Session`** abstraction: the durable identity of a unit of agent
 work that is _aware of whether a live agent process currently backs it_, and that exposes a
 single way to deliver a message and continue — whether by pushing to the live process or by
-restoring the session and resuming. It is the foundation for two capabilities specified
-elsewhere: the Manager Agent replying to an agent's question
-([`Manager-Agent.md`](Manager-Agent.md) §Manager Decision-Making and Autonomy) and migrating a
-session's leadership to another executor
+restoring the session and resuming. It is fully implemented and operational across `ah-core`,
+`ah-rest-api-contract`, `ah-server`, `ah-agents`, and `ah-tui`. It powers the Manager Agent
+replying to an agent's question ([`Manager-Agent.md`](Manager-Agent.md) §Manager Decision-Making
+and Autonomy) and migrating a session's leadership to another executor
 ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)).
 
 ## Goals
@@ -148,15 +142,15 @@ process or a freshly resumed one is invisible above the `Session` boundary.
 ## Session Lifecycle Events
 
 The `Session` emits canonical, timestamped transition events into the recorded session stream
-(extending the `SessionEvent` model, which today has no such variants). These are the source
-of truth other subsystems consume:
+(implemented as first-class variants in `ah-rest-api-contract::types::SessionEvent` and `.ahr` streams).
+These are the source of truth other subsystems consume:
 
 | Event                  | Emitted when                                                                                                                                             |
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SessionStarted`       | The session's first live process starts.                                                                                                                 |
-| `SessionAwaitingInput` | The session requests input and parks (goes `Dormant` waiting on a human/Manager reply). Carries the request that opened it (e.g. a feedback-request id). |
-| `SessionResumed`       | A queued/delivered message causes the session to leave `Dormant` (carries the deliverer: human, Manager, or system).                                     |
-| `SessionEnded`         | The session terminates (completed / failed / cancelled).                                                                                                 |
+| `SessionStarted`       | The session's first live process starts (`SessionEvent::session_started`).                                                                               |
+| `SessionAwaitingInput` | The session requests input and parks (goes `Dormant` waiting on a human/Manager reply). Carries the request that opened it (`SessionEvent::session_awaiting_input`). |
+| `SessionResumed`       | A queued/delivered message causes the session to leave `Dormant` (carries the deliverer: human, Manager, or system; `SessionEvent::session_resumed`).     |
+| `SessionEnded`         | The session terminates (completed / failed / cancelled; `SessionEvent::session_ended`).                                                                 |
 
 These events let the UI show live-vs-dormant accurately, let the analytics
 [Session Activity Model](Session-Analytics.md#session-activity-model-idle-non-idle-turn)
