@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1's full `just test-rust` now runs end to end under the dev env on this workstation -- 21065/21202 workspace tests pass plus the platform leg's 909, with every red a live-agent / WinFsp-sandbox / non-Windows-platform / contract-snapshot test that CI itself runs `continue-on-error` on Windows. What unblocked it was a provider-compile crash fix (io-mon shim `-d:useMalloc`, shipped and flake-pinned) plus reclaiming disk; neither was a CI-runner requirement after all. The remaining infrastructure work: a worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. Store dedup of the shared Rust distribution across rustc/cargo/clippy/rustfmt is now DELIVERED: the materialize-time sibling clone handled the sequential case, and the concurrent-realize race it cannot catch is closed by the post-hoc `repro store optimise` pass (landed in reprobuild), measured reclaiming 2.17 GiB across the four Rust prefixes on the live store (M8). The npm provisioning channel that this note once listed as remaining is DONE: all ten coding agents now carry both an interface and a vendor realization (the catalog's `inventory/upstream.toml`), with gemini-cli/qwen-code realized from their npm bundles and claude-code-acp/amp with committed dependency closures. The from-source tier (`packages/source/<agent>/`) is now STARTED: a `from-source-npm` convention (fetch -> offline `file:` mirror of the committed npm build closure -> `npm ci --offline` -> upstream bundle -> node launcher), its `node_package` constructor and the first recipe (`gemini-cli` from source, 1356-archive closure manifest) are landed and compile into the provider; the rust agents (codex/goose) reuse the existing from-source-cargo convention atop the Rust 1.94 toolchain floor (bumped this session). What remains there is compute-bound: authoring each recipe's committed vendor manifest and running the heavy builds.
+  :next_steps: M1's full `just test-rust` now runs end to end under the dev env on this workstation -- 21065/21202 workspace tests pass plus the platform leg's 909, with every red a live-agent / WinFsp-sandbox / non-Windows-platform / contract-snapshot test that CI itself runs `continue-on-error` on Windows. What unblocked it was a provider-compile crash fix (io-mon shim `-d:useMalloc`, shipped and flake-pinned) plus reclaiming disk; neither was a CI-runner requirement after all. The remaining infrastructure work: a worker whose network can be denied after the fetch step turns M2's `e2e_cargo_built_tool_tier_from_source` green AND is what M8's clean-machine rehearsal needs. Store dedup of the shared Rust distribution across rustc/cargo/clippy/rustfmt is now DELIVERED: the materialize-time sibling clone handled the sequential case, and the concurrent-realize race it cannot catch is closed by the post-hoc `repro store optimise` pass (landed in reprobuild), measured reclaiming 2.17 GiB across the four Rust prefixes on the live store (M8). The npm provisioning channel that this note once listed as remaining is DONE: all ten coding agents now carry both an interface and a vendor realization (the catalog's `inventory/upstream.toml`), with gemini-cli/qwen-code realized from their npm bundles and claude-code-acp/amp with committed dependency closures. The from-source tier (`packages/source/<agent>/`) is now STARTED: a `from-source-npm` convention (fetch -> committed npm build closure loaded into a private npm cache -> offline `npm ci` -> upstream bundle -> node launcher), its `node_package` constructor and the first recipe (`gemini-cli` from source, 1464-archive closure plus a corrected lock) are landed; a real portable-mode build on this workstation now runs fetch through upstream's full bundle pipeline, and the one unconfirmed step is install + publish to the shared cache (run stopped by host memory pressure from other workloads); the rust agents (codex/goose) reuse the existing from-source-cargo convention atop the Rust 1.94 toolchain floor (bumped this session). What remains there is compute-bound: authoring each recipe's committed vendor manifest and running the heavy builds.
   :last_updated: 2026-09-21
   :current_milestone: M8
   :executive_summary: M0, M2, M3, M4 and M9 are complete; M1, M5, M6, M7 and M8 are partially complete with every residue named. All four test legs pass on Windows with env.ps1 absent, `prek run --all-files` is green across 27 hooks, and the Electron MSI target builds under the activated environment. The pinned CLI tool tier is realized from source end to end: all eight tools were fetched from a pinned digest, had their closures materialised from a committed manifest, compiled with no network access, and then run. All 35 packages are in the shared cache, and a generated coverage report now says, for every package and platform, whether a gap is upstream's or ours.
@@ -1496,12 +1496,14 @@
           reprobuild-packages, this session), the npm analog of
           =from-source-cargo= end to end:
           - =libs/repro_project_dsl/.../npm_vendor.nim= emits the vendor
-            action — curl each closure archive to a verified cache, copy into
-            =tarballs/=, then sed-rewrite the fetched lockfile's =resolved=
-            URLs to =file:tarballs/<name>.tgz= and drop =integrity=, the
-            offline =file:= mirror =npm ci --offline= installs from. (This is
-            the working offline path: =npm cache add= is broken in npm 11,
-            which reads a local tarball path as a git spec.)
+            action — curl each closure archive to a verified download cache
+            (keyed by the URL's host-relative path), then load it into a
+            PRIVATE npm cache with =npm cache add file:<archive>=, leaving the
+            lockfile untouched; the build installs from that cache offline.
+            (Superseded design, recorded under "The real build" below: a
+            =file:tarballs/…= lockfile rewrite. And =npm cache add= is not
+            broken — a BARE relative path is read as a GitHub shorthand; an
+            explicit =file:= spec works.)
           - =libs/repro_standard_provider/.../conventions/from_source_npm.nim=
             recognises an npm source recipe (no in-tree =package.json= build
             driver, a committed build-closure manifest, =node= in
@@ -1509,15 +1511,17 @@
             fetch -> vendor -> synthesis sentinel; registered before the
             in-tree jsts convention so it wins for a source recipe.
           - =libs/repro_dsl_stdlib/.../constructors/node_package.nim= is the
-            =build:=-block pipeline: depend on the convention's vendor by id +
-            stamp, =npm ci --offline= + =npm run <bundle>=, then install the
-            bundle under =usr/lib/<name>/= with a bash + =.cmd= launcher pair
-            at =usr/bin/<name>= that execs =node= on it (a JS bundle only runs
-            under node, so the installed entry is a launcher, not a copied
-            binary).
+            =build:=-block pipeline: emit its own fetch + vendor, run =npm ci=
+            + =npm run <bundle>= with =npm_config_cache= pointed at the private
+            cache and =npm_config_offline=true=, then install ONLY the bundle
+            directory (+ =package.json=) under =usr/lib/<command>/= with a
+            bash + =.cmd= launcher pair at =usr/bin/<command>= that execs
+            =node= on it (a JS bundle only runs under node, so the installed
+            entry is a launcher, not a copied binary).
           - =reprobuild-packages/packages/source/gemini-cli/repro.nim= is the
-            first recipe, with its 1356-archive =npm-build-closure.manifest=
-            committed beside it (the same closure =installClosure= validated).
+            first recipe, with its =npm-build-closure.manifest= (1464 archives)
+            and a corrected =npm-build-closure.package-lock.json= committed
+            beside it.
 
           All four compile, and — beyond compilation — the tier is verified
           THROUGH THE REAL ENGINE at graph-emission depth, which is what
@@ -1539,12 +1543,61 @@
           as =from-source-cargo= composes with =cargo_package= (reprobuild
           =fix(node_package): emit fetch+vendor so the build-block fragment is
           self-contained=). So the mechanism is proven to produce a correct,
-          well-formed action graph end to end; what remains for gemini is only
-          the heavy integration RUN — 1356 fetches + the monorepo bundle —
-          which is compute/network-bound, not a further mechanism. =codex=
-          reuses the existing =from-source-cargo= convention on the Rust 1.94
-          floor and needs only its committed =cargo-vendor.manifest= authored
-          plus the crates build; no new mechanism.
+          well-formed action graph end to end. =codex= reuses the existing
+          =from-source-cargo= convention on the Rust 1.94 floor and needs only
+          its committed =cargo-vendor.manifest= authored plus the crates
+          build; no new mechanism.
+
+          **The real build, run on this workstation — which is also a
+          binary-cache publisher (=repro-cache.metacraft-labs.com=).** Running
+          the gemini-cli build for real, rather than to graph depth, found
+          seven defects no earlier check could, each fixed and landed:
+          - =--tool-provisioning=path= is always =cachePortability:
+            local-only= and never publishes; only =tarball=/=nix= (and a
+            hardened =scoop=) are portable. On Windows the core shell tools
+            (=rm=, =cp=, =sed=, =curl=, …) had only nix channels, =npm= no
+            scoop channel, =printf= no package, and a nix-only duplicate
+            =gzip= shadowed the complete one — so a portable build could not
+            resolve. They now use the PortableGit archive =sh=/=tar= already
+            pin (reprobuild =fix(stdlib): give core shell tools Windows
+            tarball and scoop channels=). The build now reports
+            =cachePortability: portable=.
+          - The vendor mirror was keyed by tarball basename, and
+            =@jsonjoy.com/base64= / =@protobufjs/base64= share one
+            (=base64-1.1.2.tgz=): now keyed by URL path.
+          - Upstream's own =package-lock.json= at v0.59.0 is not installable
+            offline — six stale workspace pins and an =overrides= conflict
+            that online =npm ci= silently re-resolves from the registry. The
+            recipe commits the corrected lock (the tree upstream's online
+            =npm ci= actually installs; passes =npm ci --dry-run --offline=
+            against an empty cache).
+          - The closure generator skipped the 104 workspace-nested packages
+            (=packages/<ws>/node_modules/…=); fixed in
+            reprobuild-llm-agent-packages, closure now 1464 entries.
+          - The =file:= lockfile rewrite made =npm ci --offline= grow to
+            9–24 GB off-heap against a 484 MB mirror and twice drove the host
+            out of memory; replaced by the private npm cache (11 s, 1.2 GB
+            peak), which also stops the build reading the host's global npm
+            cache.
+          - runquota's learned memory estimate only ratchets up, and a
+            polluted sample left the provider compile estimated at 28.6 GiB
+            against a 16 GiB budget — permanently unadmittable ("static-
+            capacity deadlock"). runquota now caps learned estimates at the
+            machine budget, and its Windows process-tree sampler rejects
+            recycled-parent-PID links (runquota =fix(daemon,windows): learned
+            estimates can no longer deadlock a command=).
+          - The install copied the whole built tree (970 MB with
+            =node_modules=) and named the launcher after the package; it now
+            installs only the ~50 MB bundle as =usr/bin/gemini=.
+
+          Status: through the engine, in portable tarball mode, fetch →
+          vendor → offline =npm ci= → upstream's full =bundle= pipeline all
+          succeed; by hand the same closure yields a =bundle/gemini.js= whose
+          =--version= is =0.59.0=. The run that would confirm the last fix
+          (install + stage + publish to the shared cache) was stopped by the
+          host's memory-pressure guard — from OTHER workloads on the machine;
+          the build itself peaks near 1–2 GB — and is the one remaining step
+          for gemini.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
