@@ -1876,7 +1876,7 @@
 
 ** M7: Fleet-scoped token metrics
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2
    :complexity: medium
    :END:
@@ -1914,19 +1914,19 @@
 
     - test_name: test_fleet_rollup_counts_each_session_once
       description: A session visible through two routes appears once in the fleet rollup's activeAgents and contributes its token deltas once
-      status: pending
+      status: passing
 
     - test_name: test_fleet_rollup_is_principal_scoped
       description: A second user's sessions in the same tenant never appear in the first user's fleet rollup or executors breakdown
-      status: pending
+      status: passing
 
     - test_name: test_fleet_scope_on_fleetless_server_returns_local
       description: scope=fleet against a server with no enrolled executors returns a well-formed frame with scope=local rather than an error
-      status: pending
+      status: passing
 
     - test_name: test_tray_activity_extension_is_backward_compatible
       description: A consumer reading only the original five fields parses a fleet frame unchanged, and an absent scope is treated as local
-      status: pending
+      status: passing
 
 ** M8: Fleet-aware tray rendering
    :PROPERTIES:
