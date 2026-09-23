@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790175014057,
+  "lastUpdate": 1790193150152,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -10131,6 +10131,192 @@ window.BENCHMARK_DATA = {
             "value": 464.41,
             "unit": "ms",
             "extra": "464 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "9761f3cb5b58ac9d20decf5cb40eac4c30808702",
+          "message": "feat(cli): port the private-workload owner lifecycle onto the chosen-stack entrypoint\n\nPort the owner-lifecycle subset of campaign/windows-diy-20260918's\nprivate_workload.rs: the atomic owner spawn under a published private\nscope, owned/absent stdio conversion, the cancellable wait, bounded\nretirement that keeps the original outcome behind the exact Job until\nconfirmation succeeds, the executable-boundary retry, and the exact-mode\n`maybe_run` dispatch. The owner's private local-daemon IPC duty (owner\nendpoint, request server, shorter-client handoff) is NOT ported: it needs\ncampaign-only ah_ipc/ah_core APIs and rest_cli changes. The owner opens no\nlistener; descendants that start services still inherit its Job.\n\n`main` keeps upstream's chosen-stack entrypoint thread (3708d6c51):\nasync_main still runs there, the runtime is dropped on that thread before\nit returns, and only then does `main` apply the Windows retry and pass a\nprivate workload's full-width status to process::exit. Every ordinary\npath returns exactly as before. Non-Windows builds see a one-variant\nDispatchOutcome and no private-workload code.\n\nMilestones: four owner-lifecycle entries now point at real, executed\ntests (Windows only), annotated with what they do and do not back.\ntest_boxed_command_preserves_poll_error_and_cancellation_drop is demoted\n(boxed_command was superseded by the entrypoint thread), and\ntest_real_private_workload_owns_two_daemons_across_short_client_retirement\nis demoted (needs the unported private-daemon duty and the retired\nah-test-paths runtime driver). milestone lint --check-tests: 31 -> 26.\n\nKnown, pre-existing and not fixed here: from PowerShell, every inherited\nnative environment snapshot in ah-proc-contain fails with \"invalid native\nenvironment entry\" because PowerShell's block carries `=ExitCode`, which\nvalid_name rejects. HEAD's own atomic-launch test reproduces it.\n\nCo-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-23T21:22:03+03:00",
+          "tree_id": "cea57caad342b10779c168c52ec944852dccae34",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/9761f3cb5b58ac9d20decf5cb40eac4c30808702"
+        },
+        "date": 1790193148139,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 4961.38,
+            "unit": "ms",
+            "extra": "4961 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 4961.38,
+            "unit": "ms",
+            "extra": "4961 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 4827.69,
+            "unit": "ms",
+            "extra": "4828 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 11.56,
+            "unit": "ms",
+            "extra": "12 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 4798.98,
+            "unit": "ms",
+            "extra": "4799 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 21.08,
+            "unit": "ms",
+            "extra": "21 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 324.55,
+            "unit": "ms",
+            "extra": "325 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 324.55,
+            "unit": "ms",
+            "extra": "325 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 910.85,
+            "unit": "ms",
+            "extra": "911 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 138.24,
+            "unit": "ms",
+            "extra": "138 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 306.38,
+            "unit": "ms",
+            "extra": "306 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 498.89,
+            "unit": "ms",
+            "extra": "499 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 265.76,
+            "unit": "ms",
+            "extra": "266 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 265.76,
+            "unit": "ms",
+            "extra": "266 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 1020.08,
+            "unit": "ms",
+            "extra": "1020 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 139.67,
+            "unit": "ms",
+            "extra": "140 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 406.12,
+            "unit": "ms",
+            "extra": "406 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 435.32,
+            "unit": "ms",
+            "extra": "435 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
