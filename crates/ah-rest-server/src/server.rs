@@ -2101,6 +2101,13 @@ impl Server {
         // Onboarding routes (separate from /api/v1 namespace)
         let onboard_routes = Router::new()
             .route("/onboard/status", get(handlers::onboard::get_status))
+            // Fleet-Connect M6: the two onboarding decisions, for the GUI.
+            .route("/onboard/sign-in", post(handlers::onboard::sign_in))
+            .route(
+                "/onboard/sign-in/status",
+                get(handlers::onboard::sign_in_status),
+            )
+            .route("/onboard/modes", post(handlers::onboard::set_mode))
             .route(
                 "/onboard/system-setup",
                 post(handlers::onboard::system_setup),

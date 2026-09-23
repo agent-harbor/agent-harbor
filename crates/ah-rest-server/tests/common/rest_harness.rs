@@ -52,9 +52,41 @@ impl RestHarness {
     /// The bind address is still expected to use an ephemeral loopback port;
     /// callers use this entrypoint to exercise config-dependent handler paths
     /// while retaining the same local durable session handoff as [`Self::start`].
+    /// Start a server whose onboarding endpoints are backed by `backend`.
+    ///
+    /// Fleet-Connect M6: the onboarding surface is injected rather than built
+    /// in, so a test can drive the real handlers against states a real machine
+    /// could not be steered into on demand (`denied`, `offline`).
+    pub async fn start_with_onboarding(
+        controller: Arc<dyn TaskController>,
+        backend: Arc<dyn ah_core::onboard::connection::OnboardingBackend>,
+    ) -> Self {
+        let acp_cfg = AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("valid ACP bind addr"),
+            ..AcpConfig::default()
+        };
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+            api_key: None,
+            enable_cors: true,
+            acp: acp_cfg,
+            ..ServerConfig::default()
+        };
+        Self::start_inner(controller, config, Some(backend)).await
+    }
+
     pub async fn start_with_config(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
+    ) -> Self {
+        Self::start_inner(controller, config, None).await
+    }
+
+    async fn start_inner(
+        controller: Arc<dyn TaskController>,
+        config: ServerConfig,
+        onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
     ) -> Self {
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -71,6 +103,7 @@ impl RestHarness {
             ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
 
         let app_state = AppState {
+            onboarding,
             marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),

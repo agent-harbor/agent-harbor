@@ -132,6 +132,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         tray_metrics: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
+        onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
