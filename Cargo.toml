@@ -304,6 +304,7 @@ members = [
   "tests/e2e-tests/native-tui-mode",
   "tests/e2e-tests/review-harness",
   "tests/e2e-tests/task-executor-integration",
+  "tests/fleet-connect-e2e",
   "tests/fleet-connectivity-harness-local",
   "tests/fleet-connectivity-harness-local",
   "tests/fs-snapshots-test-harness",

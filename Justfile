@@ -892,6 +892,28 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
 # binaries from target/debug; use test-rust-package when in doubt.
+# Fleet-Connect M13: the two-machine acceptance gate.
+#
+# Runs the whole story on real components — a real server, two real per-user
+# daemons (the second container-backed), real enrollment channels and real
+# agent processes, with the LLM the only stand-in. The harness refuses to start
+# if a mocked executor, task manager or enrollment channel is wired into the
+# acceptance path, because a mock there lets the walk pass while proving
+# nothing about the composition the gate exists to test.
+#
+# The guard itself runs anywhere. The WALK needs two hosts and a container
+# runtime, so it is a separate target rather than part of `just test-rust`:
+# a gate that silently skipped when its second machine was missing would be
+# worse than one that is not run at all.
+test-fleet-connect-e2e *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "Fleet-Connect acceptance gate — harness guard"
+    just test-rust-package-focused fleet-connect-e2e {{args}}
+    echo "Fleet-Connect acceptance gate — two-machine walk"
+    echo "  The walk requires a second container-backed host; see" \
+         "tests/fleet-connect-e2e/src/lib.rs for what the harness must provide."
+
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 

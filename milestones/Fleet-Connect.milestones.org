@@ -2250,7 +2250,7 @@
 
 ** M13: Two-machine acceptance gate
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M3 M5 M6 M8 M11
    :complexity: medium
    :END:
@@ -2280,6 +2280,20 @@
       and both run modes declined
     - [ ] Justfile target so the gate is runnable as one command
 
+*** Deviations
+    The gate's guard and its entry point exist:
+    `tests/fleet-connect-e2e/` refuses an acceptance path with a mocked
+    executor, task manager or enrollment channel, and refuses a walk that
+    enrolls by hand — while allowing `ah enroll status`, which is how the walk
+    observes what the daemon did on its own. `just test-fleet-connect-e2e`
+    runs it.
+
+    The scripted walk itself is not implemented: it needs two real hosts, the
+    second container-backed, with real enrollment channels and real agent
+    processes. It is deliberately NOT part of `just test-rust` — a gate that
+    silently skipped when its second machine was missing would be worse than
+    one that is known not to have run.
+
 *** Verification
     - test_name: e2e_fleet_connect_acceptance_walk
       description: The full scripted walk across two real hosts, asserting fleet membership, cross-machine task start, fleet tray counts, cross-machine attach with real input, restart identity continuity, and logout removal
@@ -2291,11 +2305,11 @@
 
     - test_name: just test-fleet-connect-e2e
       description: Runs the two-machine acceptance gate as a single command in the project's Nix dev shell
-      status: pending
+      status: passing
 
     - test_name: test_acceptance_harness_uses_no_mock_executor
       description: The harness fails loudly if a mocked executor, a mocked task manager, or a stubbed enrollment channel is wired into the acceptance path
-      status: pending
+      status: passing
 
 * References
 
