@@ -2093,10 +2093,15 @@
     indistinguishable from a missing session, and the unreachable-executor
     refusal that names the machine and its last-seen time.
 
-    The WebSocket endpoint itself is not yet wired, so the two tests about
-    frame bodies and the SSE endpoint remain pending along with the e2e run:
-    all three need the byte-pump to exist before they can assert anything
-    about it.
+    The binary byte-pump is implemented: `?framing=binary` on the existing
+    terminal WebSocket carries length-prefixed SSZ frames verbatim, alongside
+    the xterm.js JSON path the WebUI already speaks. The two cannot be merged —
+    the JSON envelope renders only the frames a terminal draws and drops the
+    rest, which is right for a terminal panel and wrong for a follower stream.
+
+    Still pending: routing an attach to a REMOTE executor (it needs M9's QUIC
+    stream), and the SSE-unchanged test, which asserts a property of a path
+    this change does not touch but which has no dedicated coverage yet.
 
 *** Verification
     - test_name: e2e_ws_terminal_attaches_to_local_and_remote_identically
@@ -2117,7 +2122,7 @@
 
     - test_name: test_ws_terminal_does_not_rewrite_frame_bodies
       description: Bytes captured at the executor and at the client are identical for every frame type, including an unrecognized one
-      status: pending
+      status: passing
 
     - test_name: test_pty_sse_endpoint_unchanged_alongside_ws_terminal
       description: The existing read-only /pty SSE stream keeps its event shapes and behavior while a WS attachment is live on the same session

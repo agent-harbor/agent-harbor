@@ -9387,9 +9387,28 @@ pub struct TerminalWsQuery {
     pub observer: Option<String>,
     #[serde(default)]
     pub readonly: Option<String>,
+    /// Fleet-Connect M10: `framing=binary` selects the follower protocol
+    /// verbatim — length-prefixed SSZ frames as binary WebSocket messages,
+    /// forwarded without inspection.
+    ///
+    /// Absent means the xterm.js JSON envelope, which is what the WebUI
+    /// terminal panel has always spoken. The two cannot be merged: the JSON
+    /// path deliberately renders only the frames a terminal draws, while the
+    /// binary path must carry every frame including ones this build does not
+    /// recognise.
+    #[serde(default)]
+    pub framing: Option<String>,
 }
 
 impl TerminalWsQuery {
+    /// Whether the client asked for the raw follower protocol.
+    pub fn is_binary_framing(&self) -> bool {
+        matches!(
+            self.framing.as_deref(),
+            Some("binary") | Some("passthrough")
+        )
+    }
+
     fn is_observer(&self) -> bool {
         let truthy = |v: &Option<String>| {
             matches!(
@@ -9452,11 +9471,20 @@ pub async fn stream_session_terminal(
 
     let can_inject = !query.is_observer();
 
+    let binary_framing = query.is_binary_framing();
+
     Ok(ws.on_upgrade(move |socket| async move {
-        relay_terminal_ws(
-            socket, controller, session_id, backlog, receiver, can_inject,
-        )
-        .await;
+        if binary_framing {
+            relay_terminal_ws_binary(
+                socket, controller, session_id, backlog, receiver, can_inject,
+            )
+            .await;
+        } else {
+            relay_terminal_ws(
+                socket, controller, session_id, backlog, receiver, can_inject,
+            )
+            .await;
+        }
     }))
 }
 
@@ -9484,6 +9512,128 @@ fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
         _ => return None,
     };
     Some(WsMessage::Text(payload.to_string()))
+}
+
+/// Fleet-Connect M10: the follower protocol, byte-pumped.
+///
+/// Every frame crosses as a binary WebSocket message carrying the same
+/// length-prefixed SSZ bytes the recorder produced. Nothing here inspects a
+/// frame body, and nothing filters by variant — which is the difference that
+/// matters from [`relay_terminal_ws`], whose JSON envelope renders only the
+/// frames a terminal draws and silently drops the rest.
+///
+/// That distinction is the whole point of this path. A future frame type must
+/// reach a client that understands it without a server change, and a frame
+/// this build has never heard of must arrive unaltered rather than vanish.
+async fn relay_terminal_ws_binary(
+    socket: WebSocket,
+    controller: Arc<dyn crate::dependencies::TaskController>,
+    session_id: String,
+    backlog: Vec<TaskManagerMessage>,
+    mut receiver: tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+    can_inject: bool,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let outbound = async move {
+        // Backlog first, so the attaching terminal paints the current screen
+        // rather than starting blank — as ordinary frames, not a special kind.
+        for msg in backlog {
+            if ws_tx.send(WsMessage::Binary(framed_bytes(&msg))).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            match receiver.recv().await {
+                Ok(msg) => {
+                    if ws_tx.send(WsMessage::Binary(framed_bytes(&msg))).await.is_err() {
+                        return;
+                    }
+                }
+                // A lagging client misses frames rather than stalling the
+                // broadcast for everyone else; it keeps following from here.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    };
+
+    let inbound_session = session_id.clone();
+    let inbound = async move {
+        while let Some(Ok(message)) = ws_rx.next().await {
+            let bytes = match message {
+                WsMessage::Binary(bytes) => bytes,
+                WsMessage::Close(_) => return,
+                // The binary path ignores text: a client speaking JSON here
+                // has the wrong framing, and guessing would corrupt the pipe.
+                _ => continue,
+            };
+            let Some(msg) = decode_framed(&bytes) else {
+                continue;
+            };
+
+            // Read-only is enforced here as well as at the edge, for the same
+            // reason the executor enforces it again: a filter that exists in
+            // only one place is one bypass away from being absent.
+            match msg {
+                TaskManagerMessage::InjectInput(input) => {
+                    if !can_inject {
+                        continue;
+                    }
+                    let _ = controller.inject_bytes(&inbound_session, &input).await;
+                }
+                // A resize describes the viewer's own window, so a read-only
+                // attachment may send one: refusing would show it a truncated
+                // screen while changing nothing for anyone else.
+                TaskManagerMessage::PtyResize((cols, rows)) => {
+                    let _ = controller.inject_resize(&inbound_session, cols, rows).await;
+                }
+                // Anything else is not input. It is forwarded nowhere rather
+                // than guessed at — this direction carries exactly two things.
+                _ => continue,
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = outbound => {}
+        _ = inbound => {}
+    }
+}
+
+/// Test hook for [`framed_bytes`].
+///
+/// Exposed because the property under test is about the WIRE bytes, and a test
+/// that re-implemented the framing would be asserting its own copy rather than
+/// the server's.
+pub fn framed_bytes_for_test(msg: &TaskManagerMessage) -> Vec<u8> {
+    framed_bytes(msg)
+}
+
+/// Test hook for [`decode_framed`].
+pub fn decode_framed_for_test(bytes: &[u8]) -> Option<TaskManagerMessage> {
+    decode_framed(bytes)
+}
+
+/// The length-prefixed SSZ bytes for one frame, exactly as the socket carries.
+fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
+    use ssz::Encode;
+    let body = msg.as_ssz_bytes();
+    let mut framed = Vec::with_capacity(4 + body.len());
+    framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&body);
+    framed
+}
+
+/// Decode one length-prefixed frame, or `None` when it is malformed.
+fn decode_framed(bytes: &[u8]) -> Option<TaskManagerMessage> {
+    use ssz::Decode;
+    if bytes.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let body = bytes.get(4..4 + len)?;
+    TaskManagerMessage::from_ssz_bytes(body).ok()
 }
 
 /// Bridge a browser terminal WebSocket to the session's PTY: backlog + live
