@@ -125,6 +125,25 @@ import repro_dsl_stdlib/packages/msys2_ncurses
 # Hyphenated directory names need the quoted form; the directory name is the
 # public package name and renaming it to suit Nim would make the selector a
 # developer types differ from the directory it resolves to.
+#
+# A missing sibling is refused here, before the first import, because the
+# import's own failure ("cannot open file: ../reprobuild-llm-agent-packages/
+# ...") names the path but not the cause or the remedy — and on Windows,
+# where every `just` recipe runs through `repro exec`, it is what EVERY
+# recipe prints. The sibling is absent when the workspace metadata does not
+# declare it for the enabled project (the root cause the first time), or
+# when it is declared but was never synced. The Agent Harbor workspace
+# metadata (`agent-harbor/workspace`) guards the declaration side with
+# `tools/check-sibling-imports.sh`.
+const llmAgentPackagesRoot =
+  currentSourcePath().parentDir.parentDir / "reprobuild-llm-agent-packages"
+when not dirExists(llmAgentPackagesRoot):
+  {.error: "the sibling checkout `reprobuild-llm-agent-packages` is " &
+    "missing (expected at " & llmAgentPackagesRoot & "). This repro.nim " &
+    "imports its coding-agent packages from it. From the workspace root, " &
+    "run `repro sync --only=reprobuild-llm-agent-packages`; if that " &
+    "reports no such repo, the workspace metadata does not declare it for " &
+    "this project (see `repro ws repos list --project=agent-harbor`).".}
 import "../reprobuild-llm-agent-packages/packages/interfaces/claude-code/repro" as claudeCodeInterface
 import "../reprobuild-llm-agent-packages/packages/interfaces/codex/repro" as codexInterface
 import "../reprobuild-llm-agent-packages/packages/interfaces/goose/repro" as gooseInterface
