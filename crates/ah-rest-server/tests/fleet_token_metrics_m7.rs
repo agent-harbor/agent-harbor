@@ -198,3 +198,124 @@ fn test_tray_activity_extension_is_backward_compatible() {
     assert!(parsed.degraded.is_none());
     assert!(parsed.executors.is_none());
 }
+
+// ---------------------------------------------------------------------------
+// The daemon's fleet feed when upstream goes away
+// ---------------------------------------------------------------------------
+
+use ah_rest_server::fleet_feed::{FleetFeed, MAX_BACKOFF, UpstreamState, backoff_for};
+
+fn local_frame(active: u32, rate: f64) -> TrayActivity {
+    TrayActivity {
+        active_agents: active,
+        tokens_per_sec: rate,
+        target_tokens_per_sec: 100.0,
+        idle_since_ms: None,
+        rate_history: None,
+        scope: TrayScope::Local,
+        degraded: None,
+        executors: None,
+    }
+}
+
+/// Losing upstream degrades to local without dropping anything.
+#[test]
+fn test_fleet_feed_degrades_to_local_without_dropping_stream() {
+    let mut feed = FleetFeed::new();
+    let local = local_frame(1, 5.0);
+    let fleet = roll_up_fleet(
+        "alice",
+        &[
+            report("laptop", "alice", &["a-1"], 5.0, true),
+            report("builder", "alice", &["a-2"], 9.0, true),
+        ],
+        100.0,
+    );
+
+    // Connected: the fleet frame is published, and the ONE field the daemon
+    // rewrites is the target — a local setting the server has no business
+    // dictating.
+    feed.connected();
+    let published = feed.publish(Some(fleet.clone()), local.clone());
+    assert_eq!(published.scope, TrayScope::Fleet);
+    assert_eq!(published.active_agents, 2);
+    assert_eq!(published.target_tokens_per_sec, local.target_tokens_per_sec);
+    assert!(published.degraded.is_none());
+
+    // Upstream dies. The next frame is LOCAL and marked degraded — there is
+    // still a frame, which is the point: the tray shows fewer agents rather
+    // than going blank.
+    let wait = feed.lost();
+    assert!(wait >= std::time::Duration::from_secs(1));
+    let published = feed.publish(None, local.clone());
+    assert_eq!(published.scope, TrayScope::Local);
+    assert_eq!(published.degraded, Some(true));
+    assert_eq!(
+        published.active_agents, 1,
+        "the local count, not the stale fleet one"
+    );
+
+    // Stale fleet numbers are never re-served while lost: presenting them as
+    // current is worse than showing fewer, because the user cannot tell.
+    let published = feed.publish(Some(fleet), local.clone());
+    assert_eq!(published.scope, TrayScope::Local);
+    assert_eq!(published.active_agents, 1);
+
+    // Recovery clears the mark.
+    feed.connected();
+    let recovered = feed.publish(
+        Some(roll_up_fleet(
+            "alice",
+            &[report("laptop", "alice", &["a-1"], 5.0, true)],
+            100.0,
+        )),
+        local,
+    );
+    assert_eq!(recovered.scope, TrayScope::Fleet);
+    assert!(
+        recovered.degraded.is_none(),
+        "a recovered feed must stop claiming degradation"
+    );
+}
+
+/// Not signed in is not a degradation.
+#[test]
+fn a_machine_with_no_fleet_is_not_degraded() {
+    let feed = FleetFeed::new();
+    assert_eq!(feed.state(), UpstreamState::NotSubscribed);
+
+    // Nothing is wrong with a machine that never had a fleet to lose, and
+    // marking it degraded would put a permanent warning in the tooltip of
+    // every signed-out user.
+    let published = feed.publish(None, local_frame(2, 7.0));
+    assert_eq!(published.scope, TrayScope::Local);
+    assert!(published.degraded.is_none());
+}
+
+/// Backoff grows and is capped.
+#[test]
+fn the_retry_backs_off_and_stops_growing() {
+    let mut feed = FleetFeed::new();
+    feed.connected();
+
+    // Consecutive failures back off further rather than restarting at one
+    // second — the count lives on the state precisely so a reconnect that
+    // immediately fails again does not reset it.
+    let waits: Vec<u64> = (0..8).map(|_| feed.lost().as_secs()).collect();
+    assert_eq!(&waits[..5], &[1, 2, 4, 8, 16], "got {waits:?}");
+
+    // And it stops growing, because an uncapped doubling reaches hours and a
+    // fleet that came back would go unreported until the next restart.
+    for wait in &waits[5..] {
+        assert_eq!(*wait, MAX_BACKOFF.as_secs(), "got {waits:?}");
+    }
+    assert_eq!(
+        backoff_for(u32::MAX),
+        MAX_BACKOFF,
+        "no overflow at the extreme"
+    );
+
+    // A successful reconnect resets the sequence.
+    feed.connected();
+    assert_eq!(feed.lost().as_secs(), 1, "recovery must reset the backoff");
+}

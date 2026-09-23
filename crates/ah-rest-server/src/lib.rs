@@ -46,6 +46,7 @@ pub mod executor_routing;
 pub mod extras_consume;
 pub mod extras_entitlement;
 pub mod fleet_assignment;
+pub mod fleet_feed;
 pub mod gateway_event_ingest;
 pub mod github_inbound;
 pub mod gitlab_inbound;
