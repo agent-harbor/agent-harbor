@@ -2196,11 +2196,17 @@
     share, with a local hit costing no network call, and four distinct causes
     each naming its own next step.
 
+    `test_attach_read_only_cannot_type` is verified at a REAL PTY: a recorded
+    `cat` session, attached through the executor's own bridge, is asked what it
+    received. A read-write control attachment in the same test echoes back,
+    without which the read-only assertion would pass equally against a bridge
+    that forwarded nothing.
+
     The client terminal runtime (raw mode, resize propagation, predictive echo,
     the detach key) is reused from the existing follower path rather than
-    rewritten, and `JoinTarget::RemoteSession` still bails: wiring it needs the
-    attach stream from M9 driving a real PTY, which is what the three `e2e_*`
-    runs and the read-only PTY assertion all wait on.
+    rewritten, and `JoinTarget::RemoteSession` still bails: wiring it needs a
+    live enrollment channel end to end, which is what the three `e2e_*` runs
+    wait on.
 
 *** Verification
     - test_name: e2e_attach_reaches_a_session_on_another_machine
@@ -2221,7 +2227,7 @@
 
     - test_name: test_attach_read_only_cannot_type
       description: `--read-only` produces a session in which keystrokes are not delivered, verified at the executor's PTY rather than only in the client
-      status: pending
+      status: passing
 
     - test_name: test_attach_error_messages_distinguish_causes
       description: Unknown id, ended session, offline machine, and insufficient permission each produce a distinct, actionable message naming the cause
