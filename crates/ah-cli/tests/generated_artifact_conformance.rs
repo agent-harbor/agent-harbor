@@ -18,7 +18,7 @@
 //!  2. an end-to-end `research → spec → plan` run produces a plan that passes
 //!     `ah milestone check` — asserted on the gate's own exit status, run as a
 //!     separate process against the file on disk;
-//!  3. the `specs/Public/<Project>/` segment is derived, proven by two projects
+//!  3. the `specs/<Project>/` segment is derived, proven by two projects
 //!     producing distinct paths.
 //!
 //! HOW THE PROVIDER IS MOCKED, and only the provider (campaign policy, M14):
@@ -42,7 +42,7 @@
 //! `ah lint` requires, so every plan generated exactly as instructed was
 //! refused by the gate.
 //!
-//! See `specs/Public/ah-workflow-commands.milestones.org` → M31.
+//! See `milestones/ah-workflow-commands.milestones.org` → M31.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -167,7 +167,7 @@ fn milestone_check(plan: &Path) -> (bool, String) {
 
 const PROJECT_GOAL: &str = "Build a task manager with offline-first sync";
 /// `deriveProjectName` over `PROJECT_GOAL`: stopwords out, first three words.
-const PROJECT_DIR: &str = "specs/Public/task-manager-offline-first";
+const PROJECT_DIR: &str = "specs/task-manager-offline-first";
 
 /// A discovery answer that conforms to `ah-lib/specs/Feature-Catalog.md`.
 fn catalog_answer() -> String {
@@ -425,7 +425,7 @@ fn research_then_spec_then_plan_produces_a_plan_that_passes_milestone_check() {
     assert!(tmp.path().join(PROJECT_DIR).join("Authoritative-Requirements.md").exists());
 
     // The plan itself, gated by the loop AND, independently, here.
-    let plan = tmp.path().join("specs/Public/task-manager-offline-first-sync.milestones.org");
+    let plan = tmp.path().join("specs/task-manager-offline-first-sync.milestones.org");
     assert!(plan.exists(), "the plan must land at the inferred path");
     assert!(
         results[2].stdout.contains("Generated plan passes `ah milestone check`."),
@@ -469,7 +469,7 @@ fn plan_skeleton_the_template_publishes_passes_the_gate() {
         results[0].error, results[0].stdout
     );
 
-    let plan = tmp.path().join("specs/Public/task-manager-offline-first-sync.milestones.org");
+    let plan = tmp.path().join("specs/task-manager-offline-first-sync.milestones.org");
     let (passed, output) = milestone_check(&plan);
     assert!(
         passed,
@@ -535,7 +535,7 @@ fn a_plan_the_gate_refuses_fails_the_command_and_stays_on_disk() {
     // Written anyway, and that is deliberate: a generation run is expensive and
     // a rejected plan is repairable. What must not survive is the report of
     // success.
-    let plan = tmp.path().join("specs/Public/task-manager-offline-first-sync.milestones.org");
+    let plan = tmp.path().join("specs/task-manager-offline-first-sync.milestones.org");
     assert!(
         plan.exists(),
         "the refused plan must stay on disk so it can be repaired"
@@ -561,13 +561,13 @@ fn a_plan_the_gate_refuses_fails_the_command_and_stays_on_disk() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. The `specs/Public/<Project>/` segment is derived
+// 3. The `specs/<Project>/` segment is derived
 // ---------------------------------------------------------------------------
 
 /// Two projects, one working tree, distinct paths — for BOTH commands.
 ///
-/// The convention `specs/Public/<Project>/` was documented in
-/// `specs/Public/CLI.md` and `ah-lib/specs/Feature-Catalog.md` and implemented
+/// The convention `specs/<Project>/` was documented in
+/// `specs/CLI.md` and `ah-lib/specs/Feature-Catalog.md` and implemented
 /// by neither command: `ah spec` defaulted to `specs/<Project>/` and
 /// `ah research` to a flat `specs/features/` with no project segment at all. A
 /// flat catalog directory is not a cosmetic difference — two projects
@@ -593,8 +593,8 @@ fn two_projects_produce_two_distinct_project_directories() {
         assert!(result.ok, "step {index} failed:\n{}", result.error);
     }
 
-    let first = tmp.path().join("specs/Public/task-manager-offline-first");
-    let second = tmp.path().join("specs/Public/photo-gallery-shared");
+    let first = tmp.path().join("specs/task-manager-offline-first");
+    let second = tmp.path().join("specs/photo-gallery-shared");
     assert_ne!(first, second);
 
     for (label, dir) in [("first", &first), ("second", &second)] {

@@ -19,9 +19,9 @@
 //! `/api/v1/tasks` -- system tasks have no workspace target.
 //!
 //! Cross-reference:
-//! - `specs/Public/Delegated-Agent-Layer.milestones.org` §F.13 — the
+//! - `milestones/Delegated-Agent-Layer.milestones.org` §F.13 — the
 //!   daily cron wiring this module ships.
-//! - `specs/Public/Scheduled-Tasks.milestones.org` §S.8 — the
+//! - `milestones/Scheduled-Tasks.milestones.org` §S.8 — the
 //!   system-task dispatch convention this module follows.
 
 use crate::error::SessionError;

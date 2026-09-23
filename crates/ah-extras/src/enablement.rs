@@ -9,7 +9,7 @@
 //! manifest-derived `affects_sessions` classification (EX10).
 //!
 //! It lives in `ah_extras` so the CLI, the launch path, and the REST server share
-//! one definition. The pipeline is (matching `specs/Public/Extras.md`
+//! one definition. The pipeline is (matching `specs/Extras.md`
 //! §"Enablement Resolution"):
 //!
 //! 1. **Base set** = the merged `extras.<name>.enabled = true` keys

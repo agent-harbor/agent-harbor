@@ -45,7 +45,7 @@
 //! notifications: the wrapper returns
 //! [`SdkError::ManifestForbidsHumanAttention`] and the underlying
 //! router is never consulted.  This matches the spec contract in
-//! `specs/Public/Agent-Messaging-and-Presence-Adapters.md` § 7.1:
+//! `specs/Agent-Messaging-and-Presence-Adapters.md` § 7.1:
 //! "Adapters that set `may_request_human_attention = false` MUST NOT
 //! send the notification; the host's notification router treats stray
 //! emissions as a protocol error."

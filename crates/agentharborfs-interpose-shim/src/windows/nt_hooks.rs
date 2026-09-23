@@ -1040,7 +1040,7 @@ stackable_hooks::hook! {
                 // previous overlay write on the same path).  The
                 // daemon's `fd_open_windows_resolve` implements the
                 // per-category read/write policy — see
-                // `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+                // `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
                 // M2.
                 if super::is_overlay_cache(&raw_path) {
                     if let Some(abs) = super::canonicalize_for_daemon(&raw_path) {
@@ -1745,7 +1745,7 @@ stackable_hooks::hook! {
             // last HANDLE pointing at this fd_id closes AND
             // pending_delete is still set.  Before M3.9 we did the
             // unlink eagerly here — see the M3.9 milestone block in
-            // specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org
+            // milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org
             // for the rationale and the test that exercises cross-
             // HANDLE deferred deletion (the M3.6 eager dispatch was
             // observable as a deviation in shared-HANDLE scenarios).

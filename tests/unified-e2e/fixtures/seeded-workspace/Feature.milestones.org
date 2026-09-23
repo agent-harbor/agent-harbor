@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement greeting and farewell modules with tests
-  :related_specs: [[file:specs/Public/Feature-Spec.md][Feature-Spec.md]]
+  :related_specs: [[file:specs/Feature-Spec.md][Feature-Spec.md]]
   :END:
 
   Implement the greeting and farewell features as described in the spec.

@@ -17,7 +17,7 @@
 //! the routes return `404` (revealing no plugin surface), so on the default
 //! (flag-off) product no plugin frame is ever relayed to any client.
 //!
-//! See `specs/Public/Plugin-Framework.md` §"The Frame Protocol".
+//! See `specs/Plugin-Framework.md` §"The Frame Protocol".
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{LazyLock, Mutex};

@@ -3,7 +3,7 @@
 
 //! Human response time to feedback requests.
 //!
-//! Implements `specs/Public/Session-Analytics.md` §"Average human response time
+//! Implements `specs/Session-Analytics.md` §"Average human response time
 //! to feedback requests". This is the best-supported activity metric today: the
 //! `feedback_requests` table already carries `created_at`, `updated_at` (set on
 //! response), and a `status` discriminator, so latency + response rate are

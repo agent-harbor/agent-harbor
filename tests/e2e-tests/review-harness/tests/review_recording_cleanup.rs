@@ -7,7 +7,7 @@
 //!
 //! # The seam
 //!
-//! Per `specs/Public/ah-workflow-commands.milestones.org`: "no test may reach a
+//! Per `milestones/ah-workflow-commands.milestones.org`: "no test may reach a
 //! real cloud LLM service. The only thing a test mocks is the **LLM API
 //! provider** ... Everything below that seam is the real thing: the real agent
 //! binary, the real argv contract, the real session files, the real launcher."
@@ -289,7 +289,7 @@ fn apply_mock_provider_env(command: &mut Command, proxy_root: &str, agent_home: 
     // that path is the spec's contract — "Dynamic `apiKeyHelper` in isolated
     // HOME ... Stored Claude accounts are projected via
     // `AH_CLAUDE_CREDENTIALS_JSON_FILE`"
-    // (`specs/Public/Credentials-Management.md:685`).
+    // (`specs/Credentials-Management.md:685`).
     //
     // `CLAUDE_CONFIG_DIR` overrides where Claude Code looks for that
     // `settings.json`, and NOTHING in `ah` resets it for the child — it appears

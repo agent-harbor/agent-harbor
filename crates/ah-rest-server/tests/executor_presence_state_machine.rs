@@ -4,7 +4,7 @@
 //! M14 integration tests for the server-side presence state machine.
 //!
 //! Covers two entries from
-//! `specs/Public/Executor-Enrollment.plan.org §M14.Verification`:
+//! `milestones/Executor-Enrollment.plan.org §M14.Verification`:
 //!
 //! 1. `presence_transitions_through_degraded_to_lost`
 //! 2. `reaped_executor_triggers_restart_policy`

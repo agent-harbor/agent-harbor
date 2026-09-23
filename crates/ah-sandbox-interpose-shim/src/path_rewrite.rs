@@ -197,7 +197,7 @@ impl PathRewriter {
     /// subsystem report a generic initialization error
     /// (`WSAEPROVIDERFAILEDINIT` / `10106` in the Winsock case), which would
     /// make the networking guarantees of
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §7
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §7
     /// unimplementable: no socket could ever be created inside the sandbox.
     ///
     /// This costs nothing against the threat model of §2. The OS image

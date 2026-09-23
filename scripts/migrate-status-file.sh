@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Path to the status file specification
-STATUS_SPEC="$REPO_ROOT/specs/Public/Status-Files.md"
+STATUS_SPEC="$REPO_ROOT/specs/Status-Files.md"
 
 usage() {
   echo "Usage: $0 <path/to/file.status.md>"
@@ -30,7 +30,7 @@ usage() {
   echo "  --delete-original         Delete the original .status.md file after successful migration"
   echo ""
   echo "Example:"
-  echo "  $0 specs/Public/MVP.status.md"
+  echo "  $0 milestones/MVP.status.md"
   exit 1
 }
 

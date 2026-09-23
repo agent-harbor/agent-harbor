@@ -5,7 +5,7 @@
 //!
 //! A control loop that closes the gap between each instance lease's
 //! `desired` goal and its observed `state`
-//! (`specs/Public/Durable-Execution-State-and-HA.md` §3). It runs:
+//! (`specs/Durable-Execution-State-and-HA.md` §3). It runs:
 //!
 //! - on **startup** (cold start, crash restart, post-upgrade), BEFORE the
 //!   server admits new launches, so the fleet's durable state is

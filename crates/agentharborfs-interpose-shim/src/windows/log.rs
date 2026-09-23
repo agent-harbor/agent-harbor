@@ -79,7 +79,7 @@
 //!   launch installs a per-process device map that re-points the
 //!   workspace's whole drive letter at the AgentHarborFS branch (see
 //!   `crates/ah-cli/src/sandbox.rs`), and per
-//!   `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+//!   `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
 //!   non-workspace paths on that drive are exposed **read-only** — so a
 //!   log directory there cannot be written at all.  Since the device map
 //!   started covering every descendant (`9d5735213`) that applies to the
@@ -434,7 +434,7 @@ fn open_sink(pid: u32) -> Option<*mut core::ffi::c_void> {
         // A log directory on the workspace's drive is the expected cause
         // — the sandbox redirects that whole drive letter at the
         // AgentHarborFS branch, where non-workspace paths are read-only
-        // (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+        // (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
         // §5.2 row 3). Point the variable at a drive the sandbox does
         // not redirect.
         write_debugger_line(&format!(
@@ -530,7 +530,7 @@ fn write_debugger_line(line: &str) {
 /// This is not a hypothetical misconfiguration. A sandbox launch
 /// redirects the workspace's whole DOS drive letter at the AgentHarborFS
 /// branch (`crates/ah-cli/src/sandbox.rs`), and per
-/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
 /// non-workspace paths on that drive are read-only — so a log directory
 /// on the workspace's drive is *unwritable by construction*, for every
 /// process in the tree since the device map started reaching descendants
@@ -877,7 +877,7 @@ mod tests {
     /// for per-process files. If the file cannot be opened (the normal
     /// case for a directory on the workspace's drive, which the sandbox
     /// redirects at the AgentHarborFS branch and exposes read-only per
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row
     /// 3), the lines must go to the debugger channel — NOT to stderr,
     /// where anything merging `2>&1` counts them as program output. That
     /// mix-up made `cmd /c dir /b listing 2>&1 | grep -c .` report 58

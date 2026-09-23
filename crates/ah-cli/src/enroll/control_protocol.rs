@@ -74,6 +74,22 @@ pub struct EnrollmentStatus {
     /// back as `operator`, which is all such a daemon could have had.
     #[serde(default)]
     pub source: EnrollmentSource,
+    /// Fleet Connect M3: re-mints attempted in the enrollment's **current**
+    /// revocation-recovery episode, and re-mints that produced a fresh
+    /// capability (§2.4.1, §2.4.5).
+    ///
+    /// They travel together because neither answers the user's question alone.
+    /// "This machine is not connected" has three very different explanations —
+    /// no re-mint has been attempted, one is being backed off, or several
+    /// succeeded and the server refused the result every time — and only the
+    /// pair distinguishes them. `#[serde(default)]` keeps a client talking to a
+    /// pre-M3 daemon working: absent reads back as zero, which is all such a
+    /// daemon could have had.
+    #[serde(default)]
+    pub remint_attempts: u32,
+    /// See [`EnrollmentStatus::remint_attempts`].
+    #[serde(default)]
+    pub remints_succeeded: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

@@ -24,7 +24,7 @@ const FILE_EXTENSION: &str = "jsonl";
 /// A single line of `agy`'s `transcript.jsonl`.
 ///
 /// Mirrors the format documented in
-/// `specs/Research/AntiGravity-Session-File-Format.md`, which was derived from
+/// `docs/research/AntiGravity-Session-File-Format.md`, which was derived from
 /// 44,481 real transcript entries. `step_index`, `source`, `type`, `status` and
 /// `created_at` are present on every observed line; the rest are conditional.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

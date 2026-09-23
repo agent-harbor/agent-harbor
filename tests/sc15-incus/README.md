@@ -4,7 +4,7 @@
 # SC15 — NixOS-in-Incus E2E harness
 
 This directory contains the test harness described by
-[`specs/Public/SC15-NixOS-Incus-E2E.md`](../../specs/Public/SC15-NixOS-Incus-E2E.md).
+[`specs/SC15-NixOS-Incus-E2E.md`](../../specs/SC15-NixOS-Incus-E2E.md).
 
 It brings up a small cluster of AH base-image instances under
 Incus on a Linux host, deploys `ah server start` on one, agent
@@ -154,7 +154,7 @@ options:
 ## Live PASS matrix (deferred to Linux build host)
 
 → See
-[`specs/Public/Linux-Build-Host-Required-Work.md` §2](../../specs/Public/Linux-Build-Host-Required-Work.md)
+[`specs/Linux-Build-Host-Required-Work.md` §2](../../specs/Linux-Build-Host-Required-Work.md)
 for the consolidated 6-scenarios × 2-base-families = 12 PASS matrix
 and the SC27 base-image artifacts that gate it. `SC27-LIVE-VERIFICATION.md`
 in this directory captures the latest live-run log that pinpoints

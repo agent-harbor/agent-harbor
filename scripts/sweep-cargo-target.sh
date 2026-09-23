@@ -42,6 +42,40 @@
 #      against paths Cargo actually writes on every build rather than against
 #      the target dir's own mtime -- see `target_dir_is_idle`.
 #
+#   3. Finalized incremental sessions of ANY age, plus abandoned `-working`
+#      sessions, when --free-floor-gb says the volume is under pressure. See
+#      "THE 24-HOUR BLIND SPOT" below for why age has to stop being the gate
+#      at exactly that moment.
+#
+# THE 24-HOUR BLIND SPOT
+# ----------------------
+# The 24h default spares precisely the sessions a just-finished run wrote --
+# which is the case where you most need the space. Measured on this host: a
+# `--orphans --dry-run` reported 0 GB reclaimable while the root held 289 GB,
+# because every session had been written that day.
+#
+# Reaching for `--max-age-hours=0` by hand requires knowing that the default is
+# the problem, at the moment you are least likely to work it out. So
+# `--free-floor-gb=N` makes the escalation automatic: below N GiB free on the
+# volume holding the root, the age gate drops to zero and abandoned working
+# sessions are collected too. The cost of being wrong is a cold incremental
+# start; the cost of the default being right-but-useless is a failed suite.
+#
+# ABANDONED `-working` SESSIONS
+# -----------------------------
+# A crate directory holding an `s-*-working` session is skipped entirely,
+# because rustc is writing it. But a `-working` session is only removed by the
+# rustc that created it, so a killed or crashed build leaves one behind
+# forever -- and it then shields that crate's finalized sessions from every
+# future sweep, permanently. Measured on this host: three abandoned `-working`
+# sessions, 6.5 hours old, with no rustc process alive anywhere.
+#
+# `--working-age-hours` (default 12) distinguishes the two. A live rustc adds
+# entries to its working session throughout a compilation, so the directory's
+# mtime tracks the build; no single compilation unit in this workspace runs for
+# hours. Only sessions older than that are collected, and collecting one
+# un-shields its crate directory for the rest of the same sweep.
+#
 # It never deletes anything outside the cargo-target root, and never deletes
 # the `deps/`, `build/` or `release/` artifacts of a live checkout: staleness
 # there cannot be inferred from mtime, because a dependency that has not
@@ -59,8 +93,23 @@
 #   --max-age-hours=N   Prune incremental sessions last written more than N
 #                       hours ago (default 24). N=0 prunes every finalized
 #                       session; only do that when no build is running.
+#   --free-floor-gb=N   When the volume holding the root has fewer than N GiB
+#                       free, escalate: --max-age-hours becomes 0 and abandoned
+#                       working sessions are collected. Off by default.
+#   --working-age-hours=N
+#                       Treat an `s-*-working` session older than N hours as
+#                       abandoned (default 12). Only consulted when the
+#                       --free-floor-gb escalation fires.
+#   --owned-only        Touch only the target dirs whose owning checkout this
+#                       script can actually see. The inverse of --orphans, and
+#                       the flag to use on a host that carries sibling clones:
+#                       it makes the sweep unable to reach a directory whose
+#                       owner it merely failed to find.
 #   --orphans           Also remove target dirs with no reachable owning
-#                       checkout (see --orphan-age-days).
+#                       checkout (see --orphan-age-days). READ THE WARNING in
+#                       docs/contributors/Cargo-Target-Disk-Policy.md first:
+#                       a checkout that is not a worktree of THIS repository is
+#                       invisible to the ownership test.
 #   --orphan-age-days=N Minimum idle age for orphan removal (default 14).
 #   --dry-run           Report what would be removed and remove nothing.
 #   --root=PATH         Override the cargo-target root. Intended for tests.
@@ -70,7 +119,10 @@ set -euo pipefail
 
 max_age_hours=24
 orphan_age_days=14
+working_age_hours=12
+free_floor_gb=0
 prune_orphans=0
+owned_only=0
 dry_run=0
 root_override=""
 
@@ -83,8 +135,26 @@ Usage: scripts/sweep-cargo-target.sh [options]
   --max-age-hours=N   Prune incremental-compilation sessions last written more
                       than N hours ago (default 24). N=0 prunes every finalized
                       session; only do that when no build is running.
+  --free-floor-gb=N   Escalate when the volume holding the root has fewer than
+                      N GiB free: --max-age-hours becomes 0 and abandoned
+                      working sessions are collected. Off (0) by default. This
+                      is what makes the sweep useful right after a run, when
+                      the 24h default would spare everything.
+  --working-age-hours=N
+                      An `s-*-working` session older than N hours is treated as
+                      abandoned by a killed build rather than live (default
+                      12). Only consulted once --free-floor-gb has fired.
+  --owned-only        Sweep ONLY target dirs with a reachable owning checkout,
+                      skipping every other one instead of judging it. Use this
+                      when other clones share the host: it turns "I could not
+                      find the owner" into "leave it alone". Mutually exclusive
+                      with --orphans.
   --orphans           Also remove whole target dirs with no reachable owning
                       checkout that have been idle for --orphan-age-days.
+                      A checkout that is not a worktree of THIS repository
+                      cannot be seen by the ownership test; only the age test
+                      protects it. See
+                      docs/contributors/Cargo-Target-Disk-Policy.md.
   --orphan-age-days=N Minimum idle age for orphan removal (default 14).
   --dry-run           Report what would be removed and remove nothing.
   --root=PATH         Override the cargo-target root. Intended for tests.
@@ -99,7 +169,10 @@ for arg in "$@"; do
   case "$arg" in
   --max-age-hours=*) max_age_hours="${arg#*=}" ;;
   --orphan-age-days=*) orphan_age_days="${arg#*=}" ;;
+  --working-age-hours=*) working_age_hours="${arg#*=}" ;;
+  --free-floor-gb=*) free_floor_gb="${arg#*=}" ;;
   --orphans) prune_orphans=1 ;;
+  --owned-only) owned_only=1 ;;
   --dry-run) dry_run=1 ;;
   --root=*) root_override="${arg#*=}" ;;
   -h | --help)
@@ -121,20 +194,23 @@ if [[ ! "$orphan_age_days" =~ ^[0-9]+$ ]]; then
   echo "ERROR: --orphan-age-days must be a whole number of days; got \"$orphan_age_days\"" >&2
   exit 2
 fi
+if [[ ! "$working_age_hours" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: --working-age-hours must be a whole number of hours; got \"$working_age_hours\"" >&2
+  exit 2
+fi
+if [[ ! "$free_floor_gb" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: --free-floor-gb must be a whole number of GiB; got \"$free_floor_gb\"" >&2
+  exit 2
+fi
 
 # ── Locate the cargo-target root ──────────────────────────────────────────
-# Prefer the parent of the active CARGO_TARGET_DIR so the script follows a
-# relocated or overridden dir rather than assuming the default layout, but
-# only when that dir actually sits under a `cargo-target` parent — a developer
-# who pointed CARGO_TARGET_DIR at an in-tree `target/` must not have this
-# script start sweeping the tree's parent directory.
-if [[ -n "$root_override" ]]; then
-  target_root="$root_override"
-elif [[ -n "${CARGO_TARGET_DIR:-}" && "$(basename "$(dirname "$CARGO_TARGET_DIR")")" == "cargo-target" ]]; then
-  target_root="$(dirname "$CARGO_TARGET_DIR")"
-else
-  target_root="${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target"
-fi
+# Resolution lives in scripts/lib/cargo-target-root.sh because this script and
+# the stray-test-binary reaper have to agree on it exactly, and this one deletes
+# recursively inside it.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=scripts/lib/cargo-target-root.sh
+. "$script_dir/lib/cargo-target-root.sh"
+target_root="$(ah_cargo_target_root "$root_override")"
 
 if [[ ! -d "$target_root" ]]; then
   echo "sweep-cargo-target: nothing to do; $target_root does not exist"
@@ -147,7 +223,7 @@ fi
 # applies to --root as well: --root exists so tests can point the sweep at a
 # fixture, and a fixture can just as easily be named `cargo-target`. Exempting
 # it would make `--root=$HOME --orphans` a one-typo catastrophe for no gain.
-if [[ "$(basename "$target_root")" != "cargo-target" ]]; then
+if ! ah_cargo_target_root_is_sane "$target_root"; then
   echo "ERROR: refusing to sweep $target_root: not a cargo-target root" >&2
   exit 2
 fi
@@ -172,6 +248,20 @@ workspace_id() {
   else
     printf '%s' "$value" | shasum -a 256 | cut -c1-16
   fi
+}
+
+# Free space, in whole GiB, on the volume holding $1. Prints nothing and
+# returns non-zero when it cannot be determined, so the caller can decline to
+# escalate rather than escalate on a guess.
+#
+# POSIX `df -P` guarantees a six-field record whose fourth field is available
+# space in 1024-byte units, on macOS and GNU coreutils alike. The same form is
+# used by the disk pre-flight in scripts/run-test-suite.sh.
+# https://pubs.opengroup.org/onlinepubs/9699919799/utilities/df.html
+free_space_gib() {
+  df -Pk "$1" 2>/dev/null |
+    awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1048576; found = 1 }
+         END { exit !found }'
 }
 
 # True when nothing at or just below $1 has been written within the last $2 days.
@@ -232,6 +322,28 @@ fi
 # target dir on the host is unowned. Without this, running the sweep from `/`
 # turns `--orphans` into "delete every target dir", which was reproducible
 # before this guard existed.
+# --owned-only and --orphans are opposite answers to the same question ("what
+# do I do with a dir whose owner I cannot find?"), so accepting both would mean
+# silently picking one.
+if ((prune_orphans)) && ((owned_only)); then
+  echo "ERROR: --owned-only and --orphans are mutually exclusive" >&2
+  exit 2
+fi
+
+# --owned-only needs the ownership set for the opposite reason --orphans does,
+# and fails for the same reason: zero owners means the test is broken, and here
+# it would silently turn the sweep into a no-op that still reports success.
+if ((owned_only)) && [[ -z "${live_ids// /}" ]]; then
+  cat >&2 <<'EOF'
+ERROR: --owned-only refused: no checkout that could own a target dir was found.
+
+  Zero owners means the ownership test is broken, not that no target dir is
+  owned -- the sweep would skip everything and report success. Run this from
+  inside a checkout of the repository whose target dirs you mean to sweep.
+EOF
+  exit 2
+fi
+
 if ((prune_orphans)) && [[ -z "${live_ids// /}" ]]; then
   cat >&2 <<'EOF'
 ERROR: --orphans refused: no checkout that could own a target dir was found.
@@ -246,10 +358,33 @@ EOF
   exit 2
 fi
 
+# ── Pressure escalation ───────────────────────────────────────────────────
+# Decided from `df` rather than from the root's own size: what actually breaks
+# a build is free space on the volume, and `du` over a root of this size costs
+# minutes before anything is reclaimed, which is exactly the wrong thing to
+# spend when the disk is already full.
+collect_stale_working=0
+if ((free_floor_gb > 0)); then
+  free_gib="$(free_space_gib "$target_root" || true)"
+  if [[ -z "$free_gib" ]]; then
+    echo "sweep-cargo-target: WARN could not read free space; not escalating" >&2
+  elif ((free_gib < free_floor_gb)); then
+    echo "sweep-cargo-target: ${free_gib}GiB free < ${free_floor_gb}GiB floor — escalating"
+    echo "sweep-cargo-target:   --max-age-hours ${max_age_hours} -> 0, and abandoned working sessions will be collected"
+    max_age_hours=0
+    collect_stale_working=1
+  else
+    echo "sweep-cargo-target: ${free_gib}GiB free >= ${free_floor_gb}GiB floor — no escalation"
+  fi
+fi
+
 echo "sweep-cargo-target: root=$target_root"
 echo "sweep-cargo-target: incremental sessions older than ${max_age_hours}h will be pruned"
 if ((prune_orphans)); then
   echo "sweep-cargo-target: orphan target dirs idle for ${orphan_age_days}d will be removed"
+fi
+if ((owned_only)); then
+  echo "sweep-cargo-target: only target dirs with a reachable owning checkout will be touched"
 fi
 if ((dry_run)); then
   echo "sweep-cargo-target: DRY RUN — nothing will be deleted"
@@ -260,6 +395,7 @@ fi
 # loop rather than alongside it.
 shopt -s nullglob
 cutoff_minutes=$((max_age_hours * 60))
+working_cutoff_minutes=$((working_age_hours * 60))
 for target_dir in "$target_root"/*; do
   [[ -d "$target_dir" ]] || continue
   id="$(basename "$target_dir")"
@@ -267,6 +403,11 @@ for target_dir in "$target_root"/*; do
   # hundreds of GB across millions of files, and a full walk of one just to
   # print a headline number costs minutes before anything is reclaimed. Sizes
   # are measured only for paths actually being removed.
+
+  if ((owned_only)) && [[ " $live_ids " != *" $id "* ]]; then
+    echo "$id: no reachable owning checkout — skipped (--owned-only)"
+    continue
+  fi
 
   if ((prune_orphans)) && [[ " $live_ids " != *" $id "* ]]; then
     if target_dir_is_idle "$target_dir" "$orphan_age_days"; then
@@ -302,10 +443,34 @@ for target_dir in "$target_root"/*; do
       # running right now. Skip the whole directory rather than pruning around
       # the live session: rustc also holds the sibling `.lock`, and the next
       # sweep collects it once that build finishes.
-      live_sessions=("$crate_dir"/*-working)
-      if ((${#live_sessions[@]} > 0)); then
+      #
+      # Unless the session is not in progress at all. Only the rustc that
+      # created a `-working` session ever renames or removes it, so a killed
+      # build leaves one behind permanently, and this `continue` then shields
+      # that crate's finalized sessions from every future sweep. A live rustc
+      # adds entries to its working session as it compiles, so the directory's
+      # mtime tracks the build and separates the two cases -- but only once the
+      # pressure escalation has fired, because the cost of being wrong here is
+      # a failed in-flight compilation rather than a cold cache.
+      stale_working=()
+      fresh_working=0
+      for session in "$crate_dir"/*-working; do
+        [[ -d "$session" ]] || continue
+        if ((collect_stale_working)) &&
+          [[ -n "$(find "$session" -maxdepth 0 -mmin "+$working_cutoff_minutes" -print 2>/dev/null)" ]]; then
+          stale_working+=("$session")
+        else
+          fresh_working=1
+        fi
+      done
+      if ((fresh_working)); then
         continue
       fi
+      for session in "${stale_working[@]:-}"; do
+        [[ -n "$session" ]] || continue
+        echo "  abandoned working session (no rustc has touched it for ${working_age_hours}h)"
+        remove_path "$session" "abandoned-working-session"
+      done
       # Unlike the target root's mtime, a crate directory's mtime IS a faithful
       # "last compiled" stamp: every session creation and every finalizing
       # rename adds or removes an entry directly inside it.

@@ -837,7 +837,7 @@ open coverage/index.html
 
 ### Check Documentation
 
-- [WebUI Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md)
+- [WebUI Testing Architecture](../../specs/WebUI-Testing-Architecture.md)
 - [How to Write Tests](./How-To-Write-Tests.md)
 - [How to Run Tests](./How-To-Run-Tests.md)
 - [Best Practices](./Best-Practices.md)

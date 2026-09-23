@@ -12,7 +12,7 @@
   :PROPERTIES:
   :initiative_goals: Ship an offline-first task manager whose edits survive a
     dropped network and whose writes are auditable
-  :related_specs: specs/Public/task-manager-offline-first/Spec.md
+  :related_specs: specs/task-manager-offline-first/Spec.md
   :END:
 
 * Milestones

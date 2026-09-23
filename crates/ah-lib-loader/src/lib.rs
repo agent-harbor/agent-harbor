@@ -35,7 +35,7 @@ const AH_RUNTIME_ROOT_ENV: &str = "AH_RUNTIME_ROOT";
 
 /// Find a shipped ah-lib under a package or activation runtime root.
 ///
-/// The candidates cover the layouts documented in `specs/Public/Packaging.md`:
+/// The candidates cover the layouts documented in `specs/Packaging.md`:
 /// unified/native packages, portable tarballs, and macOS application bundles.
 fn ah_lib_under_runtime_root(runtime_root: &Path) -> Option<PathBuf> {
     [
@@ -244,7 +244,7 @@ impl AhLib {
     /// The name should match the filename stem (e.g. `"Heartbeat-Decision"`
     /// loads `agents/manager/Heartbeat-Decision.md`). These are the overridable
     /// "textual function" templates specified by
-    /// `specs/Public/Manager-Agent-Invocations.md`.
+    /// `specs/Manager-Agent-Invocations.md`.
     pub fn manager_template(&self, name: &str) -> Result<String, AhLibError> {
         self.load("agents/manager", &format!("{name}.md"))
     }

@@ -776,14 +776,23 @@ fn write_password_file(password: &str) -> Result<PathBuf, VmError> {
     let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let path =
         std::env::temp_dir().join(format!("ah-vm-utm-pwd-{}-{}", std::process::id(), now_ns));
-    let mut file = std::fs::File::create(&path).map_err(VmError::Io)?;
-    file.write_all(password.as_bytes()).map_err(VmError::Io)?;
-    drop(file);
+    // The temp dir is world-writable and sticky, and the name is derived from
+    // the pid and the clock, so it is guessable. Create the file with `0600`
+    // already applied and with `create_new` (`O_CREAT | O_EXCL`), which never
+    // follows a symlink: `File::create` would write the password through a
+    // pre-planted link, and the old trailing `set_permissions` both left a
+    // window at the process umask and discarded its own error.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options.open(&path).map_err(VmError::Io)?;
+    file.write_all(password.as_bytes()).map_err(VmError::Io)?;
+    file.sync_all().map_err(VmError::Io)?;
+    drop(file);
     Ok(path)
 }
 

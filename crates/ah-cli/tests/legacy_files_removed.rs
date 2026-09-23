@@ -4,9 +4,9 @@
 //! LR4 regression: the legacy M4–M6 SSH-tunnel + Tart `--dir`
 //! cred-mount transport was deleted from the tree as the final
 //! deliverable of
-//! [`specs/Public/Legacy-Retirement-Integration.plan.org` §LR4][lr4].
+//! [`milestones/Legacy-Retirement-Integration.plan.org` §LR4][lr4].
 //!
-//! [lr4]: ../../../../specs/Public/Legacy-Retirement-Integration.plan.org
+//! [lr4]: ../../../../milestones/Legacy-Retirement-Integration.plan.org
 //!
 //! This test pins the deletion in place by asserting via
 //! `std::fs::exists` that the three retired paths are GONE from the

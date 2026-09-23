@@ -242,7 +242,7 @@ without changing ASR, VAD, TTS, leader stripping, or call end policy.
 
 ## Scenario Format: Single Timeline with Role Tags
 
-The scenario uses the standard [Scenario Format](../../specs/Public/Scenario-Format.md)
+The scenario uses the standard [Scenario Format](../../specs/Scenario-Format.md)
 with the role-tag extension. There is **one timeline** that reads top-to-bottom.
 Each event optionally carries a `role` field. The `LlmMockServer` routes requests
 to the correct role's events using per-role cursors.
@@ -499,7 +499,7 @@ these fields are non-empty after the implementation agent completes a milestone:
 The test verifies that the semantic index is built, queryable via REST, and
 used to enrich the manager agent's prompt:
 
-- The workspace fixture includes `specs/Public/Feature-Spec.md`, memory files,
+- The workspace fixture includes `specs/Feature-Spec.md`, memory files,
   and `Feature.milestones.org`. The orchestrator builds `.ah/semantic-index.db`
   by indexing these files at test setup time.
 - `GET /api/v1/semantic-search/status?workspace_path=...` returns `exists: true`

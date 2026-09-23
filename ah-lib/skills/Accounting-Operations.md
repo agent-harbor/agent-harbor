@@ -20,7 +20,7 @@ per-operator.
 
 The unit of work is an **acquire → reconcile → report → approve → file → learn**
 cycle, run on a cadence via
-[Scheduled-Tasks](../../specs/Public/Scheduled-Tasks.md):
+[Scheduled-Tasks](../../specs/Scheduled-Tasks.md):
 
 1. **Acquire.** Pull new source documents since the last run — bank statements
    and movements, received/issued invoices, payroll summaries, tax filings,
@@ -53,7 +53,7 @@ cycle, run on a cadence via
 6. **Learn.** New vendors, categorization rules, entities, and edge cases fold
    back into the versioned books configuration so the next cycle is more complete.
 
-The [Manager Agent](../../specs/Public/Manager-Agent.md) drives cadence and the
+The [Manager Agent](../../specs/Manager-Agent.md) drives cadence and the
 autonomy bias; the human sets direction and approves.
 
 ### Credentialed profiles: propose → login-is-consent → disclose
@@ -67,8 +67,8 @@ complete the login once**; the login surface discloses the implications
 before any credential is entered. The human may instead **reject the proposal with
 a note** — which returns to the agent so it revises (a different source, a
 different account) or drops the approach. This is the model in
-[Restricted-Sessions-and-Credential-Isolation](../../specs/Public/Restricted-Sessions-and-Credential-Isolation.md)
-and [Interactive-Login-Requests](../../specs/Public/Interactive-Login-Requests.md).
+[Restricted-Sessions-and-Credential-Isolation](../../specs/Restricted-Sessions-and-Credential-Isolation.md)
+and [Interactive-Login-Requests](../../specs/Interactive-Login-Requests.md).
 
 Banking credentials belong in a **restricted (kiosk) session in a browser domain
 physically separated from the agent's workspace**: the agent can drive the
@@ -77,7 +77,7 @@ The agent's own **first-party extraction tool** may run as trusted privileged co
 _inside_ that browser domain (full API), emitting only the exported file to the
 drop location — so the untrusted reasoning agent orchestrates and consumes data,
 never credentials. See
-[Agent-Browser-Profiles](../../specs/Public/Agent-Browsers/Agent-Browser-Profiles.md).
+[Agent-Browser-Profiles](../../specs/Agent-Browsers/Agent-Browser-Profiles.md).
 
 ### Scheduled extraction tasks (the acquisition engine)
 
@@ -128,7 +128,7 @@ strong guardrails:
   external accountant, filing with a tax authority, and above all **initiating any
   payment**. The agent proposes; a human holding the relevant grant approves
   (grants and escalation per
-  [Organizational-Context](../../specs/Public/Organizational-Context.md)). Payment
+  [Organizational-Context](../../specs/Organizational-Context.md)). Payment
   authority in particular should be withheld or tightly scoped by default.
 - **Credential provisioning is grant-by-login**, disclosed at the login surface;
   the agent never holds the raw credential (above).
@@ -166,15 +166,15 @@ gate for payments or new outbound submissions.
 
 ### Cross-references
 
-- [Restricted-Sessions-and-Credential-Isolation](../../specs/Public/Restricted-Sessions-and-Credential-Isolation.md)
+- [Restricted-Sessions-and-Credential-Isolation](../../specs/Restricted-Sessions-and-Credential-Isolation.md)
   — restricted vs. full-access sessions; credential domains; propose/consent/disclose.
-- [Interactive-Login-Requests](../../specs/Public/Interactive-Login-Requests.md)
+- [Interactive-Login-Requests](../../specs/Interactive-Login-Requests.md)
   — the durable, human-completed login surface.
-- [Agent-Browser-Profiles](../../specs/Public/Agent-Browsers/Agent-Browser-Profiles.md)
+- [Agent-Browser-Profiles](../../specs/Agent-Browsers/Agent-Browser-Profiles.md)
   — named persistent profiles for authenticated sources.
-- [Scheduled-Tasks](../../specs/Public/Scheduled-Tasks.md) — the cadence engine for
+- [Scheduled-Tasks](../../specs/Scheduled-Tasks.md) — the cadence engine for
   acquisition and reconciliation.
-- [Organizational-Context](../../specs/Public/Organizational-Context.md) — grants,
+- [Organizational-Context](../../specs/Organizational-Context.md) — grants,
   approval, and escalation.
-- [Manager-Agent](../../specs/Public/Manager-Agent.md) — cadence, autonomy bias, consent.
+- [Manager-Agent](../../specs/Manager-Agent.md) — cadence, autonomy bias, consent.
 - `desktop-automation` skill — building extraction tools for portals without APIs.

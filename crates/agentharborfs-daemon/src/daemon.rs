@@ -643,7 +643,7 @@ pub struct AgentHarborFsDaemon {
     /// `Request::AnnounceCrossProcessHandle` and consulted by
     /// `Request::ResolveUnknownHandle`.  Evicted on pipe disconnect
     /// for the corresponding `target_pid`.  See M3.10 in
-    /// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
+    /// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
     #[cfg(windows)]
     cross_proc_handles: HashMap<(u32, u64), CrossProcMeta>,
     /// Daemon-side per-fd_id refcount for cross-process HANDLEs
@@ -876,7 +876,7 @@ impl AgentHarborFsDaemon {
     /// enabling `fd_open_windows_resolve`'s per-category routing (reads
     /// from host cache with copy-up on write into the session
     /// backstore).  See
-    /// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
+    /// `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`
     /// M2 for the end-to-end contract.
     pub fn new_with_backstore_and_policy(
         lower_dir: Option<PathBuf>,
@@ -3100,7 +3100,7 @@ pub fn handle_client_connection(stream: ConnectionStream, daemon: Arc<Mutex<Agen
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConnectionOptions {
     /// When set, the daemon negotiates the FD-less *remote* protocol
-    /// (`specs/Public/SSH-Remote-Sessions.md` §5.1): it requires the client
+    /// (`specs/SSH-Remote-Sessions.md` §5.1): it requires the client
     /// handshake to advertise the [`crate::handshake::REMOTE_FEATURE`]
     /// capability, advertises FD-less + command-exec capabilities back in the
     /// acknowledgement line, and rejects a non-remote shim with a typed error.

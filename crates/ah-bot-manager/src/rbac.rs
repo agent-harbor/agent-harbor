@@ -8,7 +8,7 @@
 //! `"slack:workspace_admin"`, …) to AH workspace roles (`"admin"`,
 //! `"operator"`, `"viewer"`, `"deny"`).
 //!
-//! See `specs/Public/External-Conversation-Routing.md` §"RBAC
+//! See `specs/External-Conversation-Routing.md` §"RBAC
 //! role-mapping framework" for the canonical schema + semantics.
 //!
 //! ## Default policy

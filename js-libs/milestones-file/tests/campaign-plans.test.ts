@@ -8,14 +8,14 @@
  * that is how `ah implement` shipped unable to read the plan file the campaign
  * that built it is written in:
  *
- *   $ ah implement --dry-run specs/Public/ah-workflow-commands.milestones.org M24
+ *   $ ah implement --dry-run milestones/ah-workflow-commands.milestones.org M24
  *   Error in rigid implement loop: Maximum call stack size exceeded
  *
  * The threshold sat near 95 KB. Nineteen of the eighty-four campaign plans in
- * `specs/Public/` were over it. These tests use those files as the fixture, so
+ * `specs/` were over it. These tests use those files as the fixture, so
  * a size the repository contains cannot again be a size the parser refuses.
  *
- * @see specs/Public/ah-workflow-commands.milestones.org — M28
+ * @see milestones/ah-workflow-commands.milestones.org — M28
  */
 
 import { describe, it, expect } from 'vitest';
@@ -27,18 +27,18 @@ import { parse } from '../src/org-parse.js';
 import { parseStatusFile } from '../src/parser.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const SPECS_DIR = path.join(REPO_ROOT, 'specs', 'Public');
-const CAMPAIGN_FILE = path.join(SPECS_DIR, 'ah-workflow-commands.milestones.org');
+const MILESTONES_DIR = path.join(REPO_ROOT, 'milestones');
+const CAMPAIGN_FILE = path.join(MILESTONES_DIR, 'ah-workflow-commands.milestones.org');
 
 function campaignPlans(): string[] {
   return fs
-    .readdirSync(SPECS_DIR)
+    .readdirSync(MILESTONES_DIR)
     .filter(name => name.endsWith('.milestones.org'))
     .sort();
 }
 
 describe('plans of production size', () => {
-  it('parses every .milestones.org in specs/Public', () => {
+  it('parses every .milestones.org in milestones', () => {
     const plans = campaignPlans();
     // Guard the guard: a glob that silently matched nothing would make every
     // assertion below vacuous.
@@ -46,7 +46,7 @@ describe('plans of production size', () => {
 
     const failures: string[] = [];
     for (const name of plans) {
-      const content = fs.readFileSync(path.join(SPECS_DIR, name), 'utf-8');
+      const content = fs.readFileSync(path.join(MILESTONES_DIR, name), 'utf-8');
       try {
         const plan = parseStatusFile(content, { requireProseSections: false });
         // A parse that returns a plan with no `title` would mean the document
@@ -69,7 +69,20 @@ describe('plans of production size', () => {
     expect(ids).toContain('M24');
     expect(ids).toContain('M28');
     expect(plan.milestones.find(m => m.id === 'M28')?.name).toContain('read a real plan file');
-  });
+    // Production-size budget, not vitest's 5 s default. This test parses the
+    // same ~650 KB CAMPAIGN_FILE as 'is the reason large plans work' below, so
+    // it takes that test's 60 s budget rather than the 120 s the whole-directory
+    // and ten-times-oversized tests need. The default was an oversight: this
+    // file guards parser *capacity* ("Maximum call stack size exceeded"), not
+    // latency, and a single parse of this file measures 2.8-4.5 s locally
+    // depending on machine load and 5.1 s on a contended CI runner — i.e. the
+    // 5 s default was being spent, not budgeted. 60 s is ~12x the slowest
+    // figure ever observed, and still tight: parse cost is linear in input
+    // (10x the bytes costs 7.8x the time, flat ns/byte), so 60 s corresponds
+    // to a plan an order of magnitude larger than any in this repository and a
+    // genuine hang or an algorithmic regression still fails here within a
+    // minute instead of stalling the job.
+  }, 60_000);
 
   it('still parses a plan ten times larger than the largest one here', () => {
     // Structural, not a threshold moved once: the next campaign file will be
@@ -98,7 +111,7 @@ describe('equivalence with the upstream org parser', () => {
     const differences: string[] = [];
 
     for (const name of campaignPlans()) {
-      const content = fs.readFileSync(path.join(SPECS_DIR, name), 'utf-8');
+      const content = fs.readFileSync(path.join(MILESTONES_DIR, name), 'utf-8');
       let expected: unknown;
       try {
         expected = upstreamParse(content);

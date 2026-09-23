@@ -9,7 +9,7 @@
 //!
 //! ## The LLM PROVIDER is mocked; the agent is not
 //!
-//! Per M14 in `specs/Public/ah-workflow-commands.milestones.org`: no test
+//! Per M14 in `milestones/ah-workflow-commands.milestones.org`: no test
 //! reaches a real cloud LLM service, and the only thing a test mocks is the LLM
 //! API **provider**. Everything below that seam is the real thing — the real
 //! `claude` binary, its real argv contract, its real session files, the real
@@ -189,7 +189,7 @@ fn test_log_hint() -> String {
 /// disagreeing about whether an agent is drivable.
 ///
 /// A skip is RECORDED through `ci-skip-tracker` rather than printed: `eprintln!`
-/// is disallowed (specs/Public/Logging-Guidelines.md) precisely because a skip
+/// is disallowed (specs/Logging-Guidelines.md) precisely because a skip
 /// that only reaches stderr is invisible to `just test-results`. The previous
 /// form of this suite returned SILENTLY when `ah` was missing — on Windows,
 /// where its `target/debug/ah` probe never matched the real `ah.exe`, that was
@@ -303,7 +303,7 @@ fn fixture_rounds(fixture: &str) -> Vec<FixtureRound> {
 /// Every seeded "gate passed" fixture must actually satisfy the production gate.
 ///
 /// The gate is `ah_cli::spec::subsystem_has_converged`, and it is normative
-/// rather than incidental: `specs/Public/Spec-Writing.md` §"Convergence,
+/// rather than incidental: `specs/Spec-Writing.md` §"Convergence,
 /// defined" states its clauses, and `ah-domain-types::convergence` is the one
 /// home all four callers read them from. A fixture asserting "this ledger is
 /// admitted" is therefore a claim about that rule, and it silently stops being

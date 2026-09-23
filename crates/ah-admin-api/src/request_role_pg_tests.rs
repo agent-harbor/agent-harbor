@@ -292,7 +292,6 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
         migration_database_url: url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -609,7 +608,6 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
         migration_database_url: other_url.clone(),
         org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await

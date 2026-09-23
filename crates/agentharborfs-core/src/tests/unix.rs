@@ -917,7 +917,7 @@ fn test_u18_fd_open_control_plane_logic() {
         //
         // The outcome is filesystem-dependent and grounded in the documented
         // `MaterializationMode::Eager` / `require_reflink` semantics
-        // (specs/Public/AgentHarborFS/AgentHarborFS-Core.md): on a reflink-capable
+        // (specs/AgentHarborFS/AgentHarborFS-Core.md): on a reflink-capable
         // backstore (APFS clonefile, Btrfs/XFS reflink, ReFS block-clone) the
         // copy-up forwarding succeeds via reflink; on a non-reflink backstore
         // the policy declines with "Reflink required but not supported". Probe

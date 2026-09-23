@@ -139,19 +139,17 @@ describe('ah spec new --quick', () => {
     const { deps, prompts } = scripted(SPEC_ANSWER);
     await runSpec(deps, ['--project-name=demo', 'Build a note app']);
 
-    expect(fs.existsSync(path.join(tmp, 'specs/Public/demo/Spec.md'))).toBe(true);
-    expect(fs.existsSync(path.join(tmp, 'specs/Public/demo/Authoritative-Requirements.md'))).toBe(
-      true,
-    );
+    expect(fs.existsSync(path.join(tmp, 'specs/demo/Spec.md'))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, 'specs/demo/Authoritative-Requirements.md'))).toBe(true);
     // Quick "skips refinement entirely" — one document, no index, no handoff.
     expect(prompts).toHaveLength(1);
-    expect(fs.existsSync(path.join(tmp, 'specs/Public/demo/Spec-Index.md'))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, 'specs/demo/Spec-Index.md'))).toBe(false);
   });
 
   it('derives the project directory from the description', async () => {
     const { deps } = scripted(SPEC_ANSWER);
     await runSpec(deps, ['Build me a task management tool']);
-    expect(fs.existsSync(path.join(tmp, 'specs/Public/task-management-tool/Spec.md'))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, 'specs/task-management-tool/Spec.md'))).toBe(true);
   });
 
   it('seeds the Tier-1 document from a feature catalog', async () => {
@@ -168,10 +166,7 @@ describe('ah spec new --quick', () => {
     const { deps } = scripted(SPEC_ANSWER);
     await runSpec(deps, ['--project-name=demo', '--from-features=features', 'Build a note app']);
 
-    const ar = fs.readFileSync(
-      path.join(tmp, 'specs/Public/demo/Authoritative-Requirements.md'),
-      'utf8',
-    );
+    const ar = fs.readFileSync(path.join(tmp, 'specs/demo/Authoritative-Requirements.md'), 'utf8');
     expect(ar).toContain('> Build a note app');
     expect(ar).toContain('Offline sync');
     expect(ar).toContain(':origin: developer');
@@ -194,11 +189,11 @@ describe('ah spec new --deep', () => {
     await runSpec(deps, ['--deep', '--project-name=demo', '--agent=claude', 'Build a note app']);
 
     for (const file of ['PRD.md', 'Architecture.md', 'API.md', 'Spec-Index.md']) {
-      expect(fs.existsSync(path.join(tmp, 'specs/Public/demo', file)), file).toBe(true);
+      expect(fs.existsSync(path.join(tmp, 'specs/demo', file)), file).toBe(true);
     }
     expect(prompts).toHaveLength(3);
 
-    const index = fs.readFileSync(path.join(tmp, 'specs/Public/demo/Spec-Index.md'), 'utf8');
+    const index = fs.readFileSync(path.join(tmp, 'specs/demo/Spec-Index.md'), 'utf8');
     expect(index).toContain('[PRD.md](PRD.md)');
     expect(index).toContain('Product Requirements Document');
 
@@ -209,7 +204,7 @@ describe('ah spec new --deep', () => {
     // (`written.length + 1`) while the index did not, which is the
     // disagreement the M24 audit found.
     expect(index).toContain('[Authoritative-Requirements.md](Authoritative-Requirements.md)');
-    for (const file of fs.readdirSync(path.join(tmp, 'specs/Public/demo'))) {
+    for (const file of fs.readdirSync(path.join(tmp, 'specs/demo'))) {
       if (file === 'Spec-Index.md') continue;
       expect(index, `${file} is in the suite and must be in its index`).toContain(
         `[${file}](${file})`,
@@ -322,7 +317,7 @@ describe('ah spec new --deep', () => {
     // Refused BEFORE generation, not after it. A campaign that cannot start
     // should cost one line, not three document-generating fan-outs first.
     expect(prompts).toHaveLength(0);
-    expect(fs.existsSync(path.join(tmp, 'specs/Public/demo/PRD.md'))).toBe(false);
+    expect(fs.existsSync(path.join(tmp, 'specs/demo/PRD.md'))).toBe(false);
   });
 
   // An ambiguous roster is not a name. Two agents under `--only-agents` say

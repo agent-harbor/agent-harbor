@@ -3,7 +3,7 @@
 #
 # SC11/SC28 — Layer-3 `agent-harbor` project image.
 #
-# Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+# Per `specs/Nix-Devcontainer/Devcontainer-Design.md §"Layered
 # Images"` item 3: extend the agents base by adding the agent-harbor
 # project's flake.nix / devshell + project-specific tools.
 #

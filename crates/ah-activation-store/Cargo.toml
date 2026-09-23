@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 authors = ["Schelling Point Labs Inc."]
 
 [dependencies]
+ah-domain-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

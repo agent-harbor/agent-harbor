@@ -351,4 +351,4 @@ updating.
 - [Apple — FSKit Documentation](https://developer.apple.com/documentation/fskit)
 - [Apple Developer Forums — FSKit](https://developer.apple.com/forums/tags/fskit)
 - [FSKit Mounting Guide (internal)](../FSKit-Mounting-Guide.md)
-- [Testing FSKit in CI (internal)](../../specs/Research/AgentHarborFS/Testing-an-FSKit-System-Extension-in-CI.md)
+- [Testing FSKit in CI (internal)](../research/AgentHarborFS/Testing-an-FSKit-System-Extension-in-CI.md)

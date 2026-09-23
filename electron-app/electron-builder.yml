@@ -145,7 +145,7 @@ mac:
     # Sandbox tools: non-SIP GNU binaries for DYLD_INSERT_LIBRARIES interpose shims.
     # These are portable copies (no /nix/store references) of coreutils, bash, grep, etc.
     # Built by: just build-sandbox-tools-darwin
-    # See: specs/Public/Packaging.md §Sandbox Tools Rationale
+    # See: specs/Packaging.md §Sandbox Tools Rationale
     - from: ../nix-out/sandbox-tools/bin
       to: sandbox-tools/bin
       filter:
@@ -161,7 +161,7 @@ mac:
     # cli/lib; afterPack.cjs adds a @loader_path/lib rpath to `ah` and signs each
     # dylib with the app's Team ID (hardened-runtime Library Validation).
     # Built by: just build-onnxruntime-portable-darwin
-    # See: specs/Public/Packaging.md §Voice / §Binary Portability Requirements
+    # See: specs/Packaging.md §Voice / §Binary Portability Requirements
     - from: ../nix-out/onnxruntime/lib
       to: cli/lib
       filter:
@@ -216,9 +216,11 @@ win:
     - target: nsis
       arch:
         - x64
+        - arm64
     - target: msi
       arch:
         - x64
+        - arm64
   icon: assets/icon.ico
   # Code signing is intentionally NOT configured here. Setting
   # `win.signtoolOptions.sign` to a custom hook makes electron-builder use
@@ -237,8 +239,8 @@ win:
   #
   # Bundle CLI binaries for ah webui subprocess, AgentHarborFS WinFSP host, and the
   # Windows sandbox interpose shim DLL (required for sandbox sessions per
-  # specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components).
-  # Built by: cargo build --release --target x86_64-pc-windows-msvc \
+  # specs/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components).
+  # Built by: cargo build --release --target <arch>-pc-windows-msvc \
   #   -p ah-cli -p agentharborfs-winfsp-host -p llm-api-proxy -p ah-sandbox-interpose-shim
   extraResources:
     # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
@@ -250,11 +252,23 @@ win:
       to: cli/ah.exe
       filter:
         - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/ah.exe
+      to: cli/ah.exe
+      filter:
+        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/llm-api-proxy.exe
       to: cli/llm-api-proxy.exe
       filter:
         - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/llm-api-proxy.exe
+      to: cli/llm-api-proxy.exe
+      filter:
+        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/agentharborfs-winfsp-host.exe
+      to: cli/agentharborfs-winfsp-host.exe
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/agentharborfs-winfsp-host.exe
       to: cli/agentharborfs-winfsp-host.exe
       filter:
         - '**/*'
@@ -265,12 +279,16 @@ win:
       to: cli/ah_sandbox_interpose_shim.dll
       filter:
         - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/ah_sandbox_interpose_shim.dll
+      to: cli/ah_sandbox_interpose_shim.dll
+      filter:
+        - '**/*'
     # Voice runtime assets (offline STT + TTS). Bundling these makes the voice
     # features shippable to end users: `ah.exe` is built with the `voice`
     # feature set (local-whisper + cloud-whisper + neural-vad-onnx), and
     # ah-voice discovers these assets at `<resources>/voice-models/...`
     # relative to the executable (crates/ah-voice/src/bundled.rs).
-    # See specs/Public/Packaging.md §Voice.
+    # See specs/Packaging.md §Voice.
     #
     # Populated before electron-builder runs by `provision-voice-local-models`,
     # invoked from the `build-electron-windows-x64` Justfile recipe.
@@ -300,6 +318,7 @@ win:
 
 nsis:
   oneClick: false
+  perMachine: true
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: always
   createStartMenuShortcut: true
@@ -308,8 +327,8 @@ nsis:
   license: ../LICENSE
   runAfterFinish: true
   # Custom NSIS script that checks for the WinFsp driver at install time.
-  # AgentHarborFS on Windows is hosted by WinFsp (see specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
-  # and specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3 Prerequisites).
+  # AgentHarborFS on Windows is hosted by WinFsp (see specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
+  # and specs/Sandboxing/Local-Sandboxing-on-Windows.md §3 Prerequisites).
   # The check is non-fatal — it warns the user and provides the install URL
   # so the GUI still opens and tells the user what to do.
   include: build-resources/installer.nsh

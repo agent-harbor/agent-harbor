@@ -15,7 +15,7 @@
  * not visual presentation values (colors, CSS classes). The View layer maps
  * these to visual properties.
  *
- * **Spec Reference**: specs/Public/Voice-Channel.md
+ * **Spec Reference**: specs/Voice-Channel.md
  *
  * **Usage**:
  * ```typescript

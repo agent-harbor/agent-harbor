@@ -689,8 +689,8 @@ sudo -u agent-harbor cat /path/to/secrets/file
 
 ## References
 
-- [Multi-Tenant Access Point Specification](../../../specs/Public/Multi-Tenant-Access-Point.status.org)
-- [Database Schema Documentation](../../../specs/Public/Proposed-Database-Schema.md)
+- [Multi-Tenant Access Point Specification](../../../specs/Multi-Tenant-Access-Point.status.org)
+- [Database Schema Documentation](../../../specs/Proposed-Database-Schema.md)
 - [Agent Harbor Documentation](../../../README.md)
 - [NixOS Module Options](https://search.nixos.org/options)
 

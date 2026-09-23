@@ -56,7 +56,7 @@ them indented under the key for readability.
    must be join-able by its owner; tests run with leak detection
    (e.g. `cargo-nextest`) will surface anything that escapes.
 5. **Per-component docs link here.** Component architecture docs under
-   `specs/Public/` and `specs/Internal/` should reference this file and list
+   `specs/` and `specs/Internal/` should reference this file and list
    their spawn sites by purpose / lifetime / termination.
 
 ## Worked example

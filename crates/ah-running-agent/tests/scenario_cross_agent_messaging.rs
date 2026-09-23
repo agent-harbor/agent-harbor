@@ -16,8 +16,8 @@
 //! @tag session-sharing
 //! @tag cross-agent-messaging
 //! @tag e2e
-//! @spec specs/Public/Cross-Agent-Messaging.md
-//! @spec specs/Public/Scenario-Format.md
+//! @spec specs/Cross-Agent-Messaging.md
+//! @spec specs/Scenario-Format.md
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

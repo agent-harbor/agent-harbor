@@ -5,7 +5,7 @@
 //!
 //! Every category-gated publish decision records the requesting person, their
 //! role(s), the grant checked, and the outcome — the auditability property from
-//! [`specs/Public/Organizational-Context.md`] §"Auditability". A denial is
+//! [`specs/Organizational-Context.md`] §"Auditability". A denial is
 //! recorded just as an approval is, so an unauthorized attempt leaves a trail.
 //!
 //! The sink is an injectable trait so callers choose persistence: the CLI/REST

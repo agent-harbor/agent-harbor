@@ -30,7 +30,7 @@ let
       inherit migratePackage;
       migrationSecretsFile = "/run/agent-harbor/migration.env";
       servingSecretsFile = "/run/agent-harbor/serving.env";
-      migrationPhase = "schema-only-expansion";
+      migrationPhase = "full-current";
       settings = {
         deploymentMode = "multi-tenant";
         jwtIssuer = "https://issuer.example.test";
@@ -104,7 +104,7 @@ let
       throw "credential preflight is not a required migration dependency";
   checkMigrationPhase =
     if
-      has "/bin/ah-migrate run --phase schema-only-expansion" migration.serviceConfig.ExecStart
+      has "/bin/ah-migrate run --phase full-current" migration.serviceConfig.ExecStart
       && !(has "AH_SERVING_DATABASE_URL" migration.serviceConfig.ExecStart)
       && !(has "AH_MIGRATION_DATABASE_URL" migration.serviceConfig.ExecStart)
     then

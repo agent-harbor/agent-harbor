@@ -5,8 +5,8 @@
 //!
 //! These types are the typed, schema-generating representation of the `[org]`
 //! configuration sections described in
-//! [`specs/Public/Organizational-Context.md`] §"`org` configuration schema" and
-//! [`specs/Public/Configuration.md`] §"Organization, People, and Grants as
+//! [`specs/Organizational-Context.md`] §"`org` configuration schema" and
+//! [`specs/Configuration.md`] §"Organization, People, and Grants as
 //! Configuration". They replace the former standalone `.ah/org/org.toml`
 //! document (schema `ah.org-context.v1`): the field shapes are identical, but
 //! the sections now resolve through the normal layered configuration system and

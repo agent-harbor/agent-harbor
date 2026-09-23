@@ -5,7 +5,7 @@
  * `@agent-harbor/plugin-host` — the experimental JavaScript Plugin Host and the
  * producer side of the versioned Plugin Protocol. Everything here is inert
  * unless `experimental.plugins` is enabled. See
- * `specs/Public/Plugin-Framework.md`.
+ * `specs/Plugin-Framework.md`.
  */
 
 export * from './protocol.js';

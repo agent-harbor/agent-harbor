@@ -51,4 +51,4 @@ async fn main() -> anyhow::Result<()> {
 
 ## Architecture
 
-See `specs/Public/Multi-Repository-Support.md` for the complete specification.
+See `specs/Multi-Repository-Support.md` for the complete specification.

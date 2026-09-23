@@ -12,7 +12,7 @@
 //! - the [`SandboxProvisioner`] trait (this crate) for sandbox
 //!   creation / teardown.
 //!
-//! See `specs/Public/Delegated-Agent-Layer.md` §"Session lifecycle"
+//! See `specs/Delegated-Agent-Layer.md` §"Session lifecycle"
 //! for the 10-step diagram this crate implements + §"Session lifetime
 //! data model" for the state graph.
 //!

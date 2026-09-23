@@ -10,8 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "nix/webui-csr.nix"
-EXPECTED_FINGERPRINT = "e7eb196ae5ecfad16bfe5ddd9633b526bcaa53a38288d0496bec6502f4b53c32"
-EXPECTED_CACHE_HASH = "sha256-AxVvo+Hc0gEdnNvl96ipoDYM0dPvz3dY/KAN1os2f6Y="
+EXPECTED_FINGERPRINT = "3ba0e18c51e114518aad5ac9f26c609317d154f07588488f788b07d8849acf87"
+EXPECTED_CACHE_HASH = "sha256-+e5j4asCGPzdR8h8zYQS/w7RDwYRbb0zS6LlFby0cK8="
 
 
 class ContractError(RuntimeError):

@@ -17,7 +17,7 @@
 //!
 //! ## References
 //!
-//! - specs/Public/Multi-OS-Testing.md
+//! - specs/Multi-OS-Testing.md
 //! - M12.2 in docs/status/M12-Multi-OS-Testing.status.md
 
 use std::time::Duration;

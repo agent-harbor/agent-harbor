@@ -323,6 +323,7 @@ impl MockServerDependencies {
             tray_metrics: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            onboarding: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
@@ -692,8 +693,8 @@ impl SessionStore for ScenarioSessionStore {
     // not a product limitation (`DatabaseSessionStore` always returns `Some`),
     // so the fix belongs here — never in a "no inbox -> record directly"
     // fallback, which would reopen the non-atomic finalization hole
-    // `specs/Public/Session-Lifecycle.md:115` and
-    // `specs/Public/Session-Lifecycle.milestones.org:92` exist to close.
+    // `specs/Session-Lifecycle.md:115` and
+    // `milestones/Session-Lifecycle.milestones.org:92` exist to close.
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
         self.inner.durable.session_delivery_pool()
     }
@@ -2098,6 +2099,7 @@ impl RealAgentDependencies {
             tray_metrics: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            onboarding: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),

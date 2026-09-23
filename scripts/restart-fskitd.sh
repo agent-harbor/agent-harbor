@@ -8,7 +8,7 @@
 # operation respawn a fresh one.
 #
 # Method selection (most appropriate first) — see
-# specs/Public/AgentHarborFS/FsKit-Resource-Management.md (A2/A5):
+# specs/AgentHarborFS/FsKit-Resource-Management.md (A2/A5):
 #   1. Privileged daemon, NO sudo: if the ah-fs-snapshots daemon is running it
 #      runs as root and can reset fskitd for us (`ah system reset-fskitd`).
 #   2. sudo escalation, method chosen by SIP status:

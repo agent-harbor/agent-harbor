@@ -1,0 +1,881 @@
+#+TITLE: E2E Infrastructure Unification Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones complete. Consider real agent E2E tests with LLM API Proxy.
+  :last_updated: 2026-02-01
+  :current_milestone: M8
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Complete the integration of command tracing shim with SSE events and automatic snapshots for Native TUI mode
+  :related_specs: [[file:3rd-Party-Agent-Snapshots-Support.plan.org][3rd-Party-Agent-Snapshots-Support]], [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]]
+  :END:
+
+  This initiative addresses gaps in the Native TUI mode infrastructure. While the
+  building blocks exist (CommandTraceBridge, ShimEventAdapter, FilteredSnapshotPolicy),
+  they are *not wired together* in production code paths.
+
+** Testing Approach
+
+   E2E tests for milestones M6-M8 (agent message capture) follow the "mock only
+   the LLM" architecture from [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][DESIGN.md]]:
+
+   - *LLM API Proxy* provides deterministic responses from scenario files
+   - *Real agents* (Claude Code, Codex, Goose) execute against the proxy
+   - *Scenario files* ([[file:../specs/Scenario-Format.md][Scenario-Format.md]]) define expected messages via
+     =llmResponse.assistant= blocks
+   - *Tests verify* that detected messages match scenario expectations
+
+** Assessment Summary (2026-02-01)
+
+   A detailed code review revealed that:
+
+   1. *CommandTraceBridge is never instantiated* in the REST server
+      - =ah-agents= is not even a dependency of =ah-rest-server=
+      - No code creates CommandTraceBridge or passes socket paths to spawned agents
+      - SSE broadcast infrastructure works, but receives no command trace events
+
+   2. *FileWrite not in protocol Request enum*
+      - =FileWrite= is defined in =CommandTraceMessage= but NOT in =Request=
+      - The shim cannot send FileWrite events through the current protocol
+      - =convert_request_to_session_event()= only handles Handshake/CommandStart/CommandChunk
+
+   3. *ShimEventAdapter never instantiated in production*
+      - Only used in unit tests (=shim_event_adapter_integration.rs=)
+      - Production code paths (REST server, LocalTaskManager) don't create it
+
+   4. *FilteredSnapshotPolicy never wired*
+      - Never instantiated or connected to event streams
+      - Cannot filter spurious events or trigger snapshots
+
+   5. *E2E tests verify shim injection but not snapshot triggering*
+      - Real LD_PRELOAD injection tests exist and pass
+      - CommandStart/Chunk/End flow through bridge in tests
+      - But NO E2E test verifies shim FileWrite → automatic snapshot
+
+** Two Execution Modes (Context)
+
+   *ACP Mode* (Working):
+   - Agent Harbor acts as ACP Client, executes tools directly
+   - Events flow: ACP protocol → SessionEvent → SSE → clients
+   - Snapshots triggered by tool completion events
+   - No shim needed - full visibility via ACP
+
+   *Native TUI Mode* (NOT WORKING - this initiative's focus):
+   - Third-party agent runs with its native terminal UI
+   - Shim (LD_PRELOAD) captures process launches and file writes
+   - Events SHOULD flow: Shim → CommandTraceBridge → SessionEvent → SSE
+   - Snapshots SHOULD be triggered by file modifications
+   - Currently broken at multiple integration points
+
+* Milestones
+
+** M0: Wire CommandTraceBridge into REST Server
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: none
+   :completed: 2026-02-01
+   :END:
+
+   The CommandTraceBridge exists and correctly converts shim events to SessionEvents,
+   but it is never instantiated in the REST server. This milestone connects the bridge
+   to the task execution flow.
+
+*** Implementation Details
+    *Problem Analysis*
+
+    Current state (=crates/ah-rest-server/src/executor.rs= lines 440-511):
+    - =spawn_agent_process()= is called with task_manager_socket_path and session_socket_path
+    - NO command trace socket path is created or passed
+    - NO CommandTraceBridge is started to listen for shim events
+
+    Missing dependency:
+    - =crates/ah-rest-server/Cargo.toml= does NOT list =ah-agents= as a dependency
+    - Cannot import =CommandTraceBridge= or =CommandTraceBridgeConfig=
+
+*** Deliverables
+    - [ ] Add =ah-agents= dependency to =ah-rest-server/Cargo.toml=
+    - [ ] Create =CommandTraceBridge= instance in =TaskExecutor::start_task()=
+    - [ ] Create command trace Unix socket for each task
+    - [ ] Pass =AH_CMDTRACE_SOCKET= environment variable to spawned agent process
+    - [ ] Wire CommandTraceBridge event stream to session store broadcast channel
+    - [ ] Add configuration option to enable/disable command tracing per task
+
+    *Files to Modify*
+    - =crates/ah-rest-server/Cargo.toml= - Add ah-agents dependency
+    - =crates/ah-rest-server/src/executor.rs= - Instantiate bridge, create socket, wire events
+    - =crates/ah-core/src/agent_executor.rs= - Accept command trace socket path parameter
+
+*** Verification
+    - test_name: e2e_command_trace_events_in_sse
+      description: E2E test that spawns agent under shim, verifies CommandStart/Chunk/End appear in SSE stream
+      status: pending
+
+** M1: Extend Protocol with FileWrite in Request Enum
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: none
+   :completed: 2026-02-01
+   :END:
+
+   The shim cannot currently send FileWrite events because FileWrite is not in the
+   Request enum that the protocol uses.
+
+*** Implementation Details
+    *Problem Analysis*
+
+    Current protocol (=crates/ah-command-trace-proto/src/messages.rs=):
+    #+BEGIN_SRC rust
+    // Lines 15-22: Request enum (MISSING FileWrite)
+    pub enum Request {
+        Handshake(HandshakeMessage),
+        CommandStart(CommandStart),
+        CommandChunk(CommandChunk),
+        // FileWrite is NOT here!
+    }
+
+    // Lines 33-48: FileWrite is defined but in wrong enum
+    pub enum CommandTraceMessage {
+        CommandStart(CommandStart),
+        CommandChunk(CommandChunk),
+        CommandEnd(CommandEnd),
+        FileWrite(FileWrite),  // Exists but never sent
+    }
+    #+END_SRC
+
+    Also missing:
+    - =convert_request_to_session_event()= in =command_trace_bridge.rs= lines 267-276
+      only handles Handshake, CommandStart, CommandChunk - no FileWrite arm
+
+*** Deliverables
+    - [ ] Add =FileWrite= variant to =Request= enum in protocol
+    - [ ] Update shim to send FileWrite events through Request
+    - [ ] Add =Request::FileWrite= match arm in =convert_request_to_session_event()=
+    - [ ] Create =convert_file_write()= function to produce =SessionEvent::FileModification=
+    - [ ] Update protocol version if needed for backward compatibility
+
+    *Files to Modify*
+    - =crates/ah-command-trace-proto/src/messages.rs= - Add FileWrite to Request enum
+    - =crates/ah-command-trace-shim/src/= - Send FileWrite through Request
+    - =crates/ah-agents/src/command_trace_bridge.rs= - Handle Request::FileWrite
+
+*** Verification
+    - test_name: e2e_shim_file_write_events
+      description: E2E test that file writes by agent are captured and appear as events
+      status: pending
+
+** M2: Integrate ShimEventAdapter for ObservedEvent Generation
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M0, M1
+   :completed: 2026-02-01
+   :END:
+
+   ShimEventAdapter converts shim events to ObservedEvents for the timeline (needed
+   for session forking). It exists and works in unit tests but is never instantiated
+   in production.
+
+*** Implementation Details
+    *Problem Analysis*
+
+    ShimEventAdapter (=crates/ah-core/src/shim_event_adapter.rs= lines 104-382):
+    - Fully implemented with =on_file_write()=, =on_command_start()=, =on_command_end()=
+    - Converts to =ObservedEvent= with proper =ObservedEventKind= variants
+    - Has workspace path filtering
+
+    But never used in:
+    - =crates/ah-core/src/local_task_manager.rs= (lines 690-800)
+    - =crates/ah-rest-server/src/executor.rs= (lines 690-800)
+
+*** Deliverables
+    - [ ] Instantiate ShimEventAdapter in TaskExecutor when command tracing enabled
+    - [ ] Feed CommandTraceBridge events through ShimEventAdapter
+    - [ ] Store ObservedEventTimeline in session state for session forking
+    - [ ] Configure workspace root for path filtering
+
+    *Files to Modify*
+    - =crates/ah-rest-server/src/executor.rs= - Create ShimEventAdapter, wire to bridge
+    - =crates/ah-rest-server/src/models.rs= - Store ObservedEventTimeline in session
+
+*** Verification
+    - test_name: e2e_observed_events_from_shim
+      description: E2E test verifying ObservedEventTimeline is populated from shim events
+      status: pending
+
+** M3: Wire FilteredSnapshotPolicy for Automatic Snapshots
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M1, M2
+   :completed: 2026-02-01
+   :END:
+
+   FilteredSnapshotPolicy decides when to create snapshots based on matching observed
+   events to expected events. It exists but is never instantiated or receives events.
+
+*** Implementation Details
+    *Problem Analysis*
+
+    FilteredSnapshotPolicy (=crates/ah-core/src/filtered_snapshot_policy.rs=):
+    - Fully implemented with =should_snapshot()= method
+    - Handles =ObservedEventKind::FileModification= (lines 625-627)
+    - Matches against ExpectedEventTimeline from LLM proxy
+
+    Current auto_snapshot.rs (=crates/ah-rest-server/src/auto_snapshot.rs= lines 40-53):
+    - Only handles REST API SessionEvent types (FileEdit, ToolResult, ToolUse)
+    - Never receives shim FileWrite events
+
+*** Deliverables
+    - [ ] Instantiate FilteredSnapshotPolicy in TaskExecutor
+    - [ ] Connect to ExpectedEventsClient (LLM proxy notifications)
+    - [ ] Call =should_snapshot()= when ShimEventAdapter produces FileModification events
+    - [ ] Trigger snapshot via =ah-snapshot-service::take_snapshot()=
+    - [ ] Associate snapshot with event in AHR recording
+
+    *Files to Modify*
+    - =crates/ah-rest-server/src/executor.rs= - Instantiate policy, wire to events
+    - =crates/ah-rest-server/src/auto_snapshot.rs= - Extend to handle shim events
+
+*** Verification
+    - test_name: e2e_auto_snapshot_on_shim_file_write
+      description: E2E test that shim-detected file writes trigger filesystem snapshots
+      status: pending
+
+    - test_name: e2e_filtered_snapshots_match_expected
+      description: E2E test that only LLM-requested file writes (not spurious) trigger snapshots
+      status: pending
+
+** M4: CommandEnd Event Support
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M0
+   :completed: 2026-02-01
+   :END:
+
+   CommandEnd is defined but has similar integration gaps to FileWrite.
+
+*** Implementation Details
+    *Problem Analysis*
+
+    From =command_trace_bridge.rs= lines 335-337:
+    #+BEGIN_SRC rust
+    /// Note: As of the current protocol version, CommandEnd is not sent through
+    /// the Request enum by the shim. This function is provided for future use
+    /// when the shim is extended to emit CommandEnd events.
+    #+END_SRC
+
+    The shim needs to send CommandEnd so we know when commands complete (for exit
+    codes, duration calculation, and proper event ordering).
+
+*** Deliverables
+    - [ ] Verify CommandEnd is in Request enum (or add it)
+    - [ ] Update shim to send CommandEnd when process exits
+    - [ ] Verify =convert_command_end()= is called in bridge event loop
+    - [ ] Test exit code and signal capture
+
+*** Verification
+    - test_name: e2e_command_end_with_exit_code
+      description: E2E test that CommandEnd events include correct exit codes
+      status: pending
+
+** M5: E2E Test Suite for Native TUI Mode Pipeline
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M0, M1, M2, M3, M4
+   :completed: 2026-02-01
+   :END:
+
+   Create comprehensive E2E tests that verify the complete Native TUI mode pipeline
+   from shim injection to SSE events to automatic snapshots.
+
+*** Implementation Details
+    *Current Test Coverage*
+
+    Existing tests (=crates/ah-command-trace-e2e-tests/tests/=):
+    - =shim_injection_smoke.rs= - Shim injection works with LD_PRELOAD
+    - =bridge_integration.rs= - CommandTraceBridge receives events
+    - =shim_event_adapter_integration.rs= - Unit tests only (no real shim)
+
+    These test pieces in isolation but NOT the complete pipeline.
+
+*** Deliverables
+    - [ ] Create =tests/e2e-tests/native-tui-mode/= test directory
+    - [ ] Test: Agent runs under shim → CommandStart/Chunk/End in SSE
+    - [ ] Test: Agent file writes → FileWrite in SSE → Snapshot created
+    - [ ] Test: Snapshot-event association in AHR recording
+    - [ ] Test: FilteredSnapshotPolicy filters spurious events
+    - [ ] Test: Session forking works with shim-captured events
+
+    *Files to Create*
+    - =tests/e2e-tests/native-tui-mode/tests/shim_to_sse_pipeline.rs=
+    - =tests/e2e-tests/native-tui-mode/tests/auto_snapshot_from_shim.rs=
+    - =tests/e2e-tests/native-tui-mode/tests/session_forking_shim_events.rs=
+
+*** Verification
+    These ARE the verification tests for M0-M4.
+
+** M6: Extend AgentOutputMatcher for Agent Message Detection
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: none
+   :completed: 2026-02-01
+   :END:
+
+   The current =AgentOutputMatcher= implementations detect tool start/end patterns for
+   UI purposes (snapshot indicator placement). This milestone extends them to also
+   detect *agent messages* - the text the agent displays to explain its reasoning
+   (e.g., "I'll create a file for you", "Let me search for that function").
+
+   *Why this matters*: Without agent messages, the =ObservedEventTimeline= only contains
+   tool executions but misses the agent's explanations. This makes forked sessions
+   feel incomplete - the user sees tool results but not why the agent did them.
+
+*** Implementation Details
+    *Agent Message Patterns by Agent*
+
+    *Claude Code*:
+    - Messages start with =⏺= (thinking indicator) or appear after tool completion
+    - Tool output is indented or prefixed with =✦=, =✓=, =✗=
+    - Agent reasoning appears on lines without these prefixes
+
+    *Codex*:
+    - Messages appear between =shell>= prompts
+    - Tool output follows prompts, agent messages precede them
+    - Multi-turn structure with clear prompt boundaries
+
+    *Goose*:
+    - Messages appear between =developer__*= tool blocks
+    - Agent reasoning has no prefix, tool output is indented
+
+*** Deliverables
+    - [ ] Add =is_agent_message()= method to =AgentOutputMatcher= trait
+    - [ ] Add =extract_message_content()= method to extract clean text
+    - [ ] Implement for =ClaudeCodeOutputMatcher=
+    - [ ] Implement for =CodexOutputMatcher=
+    - [ ] Implement for =GooseOutputMatcher=
+    - [ ] Handle multi-line messages (message spans multiple terminal lines)
+    - [ ] Handle ANSI escape codes (colors, cursor movement)
+    - [ ] Handle partial lines (streaming output)
+
+    *Files to Modify*
+    - =crates/ah-agents/src/output_matchers/mod.rs= - Extend trait
+    - =crates/ah-agents/src/output_matchers/claude_code.rs= - Claude implementation
+    - =crates/ah-agents/src/output_matchers/codex.rs= - Codex implementation
+    - =crates/ah-agents/src/output_matchers/goose.rs= - Goose implementation
+
+    *Testing Strategy*
+
+    The key challenge is that agent output formats are complex, version-specific,
+    and may change. We use scenario-based testing with LLM API Proxy, following
+    the "mock only the LLM" architecture from =tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md=.
+
+**** Scenario-Based Testing (Primary Approach)
+
+     Scenario files (=specs/Scenario-Format.md=) define:
+     - =llmResponse.assistant= blocks: The text the LLM returns to the agent
+     - These become the *ground truth* for expected agent messages
+
+     Testing flow:
+     1. Start LLM API Proxy in test-server mode with scenario file
+     2. Spawn real agent (Claude Code, Codex, Goose) pointing to proxy
+     3. Agent receives LLM responses from scenario, displays them to user
+     4. Capture raw PTY output from agent process
+     5. Feed PTY data through AgentOutputMatcher
+     6. Compare detected messages against scenario =llmResponse.assistant= blocks
+
+     This approach:
+     - Uses scenario files as authoritative expected output
+     - Tests real agents with real terminal UI behavior
+     - Automatically updates when scenarios are updated
+     - Validates that agents faithfully display LLM responses
+
+**** Test Scenario Requirements
+
+     Scenarios for message detection testing must include:
+     - =llmResponse.assistant= blocks with expected message text
+     - =agentToolUse= blocks to test message-vs-tool classification
+     - Clear boundaries between messages and tool output
+
+     Example scenario structure:
+     #+BEGIN_SRC yaml
+     timeline:
+       - llmResponse:
+           - assistant:
+               - [100, "I'll create a file for you."]  # Expected message
+       - agentToolUse:
+           toolName: 'writeFile'
+           args: { path: 'hello.py', content: 'print("hello")' }
+       - llmResponse:
+           - assistant:
+               - [100, "The file has been created successfully."]
+     #+END_SRC
+
+**** Test Data Organization
+
+     Scenarios stored in: =tests/e2e-tests/native-tui-mode/scenarios/=
+     - =claude-code-simple-message.yaml= - Single message, single tool
+     - =claude-code-multi-message.yaml= - Multiple messages interleaved with tools
+     - =codex-simple-message.yaml=, =codex-multi-message.yaml=
+     - =goose-simple-message.yaml=, =goose-multi-message.yaml=
+
+*** Verification
+
+    All tests use scenario files with LLM API Proxy (test-server mode) to provide
+    deterministic LLM responses. Real agents execute against the proxy while we
+    capture and analyze their PTY output.
+
+    - test_name: test_claude_code_message_detection_via_scenario
+      description: >
+        E2E test running Claude Code against LLM API Proxy with scenario:
+        1. Start llm-api-proxy --test-server --scenario claude-code-simple-message.yaml
+        2. Spawn claude-code-acp pointing to proxy, capture PTY output
+        3. Agent receives llmResponse.assistant from scenario, displays to user
+        4. Feed captured PTY through ClaudeCodeOutputMatcher
+        5. Verify detected messages match scenario's llmResponse.assistant blocks
+        6. Verify message content matches (allowing for formatting differences)
+        Fail if: detected messages don't match expected count OR content differs
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs
+
+    - test_name: test_codex_message_detection_via_scenario
+      description: Same as above but for Codex with codex-simple-message.yaml
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs
+
+    - test_name: test_goose_message_detection_via_scenario
+      description: Same as above but for Goose with goose-simple-message.yaml
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs
+
+    - test_name: test_message_vs_tool_output_classification_scenario
+      description: >
+        For each agent, run scenario with interleaved messages and tools:
+        1. Use scenario with: message → tool → message → tool pattern
+        2. Capture PTY output while agent executes
+        3. Verify matcher detects ONLY the message blocks from scenario
+        4. Verify tool output (terminal commands, file contents) NOT detected
+        This validates classification accuracy in realistic execution.
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs
+
+    - test_name: test_ansi_escape_handling
+      description: >
+        Unit test for ANSI escape code handling:
+        1. Create test strings with color codes, cursor movement, etc.
+        2. Verify matcher correctly strips/ignores escape codes
+        3. Verify message content is clean (no escape sequences)
+      status: pending
+      location: crates/ah-agents/src/output_matchers/mod.rs (shared tests)
+
+    - test_name: test_multiline_message_assembly
+      description: >
+        Unit test for multi-line message assembly:
+        1. Feed streaming output (line by line) through matcher
+        2. Verify matcher buffers partial messages
+        3. Verify complete message is emitted only when boundary detected
+      status: pending
+      location: crates/ah-agents/src/output_matchers/mod.rs (shared tests)
+
+    - test_name: test_unicode_message_content_scenario
+      description: >
+        E2E test with scenario containing unicode in messages:
+        1. Use scenario with llmResponse.assistant containing emojis, CJK, RTL
+        2. Run agent, capture PTY, detect messages
+        3. Verify extracted content matches scenario (allowing terminal encoding)
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_detection.rs
+
+** M7: Real-time PTY Stream Processing for Message Events
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M6
+   :completed: 2026-02-01
+   :END:
+
+   Wire the =AgentOutputMatcher= into the PTY recording pipeline to emit
+   =ObservedEventKind::AgentMessage= events in real-time as the agent outputs text.
+
+   *Architecture*: The =ah-recorder= crate already processes PTY data for terminal
+   emulation (=TerminalState=). We need to add a parallel path that feeds the same
+   data through the =AgentOutputMatcher= to detect messages.
+
+*** Implementation Details
+    *Event Flow*
+
+    #+BEGIN_SRC
+    PTY Master (agent output)
+           │
+           ▼
+    ┌──────────────────┐
+    │  RecordingSession │
+    │  (ah-recorder)    │
+    └────────┬─────────┘
+             │
+        ┌────┴────┐
+        │         │
+        ▼         ▼
+    TerminalState   AgentMessageDetector (NEW)
+    (vt100 grid)    (AgentOutputMatcher)
+        │                   │
+        ▼                   ▼
+    AHR file         ObservedEventTimeline
+    (replay)         (SessionEvent::AgentMessage)
+    #+END_SRC
+
+*** Deliverables
+    - [ ] Create =AgentMessageDetector= struct in =ah-recorder= or =ah-agents=
+    - [ ] Integrate with =RecordingSession= to receive PTY data
+    - [ ] Detect agent type from session metadata or heuristics
+    - [ ] Feed PTY data through appropriate =AgentOutputMatcher=
+    - [ ] Emit =SessionEvent::AgentMessage= events via broadcast channel
+    - [ ] Create =ObservedEventKind::AgentMessage= events for timeline
+    - [ ] Handle streaming (don't emit partial messages)
+    - [ ] Ensure correct ordering with command events (message before its tool)
+
+    *Files to Create/Modify*
+    - =crates/ah-agents/src/message_detector.rs= (NEW) - AgentMessageDetector
+    - =crates/ah-recorder/src/recording_session.rs= (MODIFY) - Wire detector
+    - =crates/ah-core/src/task_manager.rs= (MODIFY) - Add SessionEvent::AgentMessage
+    - =crates/ah-core/src/observed_events.rs= (MODIFY) - Verify AgentMessage kind exists
+
+    *Testing Strategy*
+
+    Real-time processing adds complexity: we need to verify not just correctness
+    but also timing (low latency) and ordering (messages before their tools).
+
+    All E2E tests use scenario files with LLM API Proxy. Real agents execute
+    against the proxy, producing real terminal output that exercises the
+    real-time PTY processing pipeline.
+
+**** Timing Tests
+
+     Verify messages are detected within acceptable latency:
+     1. Run agent against proxy with scenario
+     2. Record timestamp when llmResponse is served by proxy (T1)
+     3. Record timestamp when AgentMessage event is emitted (T2)
+     4. Assert (T2 - T1) < threshold (e.g., 500ms including agent processing)
+
+**** Ordering Tests
+
+     Verify message events appear before their corresponding tool events:
+     1. Use scenario with: llmResponse.assistant → agentToolUse sequence
+     2. Run agent, collect ObservedEventTimeline
+     3. Assert AgentMessage timestamp < ToolExecution timestamp for each pair
+
+**** Stress Tests
+
+     Verify no messages are lost under realistic load:
+     1. Use scenario with 10+ llmResponse.assistant blocks in rapid succession
+     2. Run agent against proxy
+     3. Verify exactly N AgentMessage events detected (matching scenario count)
+
+*** Verification
+
+    All tests use real agents running against LLM API Proxy with scenario files.
+    The scenario's =llmResponse.assistant= blocks define expected messages.
+
+    - test_name: e2e_agent_message_events_in_timeline
+      description: >
+        E2E test with real agent under llm-api-proxy (test-server mode):
+        1. Start llm-api-proxy --test-server --scenario multi-message-tool.yaml
+        2. Run Claude Code (or other agent) against proxy
+        3. Collect ObservedEventTimeline after session completes
+        4. Verify AgentMessage events count matches scenario llmResponse.assistant count
+        5. Verify message content matches scenario (fuzzy match for formatting)
+        6. Verify messages appear BEFORE their corresponding tool events
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_realtime.rs
+
+    - test_name: e2e_agent_message_latency
+      description: >
+        Timing test for message detection latency:
+        1. Use scenario with timestamped llmResponse events (using baseTimeDelta)
+        2. Run agent against proxy, record wall-clock when each message detected
+        3. Compare detection time to proxy's serve time for each llmResponse
+        4. Assert p99 latency < 500ms (includes agent processing + display)
+        5. Assert max latency < 1000ms
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_realtime.rs
+
+    - test_name: e2e_agent_message_ordering_via_scenario
+      description: >
+        Test message→tool ordering using scenario structure:
+        1. Use scenario: llmResponse("I'll list files") → agentToolUse(runCmd: ls)
+        2. Run agent against proxy, collect event timeline
+        3. Verify AgentMessage timestamp < ToolExecution timestamp
+        4. Use multi-pair scenario to test ordering across sequence
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_realtime.rs
+
+    - test_name: e2e_agent_message_count_accuracy
+      description: >
+        Verify message detection completeness:
+        1. Use scenario with exactly 10 llmResponse.assistant blocks
+        2. Run agent against proxy
+        3. Verify exactly 10 AgentMessage events in timeline
+        4. Verify no duplicates (each scenario message detected once)
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_realtime.rs
+
+    - test_name: e2e_agent_message_streaming_correctness
+      description: >
+        Test that partial messages are not emitted prematurely:
+        1. Use scenario with long multi-paragraph assistant message
+        2. Run agent against proxy (agent streams output)
+        3. Verify single complete AgentMessage emitted (not fragments)
+        4. Verify message content matches scenario
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_realtime.rs
+
+    - test_name: e2e_message_tool_interleaving_scenario
+      description: >
+        Test complex interleaving using scenario:
+        1. Scenario structure: msg A → tool 1 → msg B → tool 2 → msg C → tool 3
+        2. Run agent against proxy
+        3. Verify timeline: [AgentMessage A, ToolExec 1, AgentMessage B, ToolExec 2, ...]
+        4. Verify exact ordering preserved, no events dropped
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/agent_message_realtime.rs
+
+** M8: Session File Monitoring for Agent Messages (Alternative/Complement)
+   :PROPERTIES:
+   :status: completed
+   :prerequisites: M6
+   :completed: 2026-02-01
+   :END:
+
+   Monitor the agent's native session file and parse new entries as they're written.
+   This provides a complementary (or fallback) approach to PTY parsing for capturing
+   agent messages.
+
+   *Trade-offs vs PTY parsing*:
+   - Pros: Structured JSON data, agent has already done parsing, more reliable
+   - Cons: Buffering delays, file location varies, not all agents write real-time
+
+   *Strategy*: Use both approaches and correlate/deduplicate:
+   - PTY parsing provides immediate, user-visible events
+   - Session file provides structured backup and validation
+   - Cross-check for consistency
+
+*** Implementation Details
+    *Session File Locations*
+
+    | Agent | Session File Pattern |
+    |-------+----------------------|
+    | Claude Code | =~/.claude/projects/<encoded-path>/<session-id>.jsonl= |
+    | Codex | =~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl= |
+    | Goose | =~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl= |
+    | OpenCode | =~/.local/share/opencode/sessions/<session-id>.json= |
+
+*** Deliverables
+    - [ ] Create =SessionFileWatcher= trait for agent-specific watching
+    - [ ] Implement inotify (Linux) / FSEvents (macOS) file watching
+    - [ ] Implement incremental JSONL parser for append-only files
+    - [ ] Implement =ClaudeCodeSessionWatcher=
+    - [ ] Implement =CodexSessionWatcher=
+    - [ ] Implement =GooseSessionWatcher=
+    - [ ] Convert session entries to =ObservedEvent::AgentMessage=
+    - [ ] Implement deduplication with PTY-detected messages
+    - [ ] Handle file rotation/truncation edge cases
+
+    *Files to Create/Modify*
+    - =crates/ah-agents/src/session_watchers/mod.rs= (NEW) - Trait and utilities
+    - =crates/ah-agents/src/session_watchers/claude_code.rs= (NEW)
+    - =crates/ah-agents/src/session_watchers/codex.rs= (NEW)
+    - =crates/ah-agents/src/session_watchers/goose.rs= (NEW)
+    - =crates/ah-core/src/lib.rs= - Re-export watcher types
+
+    *Testing Strategy*
+
+    Session file monitoring provides structured message data that can be
+    correlated with PTY-detected messages. Tests use scenario files to
+    drive real agents, then verify both detection methods find the same messages.
+
+    All E2E tests use scenario files with LLM API Proxy. The scenario's
+    =llmResponse.assistant= blocks define the ground truth for expected messages.
+
+**** Write Pattern Tests (Unit)
+
+     Test the session file watcher with synthetic writes:
+     - Single-line writes (ideal case)
+     - Batched writes (multiple entries at once)
+     - Delayed writes (buffering)
+     - Partial writes (incomplete JSON at file end)
+
+**** Correlation Tests (E2E with Scenario)
+
+     Test PTY ↔ session file correlation using real agents:
+     - Run agent against proxy with scenario
+     - Collect messages from both PTY detector and session file watcher
+     - Verify both sources detect the same messages
+     - Verify deduplication produces single event per scenario message
+
+*** Verification
+
+    Unit tests use synthetic file writes. E2E tests use scenario files with
+    LLM API Proxy to drive real agents, then verify session file contents
+    match the scenario's expected messages.
+
+    - test_name: test_session_file_watcher_detects_writes
+      description: >
+        Unit test for basic file watching:
+        1. Create empty session file in temp directory
+        2. Start watcher
+        3. Append JSONL entry to file
+        4. Verify watcher emits event within 100ms
+        5. Verify parsed entry matches written content
+      status: pending
+      location: crates/ah-agents/src/session_watchers/ (per-agent tests)
+
+    - test_name: test_session_file_incremental_parsing
+      description: >
+        Unit test for incremental JSONL parsing:
+        1. Start with file containing 5 entries
+        2. Start watcher (should NOT emit events for existing entries)
+        3. Append 3 new entries
+        4. Verify exactly 3 events emitted
+        5. Verify entries are parsed correctly
+      status: pending
+      location: crates/ah-agents/src/session_watchers/ (shared tests)
+
+    - test_name: test_session_file_batched_writes
+      description: >
+        Unit test for batched writes:
+        1. Start watcher on empty file
+        2. Write 10 entries in single write() call
+        3. Verify all 10 events are emitted
+        4. Verify correct ordering
+      status: pending
+      location: crates/ah-agents/src/session_watchers/ (shared tests)
+
+    - test_name: test_session_file_buffered_writes
+      description: >
+        Unit test for buffered/delayed writes:
+        1. Start watcher
+        2. Write partial entry (incomplete JSON)
+        3. Verify NO event emitted yet
+        4. Complete the entry (append closing brace + newline)
+        5. Verify event emitted now with complete content
+      status: pending
+      location: crates/ah-agents/src/session_watchers/ (shared tests)
+
+    - test_name: e2e_session_file_claude_code_via_scenario
+      description: >
+        E2E test with Claude Code using scenario file:
+        1. Start llm-api-proxy --test-server --scenario claude-multi-message.yaml
+        2. Run claude-code-acp pointing to proxy
+        3. Start session file watcher on ~/.claude/projects/... path
+        4. Wait for session to complete
+        5. Verify messages detected from session file match scenario's
+           llmResponse.assistant blocks (count and content)
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+
+    - test_name: e2e_pty_session_file_correlation_scenario
+      description: >
+        Test PTY ↔ session file correlation using scenario:
+        1. Use scenario with 5 distinct llmResponse.assistant messages
+        2. Run agent with both PTY detector and session file watcher active
+        3. Collect events from both sources
+        4. Verify both sources detect same 5 messages (match scenario)
+        5. Verify deduplication produces exactly 5 events (not 10)
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+
+    - test_name: e2e_session_file_as_fallback_scenario
+      description: >
+        Test session file as fallback when PTY matcher incomplete:
+        1. Use agent with output format not fully supported by PTY matcher
+        2. Run against scenario with N messages
+        3. PTY matcher may detect fewer messages (acceptable)
+        4. Session file watcher should detect all N messages
+        5. Verify timeline populated with N events (from either source)
+      status: pending
+      location: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
+
+    - test_name: test_session_file_agent_type_inference
+      description: >
+        Unit test that watcher correctly infers agent type from file path:
+        1. Given ~/.claude/projects/.../session.jsonl → ClaudeCode
+        2. Given ~/.codex/sessions/.../file.rollout.jsonl → Codex
+        3. Given ~/.local/share/goose/sessions/... → Goose
+      status: pending
+      location: crates/ah-agents/src/session_watchers/mod.rs (module tests)
+
+* References
+
+  - [[file:3rd-Party-Agent-Snapshots-Support.plan.org][Third-Party Agent Snapshots Support]] - Data structures (done)
+  - [[file:../specs/Command-Execution-Tracing.md][Command Execution Tracing]] - Shim architecture
+  - [[file:../../crates/ah-agents/src/command_trace_bridge.rs][command_trace_bridge.rs]] - Bridge implementation
+  - [[file:../../crates/ah-core/src/shim_event_adapter.rs][shim_event_adapter.rs]] - Event adapter
+  - [[file:../../crates/ah-core/src/filtered_snapshot_policy.rs][filtered_snapshot_policy.rs]] - Snapshot policy
+
+** Testing Infrastructure References
+
+   - [[file:../specs/Scenario-Format.md][Scenario-Format.md]] - YAML scenario format for tests
+   - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]] - Test harness architecture
+   - Key principle: "Mock only the LLM" - real agents execute with LLM API Proxy
+     providing deterministic responses from scenario files
+
+** Existing Tests as Implementation References
+
+   The following existing tests demonstrate patterns that M6-M8 tests should follow:
+
+*** E2E Tests with Real Agents + LLM API Proxy
+
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/live_simple.rs=
+      - Shows complete flow: spawn proxy → spawn agent → ACP communication → validation
+      - Uses =TestOrchestrator= for process lifecycle management
+      - Validates response against scenario's =llmResponse.assistant= blocks
+
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/real_agent_integration.rs=
+      - Launches real Claude Code, Codex, Goose, OpenCode against proxy
+      - Skips gracefully when agent binaries unavailable
+      - Compares generated session files with expected output
+
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/live_multi_turn.rs=
+      - Tests multi-turn conversations with message sequences
+      - Shows pattern for ordering validation (message before tool)
+
+*** Session File Writer Tests (Reference for M8)
+
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/codex_session_writer.rs=
+      - Tests incremental JSONL parsing for Codex format
+      - Shows =CodexSessionWriter= structural validation pattern
+
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/goose_session_writer.rs=
+      - Tests Goose JSONL format parsing
+      - Pattern for session file path inference
+
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs=
+      - Tests OpenCode session format
+
+*** Event Capture Tests (Reference for M6-M7)
+
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/event_capture.rs=
+      - Tests =ObservedEventTimeline= construction and population
+      - Shows all =ObservedEventKind= variants including =AgentMessage=
+
+*** Example Scenario Files
+
+    - =tests/scenarios/e2e/simple_text.yaml=
+      - Minimal scenario with =llmResponse.assistant= block
+      - Shows expected format for message content
+
+    - =tests/scenarios/basic/multi_tool_interleaved.yaml=
+      - Messages interleaved with tool calls
+      - Good template for message-vs-tool classification tests
+
+    - =tests/scenarios/e2e/thinking.yaml=
+      - Shows =llmResponse.think= + =llmResponse.assistant= pattern
+      - Useful for testing thinking vs message detection
+
+*** Key Infrastructure Components
+
+    - =tests/e2e-tests/acp-client-runs-scenario/src/orchestrator.rs=
+      - =TestOrchestrator= for proxy/agent lifecycle management
+    - =tests/e2e-tests/acp-client-runs-scenario/src/agent_launcher.rs=
+      - Agent availability detection and spawning
+    - =tests/e2e-tests/acp-client-runs-scenario/src/port_allocator.rs=
+      - Dynamic port allocation for parallel test execution

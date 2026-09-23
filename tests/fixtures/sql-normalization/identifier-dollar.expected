@@ -1,0 +1,1 @@
+SELECT a$b$ FROM t; SELECT $1 FROM t; SELECT $tag$ -- inside $tag$ FROM t;

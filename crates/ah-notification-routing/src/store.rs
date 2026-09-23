@@ -129,19 +129,21 @@ pub struct ListNotificationsFilters {
 /// caller didn't supply an explicit limit.
 pub const DEFAULT_LIST_LIMIT: u32 = 200;
 
-/// Immutable initial notification schema.
+/// Immutable genesis notification schema.
 ///
 /// We apply the schema directly rather than using sqlx's `migrate!`
 /// macro because the rest-server's main `ah-local-db` crate already
-/// owns the `_sqlx_migrations` table on the same sqlite file; a second
+/// owns the migration tracking table on the same sqlite file; a second
 /// migrator using the same table would observe its rows and complain
 /// "migration X was previously applied but is missing in the resolved
 /// migrations".  Until both crates share a single migrator, we keep
-/// our schema through a small state-aware runner.
+/// our schema through a small state-aware runner that applies this file to
+/// an empty database and exactly validates the catalog of every database.
+///
+/// The file is immutable (see `docs/Database-Migrations.md`); later schema
+/// changes are appended as further numbered files and applied by this runner
+/// after it.
 pub const MIGRATION_SQL: &str = include_str!("../migrations/0001_notifications.sql");
-
-/// Forward notification isolation-key rename.
-pub const TENANT_TO_ORG_MIGRATION_SQL: &str = include_str!("../migrations/0002_tenant_to_org.sql");
 
 const MIGRATION_STATE_SQL: &str = r#"
     SELECT
@@ -444,41 +446,47 @@ impl NotificationStore {
         &self.pool
     }
 
-    /// Apply the embedded schema and the tenant-to-org forward migration.
+    /// Apply the embedded genesis schema and validate the resulting catalog.
     ///
-    /// This runner supports both released `tenant_id` databases and databases
-    /// already created by the short-lived rewritten `org_id` schema. A mixed
-    /// state is rejected because guessing which half is authoritative could
-    /// silently weaken notification isolation.
+    /// A database whose notification tables still carry the pre-genesis
+    /// `tenant_id` isolation column is refused rather than upgraded: such
+    /// databases predate the product's first release, and the daemon's SQLite
+    /// file they live in is deleted and recreated by `ah-local-db` before this
+    /// runner ever sees it (see `docs/Database-Migrations.md`). Refusing keeps
+    /// a standalone or hand-copied legacy file from being half-upgraded here
+    /// while its other tables are not.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
         use sqlx::Executor;
 
         let mut tx = self.pool.begin().await?;
         // Take the SQLite write reservation before inspecting the schema. A
         // deferred transaction that reads first would let concurrent server
-        // startups both observe the released tenant_id state; the loser would
-        // then fail immediately when upgrading its read lock instead of
-        // honoring the configured busy timeout. Keeping this write inside an
-        // ordinary SQLx transaction also preserves cancellation-safe rollback.
+        // startups both observe the empty state; the loser would then fail
+        // immediately when upgrading its read lock instead of honoring the
+        // configured busy timeout. Keeping this write inside an ordinary SQLx
+        // transaction also preserves cancellation-safe rollback.
         tx.execute(MIGRATION_LOCK_SQL).await?;
         let state: (i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
 
         match state {
-            // Fresh database: create the immutable released schema, then
-            // advance it exactly as an existing deployment would be advanced.
+            // Fresh database: create the genesis schema.
             (0, 0, 0, 0) => {
                 tx.execute(MIGRATION_SQL).await?;
-                tx.execute(TENANT_TO_ORG_MIGRATION_SQL).await?;
             }
-            // Released pre-rename database. Re-running 0001 first repairs any
-            // missing historical indexes before SQLite rewrites them.
-            (1, 0, 1, 0) => {
-                tx.execute(MIGRATION_SQL).await?;
-                tx.execute(TENANT_TO_ORG_MIGRATION_SQL).await?;
-            }
-            // Database created while 0001 temporarily contained org_id.
+            // Current database: nothing to apply; the exact validation below
+            // still refuses a catalog that drifted (a dropped index, say)
+            // rather than quietly recreating parts of it.
             (0, 1, 0, 1) => {}
+            (1, 0, 1, 0) => {
+                return Err(StoreError::Db(sqlx::Error::Protocol(
+                    "legacy notification schema: the notification tables still use the \
+                     pre-genesis `tenant_id` column. This database predates the genesis \
+                     schema and cannot be upgraded in place; delete it so it is recreated \
+                     (the ah-local-db daemon database does this automatically)"
+                        .to_string(),
+                )));
+            }
             other => {
                 return Err(StoreError::Db(sqlx::Error::Protocol(format!(
                     "inconsistent notification isolation schema: \
@@ -493,7 +501,7 @@ impl NotificationStore {
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
         if migrated_state != (0, 1, 0, 1) {
             return Err(StoreError::Db(sqlx::Error::Protocol(format!(
-                "notification tenant-to-org migration finished in unexpected state: \
+                "notification genesis schema finished in unexpected state: \
                  notifications(tenant_id={}, org_id={}), \
                  notification_routes(tenant_id={}, org_id={})",
                 migrated_state.0, migrated_state.1, migrated_state.2, migrated_state.3

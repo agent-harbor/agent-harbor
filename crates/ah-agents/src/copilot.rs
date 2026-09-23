@@ -423,6 +423,17 @@ impl AgentExecutor for CopilotAgent {
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
+        // Pin Copilot to the version that was provisioned. Left to itself the
+        // CLI auto-downloads newer builds into a user dir and runs THOSE — a
+        // store-realized `copilot` pinned at 1.0.83 was observed running
+        // 1.0.85 — which defeats the pin the catalog exists to hold. Unlike
+        // Claude Code, Copilot has no environment-variable disable
+        // (`COPILOT_NO_AUTO_UPDATE` is ignored); its only lever is the
+        // `--no-auto-update` flag, which "runs the version bundled in the
+        // executable you launched". It is a global flag, so it goes on FIRST,
+        // before the prompt/subcommand args added below.
+        cmd.arg("--no-auto-update");
+
         // Copilot 1.0.40 resolves its live config and session-state root from
         // COPILOT_HOME, falling back to Node's `os.homedir()/.copilot`.
         // Publish both platform home variables as a defense-in-depth fallback;
@@ -2005,6 +2016,44 @@ mod tests {
         assert!(
             !args.windows(2).any(|window| window[0] == "--stream" && window[1] == "off"),
             "Default-provider interactive Copilot launches should keep the CLI streaming default, got {args:?}"
+        );
+    }
+
+    /// Every launched Copilot command carries `--no-auto-update` so the CLI
+    /// runs the provisioned version rather than silently self-updating into a
+    /// user dir (observed: a 1.0.83 pin running 1.0.85). The flag is global
+    /// and must precede the prompt/subcommand args.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_pins_version_with_no_auto_update() {
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_working = tempfile::TempDir::new().unwrap();
+
+        // Non-interactive and interactive both go through prepare_launch.
+        let mut config = interactive_copilot_launch_config(temp_home.path(), temp_working.path());
+        config.interactive = false;
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+        // Copilot ships ONLY as an npm package, so `agent_command` node-wraps
+        // it: the launch becomes `node <js-entry> --no-auto-update ...` and
+        // every Copilot-level argument sits behind that prefix. A native
+        // install has no prefix at all. Asserting on `args.first()` therefore
+        // asserts a different thing on each install shape — it held wherever
+        // `copilot` resolved to a native path and could never hold for an npm
+        // install, which is how this test came to fail on Windows only.
+        //
+        // Derive the prefix from the resolver itself rather than hardcoding a
+        // position, so the pin is checked against whatever shape the resolver
+        // actually produces.
+        let node_wrap_prefix =
+            command_args(&crate::binary_resolver::agent_command(&agent.binary_path)).len();
+        let copilot_args = &args[node_wrap_prefix..];
+        assert_eq!(
+            copilot_args.first().map(String::as_str),
+            Some("--no-auto-update"),
+            "--no-auto-update must be the first Copilot argument, before any subcommand or \
+             prompt; node-wrap prefix was {node_wrap_prefix} arg(s), got {args:?}"
         );
     }
 }

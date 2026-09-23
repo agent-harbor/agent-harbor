@@ -59,7 +59,7 @@ success() { echo -e "${GREEN}[OK]${NC} $*"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
-# Refuse to run against a PROJECT_ROOT that is not this repository.
+# Refuse to run unless PROJECT_ROOT looks like an Agent Harbor checkout.
 #
 # The resolution above has one silent failure mode, and it is reachable:
 # `dirname` understands only `/`, so when the script is spawned by a
@@ -68,22 +68,65 @@ error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 # `scripts/windows-devenv/`) `dirname` returns `.`. SCRIPT_DIR then becomes the
 # CURRENT DIRECTORY, PROJECT_ROOT becomes its parent, and every path below --
 # the Cargo.toml that is rewritten, the package.json list, the refresher that is
-# invoked -- points at a tree that has nothing to do with the release. Editing
-# an arbitrary parent directory is far worse than not bumping, so check the one
-# file whose presence defines the root and stop if it is not there.
+# invoked -- points at a tree that has nothing to do with the release.
+#
+# What the probes below DO establish: PROJECT_ROOT is the root of a Cargo
+# workspace that carries a workspace version, and it ships this repository's
+# lockfile refresher. That is enough to rule out the class the `dirname`
+# collapse actually lands in -- a directory that is not an Agent Harbor checkout
+# at all, typically `%TEMP%` or some caller's unrelated parent -- and it turns
+# what used to be `grep: .../Cargo.toml: No such file or directory` followed by
+# unpredictable downstream damage into a refusal that names PROJECT_ROOT.
+#
+# What they do NOT establish is identity, and this comment used to claim
+# otherwise. Two paths and a grep anchor are a heuristic. A checkout of a fork
+# or a second clone passes -- and must, because the script is meant to work
+# there -- and so would any unrelated directory that happened to hold both
+# markers. The first probe alone was weaker still: it was satisfied by ANY
+# Cargo workspace, so a foreign workspace in the cwd's parent was rewritten
+# (Cargo.toml and package.json both) before the run died at the refresh step.
+# Read the guard as "not pointed at something that is plainly not a checkout",
+# never as "can only run against this repository".
+#
+# `scripts/refresh-cargo-locks.py` is the second probe rather than some
+# repository-specific sentinel because this script already invokes it
+# unconditionally (see `refresh_cargo_locks` below). The guard therefore asserts
+# a precondition the script genuinely has: a root without that file cannot
+# complete a bump anyway, and refusing up front is strictly better than failing
+# at the refresh with three manifests already rewritten. That also preserves the
+# property the `[workspace.package]` probe has -- it greps the same anchor as
+# `get_current_version` -- of never refusing a root the script could have
+# handled.
 #
 # The fix on the caller's side is to spawn this script by a relative or
 # POSIX-style path (`bash scripts/bump-version.sh`), which every bash resolves
 # correctly; this guard is what turns the mistake into a diagnosable error
 # instead of damage.
-if [[ ! -f "${PROJECT_ROOT}/Cargo.toml" ]] ||
-  ! grep -q '^\[workspace\.package\]' "${PROJECT_ROOT}/Cargo.toml"; then
+#
+# The refusal names the condition that failed. A message that says only
+# "missing or carries no [workspace.package]" is actively misleading in the
+# foreign-workspace case, where the reader can see that section in the file the
+# message points at.
+root_probe_failure=""
+if [[ ! -f "${PROJECT_ROOT}/Cargo.toml" ]]; then
+  root_probe_failure="${PROJECT_ROOT}/Cargo.toml does not exist,"
+  root_probe_failure+=" so PROJECT_ROOT is not a Cargo workspace root."
+elif ! grep -q '^\[workspace\.package\]' "${PROJECT_ROOT}/Cargo.toml"; then
+  root_probe_failure="${PROJECT_ROOT}/Cargo.toml carries no [workspace.package]"
+  root_probe_failure+=" section, so PROJECT_ROOT is not a versioned workspace root."
+elif [[ ! -f "${PROJECT_ROOT}/scripts/refresh-cargo-locks.py" ]]; then
+  root_probe_failure="${PROJECT_ROOT}/scripts/refresh-cargo-locks.py does not exist,"
+  root_probe_failure+=" so PROJECT_ROOT is a Cargo workspace but not an Agent Harbor"
+  root_probe_failure+=" checkout -- and the lockfile refresh this bump ends with"
+  root_probe_failure+=" could not run there."
+fi
+if [[ -n "${root_probe_failure}" ]]; then
   error "Could not locate the Agent Harbor repository root."
   error "  script      : ${BASH_SOURCE[0]}"
   error "  SCRIPT_DIR  : ${SCRIPT_DIR}"
   error "  PROJECT_ROOT: ${PROJECT_ROOT}"
-  error "${PROJECT_ROOT}/Cargo.toml is missing or carries no [workspace.package]"
-  error "section, so this is not the workspace root and nothing was modified."
+  error "${root_probe_failure}"
+  error "Nothing was modified."
   error "Run the script by a relative path from the repository root"
   error "(e.g. 'bash scripts/bump-version.sh minor'); a Windows-style absolute"
   error "path defeats 'dirname' and resolves SCRIPT_DIR to the current directory."

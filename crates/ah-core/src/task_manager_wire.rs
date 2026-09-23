@@ -1361,6 +1361,49 @@ mod tests {
         }
     }
 
+    /// Spell `path` in the same namespace production budgets, hashes and
+    /// validates a configured socket base in.
+    ///
+    /// `tempfile::Builder::tempdir_in("/tmp")` hands the fixture back a path
+    /// spelled through the caller-supplied `/tmp` prefix. On Darwin `/tmp`,
+    /// `/var` and `/etc` are symlinks into `/private`
+    /// (see hier(7): <https://keith.github.io/xcode-man-pages/hier.7.html>),
+    /// and [`absolute_scoped_socket_base`] deliberately rewrites a configured
+    /// base into that canonical `/private/...` namespace so the portable
+    /// pathname budget, the top-down component validation and the
+    /// deterministic [`short_socket_dir_for_base`] hash all operate on the
+    /// path the kernel actually resolves.
+    ///
+    /// A fixture that kept the `/tmp` spelling would therefore plant its
+    /// hostile entries under a hash production never computes, and would
+    /// measure its byte budgets against a prefix eight bytes shorter than the
+    /// one production measures. Both make the fixture miss rather than make
+    /// production unsafe, so every path-sensitive fixture below resolves its
+    /// root through this helper first. On Linux this is the identity.
+    ///
+    /// `path` must already exist, because this resolves real symlinks instead
+    /// of trusting production's lexical rewrite: the `assert_eq!` below is an
+    /// independent check that production's normalization agrees with the
+    /// filesystem, i.e. that the canonical spelling is a fixed point of base
+    /// resolution. Build non-existent fixture paths by joining onto the
+    /// resolved root.
+    #[cfg(unix)]
+    fn canonical_socket_fixture_root(path: &std::path::Path) -> std::path::PathBuf {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|error| {
+            panic!(
+                "canonicalize socket fixture root {}: {error}",
+                path.display()
+            )
+        });
+        let resolved = absolute_scoped_socket_base(&canonical)
+            .expect("canonical socket fixture root must be a valid configured base");
+        assert_eq!(
+            resolved, canonical,
+            "production base resolution must treat the canonical fixture root as a fixed point"
+        );
+        canonical
+    }
+
     #[cfg(unix)]
     struct PermissionRestoreGuard {
         path: std::path::PathBuf,
@@ -1574,11 +1617,12 @@ mod tests {
     fn portable_socket_path_preserves_short_socket_dir() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let prior = std::env::var_os("AH_SOCKET_DIR");
-        let socket_base = std::path::PathBuf::from("/tmp").join(format!(
-            "ah-wire-short-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
+        let socket_base =
+            canonical_socket_fixture_root(std::path::Path::new("/tmp")).join(format!(
+                "ah-wire-short-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
         let _ = std::fs::remove_dir_all(&socket_base);
 
         std::env::set_var("AH_SOCKET_DIR", &socket_base);
@@ -1661,9 +1705,13 @@ mod tests {
             .prefix("ah-core-portable-symlink-")
             .tempdir_in("/tmp")
             .expect("create portable symlink test root");
-        let socket_base = root.path().join("long-socket-base-".repeat(8));
+        // Plant the hostile entry at the fallback production will really
+        // select: the fallback name hashes the resolved base, not the `/tmp`
+        // spelling handed back by `tempdir_in`.
+        let root_path = canonical_socket_fixture_root(root.path());
+        let socket_base = root_path.join("long-socket-base-".repeat(8));
         let fallback_dir = short_socket_dir_for_base(&socket_base);
-        let hostile_target = root.path().join("hostile-target");
+        let hostile_target = root_path.join("hostile-target");
         std::fs::create_dir(&hostile_target).expect("create hostile fallback target");
         let target_mode_before = std::fs::symlink_metadata(&hostile_target)
             .expect("hostile target metadata")
@@ -1738,7 +1786,10 @@ mod tests {
             .prefix("ah-core-portable-sticky-")
             .tempdir_in("/tmp")
             .expect("create portable sticky test root");
-        let socket_base = root.path().join("long-socket-base-".repeat(8));
+        // The sticky fixture must occupy the fallback production will really
+        // select, so hash the resolved base rather than the `/tmp` spelling.
+        let socket_base =
+            canonical_socket_fixture_root(root.path()).join("long-socket-base-".repeat(8));
         let fallback_dir = short_socket_dir_for_base(&socket_base);
         assert!(
             std::fs::symlink_metadata(&fallback_dir).is_err(),
@@ -1802,19 +1853,22 @@ mod tests {
             .expect("create shared sticky preferred base");
         std::fs::set_permissions(socket_base.path(), std::fs::Permissions::from_mode(0o1777))
             .expect("make preferred base shared and sticky");
-        let fallback_dir = short_socket_dir_for_base(socket_base.path());
+        // `socket_base` stays alive only to own cleanup; every path-sensitive
+        // step uses the resolved spelling production hashes and validates.
+        let socket_base_path = canonical_socket_fixture_root(socket_base.path());
+        let fallback_dir = short_socket_dir_for_base(&socket_base_path);
         assert!(
             std::fs::symlink_metadata(&fallback_dir).is_err(),
             "unique fallback fixture must not already exist; {}",
             log.failure_hint()
         );
         let _fallback_cleanup = DirectoryCleanup(fallback_dir.clone());
-        log.write_line(format!("socket_base={}", socket_base.path().display()));
+        log.write_line(format!("socket_base={}", socket_base_path.display()));
         log.write_line(format!("fallback_dir={}", fallback_dir.display()));
 
-        let _socket_dir = SocketDirEnvGuard::set(socket_base.path());
+        let _socket_dir = SocketDirEnvGuard::set(&socket_base_path);
         let path = portable_socket_path("tm.sock");
-        let preferred_mode = std::fs::symlink_metadata(socket_base.path())
+        let preferred_mode = std::fs::symlink_metadata(&socket_base_path)
             .expect("preferred base metadata")
             .permissions()
             .mode()
@@ -2053,7 +2107,7 @@ mod tests {
             .prefix("ah-core-scoped-")
             .tempdir_in("/tmp")
             .expect("create short test root");
-        let socket_base = root.path().join("sockets");
+        let socket_base = canonical_socket_fixture_root(root.path()).join("sockets");
         std::fs::create_dir(&socket_base).expect("create short socket base");
         log.write_line(format!("socket_base={}", socket_base.display()));
 
@@ -2209,7 +2263,7 @@ mod tests {
             .prefix("ah-core-curdir-")
             .tempdir_in("/tmp")
             .expect("create current-directory test root");
-        let socket_base = root.path().join("sockets");
+        let socket_base = canonical_socket_fixture_root(root.path()).join("sockets");
         let configured_base = socket_base.join(".");
         log.write_line(format!("configured_base={}", configured_base.display()));
 
@@ -2285,6 +2339,11 @@ mod tests {
             .prefix("ah-core-boundary-")
             .tempdir_in("/tmp")
             .expect("create boundary test root");
+        // The budget is measured in raw bytes of the base production actually
+        // resolves, and resolving `/tmp` to `/private/tmp` lengthens it. Derive
+        // the boundary component from the resolved root so the fixture lands on
+        // the exact 99- and 100-byte complete paths production will budget.
+        let root_path = canonical_socket_fixture_root(root.path());
         let eventual_relative = scoped_socket_relative_path("rec-", "recorder.sock");
 
         for (complete_path_len, expect_preferred_base) in [
@@ -2293,12 +2352,10 @@ mod tests {
         ] {
             let component_len = complete_path_len
                 .checked_sub(
-                    unix_socket_path_len(root.path())
-                        + unix_socket_path_len(&eventual_relative)
-                        + 2,
+                    unix_socket_path_len(&root_path) + unix_socket_path_len(&eventual_relative) + 2,
                 )
-                .expect("short /tmp test root leaves room for a boundary component");
-            let socket_base = root.path().join("b".repeat(component_len));
+                .expect("short resolved test root leaves room for a boundary component");
+            let socket_base = root_path.join("b".repeat(component_len));
             std::fs::create_dir(&socket_base).expect("create boundary socket base");
             let complete_candidate = socket_base.join(&eventual_relative);
             log.write_line(format!(

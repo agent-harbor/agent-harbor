@@ -7,7 +7,7 @@
 //! (`cold`, `warm`, `post_load`), and emits a JSON object with RSS, file
 //! descriptors, threads, and idle CPU at each point. The numbers feed
 //! the Regime A vs Regime B decision documented in
-//! `specs/Public/Auto-Daemonization.md` §_What to measure before
+//! `specs/Auto-Daemonization.md` §_What to measure before
 //! deciding_.
 
 // Only the `FootprintArgs::run` entry point compiles on non-unix (it just
@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 #[cfg(unix)]
-use ah_daemon::pidfile::{is_pid_alive, read_pid_file_opt};
+use ah_server::pidfile::{is_pid_alive, read_pid_file_opt};
 
 /// Default number of sessions for the post-load phase.
 const DEFAULT_LOAD_SESSIONS: u32 = 10;
@@ -180,7 +180,7 @@ fn format_human(report: &FootprintReport) -> String {
 async fn collect_footprint(load_sessions: u32) -> Result<FootprintReport> {
     let env = FootprintEnv::new()?;
 
-    let runner = if std::env::var(ah_daemon::client::INPROC_ENV_VAR).is_ok() {
+    let runner = if std::env::var(ah_server::client::INPROC_ENV_VAR).is_ok() {
         DaemonRunner::start_inproc(&env).await?
     } else {
         DaemonRunner::start_subprocess(&env).await?
@@ -441,7 +441,7 @@ async fn drive_one_session(
     use ah_rest_api_contract::{SessionEvent, SessionStatus};
 
     let mut client = match runner {
-        DaemonRunner::Subprocess { .. } => ah_daemon::recorder::DaemonSessionClient::open(
+        DaemonRunner::Subprocess { .. } => ah_server::recorder::DaemonSessionClient::open(
             session_id.to_string(),
             env.pid_file.clone(),
             env.control_sock.clone(),
@@ -461,7 +461,7 @@ async fn drive_one_session(
             let control_sock = control_sock.clone();
             let task_manager_sock = task_manager_sock.clone();
             let recordings_dir = env.recordings_dir.clone();
-            let inproc = move |_opts: ah_daemon::client::EnsureDaemonOptions| {
+            let inproc = move |_opts: ah_server::client::EnsureDaemonOptions| {
                 let pid_file = pid_file.clone();
                 let control_sock = control_sock.clone();
                 let task_manager_sock = task_manager_sock.clone();
@@ -474,7 +474,7 @@ async fn drive_one_session(
                     });
                 fut
             };
-            ah_daemon::recorder::DaemonSessionClient::open_for_tests(
+            ah_server::recorder::DaemonSessionClient::open_for_tests(
                 session_id.to_string(),
                 env.pid_file.clone(),
                 env.control_sock.clone(),

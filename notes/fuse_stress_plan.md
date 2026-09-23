@@ -1,6 +1,6 @@
 # FUSE Stress & Fault Injection (F7) Plan – Nov 2025
 
-This note captures the actionable blueprint for implementing **F7 – Stress Testing and Fault Injection** from `specs/Public/AgentHarborFS/FUSE.status.md:260-279`. It inventories the existing harness conventions, documents the observability/data artifacts we must produce, and breaks down the concrete components that each F7 sub-track (T7.1–T7.4) will extend. The goal is to keep the implementation aligned with the pjdfstest/performance harness patterns documented in `notes/fuse_pjdfs_context.md` so new tests integrate cleanly with CI and future agents.
+This note captures the actionable blueprint for implementing **F7 – Stress Testing and Fault Injection** from `milestones/AgentHarborFS/FUSE.status.md:260-279`. It inventories the existing harness conventions, documents the observability/data artifacts we must produce, and breaks down the concrete components that each F7 sub-track (T7.1–T7.4) will extend. The goal is to keep the implementation aligned with the pjdfstest/performance harness patterns documented in `notes/fuse_pjdfs_context.md` so new tests integrate cleanly with CI and future agents.
 
 ## Existing Harness Inventory
 
@@ -133,7 +133,7 @@ To support the schema and automate assertions we need extra telemetry from the r
 - Control-plane additions:
   - `agentharborfs-control-cli fault-policy set --branch <id> --spec @policy.json`
   - `agentharborfs-control-cli fault-policy clear --branch <id>`
-  - The spec document matches the JSON snippet shown earlier; exact schema will be formalized in the CLI help output and `specs/Public/AgentHarborFS/AgentHarborFS-Control-Messages.md` once implemented.
+  - The spec document matches the JSON snippet shown earlier; exact schema will be formalized in the CLI help output and `specs/AgentHarborFS/AgentHarborFS-Control-Messages.md` once implemented.
 - Stress driver CLI examples:
   - `agentharborfs-fuse-stress run --phase concurrent --mount /tmp/agentharborfs --threads 32 --duration 120`
   - `agentharborfs-fuse-stress run --phase resource --mode nofile --limit 2048`

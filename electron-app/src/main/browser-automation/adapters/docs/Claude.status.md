@@ -1007,7 +1007,7 @@ M-Claude-0 (Login Verification)
 
 ## Maildir Export Advanced Features
 
-The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) for detailed specifications.
+The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) for detailed specifications.
 
 ### M-Claude-Export-Incr: Incremental Updates
 
@@ -1300,7 +1300,7 @@ Project metadata stored as `project-info.json` file alongside chat export.
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
-- [Claude-Code-Web.status.md](../../../../../../specs/Public/Cloud-Providers/Claude-Code-Web.status.md) - Status tracking
-- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md) - Advanced export features
+- [Claude-Code-Web.status.md](../../../../../../milestones/Cloud-Providers/Claude-Code-Web.status.md) - Status tracking
+- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) - Advanced export features
 - [Claude Documentation](https://docs.claude.com) - Official documentation
 - [Extended Thinking](https://docs.claude.com/en/docs/build-with-claude/extended-thinking) - Thinking mode docs

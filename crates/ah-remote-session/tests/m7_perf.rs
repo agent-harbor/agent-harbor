@@ -32,7 +32,7 @@
 //!   locally, not forwarded.
 //!
 //! @tag ah-remote-session ssh-remote-sessions m7 loopback layer2 perf
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
@@ -93,7 +93,7 @@ const AGENT_HARBOR_FS_BUDGET: Duration = Duration::from_secs(45);
 /// remote-local, not forwarded across the network.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m7 loopback layer2 perf
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_fs_perf_budget() {
     use_short_socket_tmpdir();

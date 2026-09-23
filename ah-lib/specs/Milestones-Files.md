@@ -22,8 +22,9 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
 
 ## File Naming and Location
 
-- Milestone files use the extension `.milestones.org`
-- They are placed in `specs/Public/` or subdirectories alongside related specification files
+- Milestone files use the extension `.milestones.org` (or `.plan.org` for campaign plans).
+- **Recommended location:** Projects should maintain all milestone and plan files in a dedicated `milestones/` directory at the repository root (e.g., `milestones/<InitiativeName>.milestones.org`). Keeping milestone files in a single top-level directory separates mutable execution ledgers from authoritative specifications, simplifies tooling discovery, and prevents cluttering specification trees.
+- **Legacy compatibility:** Placing milestone files in `specs/` or its subdirectories alongside related specification files remains supported for backward compatibility with existing repositories and tooling.
 - Naming convention: `<InitiativeName>.milestones.org` (e.g., `MVP.milestones.org`, `TUI.milestones.org`)
 - Large initiatives MAY be split into a milestone wiki. The entry point may be
   either an index `.milestones.org` file or a directory of split milestone pages
@@ -437,7 +438,7 @@ Some work cannot run just anywhere. An MSI must be built on Windows, a Metal
 shader test needs a GPU that has Metal, a desktop-automation check needs a
 display. `:requires:` lets a milestone say so, in the vocabulary the executor
 fleet already advertises
-([Executor-Enrollment.md §Capability advertisement](../../specs/Public/Executor-Enrollment.md)):
+([Executor-Enrollment.md §Capability advertisement](../../specs/Executor-Enrollment.md)):
 
 ```org
 ** M7: ship the Windows installer
@@ -492,7 +493,7 @@ large = "heavy"
 The mapping is operator-configured rather than built in because which agent
 `heavy` means is already the user's decision — that is the whole point of the
 tier indirection ([Task-Orchestration-SDK.md §Requirements, not
-resources](../../specs/Public/Task-Orchestration-SDK.md)). A built-in table
+resources](../../specs/Task-Orchestration-SDK.md)). A built-in table
 would leave the operator choosing what `heavy` costs but not whether their own
 `large` milestones are worth it.
 
@@ -853,6 +854,7 @@ The linter enforces that **only these sections** are present:
 Autonomous agents dispatched on milestone execution start cold with near-zero prior context. Without specific guidance, agents waste substantial time and token budgets blindly searching large codebases, risk confusing legacy code paths with modern ones, and fail to see non-obvious entry points.
 
 The `*** Modules to Study & Entry Points` subsection directly remedies this by providing:
+
 1. **Symbol-anchored entry points**: Exact file paths paired with concrete function, struct, trait, or method names (e.g. `run_via_engine()`, `AhLib::new()`, `prepareAuthoringWorkspace()`). Pointers MUST anchor on named symbols rather than brittle line numbers alone, which drift quickly as files evolve. Line ranges may be noted as approximate context, but the symbol name is the durable identifier.
 2. **Architectural lineage**: Cross-references to predecessor milestones or companion specs that established the subsystem or patterns in use.
 3. **Dispatch clarity**: Explicit callouts of legacy paths to avoid or retire versus modern dispatch engines to use.
@@ -940,7 +942,7 @@ milestone plan legitimately names ahead of time.
 ah milestone create My-Feature
 
 # Create with custom location and milestone count
-ah milestone create --dir specs/Public/AgentHarborFS --milestones 5 Branch-Support
+ah milestone create --dir specs/AgentHarborFS --milestones 5 Branch-Support
 ```
 
 The `ah milestone create` command generates a new `.milestones.org` file with the correct structure: `#+TITLE`, `* Document` with required properties, `* Introduction`, and `* Milestones` with the specified number of milestone stubs.
@@ -973,16 +975,16 @@ and the [CLI reference](CLI.md) for the full command specification.
 ah lint
 
 # Lint a specific milestone file
-ah lint specs/Public/MVP.milestones.org
+ah lint specs/MVP.milestones.org
 
 # Lint with auto-fix (where possible)
-ah lint --fix specs/Public/MVP.milestones.org
+ah lint --fix specs/MVP.milestones.org
 
 # Additionally verify that every non-pending verification pointer resolves
-ah lint --check-tests specs/Public/MVP.milestones.org
+ah lint --check-tests specs/MVP.milestones.org
 
 # Additionally verify that every Key Source Files path exists
-ah lint --check-paths specs/Public/MVP.milestones.org
+ah lint --check-paths specs/MVP.milestones.org
 ```
 
 `--check-tests` and `--check-paths` are opt-**in**. Plain `ah lint` runs the
@@ -992,9 +994,9 @@ hook invokes.
 ### Linter Output
 
 ```
-$ ah lint specs/Public/R9.milestones.org
+$ ah lint specs/R9.milestones.org
 
-specs/Public/R9.milestones.org:
+specs/R9.milestones.org:
   [ERROR] Line 45: Test 'test_nonexistent_function' not found in codebase
   [ERROR] Line 67: Path 'crates/missing/src/lib.rs' does not exist
   [WARN]  Line 23: Section 'Future Work' is not allowed; use Outstanding Tasks

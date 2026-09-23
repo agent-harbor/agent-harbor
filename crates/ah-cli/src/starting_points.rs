@@ -873,7 +873,7 @@ fn persistent_git_provider(
 /// The `command-execution-shell*` keys are ordinary top-level configuration, so
 /// they merge through the standard precedence chain (CLI > env > repo-user >
 /// repo > user > system) before the OS-specific-beats-generic rule is applied.
-/// See `specs/Public/Configuration.md` §"Command execution shell".
+/// See `specs/Configuration.md` §"Command execution shell".
 fn command_shell_for_repo(repo_path: &str) -> Result<ah_starting_point::BuildShell> {
     let loaded = crate::config::load_config(Some(repo_path), None, None)
         .context("Failed to load configuration for command-execution-shell resolution")?;

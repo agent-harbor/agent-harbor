@@ -4,7 +4,7 @@
 //! Network-access (egress-broker) configuration types.
 //!
 //! These keys configure the **egress broker** described in
-//! `specs/Public/Sandboxing/Egress-Broker.md`. They live under the `[network]`
+//! `specs/Sandboxing/Egress-Broker.md`. They live under the `[network]`
 //! section in config files and map to `AH_NET_*` environment variables and the
 //! `--allow-dynamic-domains` launch flag.
 //!
@@ -26,7 +26,7 @@
 //!
 //! Unlike the sudo knob, `network.allow-dynamic-domains` is **security-critical
 //! and participates in the monotonic policy floor**
-//! (`specs/Public/Configuration.md` §"Security-critical keys and the monotonic
+//! (`specs/Configuration.md` §"Security-critical keys and the monotonic
 //! policy floor"), exactly like `extras.default`'s egress-carrying Extras
 //! (`crates/ah-config-types/src/extras.rs`). Granting a domain **widens egress**,
 //! so a lower-trust scope (repo/workspace) may *narrow* the permission (turn it

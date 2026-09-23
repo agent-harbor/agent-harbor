@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * The rigid implementation loop — Axis A `rigid`, "dev-hardcoded phases"
- * (`specs/Public/Adaptive-Execution-Loops.milestones.org` line 19), and the
- * PLANNING strategy from `specs/Public/Task-Orchestration-SDK.md` §"Loop driver
+ * (`milestones/Adaptive-Execution-Loops.milestones.org` line 19), and the
+ * PLANNING strategy from `specs/Task-Orchestration-SDK.md` §"Loop driver
  * patterns":
  *
  *   read the milestone file, then for each selected milestone

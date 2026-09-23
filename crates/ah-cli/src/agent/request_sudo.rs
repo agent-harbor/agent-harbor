@@ -6,7 +6,7 @@
 
 //! `ah agent request-sudo` — the agent-facing dynamic privilege request.
 //!
-//! Per `specs/Public/Sandboxing/Sudo-Broker.md` ("Agent-facing interface"), this
+//! Per `specs/Sandboxing/Sudo-Broker.md` ("Agent-facing interface"), this
 //! GRANTS permission for a privileged command rather than running it: it
 //! resolves the broker socket from `AH_SUDO_SOCKET`, sends the request (carrying
 //! the human-facing `--reason`), BLOCKS until a human approves or denies, and

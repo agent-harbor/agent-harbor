@@ -30,9 +30,18 @@ const TRAY_FRAME_INTERVAL: Duration = Duration::from_secs(2);
 
 type MetricsSseStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
+/// `?scope=local|fleet` (Fleet-Connect M7).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct TokensQuery {
+    /// Absent means `local`, which is what every pre-M7 caller sends.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
 pub async fn tokens_stream(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<TokensQuery>,
 ) -> ServerResult<Sse<MetricsSseStream>> {
     let aggregator = state
         .tray_metrics
@@ -43,17 +52,40 @@ pub async fn tokens_stream(
         DeploymentMode::SingleUser => None,
         DeploymentMode::MultiTenant => Some(tenant_ctx.org_id().as_str().to_string()),
     };
-    let stream = build_stream(aggregator, org_id);
+    // A `scope=fleet` request is honoured only when there is a fleet to report
+    // on. With none, the frames say `scope: "local"` rather than erroring: a
+    // machine with no enrolled executors is a supported configuration, and the
+    // tray asking about a fleet it turns out not to have is not a fault.
+    let fleet_requested = query.scope.as_deref() == Some("fleet");
+    let stream = build_stream(aggregator, org_id, fleet_requested);
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
 }
 
-fn build_stream(aggregator: Arc<TokenRateAggregator>, org_id: Option<String>) -> MetricsSseStream {
+fn build_stream(
+    aggregator: Arc<TokenRateAggregator>,
+    org_id: Option<String>,
+    fleet_requested: bool,
+) -> MetricsSseStream {
     let interval = tokio::time::interval(TRAY_FRAME_INTERVAL);
     let stream = IntervalStream::new(interval).map(move |_| {
-        let snap = match org_id.as_deref() {
+        let local = match org_id.as_deref() {
             Some(org_id) => aggregator.snapshot_for_tenant(org_id),
             None => aggregator.snapshot(),
+        };
+        // A fleet frame when this server can see sessions on more than its own
+        // host, and a truthful local one when it cannot. The distinction is
+        // whether any session has been ATTRIBUTED to a machine, not whether
+        // the caller asked: a server with no fleet answering an empty fleet
+        // frame would read as "your fleet is idle" when the truth is "you have
+        // no fleet".
+        let snap = if fleet_requested {
+            match aggregator.fleet_snapshot(org_id.as_deref()) {
+                Some(fleet) => fleet,
+                None => crate::tray_metrics::fleetless_frame(local),
+            }
+        } else {
+            local
         };
         // Serialization of `TrayActivity` is infallible (plain numeric +
         // optional fields), so panic on the unreachable error path.

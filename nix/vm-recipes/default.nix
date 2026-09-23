@@ -11,7 +11,7 @@
 # - Fleets-specific VM configurations with ah-followerd
 # - Image hashes and version pins for reproducible builds
 #
-# See specs/Public/VM-Recipes-for-Multi-OS-Testing.md for architecture details.
+# See specs/VM-Recipes-for-Multi-OS-Testing.md for architecture details.
 
 { lib, inputs, ... }:
 {

@@ -5,7 +5,7 @@
 //!
 //! Exercises the publish / list / acknowledge REST surface end-to-end
 //! through a real `ah-rest-server` boot.  Verification entries from
-//! `specs/Public/Notification-Routing.milestones.org` §A.2:
+//! `milestones/Notification-Routing.milestones.org` §A.2:
 //!
 //!   1. webui_inbox_publish_and_list
 //!   2. webui_inbox_acknowledge_state_machine

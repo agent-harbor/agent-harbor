@@ -27,7 +27,7 @@
  * - May support multiple AI models from different providers
  * - Potential web search and attachment capabilities
  *
- * @see specs/Public/Cloud-Automation.status.md - Milestone M-Live-ChatZai
+ * @see milestones/Cloud-Automation.status.md - Milestone M-Live-ChatZai
  * @see docs/Browser-Automation-Development-Guide.md - Development workflow
  */
 

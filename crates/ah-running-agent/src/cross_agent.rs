@@ -20,7 +20,7 @@
 //!   and the correlated reply resumes it. A timeout runs the requester's
 //!   autonomy fallback rather than hanging.
 //!
-//! See `specs/Public/Cross-Agent-Messaging.md`.
+//! See `specs/Cross-Agent-Messaging.md`.
 
 use std::time::Duration;
 

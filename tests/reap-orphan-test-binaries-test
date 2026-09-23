@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Regression tests for scripts/reap-orphan-test-binaries.sh.
+#
+# The property under test is asymmetric, and the asymmetry is the whole point:
+# failing to reap a stray costs some disk until the next sweep, while reaping a
+# live test run destroys it and misattributes the failure. A full
+# `cargo nextest run --workspace` in this repository has been observed running
+# 75+ minutes, so the case that MUST hold is `supervised_binary_is_never_an_orphan`
+# with the age gate fully open -- it is the one that proves elapsed time alone
+# is not what the reaper decides on.
+#
+# Everything runs against a fixture root via --root, so no Cargo build, no real
+# target directory and no platform-specific test binary is involved.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+reaper="$repo_root/scripts/reap-orphan-test-binaries.sh"
+
+# Per the project's testing convention every test run captures its full output
+# to its own file and prints only a path (and size) when something fails, so a
+# passing run stays out of a console or an AI context window.
+log_dir="${AH_TEST_LOG_DIR:-$repo_root/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$log_dir/reap-orphan-test-binaries-$$-$(date +%Y%m%d%H%M%S).log"
+: >"$log_file"
+
+failures=0
+case_count=0
+
+log() { printf '%s\n' "$*" >>"$log_file"; }
+
+# Record a case outcome. Only the failure path reaches stdout.
+check() {
+  local name="$1" ok="$2" detail="$3"
+  case_count=$((case_count + 1))
+  if [[ "$ok" == "yes" ]]; then
+    log "PASS $name"
+  else
+    log "FAIL $name: $detail"
+    failures=$((failures + 1))
+  fi
+}
+
+# ── Fixture root ──────────────────────────────────────────────────────────
+# The reaper resolves --root verbatim, and classifies a process by whether its
+# executable path is under that root, so the fixture only has to be a directory
+# containing a long-running executable at a deps-shaped path.
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/reap-orphan-test.XXXXXX")" || {
+  echo "reap-orphan-test-binaries-test: could not create a work directory" >&2
+  exit 1
+}
+fixture_root="$workdir/cargo-target"
+fake_deps="$fixture_root/f0f0f0f0f0f0f0f0/debug/deps"
+mkdir -p "$fake_deps"
+
+sleep_bin="$(command -v sleep)" || {
+  echo "reap-orphan-test-binaries-test: no \`sleep\` on PATH" >&2
+  exit 1
+}
+# The fixture executable deliberately keeps `sleep`'s own basename rather than
+# being renamed to something test-binary-shaped. On hosts where coreutils is
+# built as a multi-call binary -- Nix's is, and this repository's dev shell
+# supplies it -- the program dispatches on argv[0], so a copy named
+# `fake_suite-<hash>` exits immediately with "unknown program" and the fixture
+# process never exists. The reaper classifies by PATH, never by filename, so
+# the name costs the test nothing.
+fake_test_bin="$fake_deps/$(basename "$sleep_bin")"
+cp "$sleep_bin" "$fake_test_bin"
+chmod +x "$fake_test_bin"
+
+# Leave the fixture and every process it started behind on any exit path,
+# including a failure part-way through: a test for a stray-process reaper that
+# itself leaks strays would be self-defeating.
+spawned_pids=()
+cleanup() {
+  local pid
+  for pid in "${spawned_pids[@]:-}"; do
+    [[ -n "$pid" ]] && kill -KILL "$pid" 2>/dev/null
+  done
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+
+# Wait until $1 appears in `ps`, so a case never races the process it spawned.
+wait_for_pid() {
+  local pid="$1" i
+  for i in $(seq 1 40); do
+    ps -p "$pid" -o pid= >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+run_reaper() {
+  "$reaper" --root="$fixture_root" "$@" >"$workdir/out" 2>&1
+  printf '%s\n' "$?"
+}
+
+# ── Case 1: a supervised binary is never an orphan, at any age ────────────
+# This is the 75-minute-suite case. The binary is a direct child of this
+# script, whose own executable is not under the fixture root, so the parent
+# walk finds a supervisor immediately. The age gate is opened all the way to
+# prove the verdict does not rest on elapsed time.
+"$fake_test_bin" 600 &
+supervised_pid=$!
+spawned_pids+=("$supervised_pid")
+if wait_for_pid "$supervised_pid"; then
+  status="$(run_reaper --all --min-age-minutes=0)"
+  out="$(cat "$workdir/out")"
+  log "--- case 1 (supervised, age gate open) exit=$status"
+  log "$out"
+  ok="yes"
+  detail=""
+  [[ "$status" == "0" ]] || { ok="no"; detail="expected exit 0, got $status"; }
+  [[ "$out" == *"$supervised_pid"* ]] || { ok="no"; detail="$detail; pid $supervised_pid not listed by --all"; }
+  [[ "$out" == *"supervised"* ]] || { ok="no"; detail="$detail; verdict was not 'supervised'"; }
+  [[ "$out" != *"ORPHAN"* ]] || { ok="no"; detail="$detail; a supervised process was called an ORPHAN"; }
+  check "supervised_binary_is_never_an_orphan" "$ok" "$detail"
+else
+  check "supervised_binary_is_never_an_orphan" "no" "the supervised fixture process never appeared"
+fi
+
+# ── Case 2: a process outside the root is never considered ────────────────
+# Same executable content, run from its real location. Only the path differs,
+# which is exactly the distinction the reaper must draw.
+"$sleep_bin" 600 &
+outsider_pid=$!
+spawned_pids+=("$outsider_pid")
+if wait_for_pid "$outsider_pid"; then
+  status="$(run_reaper --all --min-age-minutes=0)"
+  out="$(cat "$workdir/out")"
+  log "--- case 2 (outsider) exit=$status"
+  log "$out"
+  ok="yes"
+  detail=""
+  [[ "$out" != *" $outsider_pid "* ]] || { ok="no"; detail="pid $outsider_pid is outside the root but was listed"; }
+  check "process_outside_the_root_is_ignored" "$ok" "$detail"
+else
+  check "process_outside_the_root_is_ignored" "no" "the outsider process never appeared"
+fi
+
+# ── Case 3: an orphan is found, and reported rather than killed ───────────
+# Manufactured the way a killed test runner makes one: the intermediate shell
+# backgrounds the binary and exits, so the binary is reparented to PID 1.
+bash -c "'$fake_test_bin' 600 >/dev/null 2>&1 &"
+# The orphan's pid is not knowable from the exited shell, so find it by path.
+orphan_pid=""
+for _ in $(seq 1 40); do
+  orphan_pid="$(ps -eo pid=,args= | awk -v bin="$fake_test_bin" -v skip="$supervised_pid" \
+    '$2 == bin && $1 != skip { print $1; exit }')"
+  [[ -n "$orphan_pid" ]] && break
+  sleep 0.1
+done
+if [[ -n "$orphan_pid" ]]; then
+  spawned_pids+=("$orphan_pid")
+  status="$(run_reaper --min-age-minutes=0)"
+  out="$(cat "$workdir/out")"
+  log "--- case 3 (orphan, report mode) exit=$status"
+  log "$out"
+  ok="yes"
+  detail=""
+  # Exit 3 is "strays exist and were left alone", deliberately distinct from 1.
+  [[ "$status" == "3" ]] || { ok="no"; detail="expected exit 3, got $status"; }
+  [[ "$out" == *"$orphan_pid"* ]] || { ok="no"; detail="$detail; orphan pid $orphan_pid not reported"; }
+  [[ "$out" == *"ORPHAN"* ]] || { ok="no"; detail="$detail; no ORPHAN verdict"; }
+  check "orphan_is_found_and_reported" "$ok" "$detail"
+
+  # Report mode must not have touched it.
+  if ps -p "$orphan_pid" -o pid= >/dev/null 2>&1; then
+    check "report_mode_does_not_kill" "yes" ""
+  else
+    check "report_mode_does_not_kill" "no" "the orphan was killed without --kill"
+  fi
+
+  # ── Case 4: the age gate spares a young orphan ──────────────────────────
+  # Defence in depth for deliberately daemonized fixtures, which are also
+  # reparented to PID 1 and would otherwise be indistinguishable.
+  status="$(run_reaper --min-age-minutes=60)"
+  out="$(cat "$workdir/out")"
+  log "--- case 4 (age gate) exit=$status"
+  log "$out"
+  ok="yes"
+  detail=""
+  [[ "$status" == "0" ]] || { ok="no"; detail="expected exit 0, got $status"; }
+  [[ "$out" != *"ORPHAN"* ]] || { ok="no"; detail="$detail; a process younger than the gate was called an ORPHAN"; }
+  check "age_gate_spares_a_young_orphan" "$ok" "$detail"
+
+  # ── Case 5: --kill actually reaps ───────────────────────────────────────
+  status="$(run_reaper --kill --min-age-minutes=0 --grace-seconds=1)"
+  out="$(cat "$workdir/out")"
+  log "--- case 5 (kill) exit=$status"
+  log "$out"
+  ok="yes"
+  detail=""
+  [[ "$status" == "0" ]] || { ok="no"; detail="expected exit 0, got $status"; }
+  if ps -p "$orphan_pid" -o pid= >/dev/null 2>&1; then
+    ok="no"
+    detail="$detail; orphan $orphan_pid survived --kill"
+  fi
+  check "kill_reaps_the_orphan" "$ok" "$detail"
+
+  # The supervised process must have survived the kill run untouched. This is
+  # the strongest single assertion in the file: it shows a --kill sweep issued
+  # while a suite is in flight leaves the suite alone.
+  if ps -p "$supervised_pid" -o pid= >/dev/null 2>&1; then
+    check "kill_leaves_a_supervised_run_alone" "yes" ""
+  else
+    check "kill_leaves_a_supervised_run_alone" "no" "--kill terminated a supervised process"
+  fi
+else
+  check "orphan_is_found_and_reported" "no" "the orphan fixture process never appeared"
+fi
+
+# ── Case 6: argument validation ───────────────────────────────────────────
+status="$(run_reaper --not-a-flag)"
+log "--- case 6a (unknown flag) exit=$status"
+[[ "$status" == "2" ]] &&
+  check "unknown_flag_is_a_usage_error" "yes" "" ||
+  check "unknown_flag_is_a_usage_error" "no" "expected exit 2, got $status"
+
+# `010` is octal 8 to bash's arithmetic, so a leading zero would silently mean
+# a different threshold than it reads as. Rejected rather than reinterpreted,
+# matching AH_TEST_MIN_FREE_DISK_GB in scripts/run-test-suite.sh.
+status="$(run_reaper --min-age-minutes=010)"
+log "--- case 6b (leading zero) exit=$status"
+[[ "$status" == "2" ]] &&
+  check "leading_zero_age_is_rejected" "yes" "" ||
+  check "leading_zero_age_is_rejected" "no" "expected exit 2, got $status"
+
+# ── Result ────────────────────────────────────────────────────────────────
+if ((failures == 0)); then
+  echo "reap-orphan-test-binaries-test: ${case_count} case(s) passed"
+  exit 0
+fi
+
+echo "reap-orphan-test-binaries-test: ${failures} of ${case_count} case(s) FAILED" >&2
+echo "  full output: $log_file ($(wc -c <"$log_file" | tr -d ' ') bytes)" >&2
+grep '^FAIL ' "$log_file" >&2
+exit 1

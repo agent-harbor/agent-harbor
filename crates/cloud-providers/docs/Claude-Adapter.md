@@ -814,6 +814,6 @@ M-Claude-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [Claude-Code-Web.status.md](../../../specs/Public/Cloud-Providers/Claude-Code-Web.status.md) - Status tracking
+- [Claude-Code-Web.status.md](../../../milestones/Cloud-Providers/Claude-Code-Web.status.md) - Status tracking
 - [Claude Documentation](https://docs.claude.com) - Official documentation
 - [Extended Thinking](https://docs.claude.com/en/docs/build-with-claude/extended-thinking) - Thinking mode docs

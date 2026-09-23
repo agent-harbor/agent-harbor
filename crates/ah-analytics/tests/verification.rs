@@ -4,7 +4,7 @@
 //! Session-Analytics **M0** verification suite.
 //!
 //! These are the seven verification tests enumerated in the M0 section of
-//! `specs/Public/Session-Analytics.milestones.org`. They exercise the crate's
+//! `milestones/Session-Analytics.milestones.org`. They exercise the crate's
 //! public API (the lowest meaningful layer for the pure analytics logic) end to
 //! end: the metric store + generic processor, the CPU/IO ratio derivation, the
 //! context heatmap bucketing, the Session Activity Model, the activity-average
@@ -85,7 +85,7 @@ fn ended(ts: u64) -> SessionEvent {
 /// global tiers.
 ///
 /// @tag analytics
-/// @spec specs/Public/Session-Analytics.milestones.org#M0
+/// @spec milestones/Session-Analytics.milestones.org#M0
 #[test]
 fn test_metric_rollup_session_to_project_to_global() {
     let processor = MetricProcessor::with_default_generic_derivations();
@@ -203,7 +203,7 @@ fn test_metric_rollup_session_to_project_to_global() {
 /// synthetic `ProgressSample`s (the anti-halting sampler's output type).
 ///
 /// @tag analytics
-/// @spec specs/Public/Session-Analytics.milestones.org#M0
+/// @spec milestones/Session-Analytics.milestones.org#M0
 #[test]
 fn test_cpu_io_ratio_from_resource_sampler() {
     // Fallback path (delayacct unavailable): CPU-time vs I/O-BYTES.
@@ -243,7 +243,7 @@ fn test_cpu_io_ratio_from_resource_sampler() {
 /// persisted agent role, and roll up into project × role heatmap buckets.
 ///
 /// @tag analytics
-/// @spec specs/Public/Session-Analytics.milestones.org#M0
+/// @spec milestones/Session-Analytics.milestones.org#M0
 #[test]
 fn test_context_heatmap_bucketed_by_role() {
     let processor = MetricProcessor::with_default_generic_derivations();
@@ -333,7 +333,7 @@ fn test_context_heatmap_bucketed_by_role() {
 /// the turn at the point work stopped).
 ///
 /// @tag analytics
-/// @spec specs/Public/Session-Analytics.milestones.org#M0
+/// @spec milestones/Session-Analytics.milestones.org#M0
 #[test]
 fn test_activity_model_idle_nonidle_turn_intervals() {
     // A Manager-resolved question mid-session keeps the turn open (non-idle),
@@ -394,7 +394,7 @@ fn test_activity_model_idle_nonidle_turn_intervals() {
 /// recorder → store plumbing feeds the averages).
 ///
 /// @tag analytics
-/// @spec specs/Public/Session-Analytics.milestones.org#M0
+/// @spec milestones/Session-Analytics.milestones.org#M0
 #[test]
 fn test_average_nonidle_turn_idle_rollups() {
     let processor = MetricProcessor::with_default_generic_derivations();
@@ -477,7 +477,7 @@ fn test_average_nonidle_turn_idle_rollups() {
 /// reports the response rate, and rolls up per project and globally.
 ///
 /// @tag analytics
-/// @spec specs/Public/Session-Analytics.milestones.org#M0
+/// @spec milestones/Session-Analytics.milestones.org#M0
 #[test]
 fn test_average_human_response_time_to_feedback() {
     let recs = |session: &str, entries: &[(FeedbackStatus, u64, u64)]| -> Vec<FeedbackRecord> {
@@ -542,7 +542,7 @@ fn test_average_human_response_time_to_feedback() {
 /// insufficient.
 ///
 /// @tag analytics
-/// @spec specs/Public/Session-Analytics.milestones.org#M0
+/// @spec milestones/Session-Analytics.milestones.org#M0
 #[test]
 fn test_agent_wait_time_from_request_timing() {
     // Request A: 2000ms total, no proxy recovery → all model-wait.

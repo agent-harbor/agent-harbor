@@ -1,0 +1,175 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Publish Release Assets (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.6.1)'
+        required: true
+        default: 'v0.6.1'
+      run_id:
+        description: 'Workflow run ID for Linux / macOS artifacts'
+        required: true
+        default: '35569817305'
+      windows_run_id:
+        description: 'Workflow run ID for Windows artifacts'
+        required: true
+        default: '35542793315'
+      dry_run:
+        description: 'Dry run (do not publish or upload)'
+        type: boolean
+        default: false
+      r2_only:
+        description: 'Only upload to Cloudflare R2 (skips GitHub release & heavy package downloads)'
+        type: boolean
+        default: false
+
+jobs:
+  publish:
+    name: Publish Release Assets
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        with:
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      - name: Download release artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          if [[ "${{ inputs.r2_only }}" == "true" ]]; then
+            echo "R2-only mode: Downloading portable Linux tarballs..."
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-aarch64 --dir dist || true
+          else
+            echo "Downloading artifacts from Linux/macOS run ${{ inputs.run_id }}..."
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-aarch64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n static-linux-x86_64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n linux-packages --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-x64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-arm64 --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-dmg --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-cli-tarball --dir dist || true
+            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n install-script --dir dist || true
+
+            echo "Downloading Windows artifacts from run ${{ inputs.windows_run_id }}..."
+            gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-x64 --dir dist || true
+            gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-arm64 --dir dist || true
+          fi
+
+          echo "=== Downloaded Artifacts ==="
+          ls -la dist/
+
+      - name: Exclude oversized assets from GitHub Release
+        if: ${{ !inputs.r2_only }}
+        run: |
+          mkdir -p dist-oversized
+          # Exclude files >= 2 GiB (GitHub release hard limit)
+          find dist -maxdepth 1 -type f -size +2147483647c -print -exec mv {} dist-oversized/ \;
+          echo "=== Retained Release Assets for GitHub Release ==="
+          ls -la dist/
+
+      - name: Create GitHub Release in private repo
+        if: ${{ !inputs.dry_run && !inputs.r2_only }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          VERSION="${TAG#v}"
+          echo "Publishing release ${TAG} to agent-harbor/agent-harbor..."
+          gh release create "${TAG}" \
+            --repo agent-harbor/agent-harbor \
+            --title "Agent Harbor ${VERSION}" \
+            --generate-notes \
+            dist/* \
+          || {
+            echo "Release already exists, uploading assets..."
+            gh release upload "${TAG}" \
+              --repo agent-harbor/agent-harbor \
+              --clobber \
+              dist/*
+          }
+
+      - name: Generate token for public repo
+        id: app-token
+        if: ${{ !inputs.dry_run && !inputs.r2_only && vars.ENABLE_PUBLIC_RELEASE != 'false' }}
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
+      - name: Upload release to public repository
+        if: ${{ !inputs.dry_run && !inputs.r2_only && vars.ENABLE_PUBLIC_RELEASE != 'false' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}"
+          TAG="${{ inputs.tag }}"
+          VERSION="${TAG#v}"
+          echo "Publishing release ${TAG} to ${PUBLIC_REPO}..."
+          gh release create "${TAG}" \
+            --repo "${PUBLIC_REPO}" \
+            --title "Agent Harbor ${VERSION}" \
+            --generate-notes \
+            dist/* \
+          || {
+            echo "Release already exists, uploading assets..."
+            gh release upload "${TAG}" \
+              --repo "${PUBLIC_REPO}" \
+              --clobber \
+              dist/*
+          }
+          echo "Release artifacts uploaded to ${PUBLIC_REPO}"
+
+      - name: Upload Linux portable tarballs to Cloudflare R2
+        if: ${{ !inputs.dry_run }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-linux-portable-cloudflare.sh \
+            --version "${{ inputs.tag }}" \
+            --artifact-dir dist
+
+      - name: Upload macOS artifacts to Cloudflare R2
+        if: ${{ !inputs.dry_run }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-macos-cloudflare.sh \
+            --version "${{ inputs.tag }}" \
+            --artifact-dir dist
+
+      - name: Stage macOS CLI in Homebrew tap
+        if: ${{ !inputs.dry_run && !inputs.r2_only }}
+        env:
+          HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_SSH_KEY:-}" ]]; then
+            echo "Skipping Homebrew staging (HOMEBREW_TAP_SSH_KEY not set)"
+            exit 0
+          fi
+          ./scripts/stage-homebrew-tap-release-assets.sh \
+            --version "${{ inputs.tag }}" \
+            --tarball-dir dist \
+            --dmg-dir dist || echo "Homebrew staging completed with notice."

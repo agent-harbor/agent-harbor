@@ -4986,7 +4986,7 @@ struct SessionFileContext {
 /// session's workspace using the same eager filter the recorder uses, reusing
 /// the file-index machinery behind `list_session_files`. Returns ranked
 /// candidates + a `none | unique | ambiguous` resolution outcome. Off the hot
-/// path (see `specs/Public/Click-To-Open-File.md` §Transport).
+/// path (see `specs/Click-To-Open-File.md` §Transport).
 pub async fn resolve_session_path(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -9387,9 +9387,55 @@ pub struct TerminalWsQuery {
     pub observer: Option<String>,
     #[serde(default)]
     pub readonly: Option<String>,
+    /// Fleet-Connect M10: `framing=binary` selects the follower protocol
+    /// verbatim — length-prefixed SSZ frames as binary WebSocket messages,
+    /// forwarded without inspection.
+    ///
+    /// Absent means the xterm.js JSON envelope, which is what the WebUI
+    /// terminal panel has always spoken. The two cannot be merged: the JSON
+    /// path deliberately renders only the frames a terminal draws, while the
+    /// binary path must carry every frame including ones this build does not
+    /// recognise.
+    #[serde(default)]
+    pub framing: Option<String>,
+    /// Fleet-Connect M10: how much of the current screen to replay before the
+    /// first live frame — `screen` (the default), a byte count, or `none`.
+    /// Only the remote path forwards this; a local attachment's backlog comes
+    /// from the recorder's own subscription.
+    #[serde(default)]
+    pub backlog: Option<String>,
+    /// The attaching viewport, which participates in the smallest-viewport
+    /// negotiation on the executor. Absent means "do not constrain the PTY",
+    /// expressed as the conventional 80x24 rather than zero — a zero-sized
+    /// viewport would win the negotiation and collapse the PTY for everyone.
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
 }
 
 impl TerminalWsQuery {
+    /// Whether the client asked for the raw follower protocol.
+    pub fn is_binary_framing(&self) -> bool {
+        matches!(
+            self.framing.as_deref(),
+            Some("binary") | Some("passthrough")
+        )
+    }
+
+    /// The attach mode as the executor names it.
+    fn attach_mode(&self) -> &'static str {
+        if self.is_observer() { "ro" } else { "rw" }
+    }
+
+    /// The viewport to advertise, defaulting to the conventional terminal size.
+    fn viewport(&self) -> (u16, u16) {
+        (
+            self.cols.unwrap_or(80).max(1),
+            self.rows.unwrap_or(24).max(1),
+        )
+    }
+
     fn is_observer(&self) -> bool {
         let truthy = |v: &Option<String>| {
             matches!(
@@ -9433,12 +9479,42 @@ impl TerminalWsQuery {
 /// owner drives the terminal.
 pub async fn stream_session_terminal(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<TerminalWsQuery>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    // Fleet-Connect M10: watching is not controlling.
+    //
+    // `require_tenant_session` answers "is this your session?"; this answers
+    // "may you type into it?". They are different questions, and a build that
+    // asked only the first would let anyone who can audit an agent also steer
+    // it.
+    gate_attach_permission(&state, &tenant_ctx, &principal, &session, &query).await?;
+
+    // Fleet-Connect M10: route BEFORE reaching for the local recorder.
+    //
+    // A session on an enrolled executor is attached over that executor's own
+    // enrollment channel; only a server-resident session uses
+    // `task_controller`. The order matters: asking the local controller first
+    // would answer "terminal streaming not available for this session" for
+    // every remote session, which is both wrong and indistinguishable from the
+    // genuine local failure.
+    match open_remote_attach(&state, &tenant_ctx, &session_id, &query).await {
+        // A refusal is already a full response — a structured 404/409/503 that
+        // the error enum cannot carry — so it is returned as-is.
+        Err(refusal) => return Ok(refusal),
+        Ok(None) => {}
+        Ok(Some(attached)) => {
+            let can_inject = !query.is_observer();
+            return Ok(ws.on_upgrade(move |socket| async move {
+                relay_terminal_ws_remote(socket, attached, can_inject).await;
+            }));
+        }
+    }
 
     let controller = state
         .task_controller
@@ -9452,11 +9528,20 @@ pub async fn stream_session_terminal(
 
     let can_inject = !query.is_observer();
 
+    let binary_framing = query.is_binary_framing();
+
     Ok(ws.on_upgrade(move |socket| async move {
-        relay_terminal_ws(
-            socket, controller, session_id, backlog, receiver, can_inject,
-        )
-        .await;
+        if binary_framing {
+            relay_terminal_ws_binary(
+                socket, controller, session_id, backlog, receiver, can_inject,
+            )
+            .await;
+        } else {
+            relay_terminal_ws(
+                socket, controller, session_id, backlog, receiver, can_inject,
+            )
+            .await;
+        }
     }))
 }
 
@@ -9484,6 +9569,568 @@ fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
         _ => return None,
     };
     Some(WsMessage::Text(payload.to_string()))
+}
+
+/// Fleet-Connect M10: the follower protocol, byte-pumped.
+///
+/// Every frame crosses as a binary WebSocket message carrying the same
+/// length-prefixed SSZ bytes the recorder produced. Nothing here inspects a
+/// frame body, and nothing filters by variant — which is the difference that
+/// matters from [`relay_terminal_ws`], whose JSON envelope renders only the
+/// frames a terminal draws and silently drops the rest.
+///
+/// That distinction is the whole point of this path. A future frame type must
+/// reach a client that understands it without a server change, and a frame
+/// this build has never heard of must arrive unaltered rather than vanish.
+async fn relay_terminal_ws_binary(
+    socket: WebSocket,
+    controller: Arc<dyn crate::dependencies::TaskController>,
+    session_id: String,
+    backlog: Vec<TaskManagerMessage>,
+    mut receiver: tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+    can_inject: bool,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let outbound = async move {
+        // Backlog first, so the attaching terminal paints the current screen
+        // rather than starting blank — as ordinary frames, not a special kind.
+        for msg in backlog {
+            if ws_tx.send(WsMessage::Binary(framed_bytes(&msg))).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            match receiver.recv().await {
+                Ok(msg) => {
+                    if ws_tx.send(WsMessage::Binary(framed_bytes(&msg))).await.is_err() {
+                        return;
+                    }
+                }
+                // A lagging client misses frames rather than stalling the
+                // broadcast for everyone else; it keeps following from here.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    };
+
+    let inbound_session = session_id.clone();
+    let inbound = async move {
+        while let Some(Ok(message)) = ws_rx.next().await {
+            let bytes = match message {
+                WsMessage::Binary(bytes) => bytes,
+                WsMessage::Close(_) => return,
+                // The binary path ignores text: a client speaking JSON here
+                // has the wrong framing, and guessing would corrupt the pipe.
+                _ => continue,
+            };
+            let Some(msg) = decode_framed(&bytes) else {
+                continue;
+            };
+
+            // Read-only is enforced here as well as at the edge, for the same
+            // reason the executor enforces it again: a filter that exists in
+            // only one place is one bypass away from being absent.
+            match msg {
+                TaskManagerMessage::InjectInput(input) => {
+                    if !can_inject {
+                        continue;
+                    }
+                    let _ = controller.inject_bytes(&inbound_session, &input).await;
+                }
+                // A resize describes the viewer's own window, so a read-only
+                // attachment may send one: refusing would show it a truncated
+                // screen while changing nothing for anyone else.
+                TaskManagerMessage::PtyResize((cols, rows)) => {
+                    let _ = controller.inject_resize(&inbound_session, cols, rows).await;
+                }
+                // Anything else is not input. It is forwarded nowhere rather
+                // than guessed at — this direction carries exactly two things.
+                _ => continue,
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = outbound => {}
+        _ = inbound => {}
+    }
+}
+
+/// Decide whether this principal may attach in the requested mode, and record
+/// the decision either way.
+///
+/// The decision itself is [`ah_passthrough_protocol::attach_authz::decide`],
+/// which is where the check ORDER lives — tenancy before permission, so a
+/// cross-tenant probe is answered as a missing session rather than as a
+/// forbidden one and cannot be used to enumerate ids. This function supplies
+/// that decision with grants and then writes the evidence.
+///
+/// Every outcome appends a `policy_decision_log` row, allows included. A log
+/// that recorded only denials would answer "who was refused" while leaving
+/// "who attached to this agent, and when" unanswerable — which is the question
+/// an incident actually starts from.
+async fn gate_attach_permission(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    principal: &crate::middleware::tenant::AuthenticatedTenantPrincipal,
+    session: &InternalSession,
+    query: &TerminalWsQuery,
+) -> ServerResult<()> {
+    use ah_passthrough_protocol::attach::AttachMode;
+    use ah_passthrough_protocol::attach_authz::{
+        AttachDecision, AttachDenial, AttachGrants, AttachTarget, TargetExecutor,
+    };
+
+    let org_id = tenant_ctx.org_id().to_string();
+    let session_id = session.session.id.as_str();
+    let requested = if query.is_observer() {
+        AttachMode::ReadOnly
+    } else {
+        AttachMode::ReadWrite
+    };
+
+    let role = principal.role.as_deref();
+    let grants = AttachGrants {
+        read_logs: role_grants_permission(
+            role,
+            ah_platform_api::middleware::Permission::ReadSessionLogs,
+        ),
+        attach_terminal: role_grants_permission(
+            role,
+            ah_platform_api::middleware::Permission::AttachTerminal,
+        ),
+    };
+
+    // The session reached here through `require_tenant_session`, so it is this
+    // tenant's and it is live as far as this server knows. Reachability is
+    // settled later, by the route and presence check, because an executor can
+    // go away between here and there.
+    // A finished session has nothing to attach TO. Answering that as `409
+    // no_live_execution` rather than "terminal streaming not available" is the
+    // difference between "come back never" and "its recording is over there":
+    // the id was right, the moment has passed.
+    let target = AttachTarget {
+        org_id: org_id.clone(),
+        has_live_execution: !session_has_ended(&session.session.status),
+        executor: Some(TargetExecutor {
+            reachable: true,
+            device_name: String::new(),
+            last_seen_ms: None,
+        }),
+    };
+
+    let decision = decide_attach(requested, &org_id, &target, &grants);
+
+    let (allowed, outcome, detail) = match &decision {
+        AttachDecision::Allow { .. } => (true, "allow", String::new()),
+        AttachDecision::Deny(denial) => (
+            false,
+            denial_code(denial),
+            format!("attach denied for session {session_id}"),
+        ),
+    };
+    record_attach_decision(state, &org_id, principal, session_id, allowed, outcome).await;
+
+    match decision {
+        AttachDecision::Allow { .. } => Ok(()),
+        // A cross-tenant probe must look exactly like a missing session, or the
+        // refusal itself confirms the id exists.
+        AttachDecision::Deny(AttachDenial::SessionNotFound) => {
+            Err(ServerError::SessionNotFound(session_id.to_string()))
+        }
+        AttachDecision::Deny(AttachDenial::AttachForbidden { .. }) => Err(ServerError::Forbidden(
+            "attaching read-write to a live terminal requires executor.attach_terminal; \
+             attach with ?mode=observer to watch"
+                .to_string(),
+        )),
+        AttachDecision::Deny(_) => Err(ServerError::Conflict(detail)),
+    }
+}
+
+/// Whether a session has reached a state no terminal can be attached to.
+///
+/// `Pausing`/`Paused` are deliberately NOT terminal: a paused agent still has
+/// a PTY, and attaching to watch a paused session is a normal thing to do.
+fn session_has_ended(status: &ah_rest_api_contract::SessionStatus) -> bool {
+    use ah_rest_api_contract::SessionStatus;
+    matches!(
+        status,
+        SessionStatus::Stopped
+            | SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+    )
+}
+
+/// Thin wrapper so the decision function has one call site in this file.
+fn decide_attach(
+    requested: ah_passthrough_protocol::attach::AttachMode,
+    org_id: &str,
+    target: &ah_passthrough_protocol::attach_authz::AttachTarget,
+    grants: &ah_passthrough_protocol::attach_authz::AttachGrants,
+) -> ah_passthrough_protocol::attach_authz::AttachDecision {
+    ah_passthrough_protocol::attach_authz::decide(requested, org_id, target, grants)
+}
+
+/// A stable slug for the decision record.
+fn denial_code(denial: &ah_passthrough_protocol::attach_authz::AttachDenial) -> &'static str {
+    use ah_passthrough_protocol::attach_authz::AttachDenial;
+    match denial {
+        AttachDenial::SessionNotFound => "session_not_found",
+        AttachDenial::AttachForbidden { .. } => "attach_forbidden",
+        AttachDenial::NoLiveExecution => "no_live_execution",
+        AttachDenial::ExecutorUnreachable { .. } => "executor_unreachable",
+    }
+}
+
+/// Whether a role grants a permission.
+///
+/// An absent role grants nothing. A single-user deployment is assigned an
+/// explicit owner role upstream, so "no role" here means an SDK or upstream
+/// context that never established one — and such a context must not acquire
+/// the ability to type into somebody's agent by default.
+fn role_grants_permission(
+    role: Option<&str>,
+    permission: ah_platform_api::middleware::Permission,
+) -> bool {
+    role.is_some_and(|role| ah_platform_api::middleware::role_grants(role, permission))
+}
+
+/// Test hook: the grants a membership role carries for attachment.
+///
+/// Exposed because the property that matters is the COMPOSITION — role →
+/// grants → decision — and a test that built its own `AttachGrants` would
+/// assert its own copy of the matrix rather than the one the handler reads.
+pub fn attach_grants_for_role_for_test(
+    role: Option<&str>,
+) -> ah_passthrough_protocol::attach_authz::AttachGrants {
+    ah_passthrough_protocol::attach_authz::AttachGrants {
+        read_logs: role_grants_permission(
+            role,
+            ah_platform_api::middleware::Permission::ReadSessionLogs,
+        ),
+        attach_terminal: role_grants_permission(
+            role,
+            ah_platform_api::middleware::Permission::AttachTerminal,
+        ),
+    }
+}
+
+/// Append the decision to `policy_decision_log`, best effort.
+///
+/// Best effort because refusing an otherwise-permitted attach because the
+/// audit write failed would take the terminal away over a bookkeeping error;
+/// the failure is logged loudly instead.
+async fn record_attach_decision(
+    state: &AppState,
+    org_id: &str,
+    principal: &crate::middleware::tenant::AuthenticatedTenantPrincipal,
+    session_id: &str,
+    allowed: bool,
+    outcome: &str,
+) {
+    let actor_id_hash = match principal.user_id.as_deref() {
+        Some(user_id) => ah_local_db::hash_actor(org_id, user_id),
+        None => ah_local_db::hash_unauthenticated_actor(org_id),
+    };
+    let policy = ah_local_db::OrgExecutorPolicyStore::new(state.db.pool())
+        .get_or_default(org_id)
+        .await
+        .unwrap_or_else(|_| ah_local_db::OrgExecutorPolicy::defaults_for(org_id));
+
+    let decision = ah_local_db::PolicyDecision {
+        org_id: org_id.to_string(),
+        decision_id: uuid::Uuid::new_v4().to_string(),
+        request_id: String::new(),
+        actor_id_hash,
+        // The session, not a machine: an attach is a decision about which
+        // agent's terminal was opened, and the executor it happens to be on
+        // may change between attachments.
+        executor_id: Some(session_id.to_string()),
+        verb: ah_passthrough_protocol::attach_authz::VERB_ATTACH_TERMINAL.to_string(),
+        decision: if allowed {
+            ah_local_db::PolicyDecisionOutcome::Allow
+        } else {
+            ah_local_db::PolicyDecisionOutcome::Deny
+        },
+        reason_code: outcome.to_string(),
+        policy_version: policy.policy_version,
+        access_epoch: policy.access_epoch,
+        trace_id: String::new(),
+        decided_at: chrono::Utc::now().timestamp(),
+    };
+    if let Err(error) = ah_local_db::PolicyDecisionLogStore::new(state.db.pool())
+        .append(&decision)
+        .await
+    {
+        tracing::warn!(error = %error, "failed to record an attach decision");
+    }
+}
+
+/// Fleet-Connect M10: the largest frame we will buffer from an executor.
+///
+/// The length prefix is attacker-influenced in the sense that a desynced or
+/// hostile executor controls it, and a 4-byte prefix can ask for 4 GiB. A PTY
+/// frame is kilobytes; this bound is three orders of magnitude of headroom and
+/// still refuses the pathological case instead of allocating it.
+const MAX_REMOTE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Resolve `session_id` to a remote executor and complete the attach handshake.
+///
+/// Returns `Ok(None)` when the session is server-resident, so the caller falls
+/// through to the local recorder path. The handshake happens BEFORE the
+/// WebSocket upgrade on purpose: a refusal has to reach the client as an HTTP
+/// status, and after the upgrade the only thing left to say is a close frame,
+/// which cannot carry `404 session_not_found` versus `409 no_live_execution`.
+///
+/// The `Err` arm is a ready-made [`Response`] rather than a [`ServerError`]
+/// because the unreachable-executor refusal is a structured body naming the
+/// machine and its last-seen time — see [`executor_unreachable_response`] —
+/// which the error enum has no shape for.
+async fn open_remote_attach(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    query: &TerminalWsQuery,
+) -> Result<Option<ah_connectivity::attach_client::AttachedStream>, Response> {
+    use crate::executor_routing::{ExecutorRoute, current_presence, ensure_executor_available};
+
+    let Some(route) = route_verified_session(state, tenant_ctx, session_id).await else {
+        return Ok(None);
+    };
+    let ExecutorRoute::Executor {
+        executor_id,
+        executor_session_id,
+        ..
+    } = route
+    else {
+        return Ok(None);
+    };
+
+    // Same activation-then-presence gate the pull-RPC handlers use, so an
+    // executor that is enrolled but asleep is woken rather than reported
+    // unreachable. Attaching is the most latency-visible thing a user does;
+    // diverging here would make the terminal the one surface that cannot
+    // start a dormant machine.
+    let presence = current_presence(state.executor_presence.as_ref(), &executor_id).await;
+    let live = matches!(
+        presence,
+        Some(
+            crate::executor_presence::ExecutorPresence::Available
+                | crate::executor_presence::ExecutorPresence::Degraded
+        )
+    );
+    if !live {
+        if let Err(tag) = ensure_executor_available(
+            state.executor_presence.as_ref(),
+            state.executor_activator.as_ref(),
+            &executor_id,
+            state.executor_activation_wait,
+        )
+        .await
+        {
+            return Err(executor_unreachable_response(&executor_id, tag));
+        }
+    }
+
+    let Some(connection) = state.executor_presence.get_connection(&executor_id).await else {
+        // Registered but with no live connection: the peer went away between
+        // the presence check and here, which is the same situation as `Lost`
+        // from the caller's point of view and is reported as such.
+        return Err(executor_unreachable_response(&executor_id, "lost"));
+    };
+
+    let (cols, rows) = query.viewport();
+    let request = ah_connectivity::control_messages::AttachSessionTerminal {
+        session_id: executor_session_id,
+        execution_id: None,
+        mode: query.attach_mode().to_string(),
+        backlog: query.backlog.clone(),
+        cols,
+        rows,
+        connection_epoch: None,
+    };
+
+    match ah_connectivity::attach_client::open_attach_stream(&connection, request).await {
+        Ok(Ok(attached)) => Ok(Some(attached)),
+        Ok(Err(err)) => Err(attach_refusal_response(&err)),
+        // The transport failed after presence said the executor was live. That
+        // is a reachability problem, not a missing session, and it names the
+        // machine so the user knows which one to look at.
+        Err(_) => Err(executor_unreachable_response(&executor_id, "lost")),
+    }
+}
+
+/// Split one whole length-prefixed frame off the front of `carried`.
+///
+/// Only the 4-byte prefix is read; the body crosses untouched. This is what
+/// makes one WebSocket message carry exactly one frame, so a client needs the
+/// same reassembly for a remote session as for a local one.
+fn take_leading_frame(carried: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if carried.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes(carried[0..4].try_into().ok()?) as usize;
+    if len > MAX_REMOTE_FRAME_BYTES {
+        // A length this large means the stream is desynchronized; forwarding
+        // from here would hand the client garbage framed as a frame.
+        carried.clear();
+        return None;
+    }
+    if carried.len() < 4 + len {
+        return None;
+    }
+    Some(carried.drain(..4 + len).collect())
+}
+
+/// Translate an executor's [`AttachErr`] into the status the client expects.
+///
+/// The codes are not interchangeable: "there is no such session" and "the
+/// session exists but nothing is running in it" lead to different next steps,
+/// and an attach UI that showed one for the other would send the user looking
+/// for a typo that is not there.
+fn attach_refusal_response(err: &ah_connectivity::control_messages::AttachErr) -> Response {
+    let (status, code) = match err.code.as_str() {
+        "session_not_found" => (StatusCode::NOT_FOUND, "session_not_found"),
+        "no_live_execution" => (StatusCode::CONFLICT, "no_live_execution"),
+        "already_terminal" => (StatusCode::CONFLICT, "already_terminal"),
+        "attach_forbidden" => (StatusCode::FORBIDDEN, "attach_forbidden"),
+        // An unrecognized refusal is still a refusal. Reporting it as a 409
+        // with the executor's own code preserves the information rather than
+        // flattening it into a 500 that blames this server.
+        _ => (StatusCode::CONFLICT, err.code.as_str()),
+    };
+    let mut body = json!({ "code": code });
+    if let Some(message) = &err.message {
+        body["message"] = json!(message);
+    }
+    (status, axum::Json(body)).into_response()
+}
+
+/// Fleet-Connect M10: pump an attached WebSocket to an executor's QUIC stream.
+///
+/// Both directions carry the follower protocol's own bytes. Nothing here
+/// decodes a frame body, and nothing filters by variant — the only thing read
+/// is the 4-byte length prefix, and only so that each WebSocket message
+/// carries exactly one whole frame.
+///
+/// That re-chunking is what makes local and remote attachment the same thing
+/// to a client. [`relay_terminal_ws_binary`] sends one frame per message
+/// because it starts from decoded frames; a QUIC stream is a byte stream that
+/// would otherwise split and coalesce frames arbitrarily, and a client would
+/// need two different reassembly disciplines depending on where the session
+/// happens to live — which is exactly the divergence this endpoint exists to
+/// prevent.
+async fn relay_terminal_ws_remote(
+    socket: WebSocket,
+    attached: ah_connectivity::attach_client::AttachedStream,
+    can_inject: bool,
+) {
+    let ah_connectivity::attach_client::AttachedStream {
+        mut send,
+        mut recv,
+        ok: _,
+        leading,
+    } = attached;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let downstream = async move {
+        // Session bytes that shared a read with the handshake answer come
+        // first: they ARE the front of the stream, and skipping them would
+        // silently clip the first backlog frame.
+        let mut carried = leading;
+        loop {
+            while let Some(frame) = take_leading_frame(&mut carried) {
+                if ws_tx.send(WsMessage::Binary(frame)).await.is_err() {
+                    return;
+                }
+            }
+            let mut chunk = vec![0u8; 8192];
+            match recv.read(&mut chunk).await {
+                Ok(Some(0)) | Ok(None) | Err(_) => return,
+                Ok(Some(n)) => carried.extend_from_slice(&chunk[..n]),
+            }
+        }
+    };
+
+    let upstream = async move {
+        while let Some(Ok(message)) = ws_rx.next().await {
+            let bytes = match message {
+                WsMessage::Binary(bytes) => bytes,
+                WsMessage::Close(_) => break,
+                // As on the local binary path, a text frame here means the
+                // client picked the wrong framing; guessing would corrupt the
+                // stream for every frame after it.
+                _ => continue,
+            };
+            // Read-only is enforced here, at the executor, and at the edge.
+            // Dropping the whole upstream rather than filtering by variant
+            // keeps this path free of frame inspection: a read-only viewer
+            // has nothing to say that the session needs to hear.
+            if !can_inject {
+                continue;
+            }
+            if send.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+        // Tell the executor the follower is gone, so it can drop the
+        // attachment and recompute the PTY size for whoever is left.
+        let _ = send.finish();
+    };
+
+    tokio::select! {
+        _ = downstream => {}
+        _ = upstream => {}
+    }
+}
+
+/// Test hook for [`pty_to_sse`].
+///
+/// Exposed so a test can assert the SSE envelope directly. The alternative —
+/// standing up a server and reading the stream — would assert the same shape
+/// through three more layers, any of which could mask a change to this one.
+pub fn pty_to_sse_for_test(
+    msg: TaskManagerMessage,
+) -> Result<axum::response::sse::Event, std::convert::Infallible> {
+    pty_to_sse(msg)
+}
+
+/// Test hook for [`framed_bytes`].
+///
+/// Exposed because the property under test is about the WIRE bytes, and a test
+/// that re-implemented the framing would be asserting its own copy rather than
+/// the server's.
+pub fn framed_bytes_for_test(msg: &TaskManagerMessage) -> Vec<u8> {
+    framed_bytes(msg)
+}
+
+/// Test hook for [`decode_framed`].
+pub fn decode_framed_for_test(bytes: &[u8]) -> Option<TaskManagerMessage> {
+    decode_framed(bytes)
+}
+
+/// The length-prefixed SSZ bytes for one frame, exactly as the socket carries.
+fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
+    use ssz::Encode;
+    let body = msg.as_ssz_bytes();
+    let mut framed = Vec::with_capacity(4 + body.len());
+    framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&body);
+    framed
+}
+
+/// Decode one length-prefixed frame, or `None` when it is malformed.
+fn decode_framed(bytes: &[u8]) -> Option<TaskManagerMessage> {
+    use ssz::Decode;
+    if bytes.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let body = bytes.get(4..4 + len)?;
+    TaskManagerMessage::from_ssz_bytes(body).ok()
 }
 
 /// Bridge a browser terminal WebSocket to the session's PTY: backlog + live

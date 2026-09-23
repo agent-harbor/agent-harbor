@@ -4,7 +4,7 @@
 //! Crate-integration coverage for the Manager autonomy-bias curve (MDM M2).
 //!
 //! These are the higher-layer tests named in
-//! `specs/Public/Manager-Decision-Making.milestones.org` §M2 Verification.
+//! `milestones/Manager-Decision-Making.milestones.org` §M2 Verification.
 //!
 //! Per the initiative's TEST-DETERMINISM note the bias *computation* is exercised
 //! as a **pure function** (elapsed time is passed in — no wall clock), while the
@@ -15,7 +15,7 @@
 //!
 //! @tag manager
 //! @tag manager-decision
-//! @spec specs/Public/Manager-Decision-Making.milestones.org
+//! @spec milestones/Manager-Decision-Making.milestones.org
 
 use std::time::Duration;
 

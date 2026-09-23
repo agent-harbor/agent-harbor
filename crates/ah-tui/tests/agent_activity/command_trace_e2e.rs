@@ -16,7 +16,7 @@
 //! 6. **Long-running command**: verify spinner/status indicators
 //! 7. **Command with large output**: truncation handling
 //!
-//! See M14 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M14 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Architecture Notes
 //!
@@ -27,7 +27,7 @@
 //! - Verify command output is displayed correctly
 //! - Verify exit code appears in rendered output
 //!
-//! Reference: `specs/Public/Command-Execution-Tracing.md` for the tracing architecture.
+//! Reference: `specs/Command-Execution-Tracing.md` for the tracing architecture.
 
 use ah_core::SessionEvent;
 use ah_domain_types::task::{LogLevel, ToolStatus};

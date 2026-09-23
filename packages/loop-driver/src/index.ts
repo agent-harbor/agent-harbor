@@ -8,8 +8,8 @@
  * Loop Driver for executing multi-milestone tasks through an iterative
  * agent orchestration loop.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org
  *
  * @example
  * ```typescript

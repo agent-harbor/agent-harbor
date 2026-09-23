@@ -40,7 +40,7 @@
 //! intentional: S.2 ships the CRUD slice without blocking on the
 //! parser crate.
 //!
-//! [1]: ../../../../../specs/Public/Scheduled-Tasks.md
+//! [1]: ../../../../../specs/Scheduled-Tasks.md
 
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,

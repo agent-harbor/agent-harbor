@@ -9,7 +9,7 @@
 
 //! BI2 verification tests for `ah server bootstrap-from-carrier`.
 //!
-//! See `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org §BI2`.
+//! See `milestones/Cloud-VM-Bootstrap-Wire.plan.org §BI2`.
 //!
 //! Tests:
 //! - `bootstrap_reads_each_carrier` — drives the three carrier shapes

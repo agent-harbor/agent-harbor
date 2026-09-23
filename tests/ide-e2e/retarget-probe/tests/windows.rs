@@ -255,7 +255,7 @@ fn verify_retarget_behavior_windows_doc() {
         .parent()
         .unwrap_or_else(|| panic!("tests directory has no parent"))
         .to_path_buf();
-    let doc = root.join("specs/Public/AgentHarborFS/Retarget-Behavior-Windows.md");
+    let doc = root.join("specs/AgentHarborFS/Retarget-Behavior-Windows.md");
     let doc_text =
         fs::read_to_string(&doc).unwrap_or_else(|err| panic!("read {}: {err}", doc.display()));
     assert!(doc_text.contains("M35 status: blocked"));
@@ -266,9 +266,9 @@ fn verify_retarget_behavior_windows_doc() {
     assert!(doc_text.contains("No Windows device-map retarget was exercised"));
 
     for prd in [
-        "specs/Public/Editor-Support/VS-Code-Extension-PRD.md",
-        "specs/Public/Editor-Support/Emacs-Extension-PRD.md",
-        "specs/Public/Editor-Support/Vim-Extension-PRD.md",
+        "specs/Editor-Support/VS-Code-Extension-PRD.md",
+        "specs/Editor-Support/Emacs-Extension-PRD.md",
+        "specs/Editor-Support/Vim-Extension-PRD.md",
     ] {
         let text =
             fs::read_to_string(root.join(prd)).unwrap_or_else(|err| panic!("read {prd}: {err}"));

@@ -906,7 +906,7 @@ impl LauncherViewModel {
                     detail: "Tracked file".to_owned(),
                 },
                 FileAutocompleteDefinition {
-                    path: "specs/Public/Auto-Daemonization.status.md".to_owned(),
+                    path: "milestones/Auto-Daemonization.status.md".to_owned(),
                     detail: "Tracked file".to_owned(),
                 },
             ],

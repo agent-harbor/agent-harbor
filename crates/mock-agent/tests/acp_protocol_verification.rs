@@ -11,8 +11,8 @@
 //! to ACP protocol messages and handles all aspects of the ACP specification.
 //!
 //! Reference:
-//! - specs/ACP.client.status.md - Milestone 0 verification criteria
-//! - specs/Public/Scenario-Format.md - Scenario format specification
+//! - milestones/ACP.client.status.md - Milestone 0 verification criteria
+//! - specs/Scenario-Format.md - Scenario format specification
 //! - resources/acp-specs/docs/protocol/*.mdx - ACP protocol specification
 
 use agent_client_protocol_schema::SessionUpdate;
@@ -3057,7 +3057,7 @@ fn test_multiple_scenarios_session_matching() {
 #[test]
 fn test_multiple_scenarios_new_session_matching() {
     // Verifies Levenshtein distance matching for new sessions across multiple scenarios
-    // Reference: specs/Public/Scenario-Format.md#scenario-selection--playback-controls
+    // Reference: specs/Scenario-Format.md#scenario-selection--playback-controls
     let scenario1 = scenario_with_timeline(
         "analyze_codebase",
         vec![

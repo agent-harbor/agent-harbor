@@ -16,7 +16,7 @@
 //! `scp` + `sha256sum`.
 //!
 //! @tag ah-remote-session ssh-remote-sessions m1 deploy layer1
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 use ah_remote_exec::{ExecOutput, RemoteExecError, RemoteExecutor, Result};
 use ah_remote_session::deploy::{DeployOutcome, deploy_daemon, sha256_bytes, sha256_file};
@@ -89,7 +89,7 @@ impl RemoteExecutor for FsModelExecutor {
 /// unchanged binary skips re-upload because the remote checksum already matches.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m1 deploy layer1
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn remote_deploy_uploads_then_skips_on_match() {
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
@@ -125,7 +125,7 @@ async fn remote_deploy_uploads_then_skips_on_match() {
 /// A changed binary triggers a re-upload (checksum differs).
 ///
 /// @tag ah-remote-session ssh-remote-sessions m1 deploy layer1
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn remote_deploy_reuploads_on_change() {
     let remote_path = "/tmp/scratch/ah-remote-session-daemon";

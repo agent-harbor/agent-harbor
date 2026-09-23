@@ -4,7 +4,7 @@
 //! `ah vm` recipe-driven subcommands (SC4).
 //!
 //! Implements the CLI surface defined by
-//! [`specs/Public/Project-VM-Recipes.md §"CLI surface"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md):
+//! [`specs/Project-VM-Recipes.md §"CLI surface"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Project-VM-Recipes.md):
 //!
 //! - `ah vm build` — execute a recipe, producing a Layer-3 image.
 //! - `ah vm rebuild` — alias for `ah vm build --no-cache`.
@@ -403,7 +403,7 @@ pub struct VmListFamilyArgs {
 /// Arguments for `ah vm starting-point` (SC11 Layer-4).
 ///
 /// Materialises a per-commit image on top of a Layer-3 project image. See
-/// `specs/Public/Session-Starting-Points.md §"Starting Point
+/// `specs/Session-Starting-Points.md §"Starting Point
 /// Lifecycle"` for the model.
 ///
 /// Two modes:
@@ -6319,6 +6319,56 @@ struct BundleFileLock {
     file: std::fs::File,
 }
 
+/// Does `error` mean "another process already holds the bundle cache lock"
+/// rather than a hard failure that must abort the cache operation?
+///
+/// [`fs2::FileExt::try_lock_exclusive`] reports contention with the platform's
+/// own error code, and only the unix code has a matching
+/// [`std::io::ErrorKind`]:
+///
+/// * unix — `flock(LOCK_EX | LOCK_NB)` fails with `EWOULDBLOCK`, which `std`
+///   decodes to [`std::io::ErrorKind::WouldBlock`].
+/// * Windows — `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY` fails with
+///   `ERROR_LOCK_VIOLATION` (33), which is absent from `std`'s Windows error
+///   decoding and therefore arrives as the unstable `Uncategorized` kind.
+///   `ERROR_SHARING_VIOLATION` (32) can surface for the same reason on
+///   filesystems that report a conflicting open instead.
+///
+/// Matching only `WouldBlock` turns the *first* contended acquisition on
+/// Windows into a hard error, so concurrent starting-point preparations stop
+/// serializing on the bundle cache and one of them fails outright instead of
+/// waiting for the other to finish publishing the bundle.
+///
+/// Deliberately narrow: a genuine failure (`ERROR_ACCESS_DENIED`,
+/// `ERROR_INVALID_HANDLE`, a full disk) must still abort immediately rather
+/// than be retried for [`STARTING_POINT_BUNDLE_LOCK_TIMEOUT`] and then reported
+/// as a misleading timeout that discards the real cause.
+///
+/// The same predicate is duplicated in `ah-credentials/src/storage.rs`,
+/// `ah-server/src/client.rs`,
+/// `ah-agents/src/session_watchers/recorder_ingest.rs` and
+/// `cargo-test-catalog/src/execution/concurrency.rs`. No crate in the workspace
+/// is shared by all of those (`cargo-test-catalog` has no internal dependencies
+/// at all), so consolidating them needs its own change rather than a new
+/// dependency edge here.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    if error.raw_os_error().is_some() && error.raw_os_error() == contended.raw_os_error() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return true;
+        }
+    }
+    false
+}
+
 impl BundleFileLock {
     fn acquire(path: &Path) -> Result<Self> {
         let mut options = std::fs::OpenOptions::new();
@@ -6373,7 +6423,7 @@ impl BundleFileLock {
                     }
                     return Ok(Self { file });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(error) if is_lock_contention(&error) => {
                     if Instant::now() >= deadline {
                         bail!(
                             "timed out waiting for starting-point bundle lock {}",
@@ -6399,6 +6449,104 @@ impl Drop for BundleFileLock {
                 "failed to unlock starting-point bundle cache"
             );
         }
+    }
+}
+
+// Deliberately its own module rather than a test in this file's terminal
+// `mod tests`: that module is gated to `target_os = "linux"`/`"macos"` because
+// it drives QEMU/docker/libvirt, and the defect `is_lock_contention` fixes is
+// Windows-only — a test placed there would be compiled out on the one platform
+// that exhibits it. The name must not be `tests`, because
+// `ah_rust_production_source` treats `mod tests {` after a `cfg(test)` attribute
+// run as the terminal test boundary for the recipe-cache identity hash.
+#[cfg(test)]
+// Allowed rather than relocated. Moving this module after the terminal `mod tests`
+// would satisfy the lint and break the recipe-cache identity boundary described
+// above: an independent measurement showed the production prefix then stops
+// truncating and the ~9000-line test module joins the identity hash, so every
+// test-only edit would invalidate starting-point recipe caches. Same allow as
+// `ah-cli/src/acp.rs` and `ah-cli/src/task.rs`.
+#[allow(clippy::items_after_test_module)]
+mod bundle_lock_contention_tests {
+    use super::is_lock_contention;
+    use fs2::FileExt;
+
+    /// A real contended `try_lock_exclusive` must be classified as contention on
+    /// every platform, and a genuine failure must not be.
+    ///
+    /// This pins the platform difference `is_lock_contention` exists for: on
+    /// Windows the contention error is `ERROR_LOCK_VIOLATION`, which `std`
+    /// decodes to `Uncategorized`, so a `WouldBlock`-only guard makes the first
+    /// contended bundle-cache acquisition a hard error instead of a retry.
+    #[test]
+    fn contended_bundle_lock_is_classified_as_contention_not_failure() {
+        let directory = tempfile::tempdir().expect("create bundle lock directory");
+        let lock_path = directory.path().join("starting-point-bundle.lock");
+
+        let open_lock = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .expect("open bundle lock file")
+        };
+        let holder = open_lock();
+        let contender = open_lock();
+
+        holder.try_lock_exclusive().expect("uncontended lock must be granted");
+        let error = contender
+            .try_lock_exclusive()
+            .expect_err("a second exclusive lock on a held file must fail");
+        assert!(
+            is_lock_contention(&error),
+            "contended bundle cache lock reported kind {:?} / os error {:?}, which the retry \
+             loop would treat as a hard failure and abandon the wait entirely",
+            error.kind(),
+            error.raw_os_error()
+        );
+
+        // The predicate must stay narrow. Pin *real* raw OS codes, not just a
+        // synthetic `io::Error::from(ErrorKind::...)` — a synthetic error has no
+        // `raw_os_error()`, so a predicate broadened to "any OS-level error is
+        // contention" would still satisfy it. Misclassifying one of these would
+        // spin for STARTING_POINT_BUNDLE_LOCK_TIMEOUT and then report a timeout,
+        // discarding the genuine cause.
+        #[cfg(windows)]
+        let hard_failures: &[(i32, &str)] = &[
+            (5, "ERROR_ACCESS_DENIED"),
+            (2, "ERROR_FILE_NOT_FOUND"),
+            (6, "ERROR_INVALID_HANDLE"),
+            (112, "ERROR_DISK_FULL"),
+            (123, "ERROR_INVALID_NAME"),
+            (1224, "ERROR_USER_MAPPED_FILE"),
+        ];
+        #[cfg(unix)]
+        let hard_failures: &[(i32, &str)] = &[
+            (libc::EACCES, "EACCES"),
+            (libc::ENOENT, "ENOENT"),
+            (libc::EBADF, "EBADF"),
+            (libc::ENOSPC, "ENOSPC"),
+            (libc::EROFS, "EROFS"),
+        ];
+        for (raw, name) in hard_failures {
+            let hard = std::io::Error::from_raw_os_error(*raw);
+            assert!(
+                !is_lock_contention(&hard),
+                "{name} ({raw}) was classified as lock contention, so a genuine failure would \
+                 be retried until the bundle lock timeout and then reported as a timeout \
+                 instead of as {hard}"
+            );
+        }
+        assert!(
+            !is_lock_contention(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            "a permission failure must not be retried as contention"
+        );
+
+        FileExt::unlock(&holder).expect("release the holder lock");
+        contender.try_lock_exclusive().expect("lock must be grantable once released");
+        FileExt::unlock(&contender).expect("release the contender lock");
     }
 }
 
@@ -9338,9 +9486,36 @@ tags = ["latest"]
         const EXPECTED_OVERLAY2_MAX_DEPTH: u64 = 128;
         const EXPECTED_LAYER2_5_FILESYSTEM_LAYERS: u64 = 17;
         const EXPECTED_LAYER3_FILESYSTEM_LAYERS: u64 = 6;
-        // The checkout marker carrier adds a private host-file mkdir/COPY/chmod
-        // sequence while retaining 25 layers of future image-depth headroom.
+        // Depth of the Layer-4 stages once only their MANDATORY host-file
+        // carriers are rendered. This part of the measurement is identical on
+        // every host, so it is the half that can act as a drift sentinel.
+        const EXPECTED_LAYER4_MANDATORY_FILESYSTEM_LAYERS: u64 = 26;
+        // `.ah/devcontainer-recipe.toml` declares exactly one `optional = true`
+        // carrier -- the locally built `ah` binary at
+        // `${CARGO_TARGET_DIR:-target}/debug/ah`. Pin the count so a new
+        // optional carrier cannot enter the image without its worst-case COPY
+        // budget being reviewed.
+        const EXPECTED_LAYER4_OPTIONAL_HOST_FILES: u64 = 1;
+        // `append_stage_host_files` in crates/ah-vm-recipe/src/docker.rs emits
+        // exactly `RUN mkdir -p`, `COPY` and `RUN chmod` for every carrier that
+        // materializes, and all three are counted as filesystem layers. This is
+        // not taken on trust: because the optional carrier is deliberately never
+        // rendered below, the measurement alone would keep passing if the
+        // renderer's per-carrier cost changed, so the calibration render pins
+        // this constant against the real renderer (see
+        // `measured_layers_per_host_file`).
+        const LAYERS_PER_MATERIALIZED_HOST_FILE: u64 = 3;
+        // The budget must bound the WORST case, i.e. the checkout marker
+        // carrier's private mkdir/COPY/chmod sequence plus every optional
+        // carrier present, while retaining 25 layers of future image-depth
+        // headroom.
         const EXPECTED_LAYER4_FILESYSTEM_LAYERS: u64 = 29;
+        const _: () = assert!(
+            EXPECTED_LAYER4_FILESYSTEM_LAYERS
+                == EXPECTED_LAYER4_MANDATORY_FILESYSTEM_LAYERS
+                    + LAYERS_PER_MATERIALIZED_HOST_FILE * EXPECTED_LAYER4_OPTIONAL_HOST_FILES,
+            "the reviewed worst-case Layer-4 depth must equal the mandatory depth plus its optional carriers"
+        );
         const EXPECTED_LAYER4_HOST_FILES: usize = 6;
         const MINIMUM_FUTURE_HEADROOM: u64 = 24;
 
@@ -9352,6 +9527,9 @@ tags = ["latest"]
             layer2_5: u64,
             layer3: u64,
             layer4: u64,
+            layer4_mandatory: u64,
+            layer4_optional_host_files: u64,
+            layers_per_materialized_host_file: u64,
             layer4_host_files: usize,
             known_chain_depth: u64,
             future_headroom: u64,
@@ -9517,9 +9695,42 @@ in
             )?;
             let host_file_count = layer4_recipe.stages[0].host_files.len();
 
+            // `.ah/devcontainer-recipe.toml` declares the locally built `ah`
+            // binary as an `optional = true` carrier, and
+            // `materialize_stage_host_files` silently skips an optional carrier
+            // whose source is absent. Rendering the recipe exactly as declared
+            // would therefore measure a depth that depends on whether this
+            // workspace happens to have built `ah`: the `just test-rust*`
+            // recipes build it through their `build-rust-test-binaries`
+            // prerequisite, while the CI `test-rust-unit-shard` recipe
+            // deliberately does not, "because library-unit tests must not
+            // depend on it". A `--lib` unit test must not silently depend on it
+            // either, so render only the mandatory carriers -- identical on
+            // every host -- and account for the optional carriers explicitly
+            // against the reviewed worst case.
+            // Walk exactly the stage set the renderer walks.
+            // `materialize_stage_host_files` iterates
+            // `docker_execution_stages(recipe, FullGraph)`, i.e.
+            // `Recipe::execution_stages`; `derived_starting_point_recipe`
+            // clears both explicit stage groups and moves the derived stages
+            // into `recipe.stages`, so `execution_stages()` is `stages` here.
+            // Using the renderer's own accessor keeps the two in step if that
+            // ever stops being true, instead of charging three layers for an
+            // optional carrier that is never rendered.
+            let optional_host_files = layer4_recipe
+                .execution_stages()
+                .into_iter()
+                .flat_map(|stage| stage.host_files.iter())
+                .filter(|host_file| host_file.optional)
+                .count() as u64;
+            let mut mandatory_recipe = layer4_recipe.clone();
+            for stage in &mut mandatory_recipe.stages {
+                stage.host_files.retain(|host_file| !host_file.optional);
+            }
+
             let context = tempfile::tempdir().context("create Layer-4 render context")?;
             let outcome = ah_vm_recipe::build_devcontainer_image(
-                &layer4_recipe,
+                &mandatory_recipe,
                 &root,
                 "ah-layer4-budget-test:latest",
                 &ah_vm_recipe::DockerBuildOptions {
@@ -9529,12 +9740,72 @@ in
                 },
             )
             .context("render production-derived Layer-4 Dockerfile")?;
-            let filesystem_layers =
+            let mandatory_filesystem_layers =
                 generated_dockerfile_final_stage_filesystem_layers(&outcome.dockerfile)?;
+
+            // Calibrate `LAYERS_PER_MATERIALIZED_HOST_FILE` against the real
+            // renderer. The optional carrier is skipped in every environment
+            // this test exercises, so the arithmetic below would silently
+            // diverge from reality if `append_stage_host_files` ever stopped
+            // emitting exactly `RUN mkdir -p` / `COPY` / `RUN chmod` per
+            // materialized carrier. Render the mandatory recipe once more with
+            // one extra MANDATORY carrier -- a synthetic probe whose source is
+            // guaranteed to exist, appended to the same final stage that
+            // carries the real optional entry -- and measure the depth delta.
+            // The probe lives in its own recipe clone, its own build context
+            // and its own temporary directory, so it cannot perturb the
+            // measurement above or leak into the production render.
+            let calibration_context = tempfile::tempdir()
+                .context("create Layer-4 host-file calibration render context")?;
+            let calibration_source = calibration_context.path().join("layer4-carrier-probe");
+            std::fs::write(&calibration_source, b"layer4-carrier-probe\n")
+                .context("write Layer-4 host-file calibration probe")?;
+            let mut calibration_recipe = mandatory_recipe.clone();
+            calibration_recipe
+                .stages
+                .last_mut()
+                .context("derived Layer-4 recipe declares no stages to calibrate against")?
+                .host_files
+                .push(StageHostFile {
+                    // Same shape as the real optional carrier (an executable
+                    // blob under the build root), minus `strip`, which changes
+                    // the copied bytes but never the instruction count.
+                    source: calibration_source.to_string_lossy().into_owned(),
+                    dest: "/tmp/ah-vm-build/layer4-carrier-probe".to_string(),
+                    mode: "0755".to_string(),
+                    strip: false,
+                    cache_key: HostFileCacheKeyMode::Content,
+                    optional: false,
+                });
+            let calibration_outcome = ah_vm_recipe::build_devcontainer_image(
+                &calibration_recipe,
+                &root,
+                "ah-layer4-carrier-calibration-test:latest",
+                &ah_vm_recipe::DockerBuildOptions {
+                    build_context_dir: Some(calibration_context.path().join("context")),
+                    render_only: true,
+                    ..ah_vm_recipe::DockerBuildOptions::default()
+                },
+            )
+            .context("render Layer-4 host-file calibration Dockerfile")?;
+            let calibration_filesystem_layers = generated_dockerfile_final_stage_filesystem_layers(
+                &calibration_outcome.dockerfile,
+            )?;
+            let measured_layers_per_host_file = calibration_filesystem_layers
+                .checked_sub(mandatory_filesystem_layers)
+                .with_context(|| {
+                    format!(
+                        "adding one mandatory Layer-4 carrier reduced the rendered final-stage depth from {mandatory_filesystem_layers} to {calibration_filesystem_layers}"
+                    )
+                })?;
+
+            let filesystem_layers = mandatory_filesystem_layers
+                + LAYERS_PER_MATERIALIZED_HOST_FILE * optional_host_files;
             evidence.push_str(&format!(
-                "workspace={}\ncommit={commit}\nhost-file-count={host_file_count}\nfilesystem-layer-count={filesystem_layers}\n\ngenerated-dockerfile:\n{}",
+                "workspace={}\ncommit={commit}\nhost-file-count={host_file_count}\noptional-host-file-count={optional_host_files}\nmandatory-filesystem-layer-count={mandatory_filesystem_layers}\ncalibration-filesystem-layer-count={calibration_filesystem_layers}\nmeasured-layers-per-materialized-host-file={measured_layers_per_host_file}\nworst-case-filesystem-layer-count={filesystem_layers}\n\ngenerated-dockerfile:\n{}\n\ncalibration-dockerfile:\n{}",
                 root.display(),
-                outcome.dockerfile
+                outcome.dockerfile,
+                calibration_outcome.dockerfile
             ));
             let known_downstream_depth = layer2_5 + layer3 + filesystem_layers;
             let known_chain_depth = layer2_max + known_downstream_depth;
@@ -9556,6 +9827,9 @@ in
                 layer2_5,
                 layer3,
                 layer4: filesystem_layers,
+                layer4_mandatory: mandatory_filesystem_layers,
+                layer4_optional_host_files: optional_host_files,
+                layers_per_materialized_host_file: measured_layers_per_host_file,
                 layer4_host_files: host_file_count,
                 known_chain_depth,
                 future_headroom,
@@ -9618,6 +9892,24 @@ in
             measured.layer4_host_files,
             EXPECTED_LAYER4_HOST_FILES,
             "the production Layer-4 host-file plan changed and its COPY budget must be reviewed; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layers_per_materialized_host_file,
+            LAYERS_PER_MATERIALIZED_HOST_FILE,
+            "the renderer no longer emits {LAYERS_PER_MATERIALIZED_HOST_FILE} filesystem layers per materialized host file, so the Layer-4 worst-case arithmetic no longer describes the production image; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer4_optional_host_files,
+            EXPECTED_LAYER4_OPTIONAL_HOST_FILES,
+            "the production Layer-4 optional-carrier plan changed and its worst-case COPY budget must be reviewed; {}",
+            m66_log_context(&log_path)
+        );
+        assert_eq!(
+            measured.layer4_mandatory,
+            EXPECTED_LAYER4_MANDATORY_FILESYSTEM_LAYERS,
+            "the mandatory production-derived Layer-4 Dockerfile changed from its reviewed drift sentinel; {}",
             m66_log_context(&log_path)
         );
         assert_eq!(

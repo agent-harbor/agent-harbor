@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  Bundle metadata for the container application of the Agent Harbor speech
+  tap (M3.b1).
+
+  An app extension is not independently installable: it is discovered inside
+  a containing bundle's Contents/PlugIns, and it is the *container* that
+  LaunchServices registers.  This app exists only to be that container and to
+  double as the diagnostic that reports what the system ended up publishing
+  (see ah_speech_provider_host.m).
+
+  LSBackgroundOnly keeps it out of the Dock: it is a command-line diagnostic
+  that happens to live in a bundle, and a headless executor image must not
+  gain a window on account of it.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Agent Harbor Speech Provider</string>
+  <key>CFBundleDisplayName</key>
+  <string>Agent Harbor Speech Provider</string>
+  <key>CFBundleExecutable</key>
+  <string>ah-speech-provider</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.agentharbor.computer-use.speech-provider</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+</dict>
+</plist>

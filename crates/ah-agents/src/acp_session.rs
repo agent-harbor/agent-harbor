@@ -677,7 +677,7 @@ pub struct AcpAgentSession {
     /// not be started (routing then fails safe to Local, matching the shim's
     /// no-match-runs-local semantics). This is the SOLE allowlist transport (the
     /// legacy `AH_CMDTRACE_ALLOWLIST_FILE` file transport was retired in M20).
-    /// @spec specs/Public/Proxy-Driven-Command-Routing.md
+    /// @spec specs/Proxy-Driven-Command-Routing.md
     allowlist_service: Arc<Option<AllowlistService>>,
 }
 
@@ -992,7 +992,7 @@ impl AcpAgentSession {
             // `bash -c <cmd>` directly, which the command-trace shim's exec hooks
             // catch via the allowlist alone, so we do NOT write an irrelevant
             // Claude hook for them (qwen would ignore the `_meta.claudeCode`
-            // field regardless). @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            // field regardless). @spec specs/SSH-Remote-Sessions.md §4.5
             if crate::agent_init::agent_uses_claude_bash_hook(&self.config.agent_command.binary) {
                 match write_claude_remote_bash_hook(&std::env::temp_dir(), self.entry.session_id())
                 {
@@ -3211,25 +3211,48 @@ impl AcpAgentSession {
                         .unwrap_or("")
                         .to_string();
 
-                    let mut executor = terminal_executor.lock().await;
-                    executor.release(&terminal_id).await;
-                    drop(executor);
+                    let release_result = {
+                        let mut executor = terminal_executor.lock().await;
+                        executor.release(&terminal_id).await
+                    };
 
-                    let response = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": request_id,
-                        "result": {}
-                    });
+                    // An empty `ReleaseTerminalResponse` tells the Agent the id
+                    // is gone AND its command was retired. Release now reports
+                    // unconfirmed cleanup, so that acknowledgement must not be
+                    // sent for a terminal whose ownership was retained.
+                    let response = match &release_result {
+                        Ok(()) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {}
+                        }),
+                        Err(error) => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("terminal/release failed: {error}")
+                            }
+                        }),
+                    };
 
                     use futures::SinkExt;
                     let mut process_guard = agent_process.lock().await;
                     if let Some(process) = process_guard.as_mut() {
                         let _ = process.stdin_writer.send(response.to_string()).await;
-                        debug!(
-                            session_id = %session_id,
-                            terminal_id = %terminal_id,
-                            "Sent terminal/release response"
-                        );
+                        match &release_result {
+                            Ok(()) => debug!(
+                                session_id = %session_id,
+                                terminal_id = %terminal_id,
+                                "Sent terminal/release response"
+                            ),
+                            Err(error) => warn!(
+                                session_id = %session_id,
+                                terminal_id = %terminal_id,
+                                error = %error,
+                                "Sent terminal/release error response"
+                            ),
+                        }
                     }
                     drop(process_guard);
                 }
@@ -5315,7 +5338,7 @@ done
     // never hangs) and that the reply matches the ACP schema wire shape.
     //
     // @tag ah-agents ssh-remote-sessions m12 acp terminal
-    // @spec specs/Public/SSH-Remote-Sessions.md
+    // @spec specs/SSH-Remote-Sessions.md
     // ----------------------------------------------------------------------
 
     use tokio::io::AsyncReadExt;
@@ -5609,7 +5632,12 @@ done
             log_path.display(),
         );
 
-        executor.lock().await.release(&term_id).await;
+        executor
+            .lock()
+            .await
+            .release(&term_id)
+            .await
+            .expect("terminal cleanup must succeed");
     }
 
     /// terminal/wait_for_exit (correct snake_case) replies with a FLATTENED
@@ -5664,7 +5692,12 @@ done
             "wait_for_exit result must carry a top-level signal field: {result}"
         );
 
-        executor.lock().await.release(&term_id).await;
+        executor
+            .lock()
+            .await
+            .release(&term_id)
+            .await
+            .expect("terminal cleanup must succeed");
     }
 
     /// An unknown REQUEST method (has an `id`) gets a JSON-RPC -32601
@@ -5731,7 +5764,7 @@ done
     /// ah-agents dispatch layer.
     ///
     /// @tag ah-agents ssh-remote-sessions m12 acp terminal
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn terminal_create_output_wait_release_round_trips_without_hanging() {
         let session_id = "disp-roundtrip";

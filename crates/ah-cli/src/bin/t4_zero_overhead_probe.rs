@@ -12,7 +12,7 @@
 //! `t4_zero_overhead_probe` — the **T4 "Interpose zero-overhead"**
 //! acceptance workload.
 //!
-//! `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 states
+//! `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 states
 //! the requirement verbatim:
 //!
 //! > **T4. Interpose zero-overhead:** Under shim, open→write→read→mmap

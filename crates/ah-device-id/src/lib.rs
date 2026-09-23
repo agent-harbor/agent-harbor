@@ -3,7 +3,7 @@
 
 //! Stable per-host, per-user **device identity** for fleet membership.
 //!
-//! Normative source: `specs/Public/Executor-Enrollment.md` §2.4.3 "Device
+//! Normative source: `specs/Executor-Enrollment.md` §2.4.3 "Device
 //! identity". The rules that section imposes, and how this crate satisfies
 //! them:
 //!

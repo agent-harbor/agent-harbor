@@ -3,7 +3,7 @@
 
 //! Workspace-root detection for AgentHarborFS standalone hosts.
 //!
-//! Spec: `specs/Public/Glossary.md` § "Workspace" — *"A directory containing
+//! Spec: `specs/Glossary.md` § "Workspace" — *"A directory containing
 //! one or more VCS repositories that are managed together. Auto-detected by
 //! walking up from the current directory to find the top-most directory that
 //! directly contains VCS-root subdirectories. Can be explicitly marked with

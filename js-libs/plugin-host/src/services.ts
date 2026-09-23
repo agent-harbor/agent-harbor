@@ -7,7 +7,7 @@
  * producer (host) and consumer (core) agree on the contract.
  *
  * The Plugin Host is where services are actually brokered (see
- * `specs/Public/Plugin-Framework.md` §"Services and Composition"): a plugin
+ * `specs/Plugin-Framework.md` §"Services and Composition"): a plugin
  * `provides` a versioned interface implementation; another `consumes` it with a
  * cardinality. At load the host resolves each consumer to the registered
  * providers and hands back a **registry handle** (`forges.detect(repo) →

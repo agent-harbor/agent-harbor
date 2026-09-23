@@ -11,7 +11,7 @@
 //! - Click moves Instructions Card to fork point
 //! - Colors: theme.tooltip_text, theme.tooltip_bg
 //!
-//! See M7 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M7 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Test Structure
 //!

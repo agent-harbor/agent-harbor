@@ -652,7 +652,7 @@ When Cursor adds new features (e.g., task cancellation):
 
 ## References
 
-- **Spec**: [specs/Public/3rd-Party-Agents/Cursor-Cloud.md](../specs/Public/3rd-Party-Agents/Cursor-Cloud.md)
+- **Spec**: [specs/3rd-Party-Agents/Cursor-Cloud.md](../specs/3rd-Party-Agents/Cursor-Cloud.md)
 - **Interface**: [scripts/cloud-coding-interfaces.ts](../scripts/cloud-coding-interfaces.ts)
 - **Cursor Docs**: <https://cursor.com/docs/agent/overview>
 - **Playwright Docs**: <https://playwright.dev/docs/intro>

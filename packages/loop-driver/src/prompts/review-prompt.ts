@@ -8,9 +8,9 @@
  * Each reviewer type has its own focus area and fixes issues within its domain.
  * Output follows the Shared Review Harness schema for consistent processing.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Code-Review-Agents/Code-Review-Agents-Overview.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M16 milestone
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Code-Review-Agents/Code-Review-Agents-Overview.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M16 milestone
  */
 
 import type { Milestone, StatusFile } from '../types.js';

@@ -66,7 +66,7 @@ let
         system = systemName;
         meta = {
           description = "Agent Harbor CLI";
-          homepage = "https://github.com/blocksense-network/agent-harbor";
+          homepage = "https://github.com/agent-harbor/agent-harbor";
           license = "MIT";
           mainProgram = "ah";
         };
@@ -105,7 +105,7 @@ let
 
   # Get package from flake as fallback - try local first, then GitHub
   localFlakePath = ../../.;
-  githubFlake = builtins.getFlake "github:blocksense-network/agent-harbor";
+  githubFlake = builtins.getFlake "github:agent-harbor/agent-harbor";
   flake =
     if builtins.pathExists (localFlakePath + "/flake.nix") then
       builtins.getFlake (toString localFlakePath)
@@ -136,6 +136,6 @@ else if flakePackage != null then
   }
 else
   {
-    ah = builtins.throw "No package available for ${system}. Check https://github.com/blocksense-network/agent-harbor for installation options.";
-    agent-harbor-cli = builtins.throw "No package available for ${system}. Check https://github.com/blocksense-network/agent-harbor for installation options.";
+    ah = builtins.throw "No package available for ${system}. Check https://github.com/agent-harbor/agent-harbor for installation options.";
+    agent-harbor-cli = builtins.throw "No package available for ${system}. Check https://github.com/agent-harbor/agent-harbor for installation options.";
   }

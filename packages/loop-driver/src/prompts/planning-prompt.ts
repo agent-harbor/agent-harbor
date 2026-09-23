@@ -8,10 +8,10 @@
  * exists. It analyzes the task prompt and any planning hints from the Start-Up
  * Agent to generate a well-structured status file with milestones.
  *
- * The generated status file follows the specification in specs/Public/Status-Files.md.
+ * The generated status file follows the specification in specs/Status-Files.md.
  *
- * @see specs/Public/Status-Files.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M15 milestone
+ * @see specs/Status-Files.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M15 milestone
  */
 
 import type { PlanningHints } from '../types.js';

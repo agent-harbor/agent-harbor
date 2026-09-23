@@ -1459,6 +1459,7 @@ impl DefaultServerDependencies {
             tray_metrics: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            onboarding: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),

@@ -4,7 +4,7 @@
 //! Workspace detection and configuration.
 //!
 //! A workspace is a directory containing one or more VCS repositories.
-//! See `specs/Public/Workspaces.md` for the full specification.
+//! See `specs/Workspaces.md` for the full specification.
 
 use std::path::{Path, PathBuf};
 use tracing::debug;

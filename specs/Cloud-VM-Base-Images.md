@@ -1,0 +1,590 @@
+<!-- Copyright 2026 Schelling Point Labs Inc -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
+---
+
+title: Cloud VM Base Images — naming, versioning, and per-cloud distribution
+status: SC13 (shipped) — adapters live; image-publishing pipeline still Phase-2 (CV15)
+last_updated: 2026-06-15
+
+---
+
+## Summary
+
+This document is the **AH-side specification** for how Agent Harbor
+publishes, versions, and distributes its **base VM images** across the
+ten cloud backends covered by the Cloud-VM-Adapters campaign
+([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md)). It defines:
+
+- A single, cloud-agnostic **naming convention** every adapter relies
+  on to resolve `image_ref` values.
+- The **lifecycle** (publish, supersede, deprecate, garbage-collect)
+  applied uniformly across clouds.
+- A **per-cloud distribution table** that maps the convention onto
+  AWS AMIs, GCE Image Families, Azure ACG, OCI Images, Hetzner
+  Snapshots, OVH/OpenStack Glance images, DigitalOcean snapshots,
+  Kubernetes/KubeVirt container disks, Nomad HTTP artifacts, and
+  OpenStack Glance images.
+- The contract with the `build_image` op
+  ([Cloud-VM-Adapter-Protocol.md §3.11](Cloud-VM-Adapter-Protocol.md))
+  so that adapters that can publish a new image inline behave
+  identically.
+- A canonical **OCI fallback** path for clouds without a native image
+  registry.
+
+The companion document
+[`metacraft/ah-vm-image-templates/docs/cloud-image-distribution.md`](https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/cloud-image-distribution.md)
+covers the actual publishing pipeline — Packer templates, per-cloud
+upload scripts, CI integration, credential management. This document
+covers everything visible from the AH side (what an adapter resolves,
+what users see in cloud consoles, how multi-region and cost work).
+
+## 1. Naming convention
+
+Every base image AH publishes follows:
+
+```
+agent-harbor-base-<arch>-<version>
+```
+
+where
+
+| Token       | Allowed values                                              |
+| ----------- | ----------------------------------------------------------- |
+| `<arch>`    | `x86_64`, `aarch64` (Phase 1; `riscv64` reserved per §3.11) |
+| `<version>` | An AH release version, normalized to `YYYY.MM.DD[.HHMM]`    |
+
+Examples:
+
+```
+agent-harbor-base-x86_64-2026.06.10
+agent-harbor-base-aarch64-2026.06.10
+agent-harbor-base-aarch64-2026.06.10.1430    # same day, second build
+```
+
+The naming applies **uniformly** across all ten clouds. What differs
+per cloud is the **namespace** the string lives in (e.g., AWS AMI
+`Name` tag, GCE image-family member name, OCI tag, OCI image
+display-name, Glance image name, GHCR tag) — the substring after
+`agent-harbor-base-` is always identical. The exact mapping is in §4.
+
+A few clouds layer extra cloud-managed identifiers on top of the AH
+name (AWS issues an opaque `ami-<random>`, OCI an `ocid1.image…`); in
+those cases the `agent-harbor-base-…` string is carried via a `Name`
+tag or display-name and `image_ref` resolution is by tag query, not by
+the cloud-native id. Adapters MUST surface both:
+
+- The AH-canonical name (`agent-harbor-base-x86_64-2026.06.10`).
+- The cloud-native id (the AMI id, OCID, ACG version URI, GHCR digest,
+  etc.) — opaque to AH but stored in `recordings_index` so that
+  `destroy` and audit operations can address the exact artifact that
+  was launched.
+
+### 1.1 Image families and aliases
+
+Several clouds (GCE Image Families, Azure ACG "latest", Glance image
+aliases, DO Marketplace slugs) offer a **rolling pointer** abstraction
+that resolves to "the newest non-deprecated member". AH publishes one
+family per arch:
+
+```
+agent-harbor-base-<arch>     # alias → newest non-deprecated agent-harbor-base-<arch>-<version>
+```
+
+For clouds without first-class families, the adapter implements the
+same semantic in software: query images by tag `ah-channel=stable`
+and pick the highest `ah-version` (lexicographic on the normalized
+`YYYY.MM.DD[.HHMM]` form).
+
+## 2. Versioning and lifecycle
+
+### 2.1 Cadence
+
+- AH cuts a base-image release **on every AH minor release** (matching
+  the `ah` CLI release cadence). Patch releases of `ah` do **not**
+  trigger a base-image rebuild unless the patch touches one of the
+  contents listed in §3.
+- A maintainer can cut an out-of-band base-image release by tagging
+  `base-image-YYYY.MM.DD` on the `ah-vm-image-templates` repo; this
+  runs the publishing pipeline without an `ah` release.
+
+### 2.2 Promotion channels
+
+Each image is published to exactly one of three channels via a
+per-cloud tag (`ah-channel`):
+
+| Channel  | Meaning                                                            |
+| -------- | ------------------------------------------------------------------ |
+| `edge`   | Built from `ah-vm-image-templates@main`. Auto-deprecated after 7d. |
+| `stable` | Built from a tagged release. Default for `image_ref` lookup.       |
+| `lts`    | Manually promoted; supported for 1 year.                           |
+
+Adapters resolving `image_ref = "agent-harbor-base-<arch>"` default to
+the newest `stable` image. Callers may pin to a specific
+`<version>` or pass `image_ref = "agent-harbor-base-<arch>@edge"`.
+
+### 2.3 Supersession and deprecation
+
+Publishing a new `stable` image atomically performs:
+
+1. Upload the new image artifact.
+2. Replicate to the target regions (§4, §8).
+3. Update the `agent-harbor-base-<arch>` family/alias to point at the
+   new version.
+4. Mark the previous `stable` image as **deprecated** using the
+   cloud-native deprecation primitive where one exists
+   (GCE `gcloud compute images deprecate --state=DEPRECATED`,
+   Azure `endOfLifeDate`, OCI `imageLifecycleState`, AWS `deprecate-image`).
+5. Older images already marked `DEPRECATED` for ≥ retention window are
+   transitioned to `OBSOLETE`/`DELETED` per the cloud's vocabulary.
+
+A deprecated image **MUST still be launchable** for at least 30 days
+to allow in-flight workspaces to rebuild from a starting point.
+
+### 2.4 Retention
+
+The default retention policy is **keep the last N=3 `stable` minor
+releases plus all `lts` images**. Older `stable` images are deleted
+after 90 days. `edge` images are auto-deleted after 7 days.
+
+The retention runner is the same per-cloud publish script (§7) invoked
+with `--retention-sweep`. It is idempotent and safe to run from CI on
+every release.
+
+## 3. Base-image contents
+
+The AH base image is **Layer 2** in the layered taxonomy from
+[`metacraft/ah-vm-image-templates/docs/layered-image-architecture.md`](https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md).
+Its sole job is to take a pristine OS image and add everything an AH
+workspace needs **before** project-specific tooling is layered on top.
+
+Every AH base image — regardless of cloud — contains:
+
+| Component                                            | Source                                                   | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ---------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah` CLI                                             | AH release artifact for the build's `<version>`          | Installed to `/usr/local/bin/ah`; verified via `ah --version` in the Packer golden-verify gate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `agent` user                                         | `scripts/create-agent-user.sh`                           | UID 2000; sudo NOPASSWD for the AH bootstrap path only; `/home/agent` is the workspace home.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `ah-enroll` user + `ah-enroll-{admin,client}` groups | `scripts/create-ah-enroll-user.sh`                       | Per [Executor-Enrollment.md §2.3.1](Executor-Enrollment.md#231-access-control-unix-groups): `ah-enroll` is the daemon's own UID (owns `/var/lib/ah/bootstrap.json` and the identity material), `ah-enroll-admin` gates `ah enroll {install,uninstall,…}` access, `ah-enroll-client` gates the IPC sockets local agent processes connect to. The IMDS firewall (per Bootstrap-Wire §6) permits only the `ah-enroll` UID.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| SSH host keys                                        | Regenerated on first boot via cloud-init                 | The base image ships **no** baked-in host keys (cloud-init `ssh_genkeytypes`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `~admin/.ssh/authorized_keys`                        | **empty** at image-bake time                             | Populated on first boot by the bootstrap script from `BootstrapPayload.creator.ssh_authorized_key` only (per [Bootstrap-Wire §4](Cloud-VM-Bootstrap-Wire.md#4-canonical-in-guest-read-path)); Packer-time guard fails build if non-empty.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `admin` user password                                | unset; `PasswordAuthentication no` in sshd_config        | Image MUST NOT ship with a default password; Packer-time guard fails build if `admin:admin` or any shadow password survives.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Agentic-toolchain closure                            | Nix profile (`install-nix.sh` + `seed-tools-closure.sh`) | `claude-code`, `codex`, `cursor-cli`, `gemini-cli`, `github-copilot-cli`, `goose`, `windsurf`, `amp`, `qwen-code`. Symlinked into `/usr/local/bin`. See layered-image-architecture.md §"agentic toolchain".                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `spire-agent` (Linux)                                | `scripts/install-spire-agent.sh`                         | SPIFFE Workload API daemon; receives X.509 SVIDs after enrollment redeems the bootstrap token. On macOS the equivalent role is the file-IDP path written by `ah-enroll`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| AH systemd units                                     | `install-ah-linux.sh`                                    | Two units, regardless of how many AH servers the operator eventually enrolls this VM with (per [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon) the enrollment-daemon multiplexes them in one process). `ah-bootstrap.service` (oneshot; reads carrier per [Bootstrap-Wire §4](Cloud-VM-Bootstrap-Wire.md#4-canonical-in-guest-read-path), scrubs per §6, seeds one entry into `/var/lib/ah/enrollment-daemon/enrollments.toml`). `ah-enrollment-daemon.service` (long-lived; runs `ah server enrollment-agent --state-dir /var/lib/ah/enrollment-daemon` — redeems any entry whose SVID is missing on first startup, then maintains a QUIC connection per enrollment + AHR push/pull streams for all of them; phases 2-3 are one process per [Bootstrap-Wire §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)). `ah-shutdown-timer.service` (TTL guard). Operators wanting the VM to phone home to additional servers post-boot run `ah enroll install` per [Executor-Enrollment.md §2.3](Executor-Enrollment.md#23-data-driven-enrollment-management--ah-enroll) — no image rebuild needed. |
+| ZFS userland (Linux)                                 | `setup-zfs-pool-linux.sh`                                | `zfsutils-linux` + a pre-created pool `ahpool` over a 16-GiB sparse file; required by AgentHarborFS modes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| In-VM metadata-source shim                           | `scripts/install-metadata-shim.sh`                       | Single binary that abstracts AWS IMDS / GCE / Azure / Hetzner / DO metadata endpoints behind one API. Used by `ah-bootstrap.service` to locate the user-data carrier and by `ah-enrollment-daemon.service` to fetch IID-style enrollment proofs at Phase-2 redemption time.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| IMDS firewall rules                                  | `scripts/install-imds-firewall.sh`                       | Per [Bootstrap-Wire §6](Cloud-VM-Bootstrap-Wire.md#6-imds-leak-guards-in-image): `iptables`/`ip6tables` rules restricting `169.254.169.254` and `fd00:ec2::254` to the `ah-enroll` and `spire-agent` UIDs. macOS equivalent: virtio-fs share is unmounted post-read; no IMDS to firewall.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Agent Harbor.app + FSKit ext. (macOS only)           | `install-agent-harbor-app.sh`                            | macOS Tahoe images only; activates the FSKit extension and enables systemextensions developer mode.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `ah-bootstrap` LaunchDaemon (macOS only)             | `scripts/install-macos-bootstrap-daemon.sh`              | Reads `bootstrap.json` from the `ah-bootstrap` virtio-fs share, unmounts the share, hands off to `ah-enroll`. The macOS counterpart to `ah-bootstrap.service` on Linux.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+
+The macOS image additionally has the **two interactive steps**
+described in layered-image-architecture.md §"Headless dev-mode
+activation" pre-baked (Packer-side AppleScript provisioner clicks
+through the dev-mode dialog at build time).
+
+<!-- cspell:ignore buildx -->
+
+### 3.1 Linux image flavors (SC27)
+
+Per SC27, the Linux Layer-2 image ships in **two parallel flavors**.
+Both expose the same surface contract (the table above) — operators
+pick the flavor that matches their organization's policy.
+
+| Flavor                                               | Source                                                              | Build                                                       | When to pick it                                                                                                                                                                 |
+| ---------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Family A — `ah-linux-nixos-base`** (NixOS-based)   | This repo's flake; `nixosConfigurations.ah-linux-nixos-base-<arch>` | `nix build` + `nixos-generators --format incus`             | Organizations standardized on Nix/NixOS. Eliminates the cross-store interpreter mismatch SC26 documented (the `pkgs.ah` derivation resolves against the image's own Nix store). |
+| **Family B — `ah-linux-ubuntu-base`** (Ubuntu-based) | `packaging/sc27-base-images/ubuntu/Dockerfile`                      | `docker buildx` running `install/install.sh --native --yes` | Organizations on standard distros (Ubuntu, Debian, etc.). The `ah` binary is the static-musl build pulled as `agent-harbor.deb` from `apt.agent-harbor.com`.                    |
+
+Family A's build details + import flow are documented in
+[`packaging/sc27-base-images/nixos/README.md`](../../packaging/sc27-base-images/nixos/README.md).
+Family B's are documented in
+[`packaging/sc27-base-images/ubuntu/README.md`](../../packaging/sc27-base-images/ubuntu/README.md).
+
+The SC11 Layer-2.5 (`agent-harbor-agents-base`) and Layer-3 project
+images compose on top of either flavor — the recipe's `[base]` block
+declares which via the `flavor` field (see
+[`Project-VM-Recipes.md`](Project-VM-Recipes.md)).
+
+The Linux image is built from one of the upstream cloud-image bases
+the cloud expects (Ubuntu 24.04 LTS for AWS/GCP/Azure/OCI/Hetzner/OVH/
+DigitalOcean/OpenStack/Nomad; the same image is re-packed as a
+KubeVirt container-disk for Kubernetes).
+
+A base image does **not** contain:
+
+- Project-specific toolchains, language runtimes, or pre-warmed
+  dependency caches (those are Layer 3, owned by each project).
+- Workspace source code or pre-built artifacts (Layer 4 — the per-commit
+  starting point).
+- Customer secrets, credentials, or per-tenant keys.
+
+## 4. Per-cloud distribution
+
+The table below summarizes how the AH-canonical name and family map to
+each cloud's native primitives. The "Discovery" column lists how an
+adapter resolves `image_ref = "agent-harbor-base-<arch>"` at
+`provision` time.
+
+| Cloud        | Storage primitive                                                | Publishing tool                                                | Discovery (how adapter resolves `image_ref`)                                                                                                               | Cross-region replication                                                                                  | Sharing                                                                                                                            |
+| ------------ | ---------------------------------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| AWS          | AMI in account `agent-harbor-public`                             | `cloud-publish/aws.sh` (Packer `amazon-ebs`)                   | `DescribeImages --filters Name=tag:ah-name,Values=agent-harbor-base-x86_64 Name=tag:ah-channel,Values=stable`; pick newest `ah-version` tag.               | `aws ec2 copy-image` to top-3 regions (us-east-1, us-west-2, eu-central-1) per default; opt-in expansion. | Community AMI (`ModifyImageAttribute --launch-permission Group=all`). No Marketplace listing in Phase 3.                           |
+| GCP          | GCE Image in project `agent-harbor-public`                       | `cloud-publish/gcp.sh` (Packer `googlecompute`)                | GCE **Image Family** `agent-harbor-base-<arch>` resolves to newest non-deprecated. Adapter passes `--image-family=… --image-project=agent-harbor-public`.  | Global by default; GCE handles regional caching transparently.                                            | `roles/compute.imageUser` granted to `allAuthenticatedUsers`.                                                                      |
+| Azure        | ACG Image Version under gallery `ahgallery`                      | `cloud-publish/azure.sh` (Packer `azure-arm` → ACG)            | ACG version path with `latest`: `/.../galleries/ahgallery/images/agent-harbor-base-<arch>/versions/latest`.                                                | Per-region replica count (default 1 each in 3 regions); ACG replicates on publish.                        | Tenant-public RBAC role; for cross-tenant, Azure Marketplace listing (deferred).                                                   |
+| Oracle (OCI) | OCI Image in tenancy `agentharbor`, regional                     | `cloud-publish/oci.sh` (Packer `oracle-oci`)                   | Tag query: `--lifecycle-state=AVAILABLE --display-name-contains=agent-harbor-base-<arch>`; newest by `time-created`.                                       | `oci compute image export` → import per region (top-3).                                                   | `ALL TENANTS` IAM policy; no Marketplace listing in Phase 3.                                                                       |
+| Hetzner      | Tenant snapshot (no marketplace; see §6 fallback)                | `cloud-publish/hetzner.sh` (uses `hcloud-upload-image`)        | Per-tenant snapshot import on first use. Adapter caches a `meta.json` keyed by `<arch>-<version>` and resolves the local snapshot id.                      | None native; per-location upload via `hcloud-upload-image --location fsn1,nbg1,hel1`.                     | **Not possible** cross-tenant. Each AH user's account pulls from §6 OCI fallback.                                                  |
+| OVH          | Glance image in customer project (OpenStack-based)               | `cloud-publish/ovh.sh` (qcow2 → `image-create`)                | OVH-curated catalog has no AH entry; adapter falls back to per-project import (§6 OCI fallback) and caches the resulting Glance UUID.                      | Per-region (`GRA`, `SBG`, `WAW`) upload; no global namespace.                                             | Project-private by default; `image add project member` for sharing.                                                                |
+| DigitalOcean | DO custom image (account-scoped)                                 | `cloud-publish/do.sh` (URL-based `POST /v2/images`)            | `GET /v2/images?type=custom` filtered by `description` containing `agent-harbor-base-<arch>`; newest by `created_at`.                                      | `POST /v2/images/{id}/actions {"type":"transfer","region":"…"}` to top-3 regions.                         | Per-account only; Marketplace 1-Click is partner-only. AH publishes a tutorial that points users at §5's `build_image` URL-import. |
+| Kubernetes   | OCI container at `ghcr.io/agent-harbor/cloud-vm-base-<arch>`     | `cloud-publish/k8s.sh` (build container-disk image)            | KubeVirt `containerDisk` source: `image: ghcr.io/agent-harbor/cloud-vm-base-<arch>:<version>`. CDI handles pull + import.                                  | OCI manifest is multi-arch; GHCR is globally CDN-fronted. **No per-region work.**                         | Public GHCR image; no credentials needed for pull.                                                                                 |
+| Nomad        | HTTPS artifact at `dist.agent-harbor.com/cloud-vm/<version>/...` | `cloud-publish/nomad.sh` (publish qcow2 + sha256 + cosign sig) | Jobspec `artifact { source = "https://…/<version>/agent-harbor-base-<arch>.qcow2" checksum = "sha256:…" }`. Adapter resolves `<version>` once and pins it. | CDN-fronted (Cloudflare R2 / S3). No per-region work.                                                     | Public HTTPS; checksum + cosign verified at fetch.                                                                                 |
+| OpenStack    | Glance image in operator project (or per-tenant via §6 fallback) | `cloud-publish/openstack.sh` (Glance v2 upload)                | `openstack image list --tag agent-harbor-base-<arch> --tag stable`; newest by `created_at`.                                                                | Per-region Glance upload (operator-defined regions).                                                      | Image visibility `community` (preferred) or `public` per operator policy.                                                          |
+
+**Live-publishing status across all rows above.** No row has shipped
+a live publish yet. Each row's `Publishing tool` column describes what
+must run on a Linux build host with cloud credentials + access to the
+target registry. → See
+[Linux-Build-Host-Required-Work.md §5.3](Linux-Build-Host-Required-Work.md)
+for the per-cloud acceptance commands (and §5.1 for the
+`apt.agent-harbor.com` APT repository that several rows transitively
+depend on via the static-musl `ah` binary).
+
+A few notes that did not fit in the table:
+
+- **AWS Marketplace** publishing is _deferred_ to Phase 4. It would
+  unlock first-class discoverability but requires an AWS Marketplace
+  seller account, listing review, and a recurring publishing pipeline
+  that uploads to the marketplace's staging account. Community AMIs
+  are sufficient for Phase 3.
+- **DO `build_image` URL import**: DigitalOcean's `POST /v2/images`
+  with `url` is the cleanest of any cloud — the adapter can publish
+  directly from the GHCR-hosted raw `.img` (see §6). This is why DO is
+  in the Phase 3 early-implementation order.
+- **Hetzner has no cross-tenant sharing.** Every user gets a freshly
+  imported snapshot via `hcloud-upload-image` pulling from the OCI
+  fallback (§6). The per-user cost is ~€0.001 for the import + the
+  usual snapshot per-GB-month fee.
+
+### 4.1 SC13 adapter status
+
+The eight cloud VM adapters that consume the image catalog defined
+above shipped in SC13 (commits in this branch's history; the work
+landed under the `feat(ah-cloud-vm)` series). Each adapter implements
+the `VmOrchestrator` trait and the cloud-specific extension
+`CloudOrchestrator` from `crates/ah-cloud-vm/`. The image-lookup
+column above is the contract the adapter follows at `provision`
+time; the actual image-publishing pipeline (Packer templates, per-
+cloud upload scripts in `metacraft/ah-vm-image-templates/`) is still
+the Phase-2 CV15 deliverable.
+
+| Cloud                 | Adapter source                           | `VmOrchestrator::id` | Status             |
+| --------------------- | ---------------------------------------- | -------------------- | ------------------ |
+| AWS                   | `crates/ah-cloud-vm/src/aws.rs`          | `aws-ec2`            | **shipped (SC13)** |
+| GCP                   | `crates/ah-cloud-vm/src/gcp.rs`          | `gcp-compute`        | **shipped (SC13)** |
+| Azure                 | `crates/ah-cloud-vm/src/azure.rs`        | `azure-vm`           | **shipped (SC13)** |
+| Oracle (OCI)          | `crates/ah-cloud-vm/src/oci.rs`          | `oci-compute`        | **shipped (SC13)** |
+| Hetzner               | `crates/ah-cloud-vm/src/hetzner.rs`      | `hetzner-cloud`      | **shipped (SC13)** |
+| OVH                   | `crates/ah-cloud-vm/src/ovh.rs`          | `ovh-cloud`          | **shipped (SC13)** |
+| DigitalOcean          | `crates/ah-cloud-vm/src/digitalocean.rs` | `digitalocean`       | **shipped (SC13)** |
+| OpenStack             | `crates/ah-cloud-vm/src/openstack.rs`    | `openstack`          | **shipped (SC13)** |
+| Kubernetes (Pod)      | `crates/ah-cloud-vm/src/kubernetes.rs`   | `kube-pod`           | **shipped (SC14)** |
+| Kubernetes (KubeVirt) | `crates/ah-cloud-vm/src/kubevirt.rs`     | `kubevirt`           | **shipped (SC14)** |
+| Nomad                 | `crates/ah-cloud-vm/src/nomad.rs`        | `nomad-job`          | **shipped (SC14)** |
+
+Each shipped adapter:
+
+- Renders the BI1 `BootstrapPayload` into the platform's natural
+  carrier (UserData for AWS / GCP / Azure / OCI / Hetzner / OVH / DO
+  / OpenStack) via `ah_cloud_vm::carrier::choose_carrier`.
+- Wires `VmOrchestrator::create_vm` to the cloud SDK's
+  `RunInstances`-equivalent.
+- Supports `VmOrchestrator::start_vm` / `stop_vm` / `delete_vm` /
+  `get_vm` / `list_vms`.
+- Implements `CloudOrchestrator::create_vm_with_bootstrap` for
+  explicit bootstrap injection at create time.
+- Carries an in-process `MockServer`-based integration test suite
+  that verifies the BI1 wire shape (utf-8 cloud-init or
+  base64-encoded per the BI1 spec) and the per-cloud lifecycle
+  dispatch.
+
+Live-cloud round-trip tests against real AWS / GCP / Azure / OCI /
+Hetzner / DO / OVH accounts are gated behind per-cloud
+`live-<cloud>` cargo features and remain out of scope. The
+**equivalent end-to-end validation** for SC13 + SC14 ships as the
+[SC15 NixOS-in-Incus harness](SC15-NixOS-Incus-E2E.md)
+(`tests/sc15-incus/`): each public-cloud
+adapter is driven against a wiremock instance running inside the
+`mock-cloud` NixOS container, and the SC14 K8s + Nomad adapters
+are driven against real k3s (+ KubeVirt operator) and a real
+single-server Nomad cluster, also running as NixOS containers.
+
+The GCP and Azure IID enrollment paths shipped alongside the
+adapters (commit `feat(ah-cloud-vm,ah-rest-server): GCP + Azure
+adapters + IID handlers`); the server-side `EnrollmentService` now
+carries `gcp_iid_verifier` and `azure_iid_verifier` `Arc<>`s in
+addition to `aws_iid_verifier`. The `iid_oci`,
+`k8s_projected_token`, and `nomad_workload_identity` methods still
+return `501 method_not_supported`; SC14 ships the K8s/KubeVirt/Nomad
+**create-VM** path via static bearer tokens (`KUBE_TOKEN`,
+`NOMAD_TOKEN`) while server-side IID verification for the workload
+identities those clusters mint is deferred to a follow-up CV
+milestone — the bootstrap carrier path is decoupled from the
+enrollment verifier, so the adapters work today against any
+cluster that accepts the bearer token configured on the host.
+
+### 4.2 SC14 adapter status
+
+SC14 adds three orchestrator backends that live next to the eight
+SC13 cloud adapters. Two of them target Kubernetes:
+
+- **`kube-pod`** (`crates/ah-cloud-vm/src/kubernetes.rs`) — posts
+  a plain `Pod` whose init container runs
+  `ah server bootstrap-from-carrier`, reading the BI1 payload from
+  a `Secret` mounted as the `AH_BOOTSTRAP_PAYLOAD_BASE64` env var
+  (same env carrier as the SC10 devcontainer path). This is the
+  cluster-native equivalent of running a devcontainer in a single
+  pod, useful for SC10-style workloads that don't need a true VM.
+- **`kubevirt`** (`crates/ah-cloud-vm/src/kubevirt.rs`) — posts a
+  `VirtualMachineInstance` under `apis/kubevirt.io/v1`. The
+  bootstrap `Secret` is referenced via `cloudInitNoCloud.userDataSecretRef`,
+  the canonical KubeVirt cloud-init wire. The container disk image
+  is the same `ghcr.io/agent-harbor/cloud-vm-base-<arch>` OCI
+  artifact §4 documents for Kubernetes. This path produces a true
+  KVM-backed VM, and is the one needed for trace-recording workloads.
+- **`nomad-job`** (`crates/ah-cloud-vm/src/nomad.rs`) — registers
+  a Nomad job whose Template stanza ships
+  `AH_BOOTSTRAP_PAYLOAD_BASE64` into the task environment. The
+  `docker`, `qemu`, and `raw_exec` drivers are dispatched by
+  `NOMAD_DRIVER`.
+
+Each SC14 adapter is exercised by the same in-process
+`MockServer`-driven unit tests pattern the SC13 adapters use, plus
+`crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs` for an
+end-to-end shape verification at the CLI integration boundary.
+
+Live-cluster round-trip tests (real k3s + KubeVirt; real Nomad
+agent) land in the [SC15 NixOS-in-Incus harness](SC15-NixOS-Incus-E2E.md).
+
+## 5. The `build_image` op contract
+
+The adapter protocol's `build_image` op
+([Cloud-VM-Adapter-Protocol.md §3.11](Cloud-VM-Adapter-Protocol.md))
+is the bridge between the AH-canonical name and a cloud-native id.
+Three usage patterns appear:
+
+### 5.1 First-class URL import (DO, AWS via S3-presign, OCI via Object-Storage-import)
+
+The cloud has a native "create-image-from-URL" API.
+
+```jsonc
+{
+  "op": "build_image",
+  "protocol_version": 1,
+  "source": {
+    "kind": "url",
+    "url": "https://ghcr.io/v2/agent-harbor/cloud-vm-base-x86_64/blobs/sha256:abc…",
+    "sha256": "abc…"
+  },
+  "name": "agent-harbor-base-x86_64-2026.06.10",
+  "architecture": "x86_64",
+  "visibility": "private",
+  "replicate_to_regions": ["nyc3", "sfo3", "fra1"]
+}
+→ {
+  "image_id": "<cloud-native id>",
+  "replicated_to": ["nyc3", "sfo3", "fra1"],
+  "size_gib": 8
+}
+```
+
+The returned `image_id` is what subsequent `provision` calls reference.
+Adapters with `from_url: true` in their capability bits MUST implement
+this path; the AH-side publishing pipeline can then drive any user's
+account "self-serve".
+
+### 5.2 Per-tenant import via adapter helper (Hetzner, OVH)
+
+The cloud lacks a URL import but offers a snapshot/image API. The
+adapter ships an embedded helper (e.g. Hetzner's
+`hcloud-upload-image`) that boots a temporary VM, `dd`s the image,
+snapshots, and deletes.
+
+The `build_image` request shape is identical; the adapter is
+responsible for the multi-step dance internally. The response
+`image_id` is the resulting snapshot id (Hetzner) or Glance UUID (OVH).
+
+### 5.3 Pre-published only (GCP family, Azure ACG, K8s, Nomad)
+
+The cloud requires images to live in a curated registry/gallery that
+the user does not own. The adapter's `build_image` reports
+`code: "not_supported"` and references the §7 publishing pipeline.
+`provision` then references the AH-owned public image directly
+(`projects/agent-harbor-public/global/images/family/agent-harbor-base-x86_64`
+for GCP).
+
+Either way, the **same `image_ref` string** resolves correctly: the
+adapter is responsible for translating it. AH never embeds cloud-native
+ids in user-facing config or session metadata.
+
+## 6. OCI fallback (the canonical artifact)
+
+The canonical AH base image lives at:
+
+```
+ghcr.io/agent-harbor/cloud-vm-base-<arch>:<version>
+ghcr.io/agent-harbor/cloud-vm-base-<arch>:stable       # rolling alias
+ghcr.io/agent-harbor/cloud-vm-base-<arch>:lts          # rolling alias
+```
+
+The OCI artifact contains:
+
+- A `qcow2` blob (`/disk/disk.qcow2`) — the bootable image. This is
+  the format KubeVirt's CDI consumes directly via its `registry`
+  source, and the format Nomad fetches by HTTPS reference.
+- A `raw` blob (`/disk/disk.raw.gz`) — gzip-compressed raw image for
+  clouds that prefer raw uploads (Hetzner's `hcloud-upload-image`, OVH
+  Glance with `disk_format=raw`).
+- An OCI image-manifest annotation `com.agent-harbor.image.contents`
+  with a JSON manifest enumerating the components from §3 and their
+  versions (the `ah` version, the agentic-toolchain pinned-nixpkgs
+  rev, etc.).
+- An SBOM blob (CycloneDX) and a cosign signature.
+
+Two roles this plays:
+
+1. **Source for §5.1 URL-import adapters** (DO, AWS Marketplace
+   pipeline if/when added) — DO downloads the raw blob directly from
+   GHCR's blob CDN.
+2. **Source for §5.2 per-tenant import adapters** (Hetzner, OVH) —
+   the embedded helper fetches the raw blob and `dd`s it into a
+   prepared rescue volume.
+
+For Kubernetes/KubeVirt and Nomad the OCI artifact **is** the
+distribution — there is no per-cloud pre-publish step (§4 table).
+
+## 7. Per-cloud publishing pipeline (reference skeleton)
+
+Each cloud has one script under
+`metacraft/ah-vm-image-templates/scripts/cloud-publish/<cloud>.sh`. The
+common shape:
+
+```bash
+#!/usr/bin/env bash
+# cloud-publish/<cloud>.sh
+set -euo pipefail
+
+AH_VERSION="${AH_VERSION:?must be set}"     # YYYY.MM.DD[.HHMM]
+ARCH="${ARCH:?x86_64 or aarch64}"
+CHANNEL="${CHANNEL:-stable}"                # edge | stable | lts
+REGIONS="${REGIONS:-default}"               # comma-list or "default"
+SOURCE_QCOW2="${SOURCE_QCOW2:-out/agent-harbor-base-${ARCH}-${AH_VERSION}.qcow2}"
+
+# 1. Verify the input artifact matches the SBOM
+verify_sbom "${SOURCE_QCOW2}" "${SOURCE_QCOW2%.qcow2}.sbom.json"
+
+# 2. Per-cloud upload (idempotent on the AH-canonical name)
+publish_to_cloud   # implementation-specific: see metacraft/.../cloud-image-distribution.md
+
+# 3. Update the rolling alias / image family
+promote_alias "agent-harbor-base-${ARCH}" "agent-harbor-base-${ARCH}-${AH_VERSION}"
+
+# 4. Deprecate the previous stable, GC anything outside retention
+sweep_retention --keep-last 3 --deprecate-after-days 30 --delete-after-days 90
+
+# 5. Emit the result manifest
+emit_manifest > "out/${CLOUD}-${ARCH}-${AH_VERSION}.manifest.json"
+```
+
+The companion document
+[`cloud-image-distribution.md`](https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/cloud-image-distribution.md)
+fills in the per-cloud bodies, the credential expectations, the CI
+matrix, and the local-dev `make cloud-publish CLOUD=…` invocation.
+
+## 8. Multi-region strategy
+
+Default replication target is **the three regions with the highest
+documented AH usage per cloud**, per the Phase 1 research:
+
+| Cloud        | Default replication regions                    | Rationale                                       |
+| ------------ | ---------------------------------------------- | ----------------------------------------------- |
+| AWS          | `us-east-1`, `us-west-2`, `eu-central-1`       | Standard "global default" triplet.              |
+| GCP          | (global by default; no work)                   | GCE images are global.                          |
+| Azure        | `eastus`, `westeurope`, `southeastasia`        | Standard ACG default.                           |
+| Oracle (OCI) | `us-ashburn-1`, `eu-frankfurt-1`, `ap-tokyo-1` | Free-tier defaults map here.                    |
+| Hetzner      | `fsn1`, `nbg1`, `hel1`                         | All EU; covers Hetzner's footprint.             |
+| OVH          | `GRA`, `SBG`, `WAW`                            | Mirrors OVH's primary EU regions.               |
+| DigitalOcean | `nyc3`, `sfo3`, `fra1`                         | DO's three load-balanced regions.               |
+| Kubernetes   | (global via GHCR CDN; no work)                 | OCI registry.                                   |
+| Nomad        | (global via CDN; no work)                      | HTTPS artifact.                                 |
+| OpenStack    | (operator-defined; pipeline arg)               | Operators pass `--regions=region-1,region-2,…`. |
+
+Opt-in expansion is via the release-config flag
+`extra_regions: [...]` in `cloud-publish/release-config.yaml`. Cost
+implications surface in §9.
+
+## 9. Cost accounting
+
+Image storage is billed per-GB-per-month per region by every paid
+cloud. Approximate figures (USD, 2026-Q2 list prices; cross-checked
+against the Phase 1 research docs):
+
+| Cloud        | Storage rate                    | 8 GiB × 3 regions × 1 month  |
+| ------------ | ------------------------------- | ---------------------------- |
+| AWS AMI      | ~$0.05/GB-mo per region         | ~$1.20/mo                    |
+| GCP Image    | ~$0.02/GB-mo (global)           | ~$0.16/mo                    |
+| Azure ACG    | ~$0.05/GB-mo per region replica | ~$1.20/mo                    |
+| Oracle OCI   | ~$0.0255/GB-mo per region       | ~$0.61/mo                    |
+| Hetzner      | ~€0.01/GB-mo per snapshot       | ~€0.08/mo (per user account) |
+| OVH (Glance) | ~€0.01/GB-mo per project        | ~€0.08/mo (per project)      |
+| DigitalOcean | ~$0.05/GB-mo per region         | ~$1.20/mo (per account)      |
+| Kubernetes   | $0 (free public GHCR)           | $0                           |
+| Nomad        | CDN egress only                 | depends on pull volume       |
+| OpenStack    | Operator-defined                | n/a                          |
+
+AH reports the **AH-side aggregate storage cost** (the cost it pays
+to maintain its public base images) in
+`docs/cloud-publish/cost-report.md`, regenerated on every release. The
+per-tenant cost (Hetzner per-account snapshot, DO per-account image,
+per-tenant Glance) is **reported back to the user via the adapter
+`probe` op's `is_authoritative_cost` field** — adapters that know the
+per-account image cost surface it; adapters that do not report
+`unknown` and let the user check the cloud bill.
+
+`provision`-time cost responses ([Cloud-VM-Adapter-Protocol.md
+§4.3](Cloud-VM-Adapter-Protocol.md)) already cover the per-VM compute
+cost. Image storage is a _background_ cost — AH's daemon emits a
+once-per-month "image-storage-cost" notification with the latest
+figure rather than including it in every `provision` response.
+
+## 10. Future work
+
+Out of scope for CV15 but referenced here so Phase 4+ planners know
+where to slot the work:
+
+- **Per-PR test images.** Build an image from every PR branch and tag
+  it `pr-<N>`; auto-GC on PR close. Off by default; opt-in per
+  contributor.
+- **Image signing and provenance.** SLSA-level-3 provenance for every
+  published image; cosign signatures already shipped; SBOM generation
+  is the gate. The AH `release-pipeline` repo owns the keys.
+- **Base-image content attestation.** Have the in-VM enrollment-daemon verify
+  the running image's `/etc/agent-harbor/base-manifest.json` matches
+  the cloud-side manifest before any session starts; refuse to attach
+  if tampered.
+- **AWS Marketplace listing.** Requires a Marketplace seller account;
+  schedule once a maintainer has one.
+- **Azure Marketplace listing.** Similar to AWS; defer pending demand.
+- **macOS in the cloud.** Today's `ah-macos-tahoe` image is a
+  local-Tart artifact only. Phase 5 may add Anka Build Cloud or
+  MacStadium adapters that consume the same Layer-2 macOS image.
+
+## See also
+
+- [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md) — the umbrella campaign.
+- [Cloud-VM-Adapter-Protocol.md](Cloud-VM-Adapter-Protocol.md) §3.11
+  (`build_image`) and §4 (capabilities).
+- [`metacraft/ah-vm-image-templates/docs/layered-image-architecture.md`](https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md)
+  — the four-layer image taxonomy that gives this document its
+  "Layer 2" definition.
+- [`metacraft/ah-vm-image-templates/docs/cloud-image-distribution.md`](https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/cloud-image-distribution.md)
+  — the metacraft-side publishing pipeline.
+- Phase 1 research at `docs/research/Cloud-VM-*.md`, especially each
+  doc's §2 "Image build + distribution" section.

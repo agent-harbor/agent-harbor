@@ -118,7 +118,7 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_Threading",
   "Win32_UI_Shell",
   # T4 ("Interpose zero-overhead",
-  # `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15) requires
+  # `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15) requires
   # the probe to exercise the *mmap* leg of open→write→read→mmap.  On
   # Windows that is `CreateFileMappingW` + `MapViewOfFile`, which live in
   # `Win32_System_Memory`.  See `src/bin/t4_zero_overhead_probe.rs`.
@@ -139,7 +139,7 @@ path = "src/bin/cross_proc_dup_probe.rs"
 
 # Windows-only test helper implementing the T4 "Interpose zero-overhead"
 # acceptance workload from
-# `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 —
+# `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 —
 # "Under shim, open→write→read→mmap large file; assert no adapter
 # read/write callbacks; contents correct."  Run inside an
 # `ah agent sandbox --fs-snapshots agentharborfs-interpose` child by
@@ -202,14 +202,14 @@ test-support = []
 # that not every developer build environment provides.
 #
 # `voice` is the end-user shippable bundle used by the Windows package
-# (see specs/Public/Packaging.md §Voice and `just build-cli-windows-x64`):
+# (see specs/Packaging.md §Voice and `just build-cli-windows-x64`):
 #   - local-whisper:  offline STT, whisper.cpp statically linked into ah.exe.
 #   - cloud-whisper:  cloud STT via an HTTP transcription API (links reqwest).
 #   - neural-vad-onnx: ONNX Runtime neural voice-activity detection.
 # Local TTS is Piper, an external executable discovered at runtime — it is not
 # a Cargo feature. Sherpa-ONNX backends (streaming ASR / Kokoro / Kitten TTS)
 # are intentionally excluded from `voice`: per
-# specs/Public/Voice-Backend-System.md they are opt-in "higher-quality local
+# specs/Voice-Backend-System.md they are opt-in "higher-quality local
 # candidates", and `sherpa-onnx-sys`'s build script downloads unpinned native
 # archives, which is unacceptable for a reproducible release build.
 local-whisper = ["ah-voice/local-whisper"]
@@ -274,7 +274,6 @@ ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
-ah-daemon = { workspace = true }
 ah-devcontainer = { workspace = true }
 # Fleet Connect M0: `ah login --device-name` defaults to the hostname via
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
@@ -301,6 +300,7 @@ ah-sandbox = { workspace = true }
 # Agent-Capability-Model CM2: `ah session <feature>` resolves the session's agent
 # against the mode-aware capability model in ah-scenario-format.
 ah-scenario-format = { workspace = true }
+ah-server = { workspace = true }
 flate2 = "1"
 
 # UI and TUI dependencies
@@ -400,7 +400,7 @@ nucleo-matcher = "0.3"
 # green tree rather than from serializer code anyone maintains. A caret
 # requirement (`"0.10.0-alpha.10"`) admits any later `0.10.x`, and the upstream
 # is dormant and permanently pre-release — so a version bump is exactly where
-# that property would silently change. `specs/Public/orgq.milestones.org` names
+# that property would silently change. `milestones/orgq.milestones.org` names
 # pinning as the mitigation for that risk; this is the pin.
 orgize = "=0.10.0-alpha.10"
 quinn = { workspace = true }

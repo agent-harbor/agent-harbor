@@ -487,7 +487,7 @@ impl FleetOrchestrator {
     /// per-host semaphore even when the fleet-wide concurrency would
     /// otherwise allow more — matching the spec's "explicit job-queue
     /// scheduler with per-host concurrency=1 enforcement" requirement
-    /// (`specs/Public/Existing-VM-Fleet-Setup.md` §4).
+    /// (`specs/Existing-VM-Fleet-Setup.md` §4).
     ///
     /// When `results_dir` is `Some`, the session writes a
     /// `<results_dir>/<timestamp>/timeline.jsonl` file with one

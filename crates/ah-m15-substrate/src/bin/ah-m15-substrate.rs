@@ -20,7 +20,7 @@
 //! genuine failure.
 
 // User-facing CLI: direct stdout/stderr is intentional (see
-// `specs/Public/Logging-Guidelines.md` — the same allowance the
+// `specs/Logging-Guidelines.md` — the same allowance the
 // `ah-harness-vm-test` binary uses).
 #![allow(clippy::disallowed_methods)]
 

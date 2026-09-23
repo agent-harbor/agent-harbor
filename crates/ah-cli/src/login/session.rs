@@ -4,7 +4,7 @@
 //! On-disk persistence of the platform login session (M2).
 //!
 //! `ah login` obtains a JWT access + refresh token pair from the platform
-//! (`specs/Public/Platform-Login-and-Credential-Sync.md` §"`ah login`" step 1)
+//! (`specs/Platform-Login-and-Credential-Sync.md` §"`ah login`" step 1)
 //! and stores it via `ah-rest-client`'s `AuthMethod::Bearer`. This module owns
 //! the *at-rest* representation of that session so `ah login` / `ah logout` and
 //! later vault-sync code can share a single source of truth.
@@ -121,6 +121,16 @@ impl SessionStore {
         self.sessions.is_empty()
     }
 
+    /// Every stored session, in a stable (server-URL) order.
+    ///
+    /// Fleet Connect M2's reconciler walks this to decide which `auto`
+    /// enrollment rows should exist (Executor-Enrollment.md §2.4.4): the login
+    /// store is the *only* input on the "should this row exist?" side, so it has
+    /// to be enumerable rather than only queryable by name.
+    pub fn entries(&self) -> impl Iterator<Item = &SessionEntry> {
+        self.sessions.values()
+    }
+
     /// Persist atomically with owner-only (0600) permissions on Unix.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
@@ -130,26 +140,64 @@ impl SessionStore {
         }
         let json = serde_json::to_vec_pretty(self).context("serialize session store")?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &json)
-            .with_context(|| format!("write temp session store {}", tmp.display()))?;
-        set_file_private(&tmp)?;
+        // The store holds live access + refresh tokens. Create the temp inode
+        // with `0600` already applied and with `O_EXCL` semantics: a
+        // `write()`-then-`chmod()` sequence publishes the tokens at the
+        // process umask for the duration of the write, and a plain `write()`
+        // follows a `session.json.tmp` symlink somebody else planted in the
+        // credentials directory.
+        {
+            use std::io::Write as _;
+
+            create_private_file(&tmp)?
+                .write_all(&json)
+                .with_context(|| format!("write temp session store {}", tmp.display()))?;
+        }
         fs::rename(&tmp, path)
             .with_context(|| format!("rename session store into place {}", path.display()))?;
         Ok(())
     }
 }
 
-#[cfg(unix)]
-fn set_file_private(path: &Path) -> Result<()> {
-    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    let mut perms = meta.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(path, perms).with_context(|| format!("chmod 0600 {}", path.display()))
-}
+/// Create `path` as a fresh owner-only (`0600` on Unix) file.
+///
+/// `create_new` is `O_CREAT | O_EXCL`, which never follows a symlink and never
+/// inherits an existing inode's mode, and the mode is handed to the creating
+/// `open(2)` so the file never exists at the process umask. The temp name is
+/// deterministic so a crashed run leaves exactly one reclaimable leftover
+/// rather than unbounded litter; a leftover *regular* file is therefore
+/// unlinked first, while a symlink or anything else at the path is refused.
+/// The reclaim stays fail-closed — losing the race to a planted path can only
+/// make the create fail, never make it follow a link.
+fn create_private_file(path: &Path) -> Result<fs::File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => fs::remove_file(path)
+            .with_context(|| format!("reclaim stale temp file {}", path.display()))?,
+        Ok(meta) => anyhow::bail!(
+            "refusing to write session material to {}: it already exists and is {}",
+            path.display(),
+            if meta.file_type().is_symlink() {
+                "a symlink"
+            } else if meta.is_dir() {
+                "a directory"
+            } else {
+                "not a regular file"
+            }
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    }
 
-#[cfg(not(unix))]
-fn set_file_private(_path: &Path) -> Result<()> {
-    Ok(())
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("exclusively create {}", path.display()))
 }
 
 #[cfg(unix)]

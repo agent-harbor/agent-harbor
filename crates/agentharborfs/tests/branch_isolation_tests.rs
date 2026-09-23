@@ -385,7 +385,7 @@ fn check_user_namespace_available() -> bool {
 // end-to-end through the agentharborfs overlay. Linux uses user namespaces +
 // mount namespaces directly; the Windows equivalent is shaped
 // differently and the test would have to be rewritten, not lifted. See
-// the design notes in `specs/Public/AgentHarborFS/Windows-Interpose-Parity.md`
+// the design notes in `specs/AgentHarborFS/Windows-Interpose-Parity.md`
 // for the Windows shape.
 
 /// Build-cfg sanity check: on non-Linux platforms, the Linux-only

@@ -6,7 +6,7 @@
 //! This module layers a Unix-domain-socket forward on top of the existing
 //! [`ControlMaster`](crate::control_master::ControlMaster) multiplexed SSH
 //! connection. It is the transport primitive behind SSH remote sessions
-//! (`specs/Public/SSH-Remote-Sessions.md`, §4.3): a daemon listens on a
+//! (`specs/SSH-Remote-Sessions.md`, §4.3): a daemon listens on a
 //! *remote* Unix socket, and we forward it to a *local* Unix socket so a local
 //! client (the interpose shim, an `agentharborfs-client`, …) connects to the local
 //! socket exactly as it would to a local daemon.
@@ -317,7 +317,7 @@ mod tests {
     /// ControlMaster reuse options, `-N`, and the destination — in that order.
     ///
     /// @tag ah-remote-exec ssh-remote-sessions m1 streamlocal
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn argv_contains_streamlocal_spec_and_control_master() {
         let host = key_host();
@@ -354,7 +354,7 @@ mod tests {
     /// the testing config.
     ///
     /// @tag ah-remote-exec ssh-remote-sessions m1 streamlocal
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn argv_includes_port_and_hostkey_opts() {
         let host = key_host().with_port(2222);

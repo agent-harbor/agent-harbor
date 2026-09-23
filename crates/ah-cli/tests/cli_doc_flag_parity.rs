@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `specs/Public/CLI.md` and the binary must agree about which flags exist.
+//! `specs/CLI.md` and the binary must agree about which flags exist.
 //!
 //! This campaign has found the same defect shape four times in `CLI.md` alone —
 //! a flag the document describes as usable that the binary answers with
@@ -36,6 +36,16 @@
 //! at `ah implement` (M32's contract) and `ah review milestone` (the other half
 //! of the same milestone). Adding a command is one row — and every row added
 //! this way has found drift, so add rows.
+//!
+//! **The spec is a directory, not a file.** `specs/CLI.md` was split into an
+//! index plus one file per command group under `specs/CLI/`. This test used to
+//! read `specs/CLI.md` alone, and every heading it looks for moved out from
+//! under it — including the global-flag list — so it panicked on its first row
+//! and stayed that way, a drift guard that had itself drifted. It now resolves
+//! each heading against the whole corpus (`specs/CLI.md` plus `specs/CLI/*.md`)
+//! and demands exactly one owning file, so the next reshuffle renames a file
+//! without blinding the test, while a heading that is *deleted* or duplicated
+//! still fails loudly.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -44,7 +54,13 @@ use std::process::Command;
 /// A documented command: the `CLI.md` heading that owns its fenced block, and
 /// the argv that reaches it.
 struct DocumentedCommand {
-    /// Exact `CLI.md` heading line owning the reference block.
+    /// The heading text owning the reference block, without its leading `#`s.
+    ///
+    /// The LEVEL is deliberately not part of the key. These blocks have already
+    /// been re-levelled once (`####` -> `###`, when the split files were fixed
+    /// to step one heading at a time), and a test that pins the depth would
+    /// fail on a reshuffle that did not change a single documented flag. The
+    /// text is what identifies the command; the depth is layout.
     heading: &'static str,
     /// Argv prefix, before `--help`.
     argv: &'static [&'static str],
@@ -52,24 +68,92 @@ struct DocumentedCommand {
 
 const COMMANDS: &[DocumentedCommand] = &[
     DocumentedCommand {
-        heading: "#### ah implement (milestone execution)",
+        heading: "ah implement (milestone execution)",
         argv: &["implement"],
     },
     DocumentedCommand {
-        heading: "#### ah review milestone",
+        heading: "ah review milestone",
         argv: &["review", "milestone"],
     },
     // Added to prove the table extends and that adding a row finds drift:
     // `--status-gate` was accepted and undocumented until this row was written.
     DocumentedCommand {
-        heading: "#### ah lint",
+        heading: "ah lint",
         argv: &["lint"],
+    },
+    // Fleet-Connect M11. Listed so the attach flags are pinned to the spec's
+    // OPTIONS block, not merely that the command exists.
+    DocumentedCommand {
+        heading: "ah session attach",
+        argv: &["session", "attach"],
+    },
+    // Fleet Connect M4's two resident-mode switches. Both are documented by one
+    // block, because they are one contract with two subjects, and both accept
+    // the same single flag.
+    //
+    // Spelled `ah server` because that is the surface the spec documents: SC2
+    // moved the lifecycle verbs onto `ah server`, and M4 shipped these two onto
+    // the older `ah daemon` group after the rename. `ah daemon autostart` still
+    // resolves, exactly as `ah daemon status` does, and
+    // `both_spellings_of_the_resident_mode_switches_resolve` pins that.
+    DocumentedCommand {
+        heading: "ah server autostart / ah server remote-tasks",
+        argv: &["server", "autostart"],
+    },
+    DocumentedCommand {
+        heading: "ah server autostart / ah server remote-tasks",
+        argv: &["server", "remote-tasks"],
     },
 ];
 
 /// Flags every clap command carries; documenting them per command would be
 /// noise, and their absence from a block is not drift.
 const UNIVERSAL: &[&str] = &["--help", "--version"];
+
+/// One CLI spec file: its repo-relative path (for error messages) and text.
+struct SpecFile {
+    path: String,
+    text: String,
+}
+
+/// Every file that can own a command's reference block: the `specs/CLI.md`
+/// index plus each per-group file under `specs/CLI/`.
+///
+/// Read as a set rather than a list of known names so that adding a group file
+/// needs no change here.
+fn load_spec_corpus(root: &Path) -> Vec<SpecFile> {
+    let mut corpus = Vec::new();
+
+    let index = root.join("specs/CLI.md");
+    corpus.push(SpecFile {
+        path: "specs/CLI.md".to_string(),
+        text: std::fs::read_to_string(&index).expect("read specs/CLI.md"),
+    });
+
+    let dir = root.join("specs/CLI");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|e| e.expect("read specs/CLI entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "md"))
+        .collect();
+    // Deterministic order so a duplicate-heading panic names files the same way
+    // on every machine.
+    entries.sort();
+    for entry in entries {
+        let name = entry.file_name().expect("spec file has a name").to_string_lossy().into_owned();
+        corpus.push(SpecFile {
+            path: format!("specs/CLI/{name}"),
+            text: std::fs::read_to_string(&entry)
+                .unwrap_or_else(|e| panic!("read {}: {e}", entry.display())),
+        });
+    }
+
+    assert!(
+        corpus.len() > 1,
+        "specs/CLI/ holds no .md files — the CLI spec layout changed again"
+    );
+    corpus
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -116,23 +200,60 @@ fn long_flags_in(line: &str) -> Vec<String> {
     out
 }
 
-/// The first fenced code block following `heading`.
-fn fenced_block(cli_md: &str, heading: &str) -> Vec<String> {
-    let lines: Vec<&str> = cli_md.lines().collect();
+/// True when `line` is a Markdown ATX heading whose text is `heading`, at any
+/// level. See [`DocumentedCommand::heading`] for why the level is ignored.
+fn is_heading_for(line: &str, heading: &str) -> bool {
+    let trimmed = line.trim_end();
+    let rest = trimmed.trim_start_matches('#');
+    // A real heading has at least one `#` and a space after the run of them.
+    rest.len() < trimmed.len() && rest.strip_prefix(' ').is_some_and(|text| text == heading)
+}
+
+/// The first fenced code block following `heading`, wherever in the corpus that
+/// heading lives.
+///
+/// Exactly one file must own the heading. Zero means the block was deleted or
+/// renamed — the case that silently disarmed this test when `specs/CLI.md` was
+/// split — and more than one means two files describe the same command, so a
+/// reader (and this test) cannot tell which is authoritative. Both are drift,
+/// so both panic.
+fn fenced_block(corpus: &[SpecFile], heading: &str) -> Vec<String> {
+    let owners: Vec<&SpecFile> = corpus
+        .iter()
+        .filter(|f| f.text.lines().any(|l| is_heading_for(l, heading)))
+        .collect();
+
+    let file = match owners.as_slice() {
+        [one] => *one,
+        [] => panic!(
+            "no CLI spec file has the heading {heading:?}. Searched {} files under specs/. \
+             If the section was renamed, update this test's COMMANDS table to match; if it was \
+             deleted, drop the row.",
+            corpus.len()
+        ),
+        many => panic!(
+            "the heading {heading:?} appears in {:?}. One command, one authoritative block — \
+             delete the duplicate or give it a distinct heading.",
+            many.iter().map(|f| f.path.as_str()).collect::<Vec<_>>()
+        ),
+    };
+
+    let lines: Vec<&str> = file.text.lines().collect();
     let start = lines
         .iter()
-        .position(|l| l.trim_end() == heading)
-        .unwrap_or_else(|| panic!("`CLI.md` has no heading {heading:?}"));
+        .position(|l| is_heading_for(l, heading))
+        .expect("heading located above");
     let open = lines[start..]
         .iter()
         .position(|l| l.starts_with("```"))
-        .unwrap_or_else(|| panic!("no fenced block follows {heading:?} in CLI.md"))
+        .unwrap_or_else(|| panic!("no fenced block follows {heading:?} in {}", file.path))
         + start;
-    let close = lines[open + 1..]
-        .iter()
-        .position(|l| l.starts_with("```"))
-        .unwrap_or_else(|| panic!("unterminated fenced block under {heading:?} in CLI.md"))
-        + open
+    let close = lines[open + 1..].iter().position(|l| l.starts_with("```")).unwrap_or_else(|| {
+        panic!(
+            "unterminated fenced block under {heading:?} in {}",
+            file.path
+        )
+    }) + open
         + 1;
     lines[open + 1..close].iter().map(|l| l.to_string()).collect()
 }
@@ -173,18 +294,29 @@ fn withdrawn_flags(block: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The flags `CLI.md` documents once, globally, rather than on each command:
+/// The flags the CLI spec documents once, globally, rather than on each command:
 /// the `- Actual top-level global flags:` sub-list plus the shared REST-client
 /// sentence. Parsed rather than hardcoded, so this test cannot drift from the
 /// document it is guarding.
-fn globally_documented(cli_md: &str) -> BTreeSet<String> {
-    let lines: Vec<&str> = cli_md.lines().collect();
+///
+/// Both markers live in whichever file currently holds the global-behavior
+/// section — `specs/CLI/README.md` since the split — so they are located by
+/// content rather than by path.
+fn globally_documented(corpus: &[SpecFile]) -> BTreeSet<String> {
+    let file = corpus
+        .iter()
+        .find(|f| f.text.lines().any(|l| l.trim() == "- Actual top-level global flags:"))
+        .expect(
+            "no CLI spec file lists `- Actual top-level global flags:` any more — \
+             the global-behavior section moved or was rewritten",
+        );
+    let lines: Vec<&str> = file.text.lines().collect();
     let mut out = BTreeSet::new();
 
     let head = lines
         .iter()
         .position(|l| l.trim() == "- Actual top-level global flags:")
-        .expect("`CLI.md` no longer lists `- Actual top-level global flags:`");
+        .expect("marker located above");
     for line in &lines[head + 1..] {
         if !line.starts_with("  - `--") {
             break;
@@ -195,12 +327,18 @@ fn globally_documented(cli_md: &str) -> BTreeSet<String> {
     let shared = lines
         .iter()
         .find(|l| l.starts_with("- Shared REST client flags"))
-        .expect("`CLI.md` no longer documents the shared REST client flags");
+        .unwrap_or_else(|| {
+            panic!(
+                "{} no longer documents the shared REST client flags",
+                file.path
+            )
+        });
     out.extend(long_flags_in(shared));
 
     assert!(
         out.contains("--repo") && out.contains("--json") && out.contains("--remote-server"),
-        "the global-flag list parsed out of CLI.md looks wrong: {out:?}"
+        "the global-flag list parsed out of {} looks wrong: {out:?}",
+        file.path
     );
     out
 }
@@ -239,26 +377,140 @@ fn accepted_flags(bin: &str, argv: &[&str]) -> BTreeSet<String> {
     flags
 }
 
+/// Commands the CLI specs fully document but the binary does not implement.
+///
+/// Each is a real gap, listed so that it is tracked rather than invisible —
+/// and so that a NEW one fails immediately instead of joining a silent
+/// backlog. None belongs to Fleet-Connect; they are named here with the
+/// surface they were documented for.
+///
+/// Removing a row is how a command graduates: implement it and the test that
+/// reads this list starts requiring it.
+const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
+    // Follower admission control, documented with `ah agent followers`.
+    "ah agent followers accept-connections",
+    // Workspace preparation, documented with the agent workspace surface.
+    "ah agent workspace prepare",
+    // The conversational front end.
+    "ah chat",
+    // Hosted-agent control.
+    "ah cloud-agent",
+    // Session audit log retrieval.
+    "ah session audit",
+    // Running a process inside an existing session.
+    "ah session run",
+];
+
+/// Every command the CLI specs give a heading to must exist.
+///
+/// The flag-parity test above iterates a hand-maintained table, which means it
+/// can only find drift in commands someone remembered to list. It cannot see a
+/// command that is documented in full and simply absent — which is exactly how
+/// `ah session attach` came to have a complete spec entry, a resolution
+/// module, and no subcommand at all. This one derives its subjects from the
+/// specs themselves, so nothing has to be remembered.
+#[test]
+fn every_command_the_specs_document_is_a_command_the_binary_accepts() {
+    let root = repo_root();
+    let corpus = load_spec_corpus(&root);
+    let bin = ah_binary();
+
+    let mut headings: Vec<String> = Vec::new();
+    for file in &corpus {
+        for line in file.text.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("## ")
+                .or_else(|| trimmed.strip_prefix("### ").or_else(|| trimmed.strip_prefix("#### ")))
+            else {
+                continue;
+            };
+            let rest = rest.trim();
+            // Only plain `ah <word> [<word>...]` headings. A heading carrying
+            // prose, a slash, or parentheses is describing a topic rather than
+            // naming one command, and guessing at its argv would invent
+            // subjects the specs never claimed.
+            if !rest.starts_with("ah ") {
+                continue;
+            }
+            // Every word must be a subcommand word: lowercase, digits and
+            // inner dashes. A word starting with `-` is a FLAG the heading is
+            // about (`ah task --schedule`), not a command to look up.
+            let words_are_subcommands = rest.split_whitespace().all(|word| {
+                word.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    && word
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            });
+            if !words_are_subcommands {
+                continue;
+            }
+            if !headings.contains(&rest.to_string()) {
+                headings.push(rest.to_string());
+            }
+        }
+    }
+
+    assert!(
+        headings.len() > 50,
+        "parsed only {} command headings out of the CLI specs — the heading \
+         shape changed and this test stopped looking at anything",
+        headings.len()
+    );
+
+    let mut absent: Vec<String> = Vec::new();
+    let mut unexpectedly_present: Vec<String> = Vec::new();
+
+    for heading in &headings {
+        let argv: Vec<&str> = heading.split_whitespace().skip(1).collect();
+        let accepted = std::process::Command::new(&bin)
+            .args(&argv)
+            .arg("--help")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        let known_gap = DOCUMENTED_BUT_UNIMPLEMENTED.contains(&heading.as_str());
+
+        match (accepted, known_gap) {
+            (false, false) => absent.push(heading.clone()),
+            // A known gap that now works: the list is stale, and leaving it
+            // would keep excusing a command that no longer needs excusing.
+            (true, true) => unexpectedly_present.push(heading.clone()),
+            _ => {}
+        }
+    }
+
+    assert!(
+        absent.is_empty(),
+        "the CLI specs document these commands but `ah` does not accept them: {absent:?}. \
+         Implement them, or add them to DOCUMENTED_BUT_UNIMPLEMENTED with a note saying why."
+    );
+    assert!(
+        unexpectedly_present.is_empty(),
+        "these are listed as unimplemented but `ah` accepts them now: {unexpectedly_present:?}. \
+         Remove them from DOCUMENTED_BUT_UNIMPLEMENTED."
+    );
+}
+
 #[test]
 fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented() {
     let root = repo_root();
-    let cli_md = std::fs::read_to_string(root.join("specs/Public/CLI.md"))
-        .expect("read specs/Public/CLI.md");
+    let corpus = load_spec_corpus(&root);
     let bin = ah_binary();
-    let globals = globally_documented(&cli_md);
+    let globals = globally_documented(&corpus);
 
     let mut failures: Vec<String> = Vec::new();
 
     for command in COMMANDS {
         let name = command.argv.join(" ");
-        let block = fenced_block(&cli_md, command.heading);
+        let block = fenced_block(&corpus, command.heading);
         let declared = declared_options(&block);
         let withdrawn = withdrawn_flags(&block);
         let accepted = accepted_flags(&bin, command.argv);
 
         assert!(
             !declared.is_empty(),
-            "parsed no OPTIONS entries out of CLI.md's `ah {name}` block — the parser or the doc's shape changed"
+            "parsed no OPTIONS entries out of the `ah {name}` block — the parser or the doc's shape changed"
         );
         assert!(
             !accepted.is_empty(),
@@ -270,7 +522,7 @@ fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
             declared.iter().filter(|f| !accepted.contains(*f)).collect();
         if !promised_but_absent.is_empty() {
             failures.push(format!(
-                "`ah {name}`: CLI.md documents {promised_but_absent:?} but the binary rejects them. \
+                "`ah {name}`: the CLI spec documents {promised_but_absent:?} but the binary rejects them. \
                  Implement the flag, or move it under a `NOT IMPLEMENTED:` note that says so."
             ));
         }
@@ -284,7 +536,7 @@ fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
             .collect();
         if !present_but_undocumented.is_empty() {
             failures.push(format!(
-                "`ah {name}`: the binary accepts {present_but_undocumented:?} and CLI.md's block \
+                "`ah {name}`: the binary accepts {present_but_undocumented:?} and the spec's block \
                  never declares them. Document them, or take them off the command."
             ));
         }
@@ -301,7 +553,7 @@ fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
             let stderr = String::from_utf8_lossy(&out.stderr);
             if out.status.success() || !stderr.contains(&format!("unexpected argument '{flag}'")) {
                 failures.push(format!(
-                    "`ah {name}`: CLI.md records {flag} as NOT IMPLEMENTED, but the binary did not \
+                    "`ah {name}`: the CLI spec records {flag} as NOT IMPLEMENTED, but the binary did not \
                      refuse it as an unexpected argument. Either it shipped (delete the note) or \
                      the note is describing the wrong flag. stderr was:\n{stderr}"
                 ));
@@ -311,7 +563,78 @@ fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
 
     assert!(
         failures.is_empty(),
-        "CLI.md and the binary disagree about which flags exist:\n\n{}",
+        "the CLI spec and the binary disagree about which flags exist:\n\n{}",
         failures.join("\n\n")
     );
+}
+
+/// SC2 moved the server lifecycle verbs onto `ah server`; Fleet Connect M4
+/// added `autostart` and `remote-tasks` to the older `ah daemon` group after
+/// that rename, so the shipped surface and the documented one disagreed.
+///
+/// Both spellings now resolve, exactly as `ah daemon status` and `ah server
+/// status` both do during the SC2 transition. This pins that pairing so the
+/// legacy spelling cannot rot silently while the spec describes the new one:
+/// they must accept the same flags and the same verbs.
+#[test]
+fn both_spellings_of_the_resident_mode_switches_resolve() {
+    let bin = ah_binary();
+
+    // Flags `ah` declares globally. They are compared separately from the
+    // command's own flags because the two groups legitimately inherit a
+    // different set: `ah server` flattens `AccessPointArgs`, which declares its
+    // own `--fs-snapshots`, and a locally-declared arg stops clap propagating
+    // the identically-named global into that subtree. So every `ah server *`
+    // subcommand lacks `--fs-snapshots` while every `ah daemon *` one has it —
+    // a property of the parent group that predates these two switches and says
+    // nothing about whether they have drifted from each other.
+    let top_level = accepted_flags(&bin, &[]);
+
+    for mode in ["autostart", "remote-tasks"] {
+        let server = accepted_flags(&bin, &["server", mode]);
+        let daemon = accepted_flags(&bin, &["daemon", mode]);
+
+        // The command's OWN surface: what it declares, not what it inherits.
+        let server_own: BTreeSet<&String> = server.difference(&top_level).collect();
+        let daemon_own: BTreeSet<&String> = daemon.difference(&top_level).collect();
+        assert_eq!(
+            server_own, daemon_own,
+            "`ah server {mode}` and `ah daemon {mode}` declare different flags; the legacy \
+             spelling has drifted from the documented one"
+        );
+        assert!(
+            server.contains("--json"),
+            "`ah server {mode}` no longer accepts --json, which the spec block documents"
+        );
+
+        // Pin the inherited difference rather than merely tolerating it, so the
+        // day the shadowing is fixed (or spreads to another global) this says
+        // so instead of drifting on quietly.
+        let inherited: BTreeSet<&String> = server.symmetric_difference(&daemon).collect();
+        let fs_snapshots = "--fs-snapshots".to_string();
+        assert_eq!(
+            inherited,
+            BTreeSet::from([&fs_snapshots]),
+            "the inherited-flag gap between `ah server {mode}` and `ah daemon {mode}` changed. \
+             It was exactly --fs-snapshots, shadowed out of the `ah server` subtree by the \
+             `AccessPointArgs` flatten. Update this expectation and say why in the comment above."
+        );
+
+        // The verbs matter as much as the flags: a group that parses but
+        // rejects `enable` would satisfy a flags-only comparison.
+        for verb in ["enable", "disable", "status"] {
+            for group in ["server", "daemon"] {
+                let out = Command::new(&bin)
+                    .args([group, mode, verb, "--help"])
+                    .output()
+                    .unwrap_or_else(|e| panic!("running `ah {group} {mode} {verb} --help`: {e}"));
+                assert!(
+                    out.status.success(),
+                    "`ah {group} {mode} {verb} --help` exited {:?}; stderr:\n{}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
 }

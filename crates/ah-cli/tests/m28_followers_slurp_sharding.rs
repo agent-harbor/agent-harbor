@@ -13,7 +13,7 @@
 //! - `integration_ah_agent_followers_sharding` exercises the round-robin
 //!   scheduler the `run --command ... --command ...` path uses.
 //!
-//! Spec: `specs/Public/Multi-OS-Testing.md`.
+//! Spec: `specs/Multi-OS-Testing.md`.
 
 use ah_cli::agent::followers::{
     FilesetDefinition, HostSlurpResult, SlurpOutput, shard_commands_round_robin,

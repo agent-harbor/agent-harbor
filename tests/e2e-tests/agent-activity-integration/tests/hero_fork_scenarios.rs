@@ -23,7 +23,7 @@
 //! - Cards after fork point have dimmed border and text colors
 //! - Instructions card appears at fork point
 //!
-//! See `specs/Public/Agent-Activity-TUI-Tests.status.org` for full specification.
+//! See `specs/Agent-Activity-TUI-Tests.status.org` for full specification.
 
 use agent_activity_integration::harness::ScreenshotTestHarness;
 use ah_core::SessionEvent;

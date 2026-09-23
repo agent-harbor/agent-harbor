@@ -5,7 +5,7 @@
 #
 # Consumed by `ah vm build` (SC4) to produce `ah-macos-agent-harbor` on
 # top of the AH base image. See
-# `specs/Public/Project-VM-Recipes.md §"Complete example: agent-harbor"`
+# `specs/Project-VM-Recipes.md §"Complete example: agent-harbor"`
 # for the authoritative shape — this file is the live application of
 # that example to the real repo.
 #

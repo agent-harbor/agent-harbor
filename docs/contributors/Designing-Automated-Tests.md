@@ -43,7 +43,7 @@ YAML timeline format used across TUI, WebUI, mock server, ACP harnesses, and LLM
 
 **Location:** `tests/scenarios/`, component-specific dirs
 
-**Spec:** [Scenario-Format.md](../../specs/Public/Scenario-Format.md)
+**Spec:** [Scenario-Format.md](../../specs/Scenario-Format.md)
 
 ```yaml
 timeline:
@@ -335,7 +335,7 @@ Tests mock **only the LLM** via LLM API Proxy. Everything else runs for real: ag
 
 **Location:** `crates/ah-tui/`
 
-**Spec:** [TUI-Testing-Architecture.md](../../specs/Public/TUI-Testing-Architecture.md)
+**Spec:** [TUI-Testing-Architecture.md](../../specs/TUI-Testing-Architecture.md)
 
 ### Architecture
 
@@ -444,7 +444,7 @@ just pjdfs-file tests/chmod/00.t       # Single test file
 
 **Location:** `crates/ah-cli/`
 
-**Spec:** [Testing-Architecture.md](../../specs/Public/Testing-Architecture.md)
+**Spec:** [Testing-Architecture.md](../../specs/Testing-Architecture.md)
 
 ### Hidden Test Flag
 
@@ -535,7 +535,7 @@ Many regressions in this repo are _combinatorial_: a feature works for `--workin
 
 ## Gate-Then-Nudge Testing (agent output enforcement)
 
-The long-horizon spec (`specs/Public/Long-Horizon-Task-Execution.md:984`, `:1113-1116`, `:1914-1920`) prescribes that when an agent ends its turn without producing the expected output (e.g., missing JSON report, missing commit, malformed schema), the orchestrator sends a **follow-up ACP message** into the same live session and gives the agent up to **three more turns** to produce the correct output. After the retry budget is exhausted, the run is marked as an infrastructure failure.
+The long-horizon spec (`specs/Long-Horizon-Task-Execution.md:984`, `:1113-1116`, `:1914-1920`) prescribes that when an agent ends its turn without producing the expected output (e.g., missing JSON report, missing commit, malformed schema), the orchestrator sends a **follow-up ACP message** into the same live session and gives the agent up to **three more turns** to produce the correct output. After the retry budget is exhausted, the run is marked as an infrastructure failure.
 
 **Anatomy of a gate-then-nudge test:**
 
@@ -573,7 +573,7 @@ The long-horizon spec (`specs/Public/Long-Horizon-Task-Execution.md:984`, `:1113
 - "Reviewer succeeds at fixing but forgets to commit" — assert the gate fires and a nudge is sent.
 - "Reviewer hallucinates a fix path that doesn't exist in the diff" — assert the hallucination guard (see Issue G) flips the verdict to fail and a nudge is sent.
 - "Reviewer fails three times in a row" — assert infrastructure-failure status and that the workspace is still cleaned (no leak).
-- "Coordinator merges N reviewer branches; one conflicts with another" — assert the merge step runs, surfaces the conflict, and leaves a usable mergeable state on main per `specs/Public/Long-Horizon-Task-Execution.md:1072`.
+- "Coordinator merges N reviewer branches; one conflicts with another" — assert the merge step runs, surfaces the conflict, and leaves a usable mergeable state on main per `specs/Long-Horizon-Task-Execution.md:1072`.
 
 **Layer 3 — real-agent matrix in `tests/e2e-tests/acp-client-runs-scenario/`.** A parametrized cell `(agent ∈ {claude, codex, …}, sandbox ∈ {default, no-sandbox}, working-copy ∈ {isolated, in-place, worktree}, fs-snapshots ∈ {auto, git, agentharborfs-fuse})` running one canonical review scenario. This catches the cross-agent and cross-platform regressions that the fake-agent tests can't.
 
@@ -590,7 +590,7 @@ The long-horizon spec (`specs/Public/Long-Horizon-Task-Execution.md:984`, `:1113
 - A prepared isolated workspace at `HEAD` has a clean `git status` (no spillover from the parent's uncommitted edits — see Issue E).
 - Two prepared workspaces from the same `HEAD` don't share working-tree state — a write in one is invisible to the other until merged.
 - After cleanup, no worktree directory, no `refs/`, and no temporary branch remain.
-- `effective_workspace_prepare_fs_snapshots` matches the spec's provider-preference table at `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md:123-131` and emits the prescribed diagnostic when CoW is requested but only Git is available.
+- `effective_workspace_prepare_fs_snapshots` matches the spec's provider-preference table at `specs/FS-Snapshots/FS-Snapshots-Overview.md:123-131` and emits the prescribed diagnostic when CoW is requested but only Git is available.
 
 If a harness primitive is missing for one of these, add it here first; downstream review/agent-launch tests should depend on it, not duplicate it.
 

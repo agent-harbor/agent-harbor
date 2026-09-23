@@ -2,7 +2,7 @@
 
 The AH Filesystem Snapshots Daemon is a privileged service that provides filesystem snapshot and mount operations for Agent Harbor. It eliminates the need for users to run `sudo` directly by handling privileged filesystem operations (ZFS snapshots, Btrfs subvolumes, and AgentHarborFS mounts) on behalf of client applications.
 
-The daemon implements the filesystem snapshot provider matrix described in [FS-Snapshots-Overview.md](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md), providing unified abstractions for cross-platform filesystem isolation and time-travel capabilities.
+The daemon implements the filesystem snapshot provider matrix described in [FS-Snapshots-Overview.md](../../specs/FS-Snapshots/FS-Snapshots-Overview.md), providing unified abstractions for cross-platform filesystem isolation and time-travel capabilities.
 
 ## Architecture
 
@@ -160,7 +160,7 @@ The daemon provides comprehensive error reporting:
 
 ## Implementation of FS-Snapshots Specification
 
-This daemon implements the filesystem snapshot provider matrix defined in [FS-Snapshots-Overview.md](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md). It provides concrete implementations for:
+This daemon implements the filesystem snapshot provider matrix defined in [FS-Snapshots-Overview.md](../../specs/FS-Snapshots/FS-Snapshots-Overview.md). It provides concrete implementations for:
 
 - **ZFS Provider**: Native CoW snapshots with automatic mountpoint detection
 - **Btrfs Provider**: Subvolume snapshots with ownership preservation

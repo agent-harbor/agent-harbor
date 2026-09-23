@@ -9,8 +9,8 @@
  * `OpenedFileReadonly` + `FileDiff`) the Task Details route wires up. Nothing
  * here is a test-only reimplementation.
  *
- * See specs/Public/Click-To-Open-File.md and
- * specs/Public/Session-Viewer-UI-Extensions.milestones.org (M6).
+ * See specs/Click-To-Open-File.md and
+ * milestones/Session-Viewer-UI-Extensions.milestones.org (M6).
  */
 
 import { describe, it, expect, afterEach, vi } from 'vitest';

@@ -3,7 +3,7 @@
 
 //! GitHub-Channel M3 integration tests.
 //!
-//! Four verification entries from `specs/Public/GitHub-Channel.milestones.org`:
+//! Four verification entries from `milestones/GitHub-Channel.milestones.org`:
 //!
 //! - `github_secondary_rate_limit_pause_and_resume` — the adapter
 //!   pauses dispatch for a single install on a 403 + X-RateLimit-Remaining:

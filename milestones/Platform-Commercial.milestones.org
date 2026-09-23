@@ -1,0 +1,33 @@
+#+TITLE: Platform Commercial Features Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: This file has moved to platform/specs/Platform-Commercial.milestones.org; see the platform submodule for current next steps and implementation progress.
+  :last_updated: 2026-06-17
+  :current_milestone: M15
+  :status: in_progress
+  :END:
+
+  This file has moved to =platform/specs/Platform-Commercial.milestones.org=.
+
+  See the platform submodule for implementation progress.
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build the commercial SaaS layer: user authentication, team/org management, Stripe billing (per-seat subscriptions + per-hour executor metering), invoice management, and managed executor provisioning — all cleanly separated from the open-source dashboard. The authoritative milestone content lives in the platform submodule.
+  :related_specs: [[file:../specs/Platform-Commercial.md][Platform-Commercial.md]], [[file:Platform-Hosted-Front-Door-and-Identity.md][Platform-Hosted-Front-Door-and-Identity.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]]
+  :END:
+
+  The authoritative milestone tracking for the Platform Commercial Features
+  initiative now lives in the platform submodule at
+  =platform/specs/Platform-Commercial.milestones.org=. This public stub is
+  retained as a redirect so cross-references from other public specs continue
+  to resolve.
+
+* Milestones
+
+  The milestone breakdown (authentication, organizations, team management,
+  Stripe billing, invoice management, and managed executor provisioning) is
+  maintained in =platform/specs/Platform-Commercial.milestones.org=. Refer to
+  the platform submodule for the current set of milestones, their statuses,
+  deliverables, and verification entries.

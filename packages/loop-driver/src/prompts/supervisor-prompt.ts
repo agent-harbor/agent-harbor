@@ -8,8 +8,8 @@
  * the next action for the loop. It can continue development, request more
  * reviews, advance milestones, complete the task, or signal blocking issues.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M16 milestone
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M16 milestone
  */
 
 import type { Milestone, StatusFile, SupervisorDecision } from '../types.js';

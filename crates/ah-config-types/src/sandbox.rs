@@ -4,7 +4,7 @@
 //! Sandbox-related configuration types for Linux local sandboxing.
 //!
 //! This module defines the configuration schema for the sandbox subsystem as specified
-//! in `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` Sections 13 & 26.
+//! in `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Sections 13 & 26.
 //!
 //! # Configuration Keys
 //!
@@ -87,7 +87,7 @@ pub enum SandboxMode {
 /// These limits protect the host from runaway processes within the sandbox.
 /// All limits are applied via the cgroup v2 interface.
 ///
-/// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.
+/// See `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Section 11 for details.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
@@ -165,7 +165,7 @@ impl Default for SandboxLimits {
 /// It integrates with the layered configuration system and supports precedence
 /// from system config through CLI flags.
 ///
-/// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` Sections 13 & 26.
+/// See `specs/Sandboxing/Local-Sandboxing-on-Linux.md` Sections 13 & 26.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
@@ -337,7 +337,7 @@ pub struct SandboxConfig {
     /// `allowed-commands`), a per-session sudo broker is armed for the agent so
     /// privileged `sudo` invocations are policy-checked and (optionally)
     /// surfaced for human approval. See
-    /// `specs/Public/Sandboxing/Sudo-Broker.md`.
+    /// `specs/Sandboxing/Sudo-Broker.md`.
     ///
     /// All fields are optional and default to "sudo disabled", preserving the
     /// current behavior when the section is absent.

@@ -8,8 +8,8 @@
  * about the current milestone, deliverables to complete, and verification criteria.
  * The prompt is structured for LLM API cache optimization with static content first.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M16 milestone
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M16 milestone
  */
 
 import type { Milestone, StatusFile } from '../types.js';

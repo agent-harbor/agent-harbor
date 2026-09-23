@@ -30,7 +30,7 @@
 //! added without regressing the arg surface or the alias invariant.
 //!
 //! @tag ah-cli ssh-remote-sessions m6 winrm
-//! @spec specs/Public/SSH-Remote-Sessions.md §1.2, §6
+//! @spec specs/SSH-Remote-Sessions.md §1.2, §6
 
 use std::path::PathBuf;
 
@@ -71,7 +71,7 @@ fn winrm_args(target: &str, key: Option<&str>) -> WinrmArgs {
 /// `RemoteTransport::Winrm`, the in-place default, and the parsed host/auth.
 ///
 /// @tag ah-cli ssh-remote-sessions m6 winrm
-/// @spec specs/Public/SSH-Remote-Sessions.md §1.2
+/// @spec specs/SSH-Remote-Sessions.md §1.2
 #[test]
 fn ah_winrm_selects_winrm_transport() {
     let args = winrm_args("admin@winhost:5985", Some("/keys/k"));
@@ -115,7 +115,7 @@ fn ah_winrm_selects_winrm_transport() {
 /// invariant the future M6 WinRM executor must preserve.
 ///
 /// @tag ah-cli ssh-remote-sessions m6 winrm
-/// @spec specs/Public/SSH-Remote-Sessions.md §1.2, §1.3
+/// @spec specs/SSH-Remote-Sessions.md §1.2, §1.3
 #[test]
 fn ssh_and_winrm_differ_only_in_transport() {
     let target = "admin@host:22";
@@ -165,7 +165,7 @@ fn ssh_and_winrm_differ_only_in_transport() {
 /// pins the exact guard `open_remote_session_and_env` applies.
 ///
 /// @tag ah-cli ssh-remote-sessions m6 winrm
-/// @spec specs/Public/SSH-Remote-Sessions.md §6
+/// @spec specs/SSH-Remote-Sessions.md §6
 #[test]
 fn ah_winrm_open_reports_not_yet_implemented() {
     let err = winrm_not_yet_implemented_error();
@@ -182,7 +182,7 @@ fn ah_winrm_open_reports_not_yet_implemented() {
 /// against the WinRM wrapper accidentally diverging the auth handling.
 ///
 /// @tag ah-cli ssh-remote-sessions m6 winrm
-/// @spec specs/Public/SSH-Remote-Sessions.md §1.2
+/// @spec specs/SSH-Remote-Sessions.md §1.2
 #[test]
 fn ah_winrm_password_auth_from_env() {
     let mut args = winrm_args("admin@winhost:5985", None);

@@ -31,7 +31,7 @@
 //!   `dispatch_delegated_inbound` method now wires through end-to-end.
 //!
 //! See the milestone status entry under §S.4 in
-//! `specs/Public/Scheduled-Tasks.milestones.org` for the wiring
+//! `milestones/Scheduled-Tasks.milestones.org` for the wiring
 //! receipt.
 
 use ah_domain_types::scheduled_task::{ScheduledTask, ScheduledTaskRun, ScheduledTaskSpec};

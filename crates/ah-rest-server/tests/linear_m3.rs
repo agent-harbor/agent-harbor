@@ -4,7 +4,7 @@
 //! Linear-Channel M3 integration tests.
 //!
 //! Three verification entries from
-//! `specs/Public/Linear-Channel.milestones.org`:
+//! `milestones/Linear-Channel.milestones.org`:
 //!
 //! - `linear_complexity_budget_throttle` — inject the per-install
 //!   complexity-budget tracker at 95 % via the test seam; POST a

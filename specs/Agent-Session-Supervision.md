@@ -1,0 +1,1384 @@
+---
+title: Agent Session Supervision
+status: Draft
+last_updated: 2026-08-25
+---
+
+<!-- cspell:words Apalache bootid Byzantine cgroupfs pidfd reapproval rediscoverable STONITH systemd TLAPS -->
+
+# Agent Session Supervision
+
+## Summary
+
+Starting a third-party agent through Agent Harbor (AH) creates a **durable
+session obligation**. AH must keep that session capable of making progress
+until the session produces durable completion evidence or an authorized actor
+chooses a terminal outcome. The operating-system process is only one temporary
+execution of the session. Its disappearance after an out-of-memory (OOM) kill,
+agent crash, daemon crash, planned maintenance, host reboot, network partition,
+or executor loss does not complete the session and does not release the
+obligation.
+
+The AH daemon is the session's supervisor. It starts automatically with the
+installed AH environment, reconciles open obligations at startup and
+periodically, adopts executions that survived a daemon restart, and otherwise
+fences and resumes the same durable session. Resumption is capability-driven:
+some agents need a cause-specific continuation instruction, some resume an
+unfinished turn from their native history without input, and remote jobs may
+only need AH to reconnect.
+
+This specification defines the desired behavior. The implementation and
+verification sequence lives in
+[Agent-Session-Supervision.milestones.org](Agent-Session-Supervision.milestones.org).
+
+## Relationship to resource and session lifetime
+
+[Task & Branch Resource Management](Task-Resource-Management.md) establishes
+that creating a branch or substrate resource creates a durable cleanup
+obligation. Session supervision is the complementary **continuity obligation**:
+
+- a branch remains present until authorized cleanup; and
+- an open, progressing session remains managed until confirmed terminal.
+
+The two obligations share persist-before-create, reconcile-after-crash,
+confirm-before-terminal, and fence-before-replace rules. Closing a session may
+release session-scoped processes, sandboxes, mounts, and runtime references,
+but it does not delete the durable branch unless a separate branch policy
+authorizes that cleanup.
+
+[Session Lifecycle](Session-Lifecycle.md) owns the durable `Session` identity
+and message-delivery abstraction. [RunningAgent](RunningAgent.md) is an
+ephemeral handle to one live process or remote transport. This specification
+owns the desired progress state, supervision lease, recovery decision, and
+proof that permits the durable session obligation to close.
+
+## Goals
+
+- Make process, daemon, and host failure recoverable without silently
+  converting active work into `stopped`, `failed`, or completed work.
+- Preserve the same AH session identity, history, branch, agent-native or
+  remote continuation identity, and launch policy across executions.
+- Prevent split-brain execution and duplicate remote jobs, prompts, tool calls,
+  or authoritative outputs during recovery.
+- Select recovery mechanics and continuation input from proven capabilities of
+  the exact agent, integration, and version being run.
+- Make inability to recover durable, visible, retryable, and operable rather
+  than manufacturing a terminal outcome.
+- Verify the end-to-end promise with real AH components and real third-party
+  agent binaries while mocking only the LLM API.
+
+## Non-goals
+
+- Supervising a vendor process that was started outside an AH launch surface
+  and was never enrolled as an AH session.
+- Promising that every vendor, version, or remote provider is resumable. AH
+  fails closed or obtains an explicit best-effort choice when it cannot prove a
+  recovery strategy before launch.
+- Hiding provider outages, revoked credentials, corrupted native state, or
+  irrecoverable branch data. These block recovery and require escalation; they
+  do not make the obligation disappear.
+- Providing global exactly-once execution across APIs that expose neither
+  idempotency nor request-status lookup. AH provides exclusive ownership,
+  stable instruction identities, reconciliation, and honest ambiguity states.
+- Keeping an OS process running while a session is intentionally awaiting
+  input, suspended, or backed by an already-running remote job.
+
+## 1. Durable obligation contract
+
+The following requirements are normative.
+
+### SS-1: Persist before launch
+
+Before AH starts a process, submits a remote job, or makes another externally
+visible allocation for a supervised session, it commits a `SessionObligation`
+and a redacted `LaunchCapsule`. A crash after that commit leaves recoverable
+intent. AH must never create an untracked execution and attempt to record it
+afterward.
+
+The obligation covers sessions started by AH task, ask, direct agent, TUI,
+REST, ACP, GUI-automation, and cloud-job surfaces. Every surface must use the
+same library-owned admission and start transaction. A process launched directly
+through a vendor CLI, without AH enrollment, is outside this contract.
+
+### SS-2: Remain open until proven terminal
+
+An obligation remains open while its desired state is `progressing`,
+`awaiting_input`, or `suspended`. It closes only after AH durably commits one of
+these facts:
+
+1. **Completion proof** — the integration's capability-specific protocol
+   proves that the session reached an explicit terminal result.
+2. **Authorized cancellation** — the owner, an authorized manager, or policy
+   cancels the session and AH confirms that no execution remains able to
+   produce authoritative output.
+3. **Authorized abandonment or deletion** — an actor with the required
+   permission explicitly accepts loss of continuity and AH applies the same
+   fencing and confirmation rule.
+
+A process exit, closed PTY, lost recorder connection, stale heartbeat,
+non-zero exit code, retry limit, missing credential, daemon shutdown, or host
+reboot is not completion proof by itself.
+
+### SS-3: Blocked recovery is non-terminal
+
+If AH cannot resume safely, it records `recovery_blocked`, preserves the
+obligation and durable resources, explains the blocking condition, alerts the
+owner, and retries when policy or evidence permits. Backoff may reduce retry
+frequency, but exhaustion of an automatic retry budget does not close the
+obligation.
+
+### SS-4: Preserve identity and continuity
+
+A recovered execution belongs to the same AH session and continues the same
+history. It must reuse a proven native, protocol, thread, conversation, or
+remote-job identity. If an integration can only create a fork, AH labels the
+result as a fork and does not claim that the original obligation was resumed.
+
+This native-identity preservation rule applies to automatic recovery with an
+unchanged execution profile. An authorized agent/model transition under §7
+may deliberately create a new agent-native identity from a durable AHR
+continuation checkpoint while preserving the AH session identity. It is
+recorded as an execution-profile transition, never misreported as native
+resume. The same rule applies whether a developer or the running agent
+initiated the request.
+
+### SS-5: The supervisor and its prerequisites are recoverable
+
+The supervising daemon may crash or be replaced at every transition. All state
+needed to salvage, fence, prepare the branch environment, resume, and adopt a
+session is durable or rediscoverable; no correctness decision depends on daemon
+memory or a shutdown hook.
+
+Before any new or recovered agent execution launches, AH satisfies the branch's
+approved `branch.ensure-privileged-session-prerequisites` contract from
+[Privileged Session Prerequisites](Privileged-Session-Prerequisites.md). A
+missing approval, unavailable privileged bootstrap, failed privilege drop, or
+unready prerequisite blocks recovery without closing the session obligation.
+
+## 2. State model
+
+Desired progress and observed execution are independent dimensions.
+
+| Dimension | State            | Meaning                                                                          |
+| --------- | ---------------- | -------------------------------------------------------------------------------- |
+| Desired   | `progressing`    | AH must ensure exactly one authoritative execution is active or being recovered. |
+| Desired   | `awaiting_input` | The session is deliberately dormant until durable input arrives.                 |
+| Desired   | `suspended`      | An authorized actor or policy has parked the session without closing it.         |
+| Desired   | `terminal`       | A completion proof or authorized terminal action has been committed.             |
+| Observed  | `absent`         | No valid execution is currently observed.                                        |
+| Observed  | `salvaging`      | AH is allowing a prior execution to reconnect or be rediscovered.                |
+| Observed  | `live`           | A validated execution under the current epoch is attached.                       |
+| Observed  | `fencing`        | AH is invalidating and stopping a prior or ambiguous execution.                  |
+| Observed  | `recovering`     | A claimed recovery attempt is restoring or resuming the session.                 |
+| Observed  | `blocked`        | Recovery cannot proceed safely until a recorded condition changes.               |
+
+`Dormant` in the Session abstraction is a projection of no current live
+process; it is not a terminal result. For example, both `awaiting_input +
+absent` and `progressing + absent` are dormant at the process layer, but only
+the second requires automatic recovery.
+
+The supervisor is level-triggered. It repeatedly drives observed state toward
+desired state; it does not rely on receiving the one event that originally
+announced a failure.
+
+## 3. Durable supervision record
+
+Each `SessionObligation` stores enough information for a different daemon on a
+different boot or executor to recover it without relying on lost memory:
+
+- AH session, task, branch, tenant, owner, and launch-surface identities;
+- desired state, observed state, terminal outcome, and completion proof;
+- agent software, integration kind, exact version or version constraint, and
+  selected recovery-capability revision;
+- native session, ACP session, remote thread, conversation, or job identity;
+- redacted launch capsule: executable/runtime identity, working directory,
+  arguments and policy settings, environment allowlist, sandbox and approval
+  policy, model selection, workspace provider, and activation payload identity;
+- process or remote-execution identity, process-tree containment identity,
+  executor identity, host boot identity, start time, and latest heartbeat;
+- monotonic session execution epoch, current supervision claim, lease deadline,
+  and owner identity;
+- recovery cause, attempt number, backoff state, stable recovery-instruction
+  identity, request disposition, and captured provider response identity;
+- the resolved privileged-session-prerequisite digest and ready-proof
+  generation on which the execution launch depends; and
+- timestamps and immutable event links sufficient to audit every transition.
+
+Secrets are stored only as references to the existing secret system. Logs,
+events, API projections, and recovery messages never expose secret values.
+
+The runtime or installed-version payload named by an open obligation is a live
+resource reference. Activation cleanup cannot remove it until the obligation is
+terminal or a compatible migration has atomically replaced the reference.
+
+All transition, claim, epoch, attempt, and terminal writes use database
+compare-and-swap or equivalent transaction isolation. A stale supervisor cannot
+overwrite a newer claim or a terminal proof.
+
+## 4. Reconciliation and exclusive recovery
+
+The daemon runs the supervisor before accepting new work at startup, then
+periodically and on relevant events. For every open obligation it performs this
+sequence:
+
+1. **Read desired state and durable evidence.** Terminal, awaiting-input, and
+   suspended sessions do not receive an automatic continuation prompt.
+2. **Inventory the execution substrate.** Check the process tree, sandbox,
+   executor, provider, native session, or remote job by durable identity.
+3. **Salvage before replace.** During the bounded salvage window, permit a
+   surviving current-epoch execution to reconnect. Validate process start time,
+   boot identity, executable, containment, session identity, and epoch before
+   adoption.
+4. **Classify evidence.** Choose a typed recovery cause; do not infer OOM or
+   planned maintenance from a generic disconnect.
+5. **Claim recovery.** Acquire the session supervision lease and atomically
+   advance the execution epoch. Only the current claim and epoch may launch,
+   attach, publish results, snapshot, or inject recovery input.
+6. **Fence and stop the old execution.** Reject its AH-mediated outputs, stop
+   its whole local process tree or remote/VM execution through the substrate,
+   and confirm it gone. An unreachable execution is not assumed dead.
+7. **Ensure host prerequisites.** Reconcile the branch's approved, idempotent
+   host-target `ensure-privileged-session-prerequisites` entries before asking a
+   branch provider to attach or restore resources.
+8. **Restore a safe state.** Resume from the last fenced branch snapshot and
+   durable session history. Writes from a stale execution after the fence are
+   discarded rather than merged.
+9. **Ensure execution-environment prerequisites.** After the VM/devcontainer
+   and branch are available, prove its approved in-environment entries ready.
+10. **Select a proven strategy.** Probe the exact agent/integration version and
+    execute the recorded compatible recovery capability. A mismatch moves the
+    obligation to `recovery_blocked`; it never falls back to a blind fresh start.
+11. **Attach or launch idempotently.** Reconcile an ambiguous prior request by
+    stable request/session identity before issuing another request.
+12. **Verify and adopt.** Confirm the recovered actor represents the expected
+    session identity and current epoch, persist the new execution identity, and
+    only then report the session as live.
+
+A surviving current-epoch runner may be adopted without launching a process or
+rerunning a prerequisite command. Its readiness is reconciled independently;
+any later replacement remains gated on a current ready proof.
+
+No replacement may run while a previous execution can still mutate shared
+state or produce authoritative output. This is the same epoch fencing plus
+STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart).
+
+## 5. Recovery classification and continuation input
+
+The supervisor selects one action from durable and substrate evidence.
+
+| Evidence                                                           | Required action                                                                                        | Recovery input                                            |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| Completion proof or authorized terminal action                     | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
+| Awaiting input or suspended                                        | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
+| Same current-epoch execution reconnects during salvage             | Validate and adopt it.                                                                                 | None                                                      |
+| Planned daemon upgrade with a surviving execution                  | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
+| Provider proves the same remote job or thread is active            | Reconnect or poll that identity.                                                                       | None                                                      |
+| Host boot identity changed and a local execution could not survive | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
+| Kernel, cgroup, Job Object, or provider evidence proves OOM        | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
+| Crash signal, panic evidence, or explicit abnormal process result  | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
+| Process vanished without stronger evidence                         | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
+| Planned maintenance checkpoint stopped the execution               | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
+| Liveness or request outcome is ambiguous                           | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+
+OOM-specific wording is forbidden without authoritative OOM evidence. A host
+boot change is durable evidence of restart, not of OOM. Planned-maintenance
+classification requires a committed maintenance intent or checkpoint event.
+
+Recovery messages are system-authored instructions, not anonymous user input.
+They carry a stable instruction identity, cause, recovery generation, and
+participant attribution. Prompt-based agents receive at most one AH recovery
+instruction per generation. If delivery acknowledgement is lost, AH first
+queries or reconstructs request history; it does not blindly send the message
+again.
+
+The default semantic templates are:
+
+- **System restart:** explain that the system restarted, ask the agent to
+  inspect its durable context and continue incomplete work, and forbid repeating
+  work whose completion is already recorded.
+- **Confirmed OOM:** identify the confirmed OOM termination, ask the agent to
+  continue from durable context, and encourage a lower-memory approach where
+  appropriate.
+- **Agent crash:** identify the prior execution crash and ask the agent to
+  inspect durable state and continue.
+- **Unexpected termination:** state only that the previous execution ended
+  unexpectedly; do not invent a cause.
+- **Planned maintenance:** identify the maintenance interruption and ask the
+  agent to continue from the recorded checkpoint.
+
+Exact phrasing may be agent-specific, but these facts and trust attribution are
+stable product semantics.
+
+## 6. Versioned recovery capability contract
+
+Resume support is a property of the exact agent integration and version, not a
+timeless Boolean on an agent enum. A versioned `RecoveryCapability` defines:
+
+- durable identity kind and discovery method;
+- native-state export/import or provider-query method;
+- resume, attach, and request-status operations;
+- `WakeBehavior`: `AttachOnly`, `NativeAutoContinue`,
+  `ResumeAwaitingInput`, or `ResumeWithPrompt`;
+- argument construction and required model, working-directory, sandbox,
+  approval, credential, and environment preservation;
+- completion and active-execution proof;
+- idempotency/request-history support and known ambiguous boundaries;
+- supported platforms and minimum/maximum tested versions; and
+- a probe that must succeed before AH promises supervision.
+
+AH stores the selected capability revision in the obligation. Recovery uses
+that revision unless a compatible migration is explicitly proven. If no
+capability matches, AH either refuses the supervised launch or presents an
+explicit best-effort mode whose weaker behavior is visible before consent.
+
+### Baseline agent families
+
+The registry must classify every `AgentSoftware` launchable by AH, including
+aliases, GUI integrations, ACP wrappers, and cloud variants. The following
+catalog is the baseline established by current vendor interfaces; every entry
+still requires a real version probe and integration proof before being marked
+supported.
+
+| Family                                  | Durable identity and recovery shape                                                                           | Required supervisor behavior                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Claude Code                             | Local session identifier; native resume accepts an optional prompt.                                           | Native local resume; choose auto-continuation or one prompt from capability evidence.                |
+| Codex                                   | Local thread identifier; headless CLI or app-server thread resume.                                            | Preserve model, sandbox, approval, working directory, and thread identity.                           |
+| Goose                                   | Local session identifier and native headless resume.                                                          | Preserve its database/schema and provider configuration.                                             |
+| OpenCode                                | Local session identifier and native run/resume.                                                               | Probe CLI and storage schema before admission and recovery.                                          |
+| Gemini CLI                              | Project-scoped session identifier and native resume.                                                          | Preserve project registry and checkpoint history.                                                    |
+| Qwen Code                               | Project-scoped session identifier and native resume.                                                          | Preserve chat history and project mapping.                                                           |
+| Grok Build                              | Session identifier and native resume.                                                                         | Resume by immutable identifier, never an ambiguous title.                                            |
+| AntiGravity CLI                         | Backend conversation identifier plus local state.                                                             | Treat as hybrid local/remote; prove reconstructed-history continuation with a real binary.           |
+| GitHub Copilot CLI                      | Local or synchronized session identifier and native continuation.                                             | Capture the identifier and prove prompt delivery through the actual supported interface.             |
+| Cursor Agent CLI                        | Chat identifier and native/server-backed resume.                                                              | Discover the credentialed session and prove interrupted continuation.                                |
+| Amp                                     | Server-authoritative thread identifier.                                                                       | Query the thread first; attach to active work or continue the same thread without blind duplication. |
+| ACP adapter                             | Negotiated protocol session identity and resume/load capability, or the wrapped agent's proven native recipe. | Negotiate capability; never infer support from a display name.                                       |
+| Cursor and AntiGravity GUI              | Provider conversation identity, sometimes importable into a CLI.                                              | Use provider-specific attach/import; label a cloned conversation as a fork.                          |
+| Cloud Codex, Copilot, Cursor, and Jules | Remote job/session identifier and provider state.                                                             | Reconnect while active; retry only through a proven idempotent provider operation.                   |
+
+Unknown software, unrecognized aliases, and capability-probe failures fail
+closed for supervised launch. Canonicalization must ensure `Opencode` versus
+`OpenCode`, `CursorCli` versus Cursor Agent CLI, and AntiGravity spelling
+variants do not select different safety policies accidentally.
+
+## 7. Session transitions, migrations, and forks
+
+An authorized developer or the running agent may request a change to the agent
+software/model backing an existing session, or fork any point in a session
+into a new session backed by a selected agent software/model. Either operation
+may target the session's current executor, a specific different executor, or
+policy-based placement on another compatible executor.
+
+The initiator changes authorization, attribution, and whether policy may park
+the request for approval; it does not change any AHR, fencing, assignment,
+continuity, or cleanup obligation. Once admitted, every request uses the same
+durable `SessionContinuationOperation` coordinator. No caller may implement an
+ad hoc stop followed by an unrelated launch. The REST contract is specified in
+[REST Service API](REST-Service/API.md#session-continuation-transitions-and-forks).
+
+### 7.1 Existing surfaces and the common coordinator
+
+This feature extends these existing code and product seams rather than
+replacing them:
+
+| Existing surface                                                                                        | Existing responsibility                                                 | Supervision integration                                                                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RunningAgent::set_model` and `POST /api/v1/sessions/{id}/model`                                        | Change model within a live agent when its backend supports `set_model`. | Persist and authorize the request, dispatch it, wait for acknowledgement, then update the current execution profile. Offer a restart-backed profile transition only when requested and supported. |
+| `SessionForker`, `AgentSessionWriter`, `ah session-file convert`, and AHR export                        | Convert recorded history into a target-native resumable session.        | Reuse the production writer registry as the `AhrImportCapability` implementation; add coverage/fidelity metadata rather than a second converter.                                                  |
+| `POST .../branch`, `POST .../session-branch`, `ah session branch`, and `ah session branch-from-session` | Create same-agent child sessions from durable snapshots or moments.     | Extend their request contracts with optional target profile and executor selection and execute them through the durable coordinator. Do not add a competing `/forks` resource.                    |
+| `ah agent command switch-os` and `SwitchOsOrchestrator`                                                 | Agent-initiated, same-profile leadership movement to another executor.  | Preserve the CLI contract and refactor its flush, materialization, provisioning, and handoff steps behind the common coordinator.                                                                 |
+
+The agent-invoked `ah agent command` namespace is the trusted in-session front
+end for agent-originated control requests. `switch-os` remains its
+same-profile executor-migration specialization. Agent-originated
+software/model transitions and forks add thin commands in that namespace that
+submit the same request types used by the REST handlers; they do not perform
+conversion, allocation, or process exit in the CLI.
+
+The current codebase contains parts of these paths at different completion
+levels. In particular, the REST model handler records an envelope but does not
+yet dispatch to a live registry, and current branch requests inherit the
+parent's agent and executor. The milestones for this specification close those
+gaps without representing them as already implemented.
+
+### 7.2 Initiator, authorization, and attribution
+
+Every operation stores an authenticated `Initiator` with kind `developer`,
+`agent`, `manager`, or `policy`, its stable principal/session identity, granted
+scope, request channel, and causation event. The operation and resulting AHR
+provenance record this attribution without copying secrets or bearer tokens.
+
+A developer request is authorized through the normal session-control and
+placement grants. An agent request is authenticated by a session-scoped,
+epoch-bound capability supplied to the current execution; possession of
+`AH_SESSION_ID` alone is not authority. The capability can request only for its
+own current session and cannot expand sandbox, credentials, privilege, spend,
+network, tools, executor trust domain, or data access. Policy may admit an
+in-bounds request automatically or park it as `approval_required`; the owner
+can approve, modify, or reject it. After admission, developer- and
+agent-originated operations have identical obligation transitions.
+
+The initiating agent records and flushes the request event before a
+current-head cut. It may exit only after the server durably accepts the
+operation and explicitly releases the source execution, as already required by
+the `switch-os` confirmation boundary. Repeating a command after a lost reply
+uses its stable operation/idempotency key and returns the original operation.
+
+### 7.3 Target execution profile and capability
+
+A `TargetExecutionProfile` contains:
+
+- canonical agent software, exact version or admissible version constraint,
+  integration/backend, and selected `RecoveryCapability` revision;
+- exact model and provider/account references, with no silent model fallback;
+- sandbox, approval, tool, network, filesystem, secret, and resource policy;
+- target executor selector: `current`, `specific`, or `schedule`, resolved to a
+  durable executor id before the mutation commits; and
+- an AHR import mode and context policy.
+
+Every agent/version advertised as a continuation target has a tested
+`AhrImportCapability`. Its implementation reuses the production
+`AgentSessionWriter`/session-file conversion registry and converts the
+canonical AHR prefix into one of these target forms:
+
+| Import mode          | Meaning                                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------------- |
+| `native`             | AH constructs or imports a target-native session containing the covered AHR history.        |
+| `structured_context` | The target protocol accepts structured prior turns/tool results directly.                   |
+| `replay`             | AH renders an explicitly best-effort AHR-derived context for a fresh target-native session. |
+
+The capability publishes exact covered AHR sequence, unsupported event types,
+tool-name/capability mappings, target context limits, compaction behavior, and
+whether the result is lossless. `native` is not assumed lossless merely because
+it produces a native file. The default context policy requires full supported
+history with no lossy compaction. An authorized developer must explicitly
+approve any `structured_context` or `replay` result that omits, summarizes, or
+changes the semantics of recorded context. Unsupported targets fail preflight
+before the source execution is quiesced or a fork obligation is allocated.
+
+### 7.4 AHR continuation checkpoint
+
+The handoff source is an immutable, content-addressed
+`AhrContinuationCheckpoint`, not an ambient third-party session file. It binds:
+
+- source AH session id and AHR recording identity;
+- inclusive acknowledged AHR event-sequence high-water mark;
+- matching session moment and fenced filesystem snapshot/content id;
+- source execution profile, native identity, executor, epoch, and launch
+  capsule revision;
+- context coverage/import manifest and integrity digest; and
+- the authorized operation/idempotency identity and initiator that requested
+  it.
+
+For a current-head operation, AH first quiesces acceptance of new agent effects,
+drains the recorder/uploader until the durable AHR sink acknowledges the cut,
+captures the filesystem at the same fence, and commits the checkpoint before
+stopping or replacing the source. It checkpoints an append-only prefix; it does
+not falsely finalize the logical session's ongoing AHR recording. A historical
+fork reuses or creates the equivalent checkpoint at the selected moment.
+
+The target is reconstructed from the checkpoint's canonical AHR content. A
+source-native file may corroborate or accelerate conversion, but it is not the
+authority and cannot introduce events absent from the checkpoint. The target
+session/execution appends provenance identifying the checkpoint and importer.
+
+### 7.5 In-place agent/model transition
+
+`profile_transition` preserves the AH session id, task membership, branch
+identity, durable inbox, AHR timeline, and open session obligation. Changing
+agent software or restarting into a materially different model/provider creates
+a new execution-profile generation and usually a new target-native session
+identity.
+
+A model-only request first uses the existing `RunningAgent::set_model` path when
+the current integration advertises and acknowledges an in-process switch. That
+operation does not replace the execution or create executor cleanup work; it
+durably updates the current profile after the agent acknowledges the change.
+When live switching is unsupported, rejected, or the requested policy requires
+new credentials, context, or tool capabilities, AH may offer the
+restart-backed profile transition below. It never silently turns one kind into
+the other.
+
+The restart-backed operation proceeds as follows:
+
+1. authorize the actor and preflight the target agent/model, context fidelity,
+   credentials, prerequisites, placement, and resource policy;
+2. persist the operation and target assignment/resource intents;
+3. establish the AHR continuation checkpoint at the current durable head;
+4. advance the session epoch, fence and stop the source execution, and retain
+   its executor assignment/runtime/resource cleanup obligations until absence
+   is confirmed;
+5. prepare the resolved target executor and its approved prerequisites,
+   materialize the fenced workspace and AHR-derived target context, and launch
+   under the new epoch;
+6. verify the target AH session/checkpoint/profile identity, then atomically
+   adopt it as authoritative and append `SessionExecutionProfileChanged`; and
+7. reconcile and retire superseded source-executor and runtime references only
+   after their cleanup predicates are proven.
+
+The source remains authoritative during preflight. After the checkpoint fence,
+it can never become authoritative again without an explicit rollback operation
+that creates yet another epoch from the same checkpoint. If target preparation
+fails after that fence, the original session obligation remains open as
+`recovery_blocked(profile_transition_<reason>)`; the supervisor resumes the
+durable transition rather than silently reverting to the old agent or
+completing the session.
+
+An in-place transition always uses the current durable head. Rewriting an
+existing session from an earlier moment would make its already-recorded future
+ambiguous; the requester must use a fork for that operation.
+
+### 7.6 Fork with any supported agent/model
+
+`fork` creates a new AH session id, AHR recording/provenance root, branch or
+writable workspace obligation, session continuity obligation, execution
+profile generation, and executor assignment. The parent session, execution,
+desired state, executor assignment, and obligations remain unchanged.
+
+The fork may select the current head or an immutable historical moment,
+filesystem snapshot, and AHR sequence. Its target profile is independent of
+the parent's software, version, model, provider, and executor. Mutable
+workspaces are never shared: same-executor forks may share immutable
+content-addressed layers, but each fork receives a distinct writable branch and
+cleanup obligation.
+
+Before allocating target resources, AH commits the child session obligation,
+parent/checkpoint provenance, target profile, target executor-assignment
+intent, and branch/resource intents. A retry with the same idempotency key
+returns the same child session and operation; it cannot create sibling forks.
+The child becomes authoritative only for its own session epoch. No child
+failure, cancellation, or cleanup changes the parent's obligation.
+
+### 7.7 Executor-assignment obligations
+
+Assigning an open session generation to an executor creates a durable
+`ExecutorSessionAssignment` obligation. It owns executor-local preparation,
+runner/runtime pins, workspace/materialization resources, fencing, and eventual
+release. The central session obligation remains authoritative over progress.
+
+| Admitted action                            | Source executor effect                                                                                     | Target executor effect                                                                                     | Session-obligation effect                                                                     |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Change agent/model on current executor     | Existing assignment advances to a new profile/epoch; superseded runner/runtime resources enter cleanup.    | Same durable executor receives the new generation.                                                         | Existing obligation and AH session id remain open.                                            |
+| Change agent/model on a different executor | Source assignment becomes `release_pending` after fencing and remains an obligation until confirmed clean. | New assignment intent is committed before target allocation and becomes authoritative only after adoption. | Existing obligation remains open and changes its authoritative assignment/profile generation. |
+| Fork on current executor                   | Parent assignment is unchanged.                                                                            | A separate child assignment and writable-resource obligation are created on the same executor.             | New child obligation is created; parent remains unchanged.                                    |
+| Fork on a different executor               | Parent assignment is unchanged.                                                                            | A separate child assignment and resource obligation are created on the selected executor.                  | New child obligation is created; parent remains unchanged.                                    |
+
+Removing an executor route from the session is not proof that its assignment
+resources are absent. Unreachable source assignments remain durable cleanup
+obligations and block unsafe reuse/publication as required by §4 and
+[Task & Branch Resource Management](Task-Resource-Management.md).
+
+### 7.8 Durable operation, races, and observability
+
+`SessionContinuationOperation` has durable states `requested`,
+`approval_required`, `preflight`, `checkpointing`, `source_fencing`,
+`target_preparing`, `target_launching`, `verifying`, `committed`, `blocked`,
+`cancelling`, and `cancelled`. The record stores the
+initiator/authorization decision, source session/profile/executor/epoch, target
+profile and resolved executor, child session id when applicable, AHR
+checkpoint, current owner/lease, attempts, blockers, approval request, and
+cleanup obligations.
+
+`source_fencing` is not applicable to a fork. A fork advances directly from a
+durable consistent-cut checkpoint to child-target preparation while the parent
+epoch, execution, assignment, desired state, and obligation remain unchanged.
+Its commit stores durable before/after parent-obligation, execution-epoch, and
+assignment evidence; a boolean assertion of preservation is insufficient.
+
+At most one mutating in-place continuation operation may own a session. An
+acknowledged in-process model switch is serialized with those operations. A
+historical fork may proceed concurrently because its cut is immutable; a
+current-head fork serializes with profile-transition/checkpoint creation. All
+developer REST and agent-command requests, database writes, executor RPCs,
+checkpoints, launches, and message effects use the one root idempotency key and
+operation id.
+
+A transition/fork racing completion uses the committed session generation and
+AHR cut: a terminal proof committed before operation admission rejects the
+transition; an admitted current-head operation fences the source generation
+before its target can publish; and a stale completion proof cannot close either
+the transitioned session generation or a child fork. Cancellation before
+source fencing leaves an in-place source unchanged. Cancellation after fencing
+is itself a durable rollback/terminal-control operation and may not discard the
+open session or executor cleanup obligations.
+
+AH emits operation and session events for request, approval, checkpoint,
+source fence, target assignment, target launch/adoption, profile transition,
+fork creation, blocker, cancellation, and cleanup. UI/API projections show the
+initiator, logical session continuity, and current/superseded executor
+assignments; they never present removal of an executor route as completed
+cleanup.
+
+## 8. Completion proof
+
+Each recovery capability defines what counts as an explicit terminal result.
+Acceptable sources include a protocol terminal event with a stable session id,
+a provider terminal job state, a native final-result record whose identity and
+generation match, or an authorized manager/user terminal decision. A normal
+process exit may corroborate such evidence but is never sufficient on its own.
+
+Before committing terminal state, AH checks that:
+
+- the proof belongs to the same session and current execution epoch;
+- no newer recovery claim or accepted input makes the proof stale;
+- required result/history writes are durable;
+- any execution that could still publish output is fenced or confirmed gone;
+  and
+- the proof type is allowed by the selected capability revision.
+
+The durable terminal record retains, rather than merely transiently checking,
+the AH session id, accepted execution epoch, complete proof payload, exact
+selected capability revision, capability/proof acceptance decision identity,
+durable acceptance event identity, result/history durability evidence, stale
+claim/input decision, and prior-publisher fencing or absence decision. An
+authorized cancellation, abandonment, or deletion retains the equivalent
+session/epoch binding, authorization acceptance, durable event, staleness, and
+publisher-fencing decisions. Restored supervisors validate these bindings when
+deserializing the record and reject stale, cross-session, mismatched,
+non-durable, superseded, or unfenced terminal evidence.
+
+Completion racing with recovery is resolved transactionally. A valid terminal
+proof prevents a stale recovery claim from launching or sending a prompt; a
+newer accepted recovery/input generation prevents an older proof from closing
+the session.
+
+## 9. Daemon and service lifecycle
+
+### 9.1 Shared services and session containment
+
+The runner/shared-service ownership split in
+[Daemon Hot Upgrades](Daemon-Hot-Upgrades.md#runner-internal-components) also
+applies to process containment. A shared daemon or filesystem host is owned by
+its service supervisor or shared-client lifetime, never by one transient
+session. Before allocating a session execution, AH prepares its resolved shared
+dependencies outside that session's containment. A prepared service reference
+binds the actual state/configuration scope and runtime; it cannot redirect a
+command for another scope to an unrelated daemon. Explicit remote targets keep
+their existing precedence, and launch-time environment sanitization remains in
+effect. A changed or unknown dependency scope requires new authorized
+preparation; it does not authorize an escaped process launch.
+
+ACP process ownership includes the distribution launcher and its descendants,
+not only the direct child returned by process creation. Retiring a standalone
+ACP execution must retain the exact descendant-containment capability after
+launcher exit, stop inherited output writers, and join its readers so ordinary
+runtime shutdown returns. Initialization failure, cancelled initialization and
+session Drop retain the same cleanup obligation. A stdout task's reference to
+session state must not prevent the external session owner from requesting
+physical retirement. A pooled ACP process transfers that ownership to the pool's
+shared-process lifetime; detaching one session must not retire its peers.
+Cleanup failure preserves a retryable owner and cannot be reported as successful
+completion. A synchronous Drop fallback requests termination through an immutable
+exact Job capability without depending on a reader task, async runtime, inventory
+query or mutable confirmation lock; it is not a joined-retirement receipt.
+Explicit shutdown retains bounded confirmation and reader-join failures for
+retry/reporting. ACP cancellation addresses the negotiated native session identity,
+with the local identity used only before a native identity exists. Sending or
+accepting cancellation does not replace physical descendant and reader retirement.
+Suspended creation followed by Job assignment is not crash-atomic allocation;
+the separate atomic-creation requirement remains applicable.
+
+For the core AH recorder launch, preparation is a versioned internal mode of
+the same resolved AH executable and complete parsed launch description. It
+uses the existing recorder, launcher/CommonAgentFlags and AgentStartArgs
+resolvers, including final home overrides, before any session execution
+allocation. The owner may first reserve and publish its empty classification
+record without allocating or resuming a process. This supports first launch
+under an unrelated CI/terminal Job without treating missing inventory as
+negative membership proof. A live owner retains deletion/rename protection for
+the inventory and its path ancestors; component tests must demonstrate that
+protection and conservative handling of loss/replacement. Reservation does not
+erase an enclosing session classification or authorize an in-session cold spawn.
+It does not perform admission, branch creation, credential copying or agent
+startup a second time. Its non-secret receipt identifies the request, runtime,
+OS execution identity/domain, canonical configuration/state scope, and each
+ready service instance. Client discovery configuration is identified as such;
+it is not an assertion that an already-running daemon loaded the client's
+configuration. Reusing a warm shared daemon must not reconfigure that service.
+Remote target references are non-secret bindings, not raw URLs that could
+contain credentials in the user-information component, paths, or query parameters.
+The preparation helper itself has an exact owned
+process handle, joined output and cancellation cleanup; a successfully started
+shared service keeps its independent service owner even when preparation or
+the prospective session is cancelled.
+
+The outer recorder state scope, an ACP client's post-sanitization tool scope,
+and the vendor's native HOME scope can differ. The ACP client deliberately
+retains its launcher HOME for AH configuration; ACP terminal subprocesses inherit
+that client environment/HOME unless the request explicitly overrides it. Their
+working directory is resolved separately from HOME. The vendor
+subprocess alone receives the managed session HOME. Preparation must cover both
+actual ACP scopes without changing that existing environment policy. Native-only
+launches do not acquire an unused ACP-client dependency. All derived scopes use
+the actual agent working directory, not recorder repository metadata. Their
+layered configuration, semantic HTTP(S) target validity, and runtime bindings are
+validated before any dependency allocation. Preparation uses strict file-layer
+loading: missing optional layers are permitted, but an unreadable/malformed layer
+or missing explicit configuration is rejected with a secret-safe layer/path
+diagnostic. This does not redefine the legacy best-effort loading policy of
+unrelated commands. Preparation must resolve these scopes explicitly rather than inheriting AH_HOME, daemon socket paths,
+or a blanket AH_REMOTE_SERVER into the vendor. A changed configuration/home
+is never silently attached to the outer daemon. The same-user classifier
+inventory alone is not a proof across an OS-identity change; a prepared receipt
+must bind the supported execution domain, and unsupported identity changes
+require an explicit owner handoff or an uncertainty error.
+
+A newly created scope after launch (for example, a nested test harness's fresh
+AH_HOME) is not implicitly prepared. Distinguish a genuinely shared daemon from
+a private daemon owned by an explicitly declared contained workload, just as
+the filesystem host distinguishes private mounts from the shared host. A
+private daemon stays inside its workload's containment and must be retired with
+that workload; it may not be advertised or reused as an independently shared
+service. AH_HOME, CI/test markers, or inherited environment alone do not grant
+private lifetime. A typed private-scope lease binds canonical scope, live OS
+owner identity, and the actual containment lifetime. Preparing the suite-default
+service belongs to that owner before shorter per-test/command Jobs; per-fixture
+private scopes may narrow ownership explicitly. Neither case authorizes a
+generic escaped-spawn broker.
+
+A shorter client may ask that live contained-workload owner to ensure a local
+AH daemon for a newly declared private state scope. The versioned operation is
+`EnsurePrivateLocalDaemon`, not a command-execution service: its request contains
+only a request identity, the owner's fixed runtime digest, an explicitly typed
+AH state/config root, and daemon PID/control/database/socket/log/ACP paths.
+Its closed reuse policy mirrors the existing strict/exact and observer/any-ready
+runtime choices; it cannot choose a new payload executable.
+It accepts no executable selection,
+argv, general environment, configuration command, or privilege request. Before
+any directory, lock, discovery cleanup, or process mutation, the owner validates
+the actual requesting IPC peer's live classifier membership and every path
+against its declared canonical roots. Native IPC names need an exact
+scope-derived namespace binding rather than filesystem canonicalization. The
+client validates the connected server against the retained owner witness.
+The fixed service construction runs inside the same contained workload, outside
+the shorter client's Job. Requests precede acquisition of the daemon spawn lock;
+normal daemon ensure/reuse still supplies readiness and version semantics.
+Owner shutdown joins its request work and retires its private children. Tests
+must cover two independently isolated fixture scopes, shorter-client cold
+handoff, foreign/copy/outside-root denial before mutation, and final retirement.
+
+Canonical test execution is itself a contained workload. Its owner must exist
+before test processes can request private services. Daemons for run-owned
+scopes are started through that owner, not beneath an individual test's Job or
+inherited output handles. Native temporary-directory APIs and the suite's AH
+state must resolve to explicit fresh run-owned roots, never the developer's
+whole home, temporary directory, workspace, or volume. Nested suites establish
+their own scope and preserve a live outer suite's state. Both workspace legs
+use the same ownership contract. Normal exit, cancellation, and abrupt test or
+owner death must retire private service descendants without disabling nextest's
+per-test leak detection. A late PID-file scan or post-start Job assignment is
+not an equivalent atomic ownership mechanism.
+
+Where a loaded executable prevents Cargo from replacing its output, the suite
+uses an independently owned runtime snapshot, not a stale executable fallback.
+The selected test graph is built under the same effective environment and
+argument boundaries used for execution before the snapshot is published. Its
+source/build identity includes dirty and untracked participating sources, local
+path and submodule inputs, selected features/profile, and required runtime
+helpers. A foreign or earlier build record cannot establish freshness. Original
+files, the explicit helper/sidecar inventory, and copied bytes are checked
+before and after publication into an exclusive fresh destination; missing,
+changed, or mismatched input fails closed. This is unprivileged test-runtime
+integrity, not privileged execution-closure attestation.
+
+Every runtime discovery surface used by those tests must resolve consistently
+to the verified snapshot, including bare-command lookup, runtime environment
+aliases, and compile-time embedded Cargo binary paths through a deliberately
+supported resolver. Environment exports alone do not redirect embedded paths.
+The snapshot includes required helper dependencies and test-runtime files from
+the actual build inventory, not an arbitrary copy of the target directory.
+Focused targets must explicitly define their required-owner freshness policy;
+they must neither silently run stale helpers nor silently claim that unbuilt
+optional helpers are current. Each nested build gets its own snapshot. The
+outer snapshot remains until its owning workload has confirmed retirement.
+Tests must exercise real nested builds, exact argument boundaries, source and
+copy mismatch rejection, and cleanup ordering with per-test leak reporting
+active. Shell orchestration fixtures alone do not prove kernel lifetime or
+real build reuse.
+
+The fixed local-daemon constructor derives both ACP and recorder-protocol
+endpoints from the complete control endpoint (`<control>-acp` and
+`<control>-task-manager`), including raw Windows pipe names. Distinct controls
+in one directory must not alias. All derived private paths, including the
+recordings directory, require the same pre-mutation ownership validation.
+Warm daemons retain their advertised endpoints; legacy direct-server defaults
+and explicit server flags are not redefined. Recorder clients validate the
+actual connected daemon peer before sending RegisterRunner/RegisterSession;
+filesystem existence is not Windows named-pipe readiness evidence.
+
+Daemon structured-event reporting and the legacy dashboard/PTY transport are
+distinct protocols. Convenience full recording requests daemon discovery through
+a library-only intent, without treating its advertised recorder endpoint as a
+legacy dashboard socket. Explicit legacy sockets keep their priority. Direct
+record CLI defaults, no-monitoring behavior, and implicit passthrough's local-only
+behavior remain unchanged; selecting a local-only route does not probe discovery.
+
+Exact AH-classifier-set equality is not proof of equal lifetime: an additional
+anonymous terminal/recorder Job may shorten a descendant's lifetime without
+changing that set. Any immediate-Job witness used for a private lease must be
+an exact retained live process of the scope owner, kept outside such shorter
+Jobs. Kernel tests must demonstrate both topologies. The existing isolated-test
+workflow must remain usable without propagating parent daemon environment.
+Until correct preparation succeeds, cold shared-service creation fails closed.
+Host-side passes alone are insufficient: tests must exercise nested private
+scope preparation, no outside-lifetime reuse, and rejection without creation or
+attachment to an unrelated parent daemon.
+
+Warm use of an already-owned shared service is permitted from a session. Cold
+shared-service creation from inside session containment fails closed.
+Likewise, an in-session client must not terminate, replace, or delete discovery
+state for an unhealthy or version-mismatched shared service before discovering
+that restarting it is forbidden; reconciliation belongs to the service owner.
+Detached console flags, a new process group, or a nested shared Job are not an ownership
+transfer. AH must not enable general or silent Job breakaway, expose arbitrary
+executable/argument escape requests, or stop retiring session-owned descendants
+to keep a shared service alive.
+
+Windows session recognition is independent of inherited environment markers.
+The session owner retains an anonymous, non-inherited kill-on-close Job as the
+authoritative ancestor. A distinct, uniquely named classifier Job beneath it
+permits exact kernel membership queries without exposing that ancestor's
+handle. The classifier name is published in a stable OS-user inventory before
+root assignment/resumption; incomplete or unreadable inventory is uncertainty,
+not proof that a caller is outside a session. Only the exact registered
+classifier's confirmed nonexistence may be treated as a stale entry. Ordinary
+CI Jobs and generic terminal-command Jobs are not session classifiers.
+
+Classifier handles grant query rights only, including denial of implicit owner
+rights to change their security descriptor. Such a handle may keep the
+classifier object alive, but must not keep its processes alive after the
+anonymous ancestor is retired or its owner crashes. Retirement of the inventory
+entry follows confirmed process/Job retirement, not handle drop or a caller's
+cancelled wait. This local inventory is crash-recovery evidence, not an
+adversarial authority boundary against code that can modify the supervising
+user's state. It grants no elevation or ability to reopen the anonymous owner.
+
+Kernel tests must retain a classifier query handle across abrupt owner death,
+prove actual root/descendant absence, reject administrative opens, recognize
+environment-scrubbed nested members, and preserve unrelated CI Jobs. Tests also
+cover publication/assignment failures and unreadable/partial inventory. Actual
+CLI/service tests must prove two-client shared-service survival across normal
+and cancelled session retirement while session-owned writers are retired and
+joined. Lower-layer fixtures alone are not shared-service integration proof.
+
+### 9.2 Startup, restart, and upgrade
+
+The production AH installation starts the supervising daemon automatically at
+user login or system startup, as appropriate to the installation mode. Linux
+systemd units and macOS launch agents restart it after failure. Windows uses a
+service or scheduled/background mechanism that supervises `ah daemon serve`,
+not merely executor enrollment. Native packages, Home Manager/NixOS, macOS,
+Windows, containers, and hosted deployments must all declare who owns daemon
+startup and restart.
+
+At startup the daemon opens persistence, acquires its supervision identity,
+runs the salvage/reconciliation pass, and only then admits new sessions. It
+records a host boot identity so a restart can be distinguished from a daemon
+restart on the same boot. Shutdown and planned maintenance persist intent and a
+checkpoint before stopping executions. Shutdown hooks improve latency but are
+not required for correctness.
+
+Supervisor ownership is itself leased and fenced. If the daemon crashes, the
+service manager restarts it and startup reconciliation reconstructs ownership
+from obligations, runner manifests, prerequisite attempts/ready proofs, process
+inventory, and provider state. The restarted daemon first salvages surviving
+runners; it never equates loss of its in-memory handle with loss of the runner.
+If both daemon and runner are gone, it follows §4 through privileged prerequisite
+readiness and fenced resume.
+
+Daemon hot upgrade is the cooperative form of the same replacement. Socket
+handoff and durable generation commit select the new supervisor, while session
+and prerequisite runners reconnect from replayable cursors. On the same host
+boot, the successor adopts current prerequisite ready proofs and does not rerun
+commands merely because its daemon generation changed. A configuration digest
+change blocks future launches pending approval but does not interrupt adoption
+of an already-running current-epoch agent. Startup reconciliation remains the
+fallback if the handoff, successor, predecessor, or entire host is lost. See
+[Daemon Hot Upgrades](Daemon-Hot-Upgrades.md) and
+[Privileged Session Prerequisites](Privileged-Session-Prerequisites.md#4-daemon-crash-and-smooth-upgrade-behavior).
+
+## 10. Backoff, observability, and operator control
+
+Recovery uses bounded exponential backoff with jitter, per-session and
+per-provider concurrency limits, and circuit breaking for shared outages. A
+new input, credential repair, provider-health transition, operator retry, or
+maintenance completion can trigger an immediate eligible reconciliation.
+
+AH exposes, without secrets:
+
+- desired and observed state, current epoch, supervisor owner, and lease age;
+- last live evidence, classified recovery cause and its evidence source;
+- selected agent capability/version and native or remote identity;
+- current attempt, next retry, blocking reason, and message disposition; and
+- an append-only timeline of claim, fence, stop, restore, attach/launch,
+  instruction, adoption, completion, and terminal actions.
+
+### 10.1 Canonical product events
+
+The daemon turns observed interruption and reconciliation transitions into a
+durable `SessionEvent::SessionSupervision` record (`type:
+session_supervision`). The existing session store commits the record before the
+REST layer publishes it on `GET /api/v1/sessions/{id}/events`; historical reads
+and SSE reconnect replay the same logical record. SSE is a projection, not the
+source of truth. The variant is appended to the SSZ union without renumbering
+existing selectors, and its JSON/SSZ round trip is part of the AHR compatibility
+contract.
+
+Each event contains a stable `incidentId`, `recoveryGeneration`, `phase`,
+`subject`, classified `cause`, redacted `evidenceKind`, relevant previous/current
+epochs, current desired and observed states, and a stable `presentationKey` plus
+severity for UI rendering. Attempt ordinal, `WakeBehavior`, recovery-message
+disposition, and retry/blocker data are present when applicable. Raw process ids,
+commands, prompts, kernel logs, credentials, and evidence paths are not product
+event fields. The REST wire contract is defined in
+[REST Service API](REST-Service/API.md#session-supervision-events).
+
+The phase vocabulary is:
+
+- `interruption_observed`: AH has independently observed and conservatively
+  classified an interruption;
+- `recovery_scheduled`, `recovery_started`, and
+  `recovery_retry_scheduled`: reconciliation selected or attempted a safe path;
+- `recovery_blocked`: safety, approval, capability, resource, or availability
+  conditions prevent an eligible attempt;
+- `execution_adopted`: a successor supervisor retained the already-running
+  current-epoch execution without sending duplicate input;
+- `execution_resumed`: an attached or replacement execution is authoritative
+  and the continuity obligation is progressing again; and
+- `incident_closed`: a completion proof or authorized terminal action closed
+  the incident without another live execution.
+
+Subjects include the agent execution, runner, supervisor, host, executor,
+provider, and network link. Causes include confirmed OOM, agent crash,
+unexpected termination, runner loss, supervisor restart, system restart,
+executor loss, network partition, provider disconnect, planned maintenance, and
+hot upgrade. A specific cause is legal only with the evidence required by §5;
+otherwise AH emits the conservative unexpected-termination classification. A
+daemon cannot emit while it is dead, so its service-managed successor
+synthesizes the supervisor/system-restart observation during startup
+reconciliation from boot identity, service-manager evidence, durable ownership,
+and runner manifests before it emits adoption, recovery, or blocker phases.
+
+`SessionResumed` remains the dormant-to-live message-delivery lifecycle event;
+it is not overloaded to mean crash recovery. `DispatcherRestarted` remains the
+long-horizon campaign event. A recovery instruction may therefore cause a
+correlated `SessionResumed`, while the crash/recovery lifecycle is always
+communicated through `SessionSupervision`.
+
+The LLM API proxy, third-party agent, and scenario fault controller never
+publish `SessionSupervision` in a real run. The production daemon/reconciler is
+the sole semantic producer; the REST server persists/relays its records, and
+the TUI/WebUI fold those records into an incident card showing what was
+observed, whether AH is retrying or blocked, whether input was sent, and how the
+incident resolved. Duplicate reconciliation of the same phase/generation is
+idempotent and must not create duplicate user notifications.
+
+### 10.2 Simulation and correspondence
+
+Simulation mode has no live daemon. To exercise the same UI contract, the Mock
+API Server / `TuiScenarioPlayer` consumes the `expectedSupervision` projection
+attached to a Scenario Format `supervisionFault` event, maps it to the canonical
+`SessionSupervision` wire type, folds it into the simulated session view, and
+streams it over SSE. It does not execute the fault, create a
+`FaultInjectionReceipt`, claim evidence, or send the `supervisionFault` event to
+the UI. The simulation projector must not derive an OOM, reboot, or other cause
+from the requested injection mechanism.
+
+Correspondence tests run the same scenario twice. The real leg uses the
+production daemon, REST server, runner, recorder, workspace/provider paths, and
+a real supported agent while mocking only the LLM API; an external controller
+injects the fault and AH independently emits product events. The simulation leg
+uses the expected projection without a daemon. After normalizing only runtime
+identities and timing, the ordered `SessionSupervision` subsequence, reconnect
+replay fold, and final session projection must match exactly. Simulation parity
+is UI/event-contract evidence and never substitutes for the real-agent recovery
+evidence required by §13.
+
+Operators may inspect, retry, suspend, resume, cancel, or explicitly abandon an
+obligation subject to authorization. A force action that weakens a safety proof
+requires an explicit warning and audit record; it cannot silently masquerade as
+ordinary recovery. Alerts are level-triggered and retract when the condition is
+resolved.
+
+## 11. Security and isolation
+
+- Recovery instructions are privileged system input and are visibly attributed
+  as such. Untrusted transcript or workspace content cannot forge their cause
+  or instruction identity.
+- Tenant, branch, and session authorization is checked when claiming,
+  delivering, exporting/importing state, and publishing recovered output.
+- Recovery never broadens sandbox, model, approval, network, filesystem, or
+  tool permissions from the recorded launch policy.
+- Process termination targets a validated contained process tree, cgroup, job
+  object, sandbox, VM, or remote job. PID reuse cannot target an unrelated
+  process because start time, boot identity, executable, and containment are
+  validated.
+- Native histories and provider identities are treated as tenant-confidential
+  data. Diagnostics redact prompts, tokens, and secret-bearing arguments.
+
+## 12. Formal failure model and assurance contract
+
+The supervision promise has two different kinds of properties:
+
+- **Safety:** a failure, partition, retry, or takeover never manufactures
+  completion, loses a durable ownership/cleanup obligation, accepts stale
+  output, or releases resources prematurely.
+- **Conditional liveness:** when failures and partitions are temporary and the
+  required substrate eventually remains available, an open progressing
+  obligation returns to one authoritative execution, and a confirmed terminal
+  obligation is eventually cleaned up.
+
+Safety does not require the system to be making progress. AH must preserve it
+even during an unbounded network partition by refusing ambiguous replacement
+or publication. Liveness necessarily has environmental assumptions: no
+software can resume an agent through permanent loss of every durable replica,
+permanent loss of all eligible hardware, a provider that never becomes
+reachable, or an infinite sequence of failures with no recovery interval.
+
+### 12.1 Fault envelope
+
+The formal and integration-test models cover these faults:
+
+| Fault class                                               | Modeled behavior                                                                                                                                                      | Required guarantee                                                                                                                            |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Agent, runner, prerequisite runner, or supervisor failure | Crash-stop at any transition boundary, including abrupt OOM or power loss without a shutdown hook. A later process may restart from durable state.                    | Safety always; progress after a stable replacement and its dependencies become available.                                                     |
+| Planned maintenance or hot upgrade                        | Any predecessor, successor, listener handoff, runner adoption, or durable generation step may fail.                                                                   | The ordinary startup reconciler remains a safe fallback; a committed current-epoch runner is adopted or fenced exactly once.                  |
+| Network split                                             | Messages, acknowledgements, and heartbeats may be lost, duplicated, reordered, or delayed. The split may isolate a prior runner from a new supervisor.                | No isolated or stale epoch publishes authoritative effects; progress resumes after eventual healing and reconciliation.                       |
+| Host or executor loss                                     | Volatile memory, process identities, readiness proofs tied to that boot/environment generation, and local connections disappear.                                      | Durable obligations and content-addressed launch/approval data survive; prerequisites are reproved before replacement launch.                 |
+| Durable-store failover                                    | A client may lose the result of a committed request, and replicas may be temporarily unavailable. Committed compare-and-swap/transaction results remain linearizable. | Ambiguous writes are queried by stable identity; no acknowledgement loss creates a second accepted claim, execution, instruction, or cleanup. |
+| Resource/provider failure                                 | Create, query, fence, stop, and delete may time out or return an unknown outcome.                                                                                     | Intent precedes create, ambiguity remains durable, and intent is retired only after absence is confirmed.                                     |
+
+The safety claim assumes non-Byzantine components, authenticated identities,
+atomic and durable committed records, monotonic epoch comparison, and one of
+these controls over every authoritative side effect:
+
+1. it passes through an AH or provider sink that validates the current lease
+   and epoch; or
+2. the old execution's writable substrate is isolated or fenced before a
+   replacement receives it.
+
+A detached stale process with unfenced direct access to a shared repository,
+credential, or provider is outside the safety envelope. AH must therefore
+block replacement rather than claim split-brain safety whenever it cannot
+establish one of those controls. Undetected memory/storage corruption,
+Byzantine agents, compromise of the privilege broker, and loss of every
+durable copy are also outside the proof boundary; detection of any such state
+must fail closed and preserve whatever obligation evidence remains.
+
+### 12.2 Safety obligations
+
+Using `[]P` for "always P", every implementation and refinement must preserve
+at least these predicates:
+
+```text
+[] (ExecutionAllocated => ObligationAndLaunchCapsuleCommitted)
+[] (ResourcePresent => DurableResourceIntentPresent)
+[] (SessionTerminal => CompletionProof || AuthorizedTerminalAction)
+[] (ResourceReleased =>
+      SessionTerminal && CleanupIntentCommitted &&
+      NoPhysicallyExtantExecutionRemains)
+[] (AuthoritativeOutputAccepted =>
+      ExecutionEpoch == CurrentEpoch && ValidSupervisorLease)
+[] (Cardinality(AuthoritativeExecutions) <= 1)
+[] (AuthoritativeExecutionLive =>
+      PrerequisiteApprovalMatches && PrerequisiteReadyProofCurrent)
+[] (ContinuationMutationStarted =>
+      OperationCommitted && InitiatorAuthenticated && RequestAuthorized)
+[] (LiveModelProfileUpdated => RunningAgentAcknowledgedModel)
+[] (ProfileTransitionCommitted =>
+      SameAhSession && AhrCheckpointDurable && SourceEpochFenced)
+[] (ForkExecutionAllocated =>
+      ChildObligationCommitted && ParentObligationUnchanged &&
+      ChildResourceAndAssignmentIntentsCommitted)
+[] (AssignmentResourcesConfirmedAbsent =>
+      NoPhysicallyExtantAssignedExecutionRemains)
+[] (ExecutorAssignmentRetired =>
+      AssignmentResourcesConfirmedAbsent &&
+      NoPhysicallyExtantAssignedExecutionRemains)
+```
+
+An OS process exit changes observed execution state only. It cannot establish
+`SessionTerminal`. Resource cleanup is a two-phase obligation: terminal state
+permits a durable cleanup intent, and terminal confirmation may follow once all
+publishers are fenced. Fencing establishes non-authority, not physical absence:
+a fenced process or remote execution remains physically extant until the
+substrate observes or completes its retirement. Only after no physically extant
+execution remains may AH confirm assignment absence, retire the assignment, or
+mark the session resource absent/released. A permanent provider partition may
+indefinitely delay that second phase, but cannot erase its durable obligation.
+
+### 12.3 Conditional liveness obligations
+
+Using `P ~> Q` for "P leads to Q", the required liveness properties are:
+
+```text
+OpenProgressing ~>
+  (AuthoritativeExecutionLive || DesiredStateChanged || SessionTerminal)
+
+AuthorizedTerminalRequested ~> SessionTerminal
+
+SessionTerminal && ResourcePresent ~>
+  ResourceAbsent && CleanupIntentRetired
+
+AcceptedContinuation && StableTargetAssumptions ~>
+  (TargetAuthoritative || DurableContinuationBlocked)
+```
+
+These properties apply when the following recovery assumptions eventually
+hold continuously for long enough to complete the corresponding operation:
+
+- failures are finite and temporary partitions eventually heal;
+- at least one correctly installed service manager repeatedly restarts an
+  eligible supervisor, or another supervisor replica remains available;
+- the durable ledger and required resource/provider control planes eventually
+  accept requests and return stable query results;
+- at least one compatible executor has sufficient CPU, memory, storage, and
+  credentials, and the selected agent capability remains usable;
+- the exact privileged-prerequisite digest has been approved and its
+  idempotent operation/readiness probe can eventually succeed; and
+- continuously enabled reconciliation, restart, fencing, preparation, launch,
+  terminal-confirmation, and cleanup actions receive weakly fair scheduling.
+
+Explicit user approval is not assumed to happen automatically. Before approval
+or while another recovery assumption remains false, the obligation may remain
+`recovery_blocked`; §10 requires that state to be durable and actionable. Once
+the assumptions stabilize, retry budgets and circuit breakers may control load
+but must not prevent eventual reconciliation.
+
+No finite completion-time bound is part of this contract. Implementations may
+define service-level objectives separately, but those do not replace the
+qualitative liveness property.
+
+### 12.4 Executable abstract model
+
+The normative state machine has an executable TLA+ companion in
+[the Agent Session Supervision formal-model directory](Formal/Agent-Session-Supervision/README.md).
+The checked baseline models competing supervisors, reusable execution
+identities, durable resource intent, terminal/cleanup evidence,
+approval/readiness gating, lease-and-epoch fencing, process and supervisor
+crashes, host reboot, temporary partition, recovery, and cleanup for one
+obligation. Conformance for §7 additionally requires the bounded parent/child,
+initiator-authorization, and source/target-assignment extension described by
+the formal README and milestones. Until that extension passes, baseline model
+results do not establish transition/fork atomicity.
+
+TLC must exhaust the configured finite state spaces for all positive
+configurations. The suite also contains expected-failure controls that weaken
+exit/completion handling, epoch fencing, intent-before-create,
+terminal-before-cleanup, and eventual partition healing. A check is credible
+only when the positive models pass and every negative control fails for its
+named invariant or temporal property. An arbitrary tool failure does not
+satisfy a negative control.
+
+TLA+ Tools and its Java runtime must be pinned by the Nix development/CI
+environment. The model runner uses a unique log/evidence directory, keeps TLC's
+write-heavy state and Java temporary directories isolated on native temporary
+storage, records the exact tool/model/config hashes and explored-state
+statistics, prints compact success output, and prints only log paths and sizes
+on failure. Apalache may augment TLC for symbolic invariant exploration. TLAPS
+may later discharge stable unbounded inductive obligations. Neither is a
+substitute for the concrete refinement and fault tests below.
+
+TLC checks every state in the selected finite configurations; it is not an
+unbounded mathematical proof and does not prove the Rust implementation. No AH
+documentation or release artifact may describe the feature as formally proved
+merely because this abstract model passes.
+
+### 12.5 Refinement map and concrete trace conformance
+
+The implementation must keep a versioned refinement map with at least these
+correspondences:
+
+| Abstract model                                                        | Concrete evidence                                                                                                                                                                                                                                                   |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `obligation`, `desired`, `terminalEvidence`                           | Session-obligation row plus accepted-input, completion-proof, and authorized-terminal events.                                                                                                                                                                       |
+| `resourceIntent`, `resourcePresent`, `cleanupIntent`                  | Resource-intent ledger, provider observations, cleanup attempts, and absence confirmation.                                                                                                                                                                          |
+| `prerequisiteApproved`, `prerequisiteReady`                           | Approved content/profile digest and generation-bound readiness/drop proof.                                                                                                                                                                                          |
+| `leaseOwner`, `currentEpoch`                                          | Durable supervisor claim, expiry, compare-and-swap result, and execution epoch.                                                                                                                                                                                     |
+| `executionState` (`running`, `fenced`, or `absent`), `executionEpoch` | Runner manifest, process/provider inventory, adoption/fence/physical-retirement result, and published-output epoch. A fenced execution remains in the physically extant set even though it is excluded from authoritative publishers.                               |
+| Continuation authorization/profile/checkpoint/assignment              | Authenticated initiator and approval decision, `SessionContinuationOperation`, acknowledged live-model effect or target execution-profile generation, content-addressed AHR checkpoint, parent/child provenance, and source/target executor-assignment obligations. |
+| `networkUp`, `nodesUp`, finite failures                               | Harness fault events, boot identities, service-manager events, connection observations, and eventual-healing marker.                                                                                                                                                |
+| Model actions                                                         | Named durable transitions emitted before and after each corresponding production side effect.                                                                                                                                                                       |
+
+The mapping identifies which production events linearize obligation creation,
+claim/epoch change, launch, adoption, terminal confirmation, and intent
+retirement. A machine trace checker reconstructs abstract states from real
+daemon/database/provider evidence and fails when:
+
+- a concrete transition has no allowed abstract action;
+- a safety invariant becomes false;
+- a required concrete action has no refinement mapping;
+- a stale epoch produces a canonical filesystem, tool, completion, or remote
+  publication; or
+- a fault campaign ends without the expected live, terminal, or durable
+  blocked/cleanup obligation.
+
+The same trace checker consumes model-generated traces and real integration
+evidence. Release campaigns inject failures at every durable boundary and run
+the real AH stack and third-party agent binary while mocking only the LLM API.
+A version/platform capability claim is conforming only when both the abstract
+model gates and its mapped concrete traces pass.
+
+Any change to the obligation states, lease/epoch protocol, resource lifecycle,
+prerequisite gate, failure assumptions, fairness, or refinement map invalidates
+the prior formal evidence and requires the complete positive/negative model
+suite plus affected concrete campaigns to run again.
+
+## 13. Verification requirements
+
+Tests follow
+[Designing Automated Tests](../../docs/contributors/Designing-Automated-Tests.md):
+integration and end-to-end tests run the real AH CLI, daemon, REST server,
+database, recorder, workspace provider, service boundary, third-party agent
+binary, process tree, and filesystem. **Only the LLM API is mocked**, using the
+deterministic LLM proxy/scenario machinery. A fake agent process is not proof
+that a vendor's resume interface works.
+
+Unit and property tests may inject time, boot identity, process observations,
+provider responses, and crash points to make races deterministic. These tests
+complement rather than replace the real-agent integration matrix.
+
+Real-stack failures are declared as first-class `supervisionFault` events in
+the shared [Scenario Format](Scenario-Format.md#supervision-fault-events) and
+are consumed by the test executor, not by the LLM proxy or agent. The executor
+waits for the event's typed production-observation barrier, records an
+injection intent, applies or heals the real platform fault, verifies the
+resolved process/service/boot/link identity and observed mechanism, persists a
+`FaultInjectionReceipt`, and only then advances the timeline. Release-gate
+scenarios may not replace these events with wall-clock sleeps or arbitrary
+`userCommand` kills. OOM, reboot, partition, and provider-loss classifications
+must be supported by their real substrate evidence rather than a cause label
+from the scenario.
+
+The acceptance matrix includes:
+
+- failure after every persist/allocate/launch/adopt boundary;
+- real process kill, proven OOM, panic/non-zero crash, and vanished process;
+- daemon kill with a surviving runner and daemon kill with a dead runner;
+- host reboot, daemon auto-start, planned maintenance, and hot upgrade;
+- supervisor crash before and after each claim, prerequisite, fence, launch,
+  adoption, completion, and hot-upgrade generation boundary;
+- unchanged prerequisite approval/readiness reuse, changed-command reapproval,
+  mandatory idempotency, and privileged-bootstrap drop proof;
+- local, VM, and devcontainer restart ordering that makes approved
+  prerequisites ready before recovered agent launch;
+- awaiting-input and suspended sessions that must not be restarted;
+- one real interrupted/resumed scenario for every capability marked supported;
+- native auto-continuation, attach-only, waiting-input, and prompt-based wake
+  behavior;
+- daemon-synthesized `SessionSupervision` events for process, runner, daemon,
+  host, executor, provider, and partition incidents, including SSE replay and
+  final UI projection;
+- exact simulator-to-real-server correspondence for representative recover,
+  retry, blocked, adopt, resume, and terminal paths, with a real third-party
+  agent and only its LLM API mocked on the real leg;
+- completion-versus-recovery, input-versus-completion, lease, epoch, PID reuse,
+  and ambiguous-request races;
+- multi-replica takeover and partition tests proving at most one authoritative
+  execution; and
+- all four same/different-executor profile-transition/fork obligation cases,
+  for both developer and agent initiators, plus acknowledged live model switch,
+  cross-agent AHR import, lossy-context consent/approval, idempotent retry,
+  completion race, and crash at every continuation boundary;
+- unsupported versions, missing credentials, corrupt history, and provider
+  outage remaining durable and visible as `recovery_blocked`.
+
+Every test creates a unique log and evidence directory. Successful tests print
+only a compact result. Failed tests print the relevant log paths and sizes,
+not the complete logs. A skipped, credential-blocked, or unsupported agent cell
+is reported as an explicit coverage gap and cannot satisfy a release gate.
+
+## 14. Acceptance invariants
+
+The feature is conforming only when all of these invariants hold:
+
+1. No supervised execution exists without a previously committed open
+   obligation and launch capsule.
+2. No process, daemon, host, executor, or network failure closes an obligation
+   without capability-specific completion proof or an authorized terminal
+   action.
+3. Every `progressing` obligation eventually has one authoritative execution,
+   is actively retrying under policy, or is durably `recovery_blocked` with a
+   visible reason.
+4. At most one execution epoch may publish authoritative output for a session,
+   and no replacement launches before the prior execution is safely fenced.
+5. Recovery preserves the AH session, branch, history, and proven native or
+   remote identity; forks are never reported as resume.
+6. Recovery input matches the proven cause and `WakeBehavior`; attach-only and
+   auto-continuing agents receive no duplicate message.
+7. A supported capability has a passing real-agent interruption/resume test
+   that mocks only the LLM API.
+8. The installed daemon starts automatically and reconciles obligations after
+   daemon and host restart on every platform where supervision is advertised.
+9. Blocked recovery, ambiguous external effects, and exhausted automatic
+   retries remain durable, observable, and operator-actionable.
+10. No new or recovered execution launches before its current
+    `ensure-privileged-session-prerequisites` entries are approved and ready;
+    every bootstrap is idempotent and proves immediate privilege reduction.
+11. Session-scoped resources and runtime references are released only after
+    terminal confirmation; branch cleanup remains a separate authorized
+    obligation.
+12. An in-place agent/model transition preserves the AH session and open continuity
+    obligation, is reconstructed from a durable AHR checkpoint, fences the
+    source epoch before target publication, and retains every superseded
+    executor/resource cleanup obligation until confirmed absent. An
+    acknowledged live model switch preserves the same obligation without
+    inventing replacement-resource cleanup.
+13. A fork commits a distinct child session, branch/resource, and executor
+    assignment obligation before allocation; it may choose any supported
+    agent/model/executor without changing the parent session or obligation.
+    Developer- and agent-initiated requests satisfy the same invariants.
+14. Every classified interruption and material recovery transition is durably
+    represented by an idempotent canonical product event before SSE publication;
+    a daemon successor backfills its own crash/restart observation, while a
+    simulation emits the same UI projection without being counted as production
+    supervision evidence.
+
+Conformance evidence for invariants 1–4 and 10–14 includes the positive and
+negative model checks plus concrete trace refinement required by §12. Passing
+the abstract model without mapped production fault traces, or passing concrete
+tests against a weakened/unverified abstract protocol, is insufficient.
+
+## References
+
+- [Task & Branch Resource Management](Task-Resource-Management.md) — durable
+  resource intent, reconciliation, fencing, STONITH, and branch lifetime.
+- [Session Lifecycle](Session-Lifecycle.md) — durable session identity,
+  dormant/live projection, delivery, and continuation.
+- [RunningAgent](RunningAgent.md) — ephemeral process/transport handle.
+- [Durable Execution State and HA](Durable-Execution-State-and-HA.md) — leases,
+  epochs, multi-replica takeover, and restore behavior.
+- [Daemon Hot Upgrades](Daemon-Hot-Upgrades.md) — cooperative handoff and
+  salvage behavior.
+- [Privileged Session Prerequisites](Privileged-Session-Prerequisites.md) —
+  approval-bound, idempotent privileged environment readiness before launch.
+- [Session Forking Implementation Details](3rd-Party-Agents/Session-Forking-Implementation-Details.md)
+  — AHR-to-target-agent conversion and fork materialization.
+- [Session Leadership Migration](Session-Leadership-Migration.md) — shared
+  AHR fence and cross-executor handoff machinery.
+- [Executor Enrollment](Executor-Enrollment.md#63-service-definition-pattern)
+  — existing checkpoint/control RPCs and continuation-aware `LaunchSession`.
+- [REST Service API](REST-Service/API.md#session-continuation-transitions-and-forks)
+  — initiator-aware discovery, extended fork routes, and transition operations.
+- [Scenario Format](Scenario-Format.md#supervision-fault-events) — declarative
+  crash, reboot, OOM, partition, and healing events consumed by the real-stack
+  test executor.
+- [Agent Session Supervision formal model](Formal/Agent-Session-Supervision/README.md)
+  — executable safety/liveness abstraction, negative controls, and proof
+  boundary.
+- [Specifying Systems](https://lamport.azurewebsites.net/tla/book.html) — TLA+
+  language and specification method.
+- [Safety, Liveness, and Fairness](https://lamport.azurewebsites.net/tla/safety-liveness.pdf)
+  — formal distinction and fairness assumptions used by §12.
+- [Model Checking TLA+ Specifications](https://www.microsoft.com/en-us/research/publication/model-checking-tla-specifications/)
+  — TLC model-checking scope and technique.
+- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code/cli-usage)
+- [Codex resume CLI](https://github.com/openai/codex/blob/main/codex-rs/exec/src/cli.rs)
+- [OpenCode CLI](https://opencode.ai/docs/cli/)
+- [Gemini CLI session management](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md)
+- [Qwen Code headless resume](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/headless.md)
+- [Grok Build sessions](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/17-sessions.md)
+- [GitHub Copilot CLI session continuity](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/chronicle)
+- [Cursor Agent CLI parameters](https://docs.cursor.com/en/cli/reference/parameters)
+- [Amp threads](https://ampcode.com/manual)
+- [AntiGravity resume](https://antigravity.google/docs/cli/commands/resume/)

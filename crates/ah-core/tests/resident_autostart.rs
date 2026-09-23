@@ -1,0 +1,1033 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Fleet Connect M4: the per-user login registration, at its lowest layer.
+//!
+//! Every backend is driven through injected paths and an injected command
+//! runner, so all three platforms and the unsupported case are reachable from
+//! any host. Nothing here touches the developer's real login items.
+//!
+//! Per the project's test-writing guidelines each test writes a unique log file
+//! and prints only its path on failure.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use ah_core::resident::autostart::{
+    AutostartEngine, AutostartError, AutostartPaths, AutostartPlatform, AutostartSpec,
+    AutostartState, CommandOutput, CommandRunner, CommandSpec, DAEMON_APP, LingerState, StartScope,
+    TIER1_APP, WINDOWS_RUN_KEY_PATH, parse_macos_plist_argv,
+};
+use ah_core::resident::{ModeStatus, ModeUnavailable};
+
+// =============================================================================
+// Test log
+// =============================================================================
+
+struct TestLog {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl TestLog {
+    fn create(name: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-core/resident-autostart");
+        fs::create_dir_all(&dir).expect("create test log directory");
+        let path = dir.join(format!("{name}-{}.log", std::process::id()));
+        let file = fs::File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+        self.file.flush().expect("flush test log");
+    }
+
+    fn hint(&self) -> String {
+        let size = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+        format!("log={} ({size} bytes)", self.path.display())
+    }
+}
+
+// =============================================================================
+// A command runner that records everything and emulates just enough supervisor
+// =============================================================================
+
+/// Records every command the engine runs and answers the probes.
+///
+/// Recording is the point: `test_resident_mode_toggles_never_elevate` and
+/// `test_linux_autostart_explains_linger_without_applying_it` are both
+/// assertions about the *set of commands that ran*, and a runner that only
+/// returned values could not support either.
+#[derive(Default)]
+struct FakeSupervisor {
+    commands: Mutex<Vec<CommandSpec>>,
+    /// `HKCU\…\Run` contents, keyed by value name.
+    run_key: Mutex<BTreeMap<String, String>>,
+    /// What `loginctl show-user … --property=Linger` answers, if anything.
+    linger: Mutex<Option<bool>>,
+    /// What `systemctl --user is-enabled` answers, if anything.
+    systemd_is_enabled: Mutex<Option<String>>,
+    /// Labels `launchctl print-disabled` reports as disabled.
+    launchd_disabled: Mutex<Vec<String>>,
+}
+
+impl FakeSupervisor {
+    fn with_linger(self, linger: bool) -> Self {
+        *self.linger.lock().expect("linger") = Some(linger);
+        self
+    }
+
+    fn recorded(&self) -> Vec<String> {
+        self.commands
+            .lock()
+            .expect("commands")
+            .iter()
+            .map(CommandSpec::rendered)
+            .collect()
+    }
+
+    fn ran_any(&self, needle: &str) -> bool {
+        self.recorded().iter().any(|command| command.contains(needle))
+    }
+
+    fn run_value(&self, name: &str) -> Option<String> {
+        self.run_key.lock().expect("run key").get(name).cloned()
+    }
+
+    fn set_run_value(&self, name: &str, value: &str) {
+        self.run_key.lock().expect("run key").insert(name.to_owned(), value.to_owned());
+    }
+
+    fn clear_run_value(&self, name: &str) {
+        self.run_key.lock().expect("run key").remove(name);
+    }
+
+    fn run_key_len(&self) -> usize {
+        self.run_key.lock().expect("run key").len()
+    }
+}
+
+fn ok(stdout: impl Into<String>) -> anyhow::Result<CommandOutput> {
+    Ok(CommandOutput {
+        code: Some(0),
+        stdout: stdout.into(),
+        stderr: String::new(),
+    })
+}
+
+fn failed() -> anyhow::Result<CommandOutput> {
+    Ok(CommandOutput {
+        code: Some(1),
+        stdout: String::new(),
+        stderr: String::new(),
+    })
+}
+
+impl CommandRunner for FakeSupervisor {
+    fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput> {
+        self.commands.lock().expect("commands").push(command.clone());
+        let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+        match (command.program.as_str(), args.as_slice()) {
+            ("loginctl", ["show-user", _, "--property=Linger"]) => {
+                match *self.linger.lock().expect("linger") {
+                    Some(true) => ok("Linger=yes\n"),
+                    Some(false) => ok("Linger=no\n"),
+                    None => failed(),
+                }
+            }
+            ("systemctl", ["--user", "is-enabled", _]) => {
+                match self.systemd_is_enabled.lock().expect("is-enabled").clone() {
+                    Some(answer) => ok(format!("{answer}\n")),
+                    None => failed(),
+                }
+            }
+            ("launchctl", ["print-disabled", _]) => {
+                let disabled = self.launchd_disabled.lock().expect("disabled");
+                let mut out = String::from("disabled services = {\n");
+                for label in disabled.iter() {
+                    out.push_str(&format!("\t\"{label}\" => disabled\n"));
+                }
+                out.push_str("}\n");
+                ok(out)
+            }
+            ("reg", ["add", _, "/v", name, "/t", _, "/d", data, "/f"]) => {
+                self.set_run_value(name, data);
+                ok("")
+            }
+            ("reg", ["delete", _, "/v", name, "/f"]) => {
+                self.clear_run_value(name);
+                ok("")
+            }
+            ("reg", ["query", key, "/v", name]) => match self.run_value(name) {
+                Some(data) => ok(format!("{key}\n    {name}    REG_SZ    {data}\n")),
+                None => failed(),
+            },
+            _ => ok(""),
+        }
+    }
+}
+
+// =============================================================================
+// Fixture
+// =============================================================================
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    paths: AutostartPaths,
+    program: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().to_path_buf();
+        let paths = AutostartPaths::for_test(root.join("home"), Some(root.join("xdg-config")));
+        let program = Self::make_program(&root, "v1");
+        Self {
+            _temp: temp,
+            root,
+            paths,
+            program,
+        }
+    }
+
+    /// A real file on disk, because `status` treats "the program the build would
+    /// register is missing" as `unmanaged`.
+    fn make_program(root: &Path, generation: &str) -> PathBuf {
+        let program = root.join(generation).join("bin").join("ah");
+        fs::create_dir_all(program.parent().expect("parent")).expect("create program dir");
+        fs::write(&program, b"#!/bin/sh\nexit 0\n").expect("write program");
+        program
+    }
+
+    fn spec(&self) -> AutostartSpec {
+        AutostartSpec::new(DAEMON_APP, &self.program)
+            .with_args(["server", "start", "--no-access-point-loop"])
+            .with_environment([("AH_HOME", self.root.join("ah-home").display().to_string())])
+    }
+}
+
+/// The three real backends, so every per-platform assertion runs on every host.
+const BACKENDS: [AutostartPlatform; 3] = [
+    AutostartPlatform::Linux,
+    AutostartPlatform::Macos,
+    AutostartPlatform::Windows,
+];
+
+// =============================================================================
+// test_autostart_status_reflects_external_removal
+// =============================================================================
+
+/// Removing the registration outside Agent Harbor makes `status` report
+/// `disabled` rather than echoing Agent Harbor's own last-written intent, and a
+/// build with no resident unit reports `unmanaged`.
+///
+/// The falsifiable core is the *order*: `enable` is what records the intent, so
+/// a status that remembered anything would still say `enabled` after the
+/// artifact is gone. The removal is done with `fs::remove_file` / a direct
+/// registry edit — never through the engine — so nothing in the production path
+/// is told it happened.
+#[test]
+fn test_autostart_status_reflects_external_removal() {
+    let mut log = TestLog::create("test_autostart_status_reflects_external_removal");
+
+    for platform in BACKENDS {
+        let fixture = Fixture::new();
+        let runner = FakeSupervisor::default().with_linger(false);
+        let engine = AutostartEngine::new(platform, fixture.paths.clone(), DAEMON_APP, &runner)
+            .with_uid(501);
+        let spec = fixture.spec();
+
+        let enabled = engine.enable(&spec).expect("enable must succeed");
+        log.record(format!("{platform:?} after enable: {:?}", enabled.status));
+        assert_eq!(
+            enabled.status.state,
+            AutostartState::Enabled,
+            "{platform:?}: enable must leave the supervisor holding a registration; {}",
+            log.hint()
+        );
+        let registration = enabled
+            .status
+            .registration
+            .clone()
+            .unwrap_or_else(|| panic!("{platform:?}: an enabled registration has an id"));
+
+        // Remove it behind Agent Harbor's back.
+        match platform {
+            AutostartPlatform::Linux | AutostartPlatform::Macos => {
+                fs::remove_file(&registration).expect("remove the registration file");
+            }
+            AutostartPlatform::Windows => {
+                runner.clear_run_value(DAEMON_APP.display_name);
+            }
+            AutostartPlatform::Unsupported => unreachable!(),
+        }
+
+        let after = engine.status(&spec);
+        log.record(format!("{platform:?} after external removal: {after:?}"));
+        assert_eq!(
+            after.state,
+            AutostartState::Disabled,
+            "{platform:?}: a registration removed outside Agent Harbor must read disabled, \
+             not the intent `enable` recorded; {}",
+            log.hint()
+        );
+        assert!(
+            !after.enabled(),
+            "{platform:?}: the convenience accessor must agree; {}",
+            log.hint()
+        );
+        assert_eq!(
+            after.registration,
+            None,
+            "{platform:?}: there is no registration to name; {}",
+            log.hint()
+        );
+
+        // And the shared onboarding shape says "off", not "unavailable": the
+        // user may turn it back on.
+        let mode = ModeStatus::from(&after);
+        assert!(
+            !mode.enabled && mode.available(),
+            "{platform:?}: externally removed is off-but-switchable; mode={mode:?}; {}",
+            log.hint()
+        );
+    }
+
+    // A build that ships no resident unit: the program the registration would
+    // name is not on disk.
+    for platform in BACKENDS {
+        let fixture = Fixture::new();
+        let runner = FakeSupervisor::default();
+        let engine = AutostartEngine::new(platform, fixture.paths.clone(), DAEMON_APP, &runner)
+            .with_uid(501);
+        let missing = AutostartSpec::new(DAEMON_APP, fixture.root.join("no-such-build").join("ah"));
+
+        let status = engine.status(&missing);
+        log.record(format!("{platform:?} unmanaged: {status:?}"));
+        assert_eq!(
+            status.state,
+            AutostartState::Unmanaged,
+            "{platform:?}: a build with no resident unit reports unmanaged; {}",
+            log.hint()
+        );
+        assert!(
+            status.reason.as_deref().is_some_and(|reason| reason.contains("no-such-build")),
+            "{platform:?}: the reason must name what is missing; reason={:?}; {}",
+            status.reason,
+            log.hint()
+        );
+        assert_eq!(
+            ModeStatus::from(&status).unavailable_reason,
+            Some(ModeUnavailable::Unmanaged),
+            "{platform:?}: onboarding renders this disabled with a reason, not hidden; {}",
+            log.hint()
+        );
+
+        // Nothing was written while answering an unmanaged status.
+        assert!(
+            !fixture.paths.home_dir.exists(),
+            "{platform:?}: reporting status must not create the user's login-item \
+             directories; {}",
+            log.hint()
+        );
+    }
+}
+
+// =============================================================================
+// test_autostart_enable_rewrites_stale_program_path
+// =============================================================================
+
+/// A registration pointing at a moved binary is rewritten **in place** on the
+/// next `enable`, and remains a single registration rather than a duplicate.
+///
+/// This is the upgrade / new-Nix-generation case. Both halves are asserted
+/// because either one alone is satisfiable by a bug: a backend that wrote a
+/// second unit under a new name would still "point at the new binary", and a
+/// backend that refused to touch an existing registration would still "leave one
+/// registration".
+#[test]
+fn test_autostart_enable_rewrites_stale_program_path() {
+    let mut log = TestLog::create("test_autostart_enable_rewrites_stale_program_path");
+
+    for platform in BACKENDS {
+        let fixture = Fixture::new();
+        let runner = FakeSupervisor::default().with_linger(false);
+        let engine = AutostartEngine::new(platform, fixture.paths.clone(), DAEMON_APP, &runner)
+            .with_uid(501);
+
+        let old_spec = fixture.spec();
+        let first = engine.enable(&old_spec).expect("first enable");
+        assert_eq!(
+            first.action.as_str(),
+            "installed",
+            "{platform:?}: the first enable installs; {}",
+            log.hint()
+        );
+
+        // Enabling again with the same spec must be a no-op.
+        let again = engine.enable(&old_spec).expect("idempotent enable");
+        assert_eq!(
+            again.action.as_str(),
+            "unchanged",
+            "{platform:?}: enabling twice is a no-op; {}",
+            log.hint()
+        );
+
+        // The binary moves, as it does across an upgrade.
+        let new_program = Fixture::make_program(&fixture.root, "v2");
+        let new_spec = AutostartSpec::new(DAEMON_APP, &new_program)
+            .with_args(["server", "start", "--no-access-point-loop"])
+            .with_environment([(
+                "AH_HOME",
+                fixture.root.join("ah-home").display().to_string(),
+            )]);
+
+        let stale = engine.status(&new_spec);
+        log.record(format!("{platform:?} stale status: {stale:?}"));
+        assert!(
+            stale.stale,
+            "{platform:?}: a registration naming the old path must read stale; {}",
+            log.hint()
+        );
+
+        let rewritten = engine.enable(&new_spec).expect("self-healing enable");
+        log.record(format!("{platform:?} rewritten: {rewritten:?}"));
+        assert_eq!(
+            rewritten.action.as_str(),
+            "rewritten",
+            "{platform:?}: a stale registration is rewritten, not reinstalled; {}",
+            log.hint()
+        );
+        assert!(
+            !rewritten.status.stale,
+            "{platform:?}: after the rewrite nothing is stale; {}",
+            log.hint()
+        );
+        assert_eq!(
+            rewritten.status.program.as_deref(),
+            Some(new_program.as_path()),
+            "{platform:?}: the registration must name the moved binary; {}",
+            log.hint()
+        );
+
+        // Exactly one registration, and the old path appears nowhere in it.
+        match platform {
+            AutostartPlatform::Linux => {
+                let unit_dir = fixture.paths.linux_user_unit_dir();
+                let units: Vec<PathBuf> = fs::read_dir(&unit_dir)
+                    .expect("read unit dir")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "service"))
+                    .collect();
+                log.record(format!("units={units:?}"));
+                assert_eq!(
+                    units.len(),
+                    1,
+                    "{platform:?}: one unit, not a duplicate; found {units:?}; {}",
+                    log.hint()
+                );
+                let unit = fs::read_to_string(&units[0]).expect("read unit");
+                assert!(
+                    !unit.contains(&fixture.program.display().to_string()),
+                    "{platform:?}: the old path must be gone from the unit; {}",
+                    log.hint()
+                );
+                // The enable symlink still points at the one unit.
+                assert_eq!(
+                    fs::read_link(fixture.paths.linux_wants_symlink_path(&DAEMON_APP))
+                        .expect("read wants symlink"),
+                    fixture.paths.linux_unit_path(&DAEMON_APP),
+                    "{platform:?}: the enable symlink must still resolve; {}",
+                    log.hint()
+                );
+            }
+            AutostartPlatform::Macos => {
+                let dir = fixture.paths.macos_launch_agents_dir();
+                let plists: Vec<PathBuf> = fs::read_dir(&dir)
+                    .expect("read LaunchAgents")
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .collect();
+                log.record(format!("plists={plists:?}"));
+                assert_eq!(
+                    plists.len(),
+                    1,
+                    "{platform:?}: one LaunchAgent, not a duplicate; found {plists:?}; {}",
+                    log.hint()
+                );
+                let plist = fs::read_to_string(&plists[0]).expect("read plist");
+                assert_eq!(
+                    parse_macos_plist_argv(&plist).and_then(|argv| argv.first().cloned()),
+                    Some(new_program.display().to_string()),
+                    "{platform:?}: ProgramArguments must name the moved binary; {}",
+                    log.hint()
+                );
+            }
+            AutostartPlatform::Windows => {
+                assert_eq!(
+                    runner.run_key_len(),
+                    1,
+                    "{platform:?}: one Run value, not a duplicate; {}",
+                    log.hint()
+                );
+                let value =
+                    runner.run_value(DAEMON_APP.display_name).expect("the Run value exists");
+                assert!(
+                    value.contains(&new_program.display().to_string())
+                        && !value.contains(&fixture.program.display().to_string()),
+                    "{platform:?}: the Run value must name only the moved binary; value={value}; {}",
+                    log.hint()
+                );
+            }
+            AutostartPlatform::Unsupported => unreachable!(),
+        }
+    }
+}
+
+// =============================================================================
+// test_autostart_reports_unsupported_without_failing_open
+// =============================================================================
+
+/// On a platform with no non-elevating mechanism, `status` reports `unsupported`
+/// and `enable` returns a naming error instead of falling back to an elevated
+/// path.
+///
+/// "Without failing open" is the part that needs teeth: it is asserted as *no
+/// bytes written anywhere under the user's home* and *no command executed at
+/// all*, so a backend that quietly shelled out to `sudo` — or that wrote a
+/// system-scope unit and called it success — fails here rather than in
+/// production.
+#[test]
+fn test_autostart_reports_unsupported_without_failing_open() {
+    let mut log = TestLog::create("test_autostart_reports_unsupported_without_failing_open");
+    let fixture = Fixture::new();
+    let runner = FakeSupervisor::default();
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Unsupported,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    let spec = fixture.spec();
+
+    let status = engine.status(&spec);
+    log.record(format!("status={status:?}"));
+    assert_eq!(
+        status.state,
+        AutostartState::Unsupported,
+        "an unsupported platform reports unsupported; {}",
+        log.hint()
+    );
+    assert_eq!(
+        status.registration,
+        None,
+        "there is no registration to name; {}",
+        log.hint()
+    );
+    assert_eq!(
+        ModeStatus::from(&status).unavailable_reason,
+        Some(ModeUnavailable::UnsupportedPlatform),
+        "onboarding omits or disables the checkbox rather than degrading it; {}",
+        log.hint()
+    );
+
+    for (direction, result) in [
+        ("enable", engine.enable(&spec)),
+        ("disable", engine.disable(&spec)),
+    ] {
+        let err = match result {
+            Err(err) => err,
+            Ok(outcome) => panic!(
+                "{direction} must refuse on an unsupported platform, got {outcome:?}; {}",
+                log.hint()
+            ),
+        };
+        log.record(format!("{direction} error: {err}"));
+        assert!(
+            matches!(err, AutostartError::UnsupportedPlatform { .. }),
+            "{direction} must refuse with the naming error, got {err:?}; {}",
+            log.hint()
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains(std::env::consts::OS),
+            "{direction}'s error must name the platform; message={message}; {}",
+            log.hint()
+        );
+        assert!(
+            message.contains("without administrator privileges"),
+            "{direction}'s error must say why, in the user's terms; message={message}; {}",
+            log.hint()
+        );
+        for forbidden in ["sudo", "run as administrator", "try again with"] {
+            assert!(
+                !message.to_lowercase().contains(forbidden),
+                "{direction}'s error must not suggest an elevated alternative ({forbidden:?}); \
+                 message={message}; {}",
+                log.hint()
+            );
+        }
+    }
+
+    assert!(
+        runner.recorded().is_empty(),
+        "an unsupported platform must run no command at all, ran {:?}; {}",
+        runner.recorded(),
+        log.hint()
+    );
+    assert!(
+        !fixture.paths.home_dir.exists(),
+        "an unsupported platform must write nothing under the user's home; {}",
+        log.hint()
+    );
+}
+
+// =============================================================================
+// test_linux_autostart_explains_linger_without_applying_it
+// =============================================================================
+
+/// With lingering disabled, `enable` succeeds, reports login-scoped start,
+/// prints the `loginctl` command, and does not invoke it.
+///
+/// The negative half is asserted over the recorded command list rather than over
+/// the message, because "we printed the right words" and "we did not run it" are
+/// independent claims and only the second one is the policy.
+#[test]
+fn test_linux_autostart_explains_linger_without_applying_it() {
+    let mut log = TestLog::create("test_linux_autostart_explains_linger_without_applying_it");
+
+    let fixture = Fixture::new();
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(1000);
+    let spec = fixture.spec();
+
+    let outcome = engine.enable(&spec).expect("enable must succeed with lingering off");
+    log.record(format!("outcome={outcome:?}"));
+    log.record(format!("commands={:?}", runner.recorded()));
+
+    assert_eq!(
+        outcome.status.state,
+        AutostartState::Enabled,
+        "lingering being off must not stop the registration; {}",
+        log.hint()
+    );
+    assert_eq!(
+        outcome.status.linger,
+        Some(LingerState::Disabled),
+        "the detected linger state must be reported; {}",
+        log.hint()
+    );
+    assert_eq!(
+        outcome.status.start_scope,
+        Some(StartScope::Login),
+        "without lingering the daemon starts at login, not at boot; {}",
+        log.hint()
+    );
+
+    let explanation = outcome
+        .status
+        .notes
+        .iter()
+        .find(|note| note.contains("loginctl enable-linger"))
+        .unwrap_or_else(|| {
+            panic!(
+                "enable must print the loginctl command; notes={:?}; {}",
+                outcome.status.notes,
+                log.hint()
+            )
+        });
+    assert!(
+        explanation.contains("loginctl enable-linger 1000"),
+        "the printed command must name this user; explanation={explanation}; {}",
+        log.hint()
+    );
+    assert!(
+        explanation.contains("log in") && explanation.contains("boot"),
+        "the explanation must contrast login-scoped with boot-scoped start; \
+         explanation={explanation}; {}",
+        log.hint()
+    );
+
+    // The policy: detected and explained, never applied.
+    assert!(
+        runner.ran_any("loginctl show-user"),
+        "the linger state must actually be probed, or the explanation is a guess; \
+         commands={:?}; {}",
+        runner.recorded(),
+        log.hint()
+    );
+    assert!(
+        !runner.ran_any("enable-linger"),
+        "`loginctl enable-linger` is a system-level policy change and must never be run; \
+         commands={:?}; {}",
+        runner.recorded(),
+        log.hint()
+    );
+    for command in runner.recorded() {
+        assert!(
+            !command.starts_with("sudo") && !command.starts_with("pkexec"),
+            "no command in the enable path may escalate; command={command}; {}",
+            log.hint()
+        );
+    }
+
+    // Positive control: with lingering on, the scope is boot and the hint is
+    // absent — so the assertions above are pinning behaviour, not a constant.
+    let fixture = Fixture::new();
+    let lingering = FakeSupervisor::default().with_linger(true);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &lingering,
+    )
+    .with_uid(1000);
+    let outcome = engine.enable(&fixture.spec()).expect("enable with lingering on");
+    log.record(format!("lingering outcome={outcome:?}"));
+    assert_eq!(
+        outcome.status.linger,
+        Some(LingerState::Enabled),
+        "lingering on must be detected as on; {}",
+        log.hint()
+    );
+    assert_eq!(
+        outcome.status.start_scope,
+        Some(StartScope::Boot),
+        "with lingering the daemon starts at boot; {}",
+        log.hint()
+    );
+    assert!(
+        !outcome.status.notes.iter().any(|note| note.contains("enable-linger")),
+        "there is nothing to suggest when lingering is already on; notes={:?}; {}",
+        outcome.status.notes,
+        log.hint()
+    );
+    assert!(
+        !lingering.ran_any("enable-linger"),
+        "still never applied; commands={:?}; {}",
+        lingering.recorded(),
+        log.hint()
+    );
+}
+
+// =============================================================================
+// Supporting contracts
+// =============================================================================
+
+/// The two apps must not collide on any of the four platform-visible names.
+///
+/// Collapsing them would make `ah server autostart disable` silently unregister
+/// the Tier-1 launcher too.
+#[test]
+fn daemon_and_tier1_registrations_are_independent() {
+    let mut log = TestLog::create("daemon_and_tier1_registrations_are_independent");
+    log.record(format!("tier1={TIER1_APP:?} daemon={DAEMON_APP:?}"));
+    assert_ne!(TIER1_APP.app_id, DAEMON_APP.app_id, "{}", log.hint());
+    assert_ne!(
+        TIER1_APP.display_name,
+        DAEMON_APP.display_name,
+        "{}",
+        log.hint()
+    );
+    assert_ne!(
+        TIER1_APP.systemd_unit_name,
+        DAEMON_APP.systemd_unit_name,
+        "{}",
+        log.hint()
+    );
+    assert!(
+        WINDOWS_RUN_KEY_PATH.starts_with("HKCU"),
+        "the Run key must be the per-user hive, never HKLM; {}",
+        log.hint()
+    );
+}
+
+/// The registration round-trips: whatever each renderer writes, the matching
+/// parser reads back unchanged.
+///
+/// `status` decides staleness by comparing the parsed registration against the
+/// desired one, so a renderer/parser pair that disagreed would report every
+/// registration stale and rewrite it on every `enable`.
+#[test]
+fn rendered_registrations_round_trip_through_their_parsers() {
+    use ah_core::resident::autostart::{
+        parse_linux_unit_argv, parse_linux_unit_environment, parse_macos_plist_environment,
+        parse_windows_run_argv, render_linux_systemd_unit, render_macos_launchd_plist,
+        render_windows_run_value,
+    };
+
+    let mut log = TestLog::create("rendered_registrations_round_trip_through_their_parsers");
+    // Deliberately awkward: spaces, an ampersand, a percent and a dollar, all of
+    // which one escaping scheme or another has to survive.
+    let spec = AutostartSpec::new(DAEMON_APP, "/opt/Agent & Harbor/100% $HOME/ah")
+        .with_args(["server", "start", "--no-access-point-loop"])
+        .with_environment([
+            ("AH_HOME", "/Users/a b/Library/Application Support/ah"),
+            ("XDG_STATE_HOME", "/tmp/100%/state"),
+        ]);
+
+    let unit = render_linux_systemd_unit(&spec).expect("render unit");
+    log.record(unit.clone());
+    assert_eq!(
+        parse_linux_unit_argv(&unit),
+        Some(spec.argv().expect("argv")),
+        "systemd argv round-trip; {}",
+        log.hint()
+    );
+    assert_eq!(
+        parse_linux_unit_environment(&unit),
+        spec.environment,
+        "systemd environment round-trip; {}",
+        log.hint()
+    );
+
+    let plist = render_macos_launchd_plist(&spec).expect("render plist");
+    log.record(plist.clone());
+    assert_eq!(
+        parse_macos_plist_argv(&plist),
+        Some(spec.argv().expect("argv")),
+        "launchd argv round-trip; {}",
+        log.hint()
+    );
+    assert_eq!(
+        parse_macos_plist_environment(&plist),
+        spec.environment,
+        "launchd environment round-trip; {}",
+        log.hint()
+    );
+    assert!(
+        plist.contains("<key>RunAtLoad</key>"),
+        "a registration that does not start at load is not a registration; {}",
+        log.hint()
+    );
+
+    let value = render_windows_run_value(&spec).expect("render run value");
+    log.record(value.clone());
+    assert_eq!(
+        parse_windows_run_argv(&value),
+        Some(spec.argv().expect("argv")),
+        "Run value argv round-trip; {}",
+        log.hint()
+    );
+}
+
+/// The environment capture takes the `DAEMON_IDENTITY_ENV` allowlist and
+/// nothing else — not the per-invocation variables, and not the session-scoped
+/// `AH_*` variables a developer or Nix shell exports.
+#[test]
+fn daemon_identity_environment_captures_what_pins_the_daemon() {
+    use ah_core::resident::autostart::daemon_identity_environment_from;
+
+    let mut log = TestLog::create("daemon_identity_environment_captures_what_pins_the_daemon");
+    let captured = daemon_identity_environment_from([
+        ("HOME".to_owned(), "/home/a".to_owned()),
+        ("AH_HOME".to_owned(), "/home/a/.ah".to_owned()),
+        (
+            "XDG_STATE_HOME".to_owned(),
+            "/home/a/.local/state".to_owned(),
+        ),
+        (
+            "AH_DAEMON_CONTROL_SOCK".to_owned(),
+            "/run/a/d.sock".to_owned(),
+        ),
+        ("AH_REST_PORT".to_owned(), "0".to_owned()),
+        (
+            "AH_DAEMON_PAYLOAD_VERSION".to_owned(),
+            "deadbeef".to_owned(),
+        ),
+        ("AH_DAEMON_READY_TOKEN".to_owned(), "one-shot".to_owned()),
+        ("_AH_TEST_HOME".to_owned(), "/tmp/decoy".to_owned()),
+        // A session-scoped AH_* variable a Nix dev shell exports. Freezing this
+        // into a login item would make the registration stale the moment the
+        // shell moved on.
+        (
+            "AH_INSTALLED_CODEX_VERSIONS".to_owned(),
+            "/nix/store/aaa-codex-1;/nix/store/bbb-codex-2".to_owned(),
+        ),
+        ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ("XDG_CONFIG_HOME".to_owned(), String::new()),
+    ]);
+    log.record(format!("captured={captured:?}"));
+
+    let names: Vec<&str> = captured.iter().map(|(k, _)| k.as_str()).collect();
+    for required in [
+        "HOME",
+        "AH_HOME",
+        "XDG_STATE_HOME",
+        "AH_DAEMON_CONTROL_SOCK",
+        "AH_REST_PORT",
+    ] {
+        assert!(
+            names.contains(&required),
+            "{required} decides which daemon this is and must be carried; names={names:?}; {}",
+            log.hint()
+        );
+    }
+    for denied in [
+        "AH_DAEMON_PAYLOAD_VERSION",
+        "AH_DAEMON_READY_TOKEN",
+        "_AH_TEST_HOME",
+    ] {
+        assert!(
+            !names.contains(&denied),
+            "{denied} is per-invocation and must never be frozen into a registration; {}",
+            log.hint()
+        );
+    }
+    assert!(
+        !names.contains(&"AH_INSTALLED_CODEX_VERSIONS"),
+        "a session-scoped AH_* variable is not daemon identity and must not be frozen \
+         into a login item; names={names:?}; {}",
+        log.hint()
+    );
+    assert!(
+        !names.contains(&"PATH") && !names.contains(&"XDG_CONFIG_HOME"),
+        "unrelated and empty variables are not captured; names={names:?}; {}",
+        log.hint()
+    );
+
+    // Deterministic order, so re-enabling writes byte-identical bytes.
+    let again = daemon_identity_environment_from([
+        ("AH_REST_PORT".to_owned(), "0".to_owned()),
+        (
+            "XDG_STATE_HOME".to_owned(),
+            "/home/a/.local/state".to_owned(),
+        ),
+        (
+            "AH_DAEMON_CONTROL_SOCK".to_owned(),
+            "/run/a/d.sock".to_owned(),
+        ),
+        ("AH_HOME".to_owned(), "/home/a/.ah".to_owned()),
+        ("HOME".to_owned(), "/home/a".to_owned()),
+    ]);
+    assert_eq!(
+        again.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        vec![
+            "HOME",
+            "AH_HOME",
+            "XDG_STATE_HOME",
+            "AH_DAEMON_CONTROL_SOCK",
+            "AH_REST_PORT"
+        ],
+        "the capture order must not depend on the environment's order, or every \
+         re-enable would rewrite the registration; {}",
+        log.hint()
+    );
+}
+
+/// The identity allowlist is partitioned into "which profile" and "which
+/// build", exhaustively and without overlap.
+///
+/// The daemon-start self-heal decides whether a registration belongs to the
+/// daemon that is running by comparing the profile half
+/// (`autostart_self_heal_targets_this_daemon` in `ah-cli`'s daemon runtime), and
+/// it heals the build half. A variable that belonged to neither list would be
+/// silently ignored by that decision: a registration naming a different
+/// `AH_SOMETHING_NEW` would compare equal to this daemon's and be rewritten
+/// under it. So the partition is the invariant, not either list on its own.
+#[test]
+fn daemon_identity_env_is_partitioned_into_profile_and_healable() {
+    use ah_core::resident::autostart::{
+        AUTOSTART_HEALABLE_ENV, DAEMON_IDENTITY_ENV, DAEMON_PROFILE_ENV, daemon_profile_environment,
+    };
+
+    let mut log = TestLog::create("daemon_identity_env_is_partitioned_into_profile_and_healable");
+    log.record(format!(
+        "identity={DAEMON_IDENTITY_ENV:?}\nprofile={DAEMON_PROFILE_ENV:?}\nhealable={AUTOSTART_HEALABLE_ENV:?}"
+    ));
+
+    for name in DAEMON_IDENTITY_ENV {
+        let in_profile = DAEMON_PROFILE_ENV.contains(name);
+        let in_healable = AUTOSTART_HEALABLE_ENV.contains(name);
+        assert!(
+            in_profile ^ in_healable,
+            "{name} is part of a daemon's identity but is classified as \
+             profile={in_profile} healable={in_healable}; every identity variable must be \
+             exactly one of the two, or the self-heal's ownership check silently ignores \
+             it; {}",
+            log.hint()
+        );
+    }
+    for name in DAEMON_PROFILE_ENV.iter().chain(AUTOSTART_HEALABLE_ENV) {
+        assert!(
+            DAEMON_IDENTITY_ENV.contains(name),
+            "{name} is classified but is not captured into a registration at all; {}",
+            log.hint()
+        );
+    }
+    // `AH_BIN` is the one that must be healable: a new Nix generation exports a
+    // new `/nix/store/…/bin/ah` and garbage-collects the old one, which is
+    // precisely the staleness the self-heal exists to repair. Pinning it by name
+    // keeps a future edit from "simplifying" the partition into "everything is
+    // profile", which would make the self-heal a no-op on its own motivating
+    // case.
+    assert_eq!(
+        AUTOSTART_HEALABLE_ENV,
+        ["AH_BIN"],
+        "the upgrade case is exactly AH_BIN moving; {}",
+        log.hint()
+    );
+
+    // The filter normalizes: declaration order on both sides, absent means
+    // absent. Two registrations that name the same profile in a different order
+    // must compare equal, or every daemon start would rewrite the login item.
+    let scoped = vec![
+        ("AH_HOME".to_owned(), "/scratch/agent/ah".to_owned()),
+        ("HOME".to_owned(), "/home/a".to_owned()),
+        ("AH_BIN".to_owned(), "/nix/store/new/bin/ah".to_owned()),
+    ];
+    let real = vec![
+        ("HOME".to_owned(), "/home/a".to_owned()),
+        (
+            "AH_HOME".to_owned(),
+            "/home/a/.config/agent-harbor".to_owned(),
+        ),
+        ("AH_BIN".to_owned(), "/nix/store/old/bin/ah".to_owned()),
+    ];
+    let reordered_real = vec![
+        ("AH_BIN".to_owned(), "/nix/store/old/bin/ah".to_owned()),
+        (
+            "AH_HOME".to_owned(),
+            "/home/a/.config/agent-harbor".to_owned(),
+        ),
+        ("HOME".to_owned(), "/home/a".to_owned()),
+    ];
+    assert_eq!(
+        daemon_profile_environment(&real),
+        daemon_profile_environment(&reordered_real),
+        "order must not decide ownership; {}",
+        log.hint()
+    );
+    assert_ne!(
+        daemon_profile_environment(&real),
+        daemon_profile_environment(&scoped),
+        "a scoped AH_HOME names a different daemon; {}",
+        log.hint()
+    );
+    assert_ne!(
+        daemon_profile_environment(&real),
+        daemon_profile_environment(&[]),
+        "a registration carrying no profile at all is not the same daemon as one that \
+         names a profile; {}",
+        log.hint()
+    );
+    assert!(
+        daemon_profile_environment(&real).iter().all(|(key, _)| key != "AH_BIN"),
+        "AH_BIN must not participate in the ownership decision; {}",
+        log.hint()
+    );
+}

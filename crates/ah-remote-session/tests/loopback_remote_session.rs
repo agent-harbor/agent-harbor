@@ -15,7 +15,7 @@
 //!   * `remote_session_lifecycle_teardown`
 //!
 //! @tag ah-remote-session ssh-remote-sessions m1 loopback layer2
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
@@ -87,7 +87,7 @@ fn require_daemon() -> PathBuf {
 /// second deploy with an unchanged binary skips re-upload — over real ssh.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m1 deploy loopback layer2
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn remote_deploy_uploads_and_checksum_matches() {
     use_short_socket_tmpdir();
@@ -131,7 +131,7 @@ async fn remote_deploy_uploads_and_checksum_matches() {
 /// AF_UNIX socket to the remote daemon and completes an AgentHarborFS handshake.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m1 forward loopback layer2
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn remote_streamlocal_forward_roundtrip() {
     use_short_socket_tmpdir();
@@ -181,7 +181,7 @@ async fn remote_streamlocal_forward_roundtrip() {
 /// leaves no scratch dir or orphan process.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m1 teardown loopback layer2
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn remote_session_lifecycle_teardown() {
     use_short_socket_tmpdir();

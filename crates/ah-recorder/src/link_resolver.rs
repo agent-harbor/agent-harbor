@@ -4,7 +4,7 @@
 //! Executor-side eager file-link resolver + source-map producer.
 //!
 //! This is the workspace-co-located engine described in
-//! `specs/Public/Click-To-Open-File.md` (§"Resolution (the executor's eager
+//! `specs/Click-To-Open-File.md` (§"Resolution (the executor's eager
 //! filter)"). It:
 //!
 //! 1. Builds a **workspace filename index** (`basename -> [relative paths]`) by
@@ -519,7 +519,7 @@ pub struct LineSpans {
 /// a line is overwritten (`\r`) or finalized (`\n`) its link spans are
 /// (re-)emitted against the live content, anchored to the live line index /
 /// `anchor_byte` — mirroring how snapshot associations track the active line
-/// (see `specs/Public/ah-agent-record.md` §7).
+/// (see `specs/ah-agent-record.md` §7).
 pub struct TerminalLinkScanner {
     resolver: LinkResolver,
     grid: Vec<char>,

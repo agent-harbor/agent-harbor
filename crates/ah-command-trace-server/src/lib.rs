@@ -100,7 +100,7 @@ pub type SharedAllowlist = Arc<Mutex<Allowlist>>;
 /// and `AllowlistMatchConsume` atomically matches and, on a hit, removes the
 /// entry (consume-on-match). A poisoned lock fails safe — insert reports "not
 /// inserted" and match reports "route = false" (run local), never routing on an
-/// internal error. @spec specs/Public/Proxy-Driven-Command-Routing.md
+/// internal error. @spec specs/Proxy-Driven-Command-Routing.md
 pub fn handle_allowlist_request(
     allowlist: &SharedAllowlist,
     request: &Request,

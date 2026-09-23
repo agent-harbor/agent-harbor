@@ -61,9 +61,15 @@ jobs:
 
       - name: Sync ah-lib directory
         run: |
-          rsync -av --delete \
-            --exclude='.git' \
-            private/ah-lib/ public/ah-lib/
+          if command -v rsync >/dev/null 2>&1; then
+            rsync -av --delete \
+              --exclude='.git' \
+              private/ah-lib/ public/ah-lib/
+          else
+            rm -rf public/ah-lib
+            mkdir -p public/ah-lib
+            cp -a private/ah-lib/. public/ah-lib/
+          fi
 
           cd public
           if git diff --quiet && git diff --cached --quiet; then

@@ -347,10 +347,12 @@ ensure_privileges() {
 # These are populated by `just generate-install-script` at build time.
 # When empty, installation will fall back to an error message.
 STORE_PATH_x86_64_linux="${STORE_PATH_x86_64_linux:-}"
+STORE_PATH_aarch64_linux="${STORE_PATH_aarch64_linux:-}"
 STORE_PATH_aarch64_darwin="${STORE_PATH_aarch64_darwin:-}"
 
 # Agent bundle store paths (populated by `just generate-install-script`)
 STORE_PATH_AGENTS_x86_64_linux="${STORE_PATH_AGENTS_x86_64_linux:-}"
+STORE_PATH_AGENTS_aarch64_linux="${STORE_PATH_AGENTS_aarch64_linux:-}"
 STORE_PATH_AGENTS_aarch64_darwin="${STORE_PATH_AGENTS_aarch64_darwin:-}"
 
 # Get the embedded store path for the current platform
@@ -362,6 +364,7 @@ get_store_path() {
   local store_path=""
   case "$platform" in
   x86_64-linux) store_path="$STORE_PATH_x86_64_linux" ;;
+  aarch64-linux) store_path="$STORE_PATH_aarch64_linux" ;;
   aarch64-darwin) store_path="$STORE_PATH_aarch64_darwin" ;;
   *) die "Unsupported platform: $platform" ;;
   esac
@@ -386,6 +389,7 @@ get_agents_store_path() {
   local store_path=""
   case "$platform" in
   x86_64-linux) store_path="$STORE_PATH_AGENTS_x86_64_linux" ;;
+  aarch64-linux) store_path="$STORE_PATH_AGENTS_aarch64_linux" ;;
   aarch64-darwin) store_path="$STORE_PATH_AGENTS_aarch64_darwin" ;;
   *) return 1 ;;
   esac
@@ -1345,7 +1349,7 @@ setup_snapshot_daemon_systemd_unit_for_nix_profile() {
   cat >"$tmp_unit" <<EOF
 [Unit]
 Description=Agent Harbor Filesystem Snapshots Daemon
-Documentation=https://github.com/agent-harbor/agent-harbor
+Documentation=https://github.com/agent-harbor/agent-harbor-public
 Documentation=man:ah-fs-snapshots-daemon(1)
 After=network.target local-fs.target
 Wants=zfs.target
@@ -1498,5 +1502,5 @@ setup_snapshot_daemon_launchd_for_macos() {
 # The installer only supports binary cache installation via nix-store.
 # This ensures fast, reproducible installs without requiring source builds.
 # To install from source, clone the repository and build manually:
-#   git clone https://github.com/agent-harbor/agent-harbor
+#   git clone https://github.com/agent-harbor/agent-harbor-public
 #   cd agent-harbor && nix build .#ah

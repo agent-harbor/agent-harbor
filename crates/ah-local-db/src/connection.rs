@@ -23,16 +23,17 @@
 //! - SSL certificates can be verified via `SslMode::VerifyCa` or `SslMode::VerifyFull`
 //! - Connection strings should never be logged with credentials included
 
+use crate::migrations::{
+    POSTGRES_MIGRATOR, SQLITE_MIGRATOR, SchemaGeneration, recreate_legacy_postgres_database,
+    run_postgres_migrations, run_sqlite_migrations, sqlite_schema_generation,
+};
 use fs2::FileExt;
-use sha2::{Digest, Sha384};
 use sqlx::{
     Any, AnyPool, ConnectOptions, Connection, Transaction,
     any::{AnyConnectOptions, AnyPoolOptions, install_default_drivers},
-    migrate::{Migration, Migrator},
     postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode},
     sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
 };
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Once};
@@ -43,192 +44,40 @@ static INSTALL_DRIVERS: Once = Once::new();
 
 const SQLITE_MIGRATION_ACQUIRE_TIMEOUT_FLOOR_SECS: u64 = 240;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
-const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 3] = [
+/// Durability policy for every physical SQLite connection this crate opens.
+///
+/// `synchronous = FULL`, not `NORMAL`. A session supervision obligation that
+/// this process has acknowledged must still be there after the *machine* dies,
+/// not merely after this process exits. Under WAL, `NORMAL` does not fsync the
+/// WAL on each commit, so an OS crash or power loss can lose transactions that
+/// were already reported as committed — the documentation states this outright
+/// ("a transaction committed in WAL mode with synchronous=NORMAL might roll
+/// back following a power loss or system crash"). `FULL` syncs the WAL on every
+/// commit, which is the guarantee the supervision ledger is built on. The cost
+/// is one fsync per write transaction, paid by every SQLite user of this crate;
+/// that is accepted deliberately, because a supervision obligation that can
+/// vanish is worse than a slower one. Batch writes into fewer transactions
+/// rather than relaxing this.
+///
+/// `fullfsync = ON` escalates those syncs to macOS `F_FULLFSYNC`, which asks the
+/// drive to flush its own write cache rather than only the OS page cache. It is
+/// effective on macOS/HFS+/APFS only; on Windows and Linux the pragma is
+/// accepted and reads back as enabled but has no effect. It is set
+/// unconditionally so the policy is one value everywhere and is readable as
+/// such, instead of being platform-conditional configuration.
+///
+/// `journal_mode` is deliberately absent: file databases inherit the persistent
+/// WAL mode established once under the migration lock, and in-memory databases
+/// must keep their native MEMORY journal.
+///
+/// <https://www.sqlite.org/pragma.html#pragma_synchronous>
+/// <https://www.sqlite.org/pragma.html#pragma_fullfsync>
+const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
     ("busy_timeout", "PRAGMA busy_timeout = 60000"),
-    ("synchronous", "PRAGMA synchronous = NORMAL"),
+    ("synchronous", "PRAGMA synchronous = FULL"),
+    ("fullfsync", "PRAGMA fullfsync = ON"),
     ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
 ];
-
-#[derive(Debug, Clone, Copy)]
-struct MigrationChecksumRewrite {
-    version: i64,
-    description: &'static str,
-    label: &'static str,
-    legacy_sqlite_checksum_hex: &'static str,
-    legacy_postgres_checksum_hex: &'static str,
-    current_sqlite_sql: &'static [u8],
-    current_postgres_sql: &'static [u8],
-}
-
-impl MigrationChecksumRewrite {
-    fn legacy_sqlite_checksum(self) -> Vec<u8> {
-        decode_checksum_hex(self.legacy_sqlite_checksum_hex)
-    }
-
-    fn legacy_postgres_checksum(self) -> Vec<u8> {
-        decode_checksum_hex(self.legacy_postgres_checksum_hex)
-    }
-
-    fn current_sqlite_checksum(self) -> Vec<u8> {
-        sha384_checksum(self.current_sqlite_sql)
-    }
-
-    fn current_postgres_checksum(self) -> Vec<u8> {
-        sha384_checksum(self.current_postgres_sql)
-    }
-}
-
-const PLATFORM_SCHEMA_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
-    version: 20260419000001,
-    description: "platform schema",
-    label: "platform-schema",
-    legacy_sqlite_checksum_hex: "c171123d554f55bd8c0ca9f8b15eb32c42d9f42e023a4908ebf1912e6fe843298b4219f0a3a1587e834ba77252a38cdc",
-    legacy_postgres_checksum_hex: "eb7044191bf2a53327c2eb4525f6e4b454d562025e99875ca2c30ecc2b7f16617768bea76c0af15392c4818e3415d113",
-    current_sqlite_sql: include_bytes!("../migrations/20260419000001_platform_schema.up.sql"),
-    current_postgres_sql: include_bytes!(
-        "../migrations/postgres/20260419000001_platform_schema.up.sql"
-    ),
-};
-
-const VAULT_DEVICES_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
-    version: 20260616000001,
-    description: "add vault devices",
-    label: "vault-devices",
-    legacy_sqlite_checksum_hex: "7b9b9763ac26f440161fd8cf8c485dcccb0d5489fe68bb331dae0fdd9c6130d97e918b81500dfb9bffdb5b0ec87652e0",
-    legacy_postgres_checksum_hex: "4cc6f9c050e17536f6acc705e0cc2cdef1d29f4f0cd0f4f096ea5786b23a3ead77de06d161788e5cf08564ff8efea99d",
-    current_sqlite_sql: include_bytes!("../migrations/20260616000001_add_vault_devices.up.sql"),
-    current_postgres_sql: include_bytes!(
-        "../migrations/postgres/20260616000001_add_vault_devices.up.sql"
-    ),
-};
-
-const VAULT_OBJECTS_REWRITE: MigrationChecksumRewrite = MigrationChecksumRewrite {
-    version: 20260616000002,
-    description: "add vault objects",
-    label: "vault-objects",
-    legacy_sqlite_checksum_hex: "c643c392257f0c019b89a0e56d439b25cdc427f4912ef5c293b7f82b6757ac5d5c7f2cc120fc25a3c98bfed8729a1f41",
-    legacy_postgres_checksum_hex: "151c1dcfa118bf934444f8cc0ddad615a22d46b99b111359d31a48140515737b53fe9525e9899cd3f821372bbd22415a",
-    current_sqlite_sql: include_bytes!("../migrations/20260616000002_add_vault_objects.up.sql"),
-    current_postgres_sql: include_bytes!(
-        "../migrations/postgres/20260616000002_add_vault_objects.up.sql"
-    ),
-};
-
-const KNOWN_MIGRATION_CHECKSUM_REWRITES: &[MigrationChecksumRewrite] = &[
-    PLATFORM_SCHEMA_REWRITE,
-    VAULT_DEVICES_REWRITE,
-    VAULT_OBJECTS_REWRITE,
-];
-
-const TENANT_TO_ORG_MIGRATION_VERSION: i64 = 20260721000001;
-const E7D_SQLITE_CHECKSUM_MANIFEST: &str =
-    include_str!("../migration-compatibility/e7d62955a-sqlite.sha384");
-const E7D_POSTGRES_CHECKSUM_MANIFEST: &str =
-    include_str!("../migration-compatibility/e7d62955a-postgres.sha384");
-const E7D_SQLITE_CHECKSUM_MANIFEST_SHA384: &str = "dfa228404462734cc018075d3679b189cf5978126106a02421ce9ebe9c9812f81503b14bf1b09d09745e627386058da4";
-const E7D_POSTGRES_CHECKSUM_MANIFEST_SHA384: &str = "f7f3fb8d45f172f5655b260780e2e0528741bf8dcdb83a62182670d561e2321ef6700576f1660a14245a04b44ae87bf7";
-
-const E7D_SQLITE_ORG_COLUMN_TABLES: &[&str] = &[
-    "agents",
-    "audit_events",
-    "channel_messages",
-    "channel_secrets",
-    "channels",
-    "chat_org_installs",
-    "chat_project_bindings",
-    "chat_rbac_mappings",
-    "chat_room_bindings",
-    "chat_user_bindings",
-    "cloud_image_intents",
-    "delegated_agent_cost_ledger",
-    "delegated_agent_outbound_counters",
-    "delegated_agent_workspace_templates",
-    "delegated_agents",
-    "drafts",
-    "events",
-    "executor_gateways",
-    "feedback_requests",
-    "fs_snapshots",
-    "hosted_executor_assignments",
-    "image_gc_reconciliation_runs",
-    "instance_leases",
-    "login_requests",
-    "repos",
-    "repository_catalog",
-    "runtimes",
-    "scheduled_task_run_extras",
-    "scheduled_task_runs",
-    "scheduled_tasks",
-    "scheduled_tasks_wakeup_signals",
-    "session_suggestions",
-    "sessions",
-    "share_grants",
-    "start_token_uses",
-    "starting_points",
-    "task_launch_params",
-    "tasks",
-    "tenant_data_keys",
-    "vault_devices",
-    "vault_objects",
-    "vault_team_members",
-    "workspaces",
-];
-
-const E7D_POSTGRES_ORG_COLUMN_TABLES: &[&str] = &[
-    "agents",
-    "audit_events",
-    "cloud_image_intents",
-    "drafts",
-    "events",
-    "executor_gateways",
-    "feedback_requests",
-    "fs_snapshots",
-    "hosted_executor_assignments",
-    "image_gc_reconciliation_runs",
-    "instance_leases",
-    "login_requests",
-    "repos",
-    "runtimes",
-    "session_suggestions",
-    "sessions",
-    "share_grants",
-    "starting_points",
-    "task_launch_params",
-    "tasks",
-    "vault_devices",
-    "vault_objects",
-    "vault_team_members",
-    "workspaces",
-];
-
-#[derive(Debug)]
-struct ShortLivedMigrationChecksum {
-    version: i64,
-    filename: &'static str,
-    checksum: Vec<u8>,
-}
-
-#[derive(Debug)]
-struct AppliedMigrationMetadata {
-    description: String,
-    success: bool,
-    checksum: Vec<u8>,
-}
-
-#[derive(Debug)]
-struct MigrationMetadataRewrite {
-    version: i64,
-    old_checksum: Vec<u8>,
-    current_checksum: Vec<u8>,
-}
-
-#[derive(Debug)]
-struct ShortLivedSchemaRepair {
-    rewrites: Vec<MigrationMetadataRewrite>,
-    rename_description: String,
-    rename_checksum: Vec<u8>,
-    insert_rename_record: bool,
-}
 
 /// Install sqlx::any drivers if not already installed.
 ///
@@ -240,265 +89,155 @@ fn ensure_drivers_installed() {
     });
 }
 
-fn sha384_checksum(sql: &[u8]) -> Vec<u8> {
-    Sha384::digest(sql).to_vec()
-}
-
-fn hex_nibble(byte: u8) -> u8 {
-    match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'a'..=b'f' => byte - b'a' + 10,
-        b'A'..=b'F' => byte - b'A' + 10,
-        _ => panic!("invalid checksum hex literal"),
+/// Serialize a native SQLite filename without interpreting path characters as
+/// URI syntax. In particular, Windows' `\\?\` prefix and literal `%`/`#` are
+/// path data, not a query, escape, or fragment. This performs no filesystem I/O.
+/// Relative SQLite-special basenames are qualified with `./` so literal
+/// `:memory:` and `file:...` names cannot select memory or a native SQLite URI.
+/// See <https://www.sqlite.org/uri.html> and SQLx's SQLite connect options.
+pub fn sqlite_url_from_path(path: &Path) -> crate::Result<String> {
+    if path.as_os_str().is_empty() || path.to_str().is_none() {
+        return Err(crate::Error::generic(
+            "SQLite filename must be nonempty UTF-8",
+        ));
     }
+    let text = path.to_str().expect("UTF-8 checked above");
+    let qualified;
+    let filename = if text == ":memory:" || text.starts_with("file:") {
+        qualified = Path::new(".").join(path);
+        qualified.as_path()
+    } else {
+        path
+    };
+    Ok(SqliteConnectOptions::new()
+        .filename(filename)
+        .create_if_missing(true)
+        .to_url_lossy()
+        .to_string())
 }
 
-fn decode_checksum_hex(hex: &str) -> Vec<u8> {
-    assert_eq!(hex.len() % 2, 0, "checksum hex literal must be even");
-
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]))
-        .collect()
-}
-
-fn parse_short_lived_checksum_manifest(
-    manifest: &'static str,
-    expected_manifest_sha384: &str,
-    expected_entries: usize,
-    backend: &str,
-) -> crate::Result<Vec<ShortLivedMigrationChecksum>> {
-    if sha384_checksum(manifest.as_bytes()) != decode_checksum_hex(expected_manifest_sha384) {
-        return Err(crate::Error::migration(format!(
-            "{backend} e7d62955a compatibility manifest changed"
-        )));
+/// Parse a SQLite URL into the connect options SQLx will open.
+///
+/// This is the single place a SQLite URL becomes `SqliteConnectOptions`: the
+/// migration lock path, the in-memory decision, the migration pool and the
+/// runtime pool's normalized URL all derive from its result, so they cannot
+/// disagree about which file is opened.
+///
+/// On Windows, `sqlite:\\?\C:\...` (a native canonical path concatenated after
+/// the scheme, as existing daemon callers do) is defined as a native filename:
+/// its namespace `?` and any literal `%`/`#` are path data. Only a SUBSEQUENT
+/// `?` starts ordinary SQLx query options.
+fn sqlite_connect_options(url: &str) -> crate::Result<SqliteConnectOptions> {
+    #[cfg(windows)]
+    if let Some(native) = url.strip_prefix(r"sqlite:\\?\") {
+        let (filename, query) =
+            native.split_once('?').map_or((native, None), |(p, q)| (p, Some(q)));
+        let path = PathBuf::from(format!(r"\\?\{filename}"));
+        let encoded = sqlite_url_from_path(&path)?;
+        let mut options_url = SqliteConnectOptions::from_str(&encoded)?.to_url_lossy();
+        if let Some(query) = query {
+            options_url.set_query(Some(query));
+        }
+        return SqliteConnectOptions::from_str(options_url.as_str()).map_err(Into::into);
     }
-
-    let mut entries = Vec::with_capacity(expected_entries);
-    let mut previous_version = None;
-    for line in manifest.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
-        let (checksum_hex, filename) = line.split_once("  ").ok_or_else(|| {
-            crate::Error::migration(format!(
-                "invalid {backend} e7d62955a compatibility manifest line: {line:?}"
-            ))
-        })?;
-        if checksum_hex.len() != 96 || !checksum_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(crate::Error::migration(format!(
-                "invalid SHA-384 in {backend} e7d62955a compatibility manifest: {filename}"
-            )));
-        }
-        let (version_text, _) = filename.split_once('_').ok_or_else(|| {
-            crate::Error::migration(format!(
-                "invalid migration filename in {backend} e7d62955a compatibility manifest: \
-                 {filename}"
-            ))
-        })?;
-        if !filename.ends_with(".up.sql") {
-            return Err(crate::Error::migration(format!(
-                "non-up migration in {backend} e7d62955a compatibility manifest: {filename}"
-            )));
-        }
-        let version = version_text.parse::<i64>().map_err(|error| {
-            crate::Error::migration(format!(
-                "invalid migration version in {backend} e7d62955a compatibility manifest \
-                 ({filename}): {error}"
-            ))
-        })?;
-        if previous_version.is_some_and(|previous| previous >= version) {
-            return Err(crate::Error::migration(format!(
-                "{backend} e7d62955a compatibility manifest is not strictly version-sorted at \
-                 {filename}"
-            )));
-        }
-        previous_version = Some(version);
-        entries.push(ShortLivedMigrationChecksum {
-            version,
-            filename,
-            checksum: decode_checksum_hex(checksum_hex),
-        });
-    }
-
-    if entries.len() != expected_entries {
-        return Err(crate::Error::migration(format!(
-            "{backend} e7d62955a compatibility manifest has {} entries, expected \
-             {expected_entries}",
-            entries.len()
-        )));
-    }
-    Ok(entries)
+    SqliteConnectOptions::from_str(url).map_err(Into::into)
 }
 
-fn current_up_migration<'a>(
-    migrator: &'a Migrator,
-    version: i64,
-    backend: &str,
-) -> crate::Result<&'a Migration> {
-    migrator
-        .iter()
-        .find(|migration| {
-            migration.version == version && migration.migration_type.is_up_migration()
-        })
-        .ok_or_else(|| {
-            crate::Error::migration(format!(
-                "{backend} migration {version} required by e7d62955a compatibility is missing"
-            ))
-        })
+/// Decode SQLite's native `file:` layer, which remains inside SQLx's filename.
+///
+/// SQLx keeps a leading `file:` as part of the filename it hands to
+/// `sqlite3_open_v2`, and the bundled SQLite is built with `SQLITE_USE_URI`,
+/// so SQLite itself then parses that filename as a URI. Unlike a generic file
+/// URL, `file:relative` stays relative. SQLite ignores fragments and applies
+/// its own percent decoding after SQLx's URL decoding.
+/// <https://www.sqlite.org/uri.html#the_uri_path>
+fn sqlite_native_uri_options(
+    options: &SqliteConnectOptions,
+) -> crate::Result<Option<SqliteConnectOptions>> {
+    let Some(uri) = options.get_filename().to_str().and_then(|name| name.strip_prefix("file:"))
+    else {
+        return Ok(None);
+    };
+    let uri = uri.split('#').next().unwrap_or_default();
+    let mut path_and_query = uri.to_owned();
+    if let Some(authority_path) = uri.strip_prefix("//") {
+        let (authority, path) = authority_path.split_once('/').unwrap_or((authority_path, ""));
+        if !authority.is_empty() && authority != "localhost" {
+            return Err(crate::Error::generic(
+                "SQLite file URI authority must be empty or localhost",
+            ));
+        }
+        path_and_query = format!("/{path}");
+    }
+    Ok(Some(SqliteConnectOptions::from_str(&format!(
+        "sqlite:{path_and_query}"
+    ))?))
 }
 
-fn build_short_lived_schema_repair(
-    migrator: &Migrator,
-    manifest: &'static str,
-    manifest_sha384: &str,
-    expected_entries: usize,
-    backend: &str,
-    applied: &HashMap<i64, AppliedMigrationMetadata>,
-    schema_is_org_only: bool,
-) -> crate::Result<Option<ShortLivedSchemaRepair>> {
-    let entries =
-        parse_short_lived_checksum_manifest(manifest, manifest_sha384, expected_entries, backend)?;
-    let rename_migration =
-        current_up_migration(migrator, TENANT_TO_ORG_MIGRATION_VERSION, backend)?;
-    let rename_record = applied.get(&TENANT_TO_ORG_MIGRATION_VERSION);
-    let short_lived_checksum_count = entries
-        .iter()
-        .filter(|entry| {
-            applied
-                .get(&entry.version)
-                .is_some_and(|record| record.checksum == entry.checksum)
-        })
-        .count();
-    let has_short_lived_checksum = short_lived_checksum_count > 0;
-
-    if !schema_is_org_only {
-        if has_short_lived_checksum || rename_record.is_some() {
-            return Err(crate::Error::migration(format!(
-                "{backend} migration metadata indicates an org schema, but the isolation root \
-                 is not exactly orgs"
-            )));
+/// Match SQLite's Windows VFS after every URI layer has decoded its filename.
+/// This is shared by ordinary SQLx URLs and SQLite's nested native file: URIs.
+fn sqlite_storage_path(path: &Path) -> crate::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        // SQLite's Windows VFS applies its drive-prefix rule to the DECODED
+        // filename, after native URI parsing. An encoded colon/slash must not
+        // leave our lock rooted at /C: while SQLite opens C: instead.
+        let filename = path
+            .to_str()
+            .ok_or_else(|| crate::Error::generic("SQLite file URI filename must be UTF-8"))?;
+        if filename.as_bytes().first() == Some(&b'/')
+            && filename.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+            && filename.as_bytes().get(2) == Some(&b':')
+        {
+            if !matches!(filename.as_bytes().get(3), Some(b'/' | b'\\')) {
+                return Err(crate::Error::generic(
+                    "SQLite Windows drive URI must use an absolute /X:/ path",
+                ));
+            }
+            return Ok(PathBuf::from(&filename[1..]));
         }
+    }
+    Ok(path.to_owned())
+}
+
+fn sqlite_options_are_memory(options: &SqliteConnectOptions) -> crate::Result<bool> {
+    let is_memory = |options: &SqliteConnectOptions| {
+        options
+            .to_url_lossy()
+            .query_pairs()
+            .any(|(key, value)| key == "mode" && value == "memory")
+    };
+    Ok(is_memory(options) || sqlite_native_uri_options(options)?.as_ref().is_some_and(is_memory))
+}
+
+/// The file behind a SQLite URL, or `None` for in-memory databases.
+///
+/// Derived from [`sqlite_connect_options`] rather than by hand, so `sqlite:`
+/// and `sqlite://` forms, percent-encoded paths (which
+/// [`sqlite_url_from_path`] produces) and nested native `file:` URIs all
+/// resolve to the same file SQLite will open. This path is what the migration
+/// lock is derived from and what a legacy database deletion removes, so it
+/// must never name a different file than the one being opened. An
+/// unparseable URL is an error, never a silent "no file" that would skip the
+/// migration lock.
+fn sqlite_file_path_from_url(url: &str) -> crate::Result<Option<PathBuf>> {
+    if !url.starts_with("sqlite:") {
         return Ok(None);
     }
-
-    if let Some(record) = rename_record {
-        if !record.success
-            || record.description != rename_migration.description
-            || record.checksum.as_slice() != rename_migration.checksum.as_ref()
-        {
-            return Err(crate::Error::migration(format!(
-                "{backend} tenant-to-org migration metadata is inconsistent"
-            )));
-        }
-        if !has_short_lived_checksum {
-            return Ok(None);
-        }
-        return Err(crate::Error::migration(format!(
-            "{backend} migration metadata mixes the applied tenant-to-org migration with \
-             short-lived e7d62955a checksums"
-        )));
+    let options = sqlite_connect_options(url)?;
+    if sqlite_options_are_memory(&options)? || options.get_filename().as_os_str().is_empty() {
+        return Ok(None);
     }
-
-    let recognized_checksum_count = entries
-        .iter()
-        .filter(|entry| {
-            let Some(record) = applied.get(&entry.version) else {
-                return false;
-            };
-            let Ok(migration) = current_up_migration(migrator, entry.version, backend) else {
-                return false;
-            };
-            record.checksum == entry.checksum
-                || record.checksum.as_slice() == migration.checksum.as_ref()
-        })
-        .count();
-    if short_lived_checksum_count > 0
-        && short_lived_checksum_count < entries.len()
-        && recognized_checksum_count == entries.len()
-    {
-        return Err(crate::Error::migration(format!(
-            "{backend} migration metadata mixes short-lived e7d62955a and immutable checksums"
-        )));
-    }
-    if short_lived_checksum_count == 0 {
-        return Err(crate::Error::migration(format!(
-            "{backend} org schema has no tenant-to-org migration record or complete \
-             short-lived e7d62955a checksum set"
-        )));
-    }
-
-    let mut rewrites = Vec::new();
-    for entry in entries {
-        let migration = current_up_migration(migrator, entry.version, backend)?;
-        let expected_description = entry
-            .filename
-            .strip_suffix(".up.sql")
-            .and_then(|name| name.split_once('_').map(|(_, description)| description))
-            .expect("validated compatibility migration filename")
-            .replace('_', " ");
-        if migration.description != expected_description {
-            return Err(crate::Error::migration(format!(
-                "{backend} compatibility entry {} resolves to description {:?}, expected {:?}",
-                entry.filename, migration.description, expected_description
-            )));
-        }
-
-        let record = applied.get(&entry.version).ok_or_else(|| {
-            crate::Error::migration(format!(
-                "{backend} e7d62955a schema is missing applied migration {}",
-                entry.version
-            ))
-        })?;
-        if !record.success || record.description != migration.description {
-            return Err(crate::Error::migration(format!(
-                "{backend} applied migration {} has inconsistent status or description",
-                entry.version
-            )));
-        }
-        if record.checksum != entry.checksum {
-            return Err(crate::Error::migration(format!(
-                "{backend} applied migration {} has an unknown checksum",
-                entry.version
-            )));
-        }
-        rewrites.push(MigrationMetadataRewrite {
-            version: entry.version,
-            old_checksum: entry.checksum,
-            current_checksum: migration.checksum.to_vec(),
-        });
-    }
-
-    Ok(Some(ShortLivedSchemaRepair {
-        rewrites,
-        rename_description: rename_migration.description.to_string(),
-        rename_checksum: rename_migration.checksum.to_vec(),
-        insert_rename_record: rename_record.is_none(),
-    }))
+    Ok(Some(sqlite_storage_path(
+        sqlite_native_uri_options(&options)?.as_ref().unwrap_or(&options).get_filename(),
+    )?))
 }
 
-fn sqlite_file_path_from_url(url: &str) -> Option<PathBuf> {
-    let raw_path = url.strip_prefix("sqlite:")?;
-    let (raw_path, query) =
-        raw_path.split_once('?').map_or((raw_path, ""), |(path, query)| (path, query));
-    if query.split('&').any(|part| part == "mode=memory") {
-        return None;
+fn sqlite_url_is_memory(url: &str) -> crate::Result<bool> {
+    if !url.starts_with("sqlite:") {
+        return Ok(false);
     }
-    let raw_path = raw_path.strip_prefix("file:").unwrap_or(raw_path);
-    if raw_path.is_empty() || raw_path == ":memory:" || raw_path.starts_with(":memory:?") {
-        return None;
-    }
-    Some(PathBuf::from(raw_path))
-}
-
-fn sqlite_url_is_memory(url: &str) -> bool {
-    let Some(raw_path) = url.strip_prefix("sqlite:") else {
-        return false;
-    };
-    let (raw_path, query) =
-        raw_path.split_once('?').map_or((raw_path, ""), |(path, query)| (path, query));
-    if query.split('&').any(|part| part == "mode=memory") {
-        return true;
-    }
-    let raw_path = raw_path.strip_prefix("file:").unwrap_or(raw_path);
-    raw_path == ":memory:" || raw_path.starts_with(":memory:?")
+    sqlite_options_are_memory(&sqlite_connect_options(url)?)
 }
 
 fn unique_sqlite_memory_url() -> String {
@@ -518,7 +257,7 @@ fn sqlite_migration_lock_path(db_path: &Path) -> PathBuf {
 }
 
 async fn acquire_sqlite_migration_lock(url: &str) -> crate::Result<Option<std::fs::File>> {
-    let Some(db_path) = sqlite_file_path_from_url(url) else {
+    let Some(db_path) = sqlite_file_path_from_url(url)? else {
         return Ok(None);
     };
     let lock_path = sqlite_migration_lock_path(&db_path);
@@ -601,671 +340,126 @@ fn sqlite_journal_mode_requires_wal_transition(current_mode: &str) -> bool {
     !current_mode.eq_ignore_ascii_case("wal")
 }
 
-async fn repair_known_migration_checksums_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
-    let migrations_table_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| {
-        crate::Error::generic(format!(
-            "Failed to inspect SQLite migration metadata: {}",
-            e
-        ))
-    })?;
-
-    if migrations_table_count == 0 {
-        return Ok(());
-    }
-
-    for rewrite in KNOWN_MIGRATION_CHECKSUM_REWRITES {
-        repair_known_migration_checksum_for_sqlite(pool, *rewrite).await?;
-    }
-
-    Ok(())
+/// The connect options every SQLite migration connection is established with.
+///
+/// File databases are transitioned to WAL explicitly by the caller, after
+/// connecting without a journal-mode assignment. WAL is persistent, so an
+/// existing WAL database must not re-request that lock-taking transition on
+/// each open. In-memory SQLite keeps its native MEMORY journal mode.
+///
+/// - `busy_timeout(60s)` lets a contending writer wait for an active write
+///   transaction to drain instead of failing immediately with SQLITE_BUSY
+///   (errno 5, the "database is locked" surface). This is installed by
+///   SQLite before SQLx executes connection PRAGMAs.
+///
+/// - `wal_autocheckpoint(100)` (pages) bounds WAL growth during migrations.
+///   One hundred default-sized pages is roughly 400 KiB: frequent enough to
+///   avoid a large migration WAL, without paying a checkpoint cost for every
+///   statement.
+///
+/// - `synchronous = FULL` and `fullfsync = ON` are the same durability policy
+///   the runtime pool applies; see `SQLITE_RUNTIME_CONNECTION_PRAGMAS`.
+///   Migrations are the one place that rewrites schema, so a torn upgrade is
+///   the worst thing a crash here can leave behind; the policy must not start
+///   only once migrations are done. `busy_timeout` stays the native builder
+///   call so SQLite installs the busy handler before SQLx executes any of
+///   these PRAGMAs.
+fn sqlite_migration_connect_options(url: &str) -> crate::Result<SqliteConnectOptions> {
+    Ok(sqlite_connect_options(url)
+        .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
+        .create_if_missing(true)
+        .busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .pragma("synchronous", "FULL")
+        .pragma("fullfsync", "ON")
+        .pragma("wal_autocheckpoint", "100"))
 }
 
-async fn repair_known_migration_checksum_for_sqlite(
-    pool: &SqlitePool,
-    rewrite: MigrationChecksumRewrite,
-) -> crate::Result<()> {
-    let applied: Option<(String, i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = ?",
-    )
-    .bind(rewrite.version)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        crate::Error::generic(format!(
-            "Failed to inspect SQLite {} migration metadata: {}",
-            rewrite.label, e
-        ))
-    })?;
+/// Open the single-connection pool the SQLite open path migrates through.
+async fn connect_sqlite_migration_pool(
+    migration_url: &str,
+    config: &PoolConfig,
+) -> crate::Result<SqlitePool> {
+    let sqlite_options = sqlite_migration_connect_options(migration_url)?;
 
-    let Some((description, success, checksum)) = applied else {
-        return Ok(());
-    };
-
-    if description != rewrite.description
-        || success == 0
-        || checksum != rewrite.legacy_sqlite_checksum()
-    {
-        return Ok(());
-    }
-
-    let current_checksum = rewrite.current_sqlite_checksum();
-    let result =
-        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?")
-            .bind(current_checksum)
-            .bind(rewrite.version)
-            .bind(checksum)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                crate::Error::generic(format!(
-                    "Failed to repair SQLite {} migration checksum: {}",
-                    rewrite.label, e
-                ))
-            })?;
-
-    if result.rows_affected() > 0 {
-        tracing::warn!(
-            version = rewrite.version,
-            migration = rewrite.label,
-            "repaired known SQLx checksum mismatch for rewritten SQLite migration"
-        );
-    }
-
-    Ok(())
-}
-
-async fn repair_known_migration_checksums_for_postgres(
-    connection: &mut sqlx::PgConnection,
-) -> crate::Result<()> {
-    let migrations_table_name: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(|e| {
-                crate::Error::generic(format!(
-                    "Failed to inspect PostgreSQL migration metadata: {}",
-                    e
-                ))
-            })?;
-
-    if migrations_table_name.is_none() {
-        return Ok(());
-    }
-
-    for rewrite in KNOWN_MIGRATION_CHECKSUM_REWRITES {
-        repair_known_migration_checksum_for_postgres(connection, *rewrite).await?;
-    }
-
-    Ok(())
-}
-
-async fn repair_known_migration_checksum_for_postgres(
-    connection: &mut sqlx::PgConnection,
-    rewrite: MigrationChecksumRewrite,
-) -> crate::Result<()> {
-    let applied: Option<(String, bool, Vec<u8>)> = sqlx::query_as(
-        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = $1",
-    )
-    .bind(rewrite.version)
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(|e| {
-        crate::Error::generic(format!(
-            "Failed to inspect PostgreSQL {} migration metadata: {}",
-            rewrite.label, e
-        ))
-    })?;
-
-    let Some((description, success, checksum)) = applied else {
-        return Ok(());
-    };
-
-    if description != rewrite.description
-        || !success
-        || checksum != rewrite.legacy_postgres_checksum()
-    {
-        return Ok(());
-    }
-
-    let current_checksum = rewrite.current_postgres_checksum();
-    let result = sqlx::query(
-        "UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2 AND checksum = $3",
-    )
-    .bind(current_checksum)
-    .bind(rewrite.version)
-    .bind(checksum)
-    .execute(&mut *connection)
-    .await
-    .map_err(|e| {
-        crate::Error::generic(format!(
-            "Failed to repair PostgreSQL {} migration checksum: {}",
-            rewrite.label, e
-        ))
-    })?;
-
-    if result.rows_affected() > 0 {
-        tracing::warn!(
-            version = rewrite.version,
-            migration = rewrite.label,
-            "repaired known SQLx checksum mismatch for rewritten PostgreSQL migration"
-        );
-    }
-
-    Ok(())
-}
-
-async fn repair_e7d_tenant_to_org_metadata_for_sqlite(pool: &SqlitePool) -> crate::Result<()> {
-    let migrations_table_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite migration metadata for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if migrations_table_count == 0 {
-        return Ok(());
-    }
-
-    let migrator = sqlx::migrate!("./migrations");
-    let mut transaction = pool.begin().await.map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to begin SQLite e7d62955a compatibility transaction: {error}"
-        ))
-    })?;
-    let rows: Vec<(i64, String, i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT version, description, success, checksum FROM _sqlx_migrations ORDER BY version",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to read SQLite migration metadata for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    let applied: HashMap<i64, AppliedMigrationMetadata> = rows
-        .into_iter()
-        .map(|(version, description, success, checksum)| {
-            (
-                version,
-                AppliedMigrationMetadata {
-                    description,
-                    success: success != 0,
-                    checksum,
-                },
-            )
+    // Keep a 240s floor above sqlx's default 30s budget when pre-establishing
+    // `min_connections`, and honor a larger caller-provided
+    // `PoolConfig.connect_timeout`. Under `just test-rust` parallel load the
+    // first SQLite open can stall on disk-saturated fsyncs from sibling test
+    // daemons; too-small budgets surface as "pool timed out while waiting for
+    // an open connection" before the WAL header can be written.
+    SqlitePoolOptions::new()
+        .min_connections(1)
+        .max_connections(1)
+        .acquire_timeout(sqlite_migration_acquire_timeout(config))
+        .connect_with(sqlite_options)
+        .await
+        .map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to connect SQLite pool for migrations: {}",
+                e
+            ))
         })
-        .collect();
-    let isolation_roots: (i64, i64) = sqlx::query_as(
-        "SELECT \
-             COUNT(*) FILTER (WHERE name = 'orgs'), \
-             COUNT(*) FILTER (WHERE name = 'tenants') \
-         FROM sqlite_master WHERE type = 'table'",
-    )
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite isolation root for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    let Some(repair) = build_short_lived_schema_repair(
-        &migrator,
-        E7D_SQLITE_CHECKSUM_MANIFEST,
-        E7D_SQLITE_CHECKSUM_MANIFEST_SHA384,
-        31,
-        "SQLite",
-        &applied,
-        isolation_roots == (1, 0),
-    )?
-    else {
-        transaction.rollback().await.map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to close no-op SQLite e7d62955a compatibility transaction: {error}"
-            ))
-        })?;
-        return Ok(());
-    };
-
-    let legacy_columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT objects.name, columns.name \
-         FROM sqlite_master AS objects \
-         JOIN pragma_table_info(objects.name) AS columns \
-         WHERE objects.type = 'table' AND columns.name = 'tenant_id' \
-         ORDER BY objects.name",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite legacy columns for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if !legacy_columns.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "SQLite e7d62955a org schema still contains tenant_id columns: {legacy_columns:?}"
-        )));
-    }
-    let org_column_tables: HashSet<String> = sqlx::query_scalar(
-        "SELECT DISTINCT objects.name \
-         FROM sqlite_master AS objects \
-         JOIN pragma_table_info(objects.name) AS columns \
-         WHERE objects.type = 'table' AND columns.name = 'org_id'",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite org columns for e7d62955a compatibility: {error}"
-        ))
-    })?
-    .into_iter()
-    .collect();
-    let missing_org_tables: Vec<&str> = E7D_SQLITE_ORG_COLUMN_TABLES
-        .iter()
-        .copied()
-        .filter(|table| !org_column_tables.contains(*table))
-        .collect();
-    if !missing_org_tables.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "SQLite e7d62955a org schema is missing org_id columns: {missing_org_tables:?}"
-        )));
-    }
-    let tenant_foreign_keys: Vec<(String, String)> = sqlx::query_as(
-        "SELECT objects.name, foreign_keys.\"from\" \
-         FROM sqlite_master AS objects \
-         JOIN pragma_foreign_key_list(objects.name) AS foreign_keys \
-         WHERE objects.type = 'table' AND foreign_keys.\"table\" = 'tenants' \
-         ORDER BY objects.name, foreign_keys.\"from\"",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect SQLite foreign keys for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if !tenant_foreign_keys.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "SQLite e7d62955a org schema retains tenant foreign keys: {tenant_foreign_keys:?}"
-        )));
-    }
-
-    for rewrite in &repair.rewrites {
-        let result = sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = ? \
-             WHERE version = ? AND checksum = ? AND success = 1",
-        )
-        .bind(&rewrite.current_checksum)
-        .bind(rewrite.version)
-        .bind(&rewrite.old_checksum)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to repair SQLite migration {} from e7d62955a: {error}",
-                rewrite.version
-            ))
-        })?;
-        if result.rows_affected() != 1 {
-            return Err(crate::Error::migration(format!(
-                "SQLite migration {} changed concurrently during e7d62955a repair",
-                rewrite.version
-            )));
-        }
-    }
-    if repair.insert_rename_record {
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations \
-                 (version, description, success, checksum, execution_time) \
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(TENANT_TO_ORG_MIGRATION_VERSION)
-        .bind(&repair.rename_description)
-        .bind(&repair.rename_checksum)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to record SQLite tenant-to-org migration for e7d62955a schema: {error}"
-            ))
-        })?;
-    }
-
-    for rewrite in &repair.rewrites {
-        let checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(rewrite.version)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(|error| {
-                    crate::Error::migration(format!(
-                        "failed to verify repaired SQLite migration {}: {error}",
-                        rewrite.version
-                    ))
-                })?;
-        if checksum != rewrite.current_checksum {
-            return Err(crate::Error::migration(format!(
-                "SQLite migration {} did not reach its immutable checksum",
-                rewrite.version
-            )));
-        }
-    }
-    let rename_record: (String, i64, Vec<u8>) = sqlx::query_as(
-        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = ?",
-    )
-    .bind(TENANT_TO_ORG_MIGRATION_VERSION)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to verify SQLite tenant-to-org migration metadata: {error}"
-        ))
-    })?;
-    if rename_record
-        != (
-            repair.rename_description.clone(),
-            1,
-            repair.rename_checksum.clone(),
-        )
-    {
-        return Err(crate::Error::migration(
-            "SQLite tenant-to-org migration metadata verification failed",
-        ));
-    }
-
-    transaction.commit().await.map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to commit SQLite e7d62955a compatibility repair: {error}"
-        ))
-    })?;
-    tracing::warn!(
-        repaired_migrations = repair.rewrites.len(),
-        "repaired short-lived e7d62955a SQLite migration metadata"
-    );
-    Ok(())
 }
 
-async fn repair_e7d_tenant_to_org_metadata_for_postgres(
-    connection: &mut sqlx::PgConnection,
-) -> crate::Result<()> {
-    let migrations_table_name: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(|error| {
-                crate::Error::migration(format!(
-                    "failed to inspect PostgreSQL migration metadata for e7d62955a compatibility: \
-                     {error}"
-                ))
-            })?;
-    if migrations_table_name.is_none() {
-        return Ok(());
-    }
-
-    let migrator = sqlx::migrate!("./migrations/postgres");
-    let mut transaction = connection.begin().await.map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to begin PostgreSQL e7d62955a compatibility transaction: {error}"
-        ))
-    })?;
-    let rows: Vec<(i64, String, bool, Vec<u8>)> = sqlx::query_as(
-        "SELECT version, description, success, checksum FROM _sqlx_migrations ORDER BY version",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to read PostgreSQL migration metadata for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    let applied: HashMap<i64, AppliedMigrationMetadata> = rows
-        .into_iter()
-        .map(|(version, description, success, checksum)| {
-            (
-                version,
-                AppliedMigrationMetadata {
-                    description,
-                    success,
-                    checksum,
-                },
-            )
-        })
-        .collect();
-    let isolation_roots: (i64, i64) = sqlx::query_as(
-        "SELECT \
-             COUNT(*) FILTER (WHERE table_name = 'orgs'), \
-             COUNT(*) FILTER (WHERE table_name = 'tenants') \
-         FROM information_schema.tables WHERE table_schema = current_schema()",
-    )
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect PostgreSQL isolation root for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if isolation_roots == (1, 1) {
-        // The additive tenants/orgs rollout is authenticated by
-        // `expand_legacy_org_schema` immediately after this narrowly-scoped
-        // historical repair. A valid dual schema intentionally carries the
-        // rename record after contract authorization, which the older
-        // org-only repair must not misclassify as a corrupt isolation root.
-        transaction.rollback().await.map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to close no-op PostgreSQL e7d62955a compatibility transaction: {error}"
+/// Detect a legacy SQLite database behind `pool` and, for file databases,
+/// delete and recreate it.
+///
+/// Returns the pool to continue with: the original one when nothing had to be
+/// done, or a fresh pool over the recreated file. In-memory databases cannot be
+/// legacy in practice (nothing but this process ever wrote them); if one is,
+/// there is no file to recreate, so it is refused instead of guessed at.
+async fn recreate_legacy_sqlite_database(
+    pool: SqlitePool,
+    migration_url: &str,
+    is_in_memory: bool,
+    config: &PoolConfig,
+) -> crate::Result<SqlitePool> {
+    let generation = {
+        let mut connection = pool.acquire().await.map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to acquire SQLite connection for schema inspection: {e}"
             ))
         })?;
-        return Ok(());
-    }
-    let Some(repair) = build_short_lived_schema_repair(
-        &migrator,
-        E7D_POSTGRES_CHECKSUM_MANIFEST,
-        E7D_POSTGRES_CHECKSUM_MANIFEST_SHA384,
-        16,
-        "PostgreSQL",
-        &applied,
-        isolation_roots == (1, 0),
-    )?
-    else {
-        transaction.rollback().await.map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to close no-op PostgreSQL e7d62955a compatibility transaction: {error}"
-            ))
-        })?;
-        return Ok(());
+        sqlite_schema_generation(&mut connection).await?
     };
-
-    let legacy_columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT table_name::text, column_name::text \
-         FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND column_name = 'tenant_id' \
-         ORDER BY table_name",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect PostgreSQL legacy columns for e7d62955a compatibility: {error}"
-        ))
-    })?;
-    if !legacy_columns.is_empty() {
+    let SchemaGeneration::Legacy(evidence) = generation else {
+        return Ok(pool);
+    };
+    if is_in_memory {
         return Err(crate::Error::migration(format!(
-            "PostgreSQL e7d62955a org schema still contains tenant_id columns: {legacy_columns:?}"
+            "in-memory SQLite database is a legacy database ({evidence}) and cannot be recreated"
         )));
     }
-    let org_column_tables: HashSet<String> = sqlx::query_scalar(
-        "SELECT DISTINCT table_name::text \
-         FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND column_name = 'org_id'",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect PostgreSQL org columns for e7d62955a compatibility: {error}"
-        ))
-    })?
-    .into_iter()
-    .collect();
-    let missing_org_tables: Vec<&str> = E7D_POSTGRES_ORG_COLUMN_TABLES
-        .iter()
-        .copied()
-        .filter(|table| !org_column_tables.contains(*table))
-        .collect();
-    if !missing_org_tables.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "PostgreSQL e7d62955a org schema is missing org_id columns: {missing_org_tables:?}"
-        )));
-    }
-    let legacy_constraints: Vec<(String, String)> = sqlx::query_as(
-        "SELECT relation.relname::text, constraint_record.conname::text \
-         FROM pg_constraint AS constraint_record \
-         JOIN pg_class AS relation ON relation.oid = constraint_record.conrelid \
-         JOIN pg_namespace AS namespace_record ON namespace_record.oid = relation.relnamespace \
-         WHERE namespace_record.nspname = current_schema() \
-           AND (constraint_record.conname IN ('tenants_pkey', 'tenants_slug_key') \
-                OR constraint_record.conname LIKE '%_tenant_id_fkey') \
-         ORDER BY relation.relname, constraint_record.conname",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to inspect PostgreSQL constraints for e7d62955a compatibility: {error}"
+    let db_path = sqlite_file_path_from_url(migration_url)?.ok_or_else(|| {
+        crate::Error::generic(format!(
+            "cannot resolve the SQLite file behind {migration_url} to recreate it"
         ))
     })?;
-    if !legacy_constraints.is_empty() {
-        return Err(crate::Error::migration(format!(
-            "PostgreSQL e7d62955a org schema retains tenant constraints: {legacy_constraints:?}"
-        )));
-    }
-
-    for rewrite in &repair.rewrites {
-        let result = sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = $1 \
-             WHERE version = $2 AND checksum = $3 AND success = TRUE",
-        )
-        .bind(&rewrite.current_checksum)
-        .bind(rewrite.version)
-        .bind(&rewrite.old_checksum)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to repair PostgreSQL migration {} from e7d62955a: {error}",
-                rewrite.version
-            ))
-        })?;
-        if result.rows_affected() != 1 {
-            return Err(crate::Error::migration(format!(
-                "PostgreSQL migration {} changed concurrently during e7d62955a repair",
-                rewrite.version
-            )));
-        }
-    }
-    if repair.insert_rename_record {
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations \
-                 (version, description, success, checksum, execution_time) \
-             VALUES ($1, $2, TRUE, $3, 0)",
-        )
-        .bind(TENANT_TO_ORG_MIGRATION_VERSION)
-        .bind(&repair.rename_description)
-        .bind(&repair.rename_checksum)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            crate::Error::migration(format!(
-                "failed to record PostgreSQL tenant-to-org migration for e7d62955a schema: {error}"
-            ))
-        })?;
-    }
-
-    for rewrite in &repair.rewrites {
-        let checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
-                .bind(rewrite.version)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(|error| {
-                    crate::Error::migration(format!(
-                        "failed to verify repaired PostgreSQL migration {}: {error}",
-                        rewrite.version
-                    ))
-                })?;
-        if checksum != rewrite.current_checksum {
-            return Err(crate::Error::migration(format!(
-                "PostgreSQL migration {} did not reach its immutable checksum",
-                rewrite.version
-            )));
-        }
-    }
-    let rename_record: (String, bool, Vec<u8>) = sqlx::query_as(
-        "SELECT description, success, checksum FROM _sqlx_migrations WHERE version = $1",
-    )
-    .bind(TENANT_TO_ORG_MIGRATION_VERSION)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to verify PostgreSQL tenant-to-org migration metadata: {error}"
-        ))
-    })?;
-    if rename_record
-        != (
-            repair.rename_description.clone(),
-            true,
-            repair.rename_checksum.clone(),
-        )
-    {
-        return Err(crate::Error::migration(
-            "PostgreSQL tenant-to-org migration metadata verification failed",
-        ));
-    }
-
-    transaction.commit().await.map_err(|error| {
-        crate::Error::migration(format!(
-            "failed to commit PostgreSQL e7d62955a compatibility repair: {error}"
-        ))
-    })?;
-    tracing::warn!(
-        repaired_migrations = repair.rewrites.len(),
-        "repaired short-lived e7d62955a PostgreSQL migration metadata"
-    );
-    Ok(())
+    // Every connection must be closed before the file is unlinked, otherwise
+    // SQLite keeps writing into the orphaned inode and the WAL siblings would
+    // be recreated behind our back. The deletion runs with the migration lock
+    // held; the `.migrate.lock` sibling itself is never deleted (see the
+    // helper's documentation), because it is the very file whose `flock`
+    // serializes concurrent openers, this deletion included.
+    pool.close().await;
+    ah_db_migrations::delete_legacy_sqlite_database(&db_path, &evidence)?;
+    connect_sqlite_migration_pool(migration_url, config).await
 }
 
 /// Migrate an already-open PostgreSQL database through the complete current
-/// product migration manifest.
+/// migration set, under SQLx's PostgreSQL migration advisory lock.
 ///
 /// Hosted production callers must invoke this only from the dedicated
-/// migration process. In particular, this path records the tenants-to-orgs
-/// rename metadata and is therefore deliberately distinct from
-/// [`crate::expand_postgres_org_schema`], which leaves that metadata absent for
-/// the OT8 old-binary restart/rollback window.
+/// migration process (`ah-migrate`). The caller owns the pool lifetime: keeping
+/// pool construction outside this function lets a one-shot migrator close and
+/// verify its privileged sessions on success and every failure without ever
+/// passing a connection URL here.
 ///
-/// The caller owns the pool lifetime. Keeping pool construction outside this
-/// function lets a one-shot migrator close and verify its privileged sessions
-/// on success and every failure without ever passing a connection URL here.
-async fn run_current_postgres_migration_manifest(
-    connection: &mut sqlx::PgConnection,
-) -> crate::Result<()> {
-    let mut migrator = sqlx::migrate!("./migrations/postgres");
-    migrator.set_locking(false);
-    migrator
-        .run_direct(connection)
-        .await
-        .map_err(|error| crate::Error::migration(format!("Failed to run migrations: {error}")))
-}
-
+/// A legacy database (see [`crate::migrations::SchemaGeneration::Legacy`]) is
+/// refused by this function: dropping and recreating it needs a maintenance
+/// connection and no open sessions, which is why the open paths run
+/// [`crate::migrations::recreate_legacy_postgres_database`] *before* building
+/// the pool they pass here.
 pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
     use sqlx::migrate::Migrate;
 
@@ -1280,23 +474,7 @@ pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
         ))
     })?;
 
-    let migration_result = async {
-        crate::org_schema_compatibility::authenticate_hosted_current_additive_pre_state(
-            &mut connection,
-        )
-        .await?;
-        crate::session_branch_compatibility::authenticate_before_current(&mut connection).await?;
-        repair_known_migration_checksums_for_postgres(&mut connection).await?;
-        repair_e7d_tenant_to_org_metadata_for_postgres(&mut connection).await?;
-        crate::org_schema_compatibility::expand_legacy_org_schema(
-            &mut connection,
-            crate::org_schema_compatibility::ExpandMode::RecordRename,
-        )
-        .await?;
-        crate::session_branch_compatibility::contract_before_current(&mut connection).await?;
-        run_current_postgres_migration_manifest(&mut connection).await
-    }
-    .await;
+    let migration_result = run_postgres_migrations(&mut connection, &POSTGRES_MIGRATOR).await;
 
     let unlock_result = Migrate::unlock(&mut *connection).await.map_err(|error| {
         crate::Error::migration(format!(
@@ -1311,6 +489,34 @@ pub async fn migrate_postgres_to_current(pool: &PgPool) -> crate::Result<()> {
         ))),
         (Ok(()), Ok(())) => Ok(()),
     }
+}
+
+/// Recreate a legacy PostgreSQL database behind `options` if there is one, then
+/// migrate it to the current schema through a throwaway single-connection pool.
+///
+/// This is the sequence every PostgreSQL open path in this crate follows; it
+/// exists so `open` and `open_postgres` cannot drift apart on the one step that
+/// destroys data.
+async fn recreate_and_migrate_postgres(
+    options: PgConnectOptions,
+    connect_timeout: Duration,
+) -> crate::Result<()> {
+    recreate_legacy_postgres_database(&options).await?;
+    let pg_pool = PgPoolOptions::new()
+        .min_connections(1)
+        .max_connections(1)
+        .acquire_timeout(connect_timeout)
+        .connect_with(options)
+        .await
+        .map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to connect PostgreSQL pool for migrations: {}",
+                e
+            ))
+        })?;
+    let result = migrate_postgres_to_current(&pg_pool).await;
+    pg_pool.close().await;
+    result
 }
 
 /// Read-routing consistency requirement (Durable-Execution-State-and-HA §4,
@@ -1822,6 +1028,12 @@ impl Database {
         Self::open(&url, &PoolConfig::default()).await
     }
 
+    /// Open a known native SQLite filename, preserving literal URI characters.
+    /// URL/configuration callers should continue using [`Self::open`] instead.
+    pub async fn open_sqlite_path(path: &Path, config: &PoolConfig) -> crate::Result<Self> {
+        Self::open(&sqlite_url_from_path(path)?, config).await
+    }
+
     /// Open a new database connection with the specified URL and pool configuration.
     ///
     /// The database backend (SQLite or PostgreSQL) is automatically detected from the URL:
@@ -1850,11 +1062,25 @@ impl Database {
                 crate::Error::generic(format!("Unsupported database URL: {}", url))
             })?;
 
+            let anonymous_memory = backend == DatabaseBackend::Sqlite && url.ends_with(":memory:");
+            // Normalize a SQLite URL once, through `sqlite_connect_options`,
+            // before ANY path mutation or pool construction. The directory
+            // creation, the migration lock, the migration pool and the runtime
+            // AnyPool below all consume this one normalized URL, so no
+            // independent parse can select a different file.
+            let normalized_url = if backend == DatabaseBackend::Sqlite {
+                sqlite_connect_options(url)?.to_url_lossy().to_string()
+            } else {
+                url.to_owned()
+            };
+            let url = normalized_url.as_str();
+
             // For SQLite file paths, ensure parent directory exists
-            if backend == DatabaseBackend::Sqlite && !url.ends_with(":memory:") {
-                if let Some(path_str) = url.strip_prefix("sqlite:") {
-                    let path = Path::new(path_str);
-                    if let Some(parent) = path.parent() {
+            if backend == DatabaseBackend::Sqlite {
+                if let Some(path) = sqlite_file_path_from_url(url)? {
+                    if let Some(parent) =
+                        path.parent().filter(|parent| !parent.as_os_str().is_empty())
+                    {
                         std::fs::create_dir_all(parent).map_err(|e| {
                             crate::Error::generic(format!(
                                 "Failed to create database directory {}: {}",
@@ -1867,13 +1093,13 @@ impl Database {
             }
 
             // For SQLite, we need to run migrations on a SQLite-specific pool first,
-            // then open the AnyPool connection. This is because sqlx::migrate! macro
-            // doesn't work with AnyPool.
+            // then open the AnyPool connection. The migration runner needs a
+            // concrete `SqliteConnection`, which an `AnyPool` cannot provide.
             //
             // For in-memory databases, we use SQLite's shared memory mode to ensure
             // the database persists across connections. The format is:
             // "sqlite:file::memory:?mode=memory&cache=shared"
-            let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url);
+            let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url)?;
 
             let migration_url = if backend == DatabaseBackend::Sqlite {
                 if is_in_memory {
@@ -1882,7 +1108,7 @@ impl Database {
                     // test database share the same cache; a unique name still lets
                     // the migration pool and runtime AnyPool share this database
                     // without leaking rows across independent server instances.
-                    if url.ends_with(":memory:") {
+                    if anonymous_memory {
                         unique_sqlite_memory_url()
                     } else {
                         url.to_string()
@@ -1901,61 +1127,36 @@ impl Database {
             };
 
             let sqlite_pool_keeper = if backend == DatabaseBackend::Sqlite {
-                // Create a SQLite pool for migrations.
-                //
-                // File databases are transitioned to WAL explicitly below,
-                // after connecting without a journal-mode assignment. WAL is
-                // persistent, so an existing WAL database must not re-request
-                // that lock-taking transition on each open. In-memory SQLite
-                // keeps its native MEMORY journal mode.
-                //
-                // - `busy_timeout(60s)` lets a contending writer wait for an
-                //   active write transaction to drain instead of failing
-                //   immediately with SQLITE_BUSY (errno 5, the "database is
-                //   locked" surface). This is installed by SQLite before SQLx
-                //   executes connection PRAGMAs.
-                //
-                // - `wal_autocheckpoint(100)` (pages) bounds WAL growth during
-                //   migrations. One hundred default-sized pages is roughly
-                //   400 KiB: frequent enough to avoid a large migration WAL,
-                //   without paying a checkpoint cost for every statement.
-                let sqlite_options = SqliteConnectOptions::from_str(&migration_url)
-                    .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
-                    .create_if_missing(true)
-                    .busy_timeout(SQLITE_BUSY_TIMEOUT)
-                    .pragma("wal_autocheckpoint", "100");
+                // Migrations run on a SQLite-specific pool first because the
+                // migration runner needs a concrete `SqliteConnection`; the
+                // runtime `AnyPool` is opened afterwards on the same file.
+                let sqlite_pool = connect_sqlite_migration_pool(&migration_url, config).await?;
 
-                // Keep a 240s floor above sqlx's default 30s budget when
-                // pre-establishing `min_connections`, and honor a larger
-                // caller-provided `PoolConfig.connect_timeout`. Under
-                // `just test-rust` parallel load the first SQLite open can
-                // stall on disk-saturated fsyncs from sibling test daemons;
-                // too-small budgets surface as "pool timed out while waiting
-                // for an open connection" before the WAL header can be written.
-                let sqlite_pool = SqlitePoolOptions::new()
-                    .min_connections(1)
-                    .max_connections(1)
-                    .acquire_timeout(sqlite_migration_acquire_timeout(config))
-                    .connect_with(sqlite_options)
-                    .await
-                    .map_err(|e| {
-                        crate::Error::generic(format!(
-                            "Failed to connect SQLite pool for migrations: {}",
-                            e
-                        ))
-                    })?;
+                // A database migrated by the retired incremental chain is
+                // deleted and recreated here, while the migration lock is held
+                // and before WAL setup touches the file. This is the only
+                // destructive step in the open path; see
+                // `docs/Database-Migrations.md`.
+                let sqlite_pool = recreate_legacy_sqlite_database(
+                    sqlite_pool,
+                    &migration_url,
+                    is_in_memory,
+                    config,
+                )
+                .await?;
 
                 if !is_in_memory {
                     ensure_sqlite_file_uses_wal(&sqlite_pool).await?;
                 }
 
-                repair_known_migration_checksums_for_sqlite(&sqlite_pool).await?;
-                repair_e7d_tenant_to_org_metadata_for_sqlite(&sqlite_pool).await?;
-
-                // Run migrations on the SQLite pool
-                sqlx::migrate!("./migrations").run(&sqlite_pool).await.map_err(|e| {
-                    crate::Error::migration(format!("Failed to run migrations: {}", e))
-                })?;
+                {
+                    let mut connection = sqlite_pool.acquire().await.map_err(|e| {
+                        crate::Error::generic(format!(
+                            "Failed to acquire SQLite migration connection: {e}"
+                        ))
+                    })?;
+                    run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR).await?;
+                }
 
                 // For in-memory databases, keep the pool alive to maintain the shared memory database
                 // For file-based databases, we can close it
@@ -1966,37 +1167,25 @@ impl Database {
                     None
                 }
             } else {
-                // PostgreSQL: the `sqlx::migrate!` macro does not work against an
-                // `AnyPool`, so run the PostgreSQL-flavoured migration set on a
-                // throwaway `PgPool` first, exactly as `open_postgres` does. The
-                // default `./migrations` set is the SQLite dialect (its
-                // `initial_schema` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which
-                // PostgreSQL rejects); the durable-HA tables live in the
-                // portable `./migrations/postgres` set.
+                // PostgreSQL: the migration runner needs a concrete
+                // `PgConnection`, so the PostgreSQL-flavoured migration set runs
+                // on a throwaway `PgPool` first, exactly as `open_postgres`
+                // does. The default `./migrations` set is the SQLite dialect
+                // (`INTEGER PRIMARY KEY AUTOINCREMENT`, which PostgreSQL
+                // rejects); the portable set lives in `./migrations/postgres`.
                 let pg_options = PgConnectOptions::from_str(url)
                     .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {}", e)))?;
-                let pg_pool = PgPoolOptions::new()
-                    .min_connections(1)
-                    .max_connections(1)
-                    .acquire_timeout(Duration::from_secs(config.connect_timeout))
-                    .connect_with(pg_options)
-                    .await
-                    .map_err(|e| {
-                        crate::Error::generic(format!(
-                            "Failed to connect PostgreSQL pool for migrations: {}",
-                            e
-                        ))
-                    })?;
-
-                migrate_postgres_to_current(&pg_pool).await?;
-
-                pg_pool.close().await;
+                recreate_and_migrate_postgres(
+                    pg_options,
+                    Duration::from_secs(config.connect_timeout),
+                )
+                .await?;
                 None
             };
 
             // Now create the AnyPool connection
             // Use the same migration URL to ensure we connect to the same database
-            let final_url = if backend == DatabaseBackend::Sqlite && url.ends_with(":memory:") {
+            let final_url = if backend == DatabaseBackend::Sqlite {
                 &migration_url
             } else {
                 url
@@ -2024,8 +1213,12 @@ impl Database {
 
             // SQLite per-connection PRAGMA hook.
             //
-            // `busy_timeout`, `synchronous`, and `wal_autocheckpoint` are
-            // per-connection settings. WAL itself is deliberately absent here:
+            // `busy_timeout`, `synchronous`, `fullfsync` and `wal_autocheckpoint`
+            // are per-connection settings, so the durability policy has to be
+            // reapplied on every physical connection the pool establishes — the
+            // migration keeper's copy does not carry over, and a connection
+            // opened later to satisfy `min_connections`/growth would otherwise
+            // run on SQLite's defaults. WAL itself is deliberately absent here:
             // file databases inherit the persistent mode established under the
             // migration lock, while in-memory databases retain MEMORY mode.
             //
@@ -2118,6 +1311,31 @@ impl Database {
         sqlx::query("SELECT 1").execute(&pool).await.map_err(|error| {
             crate::Error::generic(format!("PostgreSQL readiness failed: {error}"))
         })?;
+        // The runtime role must never serve traffic against a database the
+        // migrator has not recreated yet: its schema is the retired chain's,
+        // not the one this binary was compiled against.
+        let generation = {
+            let mut probe = PgConnectOptions::from_str(url)
+                .map_err(|error| crate::Error::generic(format!("Invalid PostgreSQL URL: {error}")))?
+                .disable_statement_logging()
+                .connect()
+                .await
+                .map_err(|error| {
+                    crate::Error::generic(format!(
+                        "Failed to connect to existing PostgreSQL database: {error}"
+                    ))
+                })?;
+            let generation = crate::migrations::postgres_schema_generation(&mut probe).await;
+            let _ = probe.close().await;
+            generation?
+        };
+        if let SchemaGeneration::Legacy(evidence) = generation {
+            pool.close().await;
+            return Err(crate::Error::migration(format!(
+                "existing PostgreSQL database is a legacy database ({evidence}); run the \
+                 migrator so it is recreated from the genesis migration before serving from it"
+            )));
+        }
 
         Ok(Self {
             pool,
@@ -2327,34 +1545,23 @@ impl Database {
         // Disable statement logging for better performance
         let pg_options = pg_options.disable_statement_logging();
 
-        // Configure pool for PostgreSQL
-        let mut pool_options = PgPoolOptions::new()
-            .min_connections(config.pool.min_connections)
-            .max_connections(config.pool.max_connections)
-            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout));
-
-        if let Some(max_lifetime) = config.pool.max_lifetime {
-            pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
-        }
-
-        if let Some(idle_timeout) = config.pool.idle_timeout {
-            pool_options = pool_options.idle_timeout(Duration::from_secs(idle_timeout));
-        }
-
-        // Create PgPool first for migrations, then convert to AnyPool
-        let pg_pool = pool_options.connect_with(pg_options).await.map_err(|e| {
+        // Verify the connection policy on one throwaway connection before
+        // anything destructive can happen: a legacy database is dropped and
+        // recreated below, and that must never run over a connection that
+        // violates `require_ssl`.
+        let mut probe = pg_options.connect().await.map_err(|e| {
             crate::Error::generic(format!("Failed to connect to PostgreSQL: {}", e))
         })?;
 
         // If require_ssl is set, verify SSL is actually being used
         if config.require_ssl {
             let ssl_in_use: bool = sqlx::query_scalar("SELECT ssl_is_used()")
-                .fetch_one(&pg_pool)
+                .fetch_one(&mut probe)
                 .await
                 .map_err(|e| crate::Error::generic(format!("Failed to check SSL status: {}", e)))?;
 
             if !ssl_in_use {
-                pg_pool.close().await;
+                let _ = probe.close().await;
                 return Err(crate::Error::generic(
                     "SSL is required but connection is not using SSL",
                 ));
@@ -2365,7 +1572,7 @@ impl Database {
         if config.statement_timeout > 0 {
             let timeout_ms = config.statement_timeout * 1000;
             sqlx::query(&format!("SET statement_timeout = {}", timeout_ms))
-                .execute(&pg_pool)
+                .execute(&mut probe)
                 .await
                 .map_err(|e| {
                     crate::Error::generic(format!("Failed to set statement_timeout: {}", e))
@@ -2379,7 +1586,7 @@ impl Database {
                 "SET idle_in_transaction_session_timeout = {}",
                 timeout_ms
             ))
-            .execute(&pg_pool)
+            .execute(&mut probe)
             .await
             .map_err(|e| {
                 crate::Error::generic(format!(
@@ -2388,24 +1595,27 @@ impl Database {
                 ))
             })?;
         }
+        probe.close().await.map_err(|e| {
+            crate::Error::generic(format!(
+                "Failed to close PostgreSQL probe connection: {}",
+                e
+            ))
+        })?;
 
         // Run PostgreSQL migrations.
         //
-        // The default `./migrations` set is the SQLite dialect: its
-        // `initial_schema` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which
-        // PostgreSQL rejects (`syntax error at or near "AUTOINCREMENT"`).
-        // The PostgreSQL-flavoured set lives in `./migrations/postgres` and
-        // carries the durable-HA tables (instance_leases, server_nodes,
-        // shards, operations, executor_accepted_epochs, executor_gateways,
-        // commands, executor_command_journal, session_events,
-        // session_event_cursors) plus the vault/device/pkce schema, all in
-        // portable TEXT/INTEGER types so the `Any`-driver stores bind
-        // identically across both backends.
-        migrate_postgres_to_current(&pg_pool).await?;
-
-        // Convert PgPool to AnyPool for uniform interface
-        // We need to close the PgPool and reopen as AnyPool
-        pg_pool.close().await;
+        // The default `./migrations` set is the SQLite dialect: its genesis
+        // uses `INTEGER PRIMARY KEY AUTOINCREMENT`, which PostgreSQL rejects
+        // (`syntax error at or near "AUTOINCREMENT"`). The PostgreSQL-flavoured
+        // set lives in `./migrations/postgres` and carries the durable-HA
+        // tables (instance_leases, server_nodes, shards, operations,
+        // executor_accepted_epochs, executor_gateways, commands,
+        // executor_command_journal, session_events, session_event_cursors)
+        // plus the vault/device/pkce schema, all in portable TEXT/INTEGER
+        // types so the `Any`-driver stores bind identically across both
+        // backends. A legacy database is dropped and recreated first.
+        recreate_and_migrate_postgres(pg_options, Duration::from_secs(config.pool.connect_timeout))
+            .await?;
 
         // Reopen as AnyPool
         let mut connect_options = AnyConnectOptions::from_str(url)
@@ -2578,6 +1788,7 @@ pub struct PoolStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -2615,10 +1826,399 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_sqlite_native_relative_special_names_remain_filenames() {
+        let mut log = TestLog::new("sqlite-relative-native-special-names");
+        log.record("starting no-I/O native basename versus SQLite sentinel regression");
+        let result = (|| -> anyhow::Result<()> {
+            for native in [
+                ":memory:",
+                "file:literal%20name#part",
+                "file:relative?mode=memory",
+            ] {
+                let expected = Path::new(".").join(native);
+                let url = sqlite_url_from_path(Path::new(native))?;
+                let actual = sqlite_file_path_from_url(&url)?;
+                log.record(format!("native={native:?}; url={url}; decoded={actual:?}"));
+                anyhow::ensure!(
+                    !sqlite_url_is_memory(&url)?,
+                    "literal basename selected memory"
+                );
+                anyhow::ensure!(
+                    actual == Some(expected.clone()),
+                    "native basename interpreted as SQLite URI"
+                );
+                let options = sqlite_connect_options(&url)?;
+                anyhow::ensure!(
+                    options.get_filename() == expected,
+                    "runtime filename differs from native lock path"
+                );
+                anyhow::ensure!(
+                    sqlite_url_from_path(&expected)? == url,
+                    "explicit qualification changed native filename semantics"
+                );
+            }
+            let ordinary = sqlite_url_from_path(Path::new("ordinary.db"))?;
+            anyhow::ensure!(
+                sqlite_file_path_from_url(&ordinary)? == Some(PathBuf::from("ordinary.db")),
+                "ordinary relative filename changed"
+            );
+            anyhow::ensure!(
+                sqlite_url_is_memory("sqlite::memory:")?,
+                "explicit URI memory semantics changed"
+            );
+            Ok(())
+        })();
+        log.record(format!("result={result:#?}"));
+        result.expect("native special basename identity failed; inspect unique log");
+    }
+
+    /// A canonical Windows filename is not a URL: its namespace question mark
+    /// and percent characters must remain path data for every pool and lock.
+    /// This pure boundary check precedes any database/directory mutation.
+    #[cfg(windows)]
+    #[test]
+    fn test_sqlite_canonical_filename_url_keeps_lock_and_runtime_identity() {
+        let mut log = TestLog::new("canonical-sqlite-url-identity");
+        log.record("starting raw/encoded canonical SQLite identity regression");
+        let result = (|| -> anyhow::Result<()> {
+            let directory = tempfile::tempdir()?;
+            let base = directory.path().canonicalize()?;
+            let plain = base.join("state.sqlite");
+            let encoded = base.join("percent%20literal # & space").join("state.sqlite");
+            for (expected, url) in [
+                (plain.clone(), format!("sqlite:{}", plain.display())),
+                (
+                    encoded.clone(),
+                    format!("sqlite:{}?cache=shared", encoded.display()),
+                ),
+                (
+                    encoded.clone(),
+                    SqliteConnectOptions::new()
+                        .filename(&encoded)
+                        .create_if_missing(true)
+                        .to_url_lossy()
+                        .to_string(),
+                ),
+            ] {
+                let actual = sqlite_file_path_from_url(&url)?;
+                log.record(format!(
+                    "url={url}; expected={expected:?}; actual={actual:?}"
+                ));
+                anyhow::ensure!(
+                    actual.as_ref() == Some(&expected),
+                    "migration file identity differs from intended canonical filename"
+                );
+                let lock = sqlite_migration_lock_path(actual.as_ref().unwrap());
+                let normalized = sqlite_connect_options(&url)?.to_url_lossy();
+                let runtime = SqliteConnectOptions::from_str(normalized.as_str())?;
+                anyhow::ensure!(
+                    runtime.get_filename() == expected,
+                    "runtime pool filename differs from lock/migration filename"
+                );
+                anyhow::ensure!(
+                    lock == expected.with_file_name("state.sqlite.migrate.lock"),
+                    "migration lock selected a different directory"
+                );
+            }
+            Ok(())
+        })();
+        log.record(format!("result={result:#?}"));
+        result.expect("canonical SQLite identity failed; inspect unique log");
+    }
+
+    /// Standard URI queries and percent encoding use SQLx's parser, not the
+    /// native-Windows compatibility rule. This test mutates no filesystem.
+    #[test]
+    fn test_sqlite_uri_memory_queries_and_encoded_names_agree() {
+        let mut log = TestLog::new("sqlite-uri-query-identity");
+        log.record("starting SQLite memory/query/encoding regression");
+        let result = (|| -> anyhow::Result<()> {
+            for url in [
+                "sqlite::memory:",
+                "sqlite://:memory:",
+                "sqlite:file::memory:?cache=shared",
+                "sqlite:file:unique?mode=memory&cache=shared",
+                "sqlite://unique?%6dode=memory&cache=private",
+            ] {
+                log.record(format!("memory URI={url}"));
+                anyhow::ensure!(
+                    sqlite_url_is_memory(url)? && sqlite_file_path_from_url(url)?.is_none(),
+                    "memory URI acquired a file identity: {url}"
+                );
+            }
+            for (url, expected) in [
+                (
+                    "sqlite:relative%20name%2520%23.db?mode=rwc&cache=private",
+                    "relative name%20#.db",
+                ),
+                ("sqlite://relative.db?cache=shared", "relative.db"),
+                ("sqlite:file:relative.db?mode=rwc", "relative.db"),
+                (
+                    "sqlite:file:relative%252520literal%2523.db?mode=rwc",
+                    "relative%20literal#.db",
+                ),
+                (
+                    "sqlite:file:relative.db%23ignored-fragment?mode=rwc",
+                    "relative.db",
+                ),
+            ] {
+                let actual = sqlite_file_path_from_url(url)?;
+                log.record(format!("file URI={url}; filename={actual:?}"));
+                anyhow::ensure!(
+                    actual == Some(PathBuf::from(expected)) && !sqlite_url_is_memory(url)?,
+                    "file query/encoding identity mismatch"
+                );
+            }
+            anyhow::ensure!(
+                sqlite_file_path_from_url("sqlite:relative.db?unknown=value").is_err(),
+                "invalid query silently bypassed migration locking"
+            );
+            #[cfg(windows)]
+            {
+                anyhow::ensure!(
+                    sqlite_file_path_from_url("sqlite:file:///C:/owned%2520path/state.db")?
+                        == Some(PathBuf::from("C:/owned path/state.db")),
+                    "SQLite Windows drive URI selected a relative path"
+                );
+                let encoded_drive = "sqlite:file:///C%253A/owned%2520path/state.db";
+                let actual = sqlite_file_path_from_url(encoded_drive)?;
+                log.record(format!(
+                    "encoded drive URI={encoded_drive}; filename={actual:?}"
+                ));
+                anyhow::ensure!(
+                    actual == Some(PathBuf::from("C:/owned path/state.db")),
+                    "encoded Windows drive lock differs from SQLite runtime path"
+                );
+                for url in [
+                    "sqlite:///C:/owned%20path/state.db",
+                    "sqlite:///C%3A/owned%20path/state.db",
+                ] {
+                    let actual = sqlite_file_path_from_url(url)?;
+                    log.record(format!("ordinary drive URI={url}; filename={actual:?}"));
+                    anyhow::ensure!(
+                        actual == Some(PathBuf::from("C:/owned path/state.db")),
+                        "ordinary SQLx drive URI differs from SQLite VFS filename"
+                    );
+                }
+                for malformed in [
+                    "sqlite:file:///C:relative.db",
+                    "sqlite:file:///C:",
+                    "sqlite:file:///C%253Arelative.db",
+                    "sqlite:file:///C%253A",
+                    "sqlite:///C%3Arelative.db",
+                ] {
+                    log.record(format!("rejecting ambiguous drive URI={malformed}"));
+                    anyhow::ensure!(
+                        sqlite_file_path_from_url(malformed).is_err(),
+                        "malformed drive URI became a drive-relative lock path"
+                    );
+                }
+            }
+            Ok(())
+        })();
+        log.record(format!("result={result:#?}"));
+        result.expect("SQLite URI identity failed; inspect unique log");
+    }
+
+    /// Actual migrations, AnyPool writes and reopen must share exactly the
+    /// native filename and adjacent lock, including URI-significant characters.
+    #[tokio::test]
+    async fn test_sqlite_native_filename_persists_at_exact_path_across_reopen() {
+        let mut log = TestLog::new("sqlite-native-file-persistence");
+        log.record("starting native SQLite migration/runtime/reopen regression");
+        let result = async {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let parent = root.join("percent%20literal # & space");
+            let path = parent.join("state.sqlite");
+            let typed = sqlite_url_from_path(&path)?;
+            #[cfg(windows)]
+            let first = format!("sqlite:{}?cache=shared", path.display());
+            #[cfg(not(windows))]
+            let first = typed.clone();
+            log.record(format!("intended={path:?}; first={first}; reopen={typed}"));
+            let db = Database::open(&first, &PoolConfig::default()).await?;
+            let write = async {
+                anyhow::ensure!(
+                    path.is_file(),
+                    "migration created a different database filename"
+                );
+                anyhow::ensure!(
+                    parent.join("state.sqlite.migrate.lock").is_file(),
+                    "migration lock was not adjacent to exact database"
+                );
+                let (_, _, actual): (i64, String, String) =
+                    sqlx::query_as("PRAGMA database_list").fetch_one(db.pool()).await?;
+                log.record(format!("runtime database_list filename={actual:?}"));
+                anyhow::ensure!(
+                    Path::new(&actual).canonicalize()? == path.canonicalize()?,
+                    "runtime pool opened a different file"
+                );
+                sqlx::query("CREATE TABLE native_path_probe (value INTEGER NOT NULL)")
+                    .execute(db.pool())
+                    .await?;
+                sqlx::query("INSERT INTO native_path_probe VALUES (731)")
+                    .execute(db.pool())
+                    .await?;
+                anyhow::Ok(())
+            }
+            .await;
+            db.close().await;
+            write?;
+            // Known filename callers need the same identity even without the
+            // Win32 verbatim prefix; ordinary URLs must not be guessed raw.
+            #[cfg(windows)]
+            let ordinary_path = PathBuf::from(
+                path.to_str()
+                    .context("UTF-8 fixture path")?
+                    .strip_prefix(r"\\?\")
+                    .context("canonical Win32 fixture prefix")?,
+            );
+            #[cfg(not(windows))]
+            let ordinary_path = path.clone();
+            let ordinary =
+                Database::open_sqlite_path(&ordinary_path, &PoolConfig::default()).await?;
+            let ordinary_value =
+                sqlx::query_scalar::<_, i64>("SELECT value FROM native_path_probe")
+                    .fetch_one(ordinary.pool())
+                    .await;
+            ordinary.close().await;
+            anyhow::ensure!(
+                ordinary_value? == 731,
+                "native non-verbatim filename changed database"
+            );
+            log.record(format!(
+                "native non-verbatim reopen persisted value: {ordinary_path:?}"
+            ));
+            // A nested SQLite file: URI incurs SQLx decoding followed by the
+            // SQLite URI layer. Both must still select the same literal '%20'.
+            let encoded_filename = typed
+                .strip_prefix("sqlite://")
+                .context("SQLx serialized URL prefix")?
+                .split('?')
+                .next()
+                .unwrap();
+            let native_uri = SqliteConnectOptions::new()
+                .filename(format!("file:{encoded_filename}"))
+                .create_if_missing(true)
+                .to_url_lossy()
+                .to_string();
+            let reopen_urls = vec![(typed.clone(), path.clone()), (native_uri, path.clone())];
+            #[cfg(windows)]
+            let reopen_urls = {
+                let mut reopen_urls = reopen_urls;
+                let uri_path = ordinary_path
+                    .to_str()
+                    .context("UTF-8 ordinary fixture path")?
+                    .replace('\\', "/");
+                let encoded = sqlite_url_from_path(Path::new(&uri_path))?;
+                let encoded = encoded
+                    .strip_prefix("sqlite://")
+                    .context("SQLx serialized drive URI")?
+                    .split('?')
+                    .next()
+                    .unwrap();
+                reopen_urls.push((
+                    SqliteConnectOptions::new()
+                        .filename(format!("file:///{encoded}"))
+                        .create_if_missing(true)
+                        .to_url_lossy()
+                        .to_string(),
+                    PathBuf::from(&uri_path),
+                ));
+                reopen_urls.push((
+                    format!("sqlite:///{encoded}?mode=rwc"),
+                    PathBuf::from(&uri_path),
+                ));
+                reopen_urls
+            };
+            for (url, expected_path) in &reopen_urls {
+                let actual = sqlite_file_path_from_url(url)?.context("reopen file identity")?;
+                anyhow::ensure!(
+                    &actual == expected_path,
+                    "reopen decoded a different exact filename"
+                );
+                anyhow::ensure!(
+                    actual.canonicalize()? == path.canonicalize()?,
+                    "reopen lock selected a different filename"
+                );
+                let lock = sqlite_migration_lock_path(&sqlite_file_path_from_url(url)?.unwrap());
+                anyhow::ensure!(
+                    lock.canonicalize()?
+                        == parent.join("state.sqlite.migrate.lock").canonicalize()?,
+                    "reopen selected a different on-disk lock"
+                );
+                let reopened = Database::open(url, &PoolConfig::default()).await?;
+                let value = sqlx::query_scalar::<_, i64>("SELECT value FROM native_path_probe")
+                    .fetch_one(reopened.pool())
+                    .await;
+                reopened.close().await;
+                anyhow::ensure!(
+                    value? == 731,
+                    "reopened URL did not preserve data from native-path pool"
+                );
+                log.record(format!("reopen persisted exact value: {url}"));
+            }
+            let roots = std::fs::read_dir(&root)?.collect::<std::io::Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                roots.len() == 1 && roots[0].path() == parent,
+                "URL text created a second filesystem namespace"
+            );
+            anyhow::Ok(())
+        }
+        .await;
+        log.record(format!("result={result:#?}"));
+        result.expect("native SQLite persistence failed; inspect unique log");
+    }
+
+    /// `AnyConnectOptions::from_str` runs the URL through the WHATWG URL
+    /// parser, which silently drops ASCII tab/newline before SQLx sees the
+    /// filename; SQLx's own SQLite parser (used for the lock and migration
+    /// pool) keeps them. A raw `sqlite:` URL naming such a legal Unix filename
+    /// therefore parses on both paths yet names two different files, so the
+    /// runtime pool must be built from the normalized URL, never the raw one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sqlite_runtime_pool_opens_migrated_file_when_url_parsers_disagree() {
+        let mut log = TestLog::new("sqlite-runtime-url-parser-identity");
+        let result = async {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let path = root.join("state\tprobe.sqlite");
+            let url = format!("sqlite:{}?mode=rwc", path.display());
+            log.record(format!("intended={path:?}; url={url:?}"));
+            let db = Database::open(&url, &PoolConfig::default()).await?;
+            let listed = sqlx::query_as::<_, (i64, String, String)>("PRAGMA database_list")
+                .fetch_one(db.pool())
+                .await;
+            db.close().await;
+            let (_, _, actual) = listed?;
+            log.record(format!("runtime database_list filename={actual:?}"));
+            anyhow::ensure!(
+                Path::new(&actual) == path,
+                "runtime pool opened a different file than the migrated one"
+            );
+            anyhow::ensure!(
+                root.join("state\tprobe.sqlite.migrate.lock").is_file(),
+                "migration lock was not adjacent to the runtime database"
+            );
+            anyhow::ensure!(
+                !root.join("stateprobe.sqlite").exists(),
+                "a URL parser created a tab-stripped sibling database"
+            );
+            anyhow::Ok(())
+        }
+        .await;
+        log.record(format!("result={result:#?}"));
+        result.expect("runtime/lock SQLite identity failed; inspect unique log");
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     struct RuntimeSqlitePragmas {
         journal_mode: String,
         synchronous: i64,
+        fullfsync: i64,
         busy_timeout: i64,
         wal_autocheckpoint: i64,
     }
@@ -2635,6 +2235,10 @@ mod tests {
                 .fetch_one(&mut *connection)
                 .await
                 .expect("read runtime synchronous setting"),
+            fullfsync: sqlx::query_scalar("PRAGMA fullfsync")
+                .fetch_one(&mut *connection)
+                .await
+                .expect("read runtime fullfsync setting"),
             busy_timeout: sqlx::query_scalar("PRAGMA busy_timeout")
                 .fetch_one(&mut *connection)
                 .await
@@ -2652,7 +2256,11 @@ mod tests {
             expected_journal_mode,
             "runtime connection must inherit the expected journal mode"
         );
-        assert_eq!(actual.synchronous, 1, "synchronous must be NORMAL");
+        assert_eq!(actual.synchronous, 2, "synchronous must be FULL");
+        assert_eq!(
+            actual.fullfsync, 1,
+            "fullfsync must be requested (policy, not a hardware guarantee off macOS)"
+        );
         assert_eq!(
             actual.busy_timeout, 60_000,
             "busy timeout must be 60 seconds"
@@ -2836,7 +2444,8 @@ mod tests {
             SQLITE_RUNTIME_CONNECTION_PRAGMAS,
             [
                 ("busy_timeout", "PRAGMA busy_timeout = 60000"),
-                ("synchronous", "PRAGMA synchronous = NORMAL"),
+                ("synchronous", "PRAGMA synchronous = FULL"),
+                ("fullfsync", "PRAGMA fullfsync = ON"),
                 ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
             ],
             "runtime SQLite configuration must stay ordered and must not reassert persistent WAL mode"
@@ -2907,6 +2516,154 @@ mod tests {
         drop(second);
         drop(first);
         db.close().await;
+    }
+
+    /// Close an actual physical connection while holding its peer, then verify
+    /// the replacement and a reopened pool. This checks connection policy and
+    /// persisted commits, not the storage device's behavior during a power cut.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn test_sqlite_replacement_and_reopen_preserve_durable_policy() {
+        let mut log = TestLog::new("sqlite-durable-replacement-reopen");
+        let result: anyhow::Result<()> =
+            async {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("durable.sqlite");
+                let config = PoolConfig {
+                    min_connections: 2,
+                    max_connections: 2,
+                    ..PoolConfig::default()
+                };
+                let db = Database::open_sqlite_path(&path, &config).await?;
+                let mut old = db.pool().acquire().await?;
+                let mut held_peer = db.pool().acquire().await?;
+                sqlx::query("CREATE TEMP TABLE physical_connection_marker (value INTEGER)")
+                    .execute(&mut *old)
+                    .await?;
+                let peer_marker: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name='physical_connection_marker'",
+            ).fetch_one(&mut *held_peer).await?;
+                anyhow::ensure!(
+                    peer_marker == 0,
+                    "simultaneously held peer must be a distinct physical connection"
+                );
+                sqlx::query("CREATE TABLE durable_policy_marker (value INTEGER NOT NULL)")
+                    .execute(&mut *old)
+                    .await?;
+                let mut transaction = old.begin().await?;
+                sqlx::query("INSERT INTO durable_policy_marker VALUES (731)")
+                    .execute(&mut *transaction)
+                    .await?;
+                transaction.commit().await?;
+                // A returned/reused old connection would retain both this TEMP
+                // marker and the explicitly weakened, fixture-only settings.
+                sqlx::query("PRAGMA synchronous = OFF").execute(&mut *old).await?;
+                sqlx::query("PRAGMA fullfsync = OFF").execute(&mut *old).await?;
+                old.close().await?;
+                log.record("old physical connection explicitly closed; peer remains acquired");
+                let mut replacement = db.pool().acquire().await?;
+                let marker: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_temp_master WHERE name='physical_connection_marker'",
+            ).fetch_one(&mut *replacement).await?;
+                anyhow::ensure!(
+                    marker == 0,
+                    "replacement must not reuse the closed physical connection"
+                );
+                let pragmas = read_runtime_sqlite_pragmas(&mut replacement).await;
+                log.record(format!("replacement={pragmas:?}"));
+                assert_runtime_sqlite_pragmas(&pragmas, "wal");
+                drop(replacement);
+                drop(held_peer);
+                db.close().await;
+                let reopened = Database::open_sqlite_path(&path, &config).await?;
+                let mut first = reopened.pool().acquire().await?;
+                let mut second = reopened.pool().acquire().await?;
+                for connection in [&mut first, &mut second] {
+                    let pragmas = read_runtime_sqlite_pragmas(connection).await;
+                    log.record(format!("reopened={pragmas:?}"));
+                    assert_runtime_sqlite_pragmas(&pragmas, "wal");
+                    let value: i64 = sqlx::query_scalar("SELECT value FROM durable_policy_marker")
+                        .fetch_one(&mut **connection)
+                        .await?;
+                    anyhow::ensure!(
+                        value == 731,
+                        "committed marker must survive pool closure/reopen"
+                    );
+                }
+                drop(first);
+                drop(second);
+                reopened.close().await;
+                Ok(())
+            }
+            .await;
+        log.record(format!("result={result:#?}"));
+        result.expect("SQLite replacement/reopen failed; inspect unique log");
+    }
+
+    /// Exercise the exact options builder used by the production migration
+    /// pool, before and after real migrations, on file and memory databases.
+    ///
+    /// @tag database
+    /// @tag regression
+    #[tokio::test]
+    async fn test_sqlite_migration_connections_apply_durable_policy() {
+        let mut log = TestLog::new("sqlite-durable-migration-connections");
+        let result: anyhow::Result<()> = async {
+            let dir = tempfile::tempdir()?;
+            let file_url = sqlite_url_from_path(&dir.path().join("migration.sqlite"))?;
+            for (url, mode) in [(file_url, "wal"), (unique_sqlite_memory_url(), "memory")] {
+                let _lock = acquire_sqlite_migration_lock(&url).await?;
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(sqlite_migration_connect_options(&url)?)
+                    .await?;
+                if mode == "wal" {
+                    ensure_sqlite_file_uses_wal(&pool).await?;
+                }
+                for phase in ["before", "after"] {
+                    if phase == "after" {
+                        let mut connection = pool.acquire().await?;
+                        run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR).await?;
+                    }
+                    let mut connection = pool.acquire().await?;
+                    let pragmas = RuntimeSqlitePragmas {
+                        journal_mode: sqlx::query_scalar("PRAGMA journal_mode")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                        synchronous: sqlx::query_scalar("PRAGMA synchronous")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                        fullfsync: sqlx::query_scalar("PRAGMA fullfsync")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                        busy_timeout: sqlx::query_scalar("PRAGMA busy_timeout")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                        wal_autocheckpoint: sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+                            .fetch_one(&mut *connection)
+                            .await?,
+                    };
+                    log.record(format!("{mode} {phase} real migrations: {pragmas:?}"));
+                    assert_runtime_sqlite_pragmas(&pragmas, mode);
+                    if phase == "after" {
+                        let count: i64 = sqlx::query_scalar(&format!(
+                            "SELECT COUNT(*) FROM {} WHERE success = TRUE",
+                            crate::migrations::SCHEMA_MIGRATIONS_TABLE
+                        ))
+                        .fetch_one(&mut *connection)
+                        .await?;
+                        anyhow::ensure!(count > 0, "real migrations must have committed");
+                    }
+                }
+                pool.close().await;
+            }
+            Ok(())
+        }
+        .await;
+        log.record(format!("result={result:#?}"));
+        result.expect("SQLite migration policy failed; inspect unique log");
     }
 
     /// A pre-existing rollback-journal DB is upgraded to persistent WAL mode
@@ -3084,166 +2841,38 @@ mod tests {
         second.close().await;
     }
 
-    async fn create_sqlx_migration_metadata_table(pool: &SqlitePool) {
-        sqlx::query(
-            "CREATE TABLE _sqlx_migrations (
-                version BIGINT PRIMARY KEY,
-                description TEXT NOT NULL,
-                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                success BOOLEAN NOT NULL,
-                checksum BLOB NOT NULL,
-                execution_time BIGINT NOT NULL
-            )",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn platform_schema_checksum_repair_accepts_legacy_sqlite_checksum() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-
-        create_sqlx_migration_metadata_table(&pool).await;
-
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                (version, description, success, checksum, execution_time)
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(PLATFORM_SCHEMA_REWRITE.version)
-        .bind(PLATFORM_SCHEMA_REWRITE.description)
-        .bind(PLATFORM_SCHEMA_REWRITE.legacy_sqlite_checksum())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let repaired_checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(PLATFORM_SCHEMA_REWRITE.version)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
+    #[test]
+    fn sqlite_file_path_resolves_every_url_form_to_the_same_file() {
+        let path = std::path::Path::new("/tmp/ah space/daemon.sqlite");
+        let from_path = sqlite_url_from_path(path).expect("url from path");
+        assert!(from_path.starts_with("sqlite://"), "{from_path}");
+        let resolve = |url: &str| sqlite_file_path_from_url(url).expect("parse SQLite URL");
         assert_eq!(
-            repaired_checksum,
-            PLATFORM_SCHEMA_REWRITE.current_sqlite_checksum()
+            resolve(&from_path).as_deref(),
+            Some(path),
+            "percent-encoded sqlite:// URL must resolve to the original path"
         );
-    }
-
-    #[tokio::test]
-    async fn platform_schema_checksum_repair_keeps_unknown_sqlite_checksum() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-
-        create_sqlx_migration_metadata_table(&pool).await;
-
-        let unknown_checksum = vec![0x42; 48];
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                (version, description, success, checksum, execution_time)
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(PLATFORM_SCHEMA_REWRITE.version)
-        .bind(PLATFORM_SCHEMA_REWRITE.description)
-        .bind(unknown_checksum.clone())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let stored_checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(PLATFORM_SCHEMA_REWRITE.version)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
-        assert_eq!(stored_checksum, unknown_checksum);
-    }
-
-    #[tokio::test]
-    async fn vault_devices_checksum_repair_accepts_legacy_sqlite_checksum() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-
-        create_sqlx_migration_metadata_table(&pool).await;
-
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                (version, description, success, checksum, execution_time)
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(VAULT_DEVICES_REWRITE.version)
-        .bind(VAULT_DEVICES_REWRITE.description)
-        .bind(VAULT_DEVICES_REWRITE.legacy_sqlite_checksum())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let repaired_checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(VAULT_DEVICES_REWRITE.version)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
         assert_eq!(
-            repaired_checksum,
-            VAULT_DEVICES_REWRITE.current_sqlite_checksum()
+            resolve("sqlite:/tmp/ah space/daemon.sqlite").as_deref(),
+            Some(path)
         );
-    }
-
-    #[tokio::test]
-    async fn vault_objects_checksum_repair_accepts_legacy_sqlite_checksum() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-
-        create_sqlx_migration_metadata_table(&pool).await;
-
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                (version, description, success, checksum, execution_time)
-             VALUES (?, ?, 1, ?, 0)",
-        )
-        .bind(VAULT_OBJECTS_REWRITE.version)
-        .bind(VAULT_OBJECTS_REWRITE.description)
-        .bind(VAULT_OBJECTS_REWRITE.legacy_sqlite_checksum())
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        repair_known_migration_checksums_for_sqlite(&pool).await.unwrap();
-
-        let repaired_checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-                .bind(VAULT_OBJECTS_REWRITE.version)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-
+        // SQLx keeps a literal `file:` prefix inside the filename it passes to
+        // `sqlite3_open_v2`, but the bundled SQLite is built with
+        // `SQLITE_USE_URI`, so SQLite opens the URI-decoded file. The lock
+        // path must name that same file, not a `file:`-prefixed sibling.
         assert_eq!(
-            repaired_checksum,
-            VAULT_OBJECTS_REWRITE.current_sqlite_checksum()
+            resolve("sqlite:file:/tmp/ah space/daemon.sqlite").as_deref(),
+            Some(path),
+            "a native file: URI must resolve to the file SQLite actually opens"
         );
+        assert_eq!(resolve("sqlite::memory:"), None);
+        assert_eq!(resolve("sqlite://:memory:"), None);
+        assert_eq!(
+            resolve("sqlite:file:ah-memory-1?mode=memory&cache=shared"),
+            None
+        );
+        assert!(sqlite_url_is_memory("sqlite://:memory:").expect("parse memory URL"));
+        assert!(!sqlite_url_is_memory(&from_path).expect("parse file URL"));
     }
 
     #[test]

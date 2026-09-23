@@ -3,7 +3,7 @@
 
 //! LR3 `POST /api/v1/vm-sessions/launch` — co-located VM-session launch.
 //!
-//! See `specs/Public/Legacy-Retirement-Integration.plan.org §LR3`.
+//! See `milestones/Legacy-Retirement-Integration.plan.org §LR3`.
 //!
 //! The handler runs INSIDE the daemon process (the only process that
 //! holds the live [`crate::enrollment::EnrollmentService`] +
@@ -2387,28 +2387,61 @@ async fn dispatch_execute_agent(
         "vm-sessions/launch: dispatching ExecuteAgent over QUIC"
     );
 
-    let rpc_outcome = execute_agent_rpc_with_presence_guard(
-        ah_executor_control_proto::unary_call(&conn, &rpc_request),
-        wait_for_executor_unavailable(state.executor_presence.clone(), vm_id.to_string()),
+    // Executor-Enrollment.md §6.7.1: a reconnect inside the `reattach_window` is
+    // a RESUME, not a loss. `execute_agent_with_reattach` sends `ExecuteAgent`
+    // exactly once and, if the connection it went out on is superseded, fetches
+    // the executor's buffered terminal result over the new one.
+    let dispatch_outcome = execute_agent_with_reattach(
+        state.executor_presence.clone(),
+        vm_id,
+        session_id,
+        &rpc_request,
+        conn,
+        state.executor_presence.connection_tenant(vm_id).await,
     )
     .await;
 
-    let rpc_result = match rpc_outcome {
-        ExecuteAgentRpcGuardOutcome::Rpc(result) => result,
-        ExecuteAgentRpcGuardOutcome::ExecutorUnavailable(presence) => {
+    let (rpc_result, reattaches) = match dispatch_outcome {
+        ExecuteAgentDispatchOutcome::Delivered { result, reattaches } => (result, reattaches),
+        // The executor reached a TERMINAL presence state (see
+        // [`wait_for_executor_gone`]) and — for a superseded connection — could
+        // not be reattached to inside its `reattach_window` either. Only now is
+        // the result genuinely unrecoverable: `ExecuteAgent` is unary and the
+        // guest produces exit code, stdout, stderr and every
+        // `--collect-output-file` payload in the single terminal `AgentExited`
+        // frame (see `ah_cli::server::pull_rpc_dispatcher`), so with no frame and
+        // no reachable buffer there is nothing left to return. What protects
+        // delivered work is the `biased` ordering inside the guard, which hands
+        // back a response that has already arrived rather than a simultaneously
+        // ready presence verdict.
+        ExecuteAgentDispatchOutcome::Gone { gone, reattach } => {
             warn!(
                 vm_id = %vm_id,
-                presence,
-                "vm-sessions/launch: executor became unavailable while ExecuteAgent was in flight"
+                presence = gone.presence(),
+                heartbeats_lapsed = gone.saw_heartbeat_lapse,
+                reattach = reattach.as_ref().map(|failure| failure.detail.as_str()),
+                reattach_attempts = reattach.as_ref().map_or(0, |failure| failure.attempts),
+                "vm-sessions/launch: executor reached a terminal presence state while \
+                 ExecuteAgent was in flight"
             );
+            let mut detail = format!(
+                "in-VM ExecuteAgent dispatch lost executor before completion: {} ({})",
+                gone.presence(),
+                gone.cause_hint()
+            );
+            if let Some(failure) = reattach.as_ref() {
+                detail.push_str(&format!(
+                    "; reattach attempt {} of {MAX_EXECUTE_AGENT_REATTACHES} did not recover the \
+                     agent's result: {}",
+                    failure.attempts, failure.detail
+                ));
+            }
             return VmSessionLaunchResponse {
                 session_id: session_id.to_string(),
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
                 bootstrap_jti: bootstrap_jti.to_string(),
-                detail: format!(
-                    "in-VM ExecuteAgent dispatch lost executor before completion: {presence}"
-                ),
+                detail,
                 exit_code: None,
                 stdout: None,
                 stderr: None,
@@ -2416,6 +2449,34 @@ async fn dispatch_execute_agent(
             };
         }
     };
+
+    // Backward compatibility: an executor that predates reattach support cannot
+    // decode `AwaitAgentResult`; its dispatcher logs the undecodable frame and
+    // drops the stream, which surfaces here as a transport/decode error (or, on a
+    // build that routes it to a default `LocalServices`, as a `not_implemented`
+    // envelope). Either way the launch fails the way it failed BEFORE reattach
+    // existed — never a hang, never a panic, and never a second agent run — and
+    // this suffix tells the operator which of the two shapes they are looking at.
+    let reattach_hint = |detail: String| -> String {
+        if reattaches == 0 {
+            return detail;
+        }
+        format!(
+            "{detail} (this answer came from a post-reconnect buffered-result fetch after \
+             {reattaches} reattach(es); an executor that predates reattach support cannot answer \
+             it — the agent was NOT re-run)"
+        )
+    };
+
+    if reattaches > 0 && matches!(rpc_result, Ok(PullRpcResponse::AgentExited(_))) {
+        warn!(
+            vm_id = %vm_id,
+            session_id = %session_id,
+            reattaches,
+            "vm-sessions/launch: recovered the agent's result over a reconnect \
+             (Executor-Enrollment.md §6.7.1 reattach); the agent was run exactly once"
+        );
+    }
 
     match rpc_result {
         Ok(PullRpcResponse::AgentExited(payload)) => VmSessionLaunchResponse {
@@ -2441,10 +2502,10 @@ async fn dispatch_execute_agent(
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
                 bootstrap_jti: bootstrap_jti.to_string(),
-                detail: format!(
+                detail: reattach_hint(format!(
                     "in-VM ExecuteAgent dispatch failed: [{}] {}",
                     err.code, err.message
-                ),
+                )),
                 exit_code: None,
                 stdout: None,
                 stderr: None,
@@ -2462,8 +2523,10 @@ async fn dispatch_execute_agent(
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
                 bootstrap_jti: bootstrap_jti.to_string(),
-                detail: "in-VM ExecuteAgent dispatch returned an unexpected response variant"
-                    .to_string(),
+                detail: reattach_hint(
+                    "in-VM ExecuteAgent dispatch returned an unexpected response variant"
+                        .to_string(),
+                ),
                 exit_code: None,
                 stdout: None,
                 stderr: None,
@@ -2481,7 +2544,7 @@ async fn dispatch_execute_agent(
                 executor_id: vm_id.to_string(),
                 status: "error".to_string(),
                 bootstrap_jti: bootstrap_jti.to_string(),
-                detail: format!("in-VM ExecuteAgent transport error: {err}"),
+                detail: reattach_hint(format!("in-VM ExecuteAgent transport error: {err}")),
                 exit_code: None,
                 stdout: None,
                 stderr: None,
@@ -2491,42 +2554,498 @@ async fn dispatch_execute_agent(
     }
 }
 
-enum ExecuteAgentRpcGuardOutcome {
-    Rpc(Result<PullRpcResponse, CodecError>),
-    ExecutorUnavailable(&'static str),
+/// The ways an executor can stop being able to deliver an in-flight
+/// `ExecuteAgent` response.
+///
+/// All of them are **terminal**: none can be walked back by a heartbeat
+/// arriving late. `Lost` is deliberately absent — see
+/// [`wait_for_executor_gone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecutorGoneReason {
+    /// The presence FSM reached `Reaped`: the reattach window expired, the
+    /// executor's sessions have already been rescheduled/failed per their
+    /// `RestartPolicy`, and its SVIDs were revoked
+    /// (`Executor-Enrollment.md §6.7.1`). Nothing this executor sends after
+    /// that point can be honoured, and `transition()` never leaves `Reaped`.
+    Reaped,
+    /// The registry row itself disappeared. The access point removes it only
+    /// after the executor's QUIC connection has been torn down
+    /// (`ah_cli::agent::access_point::handle_executor_connection`), so the
+    /// stream the response would have arrived on no longer exists.
+    Forgotten,
+    /// The executor is still (or again) present, but the registry no longer
+    /// points at the QUIC connection this dispatch was sent on — it
+    /// reconnected, or its binding was dropped.
+    ///
+    /// This one is load-bearing for the bound. An executor that is SIGKILLed
+    /// never sends CONNECTION_CLOSE, so the connection it abandoned stays
+    /// nominally open until `EXECUTOR_CONTROL_QUIC_IDLE_TIMEOUT` — six hours.
+    /// If its supervisor then restarts it (the `ServiceActivator` path in
+    /// `ExecutorPresenceRegistry::try_activation_before_reap` does exactly
+    /// this), the fresh `Hello` re-registers the row as `Available` and the
+    /// presence FSM would never reach `Reaped` again — leaving a wait with no
+    /// bound short of those six hours. Fencing on connection identity closes
+    /// that: a response can only arrive on the connection the request was sent
+    /// on, so a different binding is proof it never will.
+    Superseded,
 }
 
-async fn execute_agent_rpc_with_presence_guard<RpcFuture, PresenceFuture>(
-    rpc: RpcFuture,
-    presence_loss: PresenceFuture,
-) -> ExecuteAgentRpcGuardOutcome
-where
-    RpcFuture: Future<Output = Result<PullRpcResponse, CodecError>>,
-    PresenceFuture: Future<Output = &'static str>,
-{
-    tokio::pin!(rpc);
-    tokio::pin!(presence_loss);
-    tokio::select! {
-        result = &mut rpc => ExecuteAgentRpcGuardOutcome::Rpc(result),
-        presence = &mut presence_loss => ExecuteAgentRpcGuardOutcome::ExecutorUnavailable(presence),
+impl ExecutorGoneReason {
+    /// Machine-readable tag carried in the launch error `detail`. `"reaped"`
+    /// and `"unknown"` keep their previous spellings; `"disconnected"` is new
+    /// because the condition it names — a superseded connection — had no
+    /// previous spelling. `"lost"` is deliberately no longer producible.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Reaped => "reaped",
+            Self::Forgotten => "unknown",
+            Self::Superseded => "disconnected",
+        }
     }
 }
 
-async fn wait_for_executor_unavailable(
+/// A terminal verdict from [`wait_for_executor_gone`], plus the context an
+/// operator needs to tell the failure shapes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExecutorGone {
+    reason: ExecutorGoneReason,
+    /// Whether the executor was observed `Degraded` or `Lost` at any point
+    /// while the RPC was in flight. Distinguishes "heartbeats went quiet and
+    /// never came back" from "the connection ended while the executor still
+    /// looked healthy" (a guest reboot, a supervisor restart, a Goodbye).
+    saw_heartbeat_lapse: bool,
+}
+
+impl ExecutorGone {
+    fn presence(self) -> &'static str {
+        self.reason.as_str()
+    }
+
+    /// Operator-facing explanation appended to the launch error `detail`.
+    fn cause_hint(self) -> &'static str {
+        match (self.reason, self.saw_heartbeat_lapse) {
+            (ExecutorGoneReason::Reaped, _) => {
+                "heartbeats lapsed past the reattach window and the executor's sessions were reaped"
+            }
+            (ExecutorGoneReason::Forgotten, true) => {
+                "heartbeats lapsed and the executor's connection was then torn down"
+            }
+            (ExecutorGoneReason::Forgotten, false) => {
+                "the executor's connection was torn down while it still looked healthy"
+            }
+            (ExecutorGoneReason::Superseded, _) => {
+                "the executor reconnected on a new QUIC connection, so the connection this \
+                 dispatch was sent on can no longer deliver a response"
+            }
+        }
+    }
+}
+
+enum ExecuteAgentRpcGuardOutcome {
+    Rpc(Result<PullRpcResponse, CodecError>),
+    ExecutorGone(ExecutorGone),
+}
+
+/// Supervise an in-flight `ExecuteAgent` pull-RPC against the executor's
+/// presence FSM.
+///
+/// The `biased;` is load-bearing, not a style choice. `tokio::select!`
+/// normally polls its arms in a random order, so when the RPC response and a
+/// terminal presence verdict become ready in the same poll the un-biased
+/// version would discard a fully-delivered agent run — exit code, stdout,
+/// stderr and every `--collect-output-file` payload — roughly half the time.
+/// Polling `rpc` first makes "a result that has already arrived always wins"
+/// a property of the code rather than a coin flip.
+async fn execute_agent_rpc_with_presence_guard<RpcFuture, PresenceFuture>(
+    rpc: RpcFuture,
+    executor_gone: PresenceFuture,
+) -> ExecuteAgentRpcGuardOutcome
+where
+    RpcFuture: Future<Output = Result<PullRpcResponse, CodecError>>,
+    PresenceFuture: Future<Output = ExecutorGone>,
+{
+    tokio::pin!(rpc);
+    tokio::pin!(executor_gone);
+    tokio::select! {
+        biased;
+        result = &mut rpc => ExecuteAgentRpcGuardOutcome::Rpc(result),
+        gone = &mut executor_gone => ExecuteAgentRpcGuardOutcome::ExecutorGone(gone),
+    }
+}
+
+/// How many times one launch may follow its executor onto a fresh QUIC
+/// connection before giving up.
+///
+/// Reattach must not become an unbounded retry loop: each attempt can wait up to
+/// one `reattach_window` for a connection to be rebound, so the worst-case extra
+/// wall-clock a launch can spend on reattaching is
+/// `MAX_EXECUTE_AGENT_REATTACHES * reattach_window` (360 s with the production
+/// 120 s window). Three is chosen to cover the realistic shapes — one supervisor
+/// restart, or a flapping link that reconnects twice — without turning a guest
+/// stuck in a crash/restart cycle into a launch that never returns.
+const MAX_EXECUTE_AGENT_REATTACHES: usize = 3;
+
+/// Why a reattach did not recover the agent's result. Carried alongside the
+/// presence verdict so the operator-facing `detail` can say *both* what ended the
+/// dispatch and what the recovery attempt found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReattachFailure {
+    /// How many reattach attempts this launch made (1-based).
+    attempts: usize,
+    detail: String,
+}
+
+/// The result of dispatching `ExecuteAgent`, including any reattach attempts.
+enum ExecuteAgentDispatchOutcome {
+    /// A response (or a transport/decode error) came back from the executor.
+    Delivered {
+        result: Result<PullRpcResponse, CodecError>,
+        /// How many reattaches preceded this answer. Non-zero means the answer
+        /// came from a post-reconnect buffered-result fetch, which is worth
+        /// saying out loud when that fetch failed: an executor predating
+        /// reattach support cannot decode the fetch verb and drops the stream.
+        reattaches: usize,
+    },
+    /// The executor is gone for good, and reattach — where it applied — did not
+    /// recover the buffered result either.
+    Gone {
+        gone: ExecutorGone,
+        reattach: Option<ReattachFailure>,
+    },
+}
+
+/// Outcome of waiting for a superseded executor to rebind a usable connection.
+enum ReattachAttempt {
+    /// The same logical executor is back on this connection.
+    Reattached(quinn::Connection),
+    /// No reattach is possible (or the rebound connection is not the same
+    /// logical executor). Carries an operator-facing reason.
+    Refused(String),
+}
+
+/// Dispatch `ExecuteAgent` and, across a mid-run reconnect, collect the
+/// executor's **buffered** terminal result instead of discarding the agent's work.
+///
+/// ## What the spec asks for
+///
+/// `Executor-Enrollment.md` §6.7.1 says a `Lost` executor's row and session graph
+/// are kept for the `reattach_window`, and that when it reconnects inside that
+/// window "the server re-emits any RPC-in-flight responses it buffered". For
+/// `ExecuteAgent` the buffer has to live on the **executor**: the RPC is unary
+/// and the guest emits exit code, stdout, stderr and every
+/// `--collect-output-file` payload in one terminal frame, so until that frame
+/// arrives the server holds nothing it could re-emit. The executor side is
+/// `ah_cli::server::agent_result_retention`.
+///
+/// ## Why the second request is a different verb
+///
+/// `ExecuteAgent` is sent **exactly once per launch**. A reattach sends
+/// [`PullRpcRequest::AwaitAgentResult`], which can only return an
+/// already-started run's result. This makes at-most-once execution structural:
+/// there is no path — not a bug, not an older guest, not a duplicated
+/// reattach — on which the server asks for a second agent run. Re-sending
+/// `ExecuteAgent` would have exactly that failure mode against any executor
+/// whose de-duplication we could not verify first.
+///
+/// ## Identity boundary
+///
+/// A buffered agent result is confidential: it contains the agent's output and
+/// the files it was told to collect. The fetch is therefore only issued on a
+/// connection that is still bound to *this* `executor_id` (the access point binds
+/// that key to the SPIFFE `vm_id` in the verified peer SVID, so it cannot be
+/// claimed by another executor) **and** carries the same authorized tenant the
+/// dispatch was made under. A rebound connection whose tenant differs is a
+/// different logical executor — a re-issued or stolen SVID, or the
+/// duplicate-identity case of §6.7.1 — and is refused without the fetch ever
+/// being sent.
+///
+/// ## Bounds
+///
+/// The three termination bounds of [`wait_for_executor_gone`] still hold on every
+/// attempt, unchanged. What changes is that a superseded connection no longer
+/// ends the launch on the *first* reconnect: it ends it only after the reattach
+/// window has genuinely expired, the executor was reaped or forgotten, the
+/// rebound connection is not the same logical executor, or
+/// [`MAX_EXECUTE_AGENT_REATTACHES`] attempts have been made.
+async fn execute_agent_with_reattach(
     registry: std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
-    executor_id: String,
-) -> &'static str {
+    executor_id: &str,
+    session_id: &str,
+    execute_request: &PullRpcRequest,
+    initial_conn: quinn::Connection,
+    dispatch_tenant: Option<String>,
+) -> ExecuteAgentDispatchOutcome {
+    let fetch_request = PullRpcRequest::AwaitAgentResult {
+        session_id: session_id.to_string(),
+    };
+    let mut conn = initial_conn;
+    let mut request: &PullRpcRequest = execute_request;
+    let mut attempts = 0usize;
+    loop {
+        let outcome = execute_agent_rpc_with_presence_guard(
+            ah_executor_control_proto::unary_call(&conn, request),
+            wait_for_executor_gone(
+                registry.clone(),
+                executor_id.to_string(),
+                Some(conn.stable_id()),
+            ),
+        )
+        .await;
+        let gone = match outcome {
+            ExecuteAgentRpcGuardOutcome::Rpc(result) => {
+                return ExecuteAgentDispatchOutcome::Delivered {
+                    result,
+                    reattaches: attempts,
+                };
+            }
+            ExecuteAgentRpcGuardOutcome::ExecutorGone(gone) => gone,
+        };
+        // `Reaped` and `Forgotten` are not reattachable: the reattach window has
+        // already expired (sessions rescheduled, SVIDs revoked) or the row is
+        // gone entirely.
+        if gone.reason != ExecutorGoneReason::Superseded {
+            return ExecuteAgentDispatchOutcome::Gone {
+                gone,
+                reattach: None,
+            };
+        }
+        if attempts >= MAX_EXECUTE_AGENT_REATTACHES {
+            return ExecuteAgentDispatchOutcome::Gone {
+                gone,
+                reattach: Some(ReattachFailure {
+                    attempts,
+                    detail: format!(
+                        "the executor reconnected more than {MAX_EXECUTE_AGENT_REATTACHES} times \
+                         during one ExecuteAgent; refusing to follow it further"
+                    ),
+                }),
+            };
+        }
+        attempts += 1;
+        warn!(
+            executor_id = %executor_id,
+            session_id = %session_id,
+            attempt = attempts,
+            "vm-sessions/launch: ExecuteAgent's connection was superseded; attempting to reattach \
+             and collect the executor's buffered result (Executor-Enrollment.md §6.7.1)"
+        );
+        match await_reattached_connection(
+            &registry,
+            executor_id,
+            conn.stable_id(),
+            &dispatch_tenant,
+        )
+        .await
+        {
+            ReattachAttempt::Reattached(next) => {
+                debug!(
+                    executor_id = %executor_id,
+                    session_id = %session_id,
+                    attempt = attempts,
+                    "vm-sessions/launch: reattached to the executor; fetching the buffered \
+                     ExecuteAgent result (the agent is NOT re-run)"
+                );
+                conn = next;
+                request = &fetch_request;
+            }
+            ReattachAttempt::Refused(detail) => {
+                return ExecuteAgentDispatchOutcome::Gone {
+                    gone,
+                    reattach: Some(ReattachFailure { attempts, detail }),
+                };
+            }
+        }
+    }
+}
+
+/// Wait — for at most one `reattach_window` — for `executor_id` to rebind a
+/// connection that is (a) not the dead one and (b) still the same logical
+/// executor.
+///
+/// Termination is bounded three ways, mirroring [`wait_for_executor_gone`]: the
+/// window deadline, the presence FSM reaching `Reaped`, and the presence row
+/// disappearing. It drives `tick_all` itself so the bound holds even where the
+/// daemon's periodic tick task is not running.
+async fn await_reattached_connection(
+    registry: &std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
+    executor_id: &str,
+    superseded_connection_id: usize,
+    dispatch_tenant: &Option<String>,
+) -> ReattachAttempt {
+    let window = registry.cfg().reattach_window;
     let poll = execute_agent_presence_poll_interval(registry.cfg());
+    let deadline = Instant::now() + window;
     loop {
         registry.tick_all(Instant::now()).await;
-        match registry.snapshot(&executor_id).await.map(|row| row.state.presence) {
-            Some(ExecutorPresence::Available | ExecutorPresence::Degraded) => {
-                tokio::time::sleep(poll).await;
+        match registry.snapshot(executor_id).await.map(|row| row.state.presence) {
+            // A MISSING row is the normal shape of a reconnect here, not a
+            // refusal. §6.7.1 asks the server to keep the row for the
+            // `reattach_window`, but the access point's disconnect epilogue
+            // (`ah_cli::agent::access_point::handle_executor_connection`) drops
+            // the binding and then the row outright, and the reconnecting daemon
+            // re-registers both on its next `Hello`. Refusing on the gap between
+            // those two moments would make reattach impossible on exactly the
+            // path it exists for. The deadline below still bounds the wait.
+            None => {}
+            Some(ExecutorPresence::Reaped) => {
+                return ReattachAttempt::Refused(
+                    "the executor was reaped before it reattached, so its sessions have already \
+                     been resolved per their RestartPolicy and its SVIDs revoked"
+                        .to_string(),
+                );
             }
-            Some(ExecutorPresence::Lost) => return "lost",
-            Some(ExecutorPresence::Reaped) => return "reaped",
-            None => return "unknown",
+            Some(
+                ExecutorPresence::Available | ExecutorPresence::Degraded | ExecutorPresence::Lost,
+            ) => {}
         }
+        // Read the connection and its authorized tenant together: taking them
+        // from two separate locks would let a reconnect land in between and have
+        // us validate one connection's tenant while using another's.
+        if let Some((candidate, tenant)) = registry.connection_with_tenant(executor_id).await {
+            if candidate.stable_id() != superseded_connection_id
+                && candidate.close_reason().is_none()
+            {
+                if &tenant != dispatch_tenant {
+                    // SECURITY: a rebound connection under a different
+                    // authorized tenant is a different logical executor (a
+                    // re-issued or stolen SVID, or the duplicate-identity case of
+                    // §6.7.1). It must not be handed another executor's buffered
+                    // agent output, so the fetch is never sent.
+                    warn!(
+                        executor_id = %executor_id,
+                        dispatch_tenant = ?dispatch_tenant,
+                        reattach_tenant = ?tenant,
+                        "vm-sessions/launch: refusing to collect a buffered ExecuteAgent result \
+                         over a reconnect whose authorized tenant differs from the dispatch's"
+                    );
+                    return ReattachAttempt::Refused(format!(
+                        "the reconnecting executor's authorized tenant ({tenant:?}) is not the \
+                         one this ExecuteAgent was dispatched under ({dispatch_tenant:?}), so it \
+                         is not the same logical executor and must not receive the buffered result"
+                    ));
+                }
+                return ReattachAttempt::Reattached(candidate);
+            }
+        }
+        if Instant::now() >= deadline {
+            return ReattachAttempt::Refused(format!(
+                "no usable connection was rebound within the {window:?} reattach window"
+            ));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// Resolve once the executor can no longer deliver the in-flight
+/// `ExecuteAgent` response, and **only** then.
+///
+/// ## Why `Lost` is not a reason to abandon the RPC
+///
+/// `Executor-Enrollment.md §6.7.1` defines `Lost` as "the server stops
+/// trusting the executor's 'alive' claim but keeps the executor row and its
+/// session graph in memory for the `reattach_window`", and says in the same
+/// paragraph that when the executor comes back inside that window "the server
+/// re-emits any RPC-in-flight responses it buffered". `Lost` is a statement
+/// about the freshness of a heartbeat, not about the liveness of the QUIC
+/// connection the response rides on — so treating it as fatal contradicts the
+/// state machine it reads from.
+///
+/// It is also empirically wrong. The executor heartbeat is a 5 s timer in the
+/// guest (`ah_cli::server::enrollment_pool`, `HeartbeatPolicy::production`)
+/// and `PresenceConfig::production` declares `Lost` after 30 s of silence, so
+/// a guest whose tokio worker is starved for half a minute — exactly what a
+/// parallel `cargo build` under host CPU oversubscription does — is declared
+/// `Lost` while its agent is healthy and working. Aborting there threw away
+/// arbitrarily long, completed agent runs.
+///
+/// Meanwhile the transport under this RPC was configured *specifically* to
+/// tolerate that silence:
+/// `ah_executor_control_proto::EXECUTOR_CONTROL_QUIC_IDLE_TIMEOUT` is 6 h with
+/// a 15 s keepalive, because "cold VM devshell builds can legitimately run for
+/// many minutes without sending QUIC application frames". A 30 s presence
+/// watchdog on top of a 6 h transport policy is not a safety net, it is a
+/// regression of that policy.
+///
+/// ## What still bounds the wait
+///
+/// Termination is bounded from three independent directions, so no hang is
+/// introduced:
+///
+/// 1. **The RPC's own future.** A connection that closes — cleanly (CONNECTION_CLOSE
+///    on guest shutdown/Goodbye) or by transport timeout — fails the
+///    `read_message` inside `unary_call` with `CodecError::Io`, which this
+///    guard returns unchanged.
+/// 2. **This future.** With no heartbeats the FSM walks
+///    `Available → Degraded → Lost → Reaped`, i.e. `lost_after` +
+///    `reattach_window` (30 s + 120 s in production) after the last heartbeat
+///    — plus, where a `ServiceActivator` is installed, at most one further
+///    `reattach_window` spent inside
+///    `ExecutorPresenceRegistry::try_activation_before_reap`, for a 270 s
+///    production worst case. The access point's disconnect epilogue removes
+///    the row outright on a tear-down, which lands here sooner as
+///    [`ExecutorGoneReason::Forgotten`]. The loop drives `tick_all` itself
+///    rather than relying on the daemon's tick task, so the bound holds even
+///    where that task is not running.
+///
+/// 3. **Connection identity.** `dispatched_connection_id` is the
+///    `stable_id()` of the `quinn::Connection` the request went out on. If the
+///    registry stops pointing at it — a reconnect, or an unbound connection —
+///    no response can arrive on it any more, so the wait ends
+///    ([`ExecutorGoneReason::Superseded`]). Pass `None` only where there is no
+///    registry-bound connection to fence on.
+///
+/// Note the ordering that matters: the transport alone would let an
+/// ungracefully-killed guest hang the request for 6 h, so this watchdog is NOT
+/// redundant — it is what makes the bound minutes instead of hours. What it
+/// must not do is fire on a state the spec calls recoverable.
+async fn wait_for_executor_gone(
+    registry: std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
+    executor_id: String,
+    dispatched_connection_id: Option<usize>,
+) -> ExecutorGone {
+    let poll = execute_agent_presence_poll_interval(registry.cfg());
+    let mut saw_heartbeat_lapse = false;
+    let mut logged_lapse = false;
+    loop {
+        registry.tick_all(Instant::now()).await;
+        if let Some(dispatched) = dispatched_connection_id {
+            let bound = registry.get_connection(&executor_id).await.map(|conn| conn.stable_id());
+            if bound != Some(dispatched) {
+                return ExecutorGone {
+                    reason: ExecutorGoneReason::Superseded,
+                    saw_heartbeat_lapse,
+                };
+            }
+        }
+        let reason = match registry.snapshot(&executor_id).await.map(|row| row.state.presence) {
+            Some(ExecutorPresence::Available) => None,
+            Some(presence @ (ExecutorPresence::Degraded | ExecutorPresence::Lost)) => {
+                saw_heartbeat_lapse = true;
+                // Advisory, once per dispatch: the operator should be able to
+                // see that heartbeats flatlined under a long agent run without
+                // that observation costing them the run.
+                if matches!(presence, ExecutorPresence::Lost) && !logged_lapse {
+                    logged_lapse = true;
+                    warn!(
+                        executor_id = %executor_id,
+                        presence = presence.as_str(),
+                        "executor heartbeats lapsed while ExecuteAgent was in flight; \
+                         continuing to await the agent's result (the QUIC connection, not the \
+                         heartbeat, decides whether the response can still arrive)"
+                    );
+                }
+                None
+            }
+            Some(ExecutorPresence::Reaped) => Some(ExecutorGoneReason::Reaped),
+            None => Some(ExecutorGoneReason::Forgotten),
+        };
+        if let Some(reason) = reason {
+            return ExecutorGone {
+                reason,
+                saw_heartbeat_lapse,
+            };
+        }
+        tokio::time::sleep(poll).await;
     }
 }
 
@@ -2822,61 +3341,999 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn execute_agent_rpc_guard_returns_when_presence_is_lost() {
-        let log = create_test_log("execute-agent-rpc-guard-returns-when-presence-is-lost");
-        let hung_rpc = std::future::pending::<Result<PullRpcResponse, CodecError>>();
-        let presence_loss = async {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            "lost"
+    // =====================================================================
+    // ExecuteAgent presence-guard regression suite
+    //
+    // The bug these pin down: the launch handler used to race the in-flight
+    // `ExecuteAgent` RPC against the presence FSM and abandon the RPC as soon
+    // as the executor went `Lost` — 30 s of heartbeat silence in production.
+    // A guest whose tokio worker is starved by a parallel compile hits that
+    // in seconds, and the abandoned response took the agent's exit code,
+    // stdout, stderr and every `--collect-output-file` payload with it.
+    // =====================================================================
+
+    /// `PresenceConfig::tight_for_tests` reaps 500 ms after entering `Lost`,
+    /// which is *shorter* than its own 600 ms `lost_after`. That is fine for
+    /// the reap test below, but it leaves no room for a test that wants to
+    /// sit in `Lost` and observe that nothing happens — so widen just the
+    /// reattach window and keep the fast Degraded/Lost thresholds.
+    fn tight_presence_config_with_room_to_dwell_in_lost() -> crate::executor_presence::PresenceConfig
+    {
+        crate::executor_presence::PresenceConfig {
+            reattach_window: Duration::from_secs(60),
+            ..crate::executor_presence::PresenceConfig::tight_for_tests()
+        }
+    }
+
+    /// Thresholds far beyond any test's runtime, so the presence side of the
+    /// guard provably cannot be what ends the wait.
+    fn presence_config_that_cannot_fire() -> crate::executor_presence::PresenceConfig {
+        crate::executor_presence::PresenceConfig {
+            degraded_after: Duration::from_secs(3_600),
+            lost_after: Duration::from_secs(7_200),
+            reattach_window: Duration::from_secs(7_200),
+        }
+    }
+
+    fn agent_exited_fixture() -> ah_executor_control_proto::AgentExitPayload {
+        ah_executor_control_proto::AgentExitPayload {
+            exit_code: 0,
+            stdout: "review complete: 1 vulnerability fixed\n".to_string(),
+            stderr: "warning: 1 unused import\n".to_string(),
+            output_files: vec![ah_executor_control_proto::AgentOutputFile {
+                path: "target/ah-review/report.json".to_string(),
+                content_base64: "eyJmaW5kaW5ncyI6MX0=".to_string(),
+                error: None,
+            }],
+        }
+    }
+
+    /// A healthy executor whose heartbeats stop for longer than `lost_after`
+    /// while `ExecuteAgent` is still running must keep its result.
+    ///
+    /// This is the exact production failure: nine review VMs on one host, each
+    /// running a Rust compile, three of them starved past the 30 s `lost_after`
+    /// and answered with `in-VM ExecuteAgent dispatch lost executor before
+    /// completion: lost` — discarding confirmed, finished security work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_agent_survives_heartbeat_lapse_past_lost_threshold() {
+        let log = create_test_log("execute-agent-survives-heartbeat-lapse-past-lost-threshold");
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            tight_presence_config_with_room_to_dwell_in_lost(),
+        ));
+        registry.register("executor-busy", "vm-busy", Instant::now()).await;
+
+        let payload = agent_exited_fixture();
+        let expected = payload.clone();
+        let rpc_registry = registry.clone();
+        // The "agent": it does not finish until the presence FSM has already
+        // declared the executor `Lost`, then keeps working a little longer so
+        // a guard that fires on `Lost` has every chance to win the race.
+        let rpc = async move {
+            loop {
+                let presence =
+                    rpc_registry.snapshot("executor-busy").await.map(|row| row.state.presence);
+                if matches!(presence, Some(ExecutorPresence::Lost)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(PullRpcResponse::AgentExited(payload))
         };
 
         let outcome = tokio::time::timeout(
-            Duration::from_secs(1),
-            execute_agent_rpc_with_presence_guard(hung_rpc, presence_loss),
+            Duration::from_secs(20),
+            execute_agent_rpc_with_presence_guard(
+                rpc,
+                wait_for_executor_gone(registry.clone(), "executor-busy".to_string(), None),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "ExecuteAgent guard waited on a hung RPC after presence loss; log={}",
+                "ExecuteAgent guard never resolved for a heartbeat-starved executor; log={}",
                 log.display()
             )
         });
 
+        // The executor really did pass through `Lost` — otherwise this test
+        // would pass for the wrong reason.
+        let presence = registry.snapshot("executor-busy").await.map(|row| row.state.presence);
         assert!(
             matches!(
-                outcome,
-                ExecuteAgentRpcGuardOutcome::ExecutorUnavailable("lost")
+                presence,
+                Some(ExecutorPresence::Lost | ExecutorPresence::Degraded)
             ),
-            "guard must surface presence loss before a pending RPC completes; log={}",
+            "fixture must actually starve the executor's heartbeats, saw {presence:?}; log={}",
+            log.display()
+        );
+
+        match outcome {
+            ExecuteAgentRpcGuardOutcome::Rpc(Ok(PullRpcResponse::AgentExited(got))) => {
+                assert_eq!(
+                    got,
+                    expected,
+                    "the agent's exit code, streams and collected output files must survive a \
+                     heartbeat lapse; log={}",
+                    log.display()
+                );
+            }
+            ExecuteAgentRpcGuardOutcome::ExecutorGone(gone) => panic!(
+                "guard abandoned a healthy in-flight ExecuteAgent on presence '{}' ({}); log={}",
+                gone.presence(),
+                gone.cause_hint(),
+                log.display()
+            ),
+            other => panic!(
+                "unexpected guard outcome variant {:?}; log={}",
+                std::mem::discriminant(&other),
+                log.display()
+            ),
+        }
+    }
+
+    /// A result that has already arrived is never traded for a simultaneously
+    /// ready presence verdict. Without `biased;` in the guard's `select!`,
+    /// tokio picks an arm at random, so this fails with probability
+    /// `1 - 2^-ROUNDS`.
+    #[tokio::test]
+    async fn execute_agent_guard_prefers_a_delivered_result_over_terminal_presence() {
+        let log = create_test_log(
+            "execute-agent-guard-prefers-a-delivered-result-over-terminal-presence",
+        );
+        const ROUNDS: usize = 64;
+        let expected = agent_exited_fixture();
+
+        for round in 0..ROUNDS {
+            let payload = expected.clone();
+            let outcome = execute_agent_rpc_with_presence_guard(
+                std::future::ready(Ok(PullRpcResponse::AgentExited(payload))),
+                std::future::ready(ExecutorGone {
+                    reason: ExecutorGoneReason::Reaped,
+                    saw_heartbeat_lapse: true,
+                }),
+            )
+            .await;
+
+            match outcome {
+                ExecuteAgentRpcGuardOutcome::Rpc(Ok(PullRpcResponse::AgentExited(got))) => {
+                    assert_eq!(got, expected, "round {round}; log={}", log.display());
+                }
+                _ => panic!(
+                    "round {round}: guard discarded an already-delivered agent result in favour \
+                     of a presence verdict; log={}",
+                    log.display()
+                ),
+            }
+        }
+    }
+
+    /// The new threshold semantics, pinned: the guard tolerates `Degraded` and
+    /// `Lost` and only gives up at `Reaped` — the state where
+    /// `Executor-Enrollment.md §6.7.1` has already rescheduled the executor's
+    /// sessions and revoked its SVIDs, and which `transition()` never leaves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_agent_guard_terminates_only_at_reaped_not_at_lost() {
+        let log = create_test_log("execute-agent-guard-terminates-only-at-reaped-not-at-lost");
+        let cfg = crate::executor_presence::PresenceConfig::tight_for_tests();
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(cfg));
+        registry.register("executor-gone", "vm-gone", Instant::now()).await;
+
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            execute_agent_rpc_with_presence_guard(
+                std::future::pending::<Result<PullRpcResponse, CodecError>>(),
+                wait_for_executor_gone(registry, "executor-gone".to_string(), None),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "guard did not terminate a hung RPC against a reaped executor; log={}",
+                log.display()
+            )
+        });
+        let elapsed = started.elapsed();
+
+        let ExecuteAgentRpcGuardOutcome::ExecutorGone(gone) = outcome else {
+            panic!(
+                "a reaped executor must end the dispatch; log={}",
+                log.display()
+            );
+        };
+        assert_eq!(
+            gone,
+            ExecutorGone {
+                reason: ExecutorGoneReason::Reaped,
+                saw_heartbeat_lapse: true,
+            },
+            "only the terminal Reaped state may abandon an in-flight ExecuteAgent; log={}",
+            log.display()
+        );
+        assert_eq!(gone.presence(), "reaped", "log={}", log.display());
+        // `Reaped` cannot be reached before `lost_after + reattach_window`, so
+        // this lower bound is exactly the claim "Degraded and Lost are not
+        // fatal": a guard that gave up at either would land well short of it.
+        let earliest_possible_reap = cfg.lost_after + cfg.reattach_window;
+        assert!(
+            elapsed >= earliest_possible_reap,
+            "guard fired after {elapsed:?}, earlier than the executor could possibly be \
+             reaped ({earliest_possible_reap:?}) — it must not treat Degraded/Lost as \
+             fatal; log={}",
             log.display()
         );
     }
 
-    #[tokio::test]
-    async fn execute_agent_presence_monitor_ticks_stale_executor_to_lost() {
-        let log = create_test_log("execute-agent-presence-monitor-ticks-stale-executor-to-lost");
+    /// The disconnect path: the access point drops the presence row once the
+    /// executor's QUIC connection is torn down. With the row gone there is no
+    /// stream left for a response to arrive on, so the dispatch ends — this is
+    /// the bound that keeps an ungracefully-killed guest from parking the
+    /// request behind the channel's 6 h QUIC idle timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_agent_guard_terminates_when_the_presence_row_disappears() {
+        let log =
+            create_test_log("execute-agent-guard-terminates-when-the-presence-row-disappears");
+        // Thresholds that cannot fire, so the ONLY thing able to end this wait
+        // is the row removal performed below.
         let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
-            crate::executor_presence::PresenceConfig::tight_for_tests(),
+            presence_config_that_cannot_fire(),
         ));
-        registry.register("executor-stale", "vm-stale", Instant::now()).await;
+        registry.register("executor-dropped", "vm-dropped", Instant::now()).await;
 
-        let presence = tokio::time::timeout(
-            Duration::from_secs(2),
-            wait_for_executor_unavailable(registry, "executor-stale".to_string()),
+        let forgetter = registry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Exactly what `handle_executor_connection`'s disconnect epilogue does.
+            forgetter.forget("executor-dropped").await;
+        });
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            execute_agent_rpc_with_presence_guard(
+                std::future::pending::<Result<PullRpcResponse, CodecError>>(),
+                wait_for_executor_gone(registry, "executor-dropped".to_string(), None),
+            ),
         )
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "presence monitor did not advance stale executor to lost; log={}",
+                "guard did not terminate after the executor's presence row was dropped; log={}",
                 log.display()
             )
         });
 
+        let ExecuteAgentRpcGuardOutcome::ExecutorGone(gone) = outcome else {
+            panic!(
+                "a removed presence row must end the dispatch; log={}",
+                log.display()
+            );
+        };
         assert_eq!(
-            presence,
-            "lost",
-            "presence monitor must fail in-flight ExecuteAgent once heartbeats are lost; log={}",
+            gone,
+            ExecutorGone {
+                reason: ExecutorGoneReason::Forgotten,
+                saw_heartbeat_lapse: false,
+            },
+            "log={}",
+            log.display()
+        );
+        assert_eq!(gone.presence(), "unknown", "log={}", log.display());
+    }
+
+    // ---------------------------------------------------------------------
+    // Real-QUIC fixture: a loopback endpoint pair running the SAME transport
+    // policy as the production executor-control channel
+    // (`executor_control_transport_config`), so the closed-connection test
+    // below measures the real thing rather than a stand-in future.
+    // ---------------------------------------------------------------------
+
+    fn install_test_crypto_provider() {
+        static PROVIDER: std::sync::Once = std::sync::Once::new();
+        PROVIDER.call_once(|| {
+            let _ = quinn::rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+
+    fn loopback_executor_control_endpoints() -> (quinn::Endpoint, quinn::Endpoint) {
+        use quinn::rustls;
+        use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        install_test_crypto_provider();
+
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["executor.test".to_string()])
+                .expect("self-signed executor certificate");
+        let cert_der: CertificateDer<'static> = cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+
+        let mut server_crypto = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .expect("executor-side TLS config");
+        server_crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
+                .expect("QUIC server config"),
+        ));
+        server_config
+            .transport_config(ah_executor_control_proto::executor_control_transport_config());
+        let server =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().expect("loopback addr"))
+                .expect("bind loopback QUIC server");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).expect("trust the fixture certificate");
+        let mut client_crypto = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+        let mut client_config = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
+                .expect("QUIC client config"),
+        ));
+        client_config
+            .transport_config(ah_executor_control_proto::executor_control_transport_config());
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().expect("loopback addr"))
+            .expect("bind loopback QUIC client");
+        client.set_default_client_config(client_config);
+
+        (server, client)
+    }
+
+    /// A genuinely closed executor connection still terminates the dispatch
+    /// promptly, with a transport error rather than a presence verdict.
+    ///
+    /// The presence side is configured so it *cannot* fire, which is the point:
+    /// the RPC future's own failure is what bounds this case, so relaxing the
+    /// presence watchdog did not turn a dead executor into a hang.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_agent_guard_surfaces_a_closed_connection_as_a_transport_error() {
+        let log = create_test_log(
+            "execute-agent-guard-surfaces-a-closed-connection-as-a-transport-error",
+        );
+        let (server, client) = loopback_executor_control_endpoints();
+        let server_addr = server.local_addr().expect("loopback server address");
+
+        // The "in-VM daemon": accept the dispatch, then die the way a killed
+        // guest daemon does — CONNECTION_CLOSE with no response written.
+        let guest = tokio::spawn(async move {
+            let incoming = server.accept().await.expect("incoming QUIC connection");
+            let conn = incoming.await.expect("QUIC handshake");
+            // Wait for the ExecuteAgent stream so the failure is "closed
+            // mid-RPC" rather than "closed before the request landed", and keep
+            // the halves alive until the close so the error the caller sees is
+            // the connection dying, not a dropped stream being reset.
+            let streams = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await;
+            conn.close(1u32.into(), b"executor died");
+            drop(streams);
+            server.wait_idle().await;
+        });
+
+        let conn = client
+            .connect(server_addr, "executor.test")
+            .expect("dial loopback executor")
+            .await
+            .expect("connect to loopback executor");
+
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            presence_config_that_cannot_fire(),
+        ));
+        registry.register("executor-quic", "vm-quic", Instant::now()).await;
+
+        let request =
+            execute_agent_request_for_launch(&sample_request(Some("review")), "sess-quic");
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            execute_agent_rpc_with_presence_guard(
+                ah_executor_control_proto::unary_call(&conn, &request),
+                wait_for_executor_gone(registry, "executor-quic".to_string(), None),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "a closed executor connection did not terminate the dispatch; log={}",
+                log.display()
+            )
+        });
+        let elapsed = started.elapsed();
+        guest.await.expect("loopback guest task");
+
+        match outcome {
+            ExecuteAgentRpcGuardOutcome::Rpc(Err(err)) => {
+                let rendered = err.to_string();
+                assert!(
+                    !rendered.trim().is_empty(),
+                    "a dead executor connection must produce a legible error; log={}",
+                    log.display()
+                );
+            }
+            ExecuteAgentRpcGuardOutcome::Rpc(Ok(response)) => panic!(
+                "closed connection produced a response {:?}; log={}",
+                std::mem::discriminant(&response),
+                log.display()
+            ),
+            ExecuteAgentRpcGuardOutcome::ExecutorGone(gone) => panic!(
+                "the presence watchdog, not the transport, ended a closed-connection dispatch \
+                 ({}); the fixture's thresholds were supposed to be unreachable; log={}",
+                gone.presence(),
+                log.display()
+            ),
+        }
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "closed executor connection took {elapsed:?} to surface; log={}",
+            log.display()
+        );
+    }
+
+    /// A hard-killed guest never sends CONNECTION_CLOSE, so the connection it
+    /// abandoned looks open for the channel's 6 h idle timeout. When its
+    /// supervisor restarts it the fresh `Hello` re-registers the row as
+    /// `Available`, which would keep the presence FSM from ever reaching
+    /// `Reaped` — so without a connection-identity fence the dispatch would
+    /// have no bound short of those six hours. Here the executor reconnects on
+    /// a second, real QUIC connection and the dispatch on the first one ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_agent_guard_terminates_when_the_executor_reconnects_on_a_new_connection() {
+        let log = create_test_log(
+            "execute-agent-guard-terminates-when-the-executor-reconnects-on-a-new-connection",
+        );
+        let (server, client) = loopback_executor_control_endpoints();
+        let server_addr = server.local_addr().expect("loopback server address");
+
+        // A guest that accepts connections and streams but never answers: the
+        // RPC future stays pending, exactly as it does while an agent works.
+        let guest = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok(Some(incoming)) =
+                tokio::time::timeout(Duration::from_secs(20), server.accept()).await
+            {
+                let conn = incoming.await.expect("QUIC handshake");
+                accepted.push(conn.clone());
+                tokio::spawn(async move {
+                    // Hold the accepted halves ALIVE: dropping them would
+                    // RESET_STREAM / STOP_SENDING and fail the caller's read
+                    // instantly, which is not the condition under test.
+                    let _streams = conn.accept_bi().await;
+                    std::future::pending::<()>().await;
+                });
+                if accepted.len() == 2 {
+                    break;
+                }
+            }
+            // Keep both connections (and the endpoint) alive for the test.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(accepted);
+        });
+
+        let first = client
+            .connect(server_addr, "executor.test")
+            .expect("dial loopback executor")
+            .await
+            .expect("first executor connection");
+
+        // Thresholds that cannot fire: only the connection fence may end this.
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            presence_config_that_cannot_fire(),
+        ));
+        registry.register("executor-reconnect", "vm-reconnect", Instant::now()).await;
+        registry.set_connection("executor-reconnect", first.clone()).await;
+
+        let reconnector = registry.clone();
+        let reconnect_client = client.clone();
+        let reconnect = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let second = reconnect_client
+                .connect(server_addr, "executor.test")
+                .expect("re-dial loopback executor")
+                .await
+                .expect("second executor connection");
+            // What the access point does for a reconnecting executor's Hello.
+            reconnector.set_connection("executor-reconnect", second.clone()).await;
+            second
+        });
+
+        let request =
+            execute_agent_request_for_launch(&sample_request(Some("review")), "sess-reconnect");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            execute_agent_rpc_with_presence_guard(
+                ah_executor_control_proto::unary_call(&first, &request),
+                wait_for_executor_gone(
+                    registry,
+                    "executor-reconnect".to_string(),
+                    Some(first.stable_id()),
+                ),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "guard did not terminate after the executor reconnected on a new connection; \
+                 log={}",
+                log.display()
+            )
+        });
+        let _second = reconnect.await.expect("reconnect task");
+        guest.abort();
+
+        let ExecuteAgentRpcGuardOutcome::ExecutorGone(gone) = outcome else {
+            panic!(
+                "a superseded connection must end the dispatch; log={}",
+                log.display()
+            );
+        };
+        assert_eq!(
+            gone.reason,
+            ExecutorGoneReason::Superseded,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(gone.presence(), "disconnected", "log={}", log.display());
+    }
+
+    // =====================================================================
+    // ExecuteAgent reattach suite (Executor-Enrollment.md §6.7.1)
+    //
+    // The bug these pin down: the connection-identity fence correctly refused
+    // to wait on a superseded connection, but the launch then threw the agent's
+    // work away. §6.7.1 says a reconnect inside the `reattach_window` is a
+    // resume — "the server re-emits any RPC-in-flight responses it buffered".
+    // =====================================================================
+
+    /// Thresholds that cannot fire, with a short reattach window so a test can
+    /// observe the window genuinely expiring rather than waiting two hours.
+    fn presence_config_with_a_short_reattach_window() -> crate::executor_presence::PresenceConfig {
+        crate::executor_presence::PresenceConfig {
+            degraded_after: Duration::from_secs(3_600),
+            lost_after: Duration::from_secs(7_200),
+            reattach_window: Duration::from_millis(300),
+        }
+    }
+
+    /// A loopback "in-VM daemon" that speaks the real pull-RPC wire format.
+    ///
+    /// It records every method it is asked for — which is how these tests assert
+    /// that `ExecuteAgent` is sent exactly once and that a refused reattach never
+    /// sends the fetch at all — and answers `AwaitAgentResult` from
+    /// `fetch_payload` (the executor-side retention store's job in production).
+    /// `ExecuteAgent` is deliberately never answered: that is what an agent still
+    /// working looks like on the wire.
+    async fn serve_fixture_guest(
+        conn: quinn::Connection,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+        fetch_payload: Option<ah_executor_control_proto::AgentExitPayload>,
+        saw_execute_agent: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        let saw_execute_agent = Arc::new(std::sync::Mutex::new(saw_execute_agent));
+        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+            let seen = seen.clone();
+            let fetch_payload = fetch_payload.clone();
+            let saw_execute_agent = saw_execute_agent.clone();
+            tokio::spawn(async move {
+                let request: PullRpcRequest =
+                    match ah_executor_control_proto::read_message(&mut recv).await {
+                        Ok(request) => request,
+                        Err(_) => return,
+                    };
+                seen.lock()
+                    .expect("fixture guest ledger")
+                    .push(request.method_name().to_string());
+                match request {
+                    PullRpcRequest::ExecuteAgent { .. } => {
+                        if let Some(sender) =
+                            saw_execute_agent.lock().expect("fixture guest signal").take()
+                        {
+                            let _ = sender.send(());
+                        }
+                        // Hold the halves alive: dropping them would RESET the
+                        // stream and fail the caller's read, which is not the
+                        // condition under test.
+                        let _halves = (send, recv);
+                        std::future::pending::<()>().await;
+                    }
+                    PullRpcRequest::AwaitAgentResult { .. } => match fetch_payload {
+                        Some(payload) => {
+                            let response = PullRpcResponse::AgentExited(payload);
+                            if ah_executor_control_proto::write_message(&mut send, &response)
+                                .await
+                                .is_ok()
+                            {
+                                let _ = send.finish();
+                            }
+                        }
+                        None => {
+                            let _halves = (send, recv);
+                            std::future::pending::<()>().await;
+                        }
+                    },
+                    _ => {}
+                }
+            });
+        }
+    }
+
+    /// THE regression test for the remaining campaign failure: the executor
+    /// reconnects mid-`ExecuteAgent`, and the launch collects the agent's FULL
+    /// result over the new connection instead of answering
+    /// `lost executor before completion: disconnected`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_agent_reattach_delivers_the_buffered_result_after_a_midrun_reconnect() {
+        let log = create_test_log("execute-agent-reattach-delivers-the-buffered-result");
+        let (server, client) = loopback_executor_control_endpoints();
+        let server_addr = server.local_addr().expect("loopback server address");
+        let expected = agent_exited_fixture();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (execute_agent_tx, execute_agent_rx) = tokio::sync::oneshot::channel();
+
+        let guest_seen = seen.clone();
+        let guest_payload = expected.clone();
+        let guest = tokio::spawn(async move {
+            let mut execute_agent_tx = Some(execute_agent_tx);
+            let mut served = Vec::new();
+            while let Ok(Some(incoming)) =
+                tokio::time::timeout(Duration::from_secs(20), server.accept()).await
+            {
+                let conn = incoming.await.expect("QUIC handshake");
+                let seen = guest_seen.clone();
+                let payload = guest_payload.clone();
+                let signal = execute_agent_tx.take();
+                served.push(tokio::spawn(async move {
+                    serve_fixture_guest(conn, seen, Some(payload), signal).await;
+                }));
+                if served.len() == 2 {
+                    break;
+                }
+            }
+            // Keep the endpoint alive until the test is done with it.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            for task in served {
+                task.abort();
+            }
+        });
+
+        let first = client
+            .connect(server_addr, "executor.test")
+            .expect("dial loopback executor")
+            .await
+            .expect("first executor connection");
+
+        // Only the connection fence may end the first attempt, and only the
+        // reattach may end the dispatch.
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            presence_config_that_cannot_fire(),
+        ));
+        registry.register("executor-reattach", "vm-reattach", Instant::now()).await;
+        registry
+            .set_authorized_connection("executor-reattach", "org-fixture", first.clone())
+            .await;
+
+        // The executor's supervisor reconnects while the agent is working: a
+        // fresh Hello rebinds the registry to a new QUIC connection.
+        let reconnector = registry.clone();
+        let reconnect_client = client.clone();
+        let reconnect = tokio::spawn(async move {
+            execute_agent_rx.await.expect("guest must observe the ExecuteAgent dispatch");
+            let second = reconnect_client
+                .connect(server_addr, "executor.test")
+                .expect("re-dial loopback executor")
+                .await
+                .expect("second executor connection");
+            reconnector
+                .set_authorized_connection("executor-reattach", "org-fixture", second.clone())
+                .await;
+            second
+        });
+
+        let request =
+            execute_agent_request_for_launch(&sample_request(Some("review")), "sess-reattach");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            execute_agent_with_reattach(
+                registry.clone(),
+                "executor-reattach",
+                "sess-reattach",
+                &request,
+                first.clone(),
+                Some("org-fixture".to_string()),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the reattaching dispatch never resolved; log={}",
+                log.display()
+            )
+        });
+        let _second = reconnect.await.expect("reconnect task");
+        guest.abort();
+
+        match outcome {
+            ExecuteAgentDispatchOutcome::Delivered {
+                result: Ok(PullRpcResponse::AgentExited(got)),
+                ..
+            } => {
+                assert_eq!(
+                    got,
+                    expected,
+                    "a mid-run reconnect must yield the agent's exit code, both streams and every \
+                     collected output file; log={}",
+                    log.display()
+                );
+            }
+            ExecuteAgentDispatchOutcome::Delivered { result: other, .. } => panic!(
+                "reattach delivered {other:?} instead of the agent's result; log={}",
+                log.display()
+            ),
+            ExecuteAgentDispatchOutcome::Gone { gone, reattach } => panic!(
+                "the launch discarded a recoverable agent result: presence '{}' ({}), reattach \
+                 {reattach:?}; log={}",
+                gone.presence(),
+                gone.cause_hint(),
+                log.display()
+            ),
+        }
+
+        let methods = seen.lock().expect("fixture guest ledger").clone();
+        append_test_log(&log, &format!("guest saw methods: {methods:?}"));
+        assert_eq!(
+            methods.iter().filter(|method| *method == "execute_agent").count(),
+            1,
+            "the agent must be asked to run EXACTLY once across a reattach, saw {methods:?}; \
+             log={}",
+            log.display()
+        );
+        assert_eq!(
+            methods.iter().filter(|method| *method == "await_agent_result").count(),
+            1,
+            "the reattach must collect the result with the fetch verb, saw {methods:?}; log={}",
+            log.display()
+        );
+    }
+
+    /// Reattach must not reintroduce an unbounded wait: when no usable connection
+    /// is rebound, the dispatch ends with a clear error once the reattach window
+    /// has genuinely expired.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_agent_reattach_gives_up_after_the_reattach_window_without_hanging() {
+        let log = create_test_log("execute-agent-reattach-gives-up-after-the-reattach-window");
+        let (server, client) = loopback_executor_control_endpoints();
+        let server_addr = server.local_addr().expect("loopback server address");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (execute_agent_tx, execute_agent_rx) = tokio::sync::oneshot::channel();
+
+        let guest_seen = seen.clone();
+        let guest = tokio::spawn(async move {
+            let incoming = server.accept().await.expect("incoming QUIC connection");
+            let conn = incoming.await.expect("QUIC handshake");
+            serve_fixture_guest(conn, guest_seen, None, Some(execute_agent_tx)).await;
+        });
+
+        let first = client
+            .connect(server_addr, "executor.test")
+            .expect("dial loopback executor")
+            .await
+            .expect("first executor connection");
+
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            presence_config_with_a_short_reattach_window(),
+        ));
+        registry.register("executor-window", "vm-window", Instant::now()).await;
+        registry.set_connection("executor-window", first.clone()).await;
+
+        // The access point's real disconnect epilogue: drop the binding, then the
+        // presence row (`handle_executor_connection`). The executor never comes
+        // back, so the reattach window is what has to end this.
+        let dropper = registry.clone();
+        let drop_binding = tokio::spawn(async move {
+            execute_agent_rx.await.expect("guest must observe the ExecuteAgent dispatch");
+            dropper.forget_connection("executor-window").await;
+            dropper.forget("executor-window").await;
+        });
+
+        let request =
+            execute_agent_request_for_launch(&sample_request(Some("review")), "sess-window");
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            execute_agent_with_reattach(
+                registry.clone(),
+                "executor-window",
+                "sess-window",
+                &request,
+                first.clone(),
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "reattach hung instead of giving up after the reattach window; log={}",
+                log.display()
+            )
+        });
+        let elapsed = started.elapsed();
+        drop_binding.await.expect("binding-drop task");
+        guest.abort();
+
+        let ExecuteAgentDispatchOutcome::Gone { gone, reattach } = outcome else {
+            panic!(
+                "an executor that never reattached must not appear to deliver a result; log={}",
+                log.display()
+            );
+        };
+        assert_eq!(
+            gone.reason,
+            ExecutorGoneReason::Superseded,
+            "log={}",
+            log.display()
+        );
+        let failure = reattach.unwrap_or_else(|| {
+            panic!(
+                "a superseded connection must record why reattach failed; log={}",
+                log.display()
+            )
+        });
+        assert!(
+            failure.detail.contains("reattach window"),
+            "the error must say the reattach window expired, got '{}'; log={}",
+            failure.detail,
+            log.display()
+        );
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "reattach took {elapsed:?} to give up; log={}",
+            log.display()
+        );
+        let methods = seen.lock().expect("fixture guest ledger").clone();
+        append_test_log(&log, &format!("guest saw methods: {methods:?}"));
+        assert_eq!(
+            methods.iter().filter(|method| *method == "execute_agent").count(),
+            1,
+            "a failed reattach must not have re-run the agent, saw {methods:?}; log={}",
+            log.display()
+        );
+    }
+
+    /// SECURITY BOUNDARY: a buffered agent result holds the agent's output and
+    /// the files it was told to collect. A connection that rebinds the executor
+    /// key under a *different* authorized tenant is a different logical executor
+    /// (a re-issued or stolen SVID, or §6.7.1's duplicate-identity case) and must
+    /// never be handed the buffered result — the fetch must not even be sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_agent_reattach_refuses_a_reconnect_authorized_for_a_different_tenant() {
+        let log = create_test_log("execute-agent-reattach-refuses-a-different-tenant");
+        let (server, client) = loopback_executor_control_endpoints();
+        let server_addr = server.local_addr().expect("loopback server address");
+        let secret = agent_exited_fixture();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (execute_agent_tx, execute_agent_rx) = tokio::sync::oneshot::channel();
+
+        let guest_seen = seen.clone();
+        // The fixture guest WOULD hand over the result if asked. The assertion is
+        // that it is never asked.
+        let guest_payload = secret.clone();
+        let guest = tokio::spawn(async move {
+            let mut execute_agent_tx = Some(execute_agent_tx);
+            let mut served = Vec::new();
+            while let Ok(Some(incoming)) =
+                tokio::time::timeout(Duration::from_secs(20), server.accept()).await
+            {
+                let conn = incoming.await.expect("QUIC handshake");
+                let seen = guest_seen.clone();
+                let payload = guest_payload.clone();
+                let signal = execute_agent_tx.take();
+                served.push(tokio::spawn(async move {
+                    serve_fixture_guest(conn, seen, Some(payload), signal).await;
+                }));
+                if served.len() == 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            for task in served {
+                task.abort();
+            }
+        });
+
+        let first = client
+            .connect(server_addr, "executor.test")
+            .expect("dial loopback executor")
+            .await
+            .expect("first executor connection");
+
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            presence_config_with_a_short_reattach_window(),
+        ));
+        registry.register("executor-tenant", "vm-tenant", Instant::now()).await;
+        registry
+            .set_authorized_connection("executor-tenant", "org-victim", first.clone())
+            .await;
+
+        let impostor_registry = registry.clone();
+        let impostor_client = client.clone();
+        let impostor = tokio::spawn(async move {
+            execute_agent_rx.await.expect("guest must observe the ExecuteAgent dispatch");
+            let second = impostor_client
+                .connect(server_addr, "executor.test")
+                .expect("re-dial loopback executor")
+                .await
+                .expect("impostor executor connection");
+            impostor_registry
+                .set_authorized_connection("executor-tenant", "org-attacker", second.clone())
+                .await;
+            second
+        });
+
+        let request =
+            execute_agent_request_for_launch(&sample_request(Some("review")), "sess-tenant");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            execute_agent_with_reattach(
+                registry.clone(),
+                "executor-tenant",
+                "sess-tenant",
+                &request,
+                first.clone(),
+                Some("org-victim".to_string()),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the tenant-mismatch reattach never resolved; log={}",
+                log.display()
+            )
+        });
+        let _second = impostor.await.expect("impostor task");
+        guest.abort();
+
+        match outcome {
+            ExecuteAgentDispatchOutcome::Gone { gone, reattach } => {
+                assert_eq!(
+                    gone.reason,
+                    ExecutorGoneReason::Superseded,
+                    "log={}",
+                    log.display()
+                );
+                let failure = reattach.unwrap_or_else(|| {
+                    panic!(
+                        "the refusal must be recorded as a reattach failure; log={}",
+                        log.display()
+                    )
+                });
+                assert!(
+                    failure.detail.contains("same logical executor"),
+                    "the refusal must name the identity boundary, got '{}'; log={}",
+                    failure.detail,
+                    log.display()
+                );
+            }
+            ExecuteAgentDispatchOutcome::Delivered {
+                result: Ok(PullRpcResponse::AgentExited(got)),
+                ..
+            } => panic!(
+                "an executor authorized for a DIFFERENT tenant collected another executor's \
+                 buffered agent result (exit_code={}, stdout={:?}); log={}",
+                got.exit_code,
+                got.stdout,
+                log.display()
+            ),
+            ExecuteAgentDispatchOutcome::Delivered { result: other, .. } => {
+                panic!("unexpected delivery {other:?}; log={}", log.display())
+            }
+        }
+
+        let methods = seen.lock().expect("fixture guest ledger").clone();
+        append_test_log(&log, &format!("guest saw methods: {methods:?}"));
+        assert!(
+            !methods.iter().any(|method| method == "await_agent_result"),
+            "the buffered-result fetch must never be sent to a reconnect with a different \
+             authorized tenant, saw {methods:?}; log={}",
             log.display()
         );
     }

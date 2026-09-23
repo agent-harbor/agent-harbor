@@ -12,7 +12,7 @@
 # See:
 #   - packaging/devcontainers/nixos-base/README.md (build instructions).
 #   - nix/sc28-devcontainer-images.nix (flake glue).
-#   - specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered Images"
+#   - specs/Nix-Devcontainer/Devcontainer-Design.md §"Layered Images"
 #     (SC28 two-flavour split).
 
 [recipe]

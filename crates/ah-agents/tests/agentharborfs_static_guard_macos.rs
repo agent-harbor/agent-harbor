@@ -40,7 +40,7 @@
 //! genuinely-hardened real binary, not a mislabeled one).
 //!
 //! @tag ah-agents sbi static-binary-command-interception m8 macos host-gated
-//! @spec specs/Public/Static-Binary-Command-Interception.md
+//! @spec specs/Static-Binary-Command-Interception.md
 
 #![allow(clippy::disallowed_methods)] // eprintln! for test progress visibility
 

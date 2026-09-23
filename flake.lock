@@ -2339,11 +2339,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1789663669,
-        "narHash": "sha256-lynzS53OfpOqAhznhy++1XOzR+mXYeuFx1ySZyl+UeY=",
+        "lastModified": 1790151718,
+        "narHash": "sha256-iPxo16rdAe0V3lodSSOBX2d9liNdUfjkLSjlphMWs6E=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "5df0808867e42ed82fe4cbac755d298439810c7a",
+        "rev": "90fa859d82d5f6a0d37091cb44e186e07102380f",
         "type": "github"
       },
       "original": {
@@ -2440,7 +2440,8 @@
         "pjdfstest-src": "pjdfstest-src",
         "platform": "platform",
         "rust-overlay": "rust-overlay_2",
-        "sosumi-docs-downloader": "sosumi-docs-downloader"
+        "sosumi-docs-downloader": "sosumi-docs-downloader",
+        "vm-harness": "vm-harness"
       }
     },
     "rust-analyzer-src": {
@@ -2823,6 +2824,40 @@
       "original": {
         "owner": "numtide",
         "repo": "flake-utils",
+        "type": "github"
+      }
+    },
+    "vm-harness": {
+      "inputs": {
+        "flake-parts": [
+          "vm-harness",
+          "nixos-modules",
+          "flake-parts"
+        ],
+        "git-hooks": [
+          "vm-harness",
+          "nixos-modules",
+          "git-hooks-nix"
+        ],
+        "nixos-modules": [
+          "nixos-modules"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1789992598,
+        "narHash": "sha256-9eIvPx89HRn+0scO0u1iMrtZsI937GnezLr6q3i/6iU=",
+        "owner": "metacraft-labs",
+        "repo": "gosti",
+        "rev": "918124e1f7781be85f1510f8451b2ed0255bb31b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "metacraft-labs",
+        "ref": "dev",
+        "repo": "gosti",
         "type": "github"
       }
     },

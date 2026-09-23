@@ -45,20 +45,42 @@ EXPECTED_GIT_HASHES = {
     "agent-client-protocol-0.4.7": "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=",
     "detours-rs-0.2.0": "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=",
     "fuser-0.16.0": "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=",
-    "sqlx-core-0.8.0": "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk=",
+    "sqlx-core-0.8.0": "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=",
     "tui-textarea-0.7.0": "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=",
     "vt100-0.16.2": "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=",
     "winfsp-sys-0.12.1+winfsp-2.1": "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=",
 }
+SQLX_CORE_REV = "9227e4d9665a4975121b578a5ed4cb981a1e2c04"
 SQLX_CORE_SOURCE = (
     "git+https://github.com/agent-harbor/sqlx?"
-    "branch=v0.8.0-numidle-fix-3645#166dbaa99d0609daa94982d5d775de5bad6f4aab"
+    f"branch=v0.8.0-numidle-fix-3645#{SQLX_CORE_REV}"
 )
-OLD_SQLX_CORE_SOURCE = SQLX_CORE_SOURCE.replace(
-    "166dbaa99d0609daa94982d5d775de5bad6f4aab",
+# The fork branch name never changes across repins, so the revision and the Nix
+# fixed-output hash are the ONLY things that distinguish an accepted pin from a
+# silent revert. Every superseded pin therefore stays an explicit negative case;
+# a newer repin adds to this list, it never replaces an entry.
+#
+# 228b8d33 -- the pre-166 revision, kept from the original OT8 control.
+# 166dbaa9 -- the revision this repin replaces. It still carries the
+#             `Pool::close()` late-return defect that
+#             crates/ah-admin-api/tests/pool_close_pg.rs reproduces against a
+#             real PostgreSQL, so restoring it is a correctness regression and
+#             must never satisfy this contract.
+OLD_SQLX_CORE_REVS = (
     "228b8d33549011d98ccbf1358617d68791efff17",
+    "166dbaa99d0609daa94982d5d775de5bad6f4aab",
 )
-OLD_SQLX_CORE_HASH = "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM="
+OLD_SQLX_CORE_SOURCES = tuple(
+    SQLX_CORE_SOURCE.replace(SQLX_CORE_REV, revision)
+    for revision in OLD_SQLX_CORE_REVS
+)
+# The Nix fixed-output hash each superseded revision was pinned with, in the
+# same order. Each was the accepted value for its own revision, which is exactly
+# why a stale one must be rejected rather than tolerated.
+OLD_SQLX_CORE_HASHES = (
+    "sha256-HRYwLdNfuRoaQJrXlKZyvjV5aK+LD0ffhxrT2Bu/tvM=",
+    "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk=",
+)
 
 
 class ContractError(RuntimeError):
@@ -299,18 +321,62 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
         "        run: true\n",
         "CI disconnection",
     )
-    old_sqlx_hash = replace_once(
-        sources.packages,
-        f'"sqlx-core-0.8.0" = "{EXPECTED_GIT_HASHES["sqlx-core-0.8.0"]}";',
-        f'"sqlx-core-0.8.0" = "{OLD_SQLX_CORE_HASH}";',
-        "old SQLx Nix hash",
+    # One mutant per superseded pin, so a repin can never quietly drop the
+    # negative case for the revision it just replaced. `replace_once` already
+    # refuses a fixture that is not unique; the guards below additionally refuse
+    # a no-op fixture, which is what a forgotten `SQLX_CORE_REV` bump would
+    # silently produce.
+    require(
+        SQLX_CORE_REV not in OLD_SQLX_CORE_REVS,
+        "the accepted SQLx revision is also listed as a superseded one",
     )
-    old_sqlx_lock = replace_once(
-        sources.cargo_lock,
-        f'source = "{SQLX_CORE_SOURCE}"',
-        f'source = "{OLD_SQLX_CORE_SOURCE}"',
-        "old SQLx Cargo.lock revision",
+    require(
+        EXPECTED_GIT_HASHES["sqlx-core-0.8.0"] not in OLD_SQLX_CORE_HASHES,
+        "the accepted SQLx Nix hash is also listed as a superseded one",
     )
+    require(
+        len(OLD_SQLX_CORE_REVS)
+        == len(OLD_SQLX_CORE_SOURCES)
+        == len(OLD_SQLX_CORE_HASHES),
+        "every superseded SQLx revision needs its own source and Nix hash",
+    )
+    sqlx_mutants: list[tuple[SourceFiles, str]] = []
+    for old_source, old_hash in zip(
+        OLD_SQLX_CORE_SOURCES, OLD_SQLX_CORE_HASHES, strict=True
+    ):
+        sqlx_mutants.append(
+            (
+                SourceFiles(
+                    **{
+                        **sources.__dict__,
+                        "packages": replace_once(
+                            sources.packages,
+                            f'"sqlx-core-0.8.0" = '
+                            f'"{EXPECTED_GIT_HASHES["sqlx-core-0.8.0"]}";',
+                            f'"sqlx-core-0.8.0" = "{old_hash}";',
+                            f"superseded SQLx Nix hash {old_hash}",
+                        ),
+                    }
+                ),
+                "the exact seven workspace git output hashes changed",
+            )
+        )
+        sqlx_mutants.append(
+            (
+                SourceFiles(
+                    **{
+                        **sources.__dict__,
+                        "cargo_lock": replace_once(
+                            sources.cargo_lock,
+                            f'source = "{SQLX_CORE_SOURCE}"',
+                            f'source = "{old_source}"',
+                            f"superseded SQLx Cargo.lock revision {old_source}",
+                        ),
+                    }
+                ),
+                "Cargo.lock SQLx core must use the exact accepted Git revision",
+            )
+        )
     mutants = (
         (
             SourceFiles(**{**sources.__dict__, "lock_policy": old_registry}),
@@ -336,14 +402,7 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
             SourceFiles(**{**sources.__dict__, "workflow": ci_disconnected}),
             "required lint CI must run the Cargo registry contract exactly once",
         ),
-        (
-            SourceFiles(**{**sources.__dict__, "packages": old_sqlx_hash}),
-            "the exact seven workspace git output hashes changed",
-        ),
-        (
-            SourceFiles(**{**sources.__dict__, "cargo_lock": old_sqlx_lock}),
-            "Cargo.lock SQLx core must use the exact accepted Git revision",
-        ),
+        *sqlx_mutants,
     )
     for index, (mutant, expected_error) in enumerate(mutants):
         try:
@@ -865,7 +924,64 @@ def require_derivation_schema_mutation_rejected() -> int:
         raise ContractError(
             "derivation schema oracle accepted absolute-key-only mutant"
         )
-    return 1
+
+    # The transport prewarm reads inputDrvs, so its schema handling gets the
+    # same treatment: both representations must name the same installables,
+    # and every malformed shape must fail closed rather than silently yield
+    # an empty or spoofed pre-realization list.
+    input_drv = str(store_directory / "22222222222222222222222222222222-curl.drv")
+    input_basename = Path(input_drv).name
+    require(
+        input_derivation_selections(
+            {"inputDrvs": {input_basename: {"outputs": ["dev", "out"],
+                                            "dynamicOutputs": {}}}},
+            store_directory,
+        )
+        == input_derivation_selections(
+            {"inputDrvs": {input_drv: ["out", "dev"]}}, store_directory
+        )
+        == [f"{input_drv}^dev", f"{input_drv}^out"],
+        "absolute and store-relative inputDrvs schemas must normalize identically",
+    )
+
+    invalid_inputs: tuple[dict[str, Any], ...] = (
+        {},
+        {"inputDrvs": None},
+        {"inputDrvs": []},
+        {"inputDrvs": {}},
+        {"inputDrvs": {input_basename: {"outputs": []}}},
+        {"inputDrvs": {input_basename: {"outputs": None}}},
+        {"inputDrvs": {input_basename: []}},
+        {
+            "inputDrvs": {
+                input_basename: {"outputs": ["out"], "dynamicOutputs": {"a": {}}}
+            }
+        },
+        {"inputDrvs": {input_basename: {"outputs": ["out"], "unexpected": 1}}},
+        {"inputDrvs": {input_basename: {"outputs": ["out^evil"]}}},
+        {"inputDrvs": {input_basename: {"outputs": ["out --option"]}}},
+        {"inputDrvs": {input_basename: {"outputs": ["-out"]}}},
+        {"inputDrvs": {input_basename: {"outputs": [None]}}},
+        {"inputDrvs": {"nested/curl.drv": ["out"]}},
+        {"inputDrvs": {"../curl.drv": ["out"]}},
+        {
+            "inputDrvs": {
+                "/foreign/store/22222222222222222222222222222222-curl.drv": ["out"]
+            }
+        },
+        {"inputDrvs": {input_basename.removesuffix(".drv"): ["out"]}},
+        {"inputDrvs": {input_drv: ["out"], input_basename: ["out"]}},
+    )
+    input_mutants = 0
+    for invalid_input in invalid_inputs:
+        try:
+            input_derivation_selections(invalid_input, store_directory)
+        except ContractError:
+            input_mutants += 1
+            continue
+        raise ContractError(f"inputDrvs schema oracle accepted {invalid_input!r}")
+
+    return 1 + input_mutants
 
 
 def one_derivation_named(
@@ -888,6 +1004,70 @@ def output_path(derivation: dict[str, Any], store_directory: Path) -> str:
     path = output.get("path")
     require(isinstance(path, str) and path, "derivation output path is missing")
     return normalize_store_path(path, store_directory)
+
+
+def input_derivation_selections(
+    derivation: dict[str, Any], store_directory: Path
+) -> list[str]:
+    """Name a derivation's own input derivations as exact Nix installables.
+
+    ``inputDrvs`` is the only place a derivation records which *other*
+    derivations must be realized before it can run.  Nix 2.32's derivation
+    JSON schema version 3 maps a store BASENAME to an object carrying
+    ``outputs`` and ``dynamicOutputs``; earlier schemas map an ABSOLUTE
+    ``.drv`` path to a bare list of output names.  Both representations are
+    accepted and normalized to the same ``<absolute .drv>^<output>``
+    installables, using the same strict path normalization as every other
+    derivation path in this contract.
+
+    Everything else fails closed.  A pre-realization that cannot name its
+    inputs exactly must never quietly pre-realize *nothing* -- that would
+    silently restore the cold-bootstrap failure this exists to avoid -- nor
+    something other than what it claims.
+    """
+
+    inputs = derivation.get("inputDrvs")
+    require(isinstance(inputs, dict), "derivation inputDrvs are missing")
+    selections: list[str] = []
+    for path, record in inputs.items():
+        drv = normalize_store_path(path, store_directory)
+        require(
+            drv.endswith(".drv"),
+            f"inputDrvs entry is not a derivation: {path!r}",
+        )
+        if isinstance(record, dict):
+            require(
+                set(record) <= {"outputs", "dynamicOutputs"},
+                f"inputDrvs entry {path!r} has unknown schema keys: {sorted(record)}",
+            )
+            # Dynamic derivations name outputs that do not exist until their
+            # producer has run, so they cannot be pre-realized by name.
+            require(
+                not record.get("dynamicOutputs"),
+                f"inputDrvs entry {path!r} uses unsupported dynamic outputs",
+            )
+            outputs = record.get("outputs")
+        else:
+            outputs = record
+        require(
+            isinstance(outputs, list) and bool(outputs),
+            f"inputDrvs entry {path!r} has no output selection",
+        )
+        for output in outputs:
+            # An output name may not smuggle a second installable, a flag, or
+            # whitespace into the pre-realization argv.
+            require(
+                isinstance(output, str)
+                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", output) is not None,
+                f"inputDrvs entry {path!r} has an invalid output name: {output!r}",
+            )
+            selections.append(f"{drv}^{output}")
+    require(selections, "derivation declares no input derivations")
+    require(
+        len(set(selections)) == len(selections),
+        "derivation declares duplicate input derivation selections",
+    )
+    return sorted(selections)
 
 
 def expression_derivation_paths(expression: str) -> tuple[Path, dict[str, str]]:
@@ -928,7 +1108,7 @@ in {{
     return store_directory, paths
 
 
-def inspect_helper(expression: str) -> tuple[str, str, str, str]:
+def inspect_helper(expression: str) -> tuple[str, str, str, str, list[str]]:
     """Validate FOD URL/checksum and non-crates passthrough semantically."""
 
     store_directory, selected = expression_derivation_paths(expression)
@@ -979,6 +1159,7 @@ def inspect_helper(expression: str) -> tuple[str, str, str, str]:
         output_path(package, store_directory),
         output_path(cargo_deps, store_directory),
         crate_drv,
+        input_derivation_selections(crate, store_directory),
     )
 
 
@@ -1080,14 +1261,53 @@ def credential_free_environment() -> dict[str, str]:
     return environment
 
 
-def build_exact_fod(crate_drv: str) -> None:
+def build_exact_fod(crate_drv: str, input_selections: list[str]) -> None:
     """Realize the archive before comparing a forced static-CDN rebuild.
 
     Nix's ``--rebuild`` compares against an *already built* store output. A
     fresh runner has no output to compare, so its first invocation must be an
     ordinary, non-substituted build of the same exact derivation. See
-    https://releases.nixos.org/nix/nix-2.13.5/manual/command-ref/new-cli/nix3-build.html.
+    https://nix.dev/manual/nix/2.31/command-ref/new-cli/nix3-build.html.
+
+    ``--option substitute false`` is a GLOBAL setting: it disables
+    substitution for the whole input closure, not only for the derivation
+    actually being asked for.  On a cold runner that turns this gate into a
+    source build of the entire GNU bootstrap, which fails on an unrelated
+    stale fixed-output tarball long before the crate archive is ever
+    fetched.  The crate's own transport inputs are therefore pre-realized
+    FIRST, with ordinary substitution and caching, in a stage that names
+    only those inputs and deliberately never names the crate derivation.
+
+    The crate's own realization below is unchanged and exactly as strict as
+    before: non-substituted, credential-free, exact ``^out`` selection, and
+    followed by the forced static-CDN ``--rebuild`` comparison.
     """
+
+    require(
+        bool(input_selections),
+        "crate FOD transport prewarm has no input derivations to realize",
+    )
+    require(
+        all(not selection.startswith(crate_drv) for selection in input_selections),
+        "crate FOD transport prewarm must not name the target derivation",
+    )
+    prewarm_command = [
+        "nix",
+        "build",
+        "--no-link",
+        "--print-out-paths",
+        "--print-build-logs",
+        *input_selections,
+    ]
+    prewarmed = run(prewarm_command, env=credential_free_environment())
+    require(
+        prewarmed.returncode == 0,
+        "crate FOD transport prewarm failed:\n" + prewarmed.stderr,
+    )
+    require(
+        API_URL not in prewarmed.stderr,
+        "FOD transport prewarm contacted the crates.io API",
+    )
 
     build_command = [
         "nix",
@@ -1210,7 +1430,13 @@ def main() -> None:
         expression = nix_expression(
             RUST_PLATFORM, locked_nixpkgs, project_source, lock_file
         )
-        package_drv, package_output, cargo_deps, crate_drv = inspect_helper(expression)
+        (
+            package_drv,
+            package_output,
+            cargo_deps,
+            crate_drv,
+            crate_inputs,
+        ) = inspect_helper(expression)
         semantic_mutants = require_semantic_mutations_rejected(
             locked_nixpkgs, project_source, lock_file
         )
@@ -1222,7 +1448,7 @@ def main() -> None:
             static=True,
         )
         inspect_helper(static_expression)
-        build_exact_fod(crate_drv)
+        build_exact_fod(crate_drv, crate_inputs)
         build_offline_package(package_drv, package_output, cargo_deps)
     print(
         "validated 21 Cargo consumers, "

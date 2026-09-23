@@ -28,7 +28,7 @@
 #   1 - One or more verifications failed
 #
 # See also:
-#   - specs/Public/Packaging.status.org (M7: macOS DMG Assembly)
+#   - specs/Packaging.status.org (M7: macOS DMG Assembly)
 #   - scripts/verify-macos-bundle.sh (app bundle verification)
 # =============================================================================
 

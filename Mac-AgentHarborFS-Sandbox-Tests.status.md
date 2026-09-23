@@ -7,9 +7,9 @@
   - Interpose socket: `~/Library/Caches/agent-harbor/run/agentharborfs-interpose/agentharborfs.sock`
   - AgentHarborFS working copy root used by tests: `~/Library/Caches/agent-harbor/run/agentharborfs`
 - Specs to reference:
-  - `specs/Public/AgentHarborFS/AgentHarborFS.md` (high-level behavior and providers matrix).
-  - `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` (macOS interpose and snapshot semantics, APFS clonefile notes).
-  - `specs/Public/AgentHarborFS/AgentHarborFS-Interpose.md` (control-plane and socket expectations, if present).
+  - `specs/AgentHarborFS/AgentHarborFS.md` (high-level behavior and providers matrix).
+  - `specs/AgentHarborFS/AgentHarborFS-Core.md` (macOS interpose and snapshot semantics, APFS clonefile notes).
+  - `specs/AgentHarborFS/AgentHarborFS-Interpose.md` (control-plane and socket expectations, if present).
 - Key implementation files:
   - `crates/ah-fs-snapshots/src/agentharborfs.rs` (provider logic; socket discovery and workspace prep).
   - `crates/ah-cli/src/sandbox.rs` (CLI sandbox flow, provider selection, telemetry).
@@ -71,7 +71,7 @@ This section enumerates the viable approaches for implementing the macOS sandbox
 **Key characteristics:**
 
 - No chroot; sandboxed process runs in the normal filesystem namespace
-- **Reads allowed by default** (per [Agent-Harbor-Sandboxing-Strategies.md](specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md) - "Read-only baseline of the host/system image")
+- **Reads allowed by default** (per [Agent-Harbor-Sandboxing-Strategies.md](specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md) - "Read-only baseline of the host/system image")
 - **Sensitive directories blacklisted** (credentials, SSH keys, etc.) - reads denied
 - **Writes forbidden** to host filesystem, except to:
   - AgentHarborFS daemon's backstore directory (single directory for overlay data)
@@ -111,7 +111,7 @@ This section enumerates the viable approaches for implementing the macOS sandbox
 
 - Upper layer mirrors the host filesystem structure
 - Writes are captured and stored in an AgentHarborFS branch/overlay
-- Read behavior depends on **materialization mode** (see [AgentHarborFS.md](specs/Public/AgentHarborFS/AgentHarborFS.md#overlay-materialization-modes)):
+- Read behavior depends on **materialization mode** (see [AgentHarborFS.md](specs/AgentHarborFS/AgentHarborFS.md#overlay-materialization-modes)):
   - **Lazy mode** (default): Reads pass through to host for unmodified files
   - **Eager/CloneEager modes**: All files materialized at branch creation for point-in-time snapshot semantics
 - Chroot is natural since the entire view is controlled by the FsKit provider
@@ -145,7 +145,7 @@ This section enumerates the viable approaches for implementing the macOS sandbox
 
 - Mount a FUSE filesystem that overlays the AgentHarborFS branch over the host
 - Writes are captured in the overlay
-- Read behavior depends on **materialization mode** (see [AgentHarborFS.md](specs/Public/AgentHarborFS/AgentHarborFS.md#overlay-materialization-modes)):
+- Read behavior depends on **materialization mode** (see [AgentHarborFS.md](specs/AgentHarborFS/AgentHarborFS.md#overlay-materialization-modes)):
   - **Lazy mode** (default): Reads pass through to host for unmodified files
   - **Eager/CloneEager modes**: All files materialized at branch creation for point-in-time snapshot semantics
 - Sandboxed process sees a unified view via the mount point
@@ -450,7 +450,7 @@ This section is now a complete, end-to-end design for macOS interpose that fixes
     - **Decision criteria**:
       - If Approach 2 provides sufficient isolation with acceptable performance and simpler UX (no daemon), prefer it
       - If Approach 2 has security gaps (e.g., can't reliably intercept all writes), proceed with Approach 1
-      - Document decision in `specs/Public/Sandboxing/macOS-Sandbox-Approach-Decision.md`
+      - Document decision in `specs/Sandboxing/macOS-Sandbox-Approach-Decision.md`
     - **Implementation notes**:
       - Prototype Approach 2 in parallel with Approach 1 milestones
       - Reuse existing Seatbelt builder and command trace shim infrastructure
@@ -763,7 +763,7 @@ T18.6 (Orphan Cleanup) uses Linux-specific daemon restart logic.
 | Blacklisted         | Access denied                    | `blacklisted_paths: Vec<PathBuf>`   |
 | ReadOnlyPassthrough | Direct host reads, writes denied | Default for paths outside workspace |
 
-See `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` for full documentation.
+See `specs/AgentHarborFS/AgentHarborFS-Core.md` for full documentation.
 
 ---
 

@@ -152,10 +152,10 @@ pub struct SpecNewArgs {
     /// Projects root the suite is written under.
     ///
     /// The suite lands in `<output-dir>/<project-name>/`, so the default
-    /// produces `specs/Public/<Project>/` — the layout `specs/Public/CLI.md`
+    /// produces `specs/<Project>/` — the layout `specs/CLI.md`
     /// and `ah-lib/specs/Feature-Catalog.md` both describe and which this
     /// command did not produce until M31.
-    #[arg(long, default_value = "specs/Public")]
+    #[arg(long, default_value = "specs")]
     pub output_dir: PathBuf,
 
     /// Project name (auto-generated from description if omitted).
@@ -284,7 +284,7 @@ pub struct SpecRefineArgs {
     pub dry_run: bool,
 
     /// Output directory where spec suites live.
-    #[arg(long, default_value = "specs/Public")]
+    #[arg(long, default_value = "specs")]
     pub output_dir: PathBuf,
 
     /// Project name whose refinement ledger should be started or resumed.
@@ -432,7 +432,7 @@ pub struct SpecConsolidateArgs {
     pub loop_mode: SpecRefineLoopMode,
 
     /// Output directory where spec suites live.
-    #[arg(long, default_value = "specs/Public")]
+    #[arg(long, default_value = "specs")]
     pub output_dir: PathBuf,
 
     /// Project name whose subsystem(s) should be consolidated.
@@ -582,7 +582,7 @@ pub struct SpecStatusArgs {
     pub bundle_glob: Option<String>,
 
     /// Output directory where spec suites live.
-    #[arg(long, default_value = "specs/Public")]
+    #[arg(long, default_value = "specs")]
     pub output_dir: PathBuf,
 
     /// Project name whose refinement ledger should be rendered.
@@ -1120,7 +1120,7 @@ impl SpecRefineArgs {
                 }
                 // The two FIXED-loop modes. `smart` is the fixed loop with a
                 // Manager heartbeat between rounds, per Axis A in
-                // `specs/Public/Adaptive-Execution-Loops.milestones.org` ("fixed
+                // `milestones/Adaptive-Execution-Loops.milestones.org` ("fixed
                 // loop + a mostly-stateless Manager injecting judgment",
                 // explicitly distinct from `agentic`'s "no fixed loop"), and its
                 // M4 deliverable, "run the fixed loop with Manager heartbeats
@@ -1218,7 +1218,7 @@ impl SpecRefineArgs {
     /// than defaulted inside the loop.
     ///
     /// The roster is the round's evidence and the thing the convergence gate
-    /// counts, and `specs/Public/Spec-Writing.md` refuses a convergence claim
+    /// counts, and `specs/Spec-Writing.md` refuses a convergence claim
     /// from correlated reviewers — "different model families where possible,
     /// and, failing that, the same model run with different framings". Provider
     /// discovery is what tells the two apart, it is a server-side decision, and
@@ -7267,7 +7267,7 @@ write-off transition.\n";
     /// and its stop must stay DETERMINISTIC.
     ///
     /// Smart is Axis A `smart` — "fixed loop + a mostly-stateless Manager
-    /// injecting judgment" (`specs/Public/Adaptive-Execution-Loops.milestones.org`
+    /// injecting judgment" (`milestones/Adaptive-Execution-Loops.milestones.org`
     /// line 19), whose M4 deliverable is "run the fixed loop with Manager
     /// heartbeats supervising it". It therefore routes to the ah-lib smart loop,
     /// NOT to the supervising-agent campaign, which is `agentic`'s shape ("a live

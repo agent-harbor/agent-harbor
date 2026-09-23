@@ -16,7 +16,7 @@
  * not visual presentation values (colors, CSS classes). The View layer maps
  * these to visual properties.
  *
- * **Spec Reference**: specs/Public/Multi-OS-Testing.md
+ * **Spec Reference**: specs/Multi-OS-Testing.md
  *
  * **Usage**:
  * ```typescript

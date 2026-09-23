@@ -18,7 +18,7 @@
 //!
 //! @tag agent-question-automation
 //! @tag integration
-//! @spec specs/Public/Agent-Question-Automation.md
+//! @spec specs/Agent-Question-Automation.md
 
 use std::sync::{Arc, Mutex};
 

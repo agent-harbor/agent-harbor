@@ -102,7 +102,7 @@ fn captured_versions(agent: QuestionAgent) -> Vec<(String, PathBuf)> {
 /// nuance (grok). Fails on drift.
 ///
 /// @tag agent-question
-/// @spec specs/Public/Agent-Question-Automation.md
+/// @spec specs/Agent-Question-Automation.md
 #[test]
 fn test_capability_registry_matches_captured_fixtures() {
     let root = fixtures_root();
@@ -232,7 +232,7 @@ fn known_tool_names(agent: QuestionAgent) -> &'static [&'static str] {
 ///    fixture that contradicts the registry fails the build).
 ///
 /// @tag agent-question
-/// @spec specs/Public/Agent-Question-Automation.md
+/// @spec specs/Agent-Question-Automation.md
 #[test]
 fn test_capability_registry_matches_captured_fixtures_full_supported_set() {
     use ah_domain_types::AgentSoftware;
@@ -315,7 +315,7 @@ fn test_capability_registry_matches_captured_fixtures_full_supported_set() {
 /// so a captured tool can never silently be missing from the mode model.
 ///
 /// @tag agent-question
-/// @spec specs/Public/Agent-Capability-Model.md
+/// @spec specs/Agent-Capability-Model.md
 #[test]
 fn test_capability_model_consistent_with_captured_fixtures() {
     let root = fixtures_root();

@@ -27,7 +27,7 @@ authoritative set, but list them separately as unconfirmed — do not silently
 elevate agent-decided content to authoritative. This file (and the
 `:origin: developer` features) is what the Manager Agent reads and treats as
 binding; the rest of the suite below is agent-decided and revisable. See
-[Spec-Writing.md](../../specs/Public/Spec-Writing.md) §Provenance.
+[Spec-Writing.md](../../specs/Spec-Writing.md) §Provenance.
 
 ### 1. Product Requirements
 

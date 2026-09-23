@@ -151,6 +151,12 @@ jobs:
       - name: Verify milestone hook Cargo target policy
         run: just test-milestone-hook-target-contract
 
+      - name: Verify complete Extras CI coverage
+        run: just test-extras-ci-coverage-contract
+
+      - name: Verify content-bound large-file hook policy
+        run: just test-large-file-hook
+
       # Fail the merge on a lock file that does not satisfy `--locked`. This
       # is first because it is seconds long and because while it is broken
       # NOTHING in the workspace builds `--locked` — every later step in every
@@ -312,6 +318,12 @@ jobs:
       - name: Check test environment
         run: just check-test-environment || true
 
+      # Capability/update contracts are public-library integration tests, not
+      # --lib tests. Run the complete hermetic package on both required Unix
+      # platforms before broader workspace failures can prevent its execution.
+      - name: Run complete Extras package tests
+        run: just test-rust-package-focused ah-extras --locked --retries 0
+
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just test-rust-package-focused sandbox-fs
@@ -450,11 +462,13 @@ jobs:
         env:
           AH_REQUIRE_PLATFORM: '1'
 
-      # OT8 schema-only session compatibility starts its own real PostgreSQL
-      # cluster and runs separately before broader hosted boot tests so those
-      # tests cannot mask this required mixed-version branch-column regression.
-      - name: Run schema-only AgentHarborFS branch compatibility against real Postgres
-        run: just test-hosted-schema-only-agentharborfs-branch-pg
+      # Database migration policy (docs/Database-Migrations.md): genesis
+      # equivalence with the pinned chain schema, immutable/forward-only
+      # migration files, and automatic recreation of legacy databases. Runs
+      # separately before the broader hosted boot tests so those cannot mask a
+      # migration regression.
+      - name: Run database migration policy suite against real Postgres
+        run: just test-migration-policy-pg
 
       # OT8/product integration: exercise the one-shot product+platform
       # migrator and the DDL-free ah-rest-server prepared-serving path under the
@@ -499,7 +513,7 @@ jobs:
   # suites below need Node and nothing else, and the tree they cover is not
   # confined to one directory: `ah-lib/` is EMBEDDED in the `ah` binary, and
   # `js-libs/milestones-file`'s campaign-plans test reads every
-  # `*.milestones.org` under `specs/Public/`, so a PR that touches neither
+  # `*.milestones.org` under `specs/`, so a PR that touches neither
   # directory can still break them. A `paths:` filter would skip exactly the
   # changes worth catching. ci.yml also carries `merge_group`, which the
   # path-filtered workflows do not.
@@ -533,6 +547,8 @@ jobs:
             target: test-loop-driver
           - name: sdk
             target: test-sdk
+          - name: embed-protocol
+            target: test-embed-protocol
           - name: workflow-sdk
             target: test-workflow-sdk
 
@@ -753,7 +769,7 @@ jobs:
           if-no-files-found: ignore
 
   build-electron-windows:
-    name: Build Electron Windows packages (DIY env)
+    name: Build Electron Windows packages
     runs-on: windows-latest
     continue-on-error: true
 
@@ -804,14 +820,13 @@ jobs:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install JS dependencies (DIY env)
-        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
-
-      - name: Ensure just is available (DIY env)
-        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
+      - name: Install JS dependencies
+        shell: bash
+        run: dev-exec yarn install --immutable
 
       - name: Build Windows Electron installers (NSIS + MSI)
-        run: dev-exec bash -euo pipefail -c 'just build-electron-windows-x64'
+        shell: bash
+        run: dev-exec just build-electron-windows-x64
 
       - name: Collect Windows artifacts
         run: |
@@ -837,8 +852,9 @@ jobs:
           path: dist/*
           retention-days: 1
 
-  # Windows Rust tests (DIY env, no Nix)
-  # Runs the Rust test suite on Windows using the DIY (non-Nix) environment.
+  # Windows Rust tests, in the Reprobuild dev environment.
+  # Every tool the suite needs is declared in repro.nim's `uses:` and resolves
+  # out of the Reprobuild store; this job installs none of them.
   # The Justfile already excludes ah-cli and ah-tui from Windows tests (OOM with MSVC)
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
@@ -879,17 +895,13 @@ jobs:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install JS dependencies (DIY env)
-        run: dev-exec bash -euo pipefail -c 'yarn install --immutable'
+      - name: Install JS dependencies
+        shell: bash
+        run: dev-exec yarn install --immutable
 
-      - name: Install Playwright browsers (DIY env)
-        run: dev-exec bash -euo pipefail -c 'node ./node_modules/playwright/cli.js install chromium firefox'
-
-      - name: Ensure just is available (DIY env)
-        run: dev-exec bash -euo pipefail -c 'if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi'
-
-      - name: Ensure cargo-nextest is available (DIY env)
-        run: dev-exec bash -euo pipefail -c 'if ! command -v cargo-nextest >/dev/null 2>&1; then cargo install cargo-nextest --locked; fi'
+      - name: Install Playwright browsers
+        shell: bash
+        run: dev-exec node ./node_modules/playwright/cli.js install chromium firefox
 
       - name: Cache Cargo build artifacts
         uses: actions/cache@v4
@@ -899,32 +911,41 @@ jobs:
             ~\.cargo\registry\cache
             ~\.cargo\git\db
             ~\.cargo\git\checkouts
-            ~\AppData\Local\agent-harbor\windows-diy\cargo\registry\index
-            ~\AppData\Local\agent-harbor\windows-diy\cargo\registry\cache
-            ~\AppData\Local\agent-harbor\windows-diy\cargo\git\db
-            ~\AppData\Local\agent-harbor\windows-diy\cargo\git\checkouts
             target
           key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             cargo-windows-v3-${{ runner.arch }}-
 
       - name: Build test binaries
-        run: dev-exec bash -euo pipefail -c 'just build-rust-test-binaries'
+        shell: bash
+        run: dev-exec just build-rust-test-binaries
 
       # Start agentharborfs-winfsp-host on drive Z: and export AGENTHARBORFS_CONTROL_PATH
       # so the windows_sandbox_agentharborfs_interpose_* integration tests in
       # crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs actually
       # exercise (instead of printing "[skip] AgentHarborFS WinFsp mount not
       # available — set AGENTHARBORFS_CONTROL_PATH or start `agentharborfs-winfsp-host
-      # Z:`"). WinFsp itself is installed by the DIY bootstrap step above
-      # (scripts/windows-devenv/windows-diy-sync.ps1 installs the pinned
-      # DIY_WINFSP_VERSION MSI), so no separate MSI install is needed here.
+      # Z:`").
+      #
+      # WinFsp is NOT provisioned by this workflow and cannot be: it is a
+      # kernel-mode filesystem driver loaded by the OS from a signed
+      # machine-wide install, so it cannot run out of a content-addressed
+      # prefix. The runner must already carry it, at the version
+      # `scripts/windows-devenv/toolchain-versions.env` names as
+      # `DIY_WINFSP_VERSION`. An earlier revision of this comment credited
+      # `scripts/windows-devenv/windows-diy-sync.ps1` with installing it;
+      # that script went with env.ps1 and nothing replaced it.
+      #
+      # The step below fails loudly with an actionable message when WinFsp is
+      # absent — see scripts/start-agentharborfs-winfsp-host-ci.ps1 — rather
+      # than letting the four interpose tests take their skip path.
       - name: Mount AgentHarborFS WinFsp host (drive Z:)
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
       - name: Run Rust tests (shard ${{ matrix.shard }}/3)
-        run: dev-exec bash -euo pipefail -c 'just test-rust-shard ${{ matrix.shard }} 3'
+        shell: bash
+        run: dev-exec just test-rust-shard ${{ matrix.shard }} 3
 
       - name: Unmount AgentHarborFS WinFsp host
         if: always()

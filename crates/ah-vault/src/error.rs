@@ -115,6 +115,35 @@ pub enum VaultError {
     #[error("unlock policy violation: {0}")]
     UnlockPolicy(&'static str),
 
+    /// WebAuthn **RP-ID separation** was violated (TPWI M9): a credential was
+    /// registered under the wrong RP ID for its role, an origin tried to assert
+    /// an RP ID that is not a registrable domain suffix of its effective domain,
+    /// one credential was claimed for both the vault-unlock and the
+    /// authorization role, or `local_device_secret` was requested for a
+    /// non-vault RP ID. The string is a non-secret explanation naming both
+    /// sides.
+    #[error("RP-ID separation violation: {0}")]
+    RpIdSeparation(String),
+
+    /// A PRF output did not come from where it claimed (TPWI M9): a different
+    /// ceremony purpose, a different credential, or authorization-flow material
+    /// offered to the vault-unlock derivation.
+    #[error("PRF provenance violation: {0}")]
+    PrfProvenance(String),
+
+    /// Unlock-critical code is running in a client root **AH can replace**
+    /// (TPWI M9, deliverables 3 and 5): server-delivered web code on any AH
+    /// origin, including `vault.agent-harbor.com` itself. Such a root may
+    /// neither obtain `local_device_secret` nor handle the unlocked UMK.
+    #[error("replaceable client root: {0}")]
+    ReplaceableClientRoot(String),
+
+    /// The `local_device_secret` source returned a degenerate constant block
+    /// (TPWI M9), which would silently collapse the two-factor combiner back to
+    /// the PRF output alone.
+    #[error("weak local_device_secret: {0}")]
+    WeakDeviceSecret(&'static str),
+
     /// A referenced team does not exist on disk (`vault/teams/<team>/`).
     #[error("team not found: {0}")]
     TeamNotFound(String),

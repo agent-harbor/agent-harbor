@@ -76,7 +76,7 @@ pub static SESSION_VIEWER_MODE: crate::view_model::input::InputMinorMode =
     ]);
 
 // Minor mode active while the recorded-changes management modal is open
-// (`specs/Public/Agent-Activity-TUI-PRD.md` §4.9 SNAPSHOT_MANAGEMENT_MODE).
+// (`specs/Agent-Activity-TUI-PRD.md` §4.9 SNAPSHOT_MANAGEMENT_MODE).
 // Follows the same conventions as `MODAL_NAVIGATION_MODE`: navigate between
 // rows, toggle the focused checkbox, and dismiss the modal.
 pub static SNAPSHOT_MANAGEMENT_MODE: crate::view_model::input::InputMinorMode =

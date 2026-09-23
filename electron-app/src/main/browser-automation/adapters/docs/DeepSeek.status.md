@@ -508,4 +508,4 @@ ignoreDefaultArgs: ['--enable-automation'],
 ## References
 
 - [DeepSeek Official Site](https://chat.deepseek.com)
-- [Cloud-Automation.status.md](../../../../../specs/Public/Cloud-Automation.status.md)
+- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md)

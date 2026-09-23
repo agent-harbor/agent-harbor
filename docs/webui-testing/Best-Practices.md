@@ -923,7 +923,7 @@ Following these practices ensures:
 
 ## Additional Resources
 
-- [WebUI Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md)
+- [WebUI Testing Architecture](../../specs/WebUI-Testing-Architecture.md)
 - [How to Write Tests](./How-To-Write-Tests.md)
 - [How to Run Tests](./How-To-Run-Tests.md)
 - [Troubleshooting Guide](./Troubleshooting-Guide.md)

@@ -15,6 +15,7 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod health;
+pub mod references;
 pub mod registry;
 pub mod rotation;
 pub mod selection;
@@ -34,6 +35,7 @@ pub use health::{
     ProviderProbeConfig, check_account_health, check_health_status, get_verify_interval,
     should_verify_on_start,
 };
+pub use references::{AccountCredentialReference, CredentialReferenceError};
 pub use registry::AccountRegistry;
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{

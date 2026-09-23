@@ -206,7 +206,7 @@ pub enum AntiHaltingEvent {
     /// detected stall — a recovery, not a detection.
     ///
     /// This is the event the prevented-halts metric counts (see
-    /// `specs/Public/Prevented-Halts-Metric.md`). Unlike the detection events
+    /// `specs/Prevented-Halts-Metric.md`). Unlike the detection events
     /// above (which carry only a `pid`), it carries an **incident identity**:
     /// the `session_id` it kept alive and the `intervention_id` opened at
     /// stall-detection ([`StallIncident`]). The metric dedups by
@@ -756,7 +756,7 @@ mod tests {
     // resume-confirmed recovery projects onto the objective SessionEvent the
     // prevented-halts metric counts; detections do NOT project (the metric
     // counts recoveries, not detections). Session-Analytics M1;
-    // specs/Public/Prevented-Halts-Metric.md.
+    // specs/Prevented-Halts-Metric.md.
     #[test]
     fn resume_confirmed_incident_projects_onto_session_event() {
         let incident = StallIncident::open("sess-x", "interactive");

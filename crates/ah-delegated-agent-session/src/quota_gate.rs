@@ -12,7 +12,7 @@
 //! the gate never falls through to "Allow" when it cannot consult the
 //! ledger.
 //!
-//! See `specs/Public/Delegated-Agent-Layer.md` §"Layered security
+//! See `specs/Delegated-Agent-Layer.md` §"Layered security
 //! architecture" item 8 + §"Rate quotas + cost budget" and
 //! verification points 35, 36, 38, 39, 42, 43.
 //!

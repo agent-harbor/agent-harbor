@@ -15,7 +15,7 @@
 //!   3. exits with code 0 without contacting any provider.
 //!
 //! Live verification is documented in
-//! `specs/Public/IP-M13-Live-Validation.md`.
+//! `specs/IP-M13-Live-Validation.md`.
 //!
 //! Invocation:
 //!   `AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli ip_m13`
@@ -115,7 +115,7 @@ fn ip_m13_plan_dry_run_prints_substituted_prompt() {
     cmd.args(["plan", "--iterations=3", "--dry-run", "--directory"]);
     cmd.arg(&directory);
     cmd.arg("--related-spec");
-    cmd.arg("specs/Public/Example-Spec.md");
+    cmd.arg("specs/Example-Spec.md");
     cmd.arg(FIXTURE_GOAL);
 
     let output = cmd.assert().success().get_output().stdout.clone();

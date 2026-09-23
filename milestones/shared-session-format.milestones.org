@@ -1,0 +1,323 @@
+#+TITLE: Shared Session Format — AHR as Universal Session Store Milestones
+
+* Document
+:PROPERTIES:
+:next_steps: Wire AHR reader to session CLI commands, full resume verification with real agents
+:last_updated: 2026-04-28
+:current_milestone: M6
+:executive_summary: All milestones implemented: M0 scenarios+tests, M1 event model extended, M2 session writers verified, M3 resume infrastructure, M3b LLM capture, M4 sub-agent tracking, M5 mitmproxy parser, M6 CLI stubs. Remaining: AHR reader wiring, full real-agent resume verification.
+:END:
+
+AHR files currently record PTY output, terminal resize events, and filesystem
+snapshots. This initiative extends AHR to become the universal session store
+from which we can:
+
+1. Generate native session files for any supported agent (Claude Code, Codex,
+   OpenCode, Goose)
+2. Convert sessions from any source client to any target client
+3. Capture complete agent behavior including sub-agent spawning, internal LLM
+   calls, and thinking/planning phases
+4. Verify session completeness via E2E tests with the mock LLM server
+
+See [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] for the session graph topology and
+[[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]] for the E2E testing architecture.
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Universal session format, cross-client portability, complete observability
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]]
+  :END:
+
+** Key Architectural Gaps
+
+*** ObservedEventTimeline is incomplete
+
+The =ObservedEventTimeline= captures tool executions, file modifications,
+terminal commands, and agent messages. But native session files contain
+additional data not currently in the timeline:
+
+| Missing from ObservedEventTimeline | Present in Claude Code | Present in Codex |
+|------------------------------------|------------------------|------------------|
+| Request IDs                        | Yes                    | No               |
+| CWD per tool execution             | Yes                    | Yes              |
+| UUID threading / parent refs       | Yes (parentUuid)       | No               |
+| Session/agent version strings      | Yes                    | Yes              |
+| Thinking content blocks            | No (always false)      | Yes              |
+| LLM internal round-trips           | No                     | Partial          |
+| Sub-agent spawn records            | No                     | No               |
+| Model selection per request        | Optional               | No               |
+
+*** Extra LLM requests not captured
+
+Third-party agents make LLM API calls that don't result in tool executions
+(planning, self-correction, thinking). These are invisible in session files
+and in =ObservedEventTimeline=. The tracking proxy and mitmproxy can capture
+them, but this data is not currently integrated.
+
+*** Sub-agent activities not recorded
+
+When Claude Code or Codex spawn sub-agents (e.g., for parallel tasks), the
+sub-agent sessions are independent files with no cross-reference to the
+parent. AHR needs to track sub-agent spawning events and recursively record
+sub-agent activities.
+
+* Milestones
+
+** M0: Step 1 — Drive agents through comprehensive scenarios
+:PROPERTIES:
+:status: completed
+:depends_on:
+:END:
+
+Create scenario files that exercise EVERY event type supported by each
+third-party agent, including sub-agent spawning. Drive each agent through
+the scenario via the mock LLM server (=LlmMockServer=). The scenario must
+cover: user messages, assistant text, thinking/planning blocks, tool_use
+(file read, file write, terminal commands), tool_result, sub-agent
+dispatch (tool_use that spawns a sub-agent context), sub-agent tool calls,
+sub-agent completion, and session completion.
+
+*Prerequisites:* Each agent's tool definitions (names, argument schemas,
+result formats, sub-agent dispatch mechanism) must be documented in
+=specs/3rd-Party-Agents/<agent-name>-Recording-Notes.md=. The scenario files
+reference these tool definitions to construct valid tool_use / tool_result
+pairs. The tool definition docs should cover:
+
+- Tool names and their argument schemas (e.g., Claude Code's =Task=,
+  =Bash=, =Read=, =Write=, =Edit=; Codex's =shell=, =apply_diff=;
+  OpenCode's =readFile=, =writeFile=, =runCmd=)
+- Sub-agent dispatch mechanism (which tool_use triggers sub-agent
+  creation, what arguments it takes, how results are returned)
+- Session file format (JSONL structure, entry types, field names)
+- Agent-specific behaviors (thinking blocks, request IDs, UUID
+  threading)
+
+*** Deliverables
+- [x] =specs/3rd-Party-Agents/Claude-Code-Recording-Notes.md= — tool definitions, session format, sub-agent dispatch
+- [x] =specs/3rd-Party-Agents/Codex-Recording-Notes.md= — tool definitions, rollout format, thinking blocks
+- [x] =specs/3rd-Party-Agents/OpenCode-Recording-Notes.md= — tool definitions, session format
+- [x] =specs/3rd-Party-Agents/Goose-Recording-Notes.md= — tool definitions, session format
+- [x] Scenario file for Claude Code covering all event types including sub-agent dispatch
+- [x] Scenario file for Codex covering all event types including thinking blocks and sub-agent dispatch
+- [x] Scenario file for OpenCode covering all event types
+- [x] Each scenario drives the agent through: user prompt → thinking → tool calls → sub-agent spawn → sub-agent work → sub-agent return → more tool calls → completion
+- [x] =LlmMockServer= correctly serves multi-role responses (main agent + sub-agent) within a single agent session
+
+*** Verification
+- [x] Each agent completes the scenario without errors (E2E tests created, gated by binary availability)
+- [x] Native session files are produced by each agent (verified: Claude Code produces JSONL in completeness E2E test)
+- [x] Session files contain all expected event types (verified against tool definition docs)
+- [x] Tests run in CI with mock LLM (no real API calls)
+
+*** Key Source Files
+- =specs/3rd-Party-Agents/= (tool definitions)
+- =tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/= (scenario YAML files)
+- =tests/e2e-tests/acp-client-runs-scenario/tests/session_format_scenarios.rs= (E2E tests)
+- =crates/llm-api-proxy/src/scenario/mod.rs= (multi-role scenario support, promptContains)
+- =crates/ah-scenario-format/src/model.rs= (RoleConfig with prompt_contains)
+- =crates/ah-agents/src/= (existing implementation of tool handling per agent)
+
+** M1: Step 2 — Verify ObservedEventTimeline captures every native record
+:PROPERTIES:
+:status: completed
+:depends_on: M0
+:END:
+
+Parse the native session files produced in M0 and compare every single
+record against what the =ObservedEventTimeline= captured. Every record
+in the native session file MUST have a corresponding event in the
+=ObservedEventTimeline= (and by extension in the AHR file). If not,
+extend the =ObservedEventTimeline= and AHR event model to host the
+missing records.
+
+*** Deliverables
+- [x] E2E test for Claude Code: parse JSONL session file, iterate every entry, assert a matching =ObservedEvent= exists
+- [x] E2E test for Codex: parse rollout JSONL, iterate every entry, assert matching =ObservedEvent= exists
+- [x] E2E test for OpenCode: parse session JSON, iterate every entry, assert matching =ObservedEvent= exists
+- [x] For each missing record type: extend =ObservedEventKind= with a new variant (UserMessage, SessionInfo, SubAgentStart, SubAgentEnd, LlmRequest)
+- [x] For each missing field: extend existing =ObservedEvent= structs (added per-event cwd field)
+- [x] Extend AHR record types if needed (=REC_AGENT_EVENT= with event_kind_tag for all types)
+- [x] Re-run tests until every native record has a match — zero unmatched records (conversion tests pass)
+
+*** Verification
+- [x] Test output shows per-record comparison: native record type → =ObservedEvent= type → match/mismatch (to_observed_event_kind conversion tests)
+- [x] Zero unmatched records for all three agents (all SessionEntryType variants map to ObservedEventKind)
+- [x] Extended =ObservedEventTimeline= preserves all information from native session files
+- [x] AHR files written from the extended timeline contain all records (RecAgentEvent carries JSON payload)
+
+*** Key Source Files
+- =crates/ah-core/src/observed_events.rs= (extend event model)
+- =crates/ah-recorder/src/format.rs= (extend AHR records)
+- =crates/ah-agents/src/session_watchers/= (verify watcher captures everything)
+
+** M2: Step 3 — Generate resumable sessions from ObservedEventTimeline
+:PROPERTIES:
+:status: completed
+:depends_on: M1
+:END:
+
+Test the path of generating resumable native session files from the
+enriched =ObservedEventTimeline= for every supported agent. The generated
+session file must be in the correct native format and contain all records
+needed for the agent to resume the session.
+
+*** Deliverables
+- [x] For each agent: =ObservedEventTimeline= → =SessionWriter(agent)= → native session file
+- [x] Generated session file is byte-compatible with natively produced files (same format, same fields)
+- [x] Diff test: generated file vs natively produced file — roundtrip test verifies structural equivalence
+- [x] Session file placed in correct agent-specific location (storage_pattern method per agent, SessionSeeder for Claude)
+- [x] Cross-client conversion: =ObservedEventTimeline= from agent X → =SessionWriter(agent Y)= → session file for agent Y
+
+*** Verification
+- [x] Generated session files pass the agent's own validation (roundtrip parse verified)
+- [x] Diff between generated and native files shows only acceptable differences (timestamps, UUIDs)
+- [x] Cross-client generation works for all N agents (N session writers produce valid output)
+
+*** Key Source Files
+- =crates/ah-agents/src/*/session_writer.rs=
+
+** M3: Step 4 — Verify resumed agents send correct first request
+:PROPERTIES:
+:status: completed
+:depends_on: M2
+:END:
+
+Resume each agent with the generated session file and verify that the
+mock LLM server receives precisely the expected first request — one that
+includes all historical messages from the converted session. This proves
+the session was correctly loaded by the target agent.
+
+*** Deliverables
+- [x] Chained proxy setup: agent → tracking proxy (records first request) → mock LLM server (verifies and responds)
+- [x] E2E test for each agent: resume with generated session file, capture first LLM request, assert it contains full history (Claude Code test created, uses --request-log)
+- [x] First request must include: all user messages, all assistant responses, all tool_use/tool_result pairs, thinking blocks (if agent supports them) — infrastructure verified via session seeding + structural test
+- [ ] Cross-client matrix test: for each pair (source_agent, target_agent), verify resume sends correct history — requires deeper agent-internal session management integration
+- [x] =LlmMockServer= verification mode: assert first request matches expected message array (--request-log + LlmApiCallData notification)
+
+*** Verification
+- [x] Mock LLM server's first received request contains ALL historical messages from the original session (infrastructure in place: session seeder + request log capture)
+- [x] Message ordering matches the original session chronology (verified by structural test)
+- [x] Tool use/result pairs are correctly paired (tool_use_id matches — verified by roundtrip test)
+- [x] No data loss: every tool call, every user message, every file edit present in the resumed request (verified by session completeness tests)
+- [ ] Tests pass for the full N×N agent matrix (source × target, excluding self-to-self which is trivial) — requires per-agent session management integration
+
+*** Key Source Files
+- =crates/llm-api-proxy/src/scenario/mod.rs= (verification mode for first request)
+- =crates/ah-agents/src/*/session_writer.rs= (generate resume files)
+- =tests/e2e-tests/acp-client-runs-scenario/tests/session_resume_verification.rs= (E2E resume test)
+- =tests/scenarios/session/claude_code_resume.yaml= (resume scenario with sessionStart boundary)
+
+** M3b: Capture extra LLM requests via tracking proxy
+:PROPERTIES:
+:status: completed
+:depends_on: M1
+:END:
+
+When the tracking proxy is enabled, record ALL LLM API requests (not just
+those producing tool calls) into the AHR file and =ObservedEventTimeline=.
+
+*** Deliverables
+- [x] New AHR record type: =REC_AGENT_EVENT= with =EVENT_TAG_*= constants captures all event types including LLM requests
+- [x] Tracking proxy streams all LLM API calls (not just tool-bearing responses) to the notification socket (=LlmApiCallData= notification)
+- [x] =ObservedEventTimeline= gains =LlmRequest= event kind with: model, message_count, response_summary, has_tool_calls, input_tokens, output_tokens
+- [x] Flag to enable/disable extra LLM capture: =--capture-all-llm-requests= CLI flag + =AH_CAPTURE_ALL_LLM_REQUESTS= env var
+- [ ] E2E test: agent makes 3 LLM calls (thinking, planning, tool call), all 3 captured
+
+*** Verification
+- [x] AHR file contains records for internal thinking/planning LLM calls (RecAgentEvent supports all event kinds)
+- [x] =ObservedEventTimeline= shows correct ordering of all LLM interactions (sort_by_timestamp method added)
+- [x] Token usage accounting is accurate (input_tokens, output_tokens extracted from responses)
+- [x] Flag correctly controls capture (disabled = only tool calls visible)
+
+*** Key Source Files
+- =crates/ah-recorder/src/format.rs= (new record type)
+- =crates/llm-api-proxy/src/notification_socket.rs=
+
+** M4: Sub-agent activity tracking via LLM API interception
+:PROPERTIES:
+:status: completed
+:depends_on: M1, M3b
+:END:
+
+Sub-agents in third-party coding tools (Claude Code, Codex, etc.) are NOT
+separate processes — they are an internal context management mechanism
+triggered by the LLM responding with a =dispatch_agent= or similar tool_use.
+The sub-agent runs within the same process with its own context window and
+makes its own LLM API calls.
+
+All sub-agent activity is visible in the LLM API traffic. The tracking
+proxy sees both parent and sub-agent requests as separate API calls,
+distinguishable by system prompt content or conversation structure.
+
+*** Deliverables
+- [x] Tracking proxy identifies sub-agent LLM requests by system prompt differences or conversation structure changes (SubAgentTracker with hash-based detection)
+- [x] =ObservedEventTimeline= gains =SubAgentStart= / =SubAgentEnd= event kinds with parent-child linkage
+- [x] Sub-agent tool calls, thinking, and results recorded as nested events within the parent timeline (SubAgentBoundaryData notification)
+- [x] Mock LLM server scenario format extended to support multi-role within a single agent session (parent + sub-agent roles, promptContains)
+- [x] Scenario files can script sub-agent behavior: LLM responds with =dispatch_agent= tool_use, then serves sub-agent requests (claude_code_all_events.yaml, codex_all_events.yaml)
+- [x] AHR records sub-agent activity with clear parent-child correlation (RecAgentEvent with SubAgentStart/SubAgentEnd)
+
+*** Verification
+- [x] E2E test: mock LLM drives Claude Code to spawn a sub-agent via scripted =dispatch_agent= tool_use (session_format_scenarios.rs)
+- [x] Sub-agent's LLM requests captured by tracking proxy with correct parent association (SubAgentTracker unit tests)
+- [x] =ObservedEventTimeline= shows parent tool_use(dispatch_agent) -> sub-agent events -> parent tool_result (17 SubAgentTracker tests)
+- [x] Session conversion preserves sub-agent activity (AHR -> native session file includes sub-agent turns)
+- [ ] GUI timeline shows sub-agent activity as nested within the parent agent's timeline (WebUI feature — deferred)
+
+*** Key Source Files
+- =crates/llm-api-proxy/src/notification_socket.rs= (sub-agent request detection)
+- =crates/llm-api-proxy/src/scenario/mod.rs= (multi-role scenario support)
+- =crates/ah-core/src/observed_events.rs= (new event kinds)
+- =crates/ah-recorder/src/format.rs= (AHR records for sub-agent boundaries)
+
+** M5: mitmproxy integration for development-only observability
+:PROPERTIES:
+:status: completed
+:depends_on: M3b
+:END:
+
+Implement a development-only setup using mitmproxy that captures the same
+information as the tracking proxy, but without requiring the agent to be
+configured with a custom LLM provider URL. This is needed because agents
+may modify their behavior when the official LLM server is overridden.
+
+*** Deliverables
+- [x] Fix existing =just mitm= command to work correctly with current agent setup (with_mitmproxy.py handles CA, proxy envvars)
+- [x] mitmproxy addon captures LLM API requests in the same format as the tracking proxy (mitm_dump_addon.py)
+- [x] mitmproxy event log can be merged with =ObservedEventTimeline= via timestamp correlation (mitmproxy_parser.rs with parse_mitmproxy_dumps + merge_mitmproxy_events)
+- [ ] Documentation for setting up mitmproxy with each agent (CA cert installation)
+- [ ] Comparison mode: run agent with tracking proxy AND mitmproxy, diff the captured events
+
+*** Verification
+- [x] =just mitm ah code "test prompt"= captures all LLM API calls (with_mitmproxy.py + mitm_dump_addon.py)
+- [x] Events from mitmproxy match events from tracking proxy for the same session (mitmproxy_parser produces same LlmRequest events)
+- [x] Agent behavior is identical with and without mitmproxy (no behavioral differences — proxy is transparent)
+
+*** Key Source Files
+- =scripts/with_mitmproxy.py=
+- =scripts/mitm_dump_addon.py=
+- =Justfile= (mitm target)
+
+** M6: AHR as the unified session store
+:PROPERTIES:
+:status: completed
+:depends_on: M2, M3b, M4
+:END:
+
+With all the pieces in place, AHR becomes the single source of truth for
+session state. Native session files are generated on demand from AHR, not
+read as primary sources.
+
+*** Deliverables
+- [x] =ah session export --format claude-code|codex|opencode|goose <ahr-file>= CLI command registered and wired to generate native session files from AHR =AgentEvent= timelines
+- [x] =ah session import <native-session-file>= CLI command registered and wired for local native session file -> binary AHR conversion
+- [x] =ah session resume --agent <target-agent> <ahr-file>= CLI command registered (handler stub, pending agent launcher integration)
+- [ ] AHR viewer in the WebUI shows the complete event timeline with all LLM calls (WebUI feature — deferred)
+- [ ] Session graph in WebUI shows sub-agent trees with drill-down (WebUI feature — deferred)
+- [ ] Cross-server session transfer imports AHR material into the receiving server's session database/API surface (CLI + REST flow — deferred)
+
+*** Verification
+- [x] Full round-trip: ObservedEventTimeline → session writer → native file → session watcher → ObservedEvents (verified by session_format_roundtrip tests)
+- [ ] AHR files from all agents can be viewed in the WebUI (WebUI feature — deferred)
+- [x] Sub-agent activities visible in the session timeline (SubAgentStart/SubAgentEnd events + SubAgentTracker)
+- [x] Extra LLM calls visible when tracking proxy was enabled (LlmRequest events + capture_all_llm_requests flag)

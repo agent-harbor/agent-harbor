@@ -1,0 +1,1190 @@
+---
+title: Session Starting Points
+status: Draft, Partially Implemented
+last_updated: 2026-06-30
+---
+
+# Session Starting Points
+
+## Summary
+
+This specification defines the framework for managing **starting points** for agent sessions across all execution contexts. A starting point is a prepared workspace state from which an agent task begins execution, potentially including pre-built artifacts, cached dependencies, and a known filesystem state.
+
+The framework generalizes starting-point provisioning beyond the REST server's
+original workspace cache to cover:
+
+- Local mode (single-machine, no server)
+- REST server (networked, multi-tenant)
+- Long-lived devcontainer sandboxes (filesystem snapshots inside container)
+- Long-lived VM sandboxes (filesystem snapshots inside VM)
+- Project-bound remote development sessions only when they explicitly use a
+  managed workspace backend; generic SSH/WinRM administration is out of scope
+
+In long-lived execution environments, starting points are **filesystem
+snapshots** (ZFS, Btrfs, AgentHarborFS, or Git-based) created inside the execution
+environment. Image-backed starting points use the same semantic lifecycle but
+store the prepared state in reusable container, VM, or cloud image artifacts.
+The low-level `FsSnapshotProvider` trait
+(`crates/ah-fs-snapshots-traits/src/lib.rs`) handles filesystem snapshot
+operations, while the higher-level `StartingPointProvider` trait manages
+repository-aware build caching, selection, and lifecycle logic.
+
+## Goals
+
+1. **Fast task launch**: Minimize time from task creation to agent execution by reusing cached build states.
+2. **Space efficiency**: Enable sharing of common baseline states across tasks via copy-on-write semantics.
+3. **User control**: Allow users to choose between predictable clean starting points and their actual development state.
+4. **Cross-context consistency**: Provide uniform abstractions that work across host filesystems, containers, and VMs.
+5. **Cross-environment support**: Handle scenarios where the execution environment differs from the host in architecture, OS, or distribution (dirty mode is not usable; delta application transfers only VCS-tracked files).
+
+## Non-Goals
+
+- Replacing VCS (git) for version control
+- Long-term artifact storage or caching (that's CI/CD territory)
+- Full backup/restore functionality
+
+## Core Concepts
+
+### Starting Point Types
+
+#### Clean Starting Points
+
+Clean mode maintains **two snapshots per commit**:
+
+1. **Clean clone snapshot** — A pristine VCS checkout at commit X with no build artifacts, editor configs, or developer state. Created by branching from the current filesystem state (snapshot + writable clone), then running an aggressive VCS cleanup command (e.g., `git clean -fdx && git checkout .`) to strip everything not tracked by the VCS.
+
+2. **Clean build snapshot** — The result of running the configured `build-command` on top of the clean clone. This is the snapshot that agent sessions actually start from.
+
+**Bootstrap flow** (creating clean snapshots for commit X from the current workspace):
+
+1. Snapshot the current filesystem state
+2. Create a writable branch from that snapshot
+3. Run VCS cleanup to produce a pristine checkout → snapshot as **clean clone @ X**
+4. Run `build-command` on the clean clone → snapshot as **clean build @ X**
+
+**Advancing to commit X+N**:
+
+- **Default (incremental build)**: Start from the **clean build** at commit X, check out commit X+N, run `build-command` (incremental build benefits from warm caches), snapshot as **clean build @ X+N**. The clean clone at X+N is created lazily if a clean rebuild is later requested.
+- **Clean rebuild** (`--rebuild`): Start from the **clean clone** at commit X, perform VCS operations to reach commit X+N, run VCS cleanup again → snapshot as **clean clone @ X+N**, then run `build-command` → snapshot as **clean build @ X+N**.
+
+Properties:
+
+- **Reproducible**: Same commit always produces equivalent starting point
+- **Space-efficient**: Multiple tasks from the same commit share the baseline; CoW snapshots mean the two snapshots share most data
+- **Predictable**: Known state, no developer-specific modifications
+- **Creation cost**: Initial bootstrap requires checkout + build; advancing is usually just an incremental build
+
+Use cases:
+
+- CI/CD-style task execution
+- Reproducible bug investigation
+- Clean-room code review
+- Space-constrained environments
+
+#### Dirty Starting Points
+
+A **dirty starting point** is captured from an in-progress development session, including:
+
+- Uncommitted changes (staged and unstaged)
+- Partially built artifacts
+- Developer-specific tool state (editor configs, shell history in workspace)
+
+Properties:
+
+- **Zero setup time**: Already exists from ongoing work
+- **Reflects actual state**: Matches what the developer sees locally
+- **May be bloated**: Accumulated build artifacts, temporary files (only a concern for copy-based providers like Git worktrees; CoW providers snapshot instantly regardless of size)
+- **Unpredictable**: State depends on developer's workflow
+
+Use cases:
+
+- "Continue where I left off" workflows
+- Quick iteration on a specific task
+- Long-horizon session branching (fork from a mid-session state)
+- Time-sensitive users who prioritize speed over space
+
+### Starting Point Lifecycle
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                          Starting Point Lifecycle                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  [Current Workspace]                                                         │
+│         │                                                                    │
+│         ├────────────── Clean Path ──────────────┐                           │
+│         │                                         │                          │
+│         ▼                                         ▼                          │
+│  Snapshot + Branch                         ┌─────────────┐                   │
+│         │                                  │ Development │                   │
+│         ▼                                  │   Session   │                   │
+│  VCS Cleanup                               └──────┬──────┘                   │
+│         │                                          │                         │
+│         ▼                                          ▼                         │
+│  ┌──────────────┐                          ┌─────────────┐                   │
+│  │ Clean Clone  │                          │    Dirty    │                   │
+│  │  Snapshot    │                          │  Snapshot   │                   │
+│  └──────┬───────┘                          └──────┬──────┘                   │
+│         │                                          │                         │
+│         ▼                                          │                         │
+│  Run build-command                                 │                         │
+│         │                                          │                         │
+│         ▼                                          │                         │
+│  ┌──────────────┐                                  │                         │
+│  │ Clean Build  │                                  │                         │
+│  │  Snapshot    │                                  │                         │
+│  └──────┬───────┘                                  │                         │
+│         │                                          │                         │
+│         └──────────────────┬───────────────────────┘                         │
+│                            │                                                 │
+│                            ▼                                                 │
+│                   ┌─────────────────┐                                        │
+│                   │ Starting Point  │                                        │
+│                   │    Selection    │                                        │
+│                   └────────┬────────┘                                        │
+│                            │                                                 │
+│                            ▼                                                 │
+│                   ┌─────────────────┐                                        │
+│                   │  Agent Session  │                                        │
+│                   │   (new branch)  │                                        │
+│                   └─────────────────┘                                        │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Execution Environment Models
+
+Before discussing storage backends, we must distinguish between two execution models:
+
+### Per-Task Environments (Ephemeral)
+
+Each task gets a fresh, isolated environment:
+
+- **Per-task VMs**: New VM spawned for each task from a base image
+- **Per-task containers**: New container spawned for each task from a base image
+
+In this model, starting points would be stored as:
+
+- QCOW2 backing files (VMs)
+- OCI image layers (containers)
+
+**Tradeoffs**: Maximum isolation, but higher resource overhead and slower startup.
+
+### Long-Lived Environments (Persistent)
+
+A single environment stays alive during development:
+
+- **Long-lived VMs**: VM enrolled via Lima, stays running, tasks execute inside
+- **Long-lived devcontainers**: Container stays running, tasks execute inside
+
+In this model, starting points are **filesystem snapshots inside the environment**:
+
+- The VM/container has ZFS, Btrfs, or AgentHarborFS configured on its filesystem
+- A REST access point runs inside the environment, using `StartingPointProvider` and `FsSnapshotProvider` internally — the same stack as on a bare-metal host
+- The host interacts with the environment's REST API to create tasks; all snapshot operations happen locally inside the environment
+- Environment lifecycle (boot/pause/resume) is managed separately by VM orchestrators or container runtimes (CRIU for container checkpoint/restore)
+
+**Tradeoffs**: Better resource utilization, faster task launch, but shared state between tasks.
+
+### Remote Development Sessions
+
+SSH/WinRM are transports and administration mechanisms, not starting-point
+backends. They become relevant to this spec only when AH uses them to run a
+software-development session against a particular project workspace. Generic
+remote administration commands are out of scope.
+
+Project-bound remote development sessions are specified separately in
+[SSH-Remote-Sessions.md](SSH-Remote-Sessions.md). They have different starting
+point semantics from managed VM/container execution:
+
+- **In-place mode** is the default for `ah ssh`/`ah task --remote`. The remote
+  host's existing working tree is the workspace, and AH forwards file and
+  command operations directly to that real filesystem. This is not a managed
+  starting point. It should not be treated as clean, dirty, restorable,
+  branchable, or eligible for automatic rollback.
+- **AgentHarborFS mode** (`--agentharborfs`) runs the remote daemon with an AgentHarborFS overlay.
+  This mode can support snapshot-backed starting points on the remote host once
+  the remote daemon exposes the same starting-point lifecycle or a compatible
+  provider bridge.
+- **Sandbox mode** (`--sandbox`) builds on the AgentHarborFS mode with an additional
+  sandbox profile. Its starting-point semantics should match AgentHarborFS mode after
+  remote sandbox-profile enforcement is implemented.
+
+Remote project sessions MUST NOT silently reinterpret an unsupported
+starting-point selector. If a selector cannot be honored in the selected remote
+mode, the launch command must fail with a clear message that names the
+unsupported mode and suggests the supported alternative. For generic remote
+administration, starting-point selectors are not applicable.
+
+### Recommended Model: Long-Lived Environments
+
+Agent Harbor adopts the **long-lived environment model** as the default for devcontainers and VMs:
+
+1. **Resource efficiency**: No VM/container startup overhead per task
+2. **Unified abstractions**: Each environment runs the same `StartingPointProvider` + `FsSnapshotProvider` stack via its own REST access point; the host simply talks to whichever access point manages the target environment
+3. **Developer experience**: Matches how developers actually work (persistent dev environments)
+4. **Alignment with VM orchestration**: See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning and enrollment
+
+Per-task ephemeral environments may be supported as an opt-in mode for CI/CD scenarios requiring maximum isolation.
+
+## Storage Backends
+
+With the long-lived environment model, starting points are always filesystem snapshots. The storage backend depends on what's available in the execution environment:
+
+| Execution Host          | Storage Backend                              | Snapshot Mechanism         | CoW Support |
+| ----------------------- | -------------------------------------------- | -------------------------- | ----------- |
+| Local (macOS/Linux)     | ZFS/Btrfs/AgentHarborFS/Git                  | See FS-Snapshots-Overview  | Yes         |
+| REST Server             | Same as local + LRU cache                    | Delegated to provider      | Yes         |
+| Long-lived devcontainer | ZFS/Btrfs/AgentHarborFS/Git inside container | Container must have CoW FS | Yes         |
+| Long-lived VM (Lima)    | ZFS/Btrfs/AgentHarborFS/Git inside VM        | VM image includes CoW FS   | Yes         |
+
+### Host Filesystem Providers
+
+See [FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md) for detailed provider specifications. The low-level `FsSnapshotProvider` trait (`crates/ah-fs-snapshots-traits/src/lib.rs`) provides the filesystem primitives that `StartingPointProvider` builds upon:
+
+- `snapshot_from_path()`: Import a filesystem path as an immutable snapshot
+- `snapshot_now()`: Capture current workspace state as a snapshot
+- `branch_from_snapshot()`: Create new writable workspace from existing snapshot
+- `delete_snapshot()`: Destroy a single snapshot
+- `delete_workspace()`: Destroy a workspace (unmount, remove clone/worktree/branch) without touching the snapshot it was branched from
+- `list_snapshots()`: Enumerate existing snapshots
+
+Higher-level operations are free functions over the trait, not trait methods:
+
+- `prepare_writable_workspace(provider, repo, mode)`: Composes `snapshot_from_path()` + `branch_from_snapshot()` for creating a workspace from a live repo path.
+- GC/eviction algorithms (LRU, age-based, disk-pressure): Compose `list_snapshots()` + `delete_snapshot()`/`delete_workspace()` with policy logic. Defined in `ah-starting-point`.
+
+Concrete implementations: `ZfsProvider`, `BtrfsProvider`, `GitProvider`, `AgentHarborFsProvider` (all in `crates/ah-fs-snapshots/src/`).
+
+### Devcontainer Filesystem Requirements
+
+For starting points to work inside devcontainers, the container must support CoW snapshots:
+
+1. **AgentHarborFS inside container**: Preferred option — pure userspace FUSE filesystem, no kernel modules or special privileges needed
+2. **ZFS inside container**: Container runs with `--privileged` or appropriate capabilities, ZFS pool created on container volume
+3. **Btrfs inside container**: Container volume formatted as Btrfs subvolume
+4. **Git fallback**: Always available, but no true CoW - uses worktrees
+
+The devcontainer image build process should configure the appropriate filesystem. See [Sandboxing/Agent-Harbor-Sandboxing-Strategies.md](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md).
+
+### VM Filesystem Requirements
+
+VM images must include CoW filesystem support:
+
+1. **AgentHarborFS inside VM**: Preferred option — pure userspace FUSE filesystem, no kernel modules beyond FUSE
+2. **ZFS**: VM image includes ZFS kernel modules and userspace tools
+3. **Btrfs**: VM root or data partition formatted as Btrfs
+4. **Git fallback**: Always available, but no true CoW - uses worktrees
+
+See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning. VMs are provisioned with standard Agent Harbor installation, and ZFS/Btrfs/AgentHarborFS can be optionally configured for optimal snapshot performance.
+
+### Ephemeral Environment Backends (Future/Opt-in)
+
+If per-task ephemeral environments are enabled, additional backends apply:
+
+| Context            | Storage Backend     | Snapshot Mechanism          |
+| ------------------ | ------------------- | --------------------------- |
+| Per-task container | OCI image layers    | `docker commit` or buildkit |
+| Per-task VM        | QCOW2 backing files | VM disk snapshots           |
+
+These are not the default model for long-lived local development
+environments, but they are the primary model for clouds and for highly
+isolated per-task execution.
+
+### Image-Backed Starting Point Layers
+
+Image-backed starting points use the same semantic lifecycle as filesystem
+snapshots, but the backing artifact is a reusable environment image rather
+than a local CoW filesystem snapshot. This model applies to per-task
+containers, local VM backends, and cloud VM providers.
+
+The image-backed model has three reusable layers above the upstream OS image:
+
+| Layer                                | Cadence                               | Contents                                                                                                                         | Examples                                                                     |
+| ------------------------------------ | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Layer 2: AH base image               | AH release                            | `ah` binary, agent user, enrollment stack, agent CLIs, snapshot tooling, sudo policy needed by AH services                       | OCI base image, QCOW2 base image, cloud AMI/GCE image/ACG image              |
+| Layer 3: project dependency image    | Project recipe or dependency change   | Declared dependency inputs, Nix/devshell or language dependencies, package caches, toolchain caches, optional test harness setup | `ah vm build` project image, devcontainer project image                      |
+| Layer 4: branch starting-point image | Tracked branch tip or explicit commit | Latest selected commit/ref materialized on top of Layer 3, configured build command already run, incremental build caches warmed | `ah vm starting-point`, OCI `startingpoint-*` tag, cloud reusable task image |
+
+Layer 4 is the artifact that per-task agents should normally start from when
+using ephemeral containers or VMs. For incremental build performance, the
+builder SHOULD advance from the nearest existing Layer 4 ancestor or from the
+Layer 3 project image, apply only source-level VCS changes, run the configured
+build command, and publish the resulting image atomically.
+
+### Artifact Identity and Immutability
+
+Starting points have a provider-neutral backing artifact record so schedulers,
+CLI clients, and REST clients can reason about filesystem snapshots and reusable
+images without provider-specific branching. Supported artifact kinds are:
+
+- `filesystem-snapshot`
+- `oci-image`
+- `local-vm-image`
+- `cloud-vm-image`
+
+Each artifact stores:
+
+- parent layer identity, when built from another reusable layer
+- recipe cache key, when recipe-driven
+- resolved source commit and requested source ref
+- execution environment selector
+- target architecture selector
+- provider-native artifact reference
+- size, build duration, created timestamp, last-used timestamp, use count, and
+  retention class
+
+Artifact identity is deterministic over the immutable selector fields. Legacy
+full-checkout artifacts use the v1 identity over artifact kind, parent layer,
+recipe cache key, resolved source commit, source ref, execution environment,
+architecture, and provider-native artifact reference. Dependency-only Layer-3
+artifacts use the v2 identity over artifact kind, parent layer, recipe cache
+key, source-materialization kind, execution environment, architecture,
+provider, and content-addressed provider reference. Their source commit and ref
+remain provenance but are excluded from identity so an unchanged dependency
+artifact is reused across ordinary source changes. Mutable lifecycle fields
+(`size_bytes`, `build_duration`, `created_at`, `last_used_at`, `use_count`, and
+`retention_class`) are excluded from both identity versions so usage tracking,
+size reconciliation, and retention policy changes do not rewrite artifact
+identity.
+
+An artifact record is immutable with respect to its selector fields. A provider
+must never repoint an existing artifact identity at different backing content or
+a different provider-native reference. Instead, it must create a new artifact
+record and update starting-point selection to reference the new identity.
+
+### Portable Recipe Semantics
+
+The project recipe is the source of truth for Layer 3 and Layer 4 setup. The
+same semantic steps SHOULD be reusable across:
+
+- OCI/container builds, where stages are lowered to Dockerfile or BuildKit
+  steps when possible.
+- Local VM image builds, where stages execute inside a transient build VM and
+  the finalized disk becomes the reusable image.
+- Cloud VM image builds, where stages execute in a temporary cloud VM and the
+  provider's native image primitive captures the reusable result.
+
+Recipe stages MUST be written in an idempotent "check before install" style:
+re-running a stage against an already prepared image should verify or repair
+state rather than blindly reinstalling, duplicating configuration, or depending
+on hidden host state. The recipe driver may still decide to rebuild from an
+earlier layer when cache keys require it, but stage scripts must be safe when
+executed more than once during retries, partial rebuilds, or cloud recovery.
+
+The same recipe should separate:
+
+1. **Base-to-project steps**: install project dependencies and warm durable
+   dependency caches, producing Layer 3.
+2. **Project-to-ref steps**: materialize a target commit/ref, apply any
+   portable source delta, run the starting-point build/verify commands, and
+   produce Layer 4.
+
+### Dependency-First Layer-3 Boundary
+
+A dependency-first Layer-3 recipe MUST establish its cache boundary before it
+receives ordinary project source. The warmup phase MAY receive only a bounded,
+tracked dependency context: declared lockfiles and manifests, flake and Nix
+inputs, package-manager configuration, and the scripts that perform the
+warmup. It MUST NOT receive the whole checkout, an untracked file, host Git
+configuration, credentials, or branch-specific host binaries. In particular,
+large host artifacts such as `target/debug/ah` belong in the post-warmup
+carrier.
+
+The driver MUST derive that bounded context from tracked Git content and fail
+when a declared input is absent or a required tracked dependency input is not
+covered. Recipe tests MUST cover the declared dependency surface; for Nix this
+includes tracked files reached by path imports outside the recipe's `nix/`
+tree. A real compact-context evaluation is required for a production recipe
+whose warmup enters a Nix devshell, so host checkout success cannot mask a
+missing input.
+
+Before build lowering, the driver MUST create a bounded checkout carrier from
+the same frozen source snapshot. The carrier contains the selected
+superproject commit and its reachable trees/blobs, direct submodule commits
+and their materialization metadata, and one combined patch representing tracked
+staged and unstaged changes. It MUST exclude all
+untracked content and host-only Git state such as `.git/config`, hooks, and
+`.git/info`. The finalization phase materializes that carrier at the declared
+guest-local destination. A changed tracked source file can therefore produce a
+new final image without invalidating the dependency warmup layer.
+
+The snapshot used for dependency context, checkout seed, and dirty patches MUST
+be frozen before build lowering begins. A source race after this point MUST NOT
+silently combine dependency inputs from one revision with a checkout or patch
+from another; the driver must use the frozen snapshot or fail closed.
+
+Only direct Git submodules are supported by this carrier contract. Recursive or
+otherwise unresolved nested submodules MUST fail closed rather than being
+silently omitted or copied from host state.
+
+### Provider-Neutral Phase Contract
+
+Dependency-first recipes have the same phase semantics for OCI/BuildKit, local
+VM, and cloud image lowering:
+
+1. Materialize and validate the bounded dependency context.
+2. Run and reuse the dependency-warmup intermediate by its dependency cache
+   identity.
+3. Publish and materialize the already-frozen bounded checkout/dirty-state
+   carrier after warmup.
+4. Run final bootstrap and verification, then publish the finalized project or
+   starting-point artifact by its source identity.
+
+Providers may use Docker layers, a VM disk, or a provider-native cloud image,
+but they MUST NOT move a source or host-artifact input into phase 1 merely for
+implementation convenience. The dependency-warmup intermediate identity is the
+base identity plus recipe and bounded dependency-input identity. The finalized
+project/starting-point artifact additionally includes the frozen superproject
+commit, direct-submodule manifest, tracked dirty patch identity when applicable,
+final-stage scripts, and post-warmup carriers. Production Linux VM and
+devcontainer recipes express the warmup as an explicit dependency-only Layer 3
+and checkout/bootstrap/build/verification as Layer 4. A Layer-3 build publishes
+a content-addressed provider reference and immutable artifact record that are
+independent of ordinary tracked-source commits; Layer 4 records the frozen
+source identity and its Layer-3 parent. Legacy recipes may retain an in-Layer-3
+checkout boundary by declaring post-warmup Layer-3 stages.
+Conditional dependency-warmup stages MUST fail closed unless every enabled
+provider evaluates the condition with identical inputs and places the source
+boundary at the same point; the current dependency-first lowering therefore
+rejects `only_if` before the checkout boundary.
+Cache metadata, timestamps, image tags, size, and retention policy are mutable
+metadata, not cache-identity inputs.
+
+### Cloud Image Adapters
+
+Cloud-backed starting points require a provider-neutral image artifact
+interface over each provider's native reusable image primitive. The adapter
+records a stable AH artifact identity plus the cloud-native image reference.
+
+Expected cloud mappings include:
+
+| Provider family    | Native reusable image primitive                      |
+| ------------------ | ---------------------------------------------------- |
+| AWS EC2            | AMI plus EBS snapshots                               |
+| GCP Compute Engine | Custom image / image family                          |
+| Azure              | Azure Compute Gallery image version or managed image |
+| Oracle Cloud       | Custom compute image                                 |
+| Hetzner            | Account-local snapshot/image                         |
+| DigitalOcean       | Custom image or snapshot                             |
+| OVH/OpenStack      | Glance image                                         |
+| KubeVirt           | ContainerDisk image or PVC snapshot-derived image    |
+| Nomad              | OCI/rootfs image consumed by the task driver         |
+
+Cloud image adapters MUST support at least: create or import image, resolve
+image by AH artifact identity, list, size/cost metadata when available, delete,
+and reconcile orphaned images after crashes. Provider-specific sharing,
+replication, and visibility rules are delegated to the cloud VM adapter layer,
+but starting-point metadata must retain enough information to drive cleanup and
+launch selection without provider-specific code in the scheduler.
+
+### Tracked Branch Maintenance
+
+Projects may configure a set of branches or refs whose Layer 4 starting points
+should be kept warm. A server or daemon maintenance loop is responsible for:
+
+1. Fetching the configured refs on a schedule or webhook trigger.
+2. Resolving the latest commit for each tracked ref.
+3. Checking whether a valid Layer 4 artifact already exists for the target
+   execution environment.
+4. Building or refreshing the missing artifact from the best available parent
+   layer.
+5. Recording image size, build duration, parent layer, recipe cache key,
+   source commit, and provider-specific artifact references.
+6. Applying retention and crash-recovery cleanup.
+
+Only one updater may own a `(project, execution-environment, ref)` at a time.
+Concurrent task launches may wait for the in-flight build, use a previous valid
+artifact according to policy, or fall back to on-demand materialization.
+
+### Image Artifact Cleanup
+
+Image-backed starting points participate in the same logical GC policy as
+filesystem-backed starting points, but cleanup must go through the relevant
+image adapter. Before creating a cloud image, AH MUST persist enough intent
+metadata to reconcile and destroy the image if the server, host, adapter, or
+agent process crashes. This follows the same safety principle as cloud VM
+lifecycle persistence: no reusable image, volume snapshot, or cloud VM created
+for an AH task may be left without a discoverable owner and retention policy.
+
+## Cross-Environment Handling
+
+When the execution environment differs significantly from the development host — whether in CPU architecture (e.g., ARM Mac → x86 Linux microVM), operating system (e.g., macOS → Linux devcontainer), or distribution (e.g., Ubuntu host → Alpine guest) — the standard **dirty mode cannot be used**. Dirty starting points snapshot the entire workspace including build artifacts, tool state, and OS-specific files; these are not portable across environments and would produce broken or misleading results.
+
+Instead, cross-environment scenarios use **delta application**, which operates exclusively on version-controlled files:
+
+1. **Find closest cached ancestor**: Search for the nearest ancestor commit that has a cached starting point **in the target environment**.
+
+2. **Compute working copy delta**: Calculate the VCS diff between the ancestor commit and the desired starting state. The delta consists of three layers, each computed separately:
+   - **Committed changes**: All commits between the ancestor and HEAD (`ancestor..HEAD`)
+   - **Staged changes**: Changes in the VCS staging area (index)
+   - **Unstaged changes**: Modified tracked files not yet staged
+   - **Untracked files** (optional): Files not ignored by the VCS but not yet tracked — controlled by the `include-untracked` config option (default: false)
+
+   The delta contains only VCS-managed files (no build artifacts, no OS-specific state).
+
+3. **Apply delta in target environment**:
+   - Start from the cached ancestor starting point
+   - If the target is recipe-driven, reset/fetch the guest-local checkout to
+     the delta ancestor before applying any patch layers
+   - Apply committed changes (cherry-pick or rebase equivalent)
+   - Apply staged and unstaged changes as patches
+   - Optionally copy untracked files (if `include-untracked` is enabled)
+   - Optionally: run the configured build command to warm caches
+   - Snapshot the result as the task's starting point
+
+This is the only safe strategy because it transfers only source code (VCS-tracked files), letting the target environment's own toolchain produce correct build artifacts. The delta is computed on the host side and applied inside the target environment via its REST API.
+
+**Important**: All VCS operations (diff computation, staging area inspection, untracked file enumeration, patch creation/application) must be implemented through the `ah-repo` crate's VCS abstractions (`crates/ah-repo/`), not by calling git commands directly. This ensures multi-VCS support and testability. The `ah-workspace-delta` crate depends on `ah-repo` for all VCS interactions.
+
+```
+Host (ARM Mac)                    Target (x86 Linux MicroVM)
+──────────────────                ─────────────────────────────
+Working copy @ HEAD~3             Cached starting point @ HEAD~5
+  + commits HEAD~3..HEAD            │
+  + staged changes                  ▼
+  + unstaged changes              Apply commits HEAD~5..HEAD~3
+  + untracked files (optional)      │
+         │                          ▼
+         ▼                        Apply staged + unstaged patches
+  Compute delta ─────────────────► Copy untracked files (if enabled)
+                                    │
+                                    ▼
+                                  Run build-command (once)
+                                    │
+                                    ▼
+                                  Snapshot as starting point
+                                    │
+                      ┌─────────────┼─────────────┐
+                      ▼             ▼             ▼
+                   Agent 1      Agent 2      Agent N
+```
+
+**Multi-agent tasks**: When a task launches multiple agents, the build command executes only once. The resulting state is snapshotted and all agents start from the same starting point, each in their own isolated workspace branch.
+
+### Build Cache Warming After Delta
+
+After applying the delta, the system runs the user-configured `build-command` (from the `[starting-point]` config section) to warm build caches. We intentionally do **not** attempt to detect build systems or compute minimal rebuilds — there are too many build systems and the user knows best what command to run.
+
+Build systems already handle incremental builds themselves when caches are warm from the ancestor starting point (ccache, sccache, Cargo incremental compilation, etc.). The `build-command` can be populated during `ah repo init` or set manually in the config file.
+
+If no `build-command` is configured, only the delta is applied (no build step). Build failures are reported but do not discard the delta-applied workspace.
+
+### How `build-command` Is Interpreted
+
+`build-command` is a single **command string**, not an argv vector, so an interpreter must run it. Which one is a deliberate, configuration-driven decision:
+
+1. `command-execution-shell-<os>` for the operating system the build runs on, if set.
+2. `command-execution-shell`, if set.
+3. Otherwise the **platform's native command interpreter**: `sh -c` on Unix, `%ComSpec% /C` (i.e. `cmd.exe /C`) on Windows.
+
+See [Configuration.md §"Command execution shell"](Configuration.md#command-execution-shell) for the keys, their value forms, and the accepted OS identifiers.
+
+The built-in default is derived from the **target platform alone** and never from what happens to be installed. In particular, Windows does not fall back to an MSYS/Git-for-Windows `sh` when one is on `PATH`: that would make the same committed configuration behave differently on two Windows machines, and would hand a `cmd`-flavoured command to `sh` on a developer box that has Git Bash. A project that wants one POSIX command string interpreted the same way everywhere says so explicitly with `command-execution-shell-windows`.
+
+A consequence: a `build-command` written in POSIX shell (`make -j$(nproc)`, `[ -f x ] && …`) does **not** run under `cmd.exe`. When a build command fails, the diagnostic names the interpreter that ran it and the configuration key that selected it (or, for the default, the key that would change it).
+
+The interpreter is a property of the **host and its deployment**, not of a build request. It is therefore resolved by whichever component loaded the configuration and handed to the starting-point provider; it is never carried in a build request payload, so a tenant of a multi-tenant server cannot choose the program the server spawns.
+
+### Auto-Detected Build Commands
+
+`ah repo init` may populate `build-command` from well-known build-system files. Because the detected command is executed by the interpreter above, detection is **platform-aware** and must emit a command that is valid for the platform it ran on:
+
+| Detected file           | Unix                      | Windows                         |
+| ----------------------- | ------------------------- | ------------------------------- |
+| `Justfile` / `justfile` | `just build`              | `just build`                    |
+| `Makefile` / `makefile` | `make -j$(nproc)`         | `make -j%NUMBER_OF_PROCESSORS%` |
+| `Cargo.toml`            | `cargo build`             | `cargo build`                   |
+| `package.json`          | `npm ci && npm run build` | `npm ci && npm run build`       |
+| `CMakeLists.txt`        | `cmake --build build`     | `cmake --build build`           |
+| `build.gradle[.kts]`    | `./gradlew build`         | `.\gradlew.bat build`           |
+
+More specialized build systems take priority over generic ones, in the order listed. `$(...)` is POSIX command substitution and `nproc` is GNU coreutils, so neither survives `cmd.exe`; Gradle generates a `gradlew.bat` alongside `gradlew` for exactly this reason, and `cmd.exe` does not accept a `./` prefix. A freshly initialised repository must build without the user having to discover the `command-execution-shell` key first.
+
+## Cost-Based Selection Policy
+
+When both clean and dirty starting points are available, the system uses a configurable cost function to decide which to use (when the user hasn't explicitly specified).
+
+### Cost Model
+
+```
+cost(starting_point) = setup_time_weight * setup_time
+                     + disk_space_weight * disk_usage
+                     + predictability_weight * unpredictability_score
+```
+
+Where:
+
+- `setup_time`: Time to prepare the starting point for use (0 for dirty, build_time for CleanBuild if not cached, cleanup_time for CleanClone)
+- `disk_usage`: Incremental disk space consumed by this starting point
+- `unpredictability_score`: 0 for clean, estimated based on age/divergence for dirty
+
+### Default Weights
+
+Most users are time-sensitive, so defaults favor fast launch:
+
+```toml
+[starting-point.cost-weights]
+setup-time = 1.0      # High weight: prefer fast launch
+disk-space = 0.1      # Low weight: disk is cheap
+predictability = 0.2  # Medium weight: some preference for clean
+```
+
+Space-conscious profile:
+
+```toml
+[starting-point.cost-weights]
+setup-time = 0.3
+disk-space = 1.0      # High weight: minimize disk usage
+predictability = 0.5
+```
+
+### Decision Algorithm
+
+```
+function select_starting_point(task):
+    available = list_available_starting_points(task.repo, task.target_commit)
+
+    if user_preference == "clean":
+        return find_or_create_clean_build(task.target_commit)
+
+    if user_preference == "dirty":
+        dirty = find_dirty_starting_point(task.working_copy)
+        if dirty:
+            return dirty
+        error("No dirty starting point available for this workspace")
+
+    # Auto mode: use cost function
+    candidates = []
+    for sp in available:
+        candidates.append((sp, compute_cost(sp)))
+
+    # Include option to create new clean build if none cached
+    if not has_clean_build_for_commit(task.target_commit):
+        estimated_clean = estimate_clean_build_creation(task.target_commit)
+        candidates.append((estimated_clean, compute_cost(estimated_clean)))
+
+    return min(candidates, key=lambda x: x[1])[0]
+```
+
+## User Configuration
+
+### CLI Flags
+
+```bash
+# Explicit starting point selection
+ah task --starting-point clean "Fix the authentication bug"
+ah task --starting-point dirty "Continue the refactoring"
+ah task --starting-point auto "Implement the new feature"  # default
+
+# Use specific snapshot
+ah task --from-snapshot snap-abc123 "Review the changes"
+
+# Force clean starting point creation (even if cached)
+ah task --starting-point clean --rebuild "Test from scratch"
+```
+
+### TUI Dashboard
+
+The TUI dashboard's Advanced Launch Options dialog includes a starting point selector (in the "Sandbox & Environment" section of `AdvancedLaunchOptions`). Users can choose between auto/clean/dirty modes or select a specific starting point by ID. The selector shows available starting points for the currently selected repository and branch. Defaults to "auto" when not explicitly set.
+
+### Configuration File
+
+Configuration follows the project's layered config convention (see [Configuration.md](Configuration.md)). Keys use kebab-case and match CLI flag names. The `[starting-point]` section follows the same pattern as `[sandbox]`:
+
+```toml
+[starting-point]
+# Default mode: "auto" | "clean" | "dirty"
+mode = "auto"
+# Build command to run when creating or updating starting points.
+# Can be populated by `ah repo init`. The system does not attempt to
+# detect build systems — the user provides the exact command.
+build-command = "just build"
+# Maximum age before considering a clean starting point stale
+max-age = "7d"
+# Include untracked files (not ignored by VCS) in cross-environment deltas.
+# Default false — only committed, staged, and unstaged tracked files are transferred.
+include-untracked = false
+# Paths to exclude from dirty snapshots (reduce bloat).
+# Only relevant for providers that copy files (e.g. Git worktrees);
+# CoW providers (ZFS, Btrfs, AgentHarborFS) snapshot the entire filesystem
+# instantly and ignore this setting.
+exclude = [
+    "**/node_modules/.cache",
+    "**/target/debug/incremental",
+    "**/.pytest_cache",
+]
+
+# Cost weights for auto mode
+[starting-point.cost-weights]
+setup-time = 1.0
+disk-space = 0.1
+predictability = 0.2
+
+# Cache management
+[starting-point.cache]
+max-size = "100GB"
+eviction-threshold = "90GB"
+per-repo-quota = "20GB"
+# How long to keep tombstoned records (backing snapshot deleted) before purging.
+tombstone-retention = "30d"
+
+# Provider-native local VM image launch. Disabled by default so server startup
+# does not probe QEMU/KVM or create the default ~/.ah-vm/qemu state directory.
+[starting-point.local-vm-image-launcher]
+enabled = false
+qemu-base-dir = "/var/lib/agent-harbor/qemu"
+```
+
+When this launcher is enabled and a selected local-VM image artifact omits
+explicit `targetRestUrl`/`targetWorkspaceIdentity` metadata, launch-time
+bootstrap provisions an in-guest loopback REST access point with
+`ah webui --host 127.0.0.1 --port <guestPort>` and exposes it to the host
+through a retained SSH local port-forward bound to `127.0.0.1:<ephemeralPort>`.
+Explicit metadata remains supported for legacy/test artifacts and bypasses
+tunnel creation. Bootstrapped local-VM images currently use `/workspace` as the
+target workspace identity, matching the Layer-4 image workspace convention used
+by the devcontainer/OCI launcher; live image validation still needs to confirm
+that concrete QEMU/KVM images mount or provide that path.
+
+### Environment Variables
+
+```bash
+AH_STARTING_POINT_MODE=clean|dirty|auto
+AH_STARTING_POINT_BUILD_COMMAND="just build"
+AH_STARTING_POINT_CACHE_MAX_SIZE=100GB
+AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_ENABLED=false
+AH_STARTING_POINT_LOCAL_VM_IMAGE_LAUNCHER_QEMU_BASE_DIR=/var/lib/agent-harbor/qemu
+```
+
+## Integration with Existing Systems
+
+### Architecture: Two Distinct Layers
+
+The design separates concerns into two layers that must not be conflated:
+
+**Layer 1 — Low-level filesystem snapshots** (`FsSnapshotProvider`):
+
+- **Existing trait**: `crates/ah-fs-snapshots-traits/src/lib.rs`
+- **Existing implementations**: `crates/ah-fs-snapshots/src/` (ZFS, Btrfs, Git, AgentHarborFS)
+- **Scope**: Pure filesystem operations — import paths as snapshots, take snapshots, branch from snapshots, delete snapshots/workspaces, list. No knowledge of repositories, commits, builds, or tasks.
+- **Trait methods** (low-level primitives): `snapshot_from_path()`, `snapshot_now()`, `branch_from_snapshot()`, `delete_snapshot()`, `delete_workspace()`, `list_snapshots()`
+- **Free functions** (algorithms over the trait): `prepare_writable_workspace()` (snapshot + branch), GC/eviction (list + delete with policy)
+
+**Layer 2 — High-level starting point management** (`StartingPointProvider`):
+
+- **Target crate**: `crates/ah-starting-point/` (new, standalone-testable)
+- **Existing precursor code**: the former REST `SnapshotCache` and the current
+  `TaskExecutor::provision_workspace()` path in
+  `crates/ah-rest-server/src/executor.rs`
+- **Existing auto-snapshot logic**: `crates/ah-rest-server/src/auto_snapshot.rs`
+- **Scope**: Repository-aware build caching, LRU eviction, clean/dirty selection, cost-based selection, workspace provisioning orchestration. Delegates to `FsSnapshotProvider` for actual snapshot operations.
+- **Key operations**: List/find starting points by repo+commit, create clean clone (branch + VCS cleanup + snapshot) and clean build (build-command + snapshot) starting points, capture dirty starting points, select best starting point, prepare workspace for agent execution.
+
+The `StartingPointProvider` trait proposed below generalizes the existing REST server code into a reusable abstraction. Its `HostFsStartingPointProvider` implementation wraps a `FsSnapshotProvider` and adds the repository/build/cache semantics.
+
+**Related new crates**:
+
+- `crates/ah-workspace-delta/` — Delta computation and application (ancestor search, working copy diff, delta apply, build command execution). Depends on `ah-repo` for all VCS operations. Standalone-testable with temporary git repos.
+- `crates/ah-vm/` — VM orchestration trait and backends (Lima, QEMU/KVM, Hyper-V).
+- `crates/ah-devcontainer/` — Devcontainer lifecycle management (devcontainer.json parsing, image building, REST access point bootstrap). Depends on `ah-container-runtime`.
+
+Every execution environment — whether the local host, a long-lived VM, or a long-lived container — runs the same REST access point with the same `StartingPointProvider` → `FsSnapshotProvider` stack internally. The host never reaches into a remote environment to manipulate snapshots; it simply creates tasks via the environment's REST API:
+
+```
+Host                              Long-lived VM / Container
+─────                             ──────────────────────────
+ah CLI / WebUI                    REST access point
+    │                                 │
+    └── REST API call ───────────►    ├── StartingPointProvider (Layer 2)
+                                      │       └── FsSnapshotProvider (Layer 1)
+                                      └── TaskExecutor → agent process
+```
+
+Environment lifecycle (boot/pause/resume) is managed separately by VM orchestrators (Lima, QEMU/KVM, Hyper-V) or container runtimes (CRIU for checkpoint/restore), not by the starting point layer.
+
+### StartingPointProvider Trait
+
+```rust
+/// A starting point that can be used to launch agent sessions.
+pub struct StartingPoint {
+    /// Unique identifier for this starting point.
+    pub id: StartingPointId,
+
+    /// The type of starting point (CleanClone, CleanBuild, or Dirty).
+    pub kind: StartingPointKind,
+
+    /// Repository URL this starting point is associated with.
+    pub repo_url: String,
+
+    /// The base commit this starting point was created from.
+    pub base_commit: String,
+
+    /// For dirty starting points: the working copy state (staged + unstaged changes,
+    /// and optionally untracked files not ignored by the VCS).
+    pub working_copy_patch: Option<Vec<u8>>,
+
+    /// Storage backend metadata.
+    pub storage: StorageBackend,
+
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+
+    /// Disk space consumed by this starting point (delta from parent).
+    pub disk_usage_bytes: u64,
+
+    /// Time taken to create this starting point.
+    pub creation_duration: Duration,
+}
+
+pub enum StartingPointKind {
+    /// Pristine VCS checkout at a specific commit — no build artifacts,
+    /// no editor configs, no developer state. Created by branching from
+    /// the workspace and running an aggressive VCS cleanup.
+    CleanClone,
+    /// Clean clone + successful build-command execution. This is the
+    /// snapshot that agent sessions typically start from.
+    CleanBuild,
+    /// Captured from in-progress development (may include uncommitted changes).
+    Dirty,
+}
+
+pub enum StorageBackend {
+    /// Filesystem snapshot (ZFS, Btrfs, AgentHarborFS, Git).
+    /// The same backend is used in every execution context (local host,
+    /// long-lived containers, long-lived VMs) because each environment
+    /// runs its own StartingPointProvider + FsSnapshotProvider stack.
+    FsSnapshot(FsSnapshotRef),
+}
+
+/// Trait for managing starting points within a single execution environment.
+/// Each environment (host, container, VM) runs its own instance of this trait
+/// behind a REST access point.
+#[async_trait]
+pub trait StartingPointProvider: Send + Sync {
+    /// List available starting points for a repository.
+    async fn list(&self, repo_url: &str) -> Result<Vec<StartingPoint>>;
+
+    /// Find a starting point matching the given criteria.
+    async fn find(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        kind: Option<StartingPointKind>,
+    ) -> Result<Option<StartingPoint>>;
+
+    /// Get a specific starting point by ID. Returns an error if not found.
+    async fn get(&self, id: &StartingPointId) -> Result<StartingPoint>;
+
+    /// Create a clean clone starting point: branch from current workspace,
+    /// run VCS cleanup to produce a pristine checkout, snapshot the result.
+    async fn create_clean_clone(
+        &self,
+        repo_url: &str,
+        commit: &str,
+    ) -> Result<StartingPoint>;
+
+    /// Create a clean build starting point: start from a clean clone (or
+    /// a previous clean build for incremental builds), run build-command,
+    /// snapshot the result.
+    async fn create_clean_build(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        build_config: &BuildConfig,
+    ) -> Result<StartingPoint>;
+
+    /// Capture a dirty starting point from current working copy.
+    async fn capture_dirty(
+        &self,
+        workspace: &PreparedWorkspace,
+    ) -> Result<StartingPoint>;
+
+    /// Prepare a workspace from a starting point for agent execution.
+    /// `WorkingCopyMode` is the existing enum from `crates/ah-domain-types/src/fs_snapshots.rs`
+    /// (Auto, Overlay, Worktree, etc.) that controls how writable workspaces are created.
+    async fn prepare_workspace(
+        &self,
+        starting_point: &StartingPoint,
+        working_copy_mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace>;
+
+    /// Delete a starting point and reclaim storage.
+    async fn delete(&self, id: &StartingPointId) -> Result<()>;
+
+    /// Get storage statistics.
+    async fn storage_stats(&self) -> Result<StorageStats>;
+}
+```
+
+### REST Server Integration
+
+The REST server's `TaskExecutor` (`crates/ah-rest-server/src/executor.rs`) now
+owns a `StartingPointProvider`, but workspace provisioning is only partially
+migrated: `provision_workspace()` still shells out to `ah agent workspace
+prepare` for the actual prepared workspace. The remaining Phase 1 M8-M9 work is
+to make the selected starting point resolve and prepare directly through the
+provider-backed path, then prove task workspaces use that selected state.
+
+The intended completed migration shape is:
+
+```rust
+impl TaskExecutor {
+    async fn provision_workspace(&self, session: &Session) -> Result<PreparedWorkspace> {
+        let provider = self.starting_point_provider();
+
+        // Determine user preference from session config
+        let mode = session.config.starting_point_mode.unwrap_or(StartingPointMode::Auto);
+
+        let starting_point = match mode {
+            StartingPointMode::Clean => {
+                // Find existing clean build, or create one (clone + build)
+                provider.find(&session.repo_url, &session.commit, Some(StartingPointKind::CleanBuild))
+                    .await?
+                    .unwrap_or(provider.create_clean_build(&session.repo_url, &session.commit, &build_config).await?)
+            }
+            StartingPointMode::Dirty => {
+                provider.find(&session.repo_url, &session.commit, Some(StartingPointKind::Dirty))
+                    .await?
+                    .ok_or_else(|| anyhow!("No dirty starting point available"))?
+            }
+            StartingPointMode::Auto => {
+                self.select_starting_point_by_cost(&session).await?
+            }
+            StartingPointMode::Specific(id) => {
+                provider.get(&id).await?
+            }
+        };
+
+        provider.prepare_workspace(&starting_point, session.working_copy_mode).await
+    }
+}
+```
+
+### Long-Horizon Task Execution Integration
+
+Long-horizon sessions use dirty starting points for session branching and review workflows:
+
+- When forking a session at a specific moment, the current workspace state becomes a dirty starting point
+- The forked session starts from that dirty starting point with the injected message
+- **Review agents**: When an implementer agent completes its work, review agents are launched using the implementer's final workspace state as their starting point. This ensures reviewers see exactly the code changes the implementer produced.
+- See [Agent-Time-Travel.md](Agent-Time-Travel.md) for session branching details
+- See [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) for the implementer→reviewer workflow
+
+### Sandboxing Integration
+
+Every execution environment runs its own REST access point with `StartingPointProvider` + `FsSnapshotProvider` internally. The host creates tasks by calling the target environment's REST API:
+
+- **Local sandbox**: The host's own REST access point manages starting points directly. The agent session runs inside an OS-level sandbox (namespaces/seccomp on Linux, Seatbelt on macOS) — see [Sandboxing-Strategies.md](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md).
+- **Long-lived devcontainer**: A REST access point runs inside the container. The host creates tasks via the container's REST API. Container lifecycle (start/stop/pause/resume via CRIU) is managed by the container runtime, independently of starting point operations.
+- **Long-lived VM**: A REST access point runs inside the VM. The host creates tasks via the VM's REST API. VM lifecycle (boot/stop/pause/resume) is managed by VM orchestrators (Lima, QEMU/KVM, Hyper-V), independently of starting point operations.
+
+This means there is no `RemoteStartingPointProvider` — each environment is self-contained. The starting point layer does not need to know whether it runs on bare metal, inside a container, or inside a VM.
+
+For future per-task ephemeral environments (opt-in), starting points would be stored differently (QCOW2 backing files for VMs, OCI layers for containers), but this is not the default model.
+
+## Cache Management
+
+### LRU Eviction
+
+Starting points are evicted using LRU (Least Recently Used) when cache limits are exceeded:
+
+1. Track last-used timestamp for each starting point
+2. When total cache size exceeds `eviction-threshold`, identify candidates
+3. Evict least-recently-used starting points until under threshold
+4. Never evict starting points currently in use by active sessions
+
+### Database Self-Healing
+
+The local database stores metadata about starting points as a secondary index over the filesystem provider (ZFS/Btrfs/AgentHarborFS/Git), which is the source of truth. Backing snapshots may disappear at any time — manual deletion, crash recovery, external `zfs destroy`, disk failure, etc.
+
+**Tombstone protocol**: All code paths that read starting point records must verify the backing snapshot still exists via `FsSnapshotProvider`. If the snapshot is missing, the record is tombstoned (status set to `tombstone`, `tombstoned_at` set to now). Tombstoned records are excluded from normal queries (list, find, auto-select) but retained for diagnostics. After a configurable retention period (default: 30 days), tombstoned records are purged.
+
+This self-healing approach means no separate reconciliation process is required — inconsistencies are detected and marked lazily as they are encountered. The `ah gc --starting-points` command also performs a full sweep.
+
+### Garbage Collection
+
+Periodic garbage collection removes:
+
+- Orphaned starting points (no associated repository)
+- Starting points older than `max-age` (if configured)
+- Corrupted or incomplete starting points
+- Tombstoned records past their retention period
+
+Daemon startup also runs provider-native image artifact reconciliation before
+publishing REST. The latest startup reconciliation outcome is persisted in the
+tenant-scoped `image_gc_reconciliation_runs` table and exposed read-only via
+`GET /api/v1/starting-points/gc/status` as `lastReconciliation`, including the
+run status, timing, dry-run flag, cleanup counters, and any error message. If no
+startup run has been recorded for the tenant, REST reports `status = "not-run"`;
+if the status lookup itself fails, REST reports `status = "unavailable"`.
+
+```bash
+# Manual garbage collection
+ah gc --starting-points
+```
+
+## Diagnostics
+
+### Status Command
+
+```bash
+$ ah starting-points status
+
+Repository: github.com/user/project
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Clean Starting Points:
+  ID              Commit      Age    Size     Build Time
+  sp-abc123       a1b2c3d     2d     1.2 GB   3m 42s
+  sp-def456       e5f6g7h     5d     1.1 GB   3m 38s
+
+Dirty Starting Points:
+  ID              Base        Age    Size     Working Copy
+  sp-dirty-001    a1b2c3d     4h     2.8 GB   +15 files, -3 files
+
+Cache Statistics:
+  Total size:     5.1 GB / 100 GB (5.1%)
+  Starting points: 3
+  Oldest:         5 days
+  Most used:      sp-abc123 (12 launches)
+```
+
+### Health Check
+
+The existing `ah health` command is extended with starting point diagnostics:
+
+```bash
+$ ah health --starting-points
+
+Checking starting points...
+  ✓ Cache directory exists and is writable
+  ✓ Provider available: ZFS (score: 100)
+  ✓ 3 starting points in cache
+  ⚠ 1 starting point may be stale (older than 7 days)
+  ⚠ 2 tombstoned starting points (backing snapshots missing)
+  ✓ No orphaned starting points
+  ✓ Total cache size within limits
+```
+
+## Implementation Status
+
+See [Session-Starting-Points.plan.org](../milestones/Session-Starting-Points.plan.org) for implementation milestones and progress tracking.
+
+Current implementation notes:
+
+- The reusable `StartingPointProvider` layer exists in
+  `crates/ah-starting-point/`, with host filesystem providers, cost-based
+  selection helpers, local CLI/REST surfaces, and focused integration tests.
+- `ah vm starting-point --clean` exists for Linux VM recipes and
+  devcontainer recipes. It materializes a Layer-4 image from the project's
+  Layer-3 recipe, checks out the requested commit via host-created Git
+  bundles, runs the configured starting-point build command, runs the
+  configured verification command, and caches the result by recipe content,
+  helper script content, AH binary digest, Layer-3 cache key, and target
+  commit.
+- The clean VM/devcontainer recipe path is a practical Layer-4 image
+  materialization path. It is not yet the full long-lived VM/container model
+  where the target environment exposes its own REST access point and performs
+  all `StartingPointProvider` operations internally.
+- Cross-environment dirty delta primitives exist in `ah-workspace-delta`, and
+  recipe-driven `ah vm starting-point --dirty` materialization computes a
+  tracked-source payload on the host, copies it as a stage input, resets the
+  guest-local checkout to the resolved ancestor/ref, and applies the payload
+  inside the target environment. Long-lived VM/devcontainer targets still use
+  the target REST delta API for the same operation. Direct host-share copying
+  is not an acceptable fallback.
+- Recipe build contexts for VM/devcontainer Layer-3 images are VCS-filtered and
+  may carry host-computed patches for tracked dirty files so a dirty local
+  checkout can be reproduced inside an isolated guest-local workspace. Clean
+  Layer-4 starting points still reset to the requested committed ref and must
+  not depend on uncommitted host filesystem artifacts.
+- Linux QEMU clean starting-point materialization was validated on
+  2026-06-24 for the Agent Harbor project recipe:
+  `ah vm starting-point --from-recipe .ah/vm-recipe-linux.toml --backend qemu
+--clean` rebuilt the Layer-3 project image, produced a distinct Layer-4
+  image named
+  `ah-linux-nixos-24.11-agent-harbor-startingpoint-<short-sha>-<materialization-hash>`,
+  and deleted both transient build VMs after image finalization. A full fixed
+  materialization at `7df5937920152f813bdecf44a5d8113f82f108a1` took 9m20.99s
+  wall time after the AH binary digest changed; the Layer-3 stage took 90.431s
+  and the Layer-4 `agent-harbor-starting-point` stage took 329.539s. The
+  immediate same-input repeat returned Layer-3 and Layer-4 cache hits without
+  booting a VM in 34.94s. The cache-hit path still spends tens of seconds
+  hashing qcow2 images and should be optimized separately.
+- A later Linux QEMU validation run on 2026-07-06 after rebuilding/importing
+  the QEMU base image did not complete. With the then-current
+  `.ah/vm-recipe-linux.toml` shape of 4 vCPU, 8192 MiB RAM, and 160 GiB disk,
+  the Layer-3 bootstrap entered the `nix develop path:.#ci` warmup with
+  `--accept-flake-config --command true`, locally built the CI devshell, saturated guest I/O,
+  OOM-killed a compiler, and then hit the 3600s stage timeout. The Linux VM
+  recipe is now sized to the documented AH test guest resource profile
+  (8 vCPU, 16384 MiB RAM, 160 GiB disk); live QEMU materialization after that
+  resize remains unproven.
+- A 2026-08-25 full production QEMU run at
+  `073310168a282267fc1035e1b9e474acf72f5a07` booted the real Layer-3 build VM,
+  then failed closed before evaluating the project flake because the bounded
+  dependency-context verifier could not find `python3` in the Layer-2 system
+  path. The watchdog deleted the VM and left the scoped QEMU inventory empty.
+  The QEMU NixOS Layer-2 module now includes one direct trusted `pkgs.python3`
+  bootstrap package, matching the devcontainer boundary, and a real Nix
+  evaluation proves that exact output is present once in both
+  `environment.systemPackages` and the generated system path with `/bin`
+  linked. The full live production recipe still requires a rerun.
+- Generated clean starting-point Git bundle carriers are marked
+  `cache_key = "metadata"` in the derived recipe. Their semantic identity is
+  the resolved commit, submodule manifest, helper scripts, Layer-3 cache key,
+  and AH binary digest; hashing Git bundle bytes directly caused repeated
+  same-input Layer-4 materializations to rebuild because bundle archives are
+  carrier files rather than stable cache-key inputs.
+- The Agent Harbor Linux VM starting-point recipe keeps Cargo incremental
+  compilation enabled by default, so the warmed image contains
+  `target/debug/incremental` data for later task sessions. Recipes may set
+  `AH_STARTING_POINT_CARGO_INCREMENTAL=0` when smaller images are more
+  important than post-launch incremental build speed.
+- The fully automated tracked-branch maintenance loop is not yet implemented.
+  Current VM/devcontainer Layer 4 images are materialized on demand by
+  explicit CLI/session paths, not continuously refreshed by the server for a
+  project-configured branch set.
+- The cloud reusable-image adapter model is specified here as of 2026-06-30.
+  REST task launch now has a deterministic fail-closed `cloud-vm-image` route
+  for the supported cloud orchestrator ids, but implementation still needs to
+  bridge concrete cloud VM adapters' native image launch operations with
+  provider-native task handoff, size/cost reporting, and crash-safe cleanup.
+- The shared idempotent recipe action contract is lowered by the current
+  Dockerfile/BuildKit and local VM recipe builders. Cloud build planning retains
+  the same action contract, but no in-repository production consumer currently
+  executes that plan and no concrete live cloud adapter proof is claimed.
+- `ah ssh` / `ah task --remote` project-bound remote development sessions exist
+  in the current codebase. Their default in-place mode uses the remote real
+  filesystem directly and does not restore managed starting points.
+  AgentHarborFS/sandbox remote modes need explicit starting-point semantics and
+  launch-time validation so unsupported selectors fail clearly. Generic
+  SSH/WinRM administration remains outside this spec.
+
+Validation expectations for VM/devcontainer review sessions:
+
+- First materialization at a commit may run the configured build command; a
+  repeated materialization with the same inputs should report a Layer-4 cache
+  hit or a much shorter no-work path.
+- Logs should show the Layer-3 project image selection, the
+  `agent-harbor-starting-point` stage, the configured build/verify commands,
+  and the final starting-point image tag
+  `startingpoint-<short-sha>-<materialization-hash>`.
+- The warmed workspace should be verified by observing incremental build
+  behavior in later agent-session logs, not just by confirming that the image
+  exists.
+- Dirty cross-environment validation must cover both recipe-driven
+  materialization and long-lived target REST application: apply an
+  `ah-workspace-delta` payload inside the target environment, run the
+  configured post-delta build command there, and snapshot that state without
+  copying host build artifacts.
+
+## Related Specifications
+
+- [FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md): Host filesystem snapshot providers
+- [Agent-Time-Travel.md](Agent-Time-Travel.md): Session branching using dirty starting points
+- [REST-Service/API.md](REST-Service/API.md): Task execution workflow in REST server
+- [Sandboxing/Agent-Harbor-Sandboxing-Strategies.md](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md): Sandbox strategies
+- [Local-Mode.md](Local-Mode.md): Local mode operation
+- [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md): Long-horizon session management
+- [Configuration.md](Configuration.md): Configuration file format

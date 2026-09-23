@@ -42,9 +42,9 @@ fn section_between<'a>(haystack: &'a str, start: &str, end: &str, context: &str)
 #[test]
 fn verify_grok_session_format_documented() {
     let root = repo_root();
-    let spec = read(&root.join("specs/Public/3rd-Party-Agents/Grok-Build.md"));
-    let research = read(&root.join("specs/Research/Grok-Session-File-Format.md"));
-    let fusion = read(&root.join("specs/Public/AHR-Event-Fusion.md"));
+    let spec = read(&root.join("specs/3rd-Party-Agents/Grok-Build.md"));
+    let research = read(&root.join("docs/research/Grok-Session-File-Format.md"));
+    let fusion = read(&root.join("specs/AHR-Event-Fusion.md"));
 
     // Section header
     assert_contains(&spec, "## Session File Format", "Grok-Build.md");
@@ -121,10 +121,8 @@ fn verify_just_test_mitm_grok_documented() {
     let root = repo_root();
     let justfile = read(&root.join("Justfile"));
     let harness = read(&root.join("scripts/test_mitm_agent.py"));
-    let transport = read(
-        &root
-            .join("specs/Public/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md"),
-    );
+    let transport =
+        read(&root.join("specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md"));
 
     assert_contains(&justfile, "test-mitm-grok mode=\"ah\":", "Justfile");
     assert_contains(
@@ -169,9 +167,8 @@ fn verify_probe_agent_credential_reload_grok() {
     let root = repo_root();
     let justfile = read(&root.join("Justfile"));
     let probe = read(&root.join("scripts/probe_agent_credential_reload.py"));
-    let fault_doc = read(
-        &root.join("specs/Public/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md"),
-    );
+    let fault_doc =
+        read(&root.join("specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md"));
 
     assert_contains(
         &justfile,
@@ -221,7 +218,7 @@ fn verify_probe_agent_credential_reload_grok() {
 #[test]
 fn verify_credentials_management_grok_web_reauth_documented() {
     let root = repo_root();
-    let credentials_doc = read(&root.join("specs/Public/Credentials-Management.md"));
+    let credentials_doc = read(&root.join("specs/Credentials-Management.md"));
     let web_reauth = read(&root.join("crates/ah-cli/src/credentials/web_reauth.rs"));
 
     let reauth_section = section_between(

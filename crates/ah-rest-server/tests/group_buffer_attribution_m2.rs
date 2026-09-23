@@ -19,7 +19,7 @@
 //! @tag session-sharing
 //! @tag multi-participant
 //! @tag e2e
-//! @spec specs/Public/Multi-Participant-Sessions.md
+//! @spec specs/Multi-Participant-Sessions.md
 
 use ah_bot_manager::{
     BotIdentity, Chat, ChatRoomBindingStore, Message, MessageEntity, MockTelegramApiClient,

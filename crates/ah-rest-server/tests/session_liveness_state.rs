@@ -12,13 +12,13 @@
 //! user-facing boundary and that the previous "prompt errors on a paused
 //! session" behavior is replaced by an addressable, resumable session.
 //!
-//! Validates `specs/Public/Session-Lifecycle.md` and the M0 milestone in
-//! `specs/Public/Session-Lifecycle.milestones.org`.
+//! Validates `specs/Session-Lifecycle.md` and the M0 milestone in
+//! `milestones/Session-Lifecycle.milestones.org`.
 //!
 //! @tag session-lifecycle
 //! @tag rest-api
 //! @tag integration
-//! @spec specs/Public/Session-Lifecycle.md
+//! @spec specs/Session-Lifecycle.md
 
 use std::net::TcpListener;
 use std::time::Duration;

@@ -4,7 +4,7 @@
 #
 # SC25 C4a — Claude Code `PostToolUse` hook.
 #
-# Per `specs/Public/AHR-Event-Fusion.md §Design` step 4, the
+# Per `specs/AHR-Event-Fusion.md §Design` step 4, the
 # asynchronous SessionFileEvent watcher path needs structured
 # tool-call signals from the agent.  Claude Code invokes scripts
 # under `~/.claude/hooks/` per the lifecycle stage; the dispatcher

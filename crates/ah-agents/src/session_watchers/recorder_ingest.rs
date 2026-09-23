@@ -7,7 +7,7 @@
 //! is the correct place to watch the agent's *native* session file (codex rollout
 //! JSONL, claude JSONL, …) and feed the parsed [`SessionFileEvent`]s into the
 //! recorder's [`EventFusionBuffer`](../../../ah_recorder/event_fusion) — exactly
-//! the pipeline `specs/Public/AHR-Event-Fusion.md` describes (source #4, the
+//! the pipeline `specs/AHR-Event-Fusion.md` describes (source #4, the
 //! session file watcher).
 //!
 //! The recorder discovers the session file from the **child agent's own

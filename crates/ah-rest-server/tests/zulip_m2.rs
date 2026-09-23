@@ -3,7 +3,7 @@
 
 //! Zulip-Channel M2 integration tests.
 //!
-//! Five verification entries from `specs/Public/Zulip-Channel.milestones.org`:
+//! Five verification entries from `milestones/Zulip-Channel.milestones.org`:
 //!
 //! 1. `zulip_install_validates_api_key` — POST `/chat/zulip/install`
 //!    calls the realm's `GET /api/v1/users/me`; valid creds → 200 +

@@ -93,7 +93,7 @@ pub enum ContainmentTier {
     /// two come apart. Were the enum ever renamed, `NoContainmentBoundary`
     /// would be the name matching its siblings; the variant is left alone
     /// because a fourth variant or a rename would split the code from
-    /// `specs/Public/Agent-Anti-Halting.md`, whose tier table and
+    /// `specs/Agent-Anti-Halting.md`, whose tier table and
     /// `detect_containment_tier()` both enumerate exactly these three, while
     /// answering every capability predicate identically.
     ///
@@ -110,7 +110,7 @@ pub enum ContainmentTier {
     /// snapshot, deliberately avoiding `killpg` since a process group is exactly
     /// what a `setsid()` descendant escapes. `ah_mux_ah::AhPane::kill`
     /// implements the same algorithm. See
-    /// `specs/Public/Agent-Anti-Halting.md`, "macOS: Process-Tree Snapshot
+    /// `specs/Agent-Anti-Halting.md`, "macOS: Process-Tree Snapshot
     /// Termination".
     ProcessGroupOnly,
 }

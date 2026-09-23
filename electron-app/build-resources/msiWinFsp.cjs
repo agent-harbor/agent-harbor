@@ -7,8 +7,8 @@
 // -------
 // Brings the MSI installer to parity with the NSIS installer's WinFsp
 // prerequisite check (see build-resources/installer.nsh). AgentHarborFS on Windows
-// is hosted by WinFsp (specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md and
-// specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3). Without WinFsp,
+// is hosted by WinFsp (specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md and
+// specs/Sandboxing/Local-Sandboxing-on-Windows.md §3). Without WinFsp,
 // AgentHarborFS mounts and the sandbox's hidden fallback mounts silently fail.
 //
 // WinFsp is intentionally NOT bundled — it is a separately-maintained,

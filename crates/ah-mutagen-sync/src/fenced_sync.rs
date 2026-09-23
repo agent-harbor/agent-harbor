@@ -45,7 +45,7 @@
 //!
 //! # References
 //!
-//! - M8 spec: `specs/Public/Multi-OS-Testing.status.md` section "M8"
+//! - M8 spec: `milestones/Multi-OS-Testing.status.md` section "M8"
 //! - FsSnapshot providers: `crates/ah-fs-snapshots/`
 
 use std::path::{Path, PathBuf};

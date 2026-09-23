@@ -10,7 +10,7 @@
 #   - First boot: cloud-init installs Nix multi-user + the AH build toolchain
 #     (rustup, nim, just, pixi, mutagen, system libs) via `apt-get` and the
 #     upstream installers documented in
-#     `specs/Public/AH-Test-Resource-Profile.md`'s "Triage path actually used".
+#     `specs/AH-Test-Resource-Profile.md`'s "Triage path actually used".
 #   - The recipe matches the one validated by hand on 2026-06-01 (see M33 doc).
 #
 # Trade-off vs Path A (pure NixOS): we lose declarative pinning of toolchain
@@ -41,7 +41,7 @@ let
   cloudInit = import ./cloud-init.nix { inherit pkgs lib; };
 
   # First-boot script that installs the AH build toolchain on Ubuntu.
-  # Mirrors the recipe captured in specs/Public/AH-Test-Resource-Profile.md
+  # Mirrors the recipe captured in specs/AH-Test-Resource-Profile.md
   # §"Triage path actually used (2026-06-01)" — what the operator ran by
   # hand against the Tart Ubuntu fallback guest. Captured here so cloud-init
   # runs it automatically on first boot of every clone.

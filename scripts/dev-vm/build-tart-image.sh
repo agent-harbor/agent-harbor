@@ -6,7 +6,7 @@
 # in-image services so the LR3+LR4 vm-sessions flow can boot a fresh VM
 # end-to-end.
 #
-# Spec: specs/Public/Legacy-Retirement-Integration.plan.org §LR3
+# Spec: milestones/Legacy-Retirement-Integration.plan.org §LR3
 #
 # What it does (when run for real on a Mac with Tart + sudo):
 #   1. Clone a fresh macOS Tahoe base into the working image name.
@@ -324,7 +324,7 @@ main() {
   '"
 
   # ─── SC17: bake MITM dev CA + command-trace shim into the image ───────────
-  # See specs/Public/SC8-In-VM-Recording.md §"Failure modes & gaps" for
+  # See specs/SC8-In-VM-Recording.md §"Failure modes & gaps" for
   # the design rationale (mirrors the Linux nix-base install-ah-mitm-ca.sh
   # + install-ah-trace-shim.sh stages but uses macOS-native tools).
   log_step "SC17: bake MITM dev CA + trace shim"

@@ -80,7 +80,7 @@ fail so the backend saves the incoming request. High-level recipe:
 
 The follow-up work — turning the manual steps 2–4 into a subcommand of the
 recorder — is tracked as an M5 follow-on in
-`specs/Public/Multi-Version-Agent-Compatibility.milestones.org`.
+`milestones/Multi-Version-Agent-Compatibility.milestones.org`.
 
 ### OpenCode: the concrete, reproducible capture (M2)
 

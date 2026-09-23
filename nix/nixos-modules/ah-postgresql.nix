@@ -56,7 +56,7 @@
 #   4. Manual Full Backup:
 #      sudo -u postgres pgbackrest --stanza=agent-harbor --type=full backup
 #
-# See specs/Public/Multi-Tenant-Access-Point.status.org M9 for design details.
+# See specs/Multi-Tenant-Access-Point.status.org M9 for design details.
 
 {
   config,

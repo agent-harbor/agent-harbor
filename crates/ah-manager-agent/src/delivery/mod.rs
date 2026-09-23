@@ -10,7 +10,7 @@
 //! is the other half — it takes a decision the Manager *may act on* and
 //! delivers it into the session so the session actually progresses, stamping
 //! [`SessionDeliverer::Manager`] on the delivery so the Prevented-Halts metric
-//! (`specs/Public/Prevented-Halts-Metric.md`) can count the prevented halt.
+//! (`specs/Prevented-Halts-Metric.md`) can count the prevented halt.
 //!
 //! # The single delivery seam
 //!
@@ -228,7 +228,7 @@ impl ManagerDelivery {
 
         // Both decision points are *awaiting user action to continue*: a parked
         // question and a turn-end report each leave the session sitting until the
-        // user acts, which is a halt (`specs/Public/Prevented-Halts-Metric.md`).
+        // user acts, which is a halt (`specs/Prevented-Halts-Metric.md`).
         // Marking the session awaiting makes `Session::deliver` emit
         // `SessionResumed{deliverer=Manager}` on BOTH the dormant-resume path and
         // the live-push path (the M4 crux: a turn-end steer of a still-live

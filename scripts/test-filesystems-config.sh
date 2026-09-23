@@ -76,7 +76,7 @@ FSKIT_BUMP_DEVICE_FILE="$CACHE_DIR/fskit_bump_device.txt"
 #
 # The `livefsd` registry is keyed by the `mountedOn` PATH, so a phantom
 # registration left at a FIXED path blocks any future mount there (LiveFS 516;
-# see specs/Public/AgentHarborFS/FsKit-Resource-Management.md §3.2). The reusable
+# see specs/AgentHarborFS/FsKit-Resource-Management.md §3.2). The reusable
 # test/dev mounts historically lived at the fixed `fskit_mount` /
 # `fskit_bump_mount` paths and so were the usual victims.
 #

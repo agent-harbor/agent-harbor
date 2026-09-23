@@ -22,6 +22,20 @@ pub(crate) struct BootstrapTokenIdentity {
     pub jti: String,
 }
 
+/// The `exp` claim of an executor bootstrap token, without verifying it.
+///
+/// Fleet Connect M2's reconciler uses this to decide whether a capability it
+/// already staged is still worth waiting on, so it must not require a full
+/// identity decode: a token this host cannot make sense of is one it should
+/// replace, not one it should reason about. Returns `None` for anything that is
+/// not a JWT carrying an integer `exp`.
+pub(crate) fn bootstrap_token_expiry_unix(token: &str) -> Option<i64> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("exp").and_then(serde_json::Value::as_i64)
+}
+
 /// Decode the identity claims needed to validate a later enrollment response.
 ///
 /// Signature verification remains server-side. Requiring the expected issuer,

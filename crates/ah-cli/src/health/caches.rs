@@ -4,7 +4,7 @@
 //! `ah health --caches` — enumerate configured devcontainer cache mounts
 //! with on-disk sizes.
 //!
-//! Per `specs/Public/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md`
+//! Per `specs/Nix-Devcontainer/Devcontainer-Cache-Guidelines.md`
 //! the recommended observability hook is "expose cache directories and
 //! sizes via `ah health`".  This module is the implementation of that
 //! hook (SC25 C4b).

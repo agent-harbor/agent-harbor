@@ -264,7 +264,8 @@ async fn select_round_robin(
 ) -> Result<SelectedCredential> {
     let count = accounts.len();
 
-    // Get the next index and advance the state atomically
+    // Read, use and advance the rotation index under one hold of the
+    // rotation-state lock, so parallel launches never get the same index.
     let index = advance_and_save(config, agent, count)
         .await
         .context("Failed to advance rotation state")?;

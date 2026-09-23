@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 version: 1
-sourceSpec: specs/Public/REST-Service/API.md
+sourceSpec: specs/REST-Service/API.md
 implementedEndpointSource: crates/ah-rest-server/src/server.rs
 endpoints:
   - endpoint: GET /api/v1/healthz

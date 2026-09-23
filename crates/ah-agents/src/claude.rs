@@ -1419,7 +1419,7 @@ impl AgentExecutor for ClaudeAgent {
         // subscription aliases even when they came from the parent process or
         // were reintroduced through `env_vars` above. Placeholder and inherit
         // launches retain the operator's exact form. See
-        // `specs/Public/LLM-Request-Capture.md`.
+        // `specs/LLM-Request-Capture.md`.
         config.apply_credential_role_to_command(
             crate::llm_credentials::CLAUDE_API_KEY_ROLE,
             &mut cmd,

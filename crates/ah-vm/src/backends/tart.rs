@@ -168,7 +168,7 @@ pub struct TartOrchestrator {
     /// captured at `create_vm` time and attached to `tart run` in
     /// `run_tart_vm_in_background`. Populated from `VmCreateOptions.mounts`
     /// so SC4 `[[stage.share]]` works on Tart. See
-    /// `specs/Public/Project-VM-Recipes.md §"Interaction with backends"`.
+    /// `specs/Project-VM-Recipes.md §"Interaction with backends"`.
     user_mount_argv: Mutex<HashMap<String, Vec<String>>>,
 }
 
@@ -277,7 +277,7 @@ impl TartOrchestrator {
     /// Create a VM and stage a bootstrap virtio-fs share alongside it.
     ///
     /// This is BI1's Tart wiring (see
-    /// `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org §BI1`). It:
+    /// `milestones/Cloud-VM-Bootstrap-Wire.plan.org §BI1`). It:
     ///
     /// 1. Calls the standard `create_vm` flow (pull golden + clone).
     /// 2. Renders `payload` into a fresh per-VM tempdir using
@@ -429,7 +429,7 @@ impl TartOrchestrator {
         }
         // SC4 [[stage.share]] fragments captured during `create_vm` — one
         // `--dir tag:host:mode` flag per declared user mount. See
-        // `specs/Public/Project-VM-Recipes.md §"Interaction with backends"`.
+        // `specs/Project-VM-Recipes.md §"Interaction with backends"`.
         if let Ok(map) = self.user_mount_argv.lock() {
             if let Some(frags) = map.get(name) {
                 for frag in frags {
@@ -1071,7 +1071,7 @@ impl VmOrchestrator for TartOrchestrator {
     // -----------------------------------------------------------------------
     // SC4 Project VM Recipes extension hooks
     //
-    // Implements `specs/Public/Project-VM-Recipes.md §"Interaction with backends"`
+    // Implements `specs/Project-VM-Recipes.md §"Interaction with backends"`
     // for the Tart row of the backend table (Tart = FULL).
     // -----------------------------------------------------------------------
 
@@ -1262,14 +1262,23 @@ fn write_password_file(password: &str) -> Result<PathBuf, VmError> {
     let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let path =
         std::env::temp_dir().join(format!("ah-vm-tart-pwd-{}-{}", std::process::id(), now_ns));
-    let mut file = std::fs::File::create(&path).map_err(VmError::Io)?;
-    file.write_all(password.as_bytes()).map_err(VmError::Io)?;
-    drop(file);
+    // The temp dir is world-writable and sticky, and the name is derived from
+    // the pid and the clock, so it is guessable. Create the file with `0600`
+    // already applied and with `create_new` (`O_CREAT | O_EXCL`), which never
+    // follows a symlink: `File::create` would write the password through a
+    // pre-planted link, and the old trailing `set_permissions` both left a
+    // window at the process umask and discarded its own error.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options.open(&path).map_err(VmError::Io)?;
+    file.write_all(password.as_bytes()).map_err(VmError::Io)?;
+    file.sync_all().map_err(VmError::Io)?;
+    drop(file);
     Ok(path)
 }
 

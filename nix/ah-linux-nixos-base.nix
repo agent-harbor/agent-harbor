@@ -29,9 +29,9 @@
 #    (k3s control plane, nomad client, mock-cloud HTTP responder, etc.).
 #
 # References:
-#   - specs/Public/Cloud-VM-Base-Images.md §3 (base image contents).
-#   - specs/Public/Executor-Enrollment.md §2.3.1 (UID/group plan).
-#   - specs/Public/Cloud-VM-Bootstrap-Wire.md (BI carriers).
+#   - specs/Cloud-VM-Base-Images.md §3 (base image contents).
+#   - specs/Executor-Enrollment.md §2.3.1 (UID/group plan).
+#   - specs/Cloud-VM-Bootstrap-Wire.md (BI carriers).
 #   - nix/nixos-modules/ah-enrollment-daemon.nix (dormant package contract).
 #
 # Note on the UIDs: the spec gives `agent` as UID 2000 and does not pin
@@ -342,7 +342,7 @@ in
   systemd.services.ah-bootstrap-from-carrier = {
     description = "Agent Harbor first-boot bootstrap pickup";
     documentation = [
-      "https://github.com/blocksense-network/agent-harbor"
+      "https://github.com/agent-harbor/agent-harbor"
     ];
 
     wantedBy = [ "multi-user.target" ];

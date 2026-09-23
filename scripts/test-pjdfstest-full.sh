@@ -267,7 +267,7 @@ PY
 
 log "Summary written to $SUMMARY_FILE"
 
-BASELINE_PATH="${PJDFSTEST_BASELINE:-$REPO_ROOT/specs/Public/AgentHarborFS/pjdfstest.baseline.json}"
+BASELINE_PATH="${PJDFSTEST_BASELINE:-$REPO_ROOT/specs/AgentHarborFS/pjdfstest.baseline.json}"
 DIFF_FILE="$RUN_DIR/baseline_diff.json"
 BASELINE_MATCHED=0
 

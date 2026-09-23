@@ -1,0 +1,20 @@
+# Pinned checksums of every database migration file in this workspace (SHA-384, two spaces, path).
+#
+# For a migration file (`.sql` under a migration root) the checksum is of its NORMALIZED SQL —
+# comments stripped, whitespace collapsed, literals and quoted identifiers kept byte for byte —
+# exactly what the runner records in `ah_schema_migrations` and validates on every open. The
+# meat of a committed migration must therefore never change; its comments may. Schema changes
+# are appended as a NEW migration whose version exceeds every existing one.
+# Compute a line with: python3 scripts/hooks/check-migrations-append-only.py --checksum <file>
+# Adding a migration appends one line here (keep each directory's entries in version order) and
+# updates MIGRATION_CHECKSUM_MANIFEST_SHA384 in crates/ah-local-db/tests/migration_policy.rs.
+# The two schema snapshots at the end are the recorded proof that the genesis migration
+# reproduces the retired 2026-02-08..2026-09-19 migration chain; they are pinned by their raw
+# bytes and are never regenerated. See docs/Database-Migrations.md.
+a1763447f4fc5889210d41140dbce777d38e3766d318defdf7631edfd891ee52bcc3256371268e484f2fc048808c1c2d  crates/ah-local-db/migrations/20260921000001_genesis.down.sql
+056afc9fea99bcea2d0b9bb1d24ffb5bbe1ff6f2a05ad37a9d414ab997d47f613200d67ff94fdd151dbe5216d7d5de32  crates/ah-local-db/migrations/20260921000001_genesis.up.sql
+b370e759eb51eff76be695a1237c63fc7e063420bfdcf998981a782898c4e9114cd192184360b3a95379bfb66f5642f1  crates/ah-local-db/migrations/postgres/20260921000001_genesis.down.sql
+4d1901f7f8d62e1b99002dbfa26b065f06ec29d7594f3c00826f77a58bb6cb5270c69eb579603b4a5426a851585dbafa  crates/ah-local-db/migrations/postgres/20260921000001_genesis.up.sql
+322b0ff112d9d839ac267cc47e29988e3691693a5089c12021818fe1b068fd685ffc2cd585c7d2c200ba1c4728829ea6  crates/ah-notification-routing/migrations/0001_notifications.sql
+055bf4d0add7104bf97244f44947e006d2692c8c7e5969e5a45e6cbbefbe36e034867384900f70b7e9312813ff476760  crates/ah-local-db/tests/fixtures/schema/chain-sqlite.snapshot
+d7233771ba5d09f7ffcdadfa2a4833aefa24a73ecc86613cac846a0ec58978565558b80dfff8f880c6c834429150d167  crates/ah-local-db/tests/fixtures/schema/chain-postgres.snapshot

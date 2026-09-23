@@ -485,7 +485,7 @@ impl fmt::Display for SessionIdentityError {
                 "M13: refusing to spawn agent '{program}' with the service token \
                  ({} / {}). A service-hosted Agent Harbor must resolve the identity \
                  the session runs as before spawning it; see \
-                 specs/Public/Configuration.md 'agent-session-user'.",
+                 specs/Configuration.md 'agent-session-user'.",
                 account.display_name(),
                 account.sid().unwrap_or("?")
             ),
@@ -508,7 +508,7 @@ impl fmt::Display for SessionIdentityError {
                  reachable by whatever set the value. Name an ordinary, unprivileged account \
                  instead, and pin the key with `enforced = [\"agent-session-user\"]` at the \
                  system or user scope on any host that clones untrusted repositories; see \
-                 specs/Public/Configuration.md 'Agent session identity'.",
+                 specs/Configuration.md 'Agent session identity'.",
                 principal.explanation(),
                 source.tag(),
                 source.explanation()

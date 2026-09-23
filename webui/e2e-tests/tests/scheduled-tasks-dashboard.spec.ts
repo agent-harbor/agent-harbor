@@ -13,7 +13,7 @@
  * a real scheduled-tasks backend.
  *
  * Verification entries: the "WebUI dashboard 'Scheduled Tasks' page"
- * deferred-work item in specs/Public/Scheduled-Tasks.milestones.org §S.8.
+ * deferred-work item in milestones/Scheduled-Tasks.milestones.org §S.8.
  */
 
 import { expect, test, type Page } from '@playwright/test';

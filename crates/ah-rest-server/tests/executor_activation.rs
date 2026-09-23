@@ -4,7 +4,7 @@
 //! LR1 integration test for server-side on-demand executor activation.
 //!
 //! Covers the `server_activates_executor_on_session_dispatch` entry
-//! from `specs/Public/Legacy-Retirement-Integration.plan.org §LR1`.
+//! from `milestones/Legacy-Retirement-Integration.plan.org §LR1`.
 //!
 //! Scenario:
 //!
@@ -102,7 +102,7 @@ async fn spawn_server(
 ) -> (Harness, tempfile::TempDir) {
     // Use a per-test temp SQLite path: the shared-cache in-memory
     // database is process-global, which causes a UNIQUE constraint
-    // failure on `_sqlx_migrations.version` when two tests share the
+    // failure on `ah_schema_migrations.version` when two tests share the
     // same nextest test binary.
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_path = tmp.path().join("rest.sqlite");

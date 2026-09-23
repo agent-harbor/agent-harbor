@@ -28,7 +28,7 @@
 //! All secret-bearing types zeroize their material on drop (`zeroize`).
 //!
 //! ## Design references
-//! See `specs/Public/Platform-Login-and-Credential-Sync.md` ("Cryptographic
+//! See `specs/Platform-Login-and-Credential-Sync.md` ("Cryptographic
 //! Architecture") for the threat model and rationale, and the per-module docs
 //! for the relevant RFCs / libsodium / academic references.
 

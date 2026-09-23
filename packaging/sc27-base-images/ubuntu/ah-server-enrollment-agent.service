@@ -8,7 +8,7 @@
 
 [Unit]
 Description=Agent Harbor enrollment-daemon (server side, multiplexed)
-Documentation=https://github.com/blocksense-network/agent-harbor
+Documentation=https://github.com/agent-harbor/agent-harbor
 After=network.target
 Wants=network-online.target
 

@@ -90,7 +90,7 @@ pub fn strip_template_comments(content: &str) -> String {
 /// Iteration mode picker value carried by the modal.
 ///
 /// `Auto` is the default per
-/// `specs/Public/Iterative-Planning.md` ("Flags") and
+/// `specs/Iterative-Planning.md` ("Flags") and
 /// =Iterative-Planning-Decisions.md= D5. The =N= variant matches the
 /// CLI's =--iteration=N= surface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -211,7 +211,7 @@ pub struct PlanModalViewModel {
     pub iteration: PlanIterationPicker,
 
     /// Workspace-relative directory under which inferred output paths
-    /// live (default: `specs/Public`).
+    /// live (default: `milestones`).
     pub directory: PathBuf,
 
     /// Optional explicit override of the inferred output path. When
@@ -358,7 +358,7 @@ impl PlanModalViewModel {
 // Output-path inference
 // ---------------------------------------------------------------------
 //
-// Mirrors the rule documented in `specs/Public/Iterative-Planning.md`
+// Mirrors the rule documented in `specs/Iterative-Planning.md`
 // ("Output path") and implemented by `ah-cli::plan::infer_output_path`.
 // Kept here so the TUI surface doesn't depend on ah-cli (avoiding a
 // crate-graph cycle).
@@ -574,7 +574,7 @@ mod tests {
 
     /// The output preview updates as the goal text changes, mirroring
     /// the inference rule documented in
-    /// `specs/Public/Iterative-Planning.md`.
+    /// `specs/Iterative-Planning.md`.
     #[test]
     fn plan_modal_output_preview_updates_with_goal() {
         let mut vm = PlanModalViewModel::new();
@@ -591,13 +591,13 @@ mod tests {
             "preview should reflect inferred stem: {preview}"
         );
         assert!(
-            preview.starts_with("specs/Public/"),
+            preview.starts_with("milestones/"),
             "preview should live under default directory: {preview}"
         );
 
         // An explicit override beats inference.
-        vm.output_override = Some(PathBuf::from("specs/Public/Custom.milestones.org"));
-        assert_eq!(vm.output_preview(), "specs/Public/Custom.milestones.org");
+        vm.output_override = Some(PathBuf::from("milestones/Custom.milestones.org"));
+        assert_eq!(vm.output_preview(), "milestones/Custom.milestones.org");
     }
 
     /// Comment lines are stripped from the goal before submission.

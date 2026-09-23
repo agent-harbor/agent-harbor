@@ -53,8 +53,8 @@ impl std::str::FromStr for BundleFormat {
 /// Example:
 /// ```toml
 /// [bundles.commercial-model]
-/// include    = ["specs/Public/Billing*.md", "crates/ah-billing/**"]
-/// primer     = ["specs/Public/Glossary.md", "specs/Public/Architecture-Map.md"]
+/// include    = ["specs/Billing*.md", "crates/ah-billing/**"]
+/// primer     = ["specs/Glossary.md", "specs/Architecture-Map.md"]
 /// header     = "Commercial model — specs + implementation"
 /// format     = "markdown"
 /// max-tokens = 120000
@@ -129,14 +129,14 @@ mod tests {
     fn test_bundle_config_deserialization() {
         let toml = r#"
 include    = ["specs/**/*.md", "crates/foo/**"]
-primer     = ["specs/Public/Glossary.md"]
+primer     = ["specs/Glossary.md"]
 header     = "Foo subsystem"
 format     = "markdown"
 max-tokens = 80000
 "#;
         let config: BundleConfig = toml::from_str(toml).unwrap();
         assert_eq!(config.include, vec!["specs/**/*.md", "crates/foo/**"]);
-        assert_eq!(config.primer, vec!["specs/Public/Glossary.md"]);
+        assert_eq!(config.primer, vec!["specs/Glossary.md"]);
         assert_eq!(config.header.as_deref(), Some("Foo subsystem"));
         assert_eq!(config.format, Some(BundleFormat::Markdown));
         assert_eq!(config.max_tokens, Some(80000));
@@ -160,8 +160,8 @@ include = ["packages/webui/**"]
 header  = "WebUI"
 
 [bundles.specs]
-include = ["specs/Public/**"]
-primer  = ["specs/Public/Glossary.md"]
+include = ["specs/**"]
+primer  = ["specs/Glossary.md"]
 "#;
         #[derive(serde::Deserialize)]
         struct Outer {
@@ -171,9 +171,6 @@ primer  = ["specs/Public/Glossary.md"]
         assert_eq!(outer.bundles.len(), 2);
         assert!(outer.bundles.contains_key("webui"));
         assert!(outer.bundles.contains_key("specs"));
-        assert_eq!(
-            outer.bundles["specs"].primer,
-            vec!["specs/Public/Glossary.md"]
-        );
+        assert_eq!(outer.bundles["specs"].primer, vec!["specs/Glossary.md"]);
     }
 }

@@ -55,10 +55,9 @@ use super::serve::{
     bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
     resolve_active_threshold, resolve_webui_shim_path,
 };
-use super::upgrade::signal_readiness_if_requested;
-#[cfg(unix)]
 use super::upgrade::{
-    request_upgrade_drain, should_fail_upgrade_before_drain, validate_upgrade_before_drain,
+    request_upgrade_drain, should_fail_upgrade_before_drain, signal_readiness_if_requested,
+    validate_upgrade_before_drain,
 };
 use super::{
     DaemonPidFile, RestEndpoint, absolutize, is_pid_alive, read_pid_file_opt,
@@ -146,6 +145,31 @@ fn nonempty_env(name: &str) -> Option<String> {
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
 }
 
+/// Environment variable selecting the daemon's production sandbox VM backend.
+///
+/// Scoped to the sandbox/`vm-sessions/launch` path only, deliberately distinct
+/// from the `ah vm` CLI's `AH_VM_ORCHESTRATOR` so a developer's CLI convenience
+/// setting cannot silently flip a production daemon's backend.
+// Consumed by the sandbox VM launch path, which is `#[cfg(target_os =
+// "linux")]`, and by this module's tests. Gated to match, so a macOS or
+// Windows build does not carry it as dead code.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const SANDBOX_VM_ORCHESTRATOR_ENV: &str = "AH_SANDBOX_VM_ORCHESTRATOR";
+
+/// Whether the deployment has opted this host's sandbox VM path onto gosti.
+///
+/// `gosti` (case-insensitive) selects the gosti `vm-harness` binding; unset,
+/// `qemu`, and `auto` all keep the default `QemuKvmOrchestrator`. Any other
+/// value is treated as "not gosti" and leaves the default in place.
+// Consumed by the sandbox VM launch path, which is `#[cfg(target_os =
+// "linux")]`, and by this module's tests. Gated to match, so a macOS or
+// Windows build does not carry it as dead code.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn sandbox_vm_orchestrator_is_gosti() -> bool {
+    nonempty_env(SANDBOX_VM_ORCHESTRATOR_ENV)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("gosti"))
+}
+
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
@@ -174,7 +198,7 @@ fn remove_stale_socket_file(path: &std::path::Path) {
 /// Build the daemon's `OpenSessionSocketTunnel` resolver (Session-Sharing M12).
 /// Exposed so the wiring is exercised by the same code the daemon runs (see the
 /// `session_view_remote_via_daemon` integration test), not a test-only copy.
-pub fn build_session_socket_resolver() -> ah_daemon::rpc::server::SessionSocketResolver {
+pub fn build_session_socket_resolver() -> ah_server::rpc::server::SessionSocketResolver {
     Arc::new(|session_id: &str, execution_id: &str| {
         let session_id = session_id.to_string();
         let execution_id = execution_id.to_string();
@@ -473,16 +497,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let acp_sock_path = acp_sock_path.as_deref().map(absolutize);
     let task_manager_sock_path = task_manager_sock_path.as_deref().map(absolutize);
 
-    ah_daemon::paths::ensure_parent_dir(&pid_file_path)
+    ah_server::paths::ensure_parent_dir(&pid_file_path)
         .with_context(|| format!("creating parent dir for {}", pid_file_path.display()))?;
-    ah_daemon::paths::ensure_parent_dir(&control_sock_path)
+    ah_server::paths::ensure_parent_dir(&control_sock_path)
         .with_context(|| format!("creating parent dir for {}", control_sock_path.display()))?;
     if let Some(acp) = acp_sock_path.as_ref() {
-        ah_daemon::paths::ensure_parent_dir(acp)
+        ah_server::paths::ensure_parent_dir(acp)
             .with_context(|| format!("creating parent dir for {}", acp.display()))?;
     }
     if let Some(tm) = task_manager_sock_path.as_ref() {
-        ah_daemon::paths::ensure_parent_dir(tm)
+        ah_server::paths::ensure_parent_dir(tm)
             .with_context(|| format!("creating parent dir for {}", tm.display()))?;
     }
 
@@ -491,100 +515,91 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
         if is_pid_alive(existing.pid) {
             if upgrade_from.as_deref() == Some(pid_file_path.as_path()) {
-                #[cfg(not(unix))]
-                {
-                    bail!("daemon hot-upgrade is not yet supported on this platform");
+                validate_upgrade_before_drain()?;
+                if should_fail_upgrade_before_drain() {
+                    bail!("daemon hot-upgrade fault injection: failing before old daemon drain");
                 }
-                #[cfg(unix)]
-                {
-                    validate_upgrade_before_drain()?;
-                    if should_fail_upgrade_before_drain() {
-                        bail!(
-                            "daemon hot-upgrade fault injection: failing before old daemon drain"
-                        );
-                    }
 
-                    // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
-                    // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
-                    // a `running` cloud-session lease just because the daemon is
-                    // bouncing. BEFORE we drain the predecessor, publish this
-                    // successor's version in `server_nodes` AND extend the salvage
-                    // window (durably, in DB time) for the drain interval, so the
-                    // successor's reconciler startup pass salvages still-reachable
-                    // executors/leases (they re-heartbeat over fleet QUIC) instead
-                    // of reaping them. The extension survives the bounce precisely
-                    // because it is durable. Best-effort: a failure here never
-                    // blocks the upgrade — the reconciler still honours its
-                    // configured salvage window, only the extra extension is lost.
+                // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
+                // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
+                // a `running` cloud-session lease just because the daemon is
+                // bouncing. BEFORE we drain the predecessor, publish this
+                // successor's version in `server_nodes` AND extend the salvage
+                // window (durably, in DB time) for the drain interval, so the
+                // successor's reconciler startup pass salvages still-reachable
+                // executors/leases (they re-heartbeat over fleet QUIC) instead
+                // of reaping them. The extension survives the bounce precisely
+                // because it is durable. Best-effort: a failure here never
+                // blocks the upgrade — the reconciler still honours its
+                // configured salvage window, only the extra extension is lost.
+                {
+                    let drain_interval = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+                    let upgrade_db_path = ah_server::recorder::default_daemon_db_path()
+                        .to_string_lossy()
+                        .into_owned();
+                    match ah_local_db::Database::open(
+                        &format!("sqlite:{upgrade_db_path}"),
+                        &Default::default(),
+                    )
+                    .await
                     {
-                        let drain_interval = ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
-                        let upgrade_db_path = ah_daemon::recorder::default_daemon_db_path()
-                            .to_string_lossy()
-                            .into_owned();
-                        match ah_local_db::Database::open(
-                            &format!("sqlite:{upgrade_db_path}"),
-                            &Default::default(),
-                        )
-                        .await
-                        {
-                            Ok(db) => {
-                                let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                                    .unwrap_or_else(|_| "ah-local".to_string());
-                                let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-                                    format!(
-                                        "{}-{}",
-                                        gethostname::gethostname().to_string_lossy(),
-                                        std::process::id()
-                                    )
-                                });
-                                let reattach_window = executor_presence
+                        Ok(db) => {
+                            let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
+                                .unwrap_or_else(|_| "ah-local".to_string());
+                            let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
+                                format!(
+                                    "{}-{}",
+                                    gethostname::gethostname().to_string_lossy(),
+                                    std::process::id()
+                                )
+                            });
+                            let reattach_window = executor_presence
                                 .as_ref()
                                 .map(|p| p.cfg().reattach_window)
                                 .unwrap_or(
                                     ah_rest_server::executor_presence::PresenceConfig::production()
                                         .reattach_window,
                                 );
-                                crate::agent::reconciler::publish_upgrade_salvage_extension(
-                                    db.pool(),
-                                    &deployment_id,
-                                    &node_id,
-                                    env!("CARGO_PKG_VERSION"),
-                                    reattach_window,
-                                    drain_interval,
-                                )
-                                .await;
-                            }
-                            Err(err) => {
-                                warn!(
-                                    error = %err,
-                                    "M6: could not open the lease DB to extend the salvage window for hot upgrade; proceeding with the configured window"
-                                );
-                            }
+                            crate::agent::reconciler::publish_upgrade_salvage_extension(
+                                db.pool(),
+                                &deployment_id,
+                                &node_id,
+                                env!("CARGO_PKG_VERSION"),
+                                reattach_window,
+                                drain_interval,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "M6: could not open the lease DB to extend the salvage window for hot upgrade; proceeding with the configured window"
+                            );
                         }
                     }
+                }
 
-                    // Generous drain budget: the outgoing daemon must finish
-                    // in-flight requests + flush recordings before exiting, which
-                    // under heavy load takes well over 10s while still making
-                    // progress. A tight budget aborts a hot upgrade that would
-                    // otherwise succeed.
-                    request_upgrade_drain(
-                        existing.pid,
-                        &pid_file_path,
-                        ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
-                    )
-                    .await?;
-                    if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
-                        let delay_ms = raw
-                            .parse::<u64>()
-                            .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
-                        if delay_ms > 0 {
-                            info!(
-                                delay_ms,
-                                "delaying daemon rebind for deterministic hot-upgrade tests"
-                            );
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
+                // Generous drain budget: the outgoing daemon must finish
+                // in-flight requests + flush recordings before exiting, which
+                // under heavy load takes well over 10s while still making
+                // progress. A tight budget aborts a hot upgrade that would
+                // otherwise succeed.
+                request_upgrade_drain(
+                    existing.pid,
+                    &pid_file_path,
+                    ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                )
+                .await?;
+                if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
+                    let delay_ms = raw
+                        .parse::<u64>()
+                        .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
+                    if delay_ms > 0 {
+                        info!(
+                            delay_ms,
+                            "delaying daemon rebind for deterministic hot-upgrade tests"
+                        );
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                 }
             } else {
@@ -660,7 +675,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                  AH_FS_RECONCILE_ENABLED"
             );
         } else {
-            let fs_db_path = ah_daemon::recorder::default_daemon_db_path();
+            let fs_db_path = ah_server::recorder::default_daemon_db_path();
             if let Some(parent) = fs_db_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -743,7 +758,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // default is `:memory:`, which is fine for tests but wrong for a
         // long-running daemon — channel registrations and chat history
         // would vanish on every restart.
-        let daemon_db_path = ah_daemon::recorder::default_daemon_db_path();
+        let daemon_db_path = ah_server::recorder::default_daemon_db_path();
         if let Some(parent) = daemon_db_path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
                 warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
@@ -844,7 +859,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
                 .clone()
-                .or_else(|| Some(ah_daemon::recorder::default_recordings_dir())),
+                .or_else(|| Some(ah_server::recorder::default_recordings_dir())),
             database_path,
             token_encryption_key_path,
             public_base_url,
@@ -869,6 +884,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         state.server_port = Some(bound.port());
         recording_index_pool = Some(state.db.pool().clone());
         state.tray_metrics = Some(tray_metrics.clone());
+
+        // Fleet-Connect M6: the onboarding endpoints answer from the shared
+        // backend, and this is the only place that can supply one —
+        // `ah-rest-server` cannot reach the autostart engine, the enrollment
+        // registry or the fleet reconciler. Without this the endpoints exist
+        // and refuse every call, which is exactly how they shipped until this
+        // line was written.
+        state.onboarding = Some(std::sync::Arc::new(
+            crate::onboard::backend::CliOnboardingBackend::reloading(),
+        ));
 
         // SC2: when the caller provided a shared SVID issuer (e.g.
         // `ah server start` building the fleet QUIC service against
@@ -1030,23 +1055,54 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             {
                 #[cfg(target_os = "linux")]
                 {
-                    match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
-                        Ok(orch) => {
-                            let l =
+                    // GOSTI opt-in: a deployment can point the production
+                    // sandbox VM path at the gosti `vm-harness` binding by
+                    // setting `AH_SANDBOX_VM_ORCHESTRATOR=gosti` on the daemon
+                    // host. This is per-deployment and additive: unset (or
+                    // `qemu`/`auto`) keeps the historical QemuKvmOrchestrator,
+                    // so hosts without libvirt/cloud-init are unaffected.
+                    //
+                    // PRECONDITION (deployment's responsibility, not enforced
+                    // here): a gosti-selected host must run a cloud-init-capable
+                    // gosti backend (libvirt/NoCloud) and have the `vm-harness`
+                    // binary (`AH_VM_HARNESS_BIN`/`AH_VM_HARNESS_BACKEND`).
+                    // Otherwise gosti's `create_vm` returns `NotAvailable`
+                    // LOUDLY at launch — deliberately never a silent boot — so
+                    // we do NOT fall back to the unconfigured launcher for the
+                    // gosti selection.
+                    if sandbox_vm_orchestrator_is_gosti() {
+                        let orch = ah_vm::backends::gosti::GostiOrchestrator::new();
+                        tracing::info!(
+                            orchestrator = "gosti",
+                            "LR3: sandbox VM backend selected via \
+                             AH_SANDBOX_VM_ORCHESTRATOR=gosti; wrapping the gosti \
+                             vm-harness binding in the cloud-init VM launcher"
+                        );
+                        let l = crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                            std::sync::Arc::new(orch),
+                        );
+                        l as std::sync::Arc<
+                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                        >
+                    } else {
+                        match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+                            Ok(orch) => {
+                                let l =
                                 crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
                                     std::sync::Arc::new(orch),
                                 );
-                            l as std::sync::Arc<
-                                dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-                            >
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                error = %err,
-                                "LR3: QemuKvmOrchestrator unavailable; falling back to \
-                                 UnconfiguredVmSessionLauncher for local VM requests"
-                            );
-                            state.vm_session_launcher.clone()
+                                l as std::sync::Arc<
+                                    dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                                >
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "LR3: QemuKvmOrchestrator unavailable; falling back to \
+                                     UnconfiguredVmSessionLauncher for local VM requests"
+                                );
+                                state.vm_session_launcher.clone()
+                            }
                         }
                     }
                 }
@@ -1789,7 +1845,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         bind_paths.push(p.clone());
     }
     let mut pre_bound =
-        ah_daemon::lifecycle::bind_paths(bind_paths).context("binding daemon IPC listeners")?;
+        ah_server::lifecycle::bind_paths(bind_paths).context("binding daemon IPC listeners")?;
 
     // Phase 2b: pair each pre-bound listener with its accept handler in
     // the same input order used for `bind_paths` above. The
@@ -1797,19 +1853,123 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // control-socket handler closure here.
     let pre_listeners = pre_bound.take_listeners();
     let mut pre_iter = pre_listeners.into_iter();
-    let mut handlers: Vec<ah_daemon::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
+    let mut handlers: Vec<ah_server::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
     let remote_workspace_proxy = match remote_server.as_deref() {
         Some(url) if url.starts_with("http://") || url.starts_with("https://") => Some(
-            ah_daemon::rpc::server::RemoteWorkspaceProxy::from_url(url).map_err(|err| {
+            ah_server::rpc::server::RemoteWorkspaceProxy::from_url(url).map_err(|err| {
                 anyhow::anyhow!("daemon failed to construct remote workspace proxy: {err}")
             })?,
         ),
         _ => None,
     };
 
+    // Fleet Connect M4: the login registration is self-healing on daemon start
+    // as well as on `ah server autostart enable` (Auto-Daemonization.md
+    // §_Resident modes_). The case this covers is an upgrade or a new Nix
+    // generation: the daemon that is running now was started by a registration
+    // naming a path that no longer exists, and nothing would fix it before the
+    // next login — at which point the machine would silently stop starting at
+    // startup.
+    match crate::config::load_config(None, None, None)
+        .context("load configuration for the autostart self-heal")
+    {
+        Ok(cfg) => heal_stale_autostart_registration(&cfg),
+        Err(err) => warn!(
+            error = %format!("{err:#}"),
+            "could not load configuration; skipping the autostart self-heal"
+        ),
+    }
+
+    let fleet_context = match crate::config::load_config(None, None, None)
+        .context("load configuration for fleet reconciliation")
+        .and_then(|cfg| crate::fleet::FleetContext::for_host(&cfg))
+    {
+        Ok(ctx) => Some(ctx),
+        Err(err) => {
+            // Step 3: a reconciliation problem never stops the daemon from
+            // serving local work.
+            warn!(
+                error = %format!("{err:#}"),
+                "could not resolve fleet-reconciliation inputs; automatic fleet enrollment disabled for this daemon"
+            );
+            None
+        }
+    };
+
+    // Fleet Connect M2: the per-user daemon owns this machine's membership in
+    // the user's fleet (Auto-Daemonization.md §_Automatic fleet enrollment_).
+    // It holds one connection loop per `source = "auto"` enrollment row, in the
+    // same process — "automatic enrollment adds rows to that pool; it does not
+    // add a process, a unit, or a second transport". Operator rows stay with
+    // `ah server enrollment-agent`, the §2.3 per-host multiplexer an operator
+    // installs; this pool is only ever handed daemon-owned rows.
+    //
+    // Fleet Connect M3: because the rows are daemon-owned, this is also the one
+    // pool that may re-mint them. §2.4.1's "long absence" — the laptop slept
+    // long enough to be reaped, so §6.7.1 revoked its SVID — is recovered here
+    // and nowhere else: `SelfEnrollRecovery` holds the same `FleetContext` the
+    // reconciler uses, so "which session backs this row" has one answer. A
+    // daemon whose fleet inputs could not be resolved gets no recovery, exactly
+    // as it gets no reconciliation.
+    let mut fleet_pool_config = crate::server::enrollment_pool::PoolConfig::new(Arc::new(
+        crate::server::enrollment_pool::production_connector::ProductionConnector::new(),
+    ));
+    if let Some(ctx) = fleet_context.clone() {
+        fleet_pool_config = fleet_pool_config
+            .with_revocation_recovery(Arc::new(crate::fleet::SelfEnrollRecovery::new(ctx)));
+    }
+    let fleet_pool: Arc<crate::server::enrollment_pool::EnrollmentPool> = Arc::new(
+        crate::server::enrollment_pool::EnrollmentPool::new(fleet_pool_config),
+    );
+    // The pool's own idle-shutdown ticker belongs to the enrollment daemon's
+    // lifecycle, not this one: the unified daemon has its own idle timeout and
+    // a second one racing it would tear the fleet down while the daemon still
+    // serves local work.
+    fleet_pool
+        .set_idle_policy(crate::server::enrollment_pool::IdlePolicy::disabled())
+        .await;
+
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
     let remote_workspace_for_loop = remote_workspace_proxy.clone();
+    // The `ReconcileFleet` RPC `ah login` / `ah logout` poke so a membership
+    // change takes effect immediately rather than at the next daemon start.
+    let fleet_reconciler: Option<ah_server::rpc::server::FleetReconciler> =
+        fleet_context.clone().map(|ctx| {
+            let pool = fleet_pool.clone();
+            let reconciler: ah_server::rpc::server::FleetReconciler = Arc::new(move || {
+                let mut ctx = ctx.clone();
+                let pool = pool.clone();
+                Box::pin(async move {
+                    // Fleet Connect M4: re-read `daemon.accept-remote-tasks`
+                    // on every pass. `ah server remote-tasks disable` writes
+                    // the key and *then* pokes this RPC, so a context frozen
+                    // at daemon start would reconcile against the value the
+                    // user just changed and leave the machine contributing
+                    // capacity it was told to stop contributing. Only this one
+                    // field is refreshed: the state directory and the session
+                    // path are process-scoped and changing them under a live
+                    // connection pool would be a different daemon.
+                    match crate::config::load_config(None, None, None) {
+                        Ok(cfg) => {
+                            ctx.accept_remote_tasks =
+                                crate::fleet::accept_remote_tasks_from_config(&cfg);
+                        }
+                        Err(err) => warn!(
+                            error = %format!("{err:#}"),
+                            "could not re-read daemon.accept-remote-tasks; reconciling with \
+                             the value this daemon started with"
+                        ),
+                    }
+                    // The RPC reports what happened, including per-row
+                    // failures, but a per-row failure is not an RPC failure:
+                    // §2.4.2 keeps it off the user's command.
+                    let summary = crate::fleet::reconcile_never_failing(&ctx, Some(&pool)).await;
+                    Ok(summary.to_json())
+                })
+            });
+            reconciler
+        });
     // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
     // control socket so `ah session view --remote-via-daemon` can tunnel to a
     // local recorder's session socket. The resolver maps
@@ -1818,19 +1978,21 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
     // stub in `control_plane_wire`; this resolver only serves local sessions.
     let session_socket_resolver = build_session_socket_resolver();
-    handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+    handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
         control_pre,
         move |stream| {
             let tm = task_manager_for_loop.clone();
             let remote_workspace = remote_workspace_for_loop.clone();
             let resolver = session_socket_resolver.clone();
+            let fleet = fleet_reconciler.clone();
             async move {
                 if let Err(err) =
-                    ah_daemon::rpc::server::serve_control_socket_with_remote_and_tunnel(
+                    ah_server::rpc::server::serve_control_socket_with_remote_tunnel_and_fleet(
                         tm,
                         stream,
                         remote_workspace,
                         Some(resolver),
+                        fleet,
                     )
                     .await
                 {
@@ -1844,7 +2006,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         let acp_pre = pre_iter.next().expect("acp pre-bound listener must be present");
         let upstream = remote_server.as_deref().map(crate::acp::parse_upstream);
         let idle_secs = idle_timeout_secs;
-        handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+        handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
             acp_pre,
             move |stream| {
                 let upstream = upstream.clone();
@@ -1859,12 +2021,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         ));
     }
 
-    let mut shutdown_uploader: Option<ah_daemon::uploader::AhrUploader> = None;
+    let mut shutdown_uploader: Option<ah_server::uploader::AhrUploader> = None;
     if task_manager_sock_path.is_some() {
         let tm_pre = pre_iter.next().expect("task-manager pre-bound listener must be present");
         let recordings_dir = recordings_dir
             .clone()
-            .unwrap_or_else(ah_daemon::recorder::default_recordings_dir);
+            .unwrap_or_else(ah_server::recorder::default_recordings_dir);
         if let Err(err) = std::fs::create_dir_all(&recordings_dir) {
             warn!(
                 path = %recordings_dir.display(),
@@ -1887,7 +2049,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 None
             }
             Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                match ah_daemon::uploader::AhrUploader::new(url, recordings_dir.clone()) {
+                match ah_server::uploader::AhrUploader::new(url, recordings_dir.clone()) {
                     Ok(u) => {
                         info!(remote = %url, "daemon AHR upstream uploader configured");
                         Some(u)
@@ -1902,7 +2064,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         };
         shutdown_uploader = uploader.clone();
         let aggregator =
-            ah_daemon::recorder::RecordingAggregator::with_uploader_and_recordings_index(
+            ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
                 recordings_dir,
                 Some(tray_metrics.clone()),
                 uploader,
@@ -1915,7 +2077,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             path = %tm_pre.socket_path.display(),
             "daemon recording aggregator listening"
         );
-        handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+        handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
             tm_pre,
             move |stream| {
                 let agg = aggregator.clone();
@@ -1949,11 +2111,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // socket files when the accept loop ends, regardless of how it
     // ended).
     let daemon_handle = if rest_endpoint.is_some() {
-        tokio::spawn(ah_daemon::lifecycle::run_bound_with_handlers_without_idle(
+        tokio::spawn(ah_server::lifecycle::run_bound_with_handlers_without_idle(
             handlers, pre_bound,
         ))
     } else {
-        tokio::spawn(ah_daemon::lifecycle::run_bound_with_handlers(
+        tokio::spawn(ah_server::lifecycle::run_bound_with_handlers(
             handlers,
             pre_bound,
             idle_timeout,
@@ -1994,8 +2156,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // older Windows clients) still see the data; the file is
     // refreshed atomically every time the new PID file is written and
     // removed on graceful shutdown.
-    let legacy_pid_path = ah_daemon::paths::legacy_default_pid_file_path();
-    let legacy_shim_written = if pid_file_path == ah_daemon::paths::default_pid_file_path()
+    let legacy_pid_path = ah_server::paths::legacy_default_pid_file_path();
+    let legacy_shim_written = if pid_file_path == ah_server::paths::default_pid_file_path()
         && legacy_pid_path != pid_file_path
     {
         match write_pid_file_atomic(&legacy_pid_path, &contents) {
@@ -2041,7 +2203,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // (no shim should exist if no REST endpoint is being advertised).
     let webui_shim_path = if let Some(rest) = rest_endpoint.as_ref() {
         let path = resolve_configured_webui_shim_path(webui_pid_file.as_deref(), &pid_file_path);
-        ah_daemon::paths::ensure_parent_dir(&path)
+        ah_server::paths::ensure_parent_dir(&path)
             .with_context(|| format!("creating parent dir for webui shim {}", path.display()))?;
         write_webui_pid_shim(
             &path,
@@ -2089,6 +2251,25 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     };
 
+    // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
+    // step 1: with the REST, control and task-manager listeners bound, run the
+    // fleet-reconciliation pass **on a background task**. Two properties are
+    // deliberate and load-bearing:
+    //
+    // * It is spawned, not awaited. The `ah` command that spawned this daemon
+    //   is waiting on the PID file, which was written above; a mint against an
+    //   unreachable server must not delay it, and step 3 forbids a
+    //   reconciliation failure from failing that command at all.
+    // * It runs through `reconcile_never_failing`, so an error is logged and
+    //   recorded on the row rather than propagated. A machine with no network
+    //   is a fully functional Agent Harbor install.
+    let fleet_startup_pass = fleet_context.clone().map(|ctx| {
+        let pool = fleet_pool.clone();
+        tokio::spawn(async move {
+            crate::fleet::reconcile_never_failing(&ctx, Some(&pool)).await;
+        })
+    });
+
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
     // accept loop pumping, REST serving), so this is the precise "serving" point.
@@ -2123,6 +2304,33 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             Ok(())
         }
     };
+
+    // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
+    // step 4: announce `Goodbye` on every auto enrollment so the server marks
+    // this executor offline promptly instead of waiting out the heartbeat
+    // timeout, then tear the connection loops down.
+    //
+    // The startup pass is aborted first: a daemon that is shutting down must
+    // not be in the middle of minting a new enrollment it is about to say
+    // goodbye to.
+    if let Some(handle) = fleet_startup_pass {
+        handle.abort();
+        let _ = handle.await;
+    }
+    {
+        let announced = crate::server::enrollment_pool::broadcast_goodbye(
+            fleet_pool.handles(),
+            "daemon shutting down",
+        )
+        .await;
+        if announced > 0 {
+            info!(
+                announced,
+                "announced Goodbye on this host's automatic fleet enrollments"
+            );
+        }
+        fleet_pool.shutdown().await;
+    }
 
     // M14: stop the background credential-sync driver cleanly so its in-flight
     // pass finishes (or is cancelled at the next tick boundary) before the
@@ -2299,6 +2507,166 @@ fn resolve_operations_worker_orchestrators_blocking()
     orchestrators
 }
 
+/// Rewrite a stale login registration in place, once, at daemon start.
+///
+/// Only when the user actually asked for autostart (`daemon.autostart`), **and**
+/// a registration already exists and is stale, **and** that registration names
+/// this daemon's own profile. Four deliberate non-actions:
+///
+/// * It never *creates* a registration. `daemon.autostart = true` with no
+///   registration means the user's intent was recorded and the activation
+///   failed, or was removed on purpose; writing a login item on the strength of
+///   a config key alone would be the product deciding for the user.
+/// * It never removes one.
+/// * It never touches a registration that belongs to a *different* daemon. See
+///   [`autostart_self_heal_targets_this_daemon`] — this is the one non-action
+///   that is not merely conservative but load-bearing, because the paths this
+///   function writes to are the **real OS user's** by design.
+/// * It never fails the daemon. A daemon that refused to serve local work
+///   because it could not touch a login item would be trading the floor for a
+///   convenience.
+fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
+    if !autostart_self_heal_intended(&config.resolved_json) {
+        return;
+    }
+
+    let spec = match crate::daemon::modes::daemon_autostart_spec() {
+        Ok(spec) => spec,
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                "could not resolve the daemon's login registration; skipping the autostart self-heal"
+            );
+            return;
+        }
+    };
+    let engine = match ah_core::resident::AutostartEngine::for_current_host(
+        ah_core::resident::DAEMON_APP,
+    ) {
+        Ok(engine) => engine,
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                "could not resolve the login-registration paths; skipping the autostart self-heal"
+            );
+            return;
+        }
+    };
+
+    let status = engine.status(&spec);
+    if !autostart_self_heal_applies(&status) {
+        return;
+    }
+    // The registration exists and is stale — but "stale" only means it differs
+    // from what *this* process would write, and this process may not be the
+    // daemon it starts. `AutostartEngine::for_current_host` resolved the real OS
+    // user's login items on purpose; the spec above captured this process's
+    // environment, which an AH-managed `AH_HOME` or an agent sandbox's `$HOME`
+    // may have scoped elsewhere. Writing here on a profile mismatch would
+    // silently repoint the human's login item at a sandbox profile.
+    //
+    // A `None` here means the artifact went away between the status probe and
+    // now. It is treated as "carries no profile", which fails the check for any
+    // daemon that has one — the safe direction for a race.
+    let registered_environment = engine.registration_environment().unwrap_or_default();
+    if !autostart_self_heal_targets_this_daemon(&registered_environment, &spec.environment) {
+        warn!(
+            registration = ?status.registration,
+            "the login registration on this machine names a different profile than the \
+             daemon that is running; leaving it alone. `ah server autostart enable` from \
+             the profile that owns it is what rewrites it"
+        );
+        return;
+    }
+    match engine.enable(&spec) {
+        Ok(outcome) => info!(
+            action = outcome.action.as_str(),
+            registration = ?outcome.status.registration,
+            "rewrote a stale login registration so this machine keeps starting at startup"
+        ),
+        Err(err) => warn!(
+            error = %format!("{err}"),
+            "could not rewrite the stale login registration; \
+             `ah server autostart enable` will"
+        ),
+    }
+}
+
+/// Whether the user asked for the daemon to start at startup.
+///
+/// Default **false**: a machine that never ran onboarding has not asked for
+/// this (Configuration.md §`daemon.autostart`), and a self-heal that ran on an
+/// absent key would be acting on an intent nobody expressed. A non-boolean
+/// value is a configuration mistake, and the safe reading of a mistake here is
+/// "not asked for".
+///
+/// Split out from [`heal_stale_autostart_registration`] so the gate is testable
+/// without a daemon: the function it guards resolves the *real* user's login
+/// items, which no test may touch.
+fn autostart_self_heal_intended(resolved_json: &serde_json::Value) -> bool {
+    const AUTOSTART_POINTER: &str = "/daemon/autostart";
+    resolved_json
+        .pointer(AUTOSTART_POINTER)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether the observed registration is one the daemon-start self-heal may
+/// rewrite.
+///
+/// This is where two of the three deliberate non-actions live, and it is
+/// separated from the I/O for exactly that reason — they are rules, and a rule
+/// that is only expressed inline in a function no test can call is a rule
+/// nothing holds you to.
+///
+/// * **Never creates.** `registration: None` means there is no login item. A
+///   config key alone is not consent to write one.
+/// * **Never rewrites a healthy one.** `stale: false` is the idempotent case.
+/// * (The third — never fails the daemon — is structural: the caller logs and
+///   returns on every error path.)
+fn autostart_self_heal_applies(status: &ah_core::resident::AutostartStatus) -> bool {
+    status.registration.is_some() && status.stale
+}
+
+/// Whether the registration on disk is the one **this** daemon was registered
+/// as — the rule that keeps a scoped daemon away from the human's login item.
+///
+/// The hazard is structural rather than hypothetical.
+/// [`ah_core::resident::AutostartPaths::from_env`] resolves the *real* OS user's
+/// home out of the passwd database, deliberately looking past `$HOME` so that an
+/// agent sandbox cannot file a login item where the desktop session will never
+/// read it. `daemon_autostart_spec()` does the opposite: it captures *this
+/// process's* identity environment. A daemon running under an AH-managed
+/// `AH_HOME` therefore reads the human's registration, finds that it names a
+/// different `AH_HOME`, and — with no gate — concludes it is stale and rewrites
+/// it to start a daemon against the sandbox profile. `ah server autostart
+/// enable` is safe from this by construction: a person running it from a scoped
+/// shell is asking for the scoped registration. An unattended self-heal is not
+/// asking anybody.
+///
+/// **The rule: the self-heal is a no-op unless the registration names this
+/// daemon's profile.** "Profile" is [`ah_core::resident::DAEMON_PROFILE_ENV`] —
+/// every identity variable that names a *location* (the home, the XDG roots, the
+/// PID file, the control socket, the database, the REST endpoint). What a
+/// self-heal is allowed to change is [`ah_core::resident::AUTOSTART_HEALABLE_ENV`]
+/// (`AH_BIN`) and the program path, which is exactly the drift the feature
+/// exists for: a new Nix generation moves the binary and its `AH_BIN` while the
+/// profile stays put.
+///
+/// The comparison is normalized in both directions, so "unset" equals "unset"
+/// and a registration that lists the same variables in a different order still
+/// matches. A backend whose artifact cannot carry an environment at all (the
+/// `HKCU\…\Run` key) therefore heals only for a daemon that is itself running
+/// with no profile scoping — the only daemon such a registration can be said to
+/// name.
+fn autostart_self_heal_targets_this_daemon(
+    registered_environment: &[(String, String)],
+    running_environment: &[(String, String)],
+) -> bool {
+    ah_core::resident::daemon_profile_environment(registered_environment)
+        == ah_core::resident::daemon_profile_environment(running_environment)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2316,6 +2684,144 @@ mod tests {
         std::fs::write(&path, format!("test={test_name}\n"))
             .expect("write daemon runtime test log");
         path
+    }
+
+    /// RAII guard that sets/removes `AH_SANDBOX_VM_ORCHESTRATOR` for one test
+    /// and restores the prior value on drop, so the process-global env does not
+    /// leak between cases.
+    struct SandboxOrchestratorEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl SandboxOrchestratorEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var_os(SANDBOX_VM_ORCHESTRATOR_ENV);
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(SANDBOX_VM_ORCHESTRATOR_ENV, v),
+                    None => std::env::remove_var(SANDBOX_VM_ORCHESTRATOR_ENV),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for SandboxOrchestratorEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var(SANDBOX_VM_ORCHESTRATOR_ENV, v),
+                    None => std::env::remove_var(SANDBOX_VM_ORCHESTRATOR_ENV),
+                }
+            }
+        }
+    }
+
+    /// The sandbox VM backend selection signal is opt-in and defaults to QEMU.
+    ///
+    /// `AH_SANDBOX_VM_ORCHESTRATOR=gosti` (case-insensitive) is the ONLY value
+    /// that flips the production sandbox launcher onto the gosti `vm-harness`
+    /// binding; unset, `qemu`, and `auto` all preserve the historical
+    /// `QemuKvmOrchestrator`, so hosts without libvirt/cloud-init are
+    /// unaffected. An unrelated value is treated as "not gosti".
+    #[test]
+    #[serial_test::serial(sandbox_vm_orchestrator_env)]
+    fn sandbox_vm_orchestrator_selects_gosti_only_on_explicit_opt_in() {
+        for (value, expected) in [
+            (Some("gosti"), true),
+            (Some("GOSTI"), true),
+            (Some("  gosti  "), true),
+            (None, false),
+            (Some(""), false),
+            (Some("qemu"), false),
+            (Some("auto"), false),
+            (Some("tart"), false),
+        ] {
+            let _guard = SandboxOrchestratorEnvGuard::set(value);
+            assert_eq!(
+                sandbox_vm_orchestrator_is_gosti(),
+                expected,
+                "AH_SANDBOX_VM_ORCHESTRATOR={value:?} must resolve gosti-selection to {expected}"
+            );
+        }
+    }
+
+    /// The daemon-start self-heal acts on exactly one situation, and its three
+    /// deliberate non-actions are rules rather than accidents.
+    ///
+    /// Auto-Daemonization.md §_Resident modes_ puts the self-healing rewrite on
+    /// "the next `enable` **or daemon start**", which is why the daemon has this
+    /// path at all. The gate is what keeps it from becoming something else: a
+    /// daemon that wrote a login item because a config key said so would be
+    /// activating a resident mode on the user's behalf, which is precisely what
+    /// Packaging.md §_Installed Services vs. Activated Modes_ forbids of an
+    /// installer and what the onboarding checkbox exists to obtain.
+    #[test]
+    fn autostart_self_heal_acts_only_on_an_existing_stale_registration() {
+        let log =
+            create_test_log("autostart_self_heal_acts_only_on_an_existing_stale_registration");
+        let hint = format!("log={}", log.display());
+
+        // ---- The intent gate -------------------------------------------
+        for (document, expected, why) in [
+            (serde_json::json!({}), false, "an absent key is not consent"),
+            (
+                serde_json::json!({ "daemon": {} }),
+                false,
+                "a daemon table without the key is not consent",
+            ),
+            (
+                serde_json::json!({ "daemon": { "autostart": false } }),
+                false,
+                "off means off",
+            ),
+            (
+                serde_json::json!({ "daemon": { "autostart": "true" } }),
+                false,
+                "a stringly-typed value is a configuration mistake, not a yes",
+            ),
+            (
+                serde_json::json!({ "daemon": { "autostart": true } }),
+                true,
+                "the recorded intent is what turns the self-heal on",
+            ),
+        ] {
+            assert_eq!(
+                autostart_self_heal_intended(&document),
+                expected,
+                "{why}; document={document}; {hint}"
+            );
+        }
+
+        // ---- The registration gate -------------------------------------
+        let status = |registration: Option<&str>, stale: bool| ah_core::resident::AutostartStatus {
+            platform: ah_core::resident::AutostartPlatform::Linux,
+            state: ah_core::resident::AutostartState::Enabled,
+            registration: registration.map(str::to_owned),
+            program: Some(PathBuf::from("/opt/agent-harbor/bin/ah")),
+            stale,
+            start_scope: None,
+            linger: None,
+            notes: Vec::new(),
+            reason: None,
+        };
+        assert!(
+            !autostart_self_heal_applies(&status(None, false)),
+            "never creates: no registration and nothing stale; {hint}"
+        );
+        assert!(
+            !autostart_self_heal_applies(&status(None, true)),
+            "never creates: a config key alone is not consent to write a login item, \
+             even when the daemon would otherwise consider itself stale; {hint}"
+        );
+        assert!(
+            !autostart_self_heal_applies(&status(Some("/x/agent-harbor-daemon.service"), false)),
+            "never rewrites a healthy registration: enabling twice is a no-op; {hint}"
+        );
+        assert!(
+            autostart_self_heal_applies(&status(Some("/x/agent-harbor-daemon.service"), true)),
+            "the one case it does act on: an existing registration that went stale; {hint}"
+        );
     }
 
     #[test]

@@ -16,17 +16,33 @@ pub mod linux_pointer;
 pub mod linux_substrate;
 pub mod login_session_cmd;
 pub mod login_surface_registry;
+// Deliberately not gated to macOS: the normalization and kind-classification
+// halves are pure and are asserted on every platform's CI, which is what keeps
+// the three taps' one schema honest. Only the AX observer itself is gated.
+pub mod macos_announcements;
 #[cfg(target_os = "macos")]
 pub mod macos_appium;
+// Deliberately not gated to macOS, for the same reason as
+// `macos_announcements`: the container and argv halves are pure, and running
+// their anti-vacuity controls (a zero-byte screenshot, a recording with no
+// `moov`) on every platform's CI is what keeps "the artifact is valid" from
+// decaying into "the artifact exists". Only the capture itself is gated.
+pub mod macos_capture;
+#[cfg(target_os = "macos")]
+pub mod macos_isolated;
 pub mod macos_substrate;
+pub mod mcp_exec;
 pub mod mcp_server;
 pub mod mcp_tools;
 pub mod ocr;
 pub mod pointer;
 pub mod provider;
+pub mod remote_view_registry;
+pub mod rustdesk_host_claim;
 pub mod rustdesk_provider;
 pub mod script_runner;
 pub mod session;
+pub mod session_remote_view;
 pub mod session_supervisor;
 pub mod speech;
 pub mod tree;

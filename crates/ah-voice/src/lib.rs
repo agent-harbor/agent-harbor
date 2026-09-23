@@ -4,7 +4,7 @@
 //! Voice processing for Agent Harbor.
 //!
 //! Provides audio recording, transcription, and domain error correction.
-//! See `specs/Public/Voice-Channel.md` for the full specification.
+//! See `specs/Voice-Channel.md` for the full specification.
 
 pub mod artifacts;
 pub mod backend;

@@ -41,11 +41,48 @@ class VoiceAsset:
     executable_paths: tuple[str, ...] = field(default_factory=tuple)
     platforms: tuple[str, ...] = field(default_factory=tuple)
     source: str = ""
+    repro_prefix_var: str | None = None
+    """The ``REPRO_PREFIX_<PACKAGE>`` variable naming this asset's realized
+    prefix, for assets that are also declared as Reprobuild packages.
+
+    An asset with one of these is NOT downloaded inside an activated dev
+    environment: it is copied out of the prefix the resolver already
+    realized. That matters because this script runs as a BUILD STEP of
+    `just build-electron-windows-x64`, and a download inside a build
+    succeeds on any machine with a network -- so it stays invisible until
+    the build runs on one without, and then fails at packaging time rather
+    than at dependency-resolution time.
+
+    The fallback is deliberate and is not dead code: the script is also run
+    by developers outside the dev environment and by profiles whose assets
+    are not packaged, and there the download is still the right behaviour.
+    """
 
     def supports_current_platform(self) -> bool:
         if not self.platforms:
             return True
         return current_platform_tag() in self.platforms
+
+    def realized_prefix(self) -> Path | None:
+        """The realized prefix for this asset, when the dev env provides it."""
+        if not self.repro_prefix_var:
+            return None
+        value = os.environ.get(self.repro_prefix_var, "")
+        if not value:
+            return None
+        prefix = Path(value)
+        return prefix if prefix.is_dir() else None
+
+    @property
+    def upstream_filename(self) -> str:
+        """The asset's own filename upstream.
+
+        For a `raw` Reprobuild package this is also the name the payload
+        carries inside the prefix, because the package declares the same
+        filename as its `executablePath`. Deriving it here keeps the two
+        from drifting apart.
+        """
+        return Path(urllib.parse.urlparse(self.url).path).name
 
 
 ASSETS: tuple[VoiceAsset, ...] = (
@@ -62,6 +99,7 @@ ASSETS: tuple[VoiceAsset, ...] = (
         sha256="60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
         relative_path="whisper/ggml-base.bin",
         source="https://huggingface.co/ggerganov/whisper.cpp",
+        repro_prefix_var="REPRO_PREFIX_WHISPER_GGML_BASE",
     ),
     VoiceAsset(
         asset_id="piper-lessac-medium-onnx",
@@ -72,6 +110,7 @@ ASSETS: tuple[VoiceAsset, ...] = (
         sha256="5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f",
         relative_path="piper/voices/en_US-lessac-medium.onnx",
         source="https://huggingface.co/rhasspy/piper-voices",
+        repro_prefix_var="REPRO_PREFIX_PIPER_VOICE_LESSAC_MEDIUM",
     ),
     VoiceAsset(
         asset_id="piper-lessac-medium-config",
@@ -82,6 +121,7 @@ ASSETS: tuple[VoiceAsset, ...] = (
         sha256="efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0",
         relative_path="piper/voices/en_US-lessac-medium.onnx.json",
         source="https://huggingface.co/rhasspy/piper-voices",
+        repro_prefix_var="REPRO_PREFIX_PIPER_VOICE_LESSAC_MEDIUM_CONFIG",
     ),
     VoiceAsset(
         asset_id="sherpa-streaming-zipformer-en-20m",
@@ -182,6 +222,7 @@ ASSETS: tuple[VoiceAsset, ...] = (
         extract_dir="piper/runtime/windows-x86_64",
         executable_paths=("piper.exe",),
         platforms=("windows-x86_64",),
+        repro_prefix_var="REPRO_PREFIX_PIPER",
         source="https://github.com/rhasspy/piper/releases/tag/2023.11.14-2",
     ),
 )
@@ -293,7 +334,59 @@ def select_assets(args: argparse.Namespace) -> list[VoiceAsset]:
     return [by_id[asset_id] for asset_id in sorted(requested)]
 
 
+def materialize_from_prefix(cache_root: Path, asset: VoiceAsset, prefix: Path) -> bool:
+    """Copy an asset out of its realized Reprobuild prefix. True when done.
+
+    Copies rather than links: electron-builder packages
+    `resources/voice-models/**` by walking it, and the tree it produces has
+    to hold real files. The store keeps the canonical bytes; this is the
+    build's own copy of them.
+
+    Returns False when the prefix does not actually carry what this asset
+    needs, so the caller falls back to the download instead of failing. A
+    prefix that is present but wrong is a packaging bug, and the honest
+    response is to proceed and let `check_asset` compare digests.
+    """
+    if asset.archive:
+        destination = cache_root / required(asset.extract_dir, asset)
+        if destination.exists():
+            return True
+        if not any(
+            (prefix / executable).is_file() for executable in asset.executable_paths
+        ):
+            return False
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(prefix, destination)
+        apply_aliases(destination, asset.aliases)
+        mark_executable(destination, asset.executable_paths)
+        return True
+
+    source = prefix / asset.upstream_filename
+    if not source.is_file():
+        return False
+    destination = cache_root / required(asset.relative_path, asset)
+    if destination.is_file() and sha256_file(destination) == asset.sha256:
+        return True
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    return True
+
+
 def provision_asset(cache_root: Path, asset: VoiceAsset) -> dict[str, object]:
+    prefix = asset.realized_prefix()
+    if prefix is not None:
+        print(
+            f"using {asset.asset_id} from {asset.repro_prefix_var}={prefix}",
+            file=sys.stderr,
+        )
+        if materialize_from_prefix(cache_root, asset, prefix):
+            return check_asset(cache_root, asset)
+        print(
+            f"  {asset.repro_prefix_var} does not carry {asset.asset_id};"
+            " falling back to the download",
+            file=sys.stderr,
+        )
+
     if asset.archive:
         archive_path = cache_root / ".downloads" / Path(urllib.parse.urlparse(asset.url).path).name
         ensure_download(archive_path, asset)

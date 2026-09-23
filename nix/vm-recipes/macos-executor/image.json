@@ -15,6 +15,21 @@
       "sipEnabled": false
     }
   },
+  "artifact": {
+    "localName": "ah-macos-executor",
+    "repository": "ghcr.io/agent-harbor/macos-executor",
+    "version": "v0.1.0",
+    "published": {
+      "tag": "ghcr.io/agent-harbor/macos-executor:v0.1.0",
+      "digest": "sha256:7a273dca5b86b2aaf382ad709e637953067de7074e73928adc741c94cd9f1973",
+      "publishedAt": "2026-09-20T22:03:18Z",
+      "baseDigest": "sha256:b066281b47271f17b21e8306db115bb67ee22936412ee22a6682cc588813bf4f",
+      "sourceCommit": "be29df22ba7fd1e2abdc90db81ac6fae334285a1"
+    },
+    "why": "base.digest pins what this image is built FROM. This block is what it is built INTO, so a coding agent can select the image by ID instead of rebuilding it on an unscripted workstation. repository and version say where a publish WOULD land; published says whether one ever DID. The two are deliberately separate fields, because a single tag string carrying a plausible-looking placeholder is worse than no field at all: a consumer that pulls it gets a 404 at best and somebody else's artifact at worst. null means 'nothing has been published from this recipe yet' and is the only honest value until scripts/publish-macos-executor-image.sh --record has run against a real push. build-macos-executor-image.sh --from-published refuses to run while it is null rather than guessing a tag from repository and version.",
+    "publishedShape": "When set, published is an object with exactly: tag (repository:version, the human-readable selector), digest (sha256:<64 hex>, the immutable one - tart's own OCI cache is keyed by manifest digest with the tag as a symlink to it, so the digest is what tart considers the identity), publishedAt (RFC 3339 UTC), baseDigest (the base.digest the artifact was built from) and sourceCommit (the agent-harbor commit whose image.json/provisioner produced it). baseDigest is not decoration: if base.digest is later re-pinned and published.baseDigest still names the old one, the published artifact is stale and selecting it would silently run a guest this recipe no longer describes. The verification test asserts that equality, so re-pinning the base without re-publishing fails CI rather than rotting quietly.",
+    "selection": "build-macos-executor-image.sh --from-published clones repository@digest - never repository:version - so selection cannot drift with a retagged registry, and then boots and runs ah-executor-doctor without provisioning anything. That is the whole point of the block: the provisioning path needs a 50 GB base pull, an arm64 ah plus its Nix closure, and roughly half an hour; the selection path needs the artifact and nothing else."
+  },
   "account": {
     "name": "agent-harbor",
     "fullName": "Agent Harbor",
@@ -43,6 +58,25 @@
     "installedAt": "/opt/agent-harbor/session-creation",
     "runDuringProvisioning": false
   },
+  "isolatedSession": {
+    "milestone": "M3.c",
+    "mechanism": "console-auto-login",
+    "autoLoginUser": "agent-harbor",
+    "loginwindowPreferences": "/Library/Preferences/com.apple.loginwindow",
+    "kcpasswordPath": "/etc/kcpassword",
+    "guiDomainTemplate": "gui/<uid>",
+    "dispatchEntryPoints": [
+      "launchctl bootstrap gui/<uid>",
+      "launchctl asuser <uid>"
+    ],
+    "dispatchDirectory": "/var/tmp/agent-harbor/isolated",
+    "runner": "/usr/local/bin/ah-isolated",
+    "backendEnv": "AH_DESKTOP_SESSION_BACKEND=macos-isolated",
+    "why": "M0.c Stage B measured every alternative. The off-console SkyLight create recorded under sessionCreation yields a uid-0 loginwindow session with no gui/<uid> for anybody, so nothing can be automated in it; the one-argument SLSCreateLoginSession takes the console and cannot be released; and CGSession -switchToUserID no longer ships on macOS 26.5. Console auto-login for the executor account is the only mechanism that produces a working Aqua session headlessly, and a macOS guest admits exactly one. So the image gives that single session to agent-harbor, established at boot and outliving every SSH connection, and isolation from the operator comes from the VM boundary rather than from a second session on the same machine. That is why M3.c supports macOS isolated mode only on this image family.",
+    "enforcement": "That restriction is a gate, not a caveat: macos_isolated::active() refuses AH_DESKTOP_SESSION_BACKEND=macos-isolated unless the host's manifest (manifestPath) asserts image.id equal to this file's id, an image.schemaVersion the binary reads, and this mechanism -- and unless the bundle at bundle.path really is code-signed on that host as bundle.identifier, with a designated requirement that is exactly bundle.designatedRequirementPrefix followed by a certificate hash and nothing further, which the code is then made to satisfy rather than merely print, and whose cdhash and requirement are the ones the manifest recorded. Off this image family the one Aqua session a macOS host admits is the operator's own, so an ungated backend would type into their windows and capture their screen while reporting that it was isolated. Step 10 of the provisioner stamps the declarative clauses from this file and records the bundle's cdhash and designated requirement; step 9 refuses to run if the mechanism above is not the console auto-login it establishes.",
+    "enforcementStrength": "Be exact about what the gate proves, because the decision not to add a boolean force flag rests on it. The declarative clauses are the manifest describing itself, and a document that describes itself can be written by anybody; before M3.c's follow-up the bundle clause was an existence test against a path the manifest itself chose, so ten lines of JSON and a touch(1) passed the whole gate and returned the operator's own Aqua session. What cannot be produced that cheaply is a signature: the identity and the requirement shape the check compares against are compiled into ah from bundle.identifier and bundle.designatedRequirementPrefix here, not read from the document being judged. Be exact about the ad-hoc case too, because the obvious reason is not the true one: left to itself an ad-hoc signature -- the one that needs no certificate, no keychain and no privileges -- designates cdhash H\"...\", and codesign prints that requirement commented out because it derived it rather than reading it out of the signature. But codesign --sign - also accepts -r=, and will seal a requirement naming a certificate leaf it has no certificate for; that one prints back uncommented, indistinguishable from a real one. So ah does not compare the printed requirement. It rebuilds the requirement from bundle.designatedRequirementPrefix plus the hash it validated, and has codesign evaluate it against the code: there is no certificate chain behind an ad-hoc signature for that to succeed against. The bundle path is vetted before any of this, because it comes out of the manifest and codesign prints it -- a path containing a newline was a working bypass, writing the forger's requirement into the output being parsed. So passing now means having done steps 2, 3 and 10 of the provisioner. It does NOT mean a host's own administrator could not arrange that deliberately; they could, and they could equally patch the check out. The property defended is that isolated mode engages neither by accident nor on the strength of an assertion.",
+    "attribution": "Work is dispatched into the session as a per-invocation LaunchAgent whose ProgramArguments[0] is the signed bundle executable itself. TCC attributes a decision to the responsible process: a launchd job is its own, so the pre-granted rows apply, whereas an ah started over SSH is attributed to sshd -- whose blanket grants this image deliberately revokes. Wrapping the binary in a shell script would move responsibility onto /bin/sh and silently lose the grant."
+  },
   "bundle": {
     "path": "/opt/agent-harbor/AgentHarbor.app",
     "identifier": "dev.agentharbor.ah",
@@ -67,9 +101,15 @@
       },
       {
         "service": "kTCCServiceScreenCapture",
-        "exercised": false,
+        "exercised": true,
         "doctorFeature": "screenshot",
-        "note": "Row is installed and readable, but nothing in this image can exercise it. screencapture(1) exits 1 with 'could not create image from display' regardless of the grant -- measured as the system daemon (root and agent-harbor), as admin, and inside the console user's Aqua session via launchctl asuser 501. gui/501 exists and it fails there too, so the blocker is that a --no-graphics guest has no display at all, not only that agent-harbor lacks an Aqua session. An Aqua session (Stage B) is necessary but may not be sufficient; a virtual display looks to be required as well. The error is display acquisition, not permission: it is byte-identical with and without the grant."
+        "note": "Exercised end to end by M0.c Stage B: a binary signed with this image's identity, run as a LaunchAgent inside the executor account's Aqua session, captures a real 1024x768 PNG -- in a --no-graphics guest. M0.d's earlier reading of screencapture(1) was wrong: that CLI prints 'could not create image from display' for ANY failure to obtain a frame, a plain TCC refusal included, so the message never meant a display was missing. It was not. CGGetActiveDisplayList reports one 1024x768 display in a --no-graphics guest, and ScreenCaptureKit enumerates it as an SCDisplay; booting with tart --vnc-experimental or with a real window changes nothing. What capture needs is two things at once: attribution to an identity holding this grant, AND execution inside an Aqua session. Outside a session ScreenCaptureKit does not refuse, it never calls back -- which is the anti-vacuity control the Stage B test asserts. Verified by: just computer-use-macos-stage-b-session-viability."
+      },
+      {
+        "service": "kTCCServiceScreenCaptureBypass",
+        "exercised": true,
+        "doctorFeature": null,
+        "note": "Computer-Use M3.d. kTCCServiceScreenCapture alone is enough for the capture itself to SUCCEED, and that is what M0.c Stage B measured -- but Stage B only checked that a PNG was written, never what was in it. On macOS 26.5 a capture that does not go through SCContentSharingPicker also posts a consent sheet reading 'AgentHarbor is requesting to bypass the system private window picker and directly access your screen and audio'. It does not block or refuse anything: the frame is complete and full-screen either way. What it does is sit on the desktop from the first capture onwards, so every subsequent screenshot and every frame of every recording carries a modal panel over the content the artifact was supposed to show. Granting the bypass service to the same identity suppresses it. Measured by inserting this row into a built guest, rebooting, and re-capturing: the sheet is gone and the desktop is clean. The service name is not in any SDK header and no longer appears in an on-disk binary (TCC lives in the dyld shared cache on 26.5); it was confirmed the only way left, by granting it and observing the effect."
       },
       {
         "service": "kTCCServicePostEvent",

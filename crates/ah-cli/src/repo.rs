@@ -76,7 +76,7 @@ pub enum RepoCommands {
 
     /// SC11 — run the project's `.devcontainer/ah-healthcheck`.
     ///
-    /// Per `specs/Public/Nix-Devcontainer/Devcontainer-User-Setup.md
+    /// Per `specs/Nix-Devcontainer/Devcontainer-User-Setup.md
     /// §"Health Check Entrypoint (Contract)"`: if a project ships a
     /// `.devcontainer/ah-healthcheck` script, this command invokes
     /// it (preferring `devcontainer exec` when the Dev Containers

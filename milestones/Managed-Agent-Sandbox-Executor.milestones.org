@@ -1,0 +1,187 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Managed Agent Sandbox Executor Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Land the runtime coverage canary + entrypoint-wrap attach mode (M0) so a clean inject-into-parent exit can no longer mask silently-un-recorded runs.
+  :last_updated: 2026-07-07
+  :current_milestone: M0
+  :executive_summary: Round-3 fleet review: prove recording coverage at attach with a runtime canary + entrypoint-wrap fallback, and fix the MITM-CA direction plus attach-token epoch binding.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Close two round-3 gaps in the managed-agent sandbox executor: (1) a clean exit from inject-into-parent does not prove the interpose layer actually covers the agent's subsequent work, so attach must end with a runtime coverage canary and offer an entrypoint-wrap mode for fallback-only providers; (2) the MITM CA is sandbox-local, so the attach response must stop returning a CA chain, the attach request must carry the sandbox CA for audit only, and both attach tokens must bind the enterprise access-epoch.
+  :related_specs: [[file:../specs/Managed-Agent-Sandbox-Executor.md][Managed-Agent-Sandbox-Executor.md]], [[file:../specs/Cloud-VM-Bootstrap-Wire.md][Cloud-VM-Bootstrap-Wire.md]], [[file:../specs/Sandbox-Profiles.md][Sandbox-Profiles.md]]
+  :END:
+
+  Implementation plan for the round-3 changes to the managed-agent sandbox
+  executor. The recording story is only as good as its coverage: some agents
+  spawn a brand-new ~/bin/sh -c~ per tool call, so the ~inject-into-parent~
+  mutation dies with the throwaway subshell and every later command escapes
+  the interpose layer while injection still exited 0. M0 makes attach prove
+  coverage with a runtime canary and adds an entrypoint-wrap mode that wraps
+  the agent as its own child. M1 fixes the MITM-CA direction — the CA is
+  generated locally in the sandbox and is never distributed by the server —
+  and binds the attach and per-task tokens to the caller's
+  ~ExecutionPrincipalContext~ so a managed sandbox is not a bypass around the
+  enterprise epoch barrier.
+
+  Sequencing principle: each milestone is independently shippable and leaves
+  the tree green. The two milestones touch the same attach flow but are
+  otherwise orthogonal and may land in either order.
+
+* Milestones
+
+** M0: Runtime coverage canary + entrypoint-wrap attach mode
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   A clean exit from ~inject-into-parent~ does not prove the interpose layer
+   covers the agent's subsequent work — the fresh-per-command-shell mode exits
+   0 yet covers nothing. Stage B ends with a runtime coverage canary, and a
+   new entrypoint-wrap mode wraps the agent as a child of a non-exiting
+   instrumented parent for fallback-only providers.
+
+*** Deliverables
+    - [ ] Stage B ends with a **runtime coverage canary**: after attaching,
+      ~inject-into-parent~ drives one sentinel shell command (a unique
+      ~echo~/~true~ with a nonce) **and** one sentinel HTTPS request through
+      the loopback MITM proxy, then waits (bounded, a few hundred ms) for
+      **both** to surface in the AHR stream — the shell command as a
+      command-trace record and the HTTPS request as an LLM-API record.
+    - [ ] Fail-closed outcome: only a passing canary lets ~inject-into-parent~
+      exit 0 while leaving the interpose layer running in the parent; a failed
+      canary exits non-zero with ~coverage_canary_failed~ so the preamble
+      policy STOPs the run rather than proceeding un-recorded — the same
+      stance as ~injection_blocked~.
+    - [ ] The canary result (achieved level, which sentinel was missing) is
+      reported to the server so the WebUI coverage banner reflects reality:
+      a missing shell sentinel means the interpose layer is off the agent's
+      command path; a missing HTTPS sentinel means MITM capture is not wired.
+    - [ ] ~ah managed-sandbox run [--task <task-id>] -- <agent> [agent-args…]~
+      entrypoint-wrap mode: ~ah~ is the process the provider starts, performs
+      the Stage B attach first, establishes the interpose layer / MITM proxy /
+      AHR stream, then ~exec~s (or ~ptrace~-spawns) the real ~<agent>~ as its
+      child so every command — including each fresh ~/bin/sh -c~ — inherits
+      the instrumented environment from a parent that does not exit.
+    - [ ] Documents the fresh-per-command-shell failure mode (mechanisms 2/3
+      cannot cover it; only ~ptrace~ or entrypoint-wrap does); adds the
+      ~crates/ah-cli/src/managed_sandbox/run.rs~ helper and the
+      ~ah managed-sandbox run~ command surface (MS3), recommended for
+      fallback-only providers that can set the agent launch command.
+
+*** Verification
+    - test_name: test_coverage_canary_requires_both_sentinels
+      description: The run proceeds only when both the shell and HTTPS sentinels surface in the AHR stream within the bounded canary window.
+      status: pending
+    - test_name: test_coverage_canary_failure_stops_run
+      description: A missing sentinel yields a non-zero coverage_canary_failed exit so the preamble STOPs the run instead of proceeding un-recorded.
+      status: pending
+    - test_name: test_fresh_per_command_shell_detected_by_canary
+      description: A fresh-per-command-shell agent whose inject-into-parent exits 0 but covers nothing is caught by the canary at attach time rather than after the run.
+      status: pending
+    - test_name: e2e_entrypoint_wrap_covers_fresh_shells
+      description: Under ah managed-sandbox run -- <agent>, each fresh /bin/sh -c the agent spawns inherits the instrumented environment and is recorded in the AHR stream.
+      status: pending
+
+** M1: Sandbox-local MITM-CA direction fix + attach-token epoch binding
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   The MITM CA is sandbox-local: there is nothing for the server to return, so
+   the attach response drops ~mitm_ca_chain~ and the attach request instead
+   carries the sandbox CA certificate for audit only. Both attach tokens bind
+   the caller's ~ExecutionPrincipalContext~ so a managed sandbox is not a
+   bypass around the enterprise epoch barrier.
+
+*** Deliverables
+    - [ ] Remove ~mitm_ca_chain~ from the ~sandbox-attach~ ~200~ response — a
+      server that returned a CA chain here would be distributing a MITM CA,
+      which §2 forbids.
+    - [ ] The attach request carries the sandbox's own MITM CA **certificate**
+      (public half only) as ~sandbox_ca_cert_pem~ plus its SHA-256
+      ~sandbox_ca_fingerprint~, flowing sandbox → server for **audit only**:
+      the server records which locally-generated CA a session's MITM proxy
+      uses and can flag an unexpected fingerprint change. The private key
+      never leaves the sandbox; the server never receives, holds, or signs
+      with any MITM CA key.
+    - [ ] The CA is generated fresh in Stage A via
+      ~ah managed-sandbox install-ca --generate-local~.
+    - [ ] Both the long-lived ~attach_token~ and the ~per_task_token~ carry the
+      user's ~ExecutionPrincipalContext {tenant_id, principal_id,
+      access_epoch, policy_version, session_id}~; the ~sandbox-attach~ ingress
+      re-runs the ~authorize_principal~ contract — exact ~access_epoch~ match
+      against the live per-~(tenant, principal)~ entitlement plus an ~active~
+      state — before returning a session.
+    - [ ] Epoch bump ⇒ the **same synchronous teardown as a token ~DELETE~**:
+      future attach is rejected at once and the token's active sessions have
+      their live QUIC/AHR transport dropped; epoch-bump revocation and
+      explicit ~DELETE~ revocation are the one teardown path.
+
+*** Verification
+    - test_name: test_attach_response_has_no_mitm_ca_chain
+      description: The sandbox-attach 200 response omits mitm_ca_chain entirely.
+      status: pending
+    - test_name: test_attach_request_ca_is_audit_only
+      description: sandbox_ca_cert_pem/sandbox_ca_fingerprint from the request are recorded for audit and the server never stores or signs with any MITM CA private key.
+      status: pending
+    - test_name: test_attach_rejects_superseded_epoch
+      description: A sandbox-attach whose access_epoch is older than the live per-(tenant,principal) entitlement is rejected fail-closed.
+      status: pending
+    - test_name: test_epoch_bump_drops_sandbox_sessions
+      description: Bumping access_epoch drops the token's live QUIC/AHR transports via the same synchronous teardown path as an explicit token DELETE.
+      status: pending
+
+** M2: Preamble failure-capture + inline-SHA / signed-manifest binary pin
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   The Stage A preamble currently runs the bootstrap through an ~eval~ that
+   swallows a download or parse failure, so a run can proceed un-instrumented
+   with a clean exit. The preamble is rewritten to capture-check-source (or run
+   as the entrypoint wrapper), and the ~ah~ agent/interpose binary it fetches is
+   pinned to an inline SHA-256 or a signed manifest so a tampered download can
+   never execute.
+
+*** Deliverables
+    - [ ] Replace the ~eval~-swallow preamble with a **capture-check-source**
+      pattern: the preamble writes the bootstrap script to a file, checks its
+      exit status explicitly, and only then sources it — a non-zero
+      download/parse failure STOPs the run fail-closed instead of being
+      swallowed by ~eval~ and proceeding un-instrumented.
+    - [ ] Entrypoint-wrap variant: where the provider lets ~ah~ own the launch
+      command (MS3), the preamble runs as the entrypoint wrapper so a preamble
+      failure surfaces as a non-zero entrypoint exit rather than a silently
+      skipped ~eval~.
+    - [ ] Inline-SHA binary pin: the ~ah~ agent/interpose binary the preamble
+      fetches is pinned to an inline SHA-256 embedded in the preamble; a digest
+      mismatch aborts before the binary runs, so a swapped or tampered download
+      cannot execute.
+    - [ ] Signed-manifest alternative for enterprise mode: the preamble verifies
+      a detached signature over the binary digest by the operator trust root
+      instead of a bare inline SHA, so the pin rotates without editing the
+      preamble.
+    - [ ] The failure path reports a distinct reason
+      (~preamble_download_failed~ / ~preamble_digest_mismatch~) to the server so
+      the WebUI coverage banner distinguishes a bootstrap failure from a
+      coverage-canary failure.
+
+*** Verification
+    - test_name: test_preamble_capture_check_source_stops_on_failure
+      description: A failed bootstrap download/parse under the capture-check-source preamble exits non-zero and STOPs the run instead of being swallowed by eval and proceeding un-instrumented.
+      status: pending
+    - test_name: test_preamble_inline_sha_mismatch_aborts
+      description: A fetched ah binary whose SHA-256 does not match the preamble's inline pin aborts with preamble_digest_mismatch before the binary is executed.
+      status: pending
+    - test_name: test_preamble_signed_manifest_verified
+      description: In enterprise mode the preamble accepts the binary only when a detached signature over its digest verifies against the operator trust root, and rejects an unsigned or wrongly-signed binary.
+      status: pending

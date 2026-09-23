@@ -4,7 +4,7 @@
 #
 # SC25 C4a — Codex `on_message` hook.
 #
-# Per `specs/Public/AHR-Event-Fusion.md §Design` step 4.
+# Per `specs/AHR-Event-Fusion.md §Design` step 4.
 
 set -uo pipefail
 

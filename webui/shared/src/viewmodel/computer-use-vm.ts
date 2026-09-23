@@ -15,7 +15,7 @@
  * not visual presentation values (colors, CSS classes). The View layer maps
  * these to visual properties.
  *
- * **Spec Reference**: specs/Public/Computer-Use/Computer-Use.md
+ * **Spec Reference**: specs/Computer-Use/Computer-Use.md
  *
  * **Usage**:
  * ```typescript

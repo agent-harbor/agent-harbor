@@ -13,7 +13,7 @@
 # - Join token or x509pop node attestation
 # - Integration with Agent Harbor executors and access points
 #
-# See specs/Public/Executor-Enrollment.md for SPIFFE integration details.
+# See specs/Executor-Enrollment.md for SPIFFE integration details.
 # See https://spiffe.io/docs/latest/deploying/spire/ for SPIRE documentation.
 
 {

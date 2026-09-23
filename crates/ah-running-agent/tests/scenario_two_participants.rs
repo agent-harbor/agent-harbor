@@ -15,8 +15,8 @@
 //! @tag session-sharing
 //! @tag multi-participant
 //! @tag e2e
-//! @spec specs/Public/Multi-Participant-Sessions.md
-//! @spec specs/Public/Scenario-Format.md
+//! @spec specs/Multi-Participant-Sessions.md
+//! @spec specs/Scenario-Format.md
 
 use std::sync::{Arc, Mutex};
 

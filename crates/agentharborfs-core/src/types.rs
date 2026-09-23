@@ -731,7 +731,7 @@ pub trait Backstore: Send + Sync {
     ///
     /// The on-disk location is keyed by `snapshot_id`, **not** by the snapshot's
     /// human-readable name. Per
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md`, snapshots
+    /// `specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md`, snapshots
     /// "have unique identifiers ... and can be given human-readable names for
     /// convenience" — the name is caller-supplied display metadata and is never
     /// a durable identifier. Deriving the directory from the name instead let

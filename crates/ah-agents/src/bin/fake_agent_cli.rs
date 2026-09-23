@@ -21,7 +21,7 @@ fn main() -> std::process::ExitCode {
             // Diagnose on stderr, never on stdout: stdout is the replayed agent
             // stream the adapter under test parses. Written through an explicit
             // handle rather than `eprintln!`, which the workspace disallows (see
-            // specs/Public/Logging-Guidelines.md); a fixture binary has no
+            // specs/Logging-Guidelines.md); a fixture binary has no
             // tracing subscriber, and the failing test needs this text in the
             // captured stderr it reports.
             let _ = writeln!(std::io::stderr(), "fake_agent_cli: {error}");

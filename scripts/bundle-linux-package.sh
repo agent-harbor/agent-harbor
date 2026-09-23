@@ -114,13 +114,18 @@ add_deb_symlinks() {
   local binaries="$2"
   local temp_dir
 
-  temp_dir=$(mktemp -d)
+  temp_dir=$(mktemp -d -p "${RUNNER_TEMP:-${TMPDIR:-/tmp}}" deb_symlinks.XXXXXX 2>/dev/null || mktemp -d)
   trap "rm -rf '${temp_dir}'" EXIT
 
   echo "  Adding symlinks for: ${binaries}"
 
   # Extract the deb package
-  dpkg-deb -R "${deb_file}" "${temp_dir}/pkg"
+  if ! dpkg-deb -R "${deb_file}" "${temp_dir}/pkg"; then
+    echo "  Warning: dpkg-deb -R failed on ${deb_file}, skipping symlink addition"
+    rm -rf "${temp_dir}"
+    trap - EXIT
+    return 1
+  fi
 
   # Find the main binary symlink to get the store path
   # The bundler may create symlinks in /bin or /usr/bin depending on version
@@ -137,6 +142,8 @@ add_deb_symlinks() {
 
   if [[ -z "${ah_link}" ]]; then
     echo "  Warning: Could not find ah symlink in /bin or /usr/bin, skipping"
+    rm -rf "${temp_dir}"
+    trap - EXIT
     return 0
   fi
 
@@ -160,7 +167,12 @@ add_deb_symlinks() {
   done
 
   # Repack the deb
-  dpkg-deb -b "${temp_dir}/pkg" "${deb_file}.new"
+  if ! dpkg-deb -b "${temp_dir}/pkg" "${deb_file}.new"; then
+    echo "  Warning: dpkg-deb -b failed to repack ${deb_file}, skipping"
+    rm -rf "${temp_dir}"
+    trap - EXIT
+    return 1
+  fi
   mv "${deb_file}.new" "${deb_file}"
 
   trap - EXIT
@@ -203,7 +215,10 @@ bundle_package() {
   # Post-process to add additional symlinks for CLI packages
   if [[ "${pkg}" == "agent-harbor-cli" ]] || [[ "${pkg}" == "agent-harbor" ]]; then
     local pkg_file
-    pkg_file=$(find "$(realpath "${output}")" -name "*.${format}" 2>/dev/null | head -1)
+    pkg_file=$(find "$(realpath "${output}")" -maxdepth 1 -name "*.${format}" -print -quit 2>/dev/null || true)
+    if [[ -z "${pkg_file}" ]]; then
+      pkg_file=$(find "$(realpath "${output}")" -name "*.${format}" -print -quit 2>/dev/null || true)
+    fi
 
     if [[ -n "${pkg_file}" ]] && [[ -f "${pkg_file}" ]]; then
       # Copy to writable location for modification
@@ -213,14 +228,15 @@ bundle_package() {
       case "${format}" in
       deb)
         if command -v dpkg-deb >/dev/null 2>&1; then
-          add_deb_symlinks "${pkg_copy}" "${ADDITIONAL_CLI_BINARIES}"
-          # Replace the original symlink with the modified package
-          rm -f "${output}"
-          mkdir -p "$(dirname "${output}")"
-          mv "${pkg_copy}" "${output}/$(basename "${pkg_file}")" 2>/dev/null || {
+          if add_deb_symlinks "${pkg_copy}" "${ADDITIONAL_CLI_BINARIES}"; then
+            # Replace the original symlink with the modified package
+            rm -f "${output}"
             mkdir -p "${output}"
             mv "${pkg_copy}" "${output}/$(basename "${pkg_file}")"
-          }
+          else
+            echo "  Warning: add_deb_symlinks failed, keeping original package"
+            rm -f "${pkg_copy}"
+          fi
         else
           echo "  Note: dpkg-deb not available, skipping symlink addition"
           rm -f "${pkg_copy}"

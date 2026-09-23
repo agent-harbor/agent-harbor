@@ -4,7 +4,7 @@
 //! Cross-network chat matrix — per-tenant self-hosted base URL test.
 //!
 //! Verifies the deferred spec entry `chat_matrix_self_hosted_base_url`
-//! from `specs/Public/GitLab-Channel.milestones.org`.  The scenario:
+//! from `milestones/GitLab-Channel.milestones.org`.  The scenario:
 //! two GitLab installs on two different `platform_base_url` values
 //! both receive webhooks; the adapter's outbound `post_note` calls
 //! carry the right base URL per install (no cross-contamination).

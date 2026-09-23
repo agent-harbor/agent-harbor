@@ -624,7 +624,7 @@ describe('DraftCard ViewModel Tests', () => {
         items: [
           {
             spec: {
-              path: 'specs/Public/Auth.md',
+              path: 'specs/Auth.md',
               title: 'Auth Spec',
               score: 0.85,
               snippet: 'Authentication flow...',

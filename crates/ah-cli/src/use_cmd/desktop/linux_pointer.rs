@@ -43,7 +43,26 @@ impl ManagedPointerTarget {
         let metadata = super::session::load_metadata(&entity.id)?.ok_or_else(|| {
             anyhow::anyhow!("managed Sway session {} has no desktop metadata", entity.id)
         })?;
-        let display_path = PathBuf::from(metadata.display_handle.trim());
+        // One classification rule for the whole desktop module — see
+        // [`SessionDisplay::from_session_handle`](super::session::SessionDisplay::from_session_handle).
+        // `metadata` comes from `load_metadata`, so a handle whose display is
+        // provably gone has already been reduced to the no-display sentinel and
+        // arrives here as `None`: this refuses by name instead of reporting a
+        // sentinel as a malformed path, and instead of driving a pointer at a
+        // compositor that is not there.
+        let display_path = match super::session::SessionDisplay::from_session_handle(
+            &metadata.display_handle,
+        ) {
+            Some(super::session::SessionDisplay::Wayland(socket)) => PathBuf::from(socket),
+            Some(super::session::SessionDisplay::X11(display)) => anyhow::bail!(
+                "managed Sway session {} records an X display ({display}), not a Wayland socket",
+                entity.id
+            ),
+            None => anyhow::bail!(
+                "managed Sway session {} has no live Wayland display",
+                entity.id
+            ),
+        };
         if !display_path.is_absolute() {
             anyhow::bail!(
                 "managed Sway session {} has a non-absolute Wayland display handle: {}",

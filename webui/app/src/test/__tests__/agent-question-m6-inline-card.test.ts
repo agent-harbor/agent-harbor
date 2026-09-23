@@ -19,7 +19,7 @@
  *
  * Only the network boundary (`fetch`) is doubled; the store derivation and the
  * client shaping are the real code paths. See
- * `specs/Public/Agent-Question-Automation.md` §"Human Fallback".
+ * `specs/Agent-Question-Automation.md` §"Human Fallback".
  */
 
 import { describe, it, expect, vi } from 'vitest';

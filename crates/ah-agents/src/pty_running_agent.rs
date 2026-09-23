@@ -25,7 +25,7 @@
 //!   are populated by the lifecycle task the caller spawns through
 //!   [`PtyRunningAgent::notify_exited`].
 //!
-//! Future work tracked in `specs/Public/RunningAgent.md`:
+//! Future work tracked in `specs/RunningAgent.md`:
 //! - Promote the `is_at_prompt` predicate into the `AgentOutputMatcher`
 //!   trait and consult it before writing `Prompt` payloads, so we can
 //!   refuse to inject when the agent is mid-tool-execution.
@@ -235,7 +235,7 @@ impl PtyRunningAgent {
         // controlling-terminal setup via `--pty-slave-fd`. Dynamically-linked
         // agents (the overwhelming majority) skip this entirely and keep the
         // byte-identical direct-spawn + `pre_exec` path below.
-        // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b)
+        // @spec specs/Static-Binary-Command-Interception.md (SBI-M4b)
         let supervise = static_supervise_wrap(command.as_ref(), args, &redirect, child_slave_raw);
 
         // SBI-M4b sibling — AgentHarborFS static-binary LEAK guard. When the agent is
@@ -243,7 +243,7 @@ impl PtyRunningAgent {
         // that preload is a NO-OP and the agent's file writes would silently leak
         // to the host FS. Either translate to the in-tracee H5 file interpose
         // (hybrid) or fail loud (never leak). Dynamic agents → `None`, unchanged.
-        // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b sibling)
+        // @spec specs/Static-Binary-Command-Interception.md (SBI-M4b sibling)
         let agentharborfs_guard = agentharborfs_static_preload_guard(command.as_ref(), extra_env);
         if let Some(guard) = &agentharborfs_guard {
             if let Some(msg) = &guard.error {

@@ -4,7 +4,7 @@
 //! Durable-Execution-State-and-HA M2: the cloud VM session launcher.
 //!
 //! [`CloudVmSessionLauncher`] is the **first writer of the lease layer**
-//! (`specs/Public/Durable-Execution-State-and-HA.md` §5). It is the
+//! (`specs/Durable-Execution-State-and-HA.md` §5). It is the
 //! server-side sibling of
 //! [`crate::agent::vm_session_launcher::TartVmSessionLauncher`] for the
 //! cloud orchestrators (AWS EC2, GCP CE, Azure, OCI, Hetzner,

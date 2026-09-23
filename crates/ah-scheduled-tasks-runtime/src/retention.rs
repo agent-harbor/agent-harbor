@@ -33,7 +33,7 @@
 //! S.5; this module just exposes the function + a unit test that
 //! exercises it.  S.6 / S.7 wires the daily schedule.
 //!
-//! See [`specs/Public/Scheduled-Tasks.md`] §"History retention" for
+//! See [`specs/Scheduled-Tasks.md`] §"History retention" for
 //! the policy spec.
 //!
 //! [`ScheduledTask`]: ah_domain_types::scheduled_task::ScheduledTask

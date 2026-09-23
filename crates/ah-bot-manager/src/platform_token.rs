@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 ///
 /// The token text is **always** plaintext at the point this enum reads it.
 /// Decryption (age, KMS, …) is a deployment concern: see the M2 runbook
-/// in `specs/Public/Telegram-Chat.milestones.org`.
+/// in `milestones/Telegram-Chat.milestones.org`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PlatformTokenSource {
     /// Read plaintext from the named environment variable.

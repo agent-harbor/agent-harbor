@@ -7,7 +7,7 @@ previous snapshot -- cutting session startup time from minutes to seconds.
 
 This guide covers usage, configuration, troubleshooting, and internal architecture.
 
-**Full specification**: [Session-Starting-Points.md](../specs/Public/Session-Starting-Points.md)
+**Full specification**: [Session-Starting-Points.md](../specs/Session-Starting-Points.md)
 
 ---
 
@@ -274,7 +274,7 @@ A consequence worth planning for: a `build-command` written in POSIX shell
 (`make -j$(nproc)`, `[ -f x ] && …`) will **not** run under `cmd.exe`. The
 `command-execution-shell` configuration keys select a different interpreter
 explicitly — see
-[Configuration.md §"Command execution shell"](../specs/Public/Configuration.md#command-execution-shell)
+[Configuration.md §"Command execution shell"](../specs/Configuration.md#command-execution-shell)
 for the full contract:
 
 ```toml
@@ -371,7 +371,7 @@ uppercasing and replacing hyphens/dots with underscores:
 | Repo      | `.agents/config.toml` (in repo root)      | All users of this repo         |
 | Repo-user | `.agents/config.user.toml` (in repo root) | Current user, this repo only   |
 
-See also: [Configuration specification](../specs/Public/Configuration.md)
+See also: [Configuration specification](../specs/Configuration.md)
 
 ---
 
@@ -606,7 +606,7 @@ with backend implementations in:
 - [`crates/ah-fs-snapshots/src/agentharborfs.rs`](../crates/ah-fs-snapshots/src/agentharborfs.rs) (AgentHarborFS)
 - [`crates/ah-fs-snapshots/src/lib.rs`](../crates/ah-fs-snapshots/src/lib.rs) (provider selection)
 
-See also: [FS-Snapshots-Overview](../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md)
+See also: [FS-Snapshots-Overview](../specs/FS-Snapshots/FS-Snapshots-Overview.md)
 
 **Layer 2 (`StartingPointProvider`)** adds repository, commit, and build semantics on top
 of Layer 1. It manages the creation of clean-clone, clean-build, and dirty starting points,

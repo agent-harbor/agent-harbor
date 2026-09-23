@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Interactive-Login-Requests M6 regression:
-//! [`specs/Public/Interactive-Login-Requests.md` §"Guarantees That Fix Current
+//! [`specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current
 //! Bugs" #2/#3][spec] retired the globally reachable ad-hoc remote-view session
 //! and the single global `ah-remote-view-state.json`. Surface state is now
 //! request-id-keyed only, reached exclusively through the request-scoped,
 //! owner-authorized `/novnc/{request_id}/…` proxy.
 //!
-//! [spec]: ../../../../specs/Public/Interactive-Login-Requests.md
+//! [spec]: ../../../../specs/Interactive-Login-Requests.md
 //!
 //! This is the `verify_no_global_remote_view_state_remains` acceptance test: a
 //! structural scan asserting that no code path reads or writes the global

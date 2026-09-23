@@ -95,8 +95,8 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 - Two complementary approaches capture agent messages:
   1. **PTY Stream Processing** - Real-time parsing of terminal output via `AgentOutputMatcher`
   2. **Session File Monitoring** - Watch agent's native session file (JSONL) for structured data
-- Command trace shim (`LD_PRELOAD`) captures subprocess launches - see [Command-Execution-Tracing.md](../../specs/Public/Command-Execution-Tracing.md)
-- Filesystem snapshots enable time-travel and session branching - see [Agent-Time-Travel.md](../../specs/Public/Agent-Time-Travel.md)
+- Command trace shim (`LD_PRELOAD`) captures subprocess launches - see [Command-Execution-Tracing.md](../../specs/Command-Execution-Tracing.md)
+- Filesystem snapshots enable time-travel and session branching - see [Agent-Time-Travel.md](../../specs/Agent-Time-Travel.md)
 
 **Agents using Native TUI Mode:**
 
@@ -290,7 +290,7 @@ When agents execute tools that spawn subprocesses (shell commands, scripts, etc.
 - **Stream attribution**: stdout/stderr bytes attributed to correct process via FD table tracking
 - **Fail-open**: If tracing infrastructure unavailable, workload continues uninterrupted
 
-See [Command-Execution-Tracing.md](../../specs/Public/Command-Execution-Tracing.md) for full design rationale.
+See [Command-Execution-Tracing.md](../../specs/Command-Execution-Tracing.md) for full design rationale.
 
 ## Agent Time Travel and Filesystem Snapshots
 
@@ -333,8 +333,8 @@ Agent Harbor enables "time travel" - seeking to any point in a session and branc
 
 See:
 
-- [Agent-Time-Travel.md](../../specs/Public/Agent-Time-Travel.md) - Full time travel specification
-- [FS-Snapshots-Overview.md](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md) - Snapshot provider abstraction
+- [Agent-Time-Travel.md](../../specs/Agent-Time-Travel.md) - Full time travel specification
+- [FS-Snapshots-Overview.md](../../specs/FS-Snapshots/FS-Snapshots-Overview.md) - Snapshot provider abstraction
 
 ## Testing Infrastructure
 
@@ -411,7 +411,7 @@ When integrating a new agent, you need to implement components at multiple level
 
 ### Phase 1: Research & Specification
 
-1. Create agent spec in `specs/Public/3rd-Party-Agents/<Agent-Name>.md`
+1. Create agent spec in `specs/3rd-Party-Agents/<Agent-Name>.md`
 2. Document session file location and format
 3. Document credential storage and configuration
 4. Document how to skip onboarding screens
@@ -446,7 +446,7 @@ For agents running in Native TUI mode, implement:
 Use a status.org file to track integration progress:
 
 ```
-specs/Public/<Agent-Name>-Integration.status.org
+specs/<Agent-Name>-Integration.status.org
 ```
 
 See the [status.org template](how-to-add-support-for-new-agents.md#appendix-3-statusorg-milestone-template) for a complete milestone structure.
@@ -456,16 +456,16 @@ See the [status.org template](how-to-add-support-for-new-agents.md#appendix-3-st
 ### Agent Integration
 
 - [How to Add Support for New Agents](../contributors/how-to-add-support-for-new-agents.md)
-- [3rd Party Agent Description Template](../../specs/Public/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md)
-- [Credentials Management](../../specs/Public/Credentials-Management.md)
+- [3rd Party Agent Description Template](../../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md)
+- [Credentials Management](../../specs/Credentials-Management.md)
 
 ### Command Tracing & Time Travel
 
-- [Command-Execution-Tracing.md](../../specs/Public/Command-Execution-Tracing.md)
-- [Agent-Time-Travel.md](../../specs/Public/Agent-Time-Travel.md)
-- [FS-Snapshots-Overview.md](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md)
+- [Command-Execution-Tracing.md](../../specs/Command-Execution-Tracing.md)
+- [Agent-Time-Travel.md](../../specs/Agent-Time-Travel.md)
+- [FS-Snapshots-Overview.md](../../specs/FS-Snapshots/FS-Snapshots-Overview.md)
 
 ### Testing
 
 - [E2E Test Design](../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md)
-- [Scenario Format](../../specs/Public/Scenario-Format.md)
+- [Scenario Format](../../specs/Scenario-Format.md)

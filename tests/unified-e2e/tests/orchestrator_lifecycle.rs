@@ -107,7 +107,7 @@ async fn test_orchestrator_starts_and_stops() {
         "decisions.md should exist in workspace"
     );
     assert!(
-        orch.workspace_dir.join("specs/Public/Feature-Spec.md").exists(),
+        orch.workspace_dir.join("specs/Feature-Spec.md").exists(),
         "Feature-Spec.md should exist in workspace"
     );
 

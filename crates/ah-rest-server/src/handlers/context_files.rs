@@ -15,7 +15,7 @@
 //! interpreting their content. Each entry advertises a stable `name`,
 //! the absolute `path`, a one-line `purpose`, plus `editable` and
 //! `appendOnly` flags. Interpretation of edits is the manager agent's
-//! job. See [`specs/Public/Long-Horizon-Task-Execution.md`] for the
+//! job. See [`specs/Long-Horizon-Task-Execution.md`] for the
 //! design intent.
 //!
 //! Endpoints

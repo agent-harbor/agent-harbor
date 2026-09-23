@@ -8,7 +8,7 @@
 //! a human via the existing `requestHumanAttention` bridge, 2FA is modeled as a
 //! **pluggable authenticator service** so competing implementations with
 //! different security properties can be swapped in policy-driven order. See
-//! `specs/Public/Platform-Login-and-Credential-Sync.md` §
+//! `specs/Platform-Login-and-Credential-Sync.md` §
 //! "Two-factor / authenticator services in the automation API".
 //!
 //! # The trait

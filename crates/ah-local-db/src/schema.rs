@@ -21,7 +21,10 @@
 ///             for Cloud-VM-Adapters CV14 (lifecycle persistence + crash recovery).
 /// Version 16: Added cloud_image_intents table for tenant-scoped cloud image
 ///             create/delete reconciliation.
-pub const SCHEMA_VERSION: u32 = 16;
+/// Version 17: Added durable session supervision obligations, recovery attempts,
+///             continuation operations, and executor-session assignments.
+/// Version 18: Versioned tenant/session effect namespaces without re-keying old effects.
+pub const SCHEMA_VERSION: u32 = 18;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";
@@ -43,6 +46,10 @@ pub const TABLE_BRANCH_CATALOG: &str = "branch_catalog";
 pub const TABLE_RECORDINGS_INDEX: &str = "recordings_index";
 pub const TABLE_VM_PROVISIONING_ATTEMPTS: &str = "vm_provisioning_attempts";
 pub const TABLE_VM_LIFECYCLE_EVENTS: &str = "vm_lifecycle_events";
+pub const TABLE_SESSION_OBLIGATIONS: &str = "session_obligations";
+pub const TABLE_SESSION_RECOVERY_ATTEMPTS: &str = "session_recovery_attempts";
+pub const TABLE_SESSION_CONTINUATION_OPERATIONS: &str = "session_continuation_operations";
+pub const TABLE_EXECUTOR_SESSION_ASSIGNMENTS: &str = "executor_session_assignments";
 
 // Column names for repos table
 pub mod repos {

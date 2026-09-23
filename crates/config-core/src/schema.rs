@@ -29,8 +29,8 @@ pub struct SchemaRoot {
 
     /// Organization, people, and grants sections (`[org]`, `[[org.roles]]`,
     /// `[[org.people]]`, `[org.escalation]`, `[org.spend]`).
-    /// See `specs/Public/Organizational-Context.md` §"`org` configuration schema"
-    /// and `specs/Public/Configuration.md` §"Organization, People, and Grants as
+    /// See `specs/Organizational-Context.md` §"`org` configuration schema"
+    /// and `specs/Configuration.md` §"Organization, People, and Grants as
     /// Configuration". Consumed by `ah-org-context` via `OrgContext::from_config`.
     pub org: Option<ah_config_types::org::OrgConfig>,
 
@@ -39,28 +39,28 @@ pub struct SchemaRoot {
     pub research: Option<ah_config_types::research::ResearchConfig>,
 
     /// Sandbox configuration for Linux local sandboxing.
-    /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` for details.
+    /// See `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for details.
     pub sandbox: Option<ah_config_types::sandbox::SandboxConfig>,
 
     /// Outbound Secret Shielding manifest.
-    /// See `specs/Public/Outbound-Secret-Shielding.md` for details.
+    /// See `specs/Outbound-Secret-Shielding.md` for details.
     #[serde(default, rename = "secret-shielding")]
     pub secret_shielding: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
 
     /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
-    /// See `specs/Public/Sandboxing/Sudo-Broker.md` for details.
+    /// See `specs/Sandboxing/Sudo-Broker.md` for details.
     pub sudo: Option<ah_config_types::sudo::SudoConfig>,
 
     /// AH backend used for cross-machine AgentHarborFS rendezvous lookups.
     pub rendezvous: Option<ah_config_types::rendezvous::RendezvousConfig>,
 
     /// Session-sharing origin and audience-scope policy.
-    /// See `specs/Public/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
+    /// See `specs/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
     pub sharing: Option<ah_config_types::sharing::SharingConfig>,
 
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.
-    /// See `specs/Public/Plugin-Framework.md`.
+    /// See `specs/Plugin-Framework.md`.
     pub experimental: Option<ah_config_types::experimental::ExperimentalConfig>,
 
     /// Collections stay at known top-level keys

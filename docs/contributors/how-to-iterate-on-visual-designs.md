@@ -8,8 +8,8 @@ This guide assumes you're building UI features following the [How to Add WebUI F
 
 For the design rules being evaluated against, see:
 
-- [Design-System.md](../../specs/Public/Design-System/Design-System.md) — structural tokens and patterns
-- [WebUI-PRD.md](../../specs/Public/WebUI-PRD.md) — product requirements defining what to build
+- [Design-System.md](../../specs/Design-System/Design-System.md) — structural tokens and patterns
+- [WebUI-PRD.md](../../specs/WebUI-PRD.md) — product requirements defining what to build
 
 ## Overview
 
@@ -265,8 +265,8 @@ In practice, reaching 7-8/10 is a good stopping point for most iterations. Pushi
 
 This project's design system and review briefs are at:
 
-- **Shared design system**: `specs/Public/Design-System/Design-System.md`
-- **Product briefs**: `specs/Public/Design-System/<Product>-Design-Brief.md`
+- **Shared design system**: `specs/Design-System/Design-System.md`
+- **Product briefs**: `specs/Design-System/<Product>-Design-Brief.md`
 
 ### Screenshot capture tools
 
@@ -295,7 +295,7 @@ from the `platform/` git submodule when it is checked out. This means:
   core dashboard stories. Platform stories are silently excluded.
 
 The detection uses `existsSync()` on `platform/src/` — no build errors or warnings
-when the submodule is absent. See [Platform-Commercial.md](../../specs/Public/Platform-Commercial.md)
+when the submodule is absent. See [Platform-Commercial.md](../../specs/Platform-Commercial.md)
 for which features belong to the platform layer.
 
 ### Story health check
@@ -354,7 +354,7 @@ When reviewing Electron screenshots, additionally evaluate:
 ### Figma design reference
 
 The light theme design source lives in Figma. See
-[Theme-Light-Figma.md](../../specs/Public/Design-System/Theme-Light-Figma.md) for
+[Theme-Light-Figma.md](../../specs/Design-System/Theme-Light-Figma.md) for
 file key, key frame node IDs, and MCP tool commands for extracting live design context.
 
 When comparing implementation screenshots against the design, pull the latest Figma

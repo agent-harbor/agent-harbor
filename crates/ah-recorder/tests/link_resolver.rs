@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! M4 unit tests for the executor-side eager file-link resolver and the
-//! terminal source-map scanner (`specs/Public/Click-To-Open-File.md`).
+//! terminal source-map scanner (`specs/Click-To-Open-File.md`).
 
 use ah_recorder::link_resolver::{LinkResolver, TerminalLinkScanner, WorkspaceIndex};
 use ah_rest_api_contract::{LinkResolution, SPAN_ACTIVITY};

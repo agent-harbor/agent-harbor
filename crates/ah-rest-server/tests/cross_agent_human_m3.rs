@@ -15,8 +15,8 @@
 //!
 //! @tag session-sharing
 //! @tag cross-agent-messaging
-//! @spec specs/Public/Cross-Agent-Messaging.md
-//! @spec specs/Public/Notification-Routing.md
+//! @spec specs/Cross-Agent-Messaging.md
+//! @spec specs/Notification-Routing.md
 
 use std::sync::{Arc, Mutex};
 

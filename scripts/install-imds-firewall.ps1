@@ -6,7 +6,7 @@
 #
 # STATUS: STUB — deferred to the Windows-guest milestone tracked in
 # the BI3 Outstanding Tasks section of
-# `specs/Public/Cloud-VM-Bootstrap-Wire.plan.org`.
+# `milestones/Cloud-VM-Bootstrap-Wire.plan.org`.
 #
 # The eventual implementation will use Windows Firewall outbound rules
 # scoped via the service SID (S-1-5-80-*) of the `ah-enroll` and
@@ -37,7 +37,7 @@ Write-Error @"
 install-imds-firewall.ps1 is not yet implemented.
 
 The Windows-guest IMDS-leak guard is tracked in
-`specs/Public/Cloud-VM-Bootstrap-Wire.plan.org §BI3` Outstanding Tasks.
+`milestones/Cloud-VM-Bootstrap-Wire.plan.org §BI3` Outstanding Tasks.
 The Linux equivalent (`scripts/install-imds-firewall.sh`) is the
 reference shape; the Windows port lands with the broader Windows-guest
 base-image milestone.

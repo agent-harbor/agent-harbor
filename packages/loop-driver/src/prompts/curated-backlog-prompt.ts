@@ -10,7 +10,7 @@
  * as input tokens (often cache-hit) — rather than embedded here as output
  * tokens (charged at full rate). The dispatch prompt's job is just to point.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md (CUSTOM LOOP Strategy)
+ * @see specs/Long-Horizon-Task-Execution.md (CUSTOM LOOP Strategy)
  */
 
 import type { BacklogItem } from '../strategies/curated-backlog.js';

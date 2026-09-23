@@ -1,0 +1,5002 @@
+## Agent Harbor REST Service — Purpose and Specification
+
+### Purpose
+
+- **Central orchestration**: Provide a network API to create and manage isolated agent coding sessions on demand, aligned with the filesystem snapshot model described in [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
+- **On‑prem/private cloud ready**: Designed for enterprises running self‑managed clusters or single hosts.
+- **UI consumers**: Back the WebUI and TUI dashboards; enable custom internal portals and automations.
+- **Uniform abstraction**: Normalize differences between agents (Claude Code, OpenHands, Copilot, etc.), runtimes (devcontainer/local), and snapshot providers (ZFS/Btrfs/Overlay/copy).
+
+### Non‑Goals
+
+- Replace VCS or CI systems.
+- Store long‑term artifacts or act as a package registry.
+- Provide full IDE functionality; instead, expose launch hooks and connection info.
+
+### Architecture Overview
+
+- **API Server**: Exposes REST + SSE/WebSocket endpoints to localhost only by default. Optionally persists state in a database. Also known as the server (same code path as `ah server`).
+- **WebUI Integration**: When launched via `ah webui`, the SSR server acts as a proxy for all `/api/v1/*` requests, forwarding them to the server. This enables the SSR server to implement user access policies and security controls. The daemon runs either as an in-process component (local mode) or as a subprocess/sidecar.
+- **Executors**: One or many worker processes/hosts that provision workspaces and run agents.
+- **Workspace provisioning**: Uses AgentHarborFS branches when available; can orchestrate devcontainers.
+- **Transport**: JSON over HTTPS; events over SSE (preferred) and WebSocket (optional).
+- **Identity & Access**: API Keys, OIDC/JWT, optional mTLS; project‑scoped RBAC.
+- **Observability**: Structured logs, metrics, traces; per‑session logs streaming.
+
+#### Where session data lives — and how the server reaches it
+
+Sessions split into two locations of state, and clients should not
+need to know which is which:
+
+- **Server-owned state** — durable session metadata, recording events
+  (`events.ahr`), task DAG, branch registry, AgentHarborFS snapshot CAS for
+  branches that were _captured_ server-side. Held in the API
+  server's database / blob store.
+- **Executor-owned state** — the live workspace filesystem, the
+  in-progress git working tree, AgentHarborFS branches whose head is still
+  being mutated by the agent, command-trace / PTY streams that have
+  not yet been finalized. Held only on the executor that runs the
+  session.
+
+Two classes of requests cross this split, and they take _different
+routes over the same enrollment channel_ (see [§"The enrollment
+channel"](#the-enrollment-channel-server--executor) below):
+
+1. **Push (executor → server, low latency, write-only).** Events as
+   they happen — recording append, milestone updates, status
+   transitions, agent output frames. These are produced inside the
+   executor and pushed into the server's persistent log so they
+   survive executor restarts and are queryable after the session
+   ends. Push uses the long-lived enrollment connection; the executor
+   never accepts inbound connections from the server for this.
+2. **Pull (server → executor, on demand, read-mostly).** Queries that
+   must read the live workspace — `/sessions/{id}/diff`,
+   `/diff/{path}`, `/files/...`, branch status, branch diff, branch
+   file read/write, live log/event tails. These are issued by REST
+   clients against the server; the server forwards them as RPC calls
+   over the enrollment channel to the executor, awaits the response,
+   and serializes the reply into the standard REST shape.
+
+Managed VM and devcontainer executors are ephemeral, but terminal session
+inspection is not. Before tearing down such an executor after a terminal
+launch result, the owning server MUST pull the final session diff, changed-file
+metadata, each per-file diff, and each non-deleted changed file body. It MUST
+validate and persist that data as one bounded, tenant-scoped server-owned
+inspection bundle before removing executor routes or destroying the runtime.
+The canonical remote child session id and every parent recording alias still
+bound to that exact child resolve to the same bundle. Rebound aliases are never
+captured or removed by the completing child.
+
+Terminal inspection bundles MUST survive a server restart and MUST preserve the
+normal REST redaction/share policy and ranged-file response semantics. Payloads
+with unsafe paths, inconsistent identities or file statistics, invalid base64,
+invalid content headers, too many files, or excessive individual/aggregate
+content or diff sizes cannot publish a partially validated bundle. The remote
+executor-RPC phase has a bounded deadline; any timeout or capture/publication
+error fails closed but MUST NOT prevent the subsequent runtime teardown. Once a
+validated filesystem publication starts, the server awaits it to completion so
+request cancellation cannot leave a writer publishing after route cleanup.
+Fresh failed captures leave unreadable reservation markers, while a failed
+same-child retry retains its last complete bundle. Storage is retained with the
+session metadata and reclaimed
+when its final canonical/parent session alias is explicitly deleted. Lookups
+are keyed by both authenticated tenant and session alias and fail closed on
+corruption or an unavailable requested snapshot. Live route bindings always
+take precedence over durable aliases, including for explicit snapshot queries;
+parent rebinding invalidates the superseded durable alias before replacement
+capture. Filesystem I/O, hashing, serialization/deserialization, body decoding,
+redaction, and durable response construction run outside asynchronous request
+workers. Store files and private directory leaves reject symlink substitution,
+and the next mutation sweeps crash-left temporary files and unreferenced
+bundles.
+
+Publication is crash-consistent per alias but is not a transaction spanning the
+canonical child and all parent aliases, so a crash may leave only a subset of
+those aliases readable. Fresh failed-capture reservation markers currently have
+no TTL. Orphan/temp reconciliation runs on the next durable-store mutation, not
+at server startup or on a background schedule; a server that performs no later
+mutation will retain that residue until an external or future reconciler runs.
+
+Endpoints under `/api/v1/sessions/{id}/...` MUST behave identically
+regardless of which side ultimately produces the answer. The server
+is responsible for the routing, not the client:
+
+1. If the answer is fully present in server-owned state (already
+   appended recording bytes, finalized snapshots, registered
+   branches), the server responds directly from its database.
+2. Otherwise the server forwards a pull RPC over the enrollment
+   channel and returns the executor's response, translated into the
+   REST shape.
+3. If the executor is unreachable before a terminal inspection bundle was
+   captured (enrollment connection broken, VM stopped, executor crashed), the
+   server responds with `503 Service
+Unavailable` and a machine-readable
+   `{ "code": "executor_unreachable", "executor": ... }` body so
+   clients can distinguish a "not yet captured" from a "cannot reach
+   the live data" condition.
+
+This applies to (at minimum): `/sessions/{id}/diff`,
+`/sessions/{id}/diff/{path}`, `/sessions/{id}/files/...`,
+`/sessions/{id}/logs?live=true`, `/sessions/{id}/events` SSE (live
+tail), `/agentharborfs/branches/{id}/status`,
+`/agentharborfs/branches/{id}/diff`, `/agentharborfs/branches/{id}/files/...`,
+and any future endpoint whose data can be produced only by the live
+workspace.
+
+#### The enrollment channel (server ⇄ executor)
+
+The bidirectional channel between server and executor is **the
+enrollment connection** specified in
+[Executor-Enrollment.md](../Executor-Enrollment.md). It is the
+single authenticated transport for both push and pull traffic
+between the two — for every executor, including local
+Tart/Lima/QEMU/UTM VMs spawned by a developer's own `ah` daemon
+and the third-party managed sandboxes described under
+[§"Managed-agent-sandbox attach"](#managed-agent-sandbox-attach-the-third-executor-class)
+below (where the transport is the same but the identity is a
+long-lived attach token instead of a per-VM SVID). The REST API
+does not maintain a parallel "loopback shortcut": the
+operational overhead of the production path is dominated by
+process startup, not by the transport, and a second code path
+multiplies the attack surface that has to be reviewed for every
+endpoint touching executor-resident data. **One path, used
+everywhere.**
+
+In its standard form
+([Executor-Enrollment.md §4](../Executor-Enrollment.md#4-transport-layer-executor--server)):
+
+- The executor opens **one egress QUIC connection** to the server
+  on `udp/443`, mutually authenticated with SPIFFE SVIDs.
+- The connection multiplexes:
+  - a control stream (Hello, Heartbeat, feature set);
+  - **server → executor RPC streams** (`LaunchSession`,
+    `PauseSession`, `DispatchProcess`, …) defined under
+    `ExecutorControl`;
+  - **executor → server streams** for push traffic (recording
+    frames, status, log lines);
+  - **`AttachSessionTerminal` streams** — long-lived bidirectional
+    streams carrying the session-socket follower protocol, which is
+    how a client on any machine attaches to a live session's terminal
+    (`WS /api/v1/sessions/{id}/terminal`). The server byte-pumps
+    between the client's WebSocket and this stream.
+  - **`OpenTcp` tunnel streams** for byte-pipe needs (SSH
+    pass-through today; reserved for any future port proxy).
+- Identity is SPIFFE-issued and rotated by the IdentityProvider
+  layer (`crates/ah-identity-provider/`); authorization on each
+  RPC uses the `authz_context` block validated by the server.
+
+`/recording/append` and `/recording/finalize` are HTTP-shaped
+contracts on the server side, but for enrolled executors the wire
+transport is this enrollment channel, not a fresh HTTPS connection.
+New work to add executor-resident endpoints (pull side) goes onto
+the same channel as new `ExecutorControl` RPC methods (see
+[Executor-Enrollment.md §6.3](../Executor-Enrollment.md#63-service-definition-pattern)
+for the service shape).
+
+##### Single-topology architecture: persistent executor + server
+
+The enrollment protocol has **one** deployment shape. The two
+**roles** — server and executor — have clean, non-overlapping
+responsibilities and are always present on every host that runs
+AH (including a single-developer workstation): a workstation runs
+**both** a local server **and** a local executor, and the executor
+enrolls with the local server exactly the same way a cloud VM's
+executor enrolls with a remote server.
+
+The target end state is one process per role. It is not reached
+yet: `ah server start` carries the executor role for the host's
+user-scoped enrollments, because nothing brings the executor
+process up on a workstation today — see _Where the executor role
+actually runs_ below for what that means and what would remove it.
+
+**Responsibilities, fixed**:
+
+- **Server (`ah server start`)**: the REST/SSE/WebSocket API the
+  WebUI, TUIs, and Electron apps consume. Hosts the session
+  database, the AHR recording sink, the AgentHarborFS branch registry,
+  the executor presence tracker. Does NOT mutate user filesystems.
+  Issues SVIDs to executors that redeem enrollment tokens.
+- **Executor (`ah server enrollment-agent`)**: the persistent
+  per-host daemon that drives session execution — spawning agent
+  processes, recording PTY / LLM-API frames, materializing
+  workspaces, streaming AHR records and pull-RPC responses back
+  to whichever server the session belongs to. Multiplexes
+  connections to N enrolled servers per
+  [Executor-Enrollment.md §2.2](../Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon).
+
+**Where the executor role actually runs.** `ah server start` is also
+the per-user daemon that `ah`'s auto-daemonization spawns
+(`Auto-Daemonization.md`), and in that capacity it carries the
+executor role for the host's **user-scoped** enrollments: it holds
+an enrollment pool of the `source = "auto"` rows belonging to the
+login sessions in its `HOME`, and each such connection runs the
+pull-RPC dispatcher, which spawns agent processes. So `ah server
+start` does run agent code, for `auto` rows. The
+`ah server enrollment-agent` process carries the same role for the
+host's **operator-installed** rows. The split is by provenance and
+the row sets are disjoint, so exactly one process dials for a given
+`executor_id` — see
+[Executor-Enrollment.md §2.2](../Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon).
+The reason it is split at all is that nothing brings the
+enrollment-agent up on a workstation today, so putting the `auto`
+rows in its pool would make automatic enrollment unreachable on
+precisely the machines it exists for. What removes the duality is
+the last sentence of the next paragraph actually holding — the
+auto-daemonization machinery bringing **both** processes up, not
+just the server. Until it does, `ah server start` carrying the
+executor role for `auto` rows is normative.
+
+**The local-workstation case** is just the degenerate version of
+the general topology: two processes on the same machine, talking
+to each other over a loopback-bound QUIC port. From the code's
+perspective there is no "local mode" — there is only "executor
+enrolled with server", with the special case that on a workstation
+the server is the auto-spawned local one and the executor is the
+auto-spawned local one. The auto-daemonization machinery
+(`Auto-Daemonization.md`) brings both processes up the first time
+the user runs any `ah` command.
+
+Identity infrastructure for the local case is the
+**file-based IdentityProvider**: the local server generates its
+own CA keypair the first time it runs, persists it under
+`$XDG_CONFIG_HOME/agent-harbor/server-identity.{crt,key}`, and
+issues short-lived leaf certs to every VM it enrolls and to the
+local executor. The QUIC peer policy on the executor side is
+`SanAllowlist` pinned to the local server's CA. No SPIRE server,
+no spire-agent — those land only when the operator wires up a
+shared-fleet deployment.
+
+**Idle shutdown + on-demand start.** When the local executor has
+no sessions running and no pending work for any of its enrolled
+servers (no enqueued tasks, no live recording streams, no open
+pull-RPC streams), it self-terminates after a configurable idle
+window (default 5 min). The platform's service supervisor
+(systemd / launchd / Windows Service) is responsible for bringing
+it back up on demand. Two activation channels are supported:
+
+1. **Socket activation** (preferred on systemd / launchd): the
+   supervisor owns the executor's loopback QUIC port. When the
+   server opens a connection to the executor's enrollment address
+   to dispatch a new session, the supervisor's socket-activation
+   layer materializes the executor process and hands it the
+   accepted socket.
+2. **Local server triggers**: when the server has work to
+   dispatch and the executor is not currently registered as
+   `Available` in the presence registry, the server requests its
+   service supervisor to start the executor (via `systemctl
+start`, `launchctl kickstart`, or the Windows SCM equivalent).
+
+The executor's idle window is per-server: shutdown happens only
+when _every_ enrolled server reports no pending work, and the
+server-side activation knows to spin it back up when work appears
+for any of them. The dormant systemd unit shipped by M12 and the
+group-based permission model from M11 are the building blocks; M14
+presence transitions ("Lost"/"Reaped") are the trigger for the
+server-side activation. Idle shutdown is opt-out via
+`ah enroll daemon set --idle-shutdown=never`.
+
+**Multi-server enrollment** is how a workstation joins a wider
+fleet. The same local executor enrolls with additional remote
+servers, and for the user's own machine this happens
+**automatically**: signing in with `ah login` gives the daemon a
+platform session, and the daemon self-enrolls this host with that
+server for as long as it runs (see
+[Executor-Enrollment.md §2.4](../Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
+`ah enroll install --remote-server https://team.example.com`
+remains available for hosts nobody is interactively signed in to —
+shared build machines, cloud VMs, air-gapped deployments — and for
+promoting an automatic enrollment to an operator-managed one.
+Either way the user's local UIs can continue to point at the local
+server (default) or be directed at a remote one. The
+executor's loyalty is per-session: each session is owned by one
+enrolled server, and per-enrollment SVID isolation guarantees
+that records and pull-RPCs flow to the right one.
+
+**What never changes** regardless of which server a session is
+enrolled with:
+
+- The bootstrap-payload shape and the per-VM `ah-bootstrap` →
+  `ah-enrollment-daemon` lifecycle.
+- The QUIC stream multiplex (control + `ExecutorControl` RPC +
+  recording push + pull RPC + `OpenTcp`).
+- The `/sessions/{id}/{diff,files,...}` routing — server
+  consults the session's executor row, dispatches a pull RPC
+  over the enrollment connection.
+- The presence state machine (`Available` → `Degraded` → `Lost`
+  → `Reaped`) — same thresholds, same reconnect logic.
+
+#### Credential bootstrap for cloud VM images
+
+Cloud VM images (and the local VM images they derive from) are
+public artifacts: **the image content MUST NOT contain any
+long-lived secrets**. A baked-in SSH host key, server URL, or
+enrollment credential leaks to every VM ever spawned from that
+image, so any compromise of one image-derived VM compromises every
+other instance of the image.
+
+The provisioner therefore injects two credentials at first boot
+using the cloud's native per-instance configuration mechanism
+(`user-data` / cloud-init for most providers, the equivalent
+metadata channel for Tart/Lima/QEMU locally), and both credentials
+are scoped to the single VM they were issued for:
+
+1. **Creator-to-VM credential** (administrative back door for the
+   provisioner). The daemon — _not_ the human user — generates a
+   fresh ephemeral SSH keypair per VM, holds the private half in
+   memory or in `$XDG_RUNTIME_DIR` with `0600`, and emits the
+   public half into the VM's `user-data` so cloud-init writes it
+   to `~admin/.ssh/authorized_keys`. The keypair is discarded when
+   the VM is destroyed. This credential exists ONLY for break-glass
+   administrative actions (debugging stuck enrollment, force-
+   killing the in-VM `ah`, post-mortem capture). It is NOT used
+   for routine operation — routine operation is the QUIC RPC
+   channel. The VM's local policy MAY further restrict the
+   `authorized_keys` entry to a `from=` clause naming the
+   provisioner's address.
+
+2. **VM-to-server credential** (the executor's identity for the
+   enrollment channel). The server mints a short-lived
+   **enrollment token** — a JWT scoped to: server URL, server's
+   expected SPIFFE ID, tenant, project, allowed feature set,
+   one-time `jti`, narrow expiry (≤ 15 min) — and the daemon
+   embeds it in the same `user-data` payload at a well-known path
+   (e.g. `/var/lib/ah/enrollment.json`). At first boot,
+   `ah enroll install --bootstrap /var/lib/ah/bootstrap.json` (image-baked, run as part of `ah-bootstrap.service` seeding the enrollment registry; the running `ah-enrollment-daemon.service` then performs the JWT redemption)
+   posts the token to `POST /api/v1/executors/enroll` on the named
+   server. The server validates the JWT, MUST reject any replay
+   of the same `jti`, and either returns a fresh X.509 SVID +
+   trust bundle directly or registers a SPIRE workload entry that
+   the in-VM SPIRE agent then materializes via the Workload API.
+   Once the SVID is in hand, the in-VM `ah` opens the QUIC
+   connection and the enrollment token is no longer needed. **The
+   token does not grant any privilege after redemption.** A server
+   that has lost the enrolled VM (e.g. tenant rotation, daemon
+   crash with VM still alive) MAY revoke the executor's SPIFFE
+   registration; the next SVID rotation then fails and the
+   in-VM `ah` shuts down.
+
+Cloud providers with their own instance identity document (AWS
+IMDSv2, GCP metadata server, Azure managed identity) MAY substitute
+a SPIRE cloud-IID node attestor for the enrollment-token step. The
+IID is fetched at boot, presented to the server, and validated
+against the cloud's signing keys; the rest of the flow is
+unchanged. This is preferred where available because it removes
+the token-injection step from the trust path.
+
+Per-session credentials that the agent needs _after_ enrollment
+(third-party LLM tokens, the M5 "credential mount manifest", Git
+forge tokens) are delivered over the established QUIC channel as
+part of the `LaunchSession` payload — they ride the same mTLS-
+authenticated, tenant-scoped channel as every other RPC. They are
+not baked into the image and not exposed via filesystem mounts
+that a co-tenant process on the VM could enumerate.
+
+The same credential-bootstrap protocol applies to local
+Tart/Lima/QEMU VMs spawned by an `ah` daemon: the daemon plays the
+role of both provisioner and server, mints enrollment tokens for
+itself, and injects them via the local hypervisor's user-data
+mechanism (Tart `--mount tag=...`, Lima `cloud-init`, QEMU
+`-smbios` / `-fw_cfg`). There is no separate "local mode" in the
+trust model; only the network distance differs.
+
+> Note (implementation status, 2026-06): Dev-VM-Sessions M4-M6 currently
+> ship an interim transport that uses an SSH `-R` reverse tunnel plus a
+> Tart `--dir`-mounted "credential manifest" (see
+> [Dev-VM-Sessions.md](../Dev-VM-Sessions.md)). That predates this
+> single-path decision. It satisfies the developer-workstation case
+> functionally but does not meet the security model described here
+> (filesystem-mounted credentials, no enrollment token, no SVID
+> rotation). Treat it as a legacy path slated for replacement by the
+> enrollment-channel flow above; do not extend it to new endpoints.
+
+#### Managed-agent-sandbox attach (the third executor class)
+
+The two preceding sections assume AH (or its daemon) controls the
+executor's provisioning step — either via a long-lived SPIRE
+enrollment (Class 1, local workstation; Class 2 at the
+host-machine level) or via a per-VM first-boot bootstrap (Class 2,
+cloud VMs). A third class of executor — **managed agent sandboxes**
+such as Codex Cloud / ChatGPT Codex, Google Jules, GitHub Coding
+Agent, Claude.ai Code's hosted sandbox, Cursor's hosted agents —
+does not give AH that control:
+
+- The third-party provider owns the VM and its lifecycle.
+- The provider starts the agent process; AH does not.
+- AH cannot inject a bootstrap payload at boot, cannot mint a
+  per-VM SVID, cannot run a session-launch RPC.
+- What AH _can_ do is rely on the user's task prompt to instruct
+  the agent to invoke `ah agent inject-into-parent`, which hot-attaches
+  AH's instrumentation to the running agent process and then
+  opens the standard enrollment-channel connection.
+
+The identity model is correspondingly different — instead of a
+per-VM SVID rotated by SPIRE, the sandbox holds a **long-lived,
+per-user attach token** baked into its persistent cached
+environment. The QUIC enrollment channel authenticates with the
+token instead of with mTLS-and-SVID, but otherwise carries the
+same push (recording append) and pull (diff/files/branch) traffic
+as Classes 1 and 2.
+
+The full design — Stage-A persistent-environment setup, Stage-B
+per-task injection (with the mechanism fallback chain:
+`ptrace` → `LD_PRELOAD` → PATH-wrap shim), Stage-C teardown,
+MITM-proxy capture of LLM-API traffic, server endpoints
+(`POST /api/v1/executors/sandbox-attach`, the user-scoped
+attach-token CRUD), per-provider setup-snippet templates, and the
+recording-coverage banner the WebUI surfaces so missing-AHR-data
+isn't mistaken for inactivity — is normative in
+[Managed-Agent-Sandbox-Executor.md](../Managed-Agent-Sandbox-Executor.md).
+
+Recording-coverage caveat in one line: a Class-3 session's AHR
+timeline begins when the agent invokes `ah agent inject-into-parent`, not
+when the provider's agent process starts. Anything the agent did
+before the injection call is unrecorded; the WebUI surfaces this
+explicitly so missing data and inactivity are visually distinct.
+
+#### Implementation campaign — the five tracks that retire the interim path
+
+Implementing the single-path design above and retiring the interim
+SSH-tunnel transport is sequenced across six tracks. Per-track plan
+files (acceptance criteria, owning crates, exact existing tests
+to extend and new tests to add per milestone) live alongside the
+relevant spec docs:
+
+| Track | Plan file                                                                                                                                                     |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CB    | [Executor-Enrollment.plan.org](../../milestones/Executor-Enrollment.plan.org) M13 — server-side =POST /api/v1/executors/enroll= + bootstrap-pickup            |
+| BI    | [Cloud-VM-Bootstrap-Wire.plan.org](../../milestones/Cloud-VM-Bootstrap-Wire.plan.org) — per-platform renderer + in-image services + IMDS guards + Packer gate |
+| QC    | [Executor-Enrollment.plan.org](../../milestones/Executor-Enrollment.plan.org) M15 — push + pull RPCs over the enrollment channel                              |
+| LS    | (track plan deferred — minor scope; covered ad-hoc inside QC)                                                                                                 |
+| LR    | (track plan deferred — purely deletion work after CB+BI+QC+LS)                                                                                                |
+| MS    | [Managed-Agent-Sandbox-Executor.plan.org](../../milestones/Managed-Agent-Sandbox-Executor.plan.org) — Class-3, gated on per-provider PoC                      |
+
+Track summaries:
+
+- **CB — Credential Bootstrap (server side).** Mint & redeem
+  enrollment-token JWTs; SPIRE workload-registration helper or
+  direct cert-issuance path; jti replay-prevention store;
+  revocation API; second-stage pickup endpoint
+  (`POST /api/v1/executors/bootstrap-pickup/{vm_id}`) per
+  [Cloud-VM-Bootstrap-Wire.md §5](../Cloud-VM-Bootstrap-Wire.md#5-payload-too-large-fallback-second-stage-fetch).
+
+- **BI — Base-Image bootstrap-aware.** Per-platform image-recipe
+  changes spelled out in
+  [Cloud-VM-Base-Images.md §3](../Cloud-VM-Base-Images.md#3-base-image-contents):
+  add `spire-agent`, `ah-bootstrap.service`, `ah-enrollment-daemon.service`,
+  IMDS firewall rules, macOS `ah-bootstrap` LaunchDaemon; remove
+  any baked-in `authorized_keys`, default passwords, or host keys;
+  Packer-time guard fails the build if a credential artifact
+  survives.
+
+- **QC — QUIC streams for push + pull.** New executor → server
+  "Recording" stream class on the enrollment connection feeding
+  the same `AhrEventWriterRegistry` as `/recording/append`;
+  in-VM recorder backend that writes frames over the stream;
+  `ExecutorControl` pull RPCs (`GetSessionDiff`,
+  `GetSessionDiffPath`, `ListBranches`, `BranchStatus`,
+  `ReadBranchFile`, `WriteBranchFile`, `GetSessionLogs`,
+  `StreamSessionEvents`); server REST handlers route to executor
+  when the session is executor-resident; `503 +
+executor_unreachable` error contract.
+
+- **LS — LaunchSession secrets.** Extend
+  `ExecutorControl.LaunchSession` with a `session_secrets` block;
+  in-VM session start materializes secrets to per-session tmpfs
+  with `0600`; cleanup on session end. Drops the Tart `--dir`
+  credential-mount manifest (M5).
+
+- **LR — Legacy Retirement.** **Completed (2026-06-11)** —
+  the M4–M6 SSH-`-R` tunnel + `ah-vm-cred-bootstrap` shell
+  script + M5 `--dir` cred-mount helpers were deleted from the
+  tree as the final deliverable of
+  [Legacy-Retirement-Integration.plan.org §LR4](../../milestones/Legacy-Retirement-Integration.plan.org).
+  The `--legacy-vm-transport` CLI escape hatch was also
+  removed. The live `ah agent start --sandbox vm` flow now
+  goes through the LR3 daemon `vm-sessions/launch` endpoint
+  and dispatches via `QuicExecuteAgentDispatcher` over the
+  M15 QUIC enrollment channel. The retired files are pinned
+  out of existence by
+  `crates/ah-cli/tests/legacy_files_removed.rs`.
+
+- **MS — Managed-Agent-Sandbox attach** _(currently in `discovery`
+  substate)_. The third-executor-class track for Codex Cloud /
+  Jules / GitHub Coding Agent / Claude.ai Code / Cursor hosted
+  sandboxes. Per-user attach-token mint and revocation REST
+  endpoints; the `crates/ah-managed-sandbox/` runtime that ships
+  the `ah agent inject-into-parent` command (with the `ptrace` →
+  `LD_PRELOAD` → PATH-shim fallback chain) and the MITM-proxy that
+  captures LLM-API traffic; per-provider setup-snippet templates
+  served by the WebUI; WebUI coverage banner so missing data and
+  inactivity don't look identical. Detailed milestone breakdown
+  MS1–MS6 in
+  [Managed-Agent-Sandbox-Executor.md §9](../Managed-Agent-Sandbox-Executor.md#9-implementation-campaign--ms-track).
+  **None of the MS milestones ships user-visible feature work
+  until at least one provider's end-to-end PoC succeeds** — the
+  injection model is currently unvalidated against any real
+  managed sandbox; see
+  [Managed-Agent-Sandbox-Executor.md §10](../Managed-Agent-Sandbox-Executor.md#10-feasibility-caveat--poc-required-per-provider).
+  If every PoC fails the track is withdrawn and Class-3 falls
+  back to per-provider integration via the provider's own
+  recording API (a much weaker path that this campaign would not
+  cover).
+
+Track ordering: **CB and BI run in parallel** (server-side
+endpoint and image-side bootstrap are independent), gated by **QC**
+(transport on top of established enrollment) and then **LS**
+(per-session secrets over QUIC), with **LR** removing the legacy
+code last so a regression in any earlier track can fall back to
+the interim path during development. **MS** depends on QC (same
+transport, different identity provider) and can proceed in
+parallel with CB/BI/LS once QC lands.
+
+### Core Concepts
+
+- **Task**: A user-entered prompt/request to perform some coding work.
+- **Session**: The running instance of one or more agent-software instances working on a particular task; owns a per‑session workspace and has its own lifecycle and logs.
+- **Workspace**: Isolated filesystem mount realized by snapshot provider or copy, optionally inside a devcontainer.
+- **Runtime**: The execution environment for the agent (devcontainer/local), plus resource limits.
+- **Agent**: The tool performing the coding task (e.g., Claude Code, OpenHands), with configuration for version, count, and settings.
+
+### Lifecycle States
+
+`queued → provisioning → running → pausing → paused → resuming → running → stopping → stopped → completed | failed | cancelled`
+
+### Security and Tenancy
+
+- **AuthN**: API Keys, OIDC (Auth0/Keycloak), or JWT bearer tokens.
+- **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
+- **Network policy**: Egress restrictions and allowlists per session.
+- **Secrets**: Per‑tenant secret stores mounted as env vars/files, never logged.
+
+### API Conventions
+
+- **Base URL**: `/api/v1`
+- **Content type**: `application/json; charset=utf-8`
+- **Idempotency**: Supported via `Idempotency-Key` header on POSTs.
+- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`.
+- **Filtering**: Standard filters via query params (e.g., `status`, `agent`, `projectId`).
+- **Errors**: Problem+JSON style:
+
+```json
+{
+  "type": "https://docs.example.com/errors/validation",
+  "title": "Invalid request",
+  "status": 400,
+  "detail": "repo.url must be provided when repo.mode=git",
+  "errors": { "repo.url": ["is required"] }
+}
+```
+
+### Data Model (high‑level)
+
+- **Session**
+  - `id` (string, ULID/UUID)
+  - `tenantId`, `projectId` (optional)
+  - `task`: prompt, attachments, labels
+  - `agents`: array of agent configurations (type, version, count, settings)
+  - `runtime`: type, devcontainer config reference, resource limits
+  - `workspace`: snapshot provider, mount path, host, devcontainer details
+  - `vcs`: repo info and delivery policy (PR/branch/patch)
+  - `status`, `startedAt`, `endedAt`
+  - `links`: SSE stream, logs, IDE/TUI launch helpers
+
+### Endpoints
+
+#### Health and Version
+
+- `GET /api/v1/healthz` → liveness probe. Returns `200 OK` when the HTTP server is running.
+- `GET /api/v1/readyz` → readiness probe. Returns `200 OK` only when required server dependencies are initialized.
+- `GET /api/v1/version` → build/version metadata for clients and diagnostics.
+- `GET /api/v1/openapi.json` → generated OpenAPI schema for the REST service. `/openapi.json` remains available as a compatibility alias for tools that expect the schema at the server root.
+- `GET /docs/` → Swagger UI for the generated schema.
+
+#### Platform Capabilities
+
+- `GET /api/v1/platform/capabilities`
+
+Returns the deployment's runtime configuration so clients can show or hide features at startup. Always returns `200 OK`.
+
+Response:
+
+```json
+{
+  "mode": "local",
+  "auth": false,
+  "billing": false,
+  "teams": false,
+  "managedExecutors": false,
+  "pdfExport": false
+}
+```
+
+Field semantics:
+
+- `mode`: one of `"local"` (single user, no platform features), `"self_hosted"` (single-user platform features enabled, e.g., billing dashboards for the operator), or `"hosted"` (multi-tenant platform with full teams/billing).
+- `auth`: `true` if the server enforces authentication.
+- `billing`: `true` if billing-related endpoints (`/api/v1/billing/*`, customer portal, etc.) are wired and a billing portal URL is configured.
+- `teams`: `true` if multi-tenant org/team management is enabled.
+- `managedExecutors`: `true` if the server offers managed remote executors that clients can provision.
+- `pdfExport`: `true` if server-side PDF conversation export is configured.
+
+WebUI clients call this on startup to gate platform-only UI (executor provisioning, org settings, billing pages) so a local-mode server doesn't show dead controls.
+
+#### Create Task / Session
+
+- `POST /api/v1/tasks`
+
+> **Durability, idempotency, and active-active semantics.** When a task/
+> session causes the server to provision execution substrate (a cloud VM,
+> devcontainer, pod, or Nomad alloc), the server records a durable
+> **instance lease** (`state=creating`) and **commits it before** invoking
+> the substrate — so a crash or hot upgrade mid-launch never orphans a
+> billing resource. See
+> [Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md).
+> Two contract implications:
+>
+> - **Idempotency key.** Clients SHOULD send an `Idempotency-Key` header
+>   on `POST /api/v1/tasks` (and other instance-creating mutations). The
+>   server maps it to the lease so a retried request after a network blip
+>   or a replica failover returns the original task/lease rather than
+>   provisioning a second instance.
+> - **Team-sharded routing.** The server fleet is active-active but
+>   ownership is **sharded by team**: each team is owned by one replica at
+>   a time (see the HA spec §4). Cross-team reads (e.g. "list my teams")
+>   are served by any replica off the shared backend; **team-scoped
+>   mutations and live session control route to that team's owning
+>   replica** (load-balancer hash on the team/workspace, or a transparent
+>   proxy/redirect). This is invisible to clients beyond the usual
+>   redirect-following. A session's terminal state is only reported after
+>   its instance lease is confirmed terminal (resource actually gone).
+
+Request (current `CreateTaskRequest` contract):
+
+```json
+{
+  "tenantId": "acme",
+  "projectId": "storefront",
+  "prompt": "Fix flaky checkout tests and show failing output.",
+  "repo": {
+    "mode": "git",
+    "url": "https://github.com/acme/storefront.git",
+    "branch": "feature/agent-task",
+    "commit": null
+  },
+  "runtime": {
+    "type": "devcontainer",
+    "devcontainerPath": ".devcontainer/devcontainer.json",
+    "resources": { "cpu": 4, "memoryMiB": 8192 }
+  },
+  "workspace": {
+    "snapshotPreference": ["zfs", "btrfs", "overlay", "copy"]
+  },
+  "agents": [
+    {
+      "type": "claude",
+      "version": "latest",
+      "count": 1,
+      "settings": {
+        "model": "sonnet",
+        "maxTokens": 8000
+      }
+    }
+  ],
+  "sandbox": {
+    "mode": "static",
+    "allow-network": true,
+    "containers": true,
+    "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    "limits": {
+      "pids-max": 2048,
+      "memory-max": "4G"
+    }
+  },
+  "secretShielding": {
+    "mode": "strict",
+    "patterns": true,
+    "secrets": [{ "from-files": [".env", "**/*.pem"], "from-env": ["DATABASE_URL"] }]
+  },
+  "output": {
+    "format": "text",
+    "flavor": "native",
+    "nonInteractive": false
+  },
+  "delivery": {
+    "mode": "pr",
+    "targetBranch": "main"
+  },
+  "fleet": {
+    "mode": "multiOs",
+    "shape": {
+      "linux": { "min": 1, "max": 2 },
+      "macos": { "min": 1, "max": 1 },
+      "windows": { "min": 0, "max": 1 }
+    },
+    "requiredHosts": ["linux-build-01"],
+    "optionalHosts": ["windows-11-01"],
+    "leader": {
+      "os": "linux",
+      "host": "linux-build-01"
+    }
+  },
+  "requires": [{ "feature": "gpu.cuda", "versionReq": ">=12.0" }],
+  "labels": { "priority": "p2" },
+  "webhooks": []
+}
+```
+
+**Declaring what the work needs** is done through the top-level `requires` array, which is separate from `fleet`. `fleet` picks how many hosts of which OS and which hosts by name; `requires` constrains what any host running this task must be able to **do**, in the capability vocabulary executors already advertise ([Executor-Enrollment.md §Capability advertisement](../Executor-Enrollment.md)). Without it a caller could say "give me a macOS host" or "give me host X" but not "this task needs a CUDA executor".
+
+It is deliberately not a key inside `fleet`, because setting `fleet` selects multi-host fleet execution and runs host assignment — a task that merely needs a GPU must not become a fleet task by saying so. The two compose.
+
+Entries accept a short form (`{ "feature": "os.windows" }`, with an optional `attributes` map for equality constraints) or the explicit `RequiredFeature` shape (`name`, `versionReq`, `attributeConstraints`, `scopeRequired`). Both deserialize into the one type the placement matcher takes.
+
+`requires` here is the **outer bound** of the task's envelope. A sub-session (`POST /tasks/{id}/sub-sessions`) or a task-graph node may declare its own `requires`, and the two lists are matched together as a conjunction — which can only ever narrow the reachable set, never extend it. Work whose requirements no member of the task's fleet satisfies is refused with `409 { "error": "no_matching_executor", "unmet": [{ "name": "os.windows", "reason": "..." }] }`, naming the feature that was missing rather than landing somewhere wrong.
+
+Each entry of `agents` may also carry a `tier` name. That mapping is what a sub-session's `tier` field resolves against: the caller names `heavy`, the server resolves it, and no response says which agent or model backed it. A task that declares no tiers resolves every tier to its own agent; a task that declares some **refuses** a tier it does not declare rather than falling back to its most capable agent. See [Task-Orchestration-SDK.md §Requirements, not resources](../Task-Orchestration-SDK.md).
+
+**Pinning a task to a specific executor** is done through the `fleet` block by declaring a single-host fleet:
+
+```json
+"fleet": {
+  "mode": "single",
+  "requiredHosts": ["executor-a"]
+}
+```
+
+Earlier drafts of this request accepted a parallel `workspace.executionHostId` field for the same purpose; that field has been removed in favor of the unified `fleet.requiredHosts` mechanism so there is exactly one way to express host preference. Callers updating from the legacy field should move the value into `fleet.requiredHosts`. Servers accept the legacy field for one release for backward compatibility but ignore it.
+
+**Workspace vs Repository.** Agent Harbor distinguishes between a **workspace** and a **repository**:
+
+- A **repository** is a single VCS root (a Git repo, identified by `url` + `branch` + optional `commit`). The `repo` field on this request describes the repository the agent will operate on.
+- A **workspace** is the broadest local scope — a directory that contains one or more repository roots as children. Workspaces own the resources tasks consume: the Agent Memory, the Manager Agent instance, and the set of running tasks themselves. See [Workspaces.md](../Workspaces.md) for the full definition, the workspace auto-detection algorithm, and server registration semantics.
+- Single-repository workspaces (the common case) are implicit: the repo root is its own workspace. The `repo` field in this request body is sufficient. Multi-repository workspaces are auto-detected on the executor side per [Workspaces.md §Auto-Detection Algorithm](../Workspaces.md#auto-detection-algorithm); future revisions of this request will allow callers to declare the workspace explicitly when they want to override detection.
+- Within a workspace, the **semantic index** is maintained per-repository (a workspace-level search fans out across constituent repo indexes). Memory files and Manager Agent state are workspace-scoped.
+
+The `workspace` field on this request configures workspace-level _execution preferences_ such as snapshot backend selection rather than identifying the workspace itself — the workspace identity comes from the repo URL + the executor's local directory layout. Executor host pinning is configured through `fleet.requiredHosts`.
+
+Notes:
+
+- `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
+
+- `extras` is an optional `ExtrasRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extras](../Extras.md) selection:
+
+  ```json
+  "extras": {
+    "with": [
+      { "name": "figma-wireframing" },
+      { "name": "repo-stats", "version": "1.0.0", "options": { "window": "90d" } }
+    ],
+    "without": ["legacy-linter"],
+    "roles": {
+      "reviewer": {
+        "with": [{ "name": "spec-review" }],
+        "without": []
+      }
+    }
+  }
+  ```
+
+  - Each `with` entry is a structured `{ name, version?, options? }` (not a bare name), so a per-task option map layers over the resolved scope options for that one task. `without` entries are bare names and always win over a simultaneous `with`.
+  - `roles.<role>` carries a per-role `{ with, without }` selection for a session-loop sub-agent (`planning` / `implementation` / `reviewer` / …) or a review role; each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without`. Only `affects_sessions = true` Extras are eligible per-role.
+  - The server resolves the effective set from the merged `extras.*.enabled` keys (the union of the tenant / team / workspace / repo enabled Extras by construction, with fragment `enforced` pins applied during the merge) → these overrides → the paid-SKU entitlement gate + disabled-state clamp. An Extra whose merged `extras.<name>.disabled` key is `true` is excluded and surfaced with its remediation (`extras.<name>.remediation-file` markdown when set, else the inline `extras.<name>.remediation` string) rather than injected.
+
+- `output` is a required field that configures agent output behavior. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
+  - `format`: one of `"text"`, `"basic-text"`, `"json"`, `"stream-json"` (default: `"text"`).
+  - `flavor`: one of `"native"`, `"ah"` (default: `"native"`).
+  - `nonInteractive`: boolean (default: `false`).
+  - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honored natively by the selected agent (rather than silently falling back to the closest supported combination).
+
+- `agents` (required): Array of agent configurations for task execution. REST clients should use the client JSON shape:
+  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
+  - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
+  - `settings.model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
+  - `count`: Number of instances to spawn (default: 1)
+  - `settings`: Agent-specific key-value settings; `model` is promoted to the typed model field internally
+  - `displayName` (optional): Display name for UI purposes
+  - `acpStdioLaunchCommand` (optional): Custom ACP agent command for `acp` agent type. This allows spawning custom ACP-compatible agents via stdio.
+    - `binary`: Path to the executable (e.g., `"mock-agent"`)
+    - `args`: Array of arguments (e.g., `["--scenario", "/path/to/scenario.yaml"]`)
+    - Alternative: String form accepted (e.g., `"mock-agent --scenario /path/to/scenario.yaml"`)
+  - Generated Rust/OpenAPI clients may also use the native shape `{ "agent": { "software": "Acp", "version": "latest" }, "model": "mock-agent", ... }`, where `software` uses the generated enum names.
+
+  **Example with custom ACP agent:**
+
+  ```json
+  "agents": [
+    {
+      "type": "acp",
+      "version": "latest",
+      "count": 1,
+      "settings": {
+        "model": "mock-agent"
+      },
+      "acpStdioLaunchCommand": {
+        "binary": "mock-agent",
+        "args": ["--scenario", "/path/to/scenario.yaml"]
+      }
+    }
+  ]
+  ```
+
+  This is equivalent to the CLI flag `--acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"`.
+
+- `llmProvider` (optional): Configures the LLM backend for agent execution. When specified, the REST server may automatically enable the LLM API Proxy for API style translation or statistics gathering:
+
+  ```json
+  "llmProvider": {
+    "apiStyle": "openai",
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-...",
+    "model": "gpt-4"
+  }
+  ```
+
+  - `apiStyle`: Provider's API format (`"openai"` or `"anthropic"`). Used to determine if translation is needed.
+  - `baseUrl`: Base URL for the LLM provider API (e.g., `"https://api.openai.com/v1"` for OpenAI, `"https://api.anthropic.com"` for Anthropic)
+  - `apiKey`: API key for authentication with the provider
+  - `model` (optional): Model identifier to use (e.g., `"gpt-4"`, `"claude-3-opus-20240229"`)
+
+  **Automatic Proxy Enablement:** When `llmProvider` is configured and the provider's `apiStyle` differs from the agent's native style, the LLM API Proxy is automatically enabled for format translation:
+  - OpenCode, Codex, Goose: Native OpenAI format → proxy enabled if `apiStyle: "anthropic"`
+  - Claude Code: Native Anthropic format → proxy enabled if `apiStyle: "openai"`
+
+  **Agent Environment Configuration:** When `llmProvider` is specified, the server automatically configures each agent type with the appropriate environment variables:
+
+  | Agent           | Environment Variables                                            |
+  | --------------- | ---------------------------------------------------------------- |
+  | **OpenCode**    | `OPENAI_BASE_URL` (with `/v1` suffix), `OPENAI_API_KEY`          |
+  | **Codex**       | `OPENAI_BASE_URL` (with `/v1` suffix), `CODEX_API_KEY`           |
+  | **Claude Code** | `ANTHROPIC_BASE_URL` (without `/v1` suffix), `ANTHROPIC_API_KEY` |
+  | **Goose**       | `OPENAI_HOST` (without `/v1` suffix), `OPENAI_API_KEY`           |
+
+  The server normalizes the `baseUrl` appropriately for each agent:
+  - For OpenAI-native agents (OpenCode, Codex): Ensures URL ends with `/v1`
+  - For Anthropic-native agents (Claude Code): Uses URL without version suffix
+  - For Goose: Uses host-only URL format as required by Goose's configuration
+
+- `statistics` (optional): Configures token counting and request logging. When enabled, requires the LLM API Proxy:
+
+  ```json
+  "statistics": {
+    "gatherTokenStats": true,
+    "logLlmRequests": false
+  }
+  ```
+
+  - `gatherTokenStats`: Enable token counting and cost estimation. Results are included in task completion events.
+  - `logLlmRequests`: Enable full request/response logging for debugging. Generates large log volumes.
+
+  **Note:** Both statistics features require the LLM API Proxy to intercept traffic, so enabling either will automatically spawn the proxy even if no API style translation is needed.
+
+- `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
+  - `mode`: Sandbox operating mode
+    - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
+    - `"static"`: Read-only with blacklists, no interactive gating
+  - `allow-network`: Enable internet egress via slirp4netns
+    - `false` (default): Loopback-only networking
+    - `true`: Outbound internet access enabled
+  - `containers`: Allow rootless containers inside the sandbox
+    - `true` (default): Enables `/dev/fuse`, delegated cgroup subtree, and pre-allowed storage directories. Agents commonly need containers (e.g. to run dev environments or build containers), so this is permissive by default.
+    - `false`: Containers disabled.
+  - `vm`: Allow VMs inside the sandbox
+    - `true` (default): Allows running VMs with QEMU user-mode networking.
+    - `false`: VMs disabled.
+  - `allow-kvm`: Expose `/dev/kvm` for VM hardware acceleration (only effective when `vm` is enabled).
+    - `true` (default on Linux hosts with `/dev/kvm` present): Hardware acceleration available.
+    - `false`: Forces VMs to use software emulation only.
+  - `debug`: Enable debugging/ptrace inside the sandbox
+    - `true` (default): Debuggers can attach to sandbox processes — required for agents that drive debuggers as a tool.
+    - `false`: ptrace disabled.
+  - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
+  - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
+  - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
+  - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`)
+  - `limits`: Resource limits via cgroups v2. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
+    - `pids-max`: Maximum number of processes (default: 1024)
+    - `memory-max`: Hard memory limit. Default is **80% of the executor host's physical memory** as reported by the platform at task creation time; the server computes the value when the field is omitted from the request. Specify an explicit value (`"2G"`, `"500m"`, …) to override.
+    - `memory-high`: Memory high watermark for reclaim. Default is **half of `memory-max`** (so 40% of physical memory when `memory-max` is also defaulted).
+    - `cpu-max`: CPU quota/period (default: `"80000 100000"` = 80% of one core).
+    - `io-max`: I/O throttle settings. No default — unlimited unless specified.
+
+- `secretShielding` (optional): Enables **Outbound Secret Shielding** for the session — the LLM proxy reversibly tokenizes local project secrets so they never reach the provider, restoring them on the response so the agent stays functional. See [Outbound-Secret-Shielding](../Outbound-Secret-Shielding.md) and the `[secret-shielding]` config in [Configuration](../Configuration.md). Server-provided values merge over the executor's user/project/org config.
+  - `mode`: `"off"` | `"on"` | `"strict"`. `strict` blocks outbound bodies it cannot fully scan; it requires monitoring enabled (a `strict` request with monitoring disabled is rejected with `409`).
+  - `patterns`: Enable the detect-secrets-style backstop for undeclared secrets.
+  - `secrets`: Array of known-value sources — `from-files` (paths/globs), `from-env` (variable names), `values` (literals/secret-store refs), and optional `min-length`. The executor resolves the secret **values** locally at session start; the real values are never returned to the API caller, written to AHR records, or included in events. `SecretShielded` / `SecretLeakBlocked` / `SecretShieldDegraded` observations (carrying secret name/source and counts only) are surfaced on `/sessions/{id}/events`.
+
+- `fleet` is an optional field that configures multi-OS fleet execution (see [Multi-OS Testing](../Multi-OS-Testing.md)):
+  - `mode`: Fleet execution mode
+    - `"single"` (default): Execute on a single executor
+    - `"multiOs"`: Execute with a leader and one or more followers across multiple OSes
+  - `shape`: OS requirements with min/max counts. The server selects available executors matching these constraints.
+    - Each OS key (`linux`, `macos`, `windows`) can specify:
+      - `min`: Minimum required executors (hard requirement, task fails if unmet)
+      - `max`: Maximum executors to use (soft limit)
+    - Example: `{ "linux": { "min": 1, "max": 2 }, "macos": { "min": 1 } }` requires at least 1 Linux and 1 macOS
+  - `requiredHosts`: Specific hosts that MUST participate (hard requirement, task fails if unavailable)
+  - `optionalHosts`: Specific hosts to include if available (soft requirement)
+  - `leader`: Leader selection configuration
+    - `os`: Preferred OS for leader (Linux recommended for CoW snapshot support)
+    - `host`: Specific host to use as leader (takes precedence over `os`)
+  - When both `requiredHosts` and `shape` are specified, the shape is filled with available hosts after required hosts are assigned
+  - If the fleet requirements cannot be satisfied, the server returns `409 Conflict` with details on unmet requirements
+
+- `taskExecutor` (optional): Configures the task execution engine:
+
+  ```json
+  "taskExecutor": {
+    "engine": "agent-harbor",
+    "nodejsInterpreter": "auto"
+  }
+  ```
+
+  - `engine`: Execution mode
+    - `"native"` (default for REST API): Execute directly — the server creates sessions and spawns agents immediately.
+    - `"agent-harbor"` (alias `"ah"`): Launch the TypeScript Loop Driver for orchestrated multi-phase execution. The loop driver manages the full session lifecycle: manager agent → strategy selection → implementation → review → supervisor approval. Sessions are created by the loop driver via the REST API, so `session_ids` in the response will be empty.
+    - `"manager-harness"` (alias `"mh"`, experimental): Orchestrated execution via the Manager Harness — an LLM-driven coordinator that uses the REST API to spawn and supervise sessions. Coexists with `"agent-harbor"` as an alternative loop strategy; see [Long-Horizon Task Execution §Manager Agent Execution Modes](../Long-Horizon-Task-Execution.md#manager-agent-execution-modes) for the relationship between the two engines.
+  - `nodejsInterpreter` (optional): Node.js interpreter for the loop driver
+    - `"auto"` (default): Try Electron first, fall back to system `node`
+    - `"electron"`: Use bundled Electron binary
+    - Path string: Use specific Node.js binary
+
+  Note: the iterative-planning feature (see [`../Iterative-Planning.md`](../Iterative-Planning.md)) is implemented entirely on the prompt side. The CLI / TUI / WebUI surfaces substitute the outer-agent prompt template into the request's `prompt` field; no special `mode` discriminator or property bundle is required on the REST request.
+
+Response `201 Created`:
+
+```json
+{
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "session_ids": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+  "status": "queued",
+  "links": {
+    "self": "/api/v1/sessions/01HVZ6K9T1...",
+    "events": "/api/v1/sessions/01HVZ6K9T1.../events",
+    "logs": "/api/v1/sessions/01HVZ6K9T1.../logs"
+  }
+}
+```
+
+Note: `task_id` is a stable identifier for the task as a whole. A single task may spawn multiple sessions (e.g., multi-agent or multi-OS). Use `task_id` to query task-level endpoints such as feedback, milestones, and progress.
+
+Note: When multiple agent configurations are specified or when agent configurations have `count > 1`, multiple sessions are created and `session_ids` will contain multiple IDs.
+
+When `fleet.mode: "multiOs"` is specified, the response includes fleet assignment:
+
+```json
+{
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "session_ids": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+  "status": "queued",
+  "fleet": {
+    "leader": {
+      "name": "linux-build-01",
+      "os": "linux",
+      "assignment": "required"
+    },
+    "followers": [
+      { "name": "macos-arm64-01", "os": "macos", "assignment": "shape" },
+      { "name": "windows-11-01", "os": "windows", "assignment": "optional" }
+    ]
+  },
+  "links": {
+    "self": "/api/v1/sessions/01HVZ6K9T1...",
+    "events": "/api/v1/sessions/01HVZ6K9T1.../events",
+    "logs": "/api/v1/sessions/01HVZ6K9T1.../logs"
+  }
+}
+```
+
+Fleet assignment types:
+
+- `required`: Host was specified in `requiredHosts`
+- `shape`: Host was assigned to satisfy `shape` requirements
+- `optional`: Host was specified in `optionalHosts`
+
+Response `409 Conflict` when fleet requirements cannot be satisfied:
+
+```json
+{
+  "type": "https://docs.agent-harbor.com/errors/fleet-requirements-unmet",
+  "title": "Fleet requirements cannot be satisfied",
+  "status": 409,
+  "detail": "Required minimum of 1 macOS host but none available",
+  "requirements": {
+    "unmet": [{ "os": "macos", "required": 1, "available": 0 }],
+    "unavailableHosts": [
+      { "name": "macos-arm64-01", "reason": "busy", "currentSession": "01HVZ..." }
+    ],
+    "availableHosts": [
+      { "name": "linux-build-01", "os": "linux", "status": "available" },
+      { "name": "linux-build-02", "os": "linux", "status": "available" }
+    ]
+  }
+}
+```
+
+Notes:
+
+- `repo.mode` may also be `upload` (use pre‑signed upload flow) or `none` (operate on previously provisioned workspace template).
+- `runtime.type` may be `local` (no container) or `disabled` (explicitly allowed by policy).
+
+##### Task Execution Workflow
+
+The server implements a sophisticated task execution workflow designed for performance and incremental builds:
+
+1. **Snapshot Cache Management**: The server maintains a global LRU cache of filesystem snapshots for each repository and recent commit. Snapshots are created after a full build and test cycle completes successfully.
+
+2. **Workspace Provisioning Logic**:
+   - When a task starts, the server first checks if a snapshot exists for the task's starting commit
+   - If a snapshot exists, it's mounted as the workspace for the agent
+   - If no snapshot exists, the server acquires a global mutex to prevent concurrent provisioning, checks out the starting commit, and runs `ah agent start` directly (which will create the initial snapshot)
+   - Once the agent process starts, the mutex is released since the agent handles snapshot creation
+
+3. **Configuration Policy**:
+   - The server supports sandbox configuration per-request via the `sandbox` field, allowing clients to specify security isolation requirements
+   - Omitted request-level sandbox fields are resolved by the server at task creation time. Memory defaults use the selected executor host's reported physical memory; explicit request values are preserved.
+   - Server-level minimum security policy may still reject or constrain requests that weaken required isolation.
+   - Server administrators can enforce minimum security requirements through server configuration that cannot be weakened by client requests
+
+4. **Agent Command Integration**:
+   - Tasks are executed using `ah agent record --session-id <id> -- <agent_command>`
+   - The agent command is constructed as `ah agent start --agent <type> --cwd <workspace_path> --from-snapshot <snapshot_id> --non-interactive --prompt <task_prompt>`
+   - When a cached snapshot is available, `--from-snapshot <snapshot_id>` enables fast workspace restoration
+   - Configuration parameters are forwarded: `--config <server_config>` is added to both the record and start commands
+   - Process output is captured by the recorder and stored in the database
+
+5. **Starting Points and Snapshot Cache**:
+   - Workspace baselines (clean clone, clean build, dirty capture) are managed as **starting points** with a dedicated lifecycle, storage backend, and cost-based selection policy. See [Session-Starting-Points.md](../Session-Starting-Points.md) for the full design, including the three starting-point types, environment models (ephemeral vs long-lived), and the cost model used to pick among cached baselines.
+   - The REST surface for managing starting points lives at `/api/v1/starting-points/*` (see [Starting Points](#starting-points)). On task creation the server resolves an appropriate starting point — either a pre-existing one matching the requested repo + commit + build flavour, or a fresh one created on demand — and provisions the task workspace from it.
+   - The cache is global across all repositories managed by the server with per-repository quotas; LRU eviction keeps the cache within configured disk limits. Snapshots are keyed by `(repoUrl, baseCommit, kind)` where `kind` is one of `clean-clone`, `clean-build`, or `dirty` (per [Session-Starting-Points §Starting Point Types](../Session-Starting-Points.md#starting-point-types)).
+
+#### List Tasks
+
+- `GET /api/v1/tasks?status=running&workspace_path=/home/user/project&limit=50&offset=0`
+
+Returns the task records visible to the current tenant. Filters are optional:
+
+- `status`: task status filter.
+- `workspace_path`: prefix filter for workspace paths.
+- `limit`: maximum records to return, 0 to 10000.
+- `offset`: pagination offset.
+
+Response `200 OK`:
+
+```json
+{
+  "tasks": [],
+  "total": 0,
+  "next_page": null
+}
+```
+
+#### Get Task
+
+- `GET /api/v1/tasks/{id}`
+
+Returns full task details including loop driver metadata when available.
+
+Response `200 OK`:
+
+```json
+{
+  "id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "prompt": "Fix the login bug",
+  "loop_type": "ONE_OFF",
+  "loop_state": null,
+  "iteration": 0,
+  "status": "running",
+  "workspace_path": "/home/user/project",
+  "session_count": 2,
+  "created_at": "2026-04-25T10:00:00Z",
+  "updated_at": "2026-04-25T10:05:00Z",
+  "links": {
+    "self": "/api/v1/tasks/01HVZ6K9T1...",
+    "sessions": "/api/v1/tasks/01HVZ6K9T1.../sessions",
+    "events": "/api/v1/tasks/01HVZ6K9T1.../events"
+  },
+  "phase": "implementation",
+  "executive_summary": "Working on milestone M2: implementing auth flow",
+  "elapsed_ms": 300000
+}
+```
+
+Optional fields (present only when available):
+
+- `phase`: Current execution phase from the loop driver's `loop-state.json` file. Values: `manager`, `implementation`, `coordination`, `review`, `supervision`, `planning`, `completed`, `failed`, `paused`. Absent for one-off tasks or before the loop driver starts. (The `manager` phase covers what older drafts called the "startup" phase — i.e., the Manager Agent bootstrapping the task; see [Manager-Agent.md](../Manager-Agent.md) for the role definition.)
+- `executive_summary`: Human-readable summary of task progress from the loop driver. Absent when not written by the loop driver.
+- `elapsed_ms`: Milliseconds elapsed since `created_at`. Server-computed.
+
+Response `404 Not Found` when the task does not exist.
+
+#### Stream Task Events
+
+- `GET /api/v1/tasks/{id}/events`
+
+Streams Server-Sent Events for the task's current sessions. The server replays
+historical session events first, ordered by event timestamp, then follows live
+session event broadcasters for sessions known when the stream is opened.
+
+Each SSE frame uses event type `session`; the `data` payload is the public
+session-event JSON shape with task-level attribution fields added:
+
+```json
+{
+  "type": "log",
+  "level": "info",
+  "message": "Running focused test",
+  "timestamp": 1783328483163,
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "session_id": "01HVZ6M2..."
+}
+```
+
+The stream accepts the same durable history cursor style as session SSE:
+
+- `after`: skip replay events with cursor ids less than or equal to this value.
+
+Response `404 Not Found` when the task does not exist.
+
+#### Get Task Sessions (DAG)
+
+- `GET /api/v1/tasks/{id}/sessions`
+
+Returns the directed-acyclic graph of sessions that belong to a task — every Manager, Implementation, Coordinator, Reviewer, Supervisor, Research, and Planning session ever spawned for this task, with their parent edges and compaction continuations. Used by the WebUI's [Session Navigator dropdown](../WebUI-PRD.md#task-details-page) and the [Live Agents Row](../WebUI-PRD.md#active-agents-row--manager-popup).
+
+Response `200 OK`:
+
+```json
+{
+  "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "sessions": [
+    {
+      "id": "01HVZ6K9T1...",
+      "role": "manager",
+      "iteration": null,
+      "status": "running",
+      "startedAt": "2026-04-25T10:00:00Z",
+      "endedAt": null,
+      "parentSessionIds": [],
+      "continuesFrom": null,
+      "prompt": "Implement OAuth2 authentication"
+    },
+    {
+      "id": "01HVZ6K9T2...",
+      "role": "implementation",
+      "iteration": 1,
+      "status": "completed",
+      "startedAt": "2026-04-25T10:05:00Z",
+      "endedAt": "2026-04-25T10:45:00Z",
+      "parentSessionIds": ["01HVZ6K9T1..."],
+      "continuesFrom": null,
+      "prompt": null
+    }
+  ],
+  "total": 2
+}
+```
+
+Field semantics:
+
+- `role`: one of `manager`, `implementation`, `coordinator`, `reviewer`, `supervisor`, `research`, `planning`, or `null` for sessions whose role is not assigned by the loop driver. (Older drafts also listed `startup` as a distinct role; it has been collapsed into `manager` per [Manager-Agent.md §Relationship to the Start-Up Agent](../Manager-Agent.md#relationship-to-the-start-up-agent).)
+- `iteration`: loop iteration number this session belongs to (1-based). `null` for sessions created outside the iteration loop.
+- `status`: `SessionStatus` enum — `queued`, `provisioning`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `completed`, `failed`, `cancelled`.
+- `parentSessionIds`: array of parent session ids in the DAG. Empty for roots; multiple entries for merge nodes (e.g., a supervisor merging implementation + parallel reviewers).
+- `continuesFrom`: id of the session this one continues from after a context-window compaction. Distinct from `parentSessionIds` — continuations are the _same logical session_ in a fresh context window, not a fork.
+- `prompt`: original launch prompt for this session if available. `null` for sessions whose prompt was derived from another session's output.
+- `forkedFrom`: optional durable fork point for sessions created by `POST /api/v1/sessions/{id}/branch`, containing `parentSessionId`, optional `momentId`, the resolved snapshot reference, and optional AgentHarborFS branch id.
+- `agentharborfsBranchId`: optional AgentHarborFS branch backing this session's writable fork workspace.
+- `baseSnapshot` / `headSnapshot`: optional snapshot anchors for session diffs and fork DAG display.
+
+Response `404 Not Found` when the task does not exist.
+
+#### List Sessions
+
+- `GET /api/v1/sessions?status=running&projectId=storefront&page=1&perPage=20`
+
+Response `200 OK` includes array of sessions and pagination metadata. Each session represents one agent-software/model pair working on a task.
+
+**Session Object Structure:**
+
+Each session object includes:
+
+- `id`, `status`, `prompt`, `repo`, `runtime`, `agent`, `delivery`, `createdAt`, `updatedAt`
+- `parentSessionIds`: (optional) Array of parent session IDs for DAG topology. Empty/absent for root sessions, single entry for branches, multiple entries for merge nodes (e.g., supervisor merging impl + reviews).
+- `continuesFrom`: (optional) Session ID this session continues from due to context window compaction. Distinct from `parentSessionIds` — continuations are the same logical session, not a fork.
+- `forkedFrom`: (optional) Durable fork point for snapshot-backed session branches.
+- `agentharborfsBranchId`: (optional) AgentHarborFS branch backing this session's writable fork workspace.
+- `baseSnapshot` / `headSnapshot`: (optional) Snapshot anchors for the session branch.
+- `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
+  - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
+  - Empty array `[]` for completed/failed/cancelled sessions
+  - Format matches SSE event structure (see Event Types below)
+
+Example session with recent events:
+
+```json
+{
+  "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+  "status": "running",
+  "prompt": "Fix authentication bug",
+  "repo": { ... },
+  "runtime": { ... },
+  "agent": { ... },
+  "recent_events": [
+    { "type": "thought", "thought": "Analyzing authentication flow", "ts": "2025-09-30T17:10:00Z" },
+    { "type": "tool_use", "tool_name": "read_file", "tool_args": {"target_file": "src/auth.ts"}, "tool_execution_id": "tool_exec_01H...", "status": "started", "ts": "2025-09-30T17:10:02Z" },
+    { "type": "tool_result", "tool_name": "read_file", "tool_output": "File read successfully", "tool_execution_id": "tool_exec_01H...", "status": "completed", "ts": "2025-09-30T17:10:05Z" },
+    { "type": "file_edit", "file_path": "src/auth.ts", "lines_added": 5, "lines_removed": 2, "ts": "2025-09-30T17:10:10Z" }
+  ],
+  ...
+}
+```
+
+**Purpose:** The `recent_events` field enables SSR to pre-populate active task cards with the last 3 events, ensuring cards never show "Waiting for agent activity" and maintain fixed height from initial page load.
+
+#### Stream Session PTY
+
+- `GET /api/v1/sessions/{id}/pty`
+
+Streams PTY backlog followed by live terminal output for a session. Events are Server-Sent Events with `event: pty` and JSON payloads:
+
+- `type: "terminal"`, `encoding: "base64"`, `data`: base64-encoded bytes, `timestamp` (ms)
+- `type: "terminal_resize"`, `cols`, `rows`, `timestamp`
+
+Auth: same as other session endpoints (API key/JWT/tenant scoped). Intended for follower terminals and dashboards that do not use ACP.
+
+`/pty` is **read-only** and lossy-by-design (SSE, JSON-wrapped, no upstream
+channel). Interactive attachment uses the WebSocket endpoint below.
+
+#### Attach Session Terminal (interactive)
+
+- `WS /api/v1/sessions/{id}/terminal?mode=rw|ro&backlog=screen|<bytes>|none&cols=&rows=`
+
+The bidirectional, `tmux attach`-shaped counterpart to `/pty`, and the single
+endpoint behind both `ah session attach` ([CLI.md](../CLI.md)) and the WebUI /
+Electron terminal panel. It works regardless of which machine in the fleet is
+running the session.
+
+**Framing.** Binary WebSocket messages carrying the session-socket follower
+protocol verbatim — length-prefixed SSZ `TaskManagerMessage` frames, the same
+bytes a local follower exchanges over the recorder's UNIX session socket
+(`crates/ah-passthrough-protocol`). Client→server frames are `Keystrokes`,
+`Resize`, and `Ping`; server→client frames are `PtyData`, `Resize`, `Pong`,
+`CommandChunk`, and `ExitStatus`. The server does not translate, re-wrap, or
+inspect frame bodies, so the protocol has exactly one definition and a new
+frame type needs no server change.
+
+**Routing.** The server resolves the session's executor row:
+
+- If the authoritative recorder is local to the server process, it connects to
+  that session socket directly.
+- Otherwise it opens an `AttachSessionTerminal` stream over that executor's
+  existing QUIC enrollment channel
+  ([Executor-Enrollment.md §6.3](../Executor-Enrollment.md#63-service-definition-pattern))
+  and becomes a byte-pump between the WebSocket and the QUIC stream. The
+  executor needs no public address and no inbound port — the enrollment channel
+  is already established outbound.
+
+**Semantics.** Backlog is replayed before live frames so the attaching terminal
+paints the current screen; closing the socket detaches without affecting the
+session; reattaching replays and resumes; multiple concurrent attachments are
+supported with output fan-out, interleaved input, and a PTY sized to the
+smallest attached viewport. These are specified normatively under
+`AttachSessionTerminal` in Executor-Enrollment.md §6.3 — this endpoint is a
+transport for them, not a second definition.
+
+**Auth.** Standard session auth, plus the `executor.attach_terminal` permission
+for `mode=rw` (§3.4.1 of Executor-Enrollment.md); `mode=ro` requires only
+`executor.read_logs`. Read-only is re-enforced at the executor, which drops
+`Keystrokes` frames on a read-only stream rather than trusting the edge. Every
+attach — allow and deny — appends a `policy_decision_log` row.
+
+Errors: `404 session_not_found`, `409 no_live_execution` (the session has
+ended; use the recording replay endpoints), `403 attach_forbidden`,
+`503 executor_unreachable` (the executor is `Lost`/`Reaped`; the response names
+the machine and its last-seen time).
+
+#### Get Session
+
+- `GET /api/v1/sessions/{id}` → session details including current status, workspace summary, recent events, and change statistics.
+
+  **Response includes change statistics for completed sessions:**
+
+  ```json
+  {
+    "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "status": "completed",
+    "prompt": "Fix authentication bug",
+    "repo": { ... },
+    "agent": { ... },
+    "createdAt": "2025-01-01T11:00:00Z",
+    "updatedAt": "2025-01-01T12:15:00Z",
+    "completedAt": "2025-01-01T12:15:00Z",
+    "changes": {
+      "files_changed": 3,
+      "lines_added": 42,
+      "lines_removed": 18
+    },
+    "recent_events": [ ... ]
+  }
+  ```
+
+  **Purpose:** The `changes` field provides aggregated file change statistics for TUI completed/merged task cards to display VS Code-style summaries like "3 files changed (+42 -18)". Only included for completed sessions.
+
+#### Stop / Cancel
+
+- `POST /api/v1/sessions/{id}/stop` → graceful stop (agent asked to wrap up).
+- `DELETE /api/v1/sessions/{id}` → force terminate and cleanup.
+
+#### Pause / Resume
+
+- `POST /api/v1/sessions/{id}/pause`
+- `POST /api/v1/sessions/{id}/resume`
+
+#### Update Session (reserved)
+
+- `PUT /api/v1/sessions/{id}`
+
+> **Status: Reserved.** A handler exists at `handlers/sessions.rs::update_session` but currently returns `501 Not Implemented`. The endpoint is registered to lock in the canonical path for future session-metadata updates (e.g., labels, delivery configuration); request/response schema is not yet stable. Callers should not depend on it.
+
+#### Task-level Pause / Resume / Stop
+
+- `POST /api/v1/tasks/{id}/pause`
+- `POST /api/v1/tasks/{id}/resume`
+- `POST /api/v1/tasks/{id}/stop` (graceful) and `DELETE /api/v1/tasks/{id}` (immediate cancel)
+
+Task-level lifecycle control fans out to every active session belonging to the task. The server iterates `GET /api/v1/tasks/{id}/sessions`, filters to sessions whose status is actionable, and calls the corresponding per-session endpoint on each one:
+
+- `POST /api/v1/tasks/{id}/pause` → `POST /api/v1/sessions/{sessionId}/pause` for every running/queued/provisioning/resuming session.
+- `POST /api/v1/tasks/{id}/resume` → `POST /api/v1/sessions/{sessionId}/resume` for every paused/pausing session.
+- `POST /api/v1/tasks/{id}/stop` → `POST /api/v1/sessions/{sessionId}/stop` (graceful) for every active session.
+- `DELETE /api/v1/tasks/{id}` → `DELETE /api/v1/sessions/{sessionId}` (immediate cancel) for every active session.
+
+Request body (pause):
+
+```json
+{ "reason": "user requested pause" }
+```
+
+Request body (resume):
+
+```json
+{ "message": "continue from current state" }
+```
+
+`reason` and `message` are optional context strings; when provided the server forwards them to each per-session call as the analogous field.
+
+Response `200 OK`:
+
+```json
+{
+  "id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "status": "paused",
+  "affectedSessions": [
+    { "id": "01HVZ6K9T1...impl", "status": "paused" },
+    { "id": "01HVZ6K9T1...rev1", "status": "paused" }
+  ],
+  "skippedSessions": [
+    {
+      "id": "01HVZ6K9T1...sup",
+      "status": "completed",
+      "reason": "session already in terminal state"
+    }
+  ]
+}
+```
+
+- `status` summarizes the task's aggregate state after fan-out (`paused` when every still-actionable session was successfully paused; `partial` if at least one per-session call failed; `unchanged` if no sessions were eligible to act on).
+- `affectedSessions`: sessions on which the per-session call succeeded.
+- `skippedSessions`: sessions that were skipped (already in a terminal state, or rejected the call); each entry includes the current `status` and a short `reason`.
+
+Idempotency: pausing an already-paused task or stopping an already-stopped one returns `200 OK` with `status: "unchanged"` and the appropriate skipped list — never `4xx`.
+
+Response `404 Not Found` when the task does not exist. Response `502 Bad Gateway` when the per-session fan-out encountered transport errors for at least one session; the body still includes the partial result.
+
+#### Close a Task
+
+- `POST /api/v1/tasks/{id}/close`
+
+Records the terminal status a task reached. Unlike pause/resume/stop/cancel above, this does **not** fan out over sessions — it writes the task's own status, and is the only way a task with no sessions can become terminal.
+
+That case is not hypothetical: `ah exec` opens a task per workflow run and the run names no agent, so it has no session for `stop`/`DELETE` to act on and both would report `unchanged` forever. Ending the task is what revokes every task-scoped SDK token minted for it (see [Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md) — "expires when the task reaches a terminal status"); a token's own JWT expiry is thirty days out, so a run that never closes its task leaves a live manager-scoped credential behind for a month.
+
+Request:
+
+```json
+{ "status": "completed" }
+```
+
+`status` must be `completed`, `failed` or `cancelled`; any other value is `400 Bad Request` rather than a silent no-op, because the caller's whole purpose is to end the task. `cancelled` means an operator called the work off; a process reporting its own outcome uses `completed` or `failed`.
+
+Response `200 OK`:
+
+```json
+{
+  "id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "status": "completed",
+  "changed": true
+}
+```
+
+Idempotent: a task that is already terminal keeps the status it reached and reports `changed: false`, so a retry after a dropped response cannot rewrite a `failed` run as `completed`. Response `404 Not Found` when the task does not exist or belongs to another tenant.
+
+**Authorization.** Normal REST authentication, and deliberately **not** part of the SDK allowlist: a task-scoped SDK token must not be able to terminate its own task, or a prompt-injected loop could revoke its supervisor's credential and abandon the work while the run still reported success.
+
+#### Send Prompt to Existing Session
+
+- `POST /api/v1/sessions/{id}/prompt`
+
+Request:
+
+```json
+{
+  "prompt": "rerun the failing checkout tests and paste the failure output",
+  "from": { "kind": "collaborator", "on_behalf_of": "ah_user_01H…" }
+}
+```
+
+Behavior:
+
+- Appends the message to the session log stream and forwards it to the recorder/task controller as injected input so the running agent receives it immediately.
+- If the session is paused, the server responds `400 Bad Request` and does not enqueue the prompt.
+- Rate limited per tenant/project (same bucket as `session/prompt` over ACP); bodies are capped at 16 KiB to align with recorder guardrails.
+
+Participant attribution (`from`):
+
+- **Optional.** When omitted, the message is attributed to the **authenticated caller** — the historical behavior, unchanged.
+- When present, `from.kind` is one of `owner | collaborator | manager | channel | agent` and `from.on_behalf_of` (optional) names the AH user. The server **authorizes the claimed identity against the caller's credential**: a client cannot assert an identity the caller does not already hold or that a capability grant does not authorize. A [share](../Session-Sharing.md) **drive** token resolves to a `collaborator`; a **suggest** token is rejected here and routed to `POST /api/v1/sessions/{id}/suggestions`; a peer session's server-side call yields `agent`.
+- The message is recorded with its `participant_id` and rendered to the agent with an attribution header/envelope — see [Multi-Participant Sessions](../Multi-Participant-Sessions.md#delivery-surface-cli-and-rest).
+
+Compatibility:
+
+- Legacy `message` (string) requests remain supported as an alias for `prompt`.
+- Requests without `from` are unchanged; the field is purely additive.
+
+Responses:
+
+- `200 OK` with echo payload:
+
+```json
+{
+  "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+  "accepted": true
+}
+```
+
+- `4xx` Problem+JSON on validation/auth errors as per convention.
+
+Notes:
+
+- This endpoint is transport-parity with ACP `session/prompt`; IDE/TUI clients can use REST when ACP is unavailable.
+- Binary payloads are not supported; attach files via existing workspace/upload APIs and reference them from the text prompt.
+
+#### Logs and Events
+
+- `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs.
+- `GET /api/v1/sessions/{id}/events` (SSE) → live status, logs, and milestones.
+- `GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50` → paginated historical events with filtering.
+- `GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z` → events within time range.
+
+Event payload (SSE `data:` line):
+
+```json
+{
+  "type": "log",
+  "level": "info",
+  "message": "Running tests...",
+  "tool_execution_id": "tool_exec_01H...",
+  "ts": "2025-01-01T12:00:00Z"
+}
+```
+
+Additional event types for agent activity:
+
+```json
+{
+  "type": "thought",
+  "thought": "Analyzing the codebase structure to understand the authentication flow",
+  "reasoning": "Need to understand current auth implementation before making changes",
+  "ts": "2025-01-01T12:00:00Z"
+}
+```
+
+```json
+{
+  "type": "tool_use",
+  "tool_name": "search_codebase",
+  "tool_args": { "query": "authentication", "include_pattern": "*.ts" },
+  "tool_execution_id": "tool_exec_01H...",
+  "status": "started",
+  "ts": "2025-01-01T12:00:05Z"
+}
+```
+
+```json
+{
+  "type": "tool_result",
+  "tool_name": "search_codebase",
+  "tool_output": "Found 42 matches in 12 files",
+  "tool_execution_id": "tool_exec_01H...",
+  "status": "completed",
+  "ts": "2025-01-01T12:00:08Z"
+}
+```
+
+```json
+{
+  "type": "file_edit",
+  "file_path": "src/auth.ts",
+  "lines_added": 5,
+  "lines_removed": 2,
+  "description": "Enhanced error handling in authenticate function",
+  "ts": "2025-01-01T12:05:00Z"
+}
+```
+
+```json
+{
+  "type": "diff",
+  "tool_execution_id": "tool_exec_01H...",
+  "path": "/workspace/src/auth.ts",
+  "oldText": "fn foo() {\n  println!(\"old\");\n}",
+  "newText": "fn foo() {\n  println!(\"new\");\n}",
+  "ts": "2025-01-01T12:05:01Z"
+}
+```
+
+`diff` events are emitted automatically whenever the passthrough recorder detects a completed file write: Harbor takes a snapshot, computes the diff against the previous snapshot for the touched file, and streams the diff over SSE (and ACP). Clients can render these diffs immediately without re-fetching files. For very large files, Harbor may send truncated diffs along with a hint to fetch the full diff via `GET /api/v1/sessions/{id}/diff/{file}`.
+
+**Workspace Lifecycle Events:**
+
+```json
+{
+  "type": "workspace",
+  "status": "provisioning",
+  "workingCopyMode": "overlay",
+  "provider": "agentharborfs",
+  "ts": "2025-01-01T12:00:00Z"
+}
+```
+
+```json
+{
+  "type": "workspace",
+  "status": "ready",
+  "mountPath": "/tmp/ah-workspace-01HVZ6K9T1...",
+  "workingCopyMode": "overlay",
+  "provider": "agentharborfs",
+  "ts": "2025-01-01T12:00:05Z"
+}
+```
+
+```json
+{
+  "type": "workspace",
+  "status": "error",
+  "workingCopyMode": "overlay",
+  "provider": "agentharborfs",
+  "error": "AgentHarborFS daemon not running",
+  "ts": "2025-01-01T12:00:05Z"
+}
+```
+
+**Design Rationale for Async Workspace Provisioning:**
+
+Workspace provisioning is performed asynchronously for several important reasons:
+
+1. **Time-Consuming Operations**: Workspace provisioning can involve time-consuming operations such as:
+   - Creating ZFS/Btrfs filesystem snapshots
+   - Setting up OverlayFS mounts via AgentHarborFS daemon
+   - Cloning git worktrees
+   - Provisioning devcontainers
+
+2. **HTTP Timeout Constraints**: These operations may exceed typical HTTP infrastructure timeouts (e.g., load balancers, proxies, and client libraries often timeout after 30-60 seconds). Making the task creation endpoint wait for provisioning could cause spurious failures.
+
+3. **Progressive Status Updates**: By emitting workspace lifecycle events via SSE, clients receive real-time visibility into provisioning progress and can display appropriate UI feedback.
+
+**Client Integration Pattern:**
+
+Clients that need to wait for workspace provisioning to complete should:
+
+1. Subscribe to the session's SSE event stream (`GET /api/v1/sessions/{id}/events`)
+2. Wait for a `workspace` event with `status: "ready"` before performing workspace-dependent operations
+3. Handle `status: "error"` events gracefully with appropriate error messages
+
+The `mountPath` field in the `ready` event provides the actual filesystem path where the isolated workspace is mounted, which may differ from the source repository path depending on the `workingCopyMode` used.
+
+**Large diff truncation rules**
+
+- A diff is considered “large” when either payload exceeds **64 KiB** or contains more than **2,000 lines**. This keeps SSE payloads efficient while still surfacing actionable information.
+- When truncation is required, the SSE event uses the following structure:
+
+```json
+{
+  "type": "diff",
+  "tool_execution_id": "tool_exec_01H...",
+  "path": "/workspace/src/bigfile.rs",
+  "oldTextHead": "<first 200 lines>",
+  "oldTextTail": "<last 50 lines>",
+  "newTextHead": "<first 200 lines>",
+  "newTextTail": "<last 50 lines>",
+  "truncated": true,
+  "fullDiffUrl": "/api/v1/sessions/01HV.../diff/src/bigfile.rs",
+  "ts": "2025-01-01T12:05:01Z"
+}
+```
+
+- `oldTextHead` / `newTextHead` contain the first 200 lines (clamped to the 64 KiB limit).
+- `oldTextTail` / `newTextTail` contain the last 50 lines.
+- `truncated: true` indicates the payload is partial.
+- `fullDiffUrl` points to the REST endpoint where the complete diff can be retrieved (clients should honor auth headers when requesting it).
+- When the diff fits under the thresholds, the traditional `oldText` / `newText` fields are used and `truncated` is omitted.
+
+**Tool Execution ID (`tool_execution_id`)**: A unique identifier assigned to each tool execution, used to correlate `tool_use`, `tool_result`, and related `log` events when multiple tools are running concurrently. This field is optional for `log` events (set to `null` when the log is not associated with a specific tool execution).
+
+**LLM Request Events** (when `--capture-all-llm-requests` is enabled):
+
+```json
+{
+  "type": "llm_request",
+  "model": "claude-opus-4-20250514",
+  "messageCount": 12,
+  "responseSummary": "I'll create the file as requested.",
+  "hasToolCalls": true,
+  "inputTokens": 1500,
+  "outputTokens": 300,
+  "isSessionTied": true,
+  "timestamp": 1714300000000
+}
+```
+
+- `isSessionTied`: `true` for requests that are part of the conversation flow (contain tool results, match the main system prompt). `false` for auxiliary requests (summarization, context compression, title generation) that don't produce session file entries.
+
+**Sub-Agent Events** (when an agent uses the `Task` tool or similar sub-agent dispatch):
+
+```json
+{
+  "type": "sub_agent",
+  "subAgentId": "toolu_abc123",
+  "parentSessionId": "sess-main-001",
+  "innerEvent": {
+    "type": "thought",
+    "thought": "Sub-agent analyzing the code...",
+    "ts": "2025-01-01T12:05:00Z"
+  },
+  "timestamp": 1714300000000
+}
+```
+
+Sub-agent events recursively wrap inner `SessionEvent` objects. The `subAgentId` is the `tool_use_id` of the `Task` call that spawned the sub-agent. Multiple parallel sub-agents each have unique IDs.
+
+Query parameters for events endpoint:
+
+- `type`: Filter by event types (comma-separated: `thought,tool_use,file_edit,log,status,llm_request,sub_agent`)
+- `level`: Filter by log level (`debug`, `info`, `warn`, `error`)
+- `since`, `until`: Time range filtering (ISO 8601 timestamps)
+- `page`, `perPage`: Pagination (default: 50, max: 200)
+- `sort`: Sort order (`asc`, `desc`) (default: desc for newest first)
+
+#### Session Recording Upstream (M10)
+
+Lets a recording-producing process stream Agent Harbor Recording
+(AHR) frames to the server in batches as it records — see
+[AHR-Event-Fusion](../AHR-Event-Fusion.md) for the recording format.
+Used to persist `events.ahr` server-side so it survives producer
+restarts and can be reconstructed after network loss.
+
+Two recognized producers post to this endpoint and the server handles
+them identically:
+
+- The **leader agent** in a multi-OS task uploading frames to a
+  central `ah serve` deployment (the original M10 use case).
+- The **in-executor `ah` process** of any session whose recorder
+  runs on a different machine from the server (including local
+  Tart/Lima/QEMU VMs spawned by a developer's own daemon, and all
+  Cloud-VM-Adapters executors). The wire transport is the
+  enrollment channel described in
+  [§"The enrollment channel"](#the-enrollment-channel-server--executor)
+  — push frames travel as an executor → server QUIC stream that
+  terminates at the same server-side ingest handler as a direct
+  HTTPS POST. `/sessions/{id}` rows acquire AHR events only because
+  the executor pushes them; the server does not reach into the
+  executor to pull frames.
+
+- `POST /api/v1/sessions/{id}/recording/append`
+
+  Append a batch of length-prefixed AHR record frames to the session's `events.ahr` file.
+
+  Request: `Content-Type: application/vnd.ah.ahr-frames` with the request body being the **raw binary frame buffer**. No JSON envelope, no base64 encoding — the body is bytes-on-the-wire matching exactly what is written to disk in `events.ahr`: a concatenation of length-prefixed records where each frame is `u32 little-endian length || record bytes`. The server validates the length prefixes and rejects malformed buffers.
+
+  Required request headers:
+  - `X-AH-Last-Event-Seq`: the highest event sequence number contained in this batch (decimal integer). Echoed back in the response so the leader can resume from the right point after disconnects.
+
+  Optional request headers:
+  - `X-AH-Frame-Count`: integer count of frames in this batch. Used as a sanity check; the server may reject mismatched batches with `400 Bad Request`.
+
+  Earlier drafts of this endpoint accepted a JSON body with `frames` (base64-encoded) and `lastEventSeq` fields. That encoding has been retired in favor of the raw binary upload because (a) AHR frames are already a binary format on disk, so base64 inflates the upload by ~33% with no benefit, and (b) the JSON envelope forces both leader and server to allocate the entire batch in memory before parsing. Servers MAY accept the legacy JSON body indefinitely for backward compatibility — when received, it MUST behave identically to a binary upload of the decoded `frames` bytes with `lastEventSeq` moved into the `X-AH-Last-Event-Seq` header.
+
+  Response `200 OK`:
+
+  ```json
+  { "acknowledgedSeq": 4287 }
+  ```
+
+  Response `400 Bad Request` for malformed frames (truncated length prefix, mismatched record bytes, frame-count mismatch). Response `415 Unsupported Media Type` if the body's content type is neither `application/vnd.ah.ahr-frames` nor `application/json`. Response `501 Not Implemented` when the server has no AHR event writer configured for this deployment (e.g., a stateless gateway).
+
+- `POST /api/v1/sessions/{id}/recording/finalize`
+
+  Marks the end of the recording stream and writes an `events.finalized` sidecar so consumers know the file is complete. Idempotent.
+
+  Request:
+
+  ```json
+  { "finalEventSeq": 4287 }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  { "finalizedAt": "2026-04-25T12:30:00Z" }
+  ```
+
+  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured.
+
+#### Paginated Event History
+
+Fast endpoint for the Task Details page — loads the most recent events first and supports lazy scroll-up loading.
+
+- `GET /api/v1/sessions/{id}/events/history?limit=50&before=<timestamp_ms>`
+
+Response `200 OK`:
+
+```json
+{
+  "events": [
+    { "type": "tool_use", "tool_name": "Write", "timestamp": 1714300050000, ... },
+    { "type": "thought", "thought": "Analyzing...", "timestamp": 1714300045000, ... }
+  ],
+  "has_more": true,
+  "oldest_timestamp": 1714300000000,
+  "total_count": 195
+}
+```
+
+Query parameters:
+
+- `limit`: Maximum events to return (default: 50, max: 200)
+- `before`: Only return events with timestamp < this value (cursor for pagination). Omit for the most recent events.
+
+Events are returned in **reverse chronological order** (newest first). To load older events, use the `oldest_timestamp` from the response as the `before` value in the next request.
+
+**Usage pattern for Task Details page:**
+
+1. On page load: `GET /events/history?limit=50` → renders latest 50 events instantly
+2. User scrolls up: `GET /events/history?limit=50&before=<oldest_timestamp>` → loads older events
+3. For live updates: subscribe to SSE at `GET /events` (existing endpoint)
+
+When the session is historic (server restarted), events are reconstructed from AHR recording files. The response is identical regardless of whether events come from in-memory state or AHR archives.
+
+#### Conversation Export
+
+Export a session's conversation as a human-readable document.
+
+- `GET /api/v1/sessions/{id}/conversation?format=markdown`
+
+Query parameters:
+
+- `format`: Export format. One of:
+  - `"markdown"` (default): emitted in the JSON envelope below for backward compatibility.
+  - `"html"`: emitted as `text/html; charset=utf-8` directly in the response body (no JSON wrapping). The HTML is self-contained with inline CSS so it can be opened in any browser or downloaded as a `.html` file.
+  - `"pdf"`: emitted as `application/pdf` directly in the response body. The server renders the HTML output through a headless browser (or equivalent) — `"pdf"` is effectively `"html"` plus a render pass and inherits the same content. Servers without a PDF renderer return `501 Not Implemented`; the WebUI hides the PDF option in that case via `GET /api/v1/platform/capabilities` (`pdfExport`).
+  - `"gherkin"`: emitted in the JSON envelope. Used by scenario-replay tooling; see [Scenario-Format.md](../Scenario-Format.md).
+  - `"json"`: emitted in the JSON envelope with the raw event stream as the content.
+
+Response shape for `markdown`, `gherkin`, and `json`:
+
+```json
+{
+  "format": "markdown",
+  "content": "# Session: Fix the login bug\n\n**Status:** completed\n...",
+  "session_id": "01HVZ6K9T1..."
+}
+```
+
+Response shape for `html` and `pdf`: the body is the raw document with the appropriate `Content-Type`; the session id and chosen format are echoed in `X-Ah-Session-Id` and `X-Ah-Export-Format` headers respectively. Servers SHOULD also set `Content-Disposition: attachment; filename="session-{id}.{ext}"` so browsers offer a sensible download name.
+
+Content (all formats share the same logical structure; presentation differs):
+
+- Session header with prompt, status, and timestamps.
+- User input sections (`## User` / `<section data-role="user">`).
+- Agent thinking sections (`## Agent (thinking)` / `<section data-role="thinking">`).
+- Tool usage sections (`## Tool: {name}` / `<section data-role="tool-use">`) with arguments.
+- Tool result sections with status and output.
+- File edit sections (`## File Edit: {path}` / `<section data-role="file-edit">`) with line counts and (in HTML/PDF) a syntax-highlighted unified-diff block.
+- Plan sections with entry status.
+- Error sections.
+
+#### Feedback
+
+Endpoints for the feedback subsystem agents use to request rich human
+input. The full conceptual model — types, attachments, content
+directory layout, iframe rendering, `postMessage` protocol, security
+model, and content/iframe contract — lives in [Agent-Feedback.md](../Agent-Feedback.md).
+This section is the REST contract.
+
+A feedback request flows through four stages:
+
+1. **Create** — `POST .../feedback`. Returns an id and the URLs the
+   agent and the WebUI will use for the remaining stages.
+2. **Populate content** _(optional)_ — `PUT/DELETE/GET .../content/{path}`.
+   For requests that include rich media, agent-authored HTML, or an
+   interactive `custom_form`.
+3. **Serve content to the WebUI** — `GET .../content/` (HTML) and
+   `GET .../content/{path}` (assets). Served with strict CSP and read
+   by the WebUI inside a sandboxed iframe.
+4. **Respond** — `POST .../respond` from the WebUI, carrying the JSON
+   the user (or the iframe's `postMessage` handler) produced.
+
+##### Create a feedback request
+
+- `POST /api/v1/tasks/{taskId}/feedback`
+
+  Request body:
+
+  ```json
+  {
+    "type": "options",
+    "question": "Which dashboard layout should we implement?",
+    "attachments": [{ "type": "image", "src": "assets/comparison.svg", "caption": "UX metrics" }],
+    "options": [
+      {
+        "id": "sidebar",
+        "label": "Option A: Sidebar navigation",
+        "attachments": [
+          { "type": "image", "src": "assets/sidebar.png", "width": 600, "height": 400 },
+          { "type": "url", "src": "previews/sidebar/", "width": 600, "height": 400 }
+        ]
+      },
+      {
+        "id": "topnav",
+        "label": "Option B: Top navigation",
+        "attachments": [
+          { "type": "image", "src": "assets/topnav.png", "width": 600, "height": 400 },
+          { "type": "url", "src": "previews/topnav/", "width": 600, "height": 400 }
+        ]
+      }
+    ],
+    "timeout": "24h",
+    "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7"
+  }
+  ```
+
+  Field semantics:
+  - `type` _(required)_: one of `question`, `options`, `confirmation`,
+    `information`, `custom_form`. See [Agent-Feedback.md §Feedback types](../Agent-Feedback.md#feedback-types)
+    for the per-type response shapes.
+  - `question` _(required)_: Markdown text rendered above the controls.
+  - `attachments` _(optional)_: array of [`MediaAttachment`](../Agent-Feedback.md#attachment-data-model).
+    Allowed for every type. Cumulative limit per request: 50 MiB across
+    all attachments and content files combined.
+  - `options` _(required for `type: "options"`, ignored otherwise)_:
+    array of [`FeedbackOption`](../Agent-Feedback.md#options) entries.
+    Each option can carry its own `attachments`.
+  - `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand
+    (`24h`, `30m`). After expiry the server moves the request to
+    `expired` and emits a `feedback_expired` SSE event.
+  - `sessionId` _(optional)_: the session that created the request. Used
+    by the loop driver to route the response back via the system-message
+    channel.
+  - `context` _(optional)_: free-form JSON the WebUI uses for grouping
+    and display hints (e.g. milestone id, related file paths).
+
+  Response `201 Created`:
+
+  ```json
+  {
+    "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+    "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+    "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "type": "options",
+    "status": "pending",
+    "question": "Which dashboard layout should we implement?",
+    "attachments": [
+      /* echoed */
+    ],
+    "options": [
+      /* echoed */
+    ],
+    "createdAt": "2026-05-12T10:00:00Z",
+    "expiresAt": "2026-05-13T10:00:00Z",
+    "links": {
+      "self": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6...",
+      "respond": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6.../respond",
+      "content": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6.../content/"
+    }
+  }
+  ```
+
+  The `content` link is present when the request type is `custom_form`,
+  when any attachment has a relative `src`, or when the agent has
+  uploaded files via the content endpoints (below). Otherwise it is omitted.
+
+##### Manage the content directory
+
+Agents can stage HTML, images, videos, and supporting data files for a
+feedback request under
+`.ah/feedback/{taskId}/{feedbackId}/`. Filesystem-co-located agents may
+write the directory directly; remote agents upload through these
+endpoints.
+
+- `PUT /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}`
+
+  Upload (or replace) a single file. The body is the raw file bytes; the
+  request `Content-Type` is preserved as the file's MIME type for
+  reference, but the server always serves with a MIME type derived from
+  the extension via a trusted table (`png`, `svg`, `mp4`, `webm`,
+  `html`, `js`, `css`, `json`, `csv` are recognized; others default to
+  `application/octet-stream`).
+
+  Path constraints: `{path}` must be relative, must not contain `..`
+  segments, must not begin with `/`, and must match
+  `^[A-Za-z0-9._\-][A-Za-z0-9._\-/]{0,1023}$`. Parent directories are
+  created implicitly. Per-file cap: 50 MiB. Per-request total cap: 500
+  MiB.
+
+  Response `200 OK`:
+
+  ```json
+  { "path": "assets/sidebar.png", "size": 84231, "etag": "\"a1b2c3\"" }
+  ```
+
+- `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content`
+
+  List the content directory.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "files": [
+      { "path": "index.html", "size": 4128, "lastModified": "...", "etag": "\"...\"" },
+      { "path": "assets/sidebar.png", "size": 84231, "lastModified": "...", "etag": "\"...\"" }
+    ],
+    "totalBytes": 88359
+  }
+  ```
+
+- `DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}`
+
+  Remove a single file.
+
+  Response `204 No Content`.
+
+##### Serve content to the WebUI
+
+The same path is read-served by the WebUI when it renders the feedback
+iframe. **These endpoints serve every response with the CSP and sandbox
+headers described in [Agent-Feedback.md §CSP applied to served content](../Agent-Feedback.md#csp-applied-to-served-content).**
+
+- `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/`
+
+  When `Accept` matches `text/html`, returns `index.html` (or
+  `404 Not Found` if the directory has no `index.html`). When `Accept`
+  matches `application/json`, returns the file listing from the previous
+  section (equivalent to omitting the trailing slash and hitting
+  `.../content`).
+
+- `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}`
+
+  Streams the file bytes. Supports the `Range:` header for partial reads
+  of large videos. Returns `404` if the file does not exist. Path
+  validation is identical to the `PUT` rules.
+
+- `GET /api/v1/feedback-client.js`
+
+  Returns the small JavaScript helper described in [Agent-Feedback.md §Helper library](../Agent-Feedback.md#helper-library).
+  Cached aggressively (`Cache-Control: public, max-age=31536000, immutable`).
+  Versioned via a hash in the build pipeline; older versions remain
+  available for a deprecation window.
+
+##### List / get / respond / withdraw
+
+- `GET /api/v1/tasks/{taskId}/feedback`
+
+  Returns the array of feedback requests for the task, with pagination
+  and filtering.
+
+  Query parameters: `status` (`pending`, `answered`, `expired`, `withdrawn`),
+  `type` (any of the five types), `page`, `perPage` (default 20).
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "items": [
+      {
+        "id": "fb-01HVZ6...",
+        "type": "options",
+        "status": "pending",
+        "question": "Which dashboard layout should we implement?",
+        "createdAt": "2026-05-12T10:00:00Z",
+        "links": { "self": "...", "respond": "...", "content": "..." }
+      }
+    ],
+    "total": 1
+  }
+  ```
+
+- `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}`
+
+  Full request with `attachments`, `options`, and (once answered) the
+  `response` object.
+
+- `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
+
+  Submit the user's response.
+
+  Request body shape **depends on the feedback type**:
+
+  ```json
+  // type: "question"
+  { "response": { "text": "Use the sidebar layout — it matches our brand." },
+    "comment": "Optional free-text addendum" }
+
+  // type: "options"
+  { "response": { "selectedOptions": ["sidebar"] } }
+
+  // type: "confirmation"
+  { "response": { "confirmed": true } }
+
+  // type: "information"
+  { "response": { "acknowledged": true } }
+
+  // type: "custom_form" — agent-defined JSON
+  { "response": { "memoryBudgetMb": 4096, "reviewer": "alice@acme.dev" } }
+  ```
+
+  The optional top-level `comment` is preserved alongside any response
+  shape and surfaced in the audit trail.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "id": "fb-01HVZ6...",
+    "status": "answered",
+    "response": { "selectedOptions": ["sidebar"] },
+    "comment": null,
+    "respondedBy": "user@acme.dev",
+    "respondedAt": "2026-05-12T10:05:00Z"
+  }
+  ```
+
+  Side effects: the server appends an entry to the task's
+  `Feedback Log` in the milestone file (see [Agent-Feedback.md §Persistence and audit](../Agent-Feedback.md#persistence-and-audit))
+  and emits a `feedback_responded` SSE event on the task's session
+  stream.
+
+  **Session-bound feedback is finalized by the durable inbox, so `200 OK`
+  does not always mean `answered`.** When the feedback request carries a
+  `sessionId`, the response is delivered through the durable session
+  delivery inbox required by
+  [Session-Lifecycle.md](../Session-Lifecycle.md), and the feedback row is
+  finalized by that same transaction rather than beforehand. The status
+  therefore reports what actually committed:
+  - `answered` — the durable operation reached `delivered`; the feedback
+    row and the session history were finalized together.
+  - `pending` — the response was accepted and durably reserved, but the
+    operation has not finished yet (typically `pending`, awaiting the
+    active session materializer, e.g. because the session is dormant and
+    is being resumed). This is a success, not an error: the response is
+    committed and will be delivered. Clients that must observe final
+    state should poll `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}`
+    until `status` becomes `answered`.
+
+  Both outcomes additionally carry the durable operation's identity and
+  its honest current state:
+
+  ```json
+  {
+    "id": "fb-01HVZ6...",
+    "taskId": "01HVZ6...",
+    "status": "pending",
+    "delivery_operation_id": "sdo-01HVZ6...",
+    "delivery_operation_state": "pending",
+    "message": "Feedback response queued for the active session materializer",
+    "response": { "memoryBudgetMb": 4096 },
+    "comment": null
+  }
+  ```
+
+  > **Wire-name inconsistency (intentional, and pinned by a test).**
+  > `RespondToFeedbackResponse` serializes these two fields in
+  > `snake_case`, while the otherwise-identical fields on `Suggestion` are
+  > `deliveryOperationId` / `deliveryOperationState`. Both spellings are
+  > asserted in `crates/ah-rest-api-contract/tests/public_contract_tests.rs`,
+  > so this is the current contract rather than a documentation slip.
+  > Unifying them would be a breaking wire change.
+
+  Responding to a request that is already `answered`, `expired`, or
+  `withdrawn` returns `409 Conflict`.
+
+- `DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}`
+
+  Withdraw a pending request. Idempotent on requests already in
+  `withdrawn` state. Returns `409 Conflict` if the request has already
+  been `answered` or `expired`.
+
+  Response `200 OK`:
+
+  ```json
+  { "id": "fb-01HVZ6...", "status": "withdrawn", "withdrawnAt": "2026-05-12T10:02:00Z" }
+  ```
+
+#### Milestone Progress
+
+Endpoints for tracking task progress through milestones parsed from `.milestones.org` files. The response is grouped by milestone file because a workspace can contain more than one plan.
+
+- `GET /api/v1/tasks/{id}/milestones` → Get milestone progress for a task.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+    "files": [
+      {
+        "path": "milestones/Unified-E2E-Implementation.milestones.org",
+        "title": "Unified E2E Implementation",
+        "currentMilestone": "M2",
+        "status": "active",
+        "lastUpdated": "2026-05-12",
+        "milestones": [
+          {
+            "id": "M1",
+            "title": "Project setup and scaffolding",
+            "status": "completed",
+            "deliverables": { "done": 2, "total": 2 },
+            "verifications": { "passing": 1, "failing": 0, "pending": 0 }
+          },
+          {
+            "id": "M2",
+            "title": "Core implementation",
+            "status": "in_progress",
+            "deliverables": { "done": 1, "total": 3 },
+            "verifications": { "passing": 1, "failing": 0, "pending": 1 }
+          },
+          {
+            "id": "M3",
+            "title": "Testing and review",
+            "status": "planned",
+            "deliverables": { "done": 0, "total": 2 },
+            "verifications": { "passing": 0, "failing": 0, "pending": 1 }
+          }
+        ],
+        "summary": {
+          "totalMilestones": 3,
+          "completedMilestones": 1,
+          "progressPercent": 33,
+          "currentMilestoneTitle": "Core implementation"
+        }
+      }
+    ],
+    "pendingFeedback": [
+      {
+        "feedbackId": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+        "feedbackType": "confirmation",
+        "question": "Approve implementation strategy",
+        "createdAt": "2026-05-12T10:00:00Z",
+        "status": "pending"
+      }
+    ]
+  }
+  ```
+
+  Notes:
+  - Milestone data is parsed from `.milestones.org` files in the task workspace.
+  - Each file has its own `summary` with aggregate counts across that file's milestones.
+  - `deliverables` and `verifications` are count objects, not per-item arrays.
+  - `pendingFeedback` lists feedback requests that are blocking milestone progress.
+
+#### Task Diff
+
+Returns the accumulated git diff for a task's workspace, comparing the working
+tree against HEAD. This captures all files written by agents during task execution.
+
+- `GET /api/v1/tasks/{id}/research-threads` - List research threads for a task.
+
+  Returns all sessions associated with the task represented as research threads.
+  Each session's prompt is used as the thread query, and session status is mapped
+  to either `"active"` (running/queued/paused) or `"completed"` (completed/failed/cancelled/stopped).
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "threads": [
+      {
+        "id": "sess-abc-123",
+        "query": "Research the authentication flow in the codebase",
+        "status": "active"
+      },
+      {
+        "id": "sess-def-456",
+        "query": "Investigate error handling patterns",
+        "status": "completed"
+      }
+    ]
+  }
+  ```
+
+#### Feature Catalog
+
+- `GET /api/v1/tasks/{id}/features` - Get the feature catalog for a task.
+
+  Returns features stored in `.ah/loop-state/feature-catalog.json` within the task's
+  workspace. Each feature has an id, name, description, status, priority, complexity,
+  and optional dependency list. If no feature catalog file exists, returns an empty list.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "features": [
+      {
+        "id": "feat-auth",
+        "name": "Authentication",
+        "description": "User authentication with OAuth2",
+        "status": "in_progress",
+        "priority": "P1",
+        "complexity": "high",
+        "depends_on": []
+      },
+      {
+        "id": "feat-dashboard",
+        "name": "Dashboard",
+        "description": "Main dashboard view",
+        "status": "proposed",
+        "priority": "P2",
+        "complexity": "medium",
+        "depends_on": ["feat-auth"]
+      }
+    ],
+    "total": 2,
+    "by_status": {
+      "proposed": 1,
+      "approved": 0,
+      "in_progress": 1,
+      "completed": 0,
+      "deferred": 0
+    }
+  }
+  ```
+
+  Notes:
+  - Returns an empty `threads` array if the task has no sessions.
+  - Currently returns ALL sessions for the task. Role-based filtering will be
+    added when the loop driver tags sessions with role metadata.
+
+> **Conceptual note.** Diffs in Agent Harbor are properly **diffs between two snapshots**, not properties of tasks or sessions in their own right.
+>
+> - A **task** can have multiple concurrent AgentHarborFS branches (multi-agent or multi-iteration tasks fork the workspace). There is no single "task diff" that captures what is happening across all branches.
+> - A **session** runs inside a single branch and has a starting snapshot and (for completed sessions) an ending snapshot. The "session diff" is the snapshot diff between those two anchors — a derivation, not a primary concept.
+> - A **branch** has a base snapshot (the snapshot it was forked from) and a head snapshot (its current tip). The "branch diff" is again a snapshot diff.
+>
+> The canonical diff endpoint is therefore `GET /api/v1/snapshots/{a}/diff?against={b}`, implemented by the M7 AgentHarborFS snapshot REST surface. M8 implements the AgentHarborFS branch convenience surface on top of that primitive. M9 implements the session convenience diff for Task Details on the same snapshot-backed model. The current `GET /api/v1/tasks/{id}/diff` endpoint is a legacy convenience that picks an opinionated default (the primary branch's head vs HEAD on disk via `git diff`); it is preserved for backward compatibility but **deprecated** in favor of the snapshot-based model.
+
+- `GET /api/v1/tasks/{id}/diff` — **Deprecated.** Get the accumulated workspace diff for a task.
+
+  > **Status: Deprecated.** This endpoint runs `git diff` against the on-disk workspace, which only makes sense when the task has a single active branch and the workspace is a git repository with at least one commit. For multi-branch tasks (parallel agents, arena mode, time-travel forks) the result is ill-defined. New clients should consume the snapshot-based diff model described above; this endpoint will be removed after callers have migrated to the implemented snapshot, AgentHarborFS branch, and session diff endpoints.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "taskId": "abc-123",
+    "workspacePath": "/tmp/workspace",
+    "diff": "diff --git a/src/greeting.py b/src/greeting.py\nnew file mode 100644\n...",
+    "stat": " src/greeting.py | 5 +++++\n 1 file changed, 5 insertions(+)",
+    "filesChanged": 4,
+    "linesAdded": 20,
+    "linesRemoved": 0,
+    "untrackedFiles": []
+  }
+  ```
+
+  Notes:
+  - The workspace must be a git repository with at least one commit (HEAD).
+  - Untracked files are included via `git add -N` (intent-to-add) so they appear in the diff.
+  - `filesChanged`, `linesAdded`, and `linesRemoved` are parsed from `git diff --numstat`.
+
+Implemented M7 snapshot endpoints:
+
+- `GET /api/v1/snapshots` — list AgentHarborFS task-management snapshots, optionally filtered by `workspacePath`, `sessionId`, or `branchId`.
+- `POST /api/v1/snapshots` — create a snapshot for an explicit `workspacePath`, or for the workspace associated with `sessionId`.
+- `GET /api/v1/snapshots/{id}` — return snapshot metadata by local snapshot id or `ah1s:` content id.
+- `DELETE /api/v1/snapshots/{id}` — delete snapshot metadata and persisted snapshot content by local id or `ah1s:` content id.
+- `GET /api/v1/snapshots/{a}/diff?against={b}` — diff two AgentHarborFS snapshots by local id or `ah1s:` content id. This is the fundamental primitive every other snapshot-derived diff endpoint reduces to.
+- `PUT /api/v1/snapshots/{id}/files/{path}`, `DELETE /api/v1/snapshots/{id}/files/{path}`, and `POST /api/v1/snapshots/{id}/directories/{path}` — registered mutation guards that return `403 Forbidden` because snapshots are immutable/read-only resources.
+
+Implemented M8 AgentHarborFS branch endpoints:
+
+- `GET /api/v1/branches` — list AgentHarborFS task-management branches, optionally filtered by `workspacePath` or `sessionId`.
+- `POST /api/v1/branches` — create a branch from `fromSnapshot` (local snapshot id or `ah1s:` content id), with optional `name` and `sessionId`.
+- `GET /api/v1/branches/{id}` — return branch metadata, including workspace path, optional session id, base snapshot, head snapshot, creation time, and update time.
+- `DELETE /api/v1/branches/{id}` — delete branch metadata.
+- `GET /api/v1/branches/{id}/diff` — convenience that computes the diff between the branch's base snapshot and its head. Equivalent to `/snapshots/{base}/diff?against={head}`.
+- `GET /api/v1/branches/{id}/files/{path}` — read file content from the selected branch head snapshot, with path traversal protection and byte `Range` support.
+
+Implemented Editor-Support BranchFS mutation endpoints:
+
+- `PUT /api/v1/branches/{id}/files/{path}` — create or replace a file in the branch head. Request body is raw bytes; `Content-Type` is preserved as metadata when useful. Clients SHOULD send `If-Match: "<head-snapshot-or-manifest-etag>"` or `X-AH-Expected-Head: <snapshot-id>` so stale writes fail with `412 Precondition Failed`.
+- `POST /api/v1/branches/{id}/directories/{path}` — create a directory. Supports idempotent success when the directory already exists and `X-AH-Idempotent: true` is supplied; otherwise existing non-directory paths return `409 Conflict`.
+- `DELETE /api/v1/branches/{id}/files/{path}` — delete a file or empty directory from the branch head, with the same expected-head guards as `PUT`.
+- `POST /api/v1/branches/{id}/moves` — rename/move a file or directory with body `{ "from": "old/path", "to": "new/path", "overwrite": false }`.
+
+All BranchFS mutations return the updated `AgentHarborFsBranchInfo`, including the new
+head snapshot id/content id and an ETag clients can use on the next mutation.
+Snapshot, branch-base, and read-only share resources reject mutations with
+`403 Forbidden`. Stale expected-head values return `412 Precondition Failed`
+with Problem+JSON details that include the current head and the client's
+expected head. These endpoints are the daemon side of the editor
+`FileSystemProvider`, Emacs file-name handler, and Vim/Neovim `BufWriteCmd`
+implementations.
+
+Implemented Editor-Support M29 AgentHarborFS sync endpoints:
+
+- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors.
+- `GET /api/v1/agentharborfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
+- `GET /api/v1/agentharborfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
+- `GET /api/v1/agentharborfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
+- `GET /api/v1/agentharborfs/snapshots/{id}/ahr` — export a snapshot as `application/vnd.ah.ahr`, with the same `includeSnapshot` query behavior and AHR snapshot payload records as branch export.
+- `GET /api/v1/agentharborfs/branches/{id}/status` — return local materialization and fetch-progress shape for the branch head. Local branches report complete materialization/fetch; imported branches report local CAS materialization plus structured import evidence including source blob request counts, verified blob hashes, and hash-mismatch errors.
+- `POST /api/v1/agentharborfs/imports` — import a loopback-hosted branch URL into a stable local read-only AgentHarborFS mount. The implementation accepts `agent-harbor://fs/branch/{bid}?host={loopback-http-base}` and, in multi-tenant deployments, requires any share capability token to be supplied out of band so the receiver can fetch source manifests and blobs with `Authorization: Bearer <token>`. Query-string bearer tokens are legacy single-user compatibility only.
+- `POST /api/v1/agentharborfs/imports/ahr` — import an uploaded AHR file that carries AgentHarborFS snapshot payload records. The server decodes `SNAPSHOT_MANIFEST`, seeds carried `SNAPSHOT_BLOB` payloads into the receiver CAS, registers a read-only import mount, and reports fetch-needed/offline evidence when a slim manifest entry's blob was not carried.
+- `DELETE /api/v1/agentharborfs/imports/{id}` — remove the local imported mount and release CAS pins for that import.
+- `POST /api/v1/agentharborfs/branches/{id}/prefetch` — for imported branches, fetch and verify a likely-needed set of blobs. The default set includes non-default-ignored files plus the top 200 most-recent manifest entries; `prefixes`, `globs`, and `limit` may narrow the request.
+- `POST /api/v1/agentharborfs/share` — issue a loopback share URL and short-lived bearer token for a branch or snapshot export. Multi-tenant responses must not embed the raw bearer token in the URL.
+- `DELETE /api/v1/agentharborfs/share/{id}` — revoke a previously issued AgentHarborFS share token.
+
+Implemented M9 session convenience endpoint:
+
+- `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted. For sessions whose live workspace is on a remote executor (any enrolled executor — local Tart/Lima VMs included), the server forwards this request as a pull RPC over the executor's QUIC enrollment channel — see [§"Where session data lives"](#where-session-data-lives--and-how-the-server-reaches-it) for the routing contract and [§"The enrollment channel"](#the-enrollment-channel-server--executor) for the transport. Same treatment applies to `/sessions/{id}/diff/{path}`, `/agentharborfs/branches/{id}/diff`, `/agentharborfs/branches/{id}/status`, `/agentharborfs/branches/{id}/files/...`, and any other read endpoint backed by an executor-resident workspace.
+
+Implemented M10 session branching endpoint:
+
+- `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentHarborFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
+
+  Request:
+
+  ```json
+  {
+    "momentId": "moment-file_edit-2026-05-13T10:00:02.000Z-hf8ulw",
+    "snapshotId": "snap-midpoint",
+    "name": "try-auth-alternative",
+    "injectedMessage": "Try a different approach to the auth fix"
+  }
+  ```
+
+  Response `201 Created`:
+
+  ```json
+  {
+    "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+    "name": "try-auth-alternative",
+    "parentSessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "parentSessionIds": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+    "momentId": "moment-file_edit-2026-05-13T10:00:02.000Z-hf8ulw",
+    "snapshotId": "snap-midpoint",
+    "branchId": "branch-child-1",
+    "baseSnapshot": { "kind": "snapshot", "id": "snap-midpoint", "contentId": "ah1s:midpoint" },
+    "headSnapshot": { "kind": "snapshot", "id": "snap-midpoint", "contentId": "ah1s:midpoint" },
+    "workspaceMount": "/tmp/.ah-session-branches/01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+    "status": "queued",
+    "injectedMessageId": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B9"
+  }
+  ```
+
+  The child workspace is materialized from the requested snapshot, not from the parent's current head. Parent/child DAG metadata is exposed through `parentSessionIds`, `forkedFrom`, `agentharborfsBranchId`, `baseSnapshot`, and `headSnapshot` on session and task-session responses.
+
+Snapshot diff returns:
+
+```json
+{
+  "from": { "kind": "snapshot", "id": "snap-aaa" },
+  "to": { "kind": "snapshot", "id": "snap-bbb" },
+  "diff": "diff --git a/src/auth.ts b/src/auth.ts\n@@ ...",
+  "stat": " src/auth.ts | 12 +++++++-----\n 1 file changed, 7 insertions(+), 5 deletions(-)",
+  "filesChanged": 1,
+  "linesAdded": 7,
+  "linesRemoved": 5,
+  "files": [
+    {
+      "path": "src/auth.ts",
+      "status": "modified",
+      "linesAdded": 7,
+      "linesRemoved": 5,
+      "binary": false
+    }
+  ]
+}
+```
+
+Where `from` and `to` describe the snapshots being compared and include both local `id` and content-addressed `contentId` values. Snapshot, branch, and session diff responses include stable per-file stats in `files`; binary files report `binary: true` and zero line counts. Branch and session diff responses additionally include a `subject` reference so clients can correlate the derived diff.
+
+#### Task Context Files
+
+Task-associated context files are files in (or near) a task's workspace that the user is encouraged to inspect or edit while the task is running — for example a curated backlog, a dispatcher prompt template, a learned-context cache, an audit checklist, or a user-instruction inbox. The full design rationale lives in [Long-Horizon Task Execution §Context Files API](../Long-Horizon-Task-Execution.md#context-files-api); this section is the REST contract.
+
+The append endpoint backs the WebUI's [Manager-message popup](../WebUI-PRD.md#active-agents-row--manager-popup): the popup writes user follow-up to the task's `instructions` context file, which the Manager Agent reads on its next iteration.
+
+The API is **deliberately generic and abstract**. The daemon lists files by short stable names without hardcoding what each name means. Interpretation of edits is the manager agent's job; the daemon never parses file contents.
+
+- `GET /api/v1/tasks/{id}/context-files` → list registered + auto-discovered entries with filesystem metadata populated.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "files": [
+      {
+        "name": "backlog",
+        "path": "/work/migration-campaign/.ah/backlog.md",
+        "purpose": "Curated panel migration backlog",
+        "editable": true,
+        "appendOnly": false,
+        "lastModified": "2026-04-25T10:00:00Z",
+        "size": 12453,
+        "etag": "\"abc123\"",
+        "source": "registered"
+      },
+      {
+        "name": "instructions",
+        "path": "/work/migration-campaign/.ah/instructions.md",
+        "purpose": "User-instruction inbox the manager agent reads each iteration",
+        "editable": true,
+        "appendOnly": true,
+        "lastModified": "2026-04-25T11:30:00Z",
+        "size": 4096,
+        "etag": "\"def456\"",
+        "source": "registered"
+      }
+    ]
+  }
+  ```
+
+  Field semantics:
+  - `name`: Kebab-case identifier, unique per task. Must match `^[a-z0-9][a-z0-9-]{0,62}$`.
+  - `path`: Absolute filesystem path on the daemon host.
+  - `purpose`: One-line human description; used by UIs to label the entry.
+  - `editable`: `false` for files the loop driver owns exclusively (`PUT` returns `403`).
+  - `appendOnly`: `true` for inboxes / append-only logs. `PUT` returns `403`; use the sibling `POST .../append` endpoint instead.
+  - `etag`: Strong ETag derived from `path` + `mtime` + `size`. Used for `If-Match` on `PUT`.
+  - `source`: `"registered"` (declared at task creation via `taskContextFiles` on the `CreateTaskRequest`) or `"auto-discovered"` (the daemon scans `<workspace>/.ah/` one level deep and synthesizes entries for any non-hidden regular file whose name normalizes into a valid `name`). Registered entries win on `name` collisions.
+
+  Response `404 Not Found` when the task does not exist.
+
+- `GET /api/v1/tasks/{id}/context-files/{name}` → return UTF-8 text content of a specific context file.
+
+  Response `200 OK` with `Content-Type: text/plain; charset=utf-8`. Headers:
+  - `ETag`: strong ETag for use with `If-Match` on subsequent `PUT`.
+  - `Last-Modified`: HTTP date.
+
+  Response `400 Bad Request` if `name` does not match `^[a-z0-9][a-z0-9-]{0,62}$`. The handler **never treats `name` as a path segment** — it looks up the absolute path through the registered/auto-discovered list, so a name can never escape the workspace.
+
+  Response `404 Not Found` if the task does not exist or `name` is not in the listing.
+
+- `PUT /api/v1/tasks/{id}/context-files/{name}` → replace the file's contents.
+
+  Request body: raw UTF-8 text (`Content-Type: text/plain`). Optional request headers:
+  - `If-Match: "<etag>"`: optimistic concurrency. Returns `412 Precondition Failed` on mismatch.
+  - `If-Unmodified-Since: <http-date>`: alternative concurrency check. Returns `412` if the file has been modified since.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "name": "backlog",
+    "size": 12881,
+    "etag": "\"xyz789\""
+  }
+  ```
+
+  Response headers include the fresh `ETag` and `Last-Modified`. Writes are atomic (temp+rename).
+
+  Response `400 Bad Request` for invalid `name`. Response `403 Forbidden` if `editable: false` or `appendOnly: true` (use `POST .../append` for the latter). Response `404 Not Found` for unknown task or `name`.
+
+- `POST /api/v1/tasks/{id}/context-files/{name}/append` → append to an append-only inbox (or any editable file).
+
+  Request body:
+
+  ```json
+  { "text": "Pause the security reviewer; M2 acceptance criteria changed." }
+  ```
+
+  The daemon writes the bytes verbatim — callers are responsible for any leading/trailing newlines they want.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "name": "instructions",
+    "size": 4192,
+    "etag": "\"new789\"",
+    "appendedBytes": 64
+  }
+  ```
+
+  Behaviour notes:
+  - The handler creates the file (and any missing parent directories) if it does not yet exist; the listing entry just declares the intended path.
+  - No optimistic-concurrency check is performed on append — concurrent appends are serialized at the filesystem layer (`OpenOptions::append(true)`).
+  - Response `403 Forbidden` when both `editable: false` and `appendOnly: false` (i.e., the file is loop-driver-owned).
+
+  Response `400 Bad Request` for invalid `name`. Response `404 Not Found` for unknown task or `name`.
+
+#### User Preferences
+
+Per-user preferences stored server-side. In local (single-user) mode, preferences
+are persisted to `~/.config/agent-harbor/preferences.json`. PUT requests use
+merge semantics: only the fields present in the request body are updated.
+
+- `GET /api/v1/user/preferences` - Get current user preferences.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "auto_show_inbox": true,
+    "theme": "dark",
+    "open_ide_preference": "vscode"
+  }
+  ```
+
+  Notes:
+  - Returns an empty object `{}` when no preferences have been saved yet.
+  - Fields that have never been set are omitted from the response.
+  - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
+    and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
+
+- `PUT /api/v1/user/preferences` - Update user preferences (merge).
+
+  Request body (only include fields to update):
+
+  ```json
+  {
+    "auto_show_inbox": false,
+    "open_ide_preference": "cursor"
+  }
+  ```
+
+  Response `200 OK` (full merged preferences):
+
+  ```json
+  {
+    "auto_show_inbox": false,
+    "theme": "dark",
+    "open_ide_preference": "cursor"
+  }
+  ```
+
+  Notes:
+  - Merge semantics: fields absent from the request body are left unchanged.
+  - The preferences directory is created automatically if it does not exist.
+
+#### Executor Fleet
+
+Endpoints for querying registered executor hosts and fleet availability.
+
+- `POST /api/v1/executors/self-enroll` → Mint a single-use bootstrap capability
+  for **the calling user's own machine**.
+
+  This is the endpoint behind automatic enrollment
+  ([Executor-Enrollment.md §2.4](../Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)):
+  a per-user daemon that holds a platform session calls it with that session's
+  bearer token, then redeems the returned token at the existing
+  `POST /api/v1/executors/enroll`. No human copies anything.
+
+  Request:
+
+  ```json
+  {
+    "device_id": "9f2c4b7e1a3d5c8f0b6e2a4d7c9f1b3e",
+    "device_name": "alice-mbp",
+    "platform": { "os": "macos", "arch": "aarch64", "version": "15.4" }
+  }
+  ```
+
+  Response `200 OK` — the same shape the operator-facing
+  `POST /api/v1/executors/bootstrap-token` returns:
+
+  ```json
+  {
+    "executor_id": "byo-9f2c4b7e1a3d5c8f-7ec88a84be028e05f97a70990b8e8863",
+    "bootstrap_token": "<single-use, ≤15 min>",
+    "expires_at_unix": 1799999999,
+    "fleet_url": "https://exec.agent-harbor.com:443"
+  }
+  ```
+
+  Differences from the operator endpoint, all deliberate:
+  - **Permission**: `executor.self_enroll`, granted to ordinary members by
+    default — not `executor.admin`/`ManageExecutors`. Adding your own laptop is
+    not an administrative act on a shared fleet (§2.4.5).
+  - **Scope**: the resulting executor is **owner-scoped**. Placement considers
+    it only for sessions whose requesting principal is the enrolling user,
+    until it is widened (`ah enroll share --team <id>`).
+  - **Identity**: `executor_id` is derived deterministically from
+    `(tenant, device_id)`, so a machine that was reaped and comes back is bound
+    to the **same** executor row rather than creating a second fleet entry.
+    `device_name` is display metadata and is never an identity — note the
+    example id above, whose display half is an org-salted blinding of the
+    `device_id` rather than the device's name: an executor id is visible to
+    every member of the org, so it must not hand out the value the daemon
+    presents at the mint.
+  - **Idempotency**: repeated calls for the same `(user, device_id)` while a
+    valid SVID is outstanding return `409 enrollment_already_active` with the
+    existing `executor_id`, so a daemon restart cannot fragment the fleet.
+
+  Errors: `403 self_enroll_forbidden` (tenant policy withholds the permission —
+  the body names the policy so the daemon can say so), `429` under the standard
+  per-user mint rate limit, `503 enrollment_disabled`.
+
+  `403 self_enroll_forbidden` also covers two adjacent refusals, because both
+  are "you may not enroll this device" rather than a distinct condition a
+  caller could act on differently: a request that carries no authenticated
+  principal (there would be nobody to own the resulting executor), and a
+  `device_id` that is already bound to a **different** principal's live
+  enrollment in the same tenant. The second deliberately does **not** reuse
+  `409 enrollment_already_active`: that response carries the existing
+  `executor_id`, and handing it to a principal who does not own the device
+  would confirm the device's presence in the fleet to whoever guessed it.
+  A `device_id` that is not the §2.4.3 rendering (32 lowercase hex characters)
+  is `400 invalid_device_id`; oversized display metadata is
+  `400 invalid_device_name` / `400 invalid_platform`.
+
+- `GET /api/v1/executors` → List registered executors.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "items": [
+      {
+        "name": "linux-build-01",
+        "os": "linux",
+        "arch": "x86_64",
+        "status": "available",
+        "capabilities": ["zfs", "docker", "devcontainer"],
+        "currentSessions": 0,
+        "maxSessions": 4,
+        "lastHeartbeat": "2025-09-30T17:19:55Z"
+      },
+      {
+        "name": "macos-arm64-01",
+        "os": "macos",
+        "arch": "aarch64",
+        "status": "busy",
+        "capabilities": ["apfs"],
+        "currentSessions": 2,
+        "maxSessions": 2,
+        "lastHeartbeat": "2025-09-30T17:19:58Z"
+      }
+    ],
+    "total": 2
+  }
+  ```
+
+  Query parameters:
+  - `os`: Filter by OS (`linux`, `macos`, `windows`)
+  - `status`: Filter by status (`available`, `busy`, `offline`)
+
+- `GET /api/v1/executors/summary` → Per-OS executor counts for dashboard display.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "linux": { "total": 3, "available": 2, "busy": 1, "offline": 0 },
+    "macos": { "total": 2, "available": 0, "busy": 2, "offline": 0 },
+    "windows": { "total": 1, "available": 1, "busy": 0, "offline": 0 }
+  }
+  ```
+
+- `GET /api/v1/executors/fleet-availability` → Availability grouped by OS for fleet assignment planning.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "linux": {
+      "available": 2,
+      "hosts": [
+        { "name": "linux-build-01", "status": "available" },
+        { "name": "linux-build-02", "status": "available" }
+      ]
+    },
+    "macos": {
+      "available": 0,
+      "hosts": [{ "name": "macos-arm64-01", "status": "busy", "currentSession": "01HVZ..." }]
+    },
+    "windows": {
+      "available": 1,
+      "hosts": [{ "name": "windows-11-01", "status": "available" }]
+    }
+  }
+  ```
+
+- `POST /api/v1/executors/fleet-availability/check` → Validate whether a fleet configuration can be satisfied.
+
+  Request:
+
+  ```json
+  {
+    "shape": {
+      "linux": { "min": 1, "max": 2 },
+      "macos": { "min": 1 }
+    },
+    "requiredHosts": ["linux-build-01"]
+  }
+  ```
+
+  Response `200 OK` (satisfiable):
+
+  ```json
+  {
+    "satisfiable": true,
+    "assignment": {
+      "linux": [
+        { "name": "linux-build-01", "assignment": "required" },
+        { "name": "linux-build-02", "assignment": "shape" }
+      ],
+      "macos": [{ "name": "macos-arm64-01", "assignment": "shape" }]
+    }
+  }
+  ```
+
+  Response `200 OK` (not satisfiable):
+
+  ```json
+  {
+    "satisfiable": false,
+    "unmet": [{ "os": "macos", "required": 1, "available": 0 }],
+    "unavailableHosts": [
+      { "name": "macos-arm64-01", "reason": "busy", "currentSession": "01HVZ..." }
+    ]
+  }
+  ```
+
+  Notes:
+  - This endpoint does not reserve executors; it only checks availability.
+  - Use this before `POST /api/v1/tasks` with `fleet.mode: "multiOs"` to pre-validate fleet requirements.
+
+#### Manager Agent
+
+Endpoints for querying the manager agent's online status and managing
+communication channels (Slack, Discord, Email, Webhook) used for
+notifications and task updates.
+
+##### Manager Status
+
+- `GET /api/v1/manager/status`
+
+Response `200 OK`:
+
+```json
+{
+  "online": true,
+  "uptime": 3600,
+  "version": "0.5.0"
+}
+```
+
+##### List Channels
+
+- `GET /api/v1/manager/channels`
+
+Response `200 OK`:
+
+```json
+[
+  {
+    "id": "ch-01HVZ...",
+    "type": "slack",
+    "name": "Engineering Slack",
+    "enabled": true,
+    "config": {
+      "webhook_url": "https://hooks.slack.com/services/...",
+      "channel_name": "#dev-agents"
+    },
+    "lastUsed": "2026-04-22T10:30:00Z",
+    "status": "connected"
+  }
+]
+```
+
+##### Create Channel
+
+- `POST /api/v1/manager/channels`
+
+Registers a new communication channel. The `config` object varies by `type`:
+
+- **slack**: `webhook_url` (string, required), `bot_token` (string, optional), `channel_name` (string, required)
+- **discord**: `webhook_url` (string, required), `server_id` (string, optional)
+- **email**: `smtp_host` (string, required), `smtp_port` (string, required), `from_address` (string, required), `to_addresses` (string, required, comma-separated)
+- **webhook**: `url` (string, required), `secret` (string, optional), `method` (string, optional, defaults to `"POST"`)
+
+Request:
+
+```json
+{
+  "type": "slack",
+  "name": "Engineering Slack",
+  "config": {
+    "webhook_url": "https://hooks.slack.com/services/T00/B00/xxx",
+    "bot_token": "xoxb-...",
+    "channel_name": "#dev-agents"
+  }
+}
+```
+
+Response `201 Created`:
+
+```json
+{
+  "id": "ch-01HVZ...",
+  "type": "slack",
+  "name": "Engineering Slack",
+  "enabled": true,
+  "config": {
+    "webhook_url": "https://hooks.slack.com/services/T00/B00/xxx",
+    "channel_name": "#dev-agents"
+  },
+  "status": "connected"
+}
+```
+
+Note: Sensitive values (e.g., `bot_token`) are redacted in responses.
+
+##### Get Channel
+
+- `GET /api/v1/manager/channels/:id`
+
+Response `200 OK`: Same shape as a single item in the list response.
+
+##### Update Channel
+
+- `PATCH /api/v1/manager/channels/:id`
+
+Request (all fields optional):
+
+```json
+{
+  "enabled": false,
+  "config": {
+    "channel_name": "#dev-alerts"
+  }
+}
+```
+
+Response `200 OK`: Updated channel object.
+
+##### Delete Channel
+
+- `DELETE /api/v1/manager/channels/:id`
+
+Response `204 No Content`.
+
+##### Test Channel
+
+- `POST /api/v1/manager/channels/:id/test`
+
+Sends a test message through the channel to verify connectivity.
+
+Response `200 OK`:
+
+```json
+{
+  "success": true,
+  "message": "Test message delivered successfully"
+}
+```
+
+On failure:
+
+```json
+{
+  "success": false,
+  "message": "Connection refused: invalid webhook URL"
+}
+```
+
+##### Manager Voice Descriptors
+
+- `GET /api/v1/manager/voice-descriptors`
+
+Returns deterministic REST metadata that mirrors MCP-style resources, prompts,
+and tools for the manager voice orchestration surface. This is descriptor
+metadata for future MCP and UI wiring, not a standalone MCP server, and it does
+not look up tasks, initialize model/audio backends, mutate calls/sessions, or
+include private user context.
+
+Response `200 OK`:
+
+```json
+{
+  "schemaVersion": "manager-voice-descriptors.v1",
+  "transport": "rest",
+  "resources": [
+    {
+      "id": "manager.context_snapshot",
+      "name": "Manager Context Snapshot",
+      "uriTemplate": "ah://manager/context-snapshot{?source,workspaceId,projectId,taskId,sessionId}",
+      "description": "Policy-filtered manager context snapshot with stable resource URIs and redaction metadata.",
+      "source": "rest",
+      "consentRequired": false
+    }
+  ],
+  "prompts": [
+    {
+      "id": "manager.voice.live_responder",
+      "name": "Live Manager Voice Responder",
+      "description": "Template for brief spoken replies, interruption handling, delegation, and consent-aware synthesis.",
+      "arguments": ["callId", "source", "locale", "contextResourceUris"],
+      "userControlled": true
+    }
+  ],
+  "tools": [
+    {
+      "id": "manager.intervention.pause_task",
+      "name": "Pause Task Via Consented Intervention",
+      "method": "POST",
+      "path": "/api/v1/manager/thinking-assistants/{assistantId}/interventions",
+      "description": "Apply a consented pauseTask intervention to a task through the task pause lifecycle.",
+      "readOnly": false,
+      "mutating": true,
+      "consentRequired": true,
+      "resourceUriScopes": ["ah://tasks/{taskId}"]
+    }
+  ]
+}
+```
+
+##### Manager Context and Thinking Assistants
+
+- `GET /api/v1/manager/context-snapshot`
+
+Returns policy-filtered manager context metadata for the current surface. Query
+parameters include `source`, `workspaceId`, `projectId`, `taskId`,
+`sessionId`, WebUI focus fields, Telegram/thread fields, desktop focus fields,
+and consent gates such as `allowScreenContext` and `allowChannelHistory`.
+
+- `POST /api/v1/manager/thinking-assistants`
+- `GET /api/v1/manager/thinking-assistants/{assistantId}`
+- `POST /api/v1/manager/thinking-assistants/{assistantId}/reports`
+- `POST /api/v1/manager/thinking-assistants/{assistantId}/interventions`
+
+Thinking assistants are bounded background helpers for a live manager voice call.
+The spawn request includes `callId`, `objective`, optional `taskId`,
+`deadlineMs`, `reportCadenceMs`, context/memory file names, read-only mode, tool
+permissions, resource permissions, consent scope, and standing authorizations.
+Reports carry short status/findings/blocker summaries and may persist context
+updates. Interventions record consent-aware proposed actions; consented
+`pauseTask` interventions call the task pause lifecycle.
+
+##### Voice Input, TTS, and Calls
+
+- `POST /api/v1/voice/transcriptions` — transcribe raw WAV bytes (`audio/wav` or `audio/x-wav`).
+- `POST /api/v1/voice/transcriptions/json` — transcribe `{ "audioBase64": "...", "contentType": "audio/wav" }`.
+- `GET /api/v1/voice/tts/backends` — list configured TTS engines, voices, availability, and the default engine.
+- `POST /api/v1/voice/tts/preview` — synthesize a short preview with `backendId`, optional `voiceId`, `text`, and `sampleRateHz`; returns base64 WAV audio plus metadata.
+- `POST /api/v1/voice/always-on` — start a VAD-backed always-on stream and return `streamId` plus sequencing/VAD settings.
+- `POST /api/v1/voice/always-on/{streamId}/chunks` — push WAV chunks as raw bytes or JSON base64; returns accepted sequence, VAD segments, and any transcriptions.
+- `DELETE /api/v1/voice/always-on/{streamId}` — finalize and remove an always-on stream.
+- `POST /api/v1/voice/calls` — start a persistent manager voice call with source/context/consent metadata, VAD options, leader phrase options, TTS options, optional scripted replies, and timeout policy.
+- `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
+- `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
+- `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
+- `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
+
+Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
+with sequence headers or JSON base64 payloads. Responses include audio hashes and
+artifact ids so clients can correlate REST turns with persisted voice artifacts.
+
+##### Manager SDK Notifications
+
+- `POST /api/v1/manager/notifications`
+
+Task-scoped Manager SDK endpoint. Requires `Authorization: AhSdkToken <token>`.
+The server resolves the active communication channel and returns whether the
+notification was delivered.
+
+Request:
+
+```json
+{
+  "category": "status",
+  "urgency": "low",
+  "title": "M19 status",
+  "body": "Planning loop iteration completed",
+  "links": [{ "label": "Task", "href": "agent-harbor://tasks/t-123" }]
+}
+```
+
+Response `200 OK`:
+
+```json
+{
+  "id": "msg-01HVZ...",
+  "delivered": true,
+  "error": null
+}
+```
+
+#### TaskOrchestrationSDK
+
+Manager agents use raw HTTP with `Authorization: AhSdkToken <token>` or the
+thin TypeScript/Python wrappers described in
+[Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md). SDK tokens are
+task-scoped: any endpoint outside this allowlist returns `403`, as does any SDK
+endpoint addressed to another task or another task's session.
+
+M19 limitation: SDK tokens carry task scope but not tenant claims. Multi-tenant
+deployments currently resolve `AhSdkToken` requests through the default tenant
+context; tenant-bound SDK tokens are future work.
+
+- `GET /api/v1/sdk` - discover SDK version, task id, and capabilities.
+- `POST /api/v1/tasks/{id}/sub-sessions` - spawn a task-scoped sub-session
+  using infrastructure choices inherited from the task.
+- `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
+  includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
+- `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires
+  `If-Match`; stale values return `412 Precondition Failed`.
+- `POST /api/v1/tasks/{id}/milestones/append` - append a typed SDK entry to the
+  task's `*.milestones.org` file.
+- `GET /api/v1/tasks/{id}/memory/{filename}` - read manager memory.
+- `PUT /api/v1/tasks/{id}/memory/{filename}` - atomically replace manager
+  memory.
+- `POST /api/v1/tasks/{id}/memory/{filename}/append` - append manager memory.
+- `POST /api/v1/tasks/{id}/memory/search` - search manager memory files.
+
+Memory filenames must match `^[a-z0-9][a-z0-9-]{0,62}\.md$`. The server
+enforces a 1 MiB per-file cap and a 50 MiB per-task memory workspace cap.
+
+#### Semantic Search
+
+Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search over project documentation stored in `.ah/semantic-index.db`).
+
+- `POST /api/v1/semantic-search` - Query the workspace's semantic index.
+
+  Request:
+
+  ```json
+  {
+    "workspace_path": "/home/user/my-project",
+    "query": "authentication flow",
+    "doc_types": ["spec", "milestone"],
+    "limit": 5
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "results": [
+      {
+        "document": {
+          "id": "specs/Auth-Flow.md",
+          "source_path": "specs/Auth-Flow.md",
+          "doc_type": "spec",
+          "title": "Authentication Flow",
+          "last_modified": "2025-09-15T10:30:00Z",
+          "tags": ["auth", "security"]
+        },
+        "score": 0.87,
+        "snippet": "The authentication flow begins with...",
+        "match_type": "hybrid"
+      }
+    ],
+    "query": "authentication flow",
+    "document_count": 42
+  }
+  ```
+
+  Notes:
+  - If the index does not exist at the workspace path, returns empty results (not an error).
+  - `doc_types` is optional; valid values: `spec`, `milestone`, `code_doc`, `dependency_doc`, `memory`.
+  - `limit` is optional (default: 10).
+
+- `GET /api/v1/semantic-search/status?workspace_path=/home/user/my-project` - Check whether an index exists.
+
+  Response `200 OK` (index exists):
+
+  ```json
+  {
+    "exists": true,
+    "document_count": 42,
+    "db_path": "/home/user/my-project/.ah/semantic-index.db"
+  }
+  ```
+
+  Response `200 OK` (no index):
+
+  ```json
+  {
+    "exists": false,
+    "document_count": null,
+    "db_path": "/home/user/my-project/.ah/semantic-index.db"
+  }
+  ```
+
+#### File Operations and Diffs
+
+> **Status: Implemented through M11 for snapshot-backed session diffs and file browsing, with durable terminal executor capture.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentHarborFS snapshot anchors for Task Details. M11 adds session file listing, modified-file metadata, ranged raw file content, and per-path diff chunks. The file browsing endpoints read from the session's selected/head snapshot by default, or an explicit `snapshotId` query when supplied; they do not read from an unrelated host workspace. VM/devcontainer sessions whose workspace is executor-resident are pulled while live and are captured into the bounded server-owned bundle specified above before terminal teardown, so these same surfaces and their `ah session` CLI clients remain available after route removal and server restart. Workspace tree browsing endpoints remain planned.
+
+Endpoints for TaskDetails page file browsing and diff viewing:
+
+- `GET /api/v1/sessions/{id}/files` → List all files modified during the session.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "items": [
+      {
+        "path": "src/auth.ts",
+        "status": "modified",
+        "linesAdded": 5,
+        "linesRemoved": 2,
+        "binary": false,
+        "sizeBytes": 2048,
+        "contentType": "text/plain; charset=utf-8",
+        "sessionId": "session-123",
+        "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+        "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
+      },
+      {
+        "path": "tests/auth.test.ts",
+        "status": "added",
+        "linesAdded": 25,
+        "linesRemoved": 0,
+        "binary": false,
+        "sizeBytes": 1024,
+        "contentType": "text/plain; charset=utf-8",
+        "sessionId": "session-123",
+        "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+        "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
+      }
+    ],
+    "total": 2,
+    "page": 1,
+    "perPage": 50,
+    "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+    "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
+  }
+  ```
+
+  Query parameters:
+  - `status`: Filter by file status (`added`, `modified`, `deleted`, `renamed`)
+  - `path`: Filter by file path (supports wildcards)
+  - `snapshotId`: Optional target snapshot id or content id. Defaults to the session head.
+  - `page`, `perPage`: Pagination
+
+- `GET /api/v1/sessions/{id}/files/{filePath}` → Get detailed file information and metadata.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "path": "src/auth.ts",
+    "status": "modified",
+    "linesAdded": 5,
+    "linesRemoved": 2,
+    "binary": false,
+    "sizeBytes": 2048,
+    "contentType": "text/plain; charset=utf-8",
+    "sessionId": "session-123",
+    "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+    "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
+  }
+  ```
+
+- `GET /api/v1/sessions/{id}/files/content/{filePath}` → Get raw file content from the selected/head snapshot. Supports byte `Range` requests and returns `206 Partial Content` with `Content-Range` for satisfiable ranges, `416 Range Not Satisfiable` with `Content-Range: bytes */<size>` for unsatisfiable ranges, and `Accept-Ranges: bytes`. The response body is raw bytes, not JSON.
+
+- `GET /api/v1/sessions/{id}/diff/{filePath}?context=3` → Get a per-file diff chunk using the M9 snapshot diff service.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "path": "src/auth.ts",
+    "status": "modified",
+    "diff": "@@ -10,7 +10,12 @@ function authenticate(user) {\n-  return user.isActive;\n+  if (!user) {\n+    throw new Error('User required');\n+  }\n+\n+  if (!user.isActive) {\n+    throw new Error('User not active');\n+  }\n+\n+  return true;\n",
+    "linesAdded": 5,
+    "linesRemoved": 2,
+    "binary": false,
+    "contextLines": 3,
+    "sessionId": "session-123",
+    "baseSnapshot": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+    "snapshot": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" }
+  }
+  ```
+
+  Query parameters:
+  - `context`: Context line preference echoed as `contextLines` for client compatibility (default: 3, max: 10). M11 returns the persisted unified diff chunk produced by the snapshot diff service; trimmed context, full-file inclusion, and alternate diff formats remain planned diff-viewer work.
+
+- `GET /api/v1/sessions/{id}/diff` → Get the snapshot-backed whole-session unified diff.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "subject": { "kind": "session", "id": "session-123" },
+    "from": { "kind": "snapshot", "id": "snap-base", "contentId": "ah1s:base" },
+    "to": { "kind": "snapshot", "id": "snap-head", "contentId": "ah1s:head" },
+    "diff": "diff --git a/src/auth.ts b/src/auth.ts\n@@ -10,7 +10,12 @@ ...",
+    "stat": " src/auth.ts | 7 +++++--\n",
+    "filesChanged": 2,
+    "linesAdded": 30,
+    "linesRemoved": 2,
+    "files": [
+      {
+        "path": "src/auth.ts",
+        "status": "modified",
+        "linesAdded": 5,
+        "linesRemoved": 2,
+        "binary": false
+      },
+      {
+        "path": "tests/auth.test.ts",
+        "status": "added",
+        "linesAdded": 25,
+        "linesRemoved": 0,
+        "binary": false
+      }
+    ]
+  }
+  ```
+
+  Query parameters:
+  - The M9 implementation has no query parameters; it returns the session's base-to-head unified diff. Snapshot overrides, file filters, trimmed context, full-file inclusion, split diffs, and HTML diff output remain planned diff-viewer work.
+
+Workspace tree browsing is not exposed under `/api/v1/sessions/{id}/workspace/*`.
+Clients should use the snapshot-backed session file endpoints above for task
+details, and repository autocomplete/file-list endpoints for launch-form browsing.
+
+#### Chat Sessions
+
+Agent Harbor does **not** expose a dedicated chat API. "Online chat" sessions — for example, a transcribed conversation driven from the WebUI against a hosted model — are modeled as ordinary [Sessions](#create-task--session): they have a session id, accept follow-up prompts, emit events to the SSE stream, and can be forked along the same DAG that coding tasks use. The only difference is presentation: a chat UI lays out events as a vertical message stream rather than as an activity timeline. The shared session model gives chat the same branching, recording, and replay machinery as coding tasks for free.
+
+The following table maps "chat operations" onto the existing session endpoints:
+
+| Chat operation                      | Use the session endpoint                                                                                        |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Start a new chat                    | `POST /api/v1/tasks` (or `POST /api/v1/sessions`) with the desired agent and prompt                             |
+| Send a follow-up message            | [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session)                                         |
+| Stream live messages                | [`GET /api/v1/sessions/{id}/events`](#logs-and-events) (SSE; user/agent/tool events appear in order)            |
+| Browse history                      | [`GET /api/v1/sessions/{id}/events/history`](#paginated-event-history)                                          |
+| Branch the conversation             | `POST /api/v1/sessions/{id}/branch` or `POST /api/v1/sessions/{id}/session-branch` for timeline branches        |
+| Attach files / images to a message  | Use workspace/upload APIs and reference those files from the text prompt; REST prompt bodies are text-only      |
+| Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)               |
+| Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
+
+Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface with its own messages, threads, attachments, suggestions, and per-session model catalogue endpoints; that surface has been retired in favor of consolidation on the session model above. The Manager-Followup popup in the WebUI is the canonical example of this consolidation: it submits via `appendContextFile` and surfaces results through the same SSE stream the rest of the Task Details page consumes.
+
+#### Session Timeline and Time-Travel
+
+Status: Implemented in M12 for timeline listing, AgentHarborFS-backed session
+filesystem snapshots, user moments, read-only seek views, session
+branch-from-moment, session branch listing, deterministic summarization, and
+recording download. `POST /api/v1/sessions/{id}/branch` remains supported for
+the M10 snapshot-backed fork contract; M12 clients can use the richer sibling
+`POST /api/v1/sessions/{id}/session-branch`.
+
+Endpoints for session history navigation, branching, and time-travel functionality:
+
+- `GET /api/v1/sessions/{id}/timeline` → Get session timeline with moments and snapshots for time-travel navigation.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "durationSec": 1234.5,
+    "currentTime": 567.8,
+    "recording": {
+      "format": "ahr-json",
+      "uri": "/api/v1/sessions/01HVZ6K9T1N8S6M3V3Q3F0X5B7/recording",
+      "hasInput": true
+    },
+    "moments": [
+      {
+        "id": "m1",
+        "ts": 12.34,
+        "label": "git clone",
+        "kind": "auto",
+        "type": "tool_boundary",
+        "description": "Cloned repository"
+      },
+      {
+        "id": "m2",
+        "ts": 45.67,
+        "label": "tests passed",
+        "kind": "manual",
+        "type": "milestone",
+        "description": "All tests passing"
+      }
+    ],
+    "fsSnapshots": [
+      {
+        "id": "s1",
+        "ts": 12.4,
+        "label": "post-clone",
+        "provider": "agentharborfs",
+        "snapshot": {
+          "id": "repo@tt-001",
+          "contentId": "ah1s:...",
+          "mount": "/workspace",
+          "sizeBytes": 10485760,
+          "createdAt": "2025-01-01T12:00:12Z"
+        },
+        "branchable": true
+      },
+      {
+        "id": "s2",
+        "ts": 45.7,
+        "label": "tests-passed",
+        "provider": "agentharborfs",
+        "snapshot": {
+          "id": "repo@tt-002",
+          "contentId": "ah1s:...",
+          "mount": "/workspace",
+          "sizeBytes": 10485760,
+          "createdAt": "2025-01-01T12:00:45Z"
+        },
+        "branchable": true
+      }
+    ]
+  }
+  ```
+
+- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time.
+
+  Request:
+
+  ```json
+  {
+    "label": "manual-snapshot",
+    "description": "User-requested snapshot for time-travel branching"
+  }
+  ```
+
+  Response `201 Created`:
+
+  ```json
+  {
+    "id": "s3",
+    "ts": 123.45,
+    "label": "manual-snapshot",
+    "provider": "agentharborfs",
+    "snapshot": {
+      "id": "repo@tt-003",
+      "contentId": "ah1s:...",
+      "mount": "/workspace",
+      "sizeBytes": 10485760,
+      "createdAt": "2025-01-01T12:02:03Z"
+    },
+    "branchable": true
+  }
+  ```
+
+- `POST /api/v1/sessions/{id}/moments` → Create a manual session moment at current time.
+
+  Request:
+
+  ```json
+  {
+    "label": "checkpoint",
+    "description": "Manual checkpoint for time-travel",
+    "type": "milestone"
+  }
+  ```
+
+  Response `201 Created`:
+
+  ```json
+  {
+    "id": "m3",
+    "ts": 123.45,
+    "label": "checkpoint",
+    "kind": "moment",
+    "type": "milestone",
+    "fsSnapshotId": "s3",
+    "snapshotId": "s3"
+  }
+  ```
+
+- `POST /api/v1/sessions/{id}/checkpoint` → Create a named checkpoint for the session. This records a manual moment and a filesystem snapshot using the same snapshot-backed timeline model as `POST /api/v1/sessions/{id}/moments`.
+
+- `POST /api/v1/sessions/{id}/seek` → Seek session player to a specific timestamp or snapshot for inspection.
+
+  Request:
+
+  ```json
+  {
+    "ts": 45.67,
+    "fsSnapshotId": "s2",
+    "mountReadonly": true,
+    "pausePlayer": true
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "seekTime": 45.67,
+    "fsSnapshotId": "s2",
+    "snapshotId": "s2",
+    "mountPath": "/tmp/ah-seek-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "playerPaused": true,
+    "workspaceView": "readonly",
+    "snapshot": {
+      "kind": "snapshot",
+      "id": "s2",
+      "contentId": "ah1s:..."
+    }
+  }
+  ```
+
+- `POST /api/v1/sessions/{id}/session-branch` → Create a new session branch from a timestamp or snapshot.
+
+  Request:
+
+  ```json
+  {
+    "fromTs": 45.67,
+    "fsSnapshotId": "s2",
+    "name": "fix-auth-alternative",
+    "injectedMessage": "Try a different approach to fix the authentication logic",
+    "autoSummarize": true
+  }
+  ```
+
+  Response `201 Created`:
+
+  ```json
+  {
+    "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+    "name": "fix-auth-alternative",
+    "parentSessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "parentSessionIds": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+    "branchFromTs": 45.67,
+    "fsSnapshotId": "s2",
+    "injectedMessageId": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B9",
+    "workspaceMount": "/tmp/ah-branch-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+    "status": "queued",
+    "snapshotId": "s2",
+    "branchId": "branch-01HVZ6K9",
+    "baseSnapshot": { "kind": "snapshot", "id": "s2", "contentId": "ah1s:..." },
+    "headSnapshot": { "kind": "snapshot", "id": "s2", "contentId": "ah1s:..." }
+  }
+  ```
+
+- `GET /api/v1/sessions/{id}/fs-snapshots` → List all filesystem snapshots for the session.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "snapshots": [
+      {
+        "id": "s1",
+        "ts": 12.4,
+        "label": "post-clone",
+        "provider": "agentharborfs",
+        "snapshot": {
+          "id": "repo@tt-001",
+          "contentId": "ah1s:...",
+          "mount": "/workspace",
+          "sizeBytes": 10485760,
+          "createdAt": "2025-01-01T12:00:12Z"
+        },
+        "branchable": true,
+        "usedInBranches": ["01HVZ6K9T1N8S6M3V3Q3F0X5B8"]
+      }
+    ],
+    "total": 1
+  }
+  ```
+
+  Query parameters:
+  - `branchable`: Filter for snapshots that can be used for branching (default: true)
+  - `limit`: Maximum snapshots to return (default: 50, max: 200)
+
+- `POST /api/v1/sessions/{id}/summarize` → Generate a short summary name for a session or branch.
+
+  Request:
+
+  ```json
+  {
+    "prompt": "Fix JWT auth refactor",
+    "maxLength": 32,
+    "style": "kebab-case"
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "summary": "fix-jwt-auth-refactor",
+    "confidence": 0.85,
+    "alternatives": ["checkpoint", "tests passed"]
+  }
+  ```
+
+  Notes:
+  - `style: "kebab-case"` returns a deterministic lowercase slug suitable for
+    branch names.
+  - `style: "title"` returns title-cased text. Other styles return normalized
+    plain text.
+
+- `GET /api/v1/sessions/{id}/branches` → List all session branches (sub-sessions).
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "branches": [
+      {
+        "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+        "name": "jwt-auth-refactor",
+        "parentSessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+        "parentSessionIds": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+        "momentId": "m2",
+        "snapshotId": "s2",
+        "branchId": "branch-01HVZ6K9",
+        "workspaceMount": "/tmp/ah-branch-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+        "status": "queued"
+      }
+    ],
+    "total": 1
+  }
+  ```
+
+- `GET /api/v1/sessions/{id}/recording?startTime=0&endTime=100` → Get session recording data for playback.
+
+  Response `200 OK`:
+
+  Headers include `Content-Type: application/json`, `Content-Disposition:
+attachment; filename="session-{id}-recording.json"`,
+  `X-AH-Recording-Format: ahr-json`, `X-AH-Recording-Event-Count`, and
+  `X-AH-Recording-Moment-Count`.
+
+  ```json
+  {
+    "format": "ahr-json",
+    "events": [
+      { "ts": 12.34, "stream": "tool_use", "data": "Tool started: shell" },
+      { "ts": 45.67, "stream": "status", "data": "Status: completed" }
+    ],
+    "moments": [
+      {
+        "ts": 12.34,
+        "id": "m1",
+        "label": "git clone"
+      }
+    ]
+  }
+  ```
+
+  Query parameters:
+  - `startTime`: Start time in seconds (default: 0)
+  - `endTime`: End time in seconds (default: session duration)
+
+The canonical file-content path is
+`GET /api/v1/sessions/{id}/files/content/{filePath}` as documented in
+[File Operations and Diffs](#file-operations-and-diffs). Session-scoped
+workspace info/download/snapshot routes are not registered; clients should use
+`GET /api/v1/sessions/{id}`, the AgentHarborFS snapshot endpoints, and the
+workspace-preparation endpoints below instead.
+
+> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the user's AH daemon resolves the `agent-harbor://` URL and launches the IDE; in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
+
+#### Tool Execution Pipelines
+
+> **Status: Planned (unimplemented as of 2026-05).** The three endpoints below (`pipelines`, `steps`, `steps/.../stream`) are not yet handled by `ah-rest-server`. Per-step pipeline metadata is captured today by `ah agent record` and persisted to `events.ahr`, but is not yet exposed over REST. Clients that need pipeline inspection should consume the raw `events.ahr` file or the SSE `tool_execution` events until this surface is implemented.
+
+`ah agent record` captures shell pipelines (`cmd1 | cmd2 | …`) with per-step metadata. These REST endpoints expose that metadata so clients can inspect individual steps, stream their output, or present richer UI (e.g., per-step menus).
+
+- `GET /api/v1/sessions/{sessionId}/executions/{executionId}/pipelines`
+
+  Lists every pipeline observed during the execution. Supports filtering via `commandContains`, `startedAfter`, `endedBefore`, `page`, and `perPage`.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "pipelines": [
+      {
+        "pipelineId": "pipe-01HVZ6…",
+        "startedAt": "2025-02-01T12:35:00Z",
+        "endedAt": "2025-02-01T12:35:05Z",
+        "bytes": { "stdout": 8192, "stderr": 0 },
+        "steps": [
+          {
+            "stepId": "pipe-01HVZ6…:1",
+            "command": "npm run build",
+            "stdoutBytes": 4096,
+            "stderrBytes": 0
+          },
+          {
+            "stepId": "pipe-01HVZ6…:2",
+            "command": "grep ERROR",
+            "stdoutBytes": 4096,
+            "stderrBytes": 0
+          }
+        ]
+      }
+    ]
+  }
+  ```
+
+- `GET /api/v1/sessions/{sessionId}/executions/{executionId}/pipelines/{pipelineId}/steps/{stepId}`
+
+  Returns detailed metadata for a single step (argv, PID, timestamps, stdout/stderr/input byte counts, byte-range anchors into the session `.ahr` file).
+
+- `GET /api/v1/sessions/{sessionId}/executions/{executionId}/pipelines/{pipelineId}/steps/{stepId}/stream`
+
+  Streams stdout or stderr for the selected step. Query parameters:
+  - `stream`: `stdout` or `stderr` (required)
+  - `follow`: `true|false` (default `false`). When `true`, the server keeps streaming live bytes until the step exits; otherwise it emits the recorded bytes and closes.
+
+  Streams use SSE (same transport as `/logs`), include base64-encoded byte chunks plus timestamps, and respect tenant redaction policies.
+
+#### Event Ingestion (leader → server)
+
+The server does not initiate any connections to executors. Multi‑OS execution (sync‑fence, run‑everywhere) is performed by the leader over SSH. For connectivity, clients use the server’s HTTP CONNECT tunnel to reach each executor’s local sshd, as defined in Executor‑Enrollment. To keep the UI and automations informed, the leader pushes timeline events to the server.
+
+- Control‑plane event flow: Session timeline events (`fence*`, `host*`, etc.) are delivered over the QUIC control channel from the leader to the server and rebroadcast on the session SSE stream. No REST ingestion endpoint is exposed for these events.
+
+Accepted event types (minimum set):
+
+```json
+{ "type": "followersCatalog", "hosts": [{"name":"win-01","os":"windows","tags":["os=windows"]}] }
+{ "type": "fenceStarted",  "snapshotId": "snap-01H...", "ts": "...", "origin": "leader", "transport": "ssh" }
+{ "type": "fenceResult",   "snapshotId": "snap-01H...", "hosts": {"win-01": {"state": "consistent", "tookMs": 842}}, "ts": "..." }
+{ "type": "hostStarted",    "host": "mac-02", "ts": "..." }
+{ "type": "hostLog",        "host": "win-01", "stream": "stdout", "message": "Running tests...", "ts": "..." }
+{ "type": "hostExited",     "host": "mac-02", "code": 0, "ts": "..." }
+{ "type": "summary",        "passed": ["mac-02","lin-03"], "failed": ["win-01"], "ts": "..." }
+{ "type": "note",           "message": "optional annotation", "ts": "..." }
+```
+
+#### Capability Discovery
+
+- `GET /api/v1/agents` → List supported agent types and configurable options.
+  - Response:
+
+  ```json
+  {
+    "items": [
+      {
+        "type": "openhands",
+        "versions": ["latest"]
+      },
+      {
+        "type": "claude-code",
+        "versions": ["latest"]
+      }
+    ]
+  }
+  ```
+
+  - **Note on Experimental Features**: The server controls which experimental agents are available based on its own configuration. Client experimental feature flags have no effect on the catalog returned by this endpoint.
+
+- `GET /api/v1/runtimes` → Available runtime kinds and images/templates.
+  - Response:
+
+  ```json
+  {
+    "items": [
+      {
+        "type": "devcontainer",
+        "images": ["ghcr.io/acme/base:latest"],
+        "paths": [".devcontainer/devcontainer.json"]
+      },
+      { "type": "local", "sandboxProfiles": ["default", "disabled"] }
+    ]
+  }
+  ```
+
+- `GET /api/v1/executors` → Execution hosts (terminology aligned with CLI.md).
+  - Response entries include: `id`, `os`, `arch`, `snapshotCapabilities` (e.g., `zfs`, `btrfs`, `overlay`, `copy`), and health.
+  - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with `ah enroll install` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
+  - Long‑lived executors:
+    - Executors register with the Remote Service when `ah serve` starts and send heartbeats including overlay status and addresses (MagicDNS/IP).
+    - The `GET /executors` response includes `overlay`: `{ provider, address, magicName, state }` and `controller` hints (typically `server`).
+
+- `GET /api/v1/executors/fleet-availability` → Check current fleet availability for multi-OS task planning.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "summary": {
+      "available": { "linux": 2, "macos": 1, "windows": 0 },
+      "busy": { "linux": 1, "macos": 0, "windows": 1 },
+      "offline": { "linux": 0, "macos": 0, "windows": 0 }
+    },
+    "hosts": [
+      {
+        "name": "linux-build-01",
+        "os": "linux",
+        "arch": "x86_64",
+        "status": "available",
+        "tags": ["os=linux", "arch=x86_64", "has-zfs"],
+        "snapshotCapabilities": ["zfs", "overlay"],
+        "lastSeen": "2025-01-01T12:00:00Z"
+      },
+      {
+        "name": "linux-build-02",
+        "os": "linux",
+        "arch": "x86_64",
+        "status": "busy",
+        "currentSession": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+        "tags": ["os=linux", "arch=x86_64"],
+        "snapshotCapabilities": ["btrfs", "overlay"],
+        "lastSeen": "2025-01-01T12:00:00Z"
+      },
+      {
+        "name": "macos-arm64-01",
+        "os": "macos",
+        "arch": "arm64",
+        "status": "available",
+        "tags": ["os=macos", "arch=arm64"],
+        "snapshotCapabilities": ["overlay", "copy"],
+        "lastSeen": "2025-01-01T12:00:00Z"
+      },
+      {
+        "name": "windows-11-01",
+        "os": "windows",
+        "arch": "x86_64",
+        "status": "busy",
+        "currentSession": "01HVZ6K9T1N8S6M3V3Q3F0X5C8",
+        "tags": ["os=windows", "arch=x86_64"],
+        "snapshotCapabilities": ["copy"],
+        "lastSeen": "2025-01-01T12:00:00Z"
+      }
+    ],
+    "canSatisfy": {
+      "description": "Check if a fleet shape can be satisfied",
+      "example": "POST /api/v1/executors/fleet-availability/check"
+    }
+  }
+  ```
+
+  Query parameters:
+  - `os`: Filter by OS (comma-separated: `linux,macos`)
+  - `status`: Filter by status (`available`, `busy`, `offline`)
+  - `tag`: Filter by tag (repeatable: `tag=has-zfs&tag=arch=x86_64`)
+
+- `POST /api/v1/executors/fleet-availability/check` → Validate if a fleet shape can be satisfied without creating a task.
+
+  Request:
+
+  ```json
+  {
+    "shape": {
+      "linux": { "min": 1, "max": 2 },
+      "macos": { "min": 1, "max": 1 },
+      "windows": { "min": 0, "max": 1 }
+    },
+    "requiredHosts": ["linux-build-01"],
+    "optionalHosts": ["windows-11-01"]
+  }
+  ```
+
+  Response `200 OK` (can be satisfied):
+
+  ```json
+  {
+    "canSatisfy": true,
+    "proposedAssignment": {
+      "leader": { "name": "linux-build-01", "os": "linux" },
+      "followers": [{ "name": "macos-arm64-01", "os": "macos", "assignment": "shape" }]
+    },
+    "unassigned": {
+      "optional": ["windows-11-01"]
+    }
+  }
+  ```
+
+  Response `200 OK` (cannot be satisfied):
+
+  ```json
+  {
+    "canSatisfy": false,
+    "unmet": [{ "os": "macos", "required": 1, "available": 0 }],
+    "unavailableHosts": [
+      { "name": "macos-arm64-01", "reason": "busy", "currentSession": "01HVZ..." }
+    ]
+  }
+  ```
+
+  This endpoint allows clients to validate fleet requirements before submitting a task, enabling better UX (e.g., showing which executors are needed and available).
+
+#### Repository Branches
+
+- `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "repositoryId": "repo_001",
+    "branches": [
+      {
+        "name": "main",
+        "is_default": true,
+        "last_commit": "a1b2c3d4..."
+      },
+      {
+        "name": "develop",
+        "is_default": false,
+        "last_commit": "e5f6g7h8..."
+      },
+      {
+        "name": "feature/auth",
+        "is_default": false,
+        "last_commit": "i9j0k1l2..."
+      }
+    ]
+  }
+  ```
+
+  The server retrieves branch information by querying the local VCS repository associated with the given repository ID. Results may be cached to improve performance for repeated queries.
+
+#### Repository Files
+
+- `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "repositoryId": "repo_001",
+    "files": [
+      {
+        "path": "src/main.rs",
+        "detail": "Tracked file"
+      },
+      {
+        "path": "Cargo.toml",
+        "detail": "Tracked file"
+      },
+      {
+        "path": "README.md",
+        "detail": "Tracked file"
+      }
+    ]
+  }
+  ```
+
+  The server retrieves file information by running VCS commands (e.g., `git ls-files`) on the local repository associated with the given repository ID. Files are streamed incrementally to avoid large response payloads.
+
+#### Repository Autocomplete
+
+- `GET /api/v1/repositories/{id}/autocomplete?q={query}&types={types}&limit={limit}&include_hidden={bool}&current_path={path}` → Unified autocomplete for files, workflows, workspace terms, absolute paths, and commands.
+
+  This endpoint provides context-aware completion for all autocomplete triggers used in the WebUI and TUI interfaces. It performs repository file/workflow/term lookup, immediate-child filesystem path completion, `$PATH` executable discovery, and known subcommand suggestions.
+
+  Query parameters:
+  - `q`: Search query string (partial file path, workflow name, command, or term)
+  - `types`: Comma-separated list of result types to include (default: `files,workflows`)
+    - `files`: Repository files with recursive fuzzy matching (for `@` trigger)
+    - `workflows`: Workflow definitions from `.agents/workflows/`
+    - `workspace-terms`: Indexed dictionary of workspace terms (for free-text completion)
+    - `paths`: OS absolute paths with immediate-children completion (for `/` or `~` trigger)
+    - `commands`: `$PATH` executables and known subcommands (for `` ` `` trigger)
+  - `limit`: Maximum number of results per type (default: 10, max: 50)
+  - `include_hidden`: Include hidden files/directories (default: `false` for `paths`, `true` for `files`)
+  - `current_path`: Current directory path for resolving relative paths (used with `paths` type)
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "repositoryId": "repo_001",
+    "query": "auth",
+    "files": [
+      {
+        "path": "src/auth/login.ts",
+        "type": "file",
+        "basename": "login.ts",
+        "relevanceScore": 0.95
+      },
+      {
+        "path": "src/auth/",
+        "type": "directory",
+        "basename": "auth",
+        "relevanceScore": 0.93
+      }
+    ],
+    "workflows": [
+      {
+        "name": "auth-setup",
+        "path": ".agents/workflows/auth-setup.yaml",
+        "description": "Configure authentication for the project",
+        "relevanceScore": 0.9
+      }
+    ],
+    "workspace-terms": [
+      {
+        "term": "authentication",
+        "context": "common workspace term",
+        "relevanceScore": 0.88
+      },
+      {
+        "term": "authorize",
+        "context": "function name",
+        "relevanceScore": 0.85
+      }
+    ],
+    "paths": [
+      {
+        "path": "/usr/local/bin/auth-tool",
+        "type": "file",
+        "basename": "auth-tool",
+        "relevanceScore": 1.0
+      }
+    ],
+    "commands": [
+      {
+        "command": "auth",
+        "subcommands": ["login", "logout", "refresh"],
+        "description": "Authentication CLI tool",
+        "relevanceScore": 1.0
+      },
+      {
+        "command": "authenticate",
+        "subcommands": [],
+        "description": "Authenticate user credentials",
+        "relevanceScore": 0.87
+      }
+    ]
+  }
+  ```
+
+  Response fields by type:
+
+  **`files`** (recursive workspace search):
+  - `path`: File path relative to repository root
+  - `type`: `file` or `directory`
+  - `basename`: Filename or directory name (used for ranking)
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  **`workflows`**:
+  - `name`: Workflow name derived from filename (without extension)
+  - `path`: Full path to the workflow file
+  - `description`: Description extracted from YAML metadata (if present)
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  **`workspace-terms`** (indexed dictionary):
+  - `term`: Suggested term (prefix-matched, case-insensitive)
+  - `context`: Source context (e.g., "function name", "variable", "common term")
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  **`paths`** (OS filesystem, immediate children only):
+  - `path`: Absolute path
+  - `type`: `file` or `directory`
+  - `basename`: Name of file/directory
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  **`commands`** (shell command palette):
+  - `command`: Canonical command name (no aliases)
+  - `subcommands`: Available subcommands (empty array if none)
+  - `description`: Optional command description when supplied by a shell or provider; `null` for plain `$PATH` entries and built-in subcommand-table entries
+  - `relevanceScore`: Match relevance from 0.0 to 1.0
+
+  Matching algorithms by type:
+  - **`files`**: Fuzzy matching (Nucleo) against full relative path, basename-focused ranking
+  - **`workflows`**: Fuzzy matching against workflow name and path
+  - **`workspace-terms`**: Prefix-only matching, case-insensitive
+  - **`paths`**: Prefix-based per path segment, case-insensitive, respects segment boundaries
+  - **`commands`**: Prefix-only matching, case-sensitive, command tokens only
+
+  Ranking priorities (all types):
+  1. Exact matches (highest score)
+  2. Prefix matches
+  3. Substring matches in basename/name
+  4. Substring matches in full path
+  5. Fuzzy character sequence matches (lowest score)
+
+  Results within each category are sorted by `relevanceScore` in descending order. This endpoint is optimized for low latency (target: sub-50ms response time) to support real-time autocomplete.
+
+  Performance characteristics:
+  - `files`: Incremental refinement with ~30ms debounce, results from cached filesystem scan
+  - `workspace-terms`: Instant (in-memory index lookup)
+  - `paths`: Immediate children only (no recursive scan), results from OS filesystem API
+  - `commands`: PATH executable scan plus built-in subcommand table; clients may cache and debounce requests locally
+
+#### Starting Points
+
+Starting points are pre-prepared workspace baselines that a task can launch from — typically a `clean-clone` of a repository at a specific commit, or a `clean-build` baseline where setup commands (dependency installation, code generation) have already run. Reusing a baseline avoids paying setup time on every task launch and improves benchmark reproducibility. The full design lives in [Session-Starting-Points.md](../Session-Starting-Points.md); this section is the REST contract.
+
+The endpoints require a `StartingPointProvider` to be configured on the server; deployments without one will see `501 Not Implemented`.
+
+- `POST /api/v1/starting-points` → create a new starting point.
+
+  Request:
+
+  ```json
+  {
+    "repoUrl": "https://github.com/example/repo.git",
+    "commit": "main",
+    "buildCommand": "just setup && just build",
+    "kind": "clean-build"
+  }
+  ```
+
+  Field semantics:
+  - `kind`: one of `clean-clone` (raw clone of `repoUrl` at `commit`), `clean-build` (clone + run `buildCommand` once, snapshot result), `dirty` (capture an existing working tree — currently rejected with `400`; CLI-only for now).
+  - `commit`: defaults to `"HEAD"` when omitted. Accepts branch names, tags, or SHAs.
+  - `buildCommand`: only meaningful for `clean-build`. Ignored for `clean-clone`.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "id": "sp-01HVZ6K9T1...",
+    "kind": "clean-build",
+    "repoUrl": "https://github.com/example/repo.git",
+    "baseCommit": "a1b2c3d4e5f6...",
+    "createdAt": "2026-04-25T10:00:00Z",
+    "diskUsageBytes": 524288000,
+    "creationDurationMs": 45000
+  }
+  ```
+
+  Response `400 Bad Request` for invalid `kind` or `dirty` (not supported via REST). Response `500 Internal Server Error` on git or build failures. Response `501 Not Implemented` if no provider is configured.
+
+- `GET /api/v1/starting-points?repo_url=<url>` → list starting points.
+
+  Query parameters:
+  - `repo_url` (optional): when present, returns only starting points for that repository. When omitted, returns all starting points across all repositories.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "startingPoints": [
+      {
+        "id": "sp-01HVZ6K9T1...",
+        "kind": "clean-build",
+        "repoUrl": "https://github.com/example/repo.git",
+        "baseCommit": "a1b2c3d4...",
+        "createdAt": "2026-04-25T10:00:00Z",
+        "diskUsageBytes": 524288000,
+        "creationDurationMs": 45000
+      }
+    ],
+    "count": 1
+  }
+  ```
+
+  Results are sorted newest-first. Response `501 Not Implemented` without a provider.
+
+- `GET /api/v1/starting-points/{id}` → fetch a specific starting point.
+
+  Response `200 OK` matches the per-entry shape from the list endpoint. Response `400 Bad Request` when the id is not found (provider returns "not found"). Response `501 Not Implemented` without a provider.
+
+- `DELETE /api/v1/starting-points/{id}` → reclaim disk by deleting a starting point.
+
+  Response `200 OK`:
+
+  ```json
+  { "deleted": "sp-01HVZ6K9T1..." }
+  ```
+
+  Response `400 Bad Request` if the id is not found. Response `501 Not Implemented` without a provider.
+
+#### Workspaces
+
+- `GET /api/v1/workspaces` → List provisioned workspaces. The current handler returns an empty array until the workspace catalog is populated.
+- `GET /api/v1/workspaces/{id}` → Get a workspace by id. The current handler returns `400 Bad Request` when no workspace record exists.
+- `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
+- `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
+
+#### Workspace Delta Application
+
+- `POST /api/v1/delta/apply`
+
+Applies an `ah-workspace-delta` payload inside the target environment. The
+request body contains `workspacePath` and `delta`; the target workspace must be a
+valid VCS repository checked out at the delta's ancestor commit. Response fields
+include `success`, `layersApplied`, `untrackedFilesWritten`,
+`binaryFilesWritten`, optional `error`, and optional `conflictLayer`.
+
+#### Draft Task Management
+
+Drafts allow users to save incomplete task configurations for later completion and persistence across browser sessions.
+
+Drafts are durable, org-scoped records. When an active team is selected, draft
+visibility follows the standard OT4 rule: the active team sees its own drafts
+and org-level drafts, while drafts owned by another team remain hidden. An
+empty prompt and an empty `agents` array are valid because the form is
+intentionally incomplete; task-launch validation happens only when the draft
+is launched.
+
+- `POST /api/v1/drafts` → Create a new draft task
+
+  Request:
+
+  ```json
+  {
+    "prompt": "Implement user authentication...",
+    "repo": { "mode": "none" },
+    "agents": [],
+    "runtime": {
+      "type": "local"
+    },
+    "delivery": {
+      "mode": "patch"
+    }
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "id": "0198e96a-6b4d-7a31-a091-c565868f8e39",
+    "prompt": "Implement user authentication...",
+    "repo": { "mode": "none" },
+    "agents": [],
+    "runtime": { "type": "local" },
+    "delivery": { "mode": "patch" },
+    "createdAt": "2026-08-25T09:00:00.000000Z",
+    "updatedAt": "2026-08-25T09:00:00.000000Z"
+  }
+  ```
+
+  `repo.mode = "git"` requires a parseable non-empty `repo.url`.
+  `repo.mode = "none"` requires `url` and `branch` to be omitted. Draft
+  repository objects do not accept the task-creation-only `commit` field;
+  likewise draft runtime and delivery objects contain only `type` and `mode`,
+  respectively, matching the JavaScript `DraftCreate` contract exactly.
+
+- `GET /api/v1/drafts` → List user's draft tasks
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "items": [
+      {
+        "id": "0198e96a-6b4d-7a31-a091-c565868f8e39",
+        "prompt": "Implement user authentication...",
+        "repo": { "mode": "none" },
+        "agents": [],
+        "runtime": { "type": "local" },
+        "delivery": { "mode": "patch" },
+        "createdAt": "2026-08-25T09:00:00.000000Z",
+        "updatedAt": "2026-08-25T09:00:00.000000Z"
+      }
+    ]
+  }
+  ```
+
+- `PUT /api/v1/drafts/{id}` → Atomically apply a partial draft update and
+  return the complete updated draft. `createdAt` is immutable.
+
+- `DELETE /api/v1/drafts/{id}` → Delete a draft task and return `204 No Content`.
+
+- `GET /api/v1/drafts/{id}` → Get the complete persisted draft task.
+
+Get, update, and delete return `404 Not Found` when the draft is absent or
+outside the caller's org/team visibility scope. Malformed persisted payloads
+fail closed with a server error; they are never projected as empty-agent drafts.
+
+- Optional helper endpoints used by CLI completions and WebUI forms:
+  - `GET /api/v1/projects` → List known projects per tenant for filtering.
+  - `GET /api/v1/repos?tenantId=<id>&projectId=<id>` → Returns repositories the service has indexed (from historical tasks or explicit imports). Each item includes `id`, `displayName`, `scmProvider`, `remoteUrl`, `defaultBranch`, and `lastUsedAt`, mirroring common REST patterns for repository catalogs.
+  - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
+  - `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository. Returns file paths and metadata.
+  - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Unified autocomplete for files, workflows, workspace terms, absolute paths, and shell commands. Supports all TUI/WebUI autocomplete contexts in a single endpoint.
+  - `GET /api/v1/workspaces?status=active` → Lists provisioned workspaces with metadata.
+  - `GET /api/v1/workspaces/{id}` → Detailed view including workspace repository URLs, storage usage, task history, etc.
+
+CLI parity:
+
+```
+ah remote repos [--tenant <id>] [--project <id>] [--json]
+ah remote workspaces [--status <state>] [--json]
+ah remote workspace show <WORKSPACE_ID>
+```
+
+The `ah remote` subcommands call the endpoints above and surface consistent column layouts (name, provider, branch for repos; workspace state, executor, age for workspaces). They support `--json` for scripting and respect the CLI’s existing pager/formatting options.
+
+#### Followers and Multi‑OS Execution
+
+- `GET /api/v1/sessions/{id}/info` → Session summary including current fleet membership (server view), health, and endpoints.
+
+Notes:
+
+- Sync‑fence and followers run are leader‑executed actions over SSH. They are not exposed as server‑triggered REST methods. The server observes progress via QUIC control‑plane events and rebroadcasts them on the session SSE stream.
+
+#### Onboarding Workflow
+
+The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** the `/api/v1` namespace). The server drives a one-time setup wizard that detects installed multiplexers and agents, helps the user install the AH daemon and CLI symlink on macOS, imports credentials from existing browser sessions, and persists the resulting configuration. Aside from `GET /api/onboard/status`, every endpoint is platform- and state-dependent — handlers may legitimately return `501 Not Implemented` on unsupported platforms (e.g., macOS-specific daemon setup on Linux).
+
+- `GET /api/onboard/status` → return the full system state needed by the wizard.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "onboardingCompleted": false,
+    "platform": "darwin",
+    "daemon": {
+      "installed": true,
+      "running": true,
+      "plistPath": "~/Library/LaunchAgents/com.agentharbor.daemon.plist",
+      "socketPath": "~/.agent-harbor/daemon.sock"
+    },
+    "cliSymlink": {
+      "exists": true,
+      "path": "/usr/local/bin/ah",
+      "target": "/Applications/Agent Harbor.app/Contents/Resources/ah"
+    },
+    "fskitExtension": {
+      "activated": true,
+      "bundleId": "com.agentharbor.fskit"
+    },
+    "multiplexers": [{ "name": "tmux", "path": "/opt/homebrew/bin/tmux", "version": "3.4" }],
+    "agents": [
+      {
+        "name": "claude-code",
+        "installed": true,
+        "authenticated": true,
+        "configPath": "~/.claude/config.json"
+      }
+    ],
+    "currentConfig": {
+      "multiplexer": "tmux",
+      "agents": ["claude-code"]
+    }
+  }
+  ```
+
+  `daemon`, `cliSymlink`, and `fskitExtension` are `null` on non-macOS platforms. `currentConfig` is `null` until the user has completed `POST /api/onboard/select-tools` at least once.
+
+- `POST /api/onboard/system-setup` → install the daemon and create the CLI symlink (macOS only).
+
+  Request:
+
+  ```json
+  { "installDaemon": true, "createCliSymlink": true }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  { "daemonInstalled": true, "cliSymlinkCreated": true, "errors": [] }
+  ```
+
+  > **Status: Stub.** The handler currently returns a placeholder response with `errors: ["System setup not yet implemented"]`. Wire-up is pending. Response `501 Not Implemented` on non-macOS platforms.
+
+- `POST /api/onboard/select-tools` → persist the user's multiplexer and agent selections to the config file.
+
+  Request:
+
+  ```json
+  { "multiplexer": "tmux", "agents": ["claude-code", "codex"] }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  { "success": true, "configPath": "~/.config/agent-harbor/config.toml" }
+  ```
+
+  Response `400 Bad Request` if `agents` is empty.
+
+- `POST /api/onboard/import-credentials` → import login state for an AI service from a browser profile.
+
+  Request:
+
+  ```json
+  { "agent": "claude", "accountName": "user@example.com" }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  { "success": false, "importedFrom": null }
+  ```
+
+  > **Status: Stub.** The handler currently returns hardcoded `success: false`. Real credential import via `ah-credentials` is pending.
+
+- `GET /api/onboard/browser-profiles` → discover browser profiles with active AI service sessions.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "profiles": [
+      {
+        "browserName": "Google Chrome",
+        "profileName": "Default",
+        "profilePath": "~/Library/Application Support/Google/Chrome/Default",
+        "services": [
+          { "service": "ChatGPT", "hasCookies": true },
+          { "service": "Claude", "hasCookies": true }
+        ]
+      }
+    ]
+  }
+  ```
+
+  Only profiles with cookies for at least one supported AI service (ChatGPT, Claude, Gemini, Grok) are returned.
+
+- `POST /api/onboard/migrate-cookies` → copy AI-service cookies from one or more source browser profiles into AH's own cookie jar.
+
+  Request:
+
+  ```json
+  {
+    "profilePaths": ["~/Library/Application Support/Google/Chrome/Default"]
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "results": [
+      {
+        "source": "~/Library/Application Support/Google/Chrome/Default",
+        "cookiesWritten": 47,
+        "cookiesSkipped": 3,
+        "warnings": []
+      }
+    ]
+  }
+  ```
+
+  Individual per-profile failures surface as entries in `warnings`; the endpoint itself does not error out. `cookiesSkipped` counts cookies that already existed in the AH cookie jar.
+
+- `POST /api/onboard/complete` → mark onboarding as completed in config.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "success": true,
+    "onboardingCompletedAt": "2026-04-25T12:00:00Z"
+  }
+  ```
+
+  > **Status: Stub.** Currently returns hardcoded values; persistence to config is pending.
+
+- `POST /api/onboard/enable-fskit` → request user approval to activate the AgentHarborFS FSKit extension (macOS only).
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "success": true,
+    "newlyEnabled": true,
+    "activated": true,
+    "error": null
+  }
+  ```
+
+  - `newlyEnabled`: `true` if this call triggered the activation flow; `false` if it was already active.
+  - `activated`: post-call state of the extension.
+  - `error`: present on failure (`success: false`); the previous OSSystemExtensionManager flow required admin privileges, the new path does not.
+
+#### Extras
+
+Manage [Extras](../Extras.md) — the unified add-on unit bundling agent-affecting
+pieces (skills / MCP servers / credentials / agent plugins) and workspace UI
+surfaces (`[[ui_plugins]]`). Enablement and per-extra options are ordinary
+configuration — the `extras.<name>.enabled` and `extras.<name>.options.<key>` keys
+of the `extras` config fragment across the `tenant` | `team` | `workspace` |
+`repo` scopes, merged by the general configuration engine (grants enforced by the
+fragment's `enforced` pins). This surface edits those fragment keys and is the
+REST projection the CLI, WebUI, and Marketplace share; it aligns with how the
+reform edits fragments. Disabled/remediation state is configuration too — the
+`extras.<name>.disabled` / `extras.<name>.disabled-reason` /
+`extras.<name>.remediation` (inline message string) / `extras.<name>.remediation-file`
+(file reference) keys of the same `extras` fragment (set and pinned
+by an admin removal), surfaced here from the merged configuration.
+
+- `GET /api/v1/extras` → list the offered Extras and their enablement state for
+  the caller's effective scopes.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "extras": [
+      {
+        "name": "repo-stats",
+        "title": "Repository Stats",
+        "version": "1.0.0",
+        "description": "Per-repo throughput, review latency, and CI health.",
+        "affectsSessions": true,
+        "state": "enabled",
+        "scopes": ["tenant", "repo"],
+        "options": { "project": "storefront", "window": "30d" }
+      },
+      {
+        "name": "old-metrics",
+        "title": "Old Metrics",
+        "affectsSessions": false,
+        "state": "disabled",
+        "disabledReason": "Removed from the offered catalog on 2026-07-20.",
+        "remediation": "Navigate to https://example.com/extras/repo-stats to install the replacement Extra.",
+        "remediationFile": "ah-db://acme/old-metrics"
+      }
+    ]
+  }
+  ```
+
+  - `state` is `enabled` or `disabled`. A `disabled` entry carries
+    `disabledReason` plus the remediation pair — an inline `remediation` message
+    string and/or a `remediationFile` file reference (an `ah-db://$org|$team/<name>`
+    virtual file, an `ah-lib://<path>` asset, or a repo-relative path). The disabled
+    card / `ah extras info` renders the `remediationFile` markdown when set, else the
+    inline `remediation` string; the entry is never silently omitted.
+  - `affectsSessions` is the derived classification: session-affecting Extras
+    are selectable per-task and per-role; a `[[ui_plugins]]`-only Extra
+    (`affectsSessions: false`) resolves per-`(tenant, workspace)` and is
+    always-on for that workspace's surfaces.
+
+- `GET /api/v1/extras/{name}` → the Extra's full manifest projection: `title`,
+  `readme`, `skills`, `mcpServers`, `plugins`, `uiPlugins`, required
+  `credentials` (with scopes), the `[[options]]` schema, declared capabilities,
+  `affectsSessions`, `supersededBy`, and — when disabled — `remediation` /
+  `remediationFile`. This
+  is the schema the settings/launch **options dialogs** render as the product's
+  first schema-driven form.
+
+  The `options` schema entries carry `key`, `type` (`string` | `bool` | `int` |
+  `enum` | `secret-ref`), `label`, `description`, `default`, `enum` (for the enum
+  type), and `required`.
+
+- `PUT /api/v1/extras/{name}/options?scope=<tenant|team|workspace|repo>` → set the
+  per-extra option values at a scope, writing the `extras.{name}.options.<key>`
+  keys into the `extras` fragment at that scope. A `secret-ref` option value names
+  a vault credential rather than a plaintext value.
+
+  Request:
+
+  ```json
+  { "options": { "project": "storefront", "window": "90d" } }
+  ```
+
+- `GET /api/v1/extras/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
+  and `PUT /api/v1/extras/defaults` → read and edit the per-scope enabled set. A
+  `PUT` sets or clears the `extras.{name}.enabled` keys in the scope's `extras`
+  fragment and may carry option overrides:
+
+  ```json
+  {
+    "scope": "repo",
+    "repoId": 42,
+    "add": [{ "name": "figma-wireframing" }],
+    "remove": ["legacy-linter"]
+  }
+  ```
+
+  Repo-scope defaults propagate to every workspace that includes the repo; the
+  effective default for a task is `UNION(tenant, workspace, repo)`.
+
+- `POST /api/v1/extras` (add-from-file / install) and `POST
+/api/v1/extras/publish` (gated by `publication.approve`) — install a verified
+  Extra and publish one outward, as specified in EX5/EX6. Installing lands both
+  the Extra's agent pieces and its `[[ui_plugins]]` under the one install path.
+
+Enablement/resolution response shape (as returned when a session is created or
+inspected):
+
+```json
+{
+  "effectiveExtras": [
+    { "name": "figma-wireframing", "version": "1.0.0", "source": "repo-fragment", "options": {} }
+  ],
+  "excluded": [
+    {
+      "name": "old-metrics",
+      "reason": "disabled",
+      "remediation": "…",
+      "remediationFile": "ah-db://acme/old-metrics"
+    },
+    { "name": "priv-egress", "reason": "policy-pin" },
+    { "name": "paid-thing", "reason": "not-entitled" }
+  ]
+}
+```
+
+#### Marketplace
+
+- `GET /api/v1/marketplace/extras` → browse the offered Marketplace catalog
+  (signed registry + admin-managed offered set), each entry surfacing its
+  declared capabilities and credential scopes (the audit surface).
+
+The offered catalog is **refreshed by the general config reload** (below),
+not a marketplace-specific RPC.
+
+#### Config Reload
+
+- `POST /api/v1/config/reload` → **admin-gated.** Trigger a general, hot
+  server-configuration reload **without a server restart**. By default it
+  reloads every reloadable subsystem; an optional body/query selects a subset.
+  The response reports the per-subsystem effects. A non-admin or unauthenticated
+  caller is refused (and audit-logged), mirroring the `publication.approve` gate
+  posture. This endpoint establishes the `/api/v1/config/*` namespace — there is
+  no pre-existing general server-config REST surface (`/api/v1/user/preferences`
+  is per-user preferences and `/api/onboard/*` is the setup wizard, neither a
+  server-config reload) — mirroring the CLI `ah config reload`.
+
+  Request (optional — omit to reload all subsystems):
+
+  ```json
+  { "subsystems": ["marketplace"] }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "subsystems": {
+      "marketplace": {
+        "catalog": [{ "name": "repo-stats", "version": "1.1.0", "title": "Repository Stats" }],
+        "diff": {
+          "added": [{ "name": "repo-stats", "version": "1.1.0" }],
+          "removed": [{ "name": "old-metrics", "version": "0.9.0" }]
+        },
+        "disabled": [
+          {
+            "name": "old-metrics",
+            "reason": "removed-from-catalog",
+            "remediation": "Navigate to https://example.com/extras/repo-stats to install the replacement Extra.",
+            "remediationFile": "ah-db://acme/old-metrics"
+          }
+        ]
+      }
+    }
+  }
+  ```
+
+  - The **`marketplace` subsystem's contribution** re-scans the signed filesystem
+    registry (`--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE`) and re-reads the
+    offered set, returning the offered-catalog `added` / `removed` diff versus
+    the previous snapshot. A `removed` in-use Extra drives the removal → disabled
+    flow: dependent enablement rows transition to `state = disabled` (retained,
+    not deleted) with the admin-supplied `remediation` (inline string) and/or
+    `remediationFile` (file reference) — reported under
+    `disabled` — so a session in progress is never silently broken.
+
+### Authentication Examples
+
+- API Key: `Authorization: ApiKey <token>`
+- OIDC/JWT: `Authorization: Bearer <jwt>`
+
+### Rate Limiting and Quotas
+
+- Configurable per tenant/project/user; `429` responses include `Retry-After`.
+
+### Observability
+
+- Metrics: per‑session counts, durations, success rates.
+- `GET /api/v1/metrics/tokens[?scope=local|fleet]` streams tray-icon
+  token/activity frames as SSE. It returns `501 Not Implemented` when the daemon
+  has not configured tray metrics.
+
+  `scope` defaults to `local` — the sessions this server process owns. A server
+  that holds a fleet (the hosted control plane, or any `ah server` with enrolled
+  executors) also accepts `scope=fleet`, which rolls up **every session the
+  authenticated principal is running across every executor in their fleet**.
+  The rollup is computed on the server, which already receives each executor's
+  session and token streams; clients MUST NOT aggregate it themselves, because
+  a session reachable through more than one path would be double-counted.
+
+  Frames extend the `TrayActivity` shape defined in
+  [Agent-Harbor-GUI.md](../Agent-Harbor-GUI.md) §_Data source_ with `scope`, an
+  optional `degraded` flag, and an optional `executors` array giving the
+  per-machine breakdown (`deviceName`, `activeAgents`, `tokensPerSec`,
+  `online`). The additions are additive: a client that knows only the original
+  four fields reads a fleet frame correctly.
+
+  The **per-user daemon** is both a consumer and a producer of this endpoint:
+  when a platform session exists it subscribes upstream with `scope=fleet` and
+  re-publishes the frames on its own local `/api/v1/metrics/tokens`, falling
+  back to local aggregation with `degraded: true` if the upstream drops. The
+  Electron tray therefore subscribes to exactly one stream — the local one —
+  in every configuration. See
+  [Auto-Daemonization.md](../Auto-Daemonization.md) §_Local scope vs. fleet
+  scope_.
+
+  A `scope=fleet` request against a server with no fleet returns the same shape
+  with `scope: "local"`, not an error: asking a single-host server about its
+  fleet is a reasonable question with a truthful one-machine answer.
+
+- Tracing: provision → run → delivery spans with session id.
+
+### Versioning and Compatibility
+
+- Semantic API versioning via URL prefix (`/api/v1`).
+- OpenAPI spec served at `/api/v1/openapi.json`; `/openapi.json` is kept as a root-level compatibility alias.
+
+### Deployment Topologies
+
+- Single host: API + executor in one process.
+- Scaled cluster: API behind LB; multiple executors with shared DB/queue; shared snapshot‑capable storage or local snapshots per host.
+
+### Security Considerations
+
+- Egress controls; per‑session network policies.
+- Secret redaction in logs/events.
+
+### Example: Minimal Task Creation
+
+```bash
+curl -X POST "$BASE/api/v1/tasks" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "Refactor build pipeline to reduce flakiness.",
+    "repo": {"mode": "git", "url": "https://github.com/acme/storefront.git", "branch": "agent/refactor"},
+    "runtime": {"type": "devcontainer"},
+    "agents": [{"type": "claude", "version": "latest", "count": 1, "settings": {"model": "sonnet"}}],
+    "output": {"format": "text", "flavor": "native", "nonInteractive": false}
+  }'
+```
+
+### Alignment with CLI.md (current)
+
+The CLI surface — its full command catalogue, flag conventions, and
+output formats — is specified in [CLI.md](../CLI.md). This table
+gives the REST mapping for the commands a CLI user can invoke
+against a running server. Commands marked **planned** are documented
+in CLI.md but are intentionally local-only, unsupported, or not wired to a
+CLI command yet.
+
+The following table is machine-readable and must match the table in CLI.md.
+Commands marked `planned` are explicit non-implemented/local-only entries, not
+claims that an endpoint exists.
+
+<!-- CLI_REST_PARITY:BEGIN -->
+
+| Status      | Endpoint                                                | Command                                                                     | Notes                                                                                      |
+| ----------- | ------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| planned     | POST /api/v1/tasks                                      | ah task create --remote-server <URL>                                        | Direct CLI remote task creation is not wired in M18                                        |
+| implemented | GET /api/v1/tasks/{id}                                  | ah task get <TASK_ID>                                                       | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/sessions                         | ah task sessions <TASK_ID>                                                  | -                                                                                          |
+| implemented | POST /api/v1/tasks/{id}/pause                           | ah task pause <TASK_ID>                                                     | -                                                                                          |
+| implemented | POST /api/v1/tasks/{id}/resume                          | ah task resume <TASK_ID>                                                    | -                                                                                          |
+| implemented | POST /api/v1/tasks/{id}/stop                            | ah task stop <TASK_ID>                                                      | -                                                                                          |
+| implemented | DELETE /api/v1/tasks/{id}                               | ah task cancel <TASK_ID>                                                    | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/diff                             | ah task diff <TASK_ID>                                                      | Deprecated task-level diff                                                                 |
+| implemented | GET /api/v1/sessions                                    | ah session list                                                             | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}                               | ah session show <SESSION_ID>                                                | Alias ah session get                                                                       |
+| implemented | GET /api/v1/sessions/{id}/logs                          | ah session logs <SESSION_ID>                                                | Alias ah session tail                                                                      |
+| implemented | POST /api/v1/sessions/{id}/prompt                       | ah session prompt <SESSION_ID> --message <TEXT>                             | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/pause                        | ah session pause <SESSION_ID>                                               | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/resume                       | ah session resume <SESSION_ID>                                              | Message injection is separate                                                              |
+| implemented | POST /api/v1/sessions/{id}/stop                         | ah session stop <SESSION_ID>                                                | -                                                                                          |
+| implemented | DELETE /api/v1/sessions/{id}                            | ah session cancel <SESSION_ID>                                              | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/files                         | ah session files <SESSION_ID>                                               | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/files/content/{path}          | ah session file <SESSION_ID> <PATH>                                         | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/diff                          | ah session diff <SESSION_ID>                                                | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/diff/{path}                   | ah session diff <SESSION_ID> <PATH>                                         | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/timeline                      | ah session timeline <SESSION_ID>                                            | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/fs-snapshots                  | ah session snapshots <SESSION_ID>                                           | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/fs-snapshots                 | ah session snapshot <SESSION_ID>                                            | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/moments                      | ah session moment <SESSION_ID>                                              | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/seek                         | ah session seek <SESSION_ID>                                                | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/branch                       | ah session branch <SESSION_ID>                                              | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/session-branch               | ah session branch-from-session <SESSION_ID>                                 | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/branches                      | ah session branches <SESSION_ID>                                            | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/summarize                    | ah session summarize <SESSION_ID>                                           | -                                                                                          |
+| implemented | GET /api/v1/sessions/{id}/recording                     | ah session recording <SESSION_ID>                                           | -                                                                                          |
+| implemented | GET /api/v1/snapshots                                   | ah snapshot list                                                            | -                                                                                          |
+| implemented | POST /api/v1/snapshots                                  | ah snapshot create                                                          | -                                                                                          |
+| implemented | GET /api/v1/snapshots/{id}                              | ah snapshot show <SNAPSHOT_ID>                                              | -                                                                                          |
+| implemented | DELETE /api/v1/snapshots/{id}                           | ah snapshot delete <SNAPSHOT_ID>                                            | -                                                                                          |
+| implemented | GET /api/v1/snapshots/{id}/diff                         | ah snapshot diff <SNAPSHOT_ID> <AGAINST>                                    | against is a query parameter                                                               |
+| implemented | GET /api/v1/branches                                    | ah branch list                                                              | -                                                                                          |
+| implemented | POST /api/v1/branches                                   | ah branch create --from-snapshot <SNAPSHOT_ID>                              | -                                                                                          |
+| implemented | GET /api/v1/branches/{id}                               | ah branch show <BRANCH_ID>                                                  | -                                                                                          |
+| implemented | DELETE /api/v1/branches/{id}                            | ah branch delete <BRANCH_ID>                                                | -                                                                                          |
+| implemented | GET /api/v1/branches/{id}/diff                          | ah branch diff <BRANCH_ID>                                                  | -                                                                                          |
+| implemented | GET /api/v1/branches/{id}/files/{path}                  | ah branch file <BRANCH_ID> <PATH>                                           | -                                                                                          |
+| planned     | PUT /api/v1/branches/{id}/files/{path}                  | ah branch file put <BRANCH_ID> <PATH>                                       | REST endpoint is implemented; CLI write command is not wired in M18                        |
+| planned     | DELETE /api/v1/branches/{id}/files/{path}               | ah branch file delete <BRANCH_ID> <PATH>                                    | REST endpoint is implemented; CLI delete command is not wired in M18                       |
+| planned     | POST /api/v1/branches/{id}/directories/{path}           | ah branch mkdir <BRANCH_ID> <PATH>                                          | REST endpoint is implemented; CLI mkdir command is not wired in M18                        |
+| planned     | POST /api/v1/branches/{id}/moves                        | ah branch mv <BRANCH_ID> <FROM> <TO>                                        | REST endpoint is implemented; CLI move command is not wired in M18                         |
+| implemented | GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}      | none                                                                        | CAS blob fetch; `algorithm=b3` supported                                                   |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/manifest        | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentharborfs/snapshots/{id}/manifest       | none                                                                        | Supports `prefix`, `limit`, `cursor`; ETag is manifest hash                                |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/ahr             | none                                                                        | Exports branch head as snapshot-carrying AHR; supports `includeSnapshot`                   |
+| implemented | GET /api/v1/agentharborfs/snapshots/{id}/ahr            | none                                                                        | Exports snapshot as snapshot-carrying AHR; supports `includeSnapshot`                      |
+| implemented | GET /api/v1/agentharborfs/branches/{id}/status          | none                                                                        | Local/import materialization, fetch progress, and import evidence                          |
+| implemented | POST /api/v1/agentharborfs/imports                      | none                                                                        | Loopback `agent-harbor://fs/branch/{bid}?host=...` import; returns mount path              |
+| implemented | POST /api/v1/agentharborfs/imports/ahr                  | ah agent record import <FILE.ahr>                                           | Imports AHR snapshot payload and returns mount path                                        |
+| implemented | DELETE /api/v1/agentharborfs/imports/{id}               | none                                                                        | Removes local import mount and releases CAS pins                                           |
+| implemented | POST /api/v1/agentharborfs/branches/{id}/prefetch       | none                                                                        | Warms imported branch blobs with prefix/glob/limit filters                                 |
+| implemented | GET /api/v1/tasks/{id}/feedback                         | ah feedback list --task <TASK_ID>                                           | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/feedback/{fid}                   | ah feedback show <FEEDBACK_ID> --task <TASK_ID>                             | -                                                                                          |
+| implemented | POST /api/v1/tasks/{id}/feedback/{fid}/respond          | ah feedback respond <FEEDBACK_ID> --task <TASK_ID>                          | -                                                                                          |
+| implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}                | ah feedback withdraw <FEEDBACK_ID> --task <TASK_ID>                         | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content           | ah feedback content list <FEEDBACK_ID> --task <TASK_ID>                     | -                                                                                          |
+| implemented | GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}    | ah feedback content get <FEEDBACK_ID> <PATH> --task <TASK_ID>               | -                                                                                          |
+| implemented | PUT /api/v1/tasks/{id}/feedback/{fid}/content/{path}    | ah feedback content put <FEEDBACK_ID> <PATH> --task <TASK_ID> --file <FILE> | -                                                                                          |
+| implemented | DELETE /api/v1/tasks/{id}/feedback/{fid}/content/{path} | ah feedback content delete <FEEDBACK_ID> <PATH> --task <TASK_ID>            | -                                                                                          |
+| implemented | GET /api/v1/manager/status                              | ah manager status                                                           | -                                                                                          |
+| implemented | GET /api/v1/manager/channels                            | ah manager channels list                                                    | -                                                                                          |
+| implemented | POST /api/v1/manager/channels                           | ah manager channels create --type <TYPE>                                    | -                                                                                          |
+| implemented | GET /api/v1/manager/channels/{id}                       | ah manager channels show <CHANNEL_ID>                                       | -                                                                                          |
+| implemented | PATCH /api/v1/manager/channels/{id}                     | ah manager channels update <CHANNEL_ID>                                     | -                                                                                          |
+| implemented | DELETE /api/v1/manager/channels/{id}                    | ah manager channels delete <CHANNEL_ID>                                     | -                                                                                          |
+| implemented | POST /api/v1/manager/channels/{id}/test                 | ah manager channels test <CHANNEL_ID>                                       | -                                                                                          |
+| planned     | POST /api/v1/chat/start-tokens                          | ah manager join <NETWORK>                                                   | Mints private-chat start-token; body carries network; see External-Conversation-Routing.md |
+| planned     | GET /api/v1/chat/bindings                               | ah manager bindings list [--network <NETWORK>]                              | Lists current user's private-chat bindings across networks                                 |
+| planned     | DELETE /api/v1/chat/bindings/{id}                       | ah manager bindings revoke <BINDING_ID>                                     | Revokes a private-chat binding                                                             |
+| planned     | POST /api/v1/chat/room-tokens                           | ah manager rooms invite <NETWORK> --workspace <WS>                          | Mints group-binding token; body carries network + workspace                                |
+| planned     | GET /api/v1/chat/rooms                                  | ah manager rooms list                                                       | Group-chat bindings index across networks                                                  |
+| planned     | GET /api/v1/chat/rooms/{id}                             | ah manager rooms show <ROOM_BINDING_ID>                                     | Group-chat binding detail                                                                  |
+| planned     | DELETE /api/v1/chat/rooms/{id}                          | ah manager rooms revoke <ROOM_BINDING_ID>                                   | Group-chat binding revoke                                                                  |
+| planned     | POST /api/v1/chat/{network}/webhook/{secret}            | none                                                                        | Network → AH inbound delivery; secret resolves to a `manager_channels` row                 |
+| implemented | GET /api/v1/manager/voice-descriptors                   | none                                                                        | REST metadata for future manager voice MCP/UI wiring                                       |
+| implemented | GET /api/v1/sdk                                         | none                                                                        | TaskOrchestrationSDK capability discovery                                                  |
+| implemented | POST /api/v1/tasks/{id}/sub-sessions                    | none                                                                        | TaskOrchestrationSDK task-scoped sub-session spawn                                         |
+| implemented | GET /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state read with ETag                                             |
+| implemented | PUT /api/v1/tasks/{id}/loop-state                       | none                                                                        | TaskOrchestrationSDK loop-state write with If-Match                                        |
+| implemented | POST /api/v1/tasks/{id}/milestones/append               | none                                                                        | TaskOrchestrationSDK milestone append                                                      |
+| implemented | GET /api/v1/tasks/{id}/memory/{filename}                | none                                                                        | TaskOrchestrationSDK manager memory read                                                   |
+| implemented | PUT /api/v1/tasks/{id}/memory/{filename}                | none                                                                        | TaskOrchestrationSDK manager memory replace                                                |
+| implemented | POST /api/v1/tasks/{id}/memory/{filename}/append        | none                                                                        | TaskOrchestrationSDK manager memory append                                                 |
+| implemented | POST /api/v1/tasks/{id}/memory/search                   | none                                                                        | TaskOrchestrationSDK manager memory search                                                 |
+| implemented | POST /api/v1/manager/notifications                      | none                                                                        | TaskOrchestrationSDK outbound notification                                                 |
+| planned     | POST /api/v1/scheduled-tasks                            | ah task --schedule <SPEC>                                                   | Creates a ScheduledTask record; see Scheduled-Tasks.md                                     |
+| planned     | GET /api/v1/scheduled-tasks                             | ah scheduled-task list                                                      | Tenant-scoped list                                                                         |
+| planned     | GET /api/v1/scheduled-tasks/{id}                        | ah scheduled-task show <ID>                                                 | Includes next 5 fires                                                                      |
+| planned     | PATCH /api/v1/scheduled-tasks/{id}                      | none                                                                        | Manager-agent tool only (no direct CLI update; use pause/resume/trigger)                   |
+| planned     | DELETE /api/v1/scheduled-tasks/{id}                     | ah scheduled-task delete <ID>                                               | Soft delete (status=Disabled)                                                              |
+| planned     | POST /api/v1/scheduled-tasks/{id}/pause                 | ah scheduled-task pause <ID>                                                | Sets paused=true; no further fires until resumed                                           |
+| planned     | POST /api/v1/scheduled-tasks/{id}/resume                | ah scheduled-task resume <ID>                                               | Does NOT catch up pause-window fires                                                       |
+| planned     | POST /api/v1/scheduled-tasks/{id}/trigger               | ah scheduled-task trigger <ID>                                              | Subject to concurrency_policy                                                              |
+| planned     | GET /api/v1/scheduled-tasks/{id}/runs                   | ah scheduled-task runs <ID>                                                 | Persistent run history                                                                     |
+| planned     | GET /api/v1/scheduled-tasks/{id}/runs/{run_id}          | none                                                                        | Run detail (covered by `runs` list)                                                        |
+| planned     | POST /api/v1/scheduled-tasks/{id}/runs/{run_id}/cancel  | ah scheduled-task cancel-run <ID> <RUN_ID>                                  | Cancels in-flight run                                                                      |
+| planned     | POST /api/v1/scheduled-tasks/validate-schedule          | none                                                                        | WebUI / TUI preview hook; CLI translates natural-language hints via this endpoint          |
+| planned     | GET /api/v1/scheduled-tasks/{id}/next-fires             | none                                                                        | Surfaced inline by `ah scheduled-task show`                                                |
+| planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume                        |
+| planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18                 |
+| planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
+| planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
+
+<!-- CLI_REST_PARITY:END -->
+
+Task-scoped commands:
+
+- `POST /api/v1/tasks` is the REST creation endpoint (the response carries
+  `task_id` and an array of `session_ids` the user can subscribe to). Direct
+  `ah task create --remote-server <URL>` submission is not wired by M18; use
+  HTTP `POST /api/v1/tasks` or a REST client until a future CLI milestone adds
+  a direct command.
+- `ah task get <TASK_ID>` → `GET /api/v1/tasks/{id}`.
+- `ah task sessions <TASK_ID>` → `GET /api/v1/tasks/{id}/sessions`
+  (the session DAG).
+- `ah task milestones <TASK_ID>` → `GET /api/v1/tasks/{id}/milestones`.
+- `ah task diff <TASK_ID>` → `GET /api/v1/tasks/{id}/diff` — **deprecated**;
+  prefer `ah snapshot diff`, `ah branch diff`, or `ah session diff`.
+- `ah task pause|resume|stop <TASK_ID>` → `POST /api/v1/tasks/{id}/{pause,resume,stop}`
+  (fan-out to every actionable session in the task; see
+  [§Task-level Pause / Resume / Stop](#task-level-pause--resume--stop)).
+- `ah task cancel <TASK_ID>` → `DELETE /api/v1/tasks/{id}`.
+
+Session-scoped commands (M18 implements the lifecycle / inspection subset; see CLI.md):
+
+- `ah session list` → `GET /api/v1/sessions?task_id=...`.
+- `ah session show <SESSION_ID>` (alias `get`) → `GET /api/v1/sessions/{id}`.
+- `ah session tail <SESSION_ID>` (alias `logs`) → `GET /api/v1/sessions/{id}/logs`
+  with `--follow` upgrading to `GET /api/v1/sessions/{id}/events` (SSE).
+- `ah session prompt <SESSION_ID>` → `POST /api/v1/sessions/{id}/prompt`
+  with body sourced from `--message`, `--message-file`, or stdin.
+- `ah session pause|resume|stop <SESSION_ID>` (`stop` alias `cancel`) →
+  `POST /api/v1/sessions/{id}/{pause,resume,stop}`.
+- `ah session files <SESSION_ID>` → `GET /api/v1/sessions/{id}/files`
+  (snapshot-backed file list implemented in M11; CLI command implemented in M18).
+- `ah session diff <SESSION_ID> [PATH]` → `GET /api/v1/sessions/{id}/diff`
+  for whole-session diffs or `GET /api/v1/sessions/{id}/diff/{path}` for a
+  single file. Computes the diff between the session's starting and ending snapshots.
+- `ah session timeline <SESSION_ID>` → `GET /api/v1/sessions/{id}/timeline`
+  (implemented in M12).
+- `ah session branch <SESSION_ID> <MOMENT>` → `POST /api/v1/sessions/{id}/branch`
+  (implemented M10) — forks a new session from a stable moment or snapshot in
+  the source.
+- `ah session snapshots <SESSION_ID>` → `GET /api/v1/sessions/{id}/fs-snapshots`
+  (implemented in M12).
+- `ah session run <SESSION_ID> <IDE>` → **local-only**, no REST. Emits
+  an `agent-harbor://` deep link the local AH daemon resolves into an IDE launch
+  (see [Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)).
+- `ah session attach <SESSION_ID>` → **local-only**, no REST. Attaches
+  to the terminal multiplexer hosting the session.
+
+Snapshot- and branch-scoped commands:
+
+- `ah snapshot list [--branch <BRANCH_ID> | --session <SESSION_ID>]` →
+  `GET /api/v1/snapshots` (REST endpoint implemented in M7; CLI command implemented in M18).
+- `ah snapshot create --branch <BRANCH_ID>` → `POST /api/v1/snapshots`.
+- `ah snapshot diff <A> <B>` → `GET /api/v1/snapshots/{a}/diff?against={b}`
+  (REST endpoint implemented in M7; CLI command implemented in M18).
+- `ah branch list [--task <TASK_ID>]` → `GET /api/v1/branches`.
+- `ah branch create --from-snapshot <SNAPSHOT_ID>` → `POST /api/v1/branches`.
+- `ah branch diff <BRANCH_ID>` → `GET /api/v1/branches/{id}/diff`.
+
+Feedback commands (REST endpoints implemented in M17; CLI commands implemented in M18):
+
+- `ah feedback list [--task <TASK_ID>]` → `GET /api/v1/tasks/{id}/feedback`.
+- `ah feedback show <FEEDBACK_ID>` → `GET /api/v1/tasks/{id}/feedback/{fid}`.
+- `ah feedback respond <FEEDBACK_ID> [--json <FILE>]` →
+  `POST /api/v1/tasks/{id}/feedback/{fid}/respond`.
+- `ah feedback content put|get|list|delete` →
+  `PUT/GET/DELETE /api/v1/tasks/{id}/feedback/{fid}/content/{path}`
+  (typically used by agents staging content from the CLI, not by humans).
+
+Manager / channel commands:
+
+- `ah manager status` → `GET /api/v1/manager/status`.
+- `ah manager channels list|create|delete|test` →
+  `GET/POST/DELETE/POST /api/v1/manager/channels[...]`.
+
+Capability and infrastructure commands:
+
+- `ah remote agents|runtimes|executors` → `GET /api/v1/agents`,
+  `GET /api/v1/runtimes`, `GET /api/v1/executors`.
+- `ah remote repos|workspaces` → `GET /api/v1/repos`,
+  `GET /api/v1/workspaces` (and `GET /api/v1/workspaces/{id}`).
+- `ah remote starting-points list|show|delete` →
+  `GET/DELETE /api/v1/starting-points[...]`.
+- `ah agent followers list` → QUIC `SessionFollowers` stream for
+  real-time membership; `GET /api/v1/sessions/{id}/info` for static
+  snapshots.
+- `ah agent sync-fence|followers run` → leader-executed over SSH; the
+  server observes via QUIC and rebroadcasts on session SSE.
+
+Local-only commands (no REST mapping):
+
+- `ah session attach`, `ah session run <IDE>` — terminal multiplexer
+  and IDE launch live on the user's machine.
+- `ah onboard *` — workflow against the local daemon.
+
+TaskOrchestrationSDK callers (the Manager Agent) talk to a narrower subset of
+these endpoints; see [Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md) for the SDK's
+capability surface and the knobs it auto-fills.
+
+**IDE / editor extensions.** VS Code, Emacs, and Vim/Neovim extensions
+are daemon REST/SSE clients with their own dedicated endpoints — most
+notably:
+
+- `POST /api/v1/sessions/{id}/sandbox-retarget` — retired OS-level editor
+  retarget endpoint. Current servers return `410 Gone` with migration guidance;
+  editor clients use BranchFS provider operations plus `sandbox-diff`.
+- `POST /api/v1/sessions/{id}/sandbox-diff?from=<branchId>&to=<branchId>` —
+  branch-diff manifest for branch focus changes and provider refresh without a
+  retarget attempt.
+- `POST /api/v1/sessions/{id}/stash?editor_pid=<pid>&path=<path>` —
+  store raw dirty-buffer bytes under
+  `.ah/stash/<task-id>/<sanitized-basename>/<editor_pid>.buf`.
+- `GET /api/v1/sessions/{id}/stash?editor_pid=<pid>&path=<path>` —
+  retrieve the same raw bytes. The `editor_pid` is part of the lookup key, so
+  one editor process cannot read another editor process's stashed buffer.
+- `GET /api/v1/branches/{branchId}/files/{path}` plus the implemented BranchFS
+  mutation endpoints under `/api/v1/branches/{branchId}` — file content and
+  write/create/delete/rename operations for VS Code's `FileSystemProvider`,
+  Emacs file-name handlers, and Vim/Neovim protocol buffers.
+- The cross-machine sync family at `/api/v1/agentharborfs/*` — manifests, CAS
+  blobs, prefetch, import lifecycle, share-URL issuance. See
+  [AgentHarborFS/Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md)
+  for the full specification.
+- `GET /api/v1/editor/windows`, `PUT /api/v1/editor/windows/{id}`,
+  `GET /api/v1/editor/windows/{id}/events`, and
+  `POST /api/v1/editor/windows/{id}/focus` — editor window registration,
+  listing, focus-event streaming, and focus requests for per-task editor
+  routing.
+
+The editor PRDs live at [Editor-Support/](../Editor-Support/) (VS Code,
+Emacs, Vim/Neovim) and the implementation plan at
+[Editor-Support/Editor-Support.milestones.org](../../milestones/Editor-Support/Editor-Support.milestones.org).
+
+Sandbox-retarget request:
+
+```json
+{ "editor_pid": 4242, "current_branch_id": "ah1b-current" }
+```
+
+Retired sandbox-retarget response:
+
+```json
+{
+  "type": "https://docs.example.com/errors/gone",
+  "title": "Gone",
+  "status": 410,
+  "detail": "POST /api/v1/sessions/{id}/sandbox-retarget is retired. Use POST /api/v1/sessions/{id}/sandbox-diff for branch focus manifests and BranchFS provider mutation APIs for writable editor workflows."
+}
+```
+
+Sandbox-diff response shape:
+
+```json
+{
+  "from_branch": "ah1b-current",
+  "to_branch": "ah1b-next",
+  "retargeted": false,
+  "retarget_status": "not-requested",
+  "retarget_message": null,
+  "changes": [
+    { "path": "src/lex/tokenizer.rs", "kind": "modified" },
+    { "path": "src/lex/peekable.rs", "kind": "added" },
+    { "path": "src/lex/old.rs", "kind": "deleted" },
+    { "path": "tests/fixtures", "kind": "tree-replaced" }
+  ]
+}
+```
+
+`sandbox-diff` always reports `retargeted: false` with
+`retarget_status: "not-requested"`. Manifest entry
+`kind` values are exactly `added`, `modified`, `deleted`, and
+`tree-replaced`. Retarget status values are `not-requested`, `manifest-only`,
+`blocked`, and `retargeted`.
+
+SSE event taxonomy for sessions:
+
+```json
+{ "type": "status",  "status": "provisioning", "ts": "..." }
+{ "type": "log",     "level": "info", "message": "Running tests...", "ts": "..." }
+{ "type": "workspace", "status": "provisioning|ready|error", "mountPath": "...", "workingCopyMode": "overlay|snapshot|git_worktree|in_place", "provider": "agentharborfs|zfs|btrfs|git", "error": "...", "ts": "..." }
+{ "type": "moment",  "snapshotId": "snap-01H...", "note": "post-fence", "ts": "..." }
+{ "type": "delivery", "mode": "pr", "url": "https://github.com/.../pull/123", "ts": "..." }
+{ "type": "fenceStarted",  "snapshotId": "snap-01H...", "ts": "..." }
+{ "type": "fenceResult",   "snapshotId": "snap-01H...", "hosts": {"...": {"state": "consistent", "tookMs": 842}}, "ts": "..." }
+{ "type": "hostStarted",   "host": "...", "ts": "..." }
+{ "type": "hostLog",       "host": "...", "stream": "stdout", "message": "...", "ts": "..." }
+{ "type": "hostExited",    "host": "...", "code": 0, "ts": "..." }
+{ "type": "summary",       "passed": ["..."], "failed": ["..."], "ts": "..." }
+```
+
+### Implementation and Testing Plan
+
+Planning and status tracking for this spec live in [REST-Service.status.md](../../milestones/REST-Service/REST-Service.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
+
+#### Session Info (summary)
+
+- `GET /api/v1/sessions/{id}/info`
+
+Response `200 OK`:
+
+```json
+{
+  "id": "01HVZ6K9T1...",
+  "status": "running",
+  "fleet": {
+    "leader": "exec-linux-01",
+    "followers": [
+      { "name": "win-01", "os": "windows", "health": "ok" },
+      { "name": "mac-01", "os": "macos", "health": "ok" }
+    ]
+  },
+  "endpoints": { "events": "/api/v1/sessions/01HV.../events" }
+}
+```
+
+Notes:
+
+- Health reflects the server’s current view and recent QUIC/SSH checks.
+- This is a read‑only summary used by UIs to render session topology.

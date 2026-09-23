@@ -80,7 +80,7 @@ fn non_empty_env(key: &str) -> Option<String> {
 /// Resolve agy's OAuth token, honouring the `GEMINI_DIR` relocation knob.
 ///
 /// agy stores nothing under `~/.antigravity`; see
-/// `specs/Research/AntiGravity-Session-File-Format.md`.
+/// `docs/research/AntiGravity-Session-File-Format.md`.
 fn agy_auth_path() -> Option<PathBuf> {
     non_empty_env("GEMINI_DIR")
         .map(PathBuf::from)

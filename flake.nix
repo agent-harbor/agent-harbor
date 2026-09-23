@@ -47,7 +47,7 @@
   # numbers that become stale during nixpkgs updates.
   #
   # For more details, see:
-  # - specs/Research/Using-Playwright-with-Nix.md
+  # - docs/research/Using-Playwright-with-Nix.md
   # - nix/devshell.nix (validation logic)
   # ============================================================================
 
@@ -196,6 +196,26 @@
     nix-appimage = {
       url = "github:ralismark/nix-appimage";
       inputs.nixpkgs.follows = "nixpkgs";
+    };
+
+    # gosti — the Nim `vm-harness` VM-backend library. GOSTI2 makes it the
+    # single VM-backend implementation; the Rust `GostiOrchestrator`
+    # (`crates/ah-vm/src/backends/gosti.rs`) drives its `vm-harness crud … --json`
+    # CLI as a subprocess. Wiring the `vm-harness` binary onto the `ah` runtime
+    # PATH (see nix/packages.nix `vmSessionHardDeps`) lets an operator opt onto
+    # the gosti binding (`--orchestrator gosti` / `AH_VM_ORCHESTRATOR=gosti`)
+    # without a manual host install. gosti stays OPT-IN — it is NOT the default —
+    # because its `create_vm` cannot yet express the cloud-init user-data +
+    # ssh_user the production sandbox launcher always sets; flipping the default
+    # would strand those flows (tracked as a gosti crud follow-up).
+    #
+    # Pinned at the GOSTI2 Apache-2.0 relicense commit (branch
+    # `gosti/relicense-apache2`); repin to the merged default-branch rev once
+    # that branch lands.
+    vm-harness = {
+      url = "github:metacraft-labs/gosti/dev";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.nixos-modules.follows = "nixos-modules";
     };
   };
 }

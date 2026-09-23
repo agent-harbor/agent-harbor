@@ -3,7 +3,7 @@
 
 //! TTL reaper for `expires_at`-bound notifications.
 //!
-//! See `specs/Public/Notification-Routing.md` § "Inbox State Machine"
+//! See `specs/Notification-Routing.md` § "Inbox State Machine"
 //! row "expired".
 //!
 //! The reaper periodically scans the `notifications` table for rows

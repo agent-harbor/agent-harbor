@@ -5,7 +5,7 @@
 //! Agent Harbor daemon.
 //!
 //! M2 of the Auto-Daemonization plan introduces the skeleton: `serve`
-//! binds the control socket via the `ah_daemon` lifecycle helper and
+//! binds the control socket via the `ah_server` lifecycle helper and
 //! manages the PID file; `status` reports liveness based on the PID
 //! file contents. The control socket has no business logic yet — it
 //! accepts and immediately closes connections. Subsequent milestones
@@ -29,13 +29,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 
-pub use ah_daemon::pidfile::{
+pub use ah_server::pidfile::{
     DaemonPidFile, RestEndpoint, default_webui_pid_shim_path, is_pid_alive, read_pid_file,
     read_pid_file_opt, write_pid_file_atomic, write_webui_pid_shim,
 };
 
 pub mod activate;
 pub mod footprint;
+pub mod modes;
 pub mod runtime;
 pub mod serve;
 pub mod status;
@@ -161,6 +162,16 @@ pub struct DaemonArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum DaemonSubcommands {
+    /// "Start Agent Harbor automatically when this computer starts."
+    ///
+    /// Activates the per-user login registration. Writes into the user's own
+    /// login items, so it never prompts for a password.
+    Autostart(modes::AutostartArgs),
+    /// "Let me start tasks on this computer from anywhere."
+    ///
+    /// Sets `daemon.accept-remote-tasks` and asks the running daemon to
+    /// reconcile now. A config key and a data row; no unit, no privilege.
+    RemoteTasks(modes::RemoteTasksArgs),
     /// Run the unified Agent Harbor daemon (M2 skeleton).
     Serve(Box<ServeArgs>),
     /// Print whether the daemon is running based on the PID file.
@@ -189,8 +200,10 @@ pub enum InstalledVersionStorageMode {
 }
 
 impl DaemonArgs {
-    pub async fn run(self, json: bool) -> Result<()> {
+    pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
+            DaemonSubcommands::Autostart(args) => args.run(json).await,
+            DaemonSubcommands::RemoteTasks(args) => args.run(config, json).await,
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run(json).await,
             DaemonSubcommands::ActivateInstalledVersion(args) => args.run().await,
@@ -210,7 +223,7 @@ pub fn resolve_pid_file_path(override_path: Option<&Path>) -> PathBuf {
     if let Ok(p) = std::env::var("AH_DAEMON_PID_FILE") {
         return PathBuf::from(p);
     }
-    ah_daemon::paths::default_pid_file_path()
+    ah_server::paths::default_pid_file_path()
 }
 
 /// SC2 (B) discovery helper: prefer the new `server.pid` location;
@@ -222,11 +235,11 @@ pub fn resolve_active_pid_file_path() -> PathBuf {
     if let Ok(p) = std::env::var("AH_DAEMON_PID_FILE") {
         return PathBuf::from(p);
     }
-    let new_path = ah_daemon::paths::default_pid_file_path();
+    let new_path = ah_server::paths::default_pid_file_path();
     if new_path.exists() {
         return new_path;
     }
-    let legacy = ah_daemon::paths::legacy_default_pid_file_path();
+    let legacy = ah_server::paths::legacy_default_pid_file_path();
     if legacy.exists() {
         return legacy;
     }
@@ -242,7 +255,7 @@ pub fn resolve_control_socket_path(override_path: Option<&Path>) -> PathBuf {
     if let Ok(p) = std::env::var("AH_DAEMON_CONTROL_SOCK") {
         return PathBuf::from(p);
     }
-    ah_daemon::paths::default_control_socket_path()
+    ah_server::paths::default_control_socket_path()
 }
 
 /// Build a local daemon REST base URL from a PID-file endpoint.

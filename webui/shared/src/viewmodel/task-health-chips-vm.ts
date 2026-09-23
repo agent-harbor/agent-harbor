@@ -5,15 +5,15 @@
  * Task-Details health chips ViewModel (Session-Analytics M4).
  *
  * Derives the two session-health chips shown on the Task Details header
- * (`specs/Public/WebUI-PRD.md` §Task Details Header) from session data:
+ * (`specs/WebUI-PRD.md` §Task Details Header) from session data:
  *
  * - **⛨ N halts prevented** — the running count of prevented halts for the
- *   session (`specs/Public/Prevented-Halts-Metric.md`). Clicking it deep-links
+ *   session (`specs/Prevented-Halts-Metric.md`). Clicking it deep-links
  *   into the Session Analytics session view (the destination screen lands in
  *   SA M5 — this module only produces the navigation intent / route seam).
  * - **◳ N changes recorded · S MB** — the session's recorded-change count
  *   (filesystem snapshots, one per top-level tool execution) and the disk they
- *   consume (`specs/Public/Session-Analytics.md`). Clicking it opens the
+ *   consume (`specs/Session-Analytics.md`). Clicking it opens the
  *   recorded-changes management surface (the AgentHarborFS Snapshot Browser).
  *
  * This is the WebUI mirror of the TUI `SessionIndicatorsViewModel`

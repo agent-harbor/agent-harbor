@@ -15,7 +15,7 @@
 // =============================================================================
 // These types support the --task-executor integration for selecting between
 // native (direct agent execution) and agent-harbor (orchestrated) execution.
-// See: specs/Public/Task-Executor-Integration.status.org M1
+// See: specs/Task-Executor-Integration.status.org M1
 
 /**
  * Task executor engine selection.
@@ -328,7 +328,7 @@ export interface CreateTaskRequest {
    * these with its own semantic search results, giving client selections
    * priority (score 1.0).
    *
-   * Each entry is a workspace-relative file path (e.g., "specs/Public/Auth.md").
+   * Each entry is a workspace-relative file path (e.g., "specs/Auth.md").
    */
   contextFiles?: string[];
   /**
@@ -1241,7 +1241,7 @@ export interface SessionAgentQuestionOption {
  * Matches the Rust `SessionAgentQuestionEvent` (type tag: `"agent_question"`).
  * The `request` and `prompt` fields serialize as UTF-8 strings on the SSE wire,
  * and `options` renders as a JSON array of {@link SessionAgentQuestionOption}.
- * See `specs/Public/Agent-Question-Automation.md`.
+ * See `specs/Agent-Question-Automation.md`.
  */
 export interface SessionAgentQuestionEvent {
   type: 'agent_question';
@@ -1308,7 +1308,7 @@ export type SessionEvent =
  *
  * Produced eagerly by the executor's path resolver and serialized by the Rust
  * `ah_rest_api_contract::link_map::LinkTarget` type (snake_case fields). See
- * `specs/Public/Click-To-Open-File.md`.
+ * `specs/Click-To-Open-File.md`.
  */
 export interface LinkTargetWire {
   /** Workspace-relative path (POSIX separators). */
@@ -1821,7 +1821,7 @@ export interface RuntimeType {
  * Mirrors the Rust contract type `ah_rest_api_contract::Repository`
  * (`crates/ah-rest-api-contract/src/types.rs`), which is what the server
  * actually serializes: `id`, `displayName`, `scmProvider`, `remoteUrl`,
- * `defaultBranch`, `lastUsedAt`. `specs/Public/REST-Service/API.md` documents
+ * `defaultBranch`, `lastUsedAt`. `specs/REST-Service/API.md` documents
  * the same field set ("Each item includes `id`, `displayName`, `scmProvider`,
  * `remoteUrl`, `defaultBranch`, and `lastUsedAt`").
  *
@@ -1877,7 +1877,7 @@ export interface RepositoriesListResponse {
  *
  * Mirrors `ah_rest_api_contract::BranchInfo`, which serializes `name`,
  * `isDefault` and `lastCommit`. The example in
- * `specs/Public/REST-Service/API.md` §"Repository Branches" shows the
+ * `specs/REST-Service/API.md` §"Repository Branches" shows the
  * snake_case spellings (`is_default` / `last_commit`); the implementation is
  * camelCase, so {@link normalizeBranchInfo} accepts either.
  */
@@ -1905,7 +1905,7 @@ export interface RepositoryBranchesResponse {
 // =============================================================================
 // These mirror the Rust contract types in
 // `crates/ah-rest-api-contract/src/types.rs` (camelCase serde). See
-// `specs/Public/Extras.md` §"REST surface".
+// `specs/Extras.md` §"REST surface".
 
 /**
  * A single MCP server contributed by an Extra, summarized for {@link ExtraInfo}.
@@ -5109,7 +5109,7 @@ export interface ResolveDomainApprovalResponse {
 // a user-visible, resumable Inbox task. These types mirror the Rust contract in
 // `crates/ah-rest-api-contract/src/types.rs` (the M0 `LoginStatus` /
 // `LoginRequest` / transition shapes). See
-// `specs/Public/Interactive-Login-Requests.md`.
+// `specs/Interactive-Login-Requests.md`.
 
 /**
  * Status of a login request in its lifecycle.
@@ -5231,7 +5231,7 @@ export interface TransitionLoginResponse {
 // pending `Suggestion` for an approver, who approves (verbatim or with an
 // `editedBody`) or dismisses it. Mirrors the Rust
 // `ah_rest_api_contract::suggestions` types. See
-// `specs/Public/Session-Sharing.md` §"Moderated Driving (Suggest-and-Approve)".
+// `specs/Session-Sharing.md` §"Moderated Driving (Suggest-and-Approve)".
 
 /**
  * Lifecycle status of a moderated-driving proposal.
@@ -6633,7 +6633,7 @@ export interface SessionFileDocument {
 // share grant / mint / list / preview types use the camelCase JSON wire format
 // of `ah_rest_api_contract::sharing`; the participant roster types use the
 // snake_case wire format of `ah_rest_api_contract` (Multi-Participant-Sessions
-// M0). See specs/Public/Session-Sharing.md.
+// M0). See specs/Session-Sharing.md.
 
 /** The capability mode a share grant confers (`view` < `suggest` < `drive`). */
 export type ShareMode = 'view' | 'suggest' | 'drive';

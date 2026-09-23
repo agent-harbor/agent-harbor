@@ -4,7 +4,7 @@
 //! GitLab-Channel M3 integration tests.
 //!
 //! Five verification entries from
-//! `specs/Public/GitLab-Channel.milestones.org`:
+//! `milestones/GitLab-Channel.milestones.org`:
 //!
 //! - `gitlab_webhook_auto_disable_alert` — 3 consecutive failed
 //!   webhook deliveries raise the "webhook degraded" alert on the

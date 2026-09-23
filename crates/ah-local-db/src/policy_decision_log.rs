@@ -39,6 +39,11 @@ use crate::{Error, Result};
 /// actor pseudonym, which is why it is versioned.
 const ACTOR_HASH_DOMAIN: &[u8] = b"agent-harbor/policy-decision-actor/v1\0";
 
+/// Domain separator for the "there was no principal" actor marker. It is
+/// deliberately a *different* domain from [`ACTOR_HASH_DOMAIN`], so the marker
+/// is not — and provably cannot be — the pseudonym of any principal.
+const ANONYMOUS_ACTOR_HASH_DOMAIN: &[u8] = b"agent-harbor/policy-decision-anonymous-actor/v1\0";
+
 /// Domain separator for the per-row event hash.
 const EVENT_HASH_DOMAIN: &[u8] = b"agent-harbor/policy-decision-event/v1\0";
 
@@ -89,6 +94,49 @@ pub fn hash_actor(org_id: &str, principal_id: &str) -> String {
     hasher.update((org_id.len() as u64).to_be_bytes());
     hasher.update(org_id.as_bytes());
     hasher.update(principal_id.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// The `actor_id_hash` for a decision reached with **no authenticated
+/// principal** at all.
+///
+/// §3.4.1 requires a row for *every* decision on a privileged verb, including
+/// the refusal of a request that arrived with no principal. That refusal still
+/// has to fill `actor_id_hash`, and none of the obvious answers is honest:
+///
+/// * A raw sentinel string (`"anonymous"`) breaks the column's invariant that
+///   it only ever holds a digest, and would sort alongside real pseudonyms in
+///   every query written against that invariant.
+/// * `hash_actor(org, "anonymous")` is worse: it is indistinguishable from the
+///   pseudonym of a principal who is literally named `anonymous`, so it
+///   fabricates an actor where there was none.
+///
+/// This function is the third answer: same shape (64 hex characters, no raw
+/// value, tenant-scoped so two organizations' logs still cannot be joined), but
+/// under its own domain separator. Producing it from [`hash_actor`] would take
+/// a SHA-256 collision across domains, so a reader can conclude "this decision
+/// had no principal" from the value alone, and no principal's pseudonym can
+/// ever be mistaken for it.
+///
+/// The row belongs to the tenant the request resolved — the executor plane's
+/// callers resolve a tenant before they resolve a principal, and the per-tenant
+/// hash chain must stay contiguous, so the evidence of an unauthenticated
+/// attempt against organization X links into X's chain rather than into a
+/// separate one.
+///
+/// Note that every decision recorded under this marker is a **deny**: it exists
+/// precisely because there was nobody to authorize. [`count_allows_since`] only
+/// counts ALLOW rows, so the marker being shared by all anonymous callers of a
+/// tenant can never consume anyone's budget.
+///
+/// [`count_allows_since`]: PolicyDecisionLogStore::count_allows_since
+pub fn hash_unauthenticated_actor(org_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ANONYMOUS_ACTOR_HASH_DOMAIN);
+    // Length-prefixed for the same reason `hash_actor` length-prefixes: the
+    // tenant id is the only variable input and must not be shiftable.
+    hasher.update((org_id.len() as u64).to_be_bytes());
+    hasher.update(org_id.as_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -430,6 +478,40 @@ mod tests {
         assert!(!a.contains("alice"));
         // Length prefixing: a shifted tenant/principal split must not collide.
         assert_ne!(hash_actor("ab", "c"), hash_actor("a", "bc"));
+    }
+
+    #[test]
+    fn the_unauthenticated_actor_marker_is_no_principals_pseudonym() {
+        let marker = hash_unauthenticated_actor("tenant-a");
+
+        // Same shape as a real pseudonym: a digest, never a raw value.
+        assert_eq!(marker.len(), 64);
+        assert!(marker.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(marker, hash_unauthenticated_actor("tenant-a"), "stable");
+
+        // Tenant-scoped, exactly like `hash_actor`, so two organizations' logs
+        // cannot be joined on "the anonymous one".
+        assert_ne!(marker, hash_unauthenticated_actor("tenant-b"));
+
+        // And — the load-bearing property — it is not the pseudonym of ANY
+        // principal, including the sentinel names one might have reached for.
+        for principal in [
+            "",
+            "anonymous",
+            "unauthenticated",
+            "none",
+            "null",
+            "nobody",
+            "-",
+            "single-user",
+            "tenant-a",
+        ] {
+            assert_ne!(
+                marker,
+                hash_actor("tenant-a", principal),
+                "the anonymous marker must not collide with hash_actor({principal:?})"
+            );
+        }
     }
 
     #[tokio::test]

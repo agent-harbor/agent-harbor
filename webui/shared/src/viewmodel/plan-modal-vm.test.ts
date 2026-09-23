@@ -81,8 +81,8 @@ describe('PlanModalVM — iteration picker', () => {
 
 describe('PlanModalVM — editor template + comment stripping', () => {
   it('substitutes placeholders in the editor template', () => {
-    const text = formatPlanEditorTemplate('specs/Public/foo.milestones.org', 'auto');
-    expect(text).toContain('Output goes to:   specs/Public/foo.milestones.org');
+    const text = formatPlanEditorTemplate('milestones/foo.milestones.org', 'auto');
+    expect(text).toContain('Output goes to:   milestones/foo.milestones.org');
     expect(text).toContain('Iterations:       auto');
   });
 
@@ -98,19 +98,17 @@ describe('PlanModalVM — output path inference', () => {
       'Add per-tenant Postgres sharding to the billing service',
       DEFAULT_OUTPUT_DIRECTORY,
     );
-    expect(inferred).toBe(
-      'specs/Public/per-tenant-postgres-sharding-billing-service.milestones.org',
-    );
+    expect(inferred).toBe('milestones/per-tenant-postgres-sharding-billing-service.milestones.org');
   });
 
   it('drops the leading verb prefix', () => {
     expect(inferOutputPath('Implement OAuth2 device flow', DEFAULT_OUTPUT_DIRECTORY)).toBe(
-      'specs/Public/oauth2-device-flow.milestones.org',
+      'milestones/oauth2-device-flow.milestones.org',
     );
   });
 
   it('falls back to `plan` for an empty goal', () => {
-    expect(inferOutputPath('', DEFAULT_OUTPUT_DIRECTORY)).toBe('specs/Public/plan.milestones.org');
+    expect(inferOutputPath('', DEFAULT_OUTPUT_DIRECTORY)).toBe('milestones/plan.milestones.org');
   });
 
   it('uses live preview placeholder until the user types', () => {
@@ -118,19 +116,17 @@ describe('PlanModalVM — output path inference', () => {
     expect(vm.outputPreview).toBe('<inferred from goal>');
 
     vm.update({ goal: 'Add per-tenant Postgres sharding to billing' });
-    expect(vm.outputPreview).toBe(
-      'specs/Public/per-tenant-postgres-sharding-billing.milestones.org',
-    );
+    expect(vm.outputPreview).toBe('milestones/per-tenant-postgres-sharding-billing.milestones.org');
   });
 
   it('honours an explicit override when set', () => {
     const vm = new PlanModalVM({
       goal: 'Add per-tenant Postgres sharding',
       iteration: PLAN_ITERATION_AUTO,
-      outputOverride: 'specs/Public/Custom.milestones.org',
+      outputOverride: 'milestones/Custom.milestones.org',
     });
-    expect(vm.outputPreview).toBe('specs/Public/Custom.milestones.org');
-    expect(vm.resolvedOutputPath).toBe('specs/Public/Custom.milestones.org');
+    expect(vm.outputPreview).toBe('milestones/Custom.milestones.org');
+    expect(vm.resolvedOutputPath).toBe('milestones/Custom.milestones.org');
   });
 });
 
@@ -183,9 +179,9 @@ describe('PlanModalVM — request body shape', () => {
     expect(prompt.startsWith('/plan ')).toBe(true);
     expect(prompt).toContain('iterations=3');
     expect(prompt).toContain(
-      'output=specs/Public/per-tenant-postgres-sharding-billing.milestones.org',
+      'output=milestones/per-tenant-postgres-sharding-billing.milestones.org',
     );
-    expect(prompt).toContain('directory=specs/Public');
+    expect(prompt).toContain('directory=milestones');
     expect(prompt).toContain('Add per-tenant Postgres sharding to billing');
 
     const executor = body['taskExecutor'] as Record<string, unknown>;
@@ -199,14 +195,15 @@ describe('PlanModalVM — request body shape', () => {
     const vm = new PlanModalVM({
       goal: 'Add OAuth device flow',
       iteration: PLAN_ITERATION_AUTO,
-      relatedSpecs: ['specs/Public/Auth.md', 'specs/Public/OAuth2.md'],
+      relatedSpecs: ['specs/Auth.md', 'specs/OAuth2.md'],
     });
+
     const body = vm.buildRequestBody();
     const prompt = body['prompt'] as string;
-    expect(prompt).toContain('related-specs=specs/Public/Auth.md,specs/Public/OAuth2.md');
+    expect(prompt).toContain('related-specs=specs/Auth.md,specs/OAuth2.md');
   });
 
-  it('throws when the goal is empty', () => {
+  it('throws on attempt to build a request from an invalid state', () => {
     const vm = new PlanModalVM({ goal: '', iteration: PLAN_ITERATION_AUTO });
     expect(() => vm.buildRequestBody()).toThrow(/empty/i);
   });
@@ -214,7 +211,7 @@ describe('PlanModalVM — request body shape', () => {
   it('buildPlanCreateTaskRequest produces the standard task-creation shape', () => {
     const inputs = {
       goal: 'Add OAuth',
-      outputPath: 'specs/Public/oauth.milestones.org',
+      outputPath: 'milestones/oauth.milestones.org',
       iteration: 'auto',
       directory: DEFAULT_OUTPUT_DIRECTORY,
       relatedSpecs: [],
@@ -229,14 +226,14 @@ describe('PlanModalVM — request body shape', () => {
   it('buildPlanDirective composes the /plan workflow directive', () => {
     const directive = buildPlanDirective({
       goal: 'Goal text',
-      outputPath: 'specs/Public/goal-text.milestones.org',
+      outputPath: 'milestones/goal-text.milestones.org',
       iteration: 'auto',
       directory: DEFAULT_OUTPUT_DIRECTORY,
       relatedSpecs: [],
     });
     expect(directive.startsWith('/plan ')).toBe(true);
     expect(directive).toContain('iterations=auto');
-    expect(directive).toContain('output=specs/Public/goal-text.milestones.org');
+    expect(directive).toContain('output=milestones/goal-text.milestones.org');
     expect(directive.endsWith('Goal text')).toBe(true);
   });
 });
@@ -246,15 +243,15 @@ describe('PlanModalVM — related-spec multi-select toggling', () => {
     const vm = new PlanModalVM({
       goal: 'g',
       iteration: PLAN_ITERATION_AUTO,
-      availableRelatedSpecs: [{ path: 'specs/Public/A.md' }, { path: 'specs/Public/B.md' }],
+      availableRelatedSpecs: [{ path: 'specs/A.md' }, { path: 'specs/B.md' }],
     });
     expect(vm.relatedSpecs).toEqual([]);
-    vm.toggleRelatedSpec('specs/Public/A.md');
-    expect(vm.relatedSpecs).toEqual(['specs/Public/A.md']);
-    vm.toggleRelatedSpec('specs/Public/B.md');
-    expect(vm.relatedSpecs).toEqual(['specs/Public/A.md', 'specs/Public/B.md']);
-    vm.toggleRelatedSpec('specs/Public/A.md');
-    expect(vm.relatedSpecs).toEqual(['specs/Public/B.md']);
+    vm.toggleRelatedSpec('specs/A.md');
+    expect(vm.relatedSpecs).toEqual(['specs/A.md']);
+    vm.toggleRelatedSpec('specs/B.md');
+    expect(vm.relatedSpecs).toEqual(['specs/A.md', 'specs/B.md']);
+    vm.toggleRelatedSpec('specs/A.md');
+    expect(vm.relatedSpecs).toEqual(['specs/B.md']);
   });
 });
 

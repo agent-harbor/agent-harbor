@@ -41,7 +41,7 @@
 //! - crates/ah-rest-server/src/handlers/sessions.rs (`get_session_diff`,
 //!   `export_conversation`, `list_session_files`, `read_session_file_content`)
 //! - crates/ah-rest-server/src/handlers/snapshots.rs (`list_snapshots`)
-//! - specs/Public/Session-Sharing.md §"Access Control"
+//! - specs/Session-Sharing.md §"Access Control"
 //!
 //! @tag session-sharing redaction security e2e
 

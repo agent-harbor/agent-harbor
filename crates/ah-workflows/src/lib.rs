@@ -11,7 +11,7 @@
 //! The `/plan` workflow directive uses a multi-line capture surface that the
 //! generic `WorkflowProcessor` does not handle. See [`plan_resolver`] for the
 //! iterative-planning resolver per
-//! `specs/Public/Iterative-Planning.md` ("Workflow-command integration").
+//! `specs/Iterative-Planning.md` ("Workflow-command integration").
 
 pub mod plan_resolver;
 

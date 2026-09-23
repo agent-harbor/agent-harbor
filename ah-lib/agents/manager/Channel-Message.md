@@ -1,7 +1,7 @@
 # Manager — Channel Message (workspace-pinned)
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Public/Manager-Agent-Invocations.md` §Workspace-pinned channel message. Static
+> `specs/Manager-Agent-Invocations.md` §Workspace-pinned channel message. Static
 > instruction body first (cache-stable); injected context last. This single template is
 > **parametric** across group/room chat, issue-tracker/PR threads, and email — all pinned to
 > one workspace; do not fork it per platform (platform, mention/attention, and outbound

@@ -12,9 +12,9 @@
 //! injecting the parametric variables, ask the [`ManagerLlm`] boundary, and
 //! parse the response into a typed [`ManagerAction`].
 //!
-//! Per `specs/Public/Manager-Agent-Invocations.md` §"Channel prompts — why one
+//! Per `specs/Manager-Agent-Invocations.md` §"Channel prompts — why one
 //! parametric core, not one per platform" and
-//! `specs/Public/External-Conversation-Routing.md`, everything **below** the
+//! `specs/External-Conversation-Routing.md`, everything **below** the
 //! Manager — platform, mention/attention model, outbound rendering — is already
 //! resolved by the dispatcher/adapter before the Manager is invoked. What
 //! survives to the prompt is a small set of injectable variables:

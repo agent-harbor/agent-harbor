@@ -12,7 +12,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-ah-daemon = { workspace = true, features = ["test-support"] }
+ah-server = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 # Skips are RECORDED rather than printed: `just test-results` reports them, so a

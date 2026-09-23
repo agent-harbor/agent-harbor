@@ -370,8 +370,9 @@ fn spawn_daemon_with_fault(
     let mut cmd = env.command();
     cmd.env("AH_DAEMON_PAYLOAD_VERSION", version)
         .args([
-            "daemon",
-            "serve",
+            "server",
+            "start",
+            "--no-access-point-loop",
             "--daemon-child",
             "--idle-timeout",
             "120",
@@ -950,7 +951,7 @@ async fn run_public_activation_with_fault_env(
     let mut cmd = env.command();
     cmd.env(fault_env, fault)
         .args([
-            "daemon",
+            "server",
             "activate-installed-version",
             "--storage-mode",
             "managed",

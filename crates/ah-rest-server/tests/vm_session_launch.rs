@@ -4,7 +4,7 @@
 //! LR3 integration test for `POST /api/v1/vm-sessions/launch`.
 //!
 //! Covers the `rest_endpoint_launches_vm_session` entry from
-//! `specs/Public/Legacy-Retirement-Integration.plan.org §LR3`.
+//! `milestones/Legacy-Retirement-Integration.plan.org §LR3`.
 //!
 //! Scenario:
 //!

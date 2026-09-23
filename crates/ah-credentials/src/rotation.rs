@@ -14,10 +14,12 @@
 use crate::{
     config::CredentialsConfig,
     error::{Error, Result},
+    storage::{credential_temp_file_path, lock_credential_file, write_private_temp_file},
     types::AgentSoftware,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use tokio::fs as async_fs;
 use tracing::{debug, warn};
 
@@ -116,37 +118,112 @@ pub async fn load_rotation_state(config: &CredentialsConfig) -> Result<RotationS
 /// Save rotation state to disk.
 ///
 /// Creates the parent directories if they don't exist.
+///
+/// `rotation-state.toml` is a single file shared by every credential writer in
+/// every process — round-robin selection advances and saves it on each
+/// `ah agent start`, and two parallel launches are a supported workflow. The
+/// rename below is atomic, but staging is not: without serialization two
+/// writers interleave their writes into the staging file and then both publish,
+/// so the file that lands on disk can be a mixture of both (or truncated).
+///
+/// That failure is quieter here than it is for the account registry:
+/// [`load_rotation_state`] deliberately swallows parse errors and starts fresh,
+/// so a torn publication does not surface as an error at all — it silently
+/// resets every agent's rotation index to zero and re-pins selection to the
+/// first account. Two defences, because either alone is incomplete:
+///
+/// * The whole stage-and-publish window is held under the crate's advisory
+///   credential-file lock ([`lock_credential_file`]), which already carries the
+///   correct cross-platform contention classification and retry deadline.
+/// * The staging path is unique per writer ([`credential_temp_file_path`]), so
+///   a crashed writer cannot leave debris that a later writer adopts or is
+///   blocked by, and a hypothetical writer that bypasses the lock still cannot
+///   corrupt ours.
 pub async fn save_rotation_state(config: &CredentialsConfig, state: &RotationState) -> Result<()> {
     let state_file = config.rotation_state_file()?;
+    ensure_rotation_state_dir(&state_file).await?;
 
-    // Ensure parent directory exists
+    // Serialize the entire stage-and-publish window against other writers.
+    // Held until this function returns, i.e. past the rename.
+    let _lock = lock_credential_file(&state_file).await?;
+
+    publish_rotation_state_while_locked(&state_file, state).await
+}
+
+/// Create the directory that holds `rotation-state.toml`, so that both the
+/// advisory lock file and the staging file can be created beside it.
+///
+/// This must run *before* [`lock_credential_file`], which opens
+/// `.rotation-state.toml.lock` in that same directory.
+async fn ensure_rotation_state_dir(state_file: &Path) -> Result<()> {
     if let Some(parent) = state_file.parent() {
         if !parent.exists() {
             async_fs::create_dir_all(parent).await?;
         }
     }
+    Ok(())
+}
 
+/// Serialize `state` and publish it at `state_file`.
+///
+/// Callers must already hold the rotation-state lock for `state_file` and must
+/// not acquire it again: [`lock_credential_file`] is *not* reentrant on either
+/// platform. It opens a fresh handle to `.rotation-state.toml.lock` on every
+/// call, and both backends key their lock on that handle rather than on the
+/// process — `flock(2)` on the open file description, `LockFileEx` on the file
+/// object — so a second acquisition from the same process, even the same
+/// thread, contends with the first and can only end in the crate's 10s
+/// `TimedOut`. Hence this helper exists and both public entry points route
+/// through it while holding the lock exactly once.
+async fn publish_rotation_state_while_locked(
+    state_file: &Path,
+    state: &RotationState,
+) -> Result<()> {
     let content = toml::to_string_pretty(state)
         .map_err(|e| Error::Config(format!("Failed to serialize rotation state: {}", e)))?;
 
-    // Write to temp file first, then rename for atomicity
-    let temp_file = state_file.with_extension("tmp");
-    async_fs::write(&temp_file, &content).await?;
+    // Stage into a writer-unique temporary file, then rename for atomicity.
+    let temp_file = credential_temp_file_path(state_file)?;
+    match stage_and_publish_state(&temp_file, state_file, content.as_bytes()).await {
+        Ok(()) => {
+            debug!("Saved rotation state to {}", state_file.display());
+            Ok(())
+        }
+        Err(error) => {
+            // Best-effort cleanup so a failed save leaves no debris behind; the
+            // cleanup result is deliberately discarded so it cannot mask `error`.
+            let _ = async_fs::remove_file(&temp_file).await;
+            Err(error)
+        }
+    }
+}
 
-    // Set permissions on Unix (0600)
+/// Write `content` to `temp_file` with private permissions and publish it at
+/// `state_file` with an atomic rename. Callers must hold the rotation-state
+/// lock and are responsible for removing `temp_file` when this returns an
+/// error.
+async fn stage_and_publish_state(
+    temp_file: &Path,
+    state_file: &Path,
+    content: &[u8],
+) -> Result<()> {
+    write_private_temp_file(temp_file, content).await?;
+
+    // Set permissions on Unix (0600). `write_private_temp_file` already creates
+    // the file with mode 0600, but `open(2)` masks that against the umask, so a
+    // restrictive umask can drop owner-write; this restores it explicitly.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = async_fs::metadata(&temp_file).await?;
+        let metadata = async_fs::metadata(temp_file).await?;
         let mut permissions = metadata.permissions();
         permissions.set_mode(0o600);
-        async_fs::set_permissions(&temp_file, permissions).await?;
+        async_fs::set_permissions(temp_file, permissions).await?;
     }
 
     // Atomic rename
-    async_fs::rename(&temp_file, &state_file).await?;
+    async_fs::rename(temp_file, state_file).await?;
 
-    debug!("Saved rotation state to {}", state_file.display());
     Ok(())
 }
 
@@ -158,21 +235,49 @@ pub async fn save_rotation_state(config: &CredentialsConfig, state: &RotationSta
 /// 3. Save state
 ///
 /// Returns the index that should be used (before advancing).
+///
+/// The whole read-modify-write window runs under a single hold of the
+/// rotation-state lock. Serializing only the publication is not enough here:
+/// the index this function *returns* is the value each caller uses to pick an
+/// account out of the same sorted list
+/// (`ah-cli/src/agent/credential_selection.rs`), so two parallel launches that
+/// read the same index are both handed it and both run against the same
+/// account — round-robin silently stops rotating. That collision is invisible
+/// downstream because the state file both writers publish is perfectly
+/// well-formed; only the returned values differ from what round-robin promises.
+///
+/// [`save_rotation_state`] is deliberately *not* called from here:
+/// [`lock_credential_file`] is not reentrant (see
+/// [`publish_rotation_state_while_locked`]), so calling it while holding the
+/// lock would self-block for the full 10s deadline and then fail. Publication
+/// therefore goes through the shared while-locked helper instead.
+///
+/// Like [`save_rotation_state`], this inherits the credential lock's bounded
+/// wait: under contention it retries up to the crate's 10s deadline and then
+/// reports `Io`/`TimedOut` rather than hanging.
 pub async fn advance_and_save(
     config: &CredentialsConfig,
     agent: &AgentSoftware,
     account_count: usize,
 ) -> Result<usize> {
+    let state_file = config.rotation_state_file()?;
+    ensure_rotation_state_dir(&state_file).await?;
+
+    // One hold, covering the load, the peek, the advance and the publish.
+    let _lock = lock_credential_file(&state_file).await?;
+
     let mut state = load_rotation_state(config).await?;
     let index = state.peek_next_index(agent, account_count);
     state.advance_index(agent, account_count);
-    save_rotation_state(config, &state).await?;
+    publish_rotation_state_while_locked(&state_file, &state).await?;
     Ok(index)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::TestLog;
+    use std::fs;
     use tempfile::TempDir;
 
     fn make_test_config(temp_dir: &TempDir) -> CredentialsConfig {
@@ -381,5 +486,484 @@ mod tests {
             0,
             "Untouched agent should be at 0"
         );
+    }
+
+    // =========================================================================
+    // Concurrent publication of rotation-state.toml
+    //
+    // `save_rotation_state` defends the shared `rotation-state.toml` with two
+    // mechanisms, and the three tests below are written so that each mechanism
+    // has at least one test that fails when only that mechanism is removed:
+    //
+    //   * `concurrent_save_rotation_state_publishes_exactly_one_writers_state`
+    //     fails only when neither defence is present.
+    //   * `save_rotation_state_blocks_until_the_rotation_state_lock_is_released`
+    //     fails when the advisory lock is removed.
+    //   * `save_rotation_state_is_not_wedged_by_stale_shared_staging_debris`
+    //     fails when the writer-unique staging name is removed.
+    // =========================================================================
+
+    /// Build a rotation state with `entries` distinct agent keys, so that
+    /// different writers serialize to reliably different byte lengths.
+    fn state_with_entries(writer: usize, entries: usize) -> RotationState {
+        let mut state = RotationState::new();
+        for index in 0..entries {
+            state.indices.insert(format!("w{writer}-agent-{index:04}"), index);
+        }
+        state
+    }
+
+    /// Concurrent `save_rotation_state` writers must never publish a mixed
+    /// rotation state, and must never fail because another writer moved their
+    /// staging file.
+    ///
+    /// `rotation-state.toml` is written on the ordinary launch path — round-robin
+    /// selection calls [`advance_and_save`] on every `ah agent start` — and two
+    /// parallel launches are supported, so this is reachable in normal operation
+    /// rather than theoretical. The pre-fix implementation staged every writer
+    /// through one fixed `rotation-state.tmp` with no lock, which fails in two
+    /// observable ways:
+    ///
+    /// * the first writer's `rename` moves the shared staging file away, so a
+    ///   second writer's `rename` reports `NotFound` and `save_rotation_state`
+    ///   returns `Err` even though nothing is actually wrong; and
+    /// * two writers' bytes interleave in the shared staging file, and the
+    ///   atomic rename then publishes the mixture.
+    ///
+    /// The second symptom is *silent* for this file, which is why the assertion
+    /// is on bytes rather than on a later load: [`load_rotation_state`]
+    /// deliberately swallows parse errors and returns an empty state, so a torn
+    /// publication reports no error at all — it just resets every agent's
+    /// rotation index to zero and re-pins selection to the first account.
+    ///
+    /// Real OS threads with real file I/O are used deliberately: the defect is
+    /// in the file operations themselves, so a simulated interleaving would not
+    /// reproduce it.
+    #[test]
+    fn concurrent_save_rotation_state_publishes_exactly_one_writers_state() {
+        const WRITERS: usize = 6;
+        const ITERATIONS: usize = 40;
+        const ENTRIES_PER_WRITER: usize = 40;
+
+        let log = TestLog::new("concurrent_save_rotation_state");
+        let storage = TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let state_file = config.rotation_state_file().expect("resolve rotation-state.toml path");
+
+        // Give every writer a differently sized state so that a torn or
+        // interleaved publication cannot coincidentally equal a legitimate one.
+        let payloads: Vec<(usize, RotationState, String)> = (0..WRITERS)
+            .map(|writer| {
+                let state = state_with_entries(writer, (writer + 1) * ENTRIES_PER_WRITER);
+                let encoded = toml::to_string_pretty(&state).expect("serialize rotation state");
+                (writer, state, encoded)
+            })
+            .collect();
+        let expected: Vec<&str> = payloads.iter().map(|(_, _, text)| text.as_str()).collect();
+
+        let start = std::sync::Barrier::new(WRITERS + 1);
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let violations: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            // Watch the published file while the writers run: with a serialized
+            // stage-and-publish window it can only ever be readable as exactly
+            // one writer's state.
+            let observer = scope.spawn(|| {
+                start.wait();
+                while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                    // A failed read (e.g. a momentary sharing conflict with the
+                    // rename on Windows) is not a violation; unexpected *bytes*
+                    // are.
+                    if let Ok(bytes) = fs::read(&state_file) {
+                        let observed = String::from_utf8_lossy(&bytes);
+                        if !expected.iter().any(|candidate| *candidate == observed) {
+                            violations.lock().expect("record violation").push(format!(
+                                "rotation-state.toml was observed holding {} bytes matching no \
+                                 writer's state (expected one of {:?} bytes); this is a mixed or \
+                                 torn publication",
+                                bytes.len(),
+                                expected.iter().map(|text| text.len()).collect::<Vec<_>>()
+                            ));
+                            return;
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            let writers: Vec<_> = payloads
+                .iter()
+                .map(|(writer, state, _)| {
+                    let config = &config;
+                    let start = &start;
+                    let violations = &violations;
+                    scope.spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .expect("build writer runtime");
+                        start.wait();
+                        for iteration in 0..ITERATIONS {
+                            if let Err(error) = runtime.block_on(save_rotation_state(config, state))
+                            {
+                                violations.lock().expect("record violation").push(format!(
+                                    "writer {writer} iteration {iteration}: save_rotation_state \
+                                     failed under concurrency: {error}"
+                                ));
+                            }
+                        }
+                    })
+                })
+                .collect();
+
+            for writer in writers {
+                writer.join().expect("writer thread panicked");
+            }
+            finished.store(true, std::sync::atomic::Ordering::Relaxed);
+            observer.join().expect("observer thread panicked");
+        });
+
+        let violations = violations.into_inner().expect("collect violations");
+        assert!(
+            violations.is_empty(),
+            "{} concurrent writers of rotation-state.toml raced: {:#?}",
+            WRITERS,
+            violations
+        );
+
+        let published = fs::read(&state_file).expect("read the published rotation state");
+        let published = String::from_utf8(published).expect("published state must be UTF-8");
+        assert!(
+            expected.iter().any(|candidate| *candidate == published),
+            "the published rotation state is not byte-identical to any single writer's state \
+             ({} bytes, expected one of {:?})",
+            published.len(),
+            expected.iter().map(|text| text.len()).collect::<Vec<_>>()
+        );
+        let parsed: RotationState =
+            toml::from_str(&published).expect("published rotation state must parse as TOML");
+        assert!(
+            payloads.iter().any(|(_, state, _)| state.indices.len() == parsed.indices.len()),
+            "published rotation state holds {} indices, which matches no writer",
+            parsed.indices.len()
+        );
+
+        // A unique staging path plus cleanup on the error paths means no writer
+        // may leave staging debris behind.
+        let debris: Vec<String> = fs::read_dir(storage.path())
+            .expect("list the credentials storage directory")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            debris.is_empty(),
+            "concurrent saves left staging debris behind: {debris:?}"
+        );
+
+        log.append(format!(
+            "{WRITERS} writers x {ITERATIONS} saves published {} bytes intact",
+            published.len()
+        ));
+    }
+
+    /// `save_rotation_state` must take the crate's advisory credential-file lock
+    /// on `rotation-state.toml` and hold it across stage-and-publish.
+    ///
+    /// The concurrency test above cannot see this on its own: a writer-unique
+    /// staging name already prevents the torn publication, so the lock and the
+    /// unique name mask each other there. This test observes the lock directly
+    /// instead — it holds the very lock [`save_rotation_state`] must acquire and
+    /// asserts that a concurrent save neither returns nor republishes the file
+    /// while that lock is held. Without the lock the save completes immediately
+    /// and this fails.
+    #[test]
+    fn save_rotation_state_blocks_until_the_rotation_state_lock_is_released() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // Comfortably longer than an uncontended save, and far below the 10s
+        // credential-lock deadline that the blocked writer is running against.
+        const OBSERVE_WINDOW: Duration = Duration::from_millis(750);
+
+        let log = TestLog::new("rotation_state_lock_is_held");
+        let storage = TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let state_file = config.rotation_state_file().expect("resolve rotation-state.toml path");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build test runtime");
+
+        // Publish a baseline so "has it republished yet?" is answerable by bytes.
+        let baseline = state_with_entries(0, 4);
+        runtime
+            .block_on(save_rotation_state(&config, &baseline))
+            .expect("publish the baseline rotation state");
+        let baseline_bytes = fs::read(&state_file).expect("read the baseline rotation state");
+
+        let update = state_with_entries(1, 32);
+        let update_bytes = toml::to_string_pretty(&update)
+            .expect("serialize the updated rotation state")
+            .into_bytes();
+        assert_ne!(
+            baseline_bytes, update_bytes,
+            "the update must be distinguishable from the baseline for this test to mean anything"
+        );
+
+        // Hold exactly the lock that `save_rotation_state` must take.
+        let guard = runtime
+            .block_on(lock_credential_file(&state_file))
+            .expect("hold the rotation-state lock");
+
+        let returned = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let config = config.clone();
+            let returned = Arc::clone(&returned);
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("build writer runtime");
+                let result = runtime.block_on(save_rotation_state(&config, &update));
+                returned.store(true, Ordering::SeqCst);
+                result
+            })
+        };
+
+        std::thread::sleep(OBSERVE_WINDOW);
+        assert!(
+            !returned.load(Ordering::SeqCst),
+            "save_rotation_state returned within {OBSERVE_WINDOW:?} while this test held the \
+             rotation-state lock, so it never took that lock: its stage-and-publish window is not \
+             serialized against other writers"
+        );
+        assert_eq!(
+            fs::read(&state_file).expect("read rotation-state.toml while the lock is held"),
+            baseline_bytes,
+            "rotation-state.toml was republished while the rotation-state lock was held elsewhere"
+        );
+
+        drop(guard);
+
+        writer
+            .join()
+            .expect("writer thread panicked")
+            .expect("save_rotation_state must succeed once the lock is released");
+        assert_eq!(
+            fs::read(&state_file).expect("read the published rotation state"),
+            update_bytes,
+            "the rotation state published after the lock was released is not the writer's state"
+        );
+
+        log.append(format!(
+            "save_rotation_state waited out a {OBSERVE_WINDOW:?} lock hold, then published {} bytes",
+            update_bytes.len()
+        ));
+    }
+
+    /// A stale `rotation-state.tmp` left behind by a crashed pre-fix writer must
+    /// not wedge saves, and must not be adopted or clobbered.
+    ///
+    /// The old implementation staged into that one fixed path, so any process
+    /// that died mid-save left the file behind forever — nothing prunes it
+    /// (`cleanup_temp_dirs` only walks the separate `temp/` subdirectory). Every
+    /// upgraded installation may therefore have one. Staging opens with
+    /// `create_new`, so a fix that kept the shared staging name would fail every
+    /// subsequent save with `AlreadyExists`; the writer-unique name is what makes
+    /// the residue inert. This test is the one that discriminates that name while
+    /// the lock is present.
+    #[tokio::test]
+    async fn save_rotation_state_is_not_wedged_by_stale_shared_staging_debris() {
+        const RESIDUE: &str = "# debris from a writer that died mid-save\nstale = 1\n";
+
+        let log = TestLog::new("rotation_state_stale_staging_debris");
+        let storage = TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let state_file = config.rotation_state_file().expect("resolve rotation-state.toml path");
+
+        // Exactly the path the pre-fix implementation used: `with_extension("tmp")`.
+        let stale = state_file.with_extension("tmp");
+        async_fs::write(&stale, RESIDUE).await.expect("plant the stale staging file");
+
+        let state = state_with_entries(0, 16);
+        save_rotation_state(&config, &state)
+            .await
+            .expect("a stale rotation-state.tmp must not block saving rotation state");
+
+        let published = fs::read_to_string(&state_file).expect("read the published rotation state");
+        assert_eq!(
+            published,
+            toml::to_string_pretty(&state).expect("serialize rotation state"),
+            "the published rotation state is not the state that was saved"
+        );
+        assert_eq!(
+            fs::read_to_string(&stale).expect("the stale staging file must still be there"),
+            RESIDUE,
+            "the save adopted or clobbered the shared staging path instead of using its own"
+        );
+
+        log.append("a stale rotation-state.tmp neither blocked nor contaminated a save");
+    }
+
+    // =========================================================================
+    // Concurrent `advance_and_save`
+    // =========================================================================
+
+    /// Two parallel launches must never be handed the same rotation index.
+    ///
+    /// [`advance_and_save`] is the round-robin selection path: every
+    /// `ah agent start` calls it, and both call sites
+    /// (`ah-cli/src/agent/credential_selection.rs:268` and `:320`) use the
+    /// returned index to pick out of the *same* sorted account list. Two
+    /// launches handed the same index therefore run against the same account,
+    /// which is precisely what round-robin exists to avoid.
+    ///
+    /// The assertion is deliberately on the **returned** indices rather than on
+    /// the published file. Serializing only the publication (as
+    /// [`save_rotation_state`] does) leaves the load -> peek -> advance -> save
+    /// window unguarded: concurrent callers read the same index, are each
+    /// *returned* that index, and each then write the same successor. The file
+    /// that lands is well-formed and parses cleanly, so nothing downstream can
+    /// notice — the duplication is visible only in the values the callers got
+    /// back.
+    ///
+    /// With `account_count == WRITERS`, a genuinely atomic implementation makes
+    /// each round of `WRITERS` concurrent calls return each of `0..WRITERS`
+    /// exactly once, in some order, regardless of interleaving: the calls are
+    /// serialized, and `WRITERS` consecutive advances modulo `WRITERS` visit
+    /// every residue. Anything else is a collision.
+    ///
+    /// Real OS threads with real file I/O are used deliberately: the race is in
+    /// the file read-modify-write window, so a simulated interleaving would not
+    /// reproduce it.
+    #[test]
+    fn concurrent_advance_and_save_never_hands_two_launches_the_same_index() {
+        use std::collections::BTreeMap;
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 12;
+
+        let log = TestLog::new("concurrent_advance_and_save");
+        let storage = TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+
+        // `+ 1` for the coordinating thread, which releases each round and then
+        // waits for it to complete before inspecting the round's results.
+        let round_start = std::sync::Barrier::new(WRITERS + 1);
+        let round_done = std::sync::Barrier::new(WRITERS + 1);
+        // Per round, the indices handed out: index -> list of writer ids.
+        let handed_out: std::sync::Mutex<BTreeMap<usize, Vec<usize>>> =
+            std::sync::Mutex::new(BTreeMap::new());
+        let failures: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let violations: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let config = &config;
+                let round_start = &round_start;
+                let round_done = &round_done;
+                let handed_out = &handed_out;
+                let failures = &failures;
+                scope.spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build writer runtime");
+                    for _ in 0..ROUNDS {
+                        round_start.wait();
+                        match runtime.block_on(advance_and_save(
+                            config,
+                            &AgentSoftware::Claude,
+                            WRITERS,
+                        )) {
+                            Ok(index) => handed_out
+                                .lock()
+                                .expect("record handed-out index")
+                                .entry(index)
+                                .or_default()
+                                .push(writer),
+                            Err(error) => failures.lock().expect("record failure").push(format!(
+                                "writer {writer}: advance_and_save failed under concurrency: \
+                                 {error}"
+                            )),
+                        }
+                        round_done.wait();
+                    }
+                });
+            }
+
+            for round in 0..ROUNDS {
+                round_start.wait();
+                round_done.wait();
+
+                let round_result = std::mem::take(
+                    &mut *handed_out.lock().expect("inspect the round's handed-out indices"),
+                );
+                let duplicates: Vec<String> = round_result
+                    .iter()
+                    .filter(|(_, writers)| writers.len() > 1)
+                    .map(|(index, writers)| format!("index {index} -> writers {writers:?}"))
+                    .collect();
+                if !duplicates.is_empty() {
+                    violations.lock().expect("record violation").push(format!(
+                        "round {round}: {WRITERS} concurrent advance_and_save calls over \
+                         {WRITERS} accounts handed the same index to more than one caller, so \
+                         those launches select the same account: {duplicates:?} (indices handed \
+                         out this round: {:?})",
+                        round_result.keys().collect::<Vec<_>>()
+                    ));
+                }
+            }
+        });
+
+        let failures = failures.into_inner().expect("collect failures");
+        assert!(
+            failures.is_empty(),
+            "concurrent advance_and_save calls failed: {failures:#?}"
+        );
+
+        let violations = violations.into_inner().expect("collect violations");
+        assert!(
+            violations.is_empty(),
+            "advance_and_save is not atomic across its load-modify-save window; \
+             {} of {ROUNDS} rounds handed out a duplicate index: {:#?}",
+            violations.len(),
+            violations
+        );
+
+        // Every call advanced the persisted index exactly once, so after
+        // `ROUNDS * WRITERS` advances modulo `WRITERS` the state is back at 0.
+        // A lost update would leave it short of that.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let final_state = runtime
+            .block_on(load_rotation_state(&config))
+            .expect("load the final rotation state");
+        assert_eq!(
+            final_state.get_index(&AgentSoftware::Claude),
+            (ROUNDS * WRITERS) % WRITERS,
+            "the persisted rotation index does not reflect {} advances, so advances were lost",
+            ROUNDS * WRITERS
+        );
+
+        log.append(format!(
+            "{ROUNDS} rounds x {WRITERS} concurrent advance_and_save calls handed out \
+             {WRITERS} distinct indices per round"
+        ));
     }
 }

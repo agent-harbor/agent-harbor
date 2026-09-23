@@ -24,6 +24,44 @@ use std::os::unix::fs::PermissionsExt;
 const CREDENTIAL_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const CREDENTIAL_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Does `error` mean "another holder already has this advisory lock" rather than
+/// a hard failure that must abort the transaction?
+///
+/// [`fs2::FileExt::try_lock_exclusive`] reports contention with the platform's
+/// own error code, and only the unix code has a matching [`std::io::ErrorKind`]:
+///
+/// * unix — `flock(LOCK_EX | LOCK_NB)` fails with `EWOULDBLOCK`, which `std`
+///   decodes to [`std::io::ErrorKind::WouldBlock`].
+/// * Windows — `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY` fails with
+///   `ERROR_LOCK_VIOLATION` (33), which is absent from `std`'s Windows error
+///   decoding and therefore arrives as the unstable `Uncategorized` kind.
+///   `ERROR_SHARING_VIOLATION` (32) can surface for the same reason on
+///   filesystems that report a conflicting open instead.
+///
+/// Matching only `WouldBlock` turns the first contended acquisition on Windows
+/// into a hard error, so concurrent credential writers stop serializing and
+/// fail instead of waiting — which for Claude OAuth means both preflights can
+/// still race to exchange the same rotating refresh token. `fs2` exposes
+/// [`fs2::lock_contended_error`] for exactly this comparison; it is the only
+/// portable way to recognize the condition.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    if error.raw_os_error().is_some() && error.raw_os_error() == contended.raw_os_error() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Ensure the credentials directory structure exists with proper permissions
 pub async fn ensure_credentials_dirs(config: &CredentialsConfig) -> Result<()> {
     let storage_dir = config.storage_dir()?;
@@ -89,8 +127,45 @@ async fn create_dir_with_permissions(path: &Path, mode: u32) -> Result<()> {
 pub async fn load_registry(config: &CredentialsConfig) -> Result<AccountRegistry> {
     let accounts_file = config.accounts_file()?;
 
-    if !accounts_file.exists() {
-        return Ok(AccountRegistry::new());
+    // "Is there a registry yet?" must be answered by `NotFound` specifically,
+    // not by `Path::exists()`.
+    //
+    // `Path::exists()` is `metadata().is_ok()`, so it answers *false* for every
+    // reason a stat can fail — permission denied, a reparse/symlink loop, a
+    // failing disk — not only for genuine absence. Swallowing those into
+    // `Ok(AccountRegistry::new())` publishes a phantom *empty* registry for a
+    // store that is present but unreadable, and every caller then reasons from
+    // an inventory it was never able to read. Concretely, it defeats the
+    // explicit `--account` fail-closed guard in ah-cli's `resolve_account`
+    // (commit `3d48bd312`): that guard only fires on `Err`, so an unreadable
+    // registry instead reaches account lookup, misses, and tells the user
+    // "Account 'x' not found. Run 'ah credentials list'" — pointing them at a
+    // registry that is sitting right there and that they simply cannot read.
+    //
+    // `metadata` (which follows links) rather than `symlink_metadata`, so that
+    // this probe answers the same question as the `read_to_string` below, which
+    // also follows links. The cases differ:
+    //
+    // * A *dangling* symlink keeps today's answer of "absent" — the target
+    //   really is gone, and the following read would fail with `NotFound`
+    //   anyway. `symlink_metadata` would report `Ok` here and turn a missing
+    //   registry into a hard error, a behaviour change beyond this fix.
+    // * A symlink *loop*, or a link whose target cannot be read, is not
+    //   absence; `metadata` reports it as the error it is and we propagate.
+    //
+    // Note this is deliberately not the same choice as the sibling
+    // `create_dir_with_permissions`, which uses `symlink_metadata` and rejects
+    // symlinks outright. That function is about to create and then trust a
+    // directory, so it must refuse a substituted link. Refusing a symlinked
+    // `accounts.toml` would instead be a new storage policy — it would break
+    // anyone who keeps the registry in a dotfiles checkout — and is not what
+    // this fix is for.
+    match async_fs::metadata(&accounts_file).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AccountRegistry::new());
+        }
+        Err(error) => return Err(Error::Io(error)),
     }
 
     let content = async_fs::read_to_string(&accounts_file).await?;
@@ -194,7 +269,22 @@ fn validate_registry_schema(registry: &AccountRegistry) -> Result<()> {
     Ok(())
 }
 
-/// Save the account registry to disk
+/// Save the account registry to disk.
+///
+/// `accounts.toml` is a single file shared by every credential writer in every
+/// process — `ah agent start` marks the selected account as used on each launch,
+/// and two parallel launches are a supported workflow. The rename below is
+/// atomic, but staging is not: without serialization two writers interleave
+/// their writes into the staging file and then both publish, so the registry
+/// that lands on disk can be a mixture of both (or truncated), and the next
+/// [`load_registry`] fails. Two defences, because either alone is incomplete:
+///
+/// * The whole stage-and-publish window is held under the crate's advisory
+///   credential-file lock ([`lock_credential_file`]), which already carries the
+///   correct cross-platform contention classification and retry deadline.
+/// * The staging path is unique per writer ([`credential_temp_file_path`]),
+///   so a crashed writer cannot leave debris that a later writer adopts, and a
+///   hypothetical writer that bypasses the lock still cannot corrupt ours.
 pub async fn save_registry(config: &CredentialsConfig, registry: &AccountRegistry) -> Result<()> {
     // Ensure directories exist
     ensure_credentials_dirs(config).await?;
@@ -202,21 +292,44 @@ pub async fn save_registry(config: &CredentialsConfig, registry: &AccountRegistr
     let accounts_file = config.accounts_file()?;
     let content = toml::to_string_pretty(registry)?;
 
-    // Write to temporary file first, then rename for atomicity
-    let temp_file = accounts_file.with_extension("tmp");
-    async_fs::write(&temp_file, &content).await?;
+    // Serialize the entire read-modify-publish window against other writers.
+    // Held until this function returns, i.e. past the rename.
+    let _lock = lock_credential_file(&accounts_file).await?;
+
+    // Stage into a writer-unique temporary file, then rename for atomicity.
+    let temp_file = credential_temp_file_path(&accounts_file)?;
+    match stage_and_publish_registry(&temp_file, &accounts_file, content.as_bytes()).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // Best-effort cleanup so a failed save leaves no debris behind; the
+            // cleanup result is deliberately discarded so it cannot mask `error`.
+            let _ = async_fs::remove_file(&temp_file).await;
+            Err(error)
+        }
+    }
+}
+
+/// Write `content` to `temp_file` with private permissions and publish it at
+/// `accounts_file` with an atomic rename. Callers must hold the registry lock
+/// and are responsible for removing `temp_file` when this returns an error.
+async fn stage_and_publish_registry(
+    temp_file: &Path,
+    accounts_file: &Path,
+    content: &[u8],
+) -> Result<()> {
+    write_private_temp_file(temp_file, content).await?;
 
     // Set permissions on the temp file (0600)
     #[cfg(unix)]
     {
-        let metadata = async_fs::metadata(&temp_file).await?;
+        let metadata = async_fs::metadata(temp_file).await?;
         let mut permissions = metadata.permissions();
         permissions.set_mode(0o600);
-        async_fs::set_permissions(&temp_file, permissions).await?;
+        async_fs::set_permissions(temp_file, permissions).await?;
     }
 
     // Atomic rename
-    async_fs::rename(&temp_file, &accounts_file).await?;
+    async_fs::rename(temp_file, accounts_file).await?;
 
     Ok(())
 }
@@ -321,7 +434,7 @@ pub(crate) async fn lock_credential_file(path: &Path) -> Result<CredentialFileLo
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(error) if is_lock_contention(&error) => {
                     if Instant::now() >= deadline {
                         return Err(Error::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -431,7 +544,7 @@ pub(crate) async fn atomic_write_private_file(path: &Path, data: &[u8]) -> Resul
     Ok(())
 }
 
-fn credential_temp_file_path(path: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn credential_temp_file_path(path: &Path) -> Result<std::path::PathBuf> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -461,7 +574,7 @@ fn reject_unsafe_existing_file(path: &Path) -> Result<()> {
     }
 }
 
-async fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) async fn write_private_temp_file(path: &Path, data: &[u8]) -> Result<()> {
     let mut options = async_fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -653,4 +766,406 @@ pub async fn validate_permissions(config: &CredentialsConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::TestLog;
+
+    /// A real contended `try_lock_exclusive` must be classified as contention on
+    /// every platform, and a genuine failure must not be.
+    ///
+    /// This pins the platform difference that `is_lock_contention` exists for:
+    /// on Windows the contention error is `ERROR_LOCK_VIOLATION`, which `std`
+    /// decodes to `Uncategorized`, so a `WouldBlock`-only test would make every
+    /// contended credential lock a hard failure rather than a retry.
+    #[test]
+    fn contended_advisory_lock_is_classified_as_contention_not_failure() {
+        let log = TestLog::new("credential_lock_contention_classification");
+        let directory = tempfile::TempDir::new().expect("create lock directory");
+        let lock_path = directory.path().join(".credentials.json.lock");
+
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file for the holder");
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file for the contender");
+
+        holder.try_lock_exclusive().expect("uncontended lock must be granted");
+        let error = contender
+            .try_lock_exclusive()
+            .expect_err("a second exclusive lock on a held file must fail");
+        assert!(
+            is_lock_contention(&error),
+            "contended lock reported kind {:?} / os error {:?}, which the retry loop would treat as a hard failure",
+            error.kind(),
+            error.raw_os_error()
+        );
+
+        assert!(
+            !is_lock_contention(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            "a permission failure must not be retried as contention"
+        );
+
+        // The assertion above only covers a *synthetic* error, which carries no
+        // `raw_os_error()`. That alone does not pin the predicate as narrow: a
+        // predicate broadened to "any OS-level error is contention" still
+        // satisfies it. Pin the real codes too, because misclassifying one of
+        // these would make the retry loop spin for CREDENTIAL_LOCK_TIMEOUT and
+        // then report a timeout, discarding the genuine cause.
+        #[cfg(windows)]
+        let hard_failures: &[(i32, &str)] = &[
+            (5, "ERROR_ACCESS_DENIED"),
+            (2, "ERROR_FILE_NOT_FOUND"),
+            (6, "ERROR_INVALID_HANDLE"),
+            (112, "ERROR_DISK_FULL"),
+            (123, "ERROR_INVALID_NAME"),
+            (1224, "ERROR_USER_MAPPED_FILE"),
+        ];
+        #[cfg(unix)]
+        let hard_failures: &[(i32, &str)] = &[
+            (libc::EACCES, "EACCES"),
+            (libc::ENOENT, "ENOENT"),
+            (libc::EBADF, "EBADF"),
+            (libc::ENOSPC, "ENOSPC"),
+            (libc::EROFS, "EROFS"),
+        ];
+        for (raw, name) in hard_failures {
+            let hard = std::io::Error::from_raw_os_error(*raw);
+            assert!(
+                !is_lock_contention(&hard),
+                "{name} ({raw}) was classified as lock contention, so a genuine failure \
+                 would be retried for {CREDENTIAL_LOCK_TIMEOUT:?} and then reported as a \
+                 timeout instead of as {hard}"
+            );
+        }
+
+        fs2::FileExt::unlock(&holder).expect("release the holder lock");
+        contender.try_lock_exclusive().expect("lock must be grantable once released");
+        fs2::FileExt::unlock(&contender).expect("release the contender lock");
+        log.append("contended advisory lock classified as contention on this platform");
+    }
+
+    /// Concurrent `save_registry` writers must never publish a mixed registry,
+    /// and must never fail because another writer moved their staging file.
+    ///
+    /// `accounts.toml` is written on the ordinary launch path (`ah agent start`
+    /// marks the selected account as used), and two parallel `ah task` launches
+    /// are supported, so this is reachable in normal operation rather than
+    /// theoretical. The pre-fix implementation staged every writer through one
+    /// fixed `accounts.tmp` with no lock, which fails in two observable ways:
+    ///
+    /// * the first writer's `rename` moves the shared staging file away, so a
+    ///   second writer's `rename` reports `NotFound` and `save_registry`
+    ///   returns `Err` even though nothing is actually wrong; and
+    /// * two writers' bytes interleave in the shared staging file, and the
+    ///   atomic rename then publishes the mixture, after which `load_registry`
+    ///   fails — which for an explicit `--account` now fails closed.
+    ///
+    /// Real OS threads with real file I/O are used deliberately: the defect is
+    /// in the file operations themselves, so a simulated interleaving would not
+    /// reproduce it.
+    #[test]
+    fn concurrent_save_registry_publishes_exactly_one_writers_registry() {
+        const WRITERS: usize = 6;
+        const ITERATIONS: usize = 40;
+        const ACCOUNTS_PER_WRITER: usize = 40;
+
+        let log = TestLog::new("concurrent_save_registry");
+        let storage = tempfile::TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        };
+        let accounts_file = config.accounts_file().expect("resolve accounts.toml path");
+
+        // Give every writer a differently sized registry so that a torn or
+        // interleaved publication cannot coincidentally equal a legitimate one.
+        let payloads: Vec<(usize, AccountRegistry, String)> = (0..WRITERS)
+            .map(|writer| {
+                let mut registry = AccountRegistry::new();
+                for index in 0..(writer + 1) * ACCOUNTS_PER_WRITER {
+                    registry.add_account(Account::new(
+                        format!("w{writer}-account-{index}"),
+                        crate::types::AgentSoftware::Codex,
+                    ));
+                }
+                let encoded = toml::to_string_pretty(&registry).expect("serialize registry");
+                (writer, registry, encoded)
+            })
+            .collect();
+        let expected: Vec<&str> = payloads.iter().map(|(_, _, text)| text.as_str()).collect();
+
+        let start = std::sync::Barrier::new(WRITERS + 1);
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let violations: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            // Watch the published file while the writers run: with a serialized
+            // stage-and-publish window it can only ever be readable as exactly
+            // one writer's registry.
+            let observer = scope.spawn(|| {
+                start.wait();
+                while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                    // A failed read (e.g. a momentary sharing conflict with the
+                    // rename on Windows) is not a violation; unexpected *bytes*
+                    // are.
+                    if let Ok(bytes) = fs::read(&accounts_file) {
+                        let observed = String::from_utf8_lossy(&bytes);
+                        if !expected.iter().any(|candidate| *candidate == observed) {
+                            violations.lock().expect("record violation").push(format!(
+                                "accounts.toml was observed holding {} bytes matching no writer's \
+                                 registry (expected one of {:?} bytes); this is a mixed or torn \
+                                 publication",
+                                bytes.len(),
+                                expected.iter().map(|text| text.len()).collect::<Vec<_>>()
+                            ));
+                            return;
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            let writers: Vec<_> = payloads
+                .iter()
+                .map(|(writer, registry, _)| {
+                    let config = &config;
+                    let start = &start;
+                    let violations = &violations;
+                    scope.spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .expect("build writer runtime");
+                        start.wait();
+                        for iteration in 0..ITERATIONS {
+                            if let Err(error) = runtime.block_on(save_registry(config, registry)) {
+                                violations.lock().expect("record violation").push(format!(
+                                    "writer {writer} iteration {iteration}: save_registry failed \
+                                     under concurrency: {error}"
+                                ));
+                            }
+                        }
+                    })
+                })
+                .collect();
+
+            for writer in writers {
+                writer.join().expect("writer thread panicked");
+            }
+            finished.store(true, std::sync::atomic::Ordering::Relaxed);
+            observer.join().expect("observer thread panicked");
+        });
+
+        let violations = violations.into_inner().expect("collect violations");
+        assert!(
+            violations.is_empty(),
+            "{} concurrent writers of accounts.toml raced: {:#?}",
+            WRITERS,
+            violations
+        );
+
+        let published = fs::read(&accounts_file).expect("read the published registry");
+        let published = String::from_utf8(published).expect("published registry must be UTF-8");
+        assert!(
+            expected.iter().any(|candidate| *candidate == published),
+            "the published registry is not byte-identical to any single writer's registry \
+             ({} bytes, expected one of {:?})",
+            published.len(),
+            expected.iter().map(|text| text.len()).collect::<Vec<_>>()
+        );
+        let parsed: AccountRegistry =
+            toml::from_str(&published).expect("published registry must parse as TOML");
+        assert!(
+            payloads
+                .iter()
+                .any(|(_, registry, _)| registry.accounts.len() == parsed.accounts.len()),
+            "published registry holds {} accounts, which matches no writer",
+            parsed.accounts.len()
+        );
+
+        // A unique staging path plus cleanup on the error paths means no writer
+        // may leave staging debris behind.
+        let debris: Vec<String> = fs::read_dir(storage.path())
+            .expect("list the credentials storage directory")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            debris.is_empty(),
+            "concurrent saves left staging debris behind: {debris:?}"
+        );
+
+        log.append(format!(
+            "{WRITERS} writers x {ITERATIONS} saves published {} bytes intact",
+            published.len()
+        ));
+    }
+
+    /// A registry that is present but cannot be stat-ed must be reported as an
+    /// error, never silently substituted by an *empty* registry.
+    ///
+    /// `load_registry` used `Path::exists()` to decide "is there a registry
+    /// yet?". `Path::exists()` is `metadata().is_ok()`, so it answers *false*
+    /// for permission denied, for a symlink/reparse loop and for I/O failures —
+    /// not only for genuine absence. Each of those produced `Ok(empty)`: a
+    /// phantom inventory for a store that is really there.
+    ///
+    /// The user-visible consequence is in ah-cli. `resolve_account`'s explicit
+    /// `--account` guard (commit `3d48bd312`) fails closed only on `Err`, so a
+    /// phantom empty registry sails past it into account lookup, misses, and
+    /// reports "Account 'x' not found. Run 'ah credentials list'" — directing
+    /// the user to inspect a registry that exists and that they cannot read.
+    ///
+    /// Genuine absence must keep returning `Ok(empty)`; that is the documented
+    /// first-run behaviour and is asserted here first so that the fix cannot be
+    /// mistaken for "propagate every stat failure".
+    #[tokio::test]
+    async fn unreadable_registry_is_an_error_not_a_phantom_empty_registry() {
+        let log = TestLog::new("unreadable_registry_is_not_empty");
+
+        // Genuine absence: still `Ok(empty)`.
+        let storage = tempfile::TempDir::new().expect("create credentials storage directory");
+        let config = CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        };
+        let accounts_file = config.accounts_file().expect("resolve accounts.toml path");
+        assert!(
+            !accounts_file.exists(),
+            "fixture must start without a registry"
+        );
+        assert!(
+            load_registry(&config)
+                .await
+                .expect("a genuinely absent registry must stay a successful empty load")
+                .is_empty(),
+            "an absent registry must still load as empty; log: {}",
+            log.path().display()
+        );
+
+        // A registry path that is present but unresolvable. A symlink loop is
+        // the portable way to make `metadata()` fail with something other than
+        // `NotFound` while nothing is actually missing: `exists()` reports
+        // `false` here, which is precisely the misreading being fixed.
+        let looped = accounts_file.with_extension("toml.loop");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&looped, &accounts_file)
+            .and_then(|()| std::os::unix::fs::symlink(&accounts_file, &looped));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&looped, &accounts_file)
+            .and_then(|()| std::os::windows::fs::symlink_file(&accounts_file, &looped));
+
+        match linked {
+            Ok(()) => {
+                assert!(
+                    !accounts_file.exists(),
+                    "the loop fixture must be one `exists()` calls false; log: {}",
+                    log.path().display()
+                );
+                let error = load_registry(&config)
+                    .await
+                    .expect_err("a present but unresolvable registry must not load as empty");
+                assert_ne!(
+                    error.public_classification(),
+                    "not found",
+                    "an unresolvable registry must not be classified as absent: {error}; log: {}",
+                    log.path().display()
+                );
+                log.append(format!(
+                    "unresolvable registry reported as {}",
+                    error.public_classification()
+                ));
+                fs::remove_file(&accounts_file).expect("remove loop link");
+                fs::remove_file(&looped).expect("remove loop link");
+            }
+            Err(error) => {
+                // Creating a symlink needs Developer Mode or
+                // SeCreateSymbolicLinkPrivilege on Windows; unix always allows
+                // it, so there a failure is a real fault and must not pass.
+                if !cfg!(windows) {
+                    panic!(
+                        "creating a symlink loop must succeed on this platform: {error}; log: {}",
+                        log.path().display()
+                    );
+                }
+                log.append(format!(
+                    "symlink loop unavailable on this host ({error}); relying on the \
+                     unresolvable-path case below"
+                ));
+            }
+        }
+
+        // A path the platform cannot even express. This runs everywhere,
+        // including a Windows host that refuses to create symlinks, and pins
+        // the same branch: a non-`NotFound` stat failure is an error, not an
+        // empty registry.
+        let unresolvable = CredentialsConfig {
+            storage_path: Some(std::path::PathBuf::from("credentials\0storage")),
+            ..Default::default()
+        };
+        let error = load_registry(&unresolvable)
+            .await
+            .expect_err("a registry path that cannot be resolved must not load as empty");
+        assert_ne!(
+            error.public_classification(),
+            "not found",
+            "an unresolvable registry path must not be classified as absent: {error}; log: {}",
+            log.path().display()
+        );
+
+        // The literal defect: a registry whose directory denies access. Only
+        // unix can construct this — on Windows `CreateFileW` with a zero
+        // desired-access mask succeeds against a full DENY ACE, so `metadata()`
+        // does not fail there and the case is unreachable rather than untested.
+        // `root` bypasses the mode bits, so a root test runner cannot build it
+        // either.
+        #[cfg(unix)]
+        {
+            if unsafe { libc::geteuid() } == 0 {
+                log.append("running as root: permission-denied case is not constructible");
+            } else {
+                let denied = tempfile::TempDir::new().expect("create denied storage directory");
+                let config = CredentialsConfig {
+                    storage_path: Some(denied.path().to_path_buf()),
+                    ..Default::default()
+                };
+                fs::write(config.accounts_file().unwrap(), "accounts = []")
+                    .expect("write a real registry that will become unreadable");
+                fs::set_permissions(denied.path(), fs::Permissions::from_mode(0o000))
+                    .expect("drop all permissions on the storage directory");
+
+                let outcome = load_registry(&config).await;
+
+                // Restore before any assertion so a failure cannot leave an
+                // undeletable temporary directory behind.
+                fs::set_permissions(denied.path(), fs::Permissions::from_mode(0o700))
+                    .expect("restore permissions on the storage directory");
+
+                let error =
+                    outcome.expect_err("an unreadable registry must not load as an empty registry");
+                assert_eq!(
+                    error.public_classification(),
+                    "permission denied",
+                    "an unreadable registry must be reported as such, not as absent: {error}; \
+                     log: {}",
+                    log.path().display()
+                );
+                log.append("unreadable registry reported as permission denied");
+            }
+        }
+
+        log.append("absent registry loads empty; present-but-unreadable registries fail loudly");
+    }
 }

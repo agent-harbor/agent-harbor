@@ -28,7 +28,7 @@
 //!
 //! ## References
 //!
-//! - specs/Public/Multi-OS-Testing.md
+//! - specs/Multi-OS-Testing.md
 //! - M12.4 in docs/status/M12-Multi-OS-Testing.status.md
 
 mod common;

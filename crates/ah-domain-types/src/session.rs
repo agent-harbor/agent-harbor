@@ -49,7 +49,7 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 
 /// Authoritative liveness / restore state of a [`Session`](crate) per
-/// `specs/Public/Session-Lifecycle.md`.
+/// `specs/Session-Lifecycle.md`.
 ///
 /// A Session is the durable identity of a unit of agent work that is *aware of
 /// whether a live agent process currently backs it*. This is **authoritative
@@ -126,6 +126,8 @@ pub enum SessionState {
     Failed,
 }
 
+use crate::session_event::SessionEvent;
+
 /// Trait for producing agent activity events.
 ///
 /// Implementors wrap different agent types (ACP, JSON-output, text-output)
@@ -143,9 +145,8 @@ pub enum SessionState {
 ///
 /// # Type Parameters
 ///
-/// - `Event`: The event type (typically `SessionEvent` from `ah-core`). This is
-///   generic to avoid circular dependencies between crates.
-pub trait AgentActivitySource<Event> {
+/// - `Event`: The event type, defaulting to [`SessionEvent`].
+pub trait AgentActivitySource<Event = SessionEvent> {
     /// Get the session ID for this source.
     ///
     /// The session ID uniquely identifies this agent session and is used
@@ -229,15 +230,14 @@ pub trait AgentActivitySource<Event> {
 ///
 /// # Type Parameters
 ///
-/// - `Event`: The event type (typically `SessionEvent` from `ah-core`). This is
-///   generic to avoid circular dependencies between crates.
+/// - `Event`: The event type, defaulting to [`SessionEvent`].
 ///
 /// # Thread Safety
 ///
 /// Sinks must be `Send` to allow them to be transferred between threads.
 /// The trait does not require `Sync` as sinks are typically owned by a single
 /// consumer and not shared.
-pub trait AgentActivitySink<Event>: Send {
+pub trait AgentActivitySink<Event = SessionEvent>: Send {
     /// Process an agent activity event.
     ///
     /// The session_id identifies which agent session produced the event.

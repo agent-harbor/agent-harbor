@@ -4,7 +4,7 @@
 //! Regression tests for the **per-process device map's object lifetime**.
 //!
 //! The Windows sandbox's drive-shaped branch layout
-//! (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+//! (`specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
 //! § "Drive-Shaped Branch Layout") depends on a private NT object
 //! directory holding one drive-letter symbolic link per redirected
 //! drive, installed on the child via
@@ -84,7 +84,7 @@ fn spawn_idle_child() -> std::process::Child {
 fn device_map_symlink_is_still_named_after_apply_returns() {
     let Some(letter) = find_unused_drive_letter() else {
         // `writeln!` to stdout rather than `eprintln!`: clippy.toml disallows
-        // `std::io::_eprint` repo-wide (see specs/Public/Logging-Guidelines.md);
+        // `std::io::_eprint` repo-wide (see specs/Logging-Guidelines.md);
         // this mirrors the `[skip]` convention in
         // crates/agentharborfs-daemon/tests/windows_fd_open.rs.
         let _ = writeln!(
@@ -121,7 +121,7 @@ fn device_map_symlink_is_still_named_after_apply_returns() {
              a child whose device map is empty resolves every drive letter through the \
              shadow directory to the REAL host volume, which silently disables the \
              sandbox's drive-shaped branch layout (see \
-             specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md \
+             specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md \
              § \"Drive-Shaped Branch Layout\")."
         )
     });
@@ -155,7 +155,7 @@ fn device_map_symlink_is_still_named_after_apply_returns() {
 fn concurrent_sandboxes_get_independent_device_maps() {
     let Some(letter) = find_unused_drive_letter() else {
         // `writeln!` to stdout rather than `eprintln!`: clippy.toml disallows
-        // `std::io::_eprint` repo-wide (see specs/Public/Logging-Guidelines.md);
+        // `std::io::_eprint` repo-wide (see specs/Logging-Guidelines.md);
         // this mirrors the `[skip]` convention in
         // crates/agentharborfs-daemon/tests/windows_fd_open.rs.
         let _ = writeln!(
@@ -226,7 +226,7 @@ fn concurrent_sandboxes_get_independent_device_maps() {
 fn launched_child_sees_the_redirected_drive() {
     let Some(letter) = find_unused_drive_letter() else {
         // `writeln!` to stdout rather than `eprintln!`: clippy.toml disallows
-        // `std::io::_eprint` repo-wide (see specs/Public/Logging-Guidelines.md);
+        // `std::io::_eprint` repo-wide (see specs/Logging-Guidelines.md);
         // this mirrors the `[skip]` convention in
         // crates/agentharborfs-daemon/tests/windows_fd_open.rs.
         let _ = writeln!(
@@ -334,7 +334,7 @@ fn device_targets_do_not_reenter_the_process_device_map() {
 // So the redirection used to stop at the top-level child, and everything it
 // ran resolved the workspace drive letter straight to the host volume. In
 // WinFsp mode, where the device map IS the isolation mechanism
-// (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+// (`specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
 // §"Drive-Shaped Branch Layout"), that is a total isolation failure for the
 // part of the tree that does the work.
 //
@@ -376,7 +376,7 @@ struct CoverageRun {
 fn run_coverage_probe(tag: &str, rebind: bool) -> Option<CoverageRun> {
     let Some(letter) = find_unused_drive_letter() else {
         // `writeln!` to stdout rather than `eprintln!`: clippy.toml disallows
-        // `std::io::_eprint` repo-wide (see specs/Public/Logging-Guidelines.md).
+        // `std::io::_eprint` repo-wide (see specs/Logging-Guidelines.md).
         let _ = writeln!(
             std::io::stdout(),
             "[skip] no unused drive letter available on this host"

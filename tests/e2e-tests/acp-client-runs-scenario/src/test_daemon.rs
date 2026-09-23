@@ -3,4 +3,4 @@
 
 //! Ownership-safe cleanup for daemons incidentally auto-started by tests.
 
-pub use ah_daemon::test_support::{ScopedTestDaemonEnvironment, TestDaemonEnvironment};
+pub use ah_server::test_support::{ScopedTestDaemonEnvironment, TestDaemonEnvironment};

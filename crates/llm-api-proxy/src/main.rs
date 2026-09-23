@@ -614,7 +614,7 @@ enum Commands {
         /// rewritten — so the guard is stripped from the agent child here. NOT set
         /// for the ACP two-hop chain (proxy → acp-client → agent), where the guard
         /// must survive to the acp-client and `spawn_and_initialize` strips it at
-        /// the final hop. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        /// the final hop. @spec specs/SSH-Remote-Sessions.md §4.5
         #[arg(long = "strip-cmdtrace-skip-guard")]
         strip_cmdtrace_skip_guard: bool,
 
@@ -624,7 +624,7 @@ enum Commands {
         /// so its command-trace shim routes ONLY its declared tool command to the
         /// remote (retiring route-everything for the native path). Emitted by
         /// `ah agent start` for native agents whose launch machinery must run local
-        /// (currently gemini). @spec specs/Public/Proxy-Driven-Command-Routing.md
+        /// (currently gemini). @spec specs/Proxy-Driven-Command-Routing.md
         #[arg(long = "populate-command-allowlist")]
         populate_command_allowlist: bool,
 
@@ -1049,7 +1049,7 @@ async fn run_raw_tls_mitm_launch(
     // redirection in JS via `ah_node_connect_redirect.cjs`. The native
     // LD_PRELOAD shim still propagates into the agent process and every
     // subprocess it spawns so AHR command-trace coverage is preserved
-    // (specs/Public/AHR-Event-Fusion.md "Monitoring Modes and
+    // (specs/AHR-Event-Fusion.md "Monitoring Modes and
     // Capabilities" requires every subprocess to be traced).
     //
     // The hostile interaction with Node's `child_process.fork` IPC
@@ -1167,7 +1167,7 @@ async fn run_raw_tls_mitm_launch(
     // command-exec service. This RETIRES route-everything for that agent. When the
     // flag is absent (the ACP chain, or a native agent still on route-everything)
     // this stays `None` and the MITM insert is a no-op — no behavior change.
-    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    // @spec specs/Proxy-Driven-Command-Routing.md
     let allowlist_service = if populate_command_allowlist {
         match start_native_allowlist_service().await {
             Ok(service) => {
@@ -1294,7 +1294,7 @@ async fn run_raw_tls_mitm_launch(
     // Otherwise (dynamic agent, or no remote/allowlist context) the launch is
     // UNCHANGED — dynamically-linked agents keep the byte-identical LD_PRELOAD
     // path and never enter the supervisor. @spec
-    // specs/Public/Static-Binary-Command-Interception.md (SBI-M4b)
+    // specs/Static-Binary-Command-Interception.md (SBI-M4b)
     // Retain the ORIGINAL agent program for the LD_PRELOAD skip-count heuristic
     // below: even when we wrap the launch in `ah agent static-supervise`, that
     // count must describe the REAL agent binary, not `ah`.
@@ -1340,7 +1340,7 @@ async fn run_raw_tls_mitm_launch(
         // the final hop. So this is opt-in via `--strip-cmdtrace-skip-guard`,
         // emitted only for native (non-Acp) agents by
         // `wrap_command_with_transparent_request_capture`.
-        // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        // @spec specs/SSH-Remote-Sessions.md §4.5
         child.env_remove("AH_CMDTRACE_SKIP_REWRITE");
     }
     for assignment in expand_child_env_templates(&child_env_templates, mitm_addr)? {
@@ -1351,7 +1351,7 @@ async fn run_raw_tls_mitm_launch(
     // MITM populates from the model's tool_use — retiring route-everything for the
     // native path. Present only when the native allowlist service is owned
     // (native, `--strip-cmdtrace-skip-guard`). @spec
-    // specs/Public/Proxy-Driven-Command-Routing.md
+    // specs/Proxy-Driven-Command-Routing.md
     if let Some(service) = allowlist_service.as_ref() {
         child.env("AH_CMDTRACE_ALLOWLIST_SOCKET", &service.socket_path);
     }
@@ -1474,7 +1474,7 @@ fn expand_child_env_templates(
 /// the socket), the socket path exported to the agent as
 /// `AH_CMDTRACE_ALLOWLIST_SOCKET`, and the resources that keep the socket server
 /// alive for the agent's lifetime (the shutdown sender and the temp dir holding
-/// the short socket path). @spec specs/Public/Proxy-Driven-Command-Routing.md
+/// the short socket path). @spec specs/Proxy-Driven-Command-Routing.md
 struct NativeAllowlistService {
     /// The authoritative allowlist, shared with the socket server and the MITM.
     allowlist: ah_command_trace_server::SharedAllowlist,
@@ -1589,7 +1589,7 @@ impl Redirector {
                 // AH_CMDTRACE_SOCKET / AH_CMDTRACE_LOG propagate from the
                 // recorder. Stripping them blocked the agent's shim from
                 // reporting CommandStart/Chunk events back to the AHR event
-                // fusion layer (see specs/Public/AHR-Event-Fusion.md).
+                // fusion layer (see specs/AHR-Event-Fusion.md).
                 inject_command_trace_shim(child, shim_path);
             }
             Redirector::Node {
@@ -1632,7 +1632,7 @@ fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String
     //
     // On Linux/Windows there is no equivalent system-binary mix and we
     // *want* the shim to propagate into every subprocess the agent spawns,
-    // so AHR event fusion (specs/Public/AHR-Event-Fusion.md) can correlate
+    // so AHR event fusion (specs/AHR-Event-Fusion.md) can correlate
     // file writes and tool executions with LLM requests.
     let mut env = vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())];
     if cfg!(target_os = "macos") {
@@ -2023,7 +2023,7 @@ fn parse_mitm_routes(
 // `TlsMitmConfig` and `tee_request_record` in `mitm.rs`), so the real capture
 // path refreshes the agent-request corpus through the SAME single mechanism the
 // mock path (chat + amp) uses — closing the two-stacks divergence described in
-// specs/Public/Agent-Request-Fixtures.md "Single request-capture mechanism".
+// specs/Agent-Request-Fixtures.md "Single request-capture mechanism".
 // `MitmCapture` still carries only byte counts here (its `Eq` telemetry role is
 // unchanged); the body-parsing tee lives on the request path, not this sink.
 async fn write_capture_log(
@@ -6082,7 +6082,7 @@ fn openai_responses_declared_tool_namespaces(
     Some(namespaces)
 }
 
-/// Add the advertised namespace to every function-call item in a Responses
+/// Add the advertised namespace to every function/custom-call item in a Responses
 /// event, including the copy nested under `response.completed.response.output`.
 fn apply_openai_responses_tool_namespaces(
     value: &mut serde_json::Value,
@@ -6090,8 +6090,10 @@ fn apply_openai_responses_tool_namespaces(
 ) {
     match value {
         serde_json::Value::Object(object) => {
-            let namespace = (object.get("type").and_then(serde_json::Value::as_str)
-                == Some("function_call"))
+            let namespace = matches!(
+                object.get("type").and_then(serde_json::Value::as_str),
+                Some("function_call" | "custom_tool_call")
+            )
             .then(|| object.get("name").and_then(serde_json::Value::as_str))
             .flatten()
             .and_then(|name| namespaces.get(name))
@@ -7969,6 +7971,110 @@ timeline:
         );
 
         drop(failure_log);
+    }
+
+    /// Custom Codex tools use plain-string input, but still carry the catalog's
+    /// namespace. Preserve it on every JSON/SSE copy without adding a namespace
+    /// to flat catalogs or rewriting already attributed calls.
+    #[test]
+    fn test_openai_responses_custom_tool_namespaces_all_copies() {
+        use std::io::Write as _;
+
+        let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/llm-api-proxy");
+        std::fs::create_dir_all(&log_dir).expect("create namespace log directory");
+        let log_path = log_dir.join(format!(
+            "custom-tool-namespaces-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create namespace log");
+        for namespaced in [false, true] {
+            let tools = serde_json::json!([
+                {"type": "custom", "name": "exec"},
+                {"type": "function", "name": "shell_command"}
+            ]);
+            let request = if namespaced {
+                serde_json::json!({"input": [{"type": "additional_tools", "role": "developer", "tools": [{"type": "namespace", "name": "functions", "tools": tools}]}]})
+            } else {
+                serde_json::json!({"tools": tools})
+            };
+            let namespaces = openai_responses_declared_tool_namespaces(&request)
+                .expect("declared catalog, including an explicitly flat one");
+            let input = "text(await tools.exec_command({\"cmd\":\"printf marker\"}));";
+            let custom = serde_json::json!({"type": "custom_tool_call", "name": "exec", "call_id": "custom-id", "input": input});
+            let function = serde_json::json!({"type": "function_call", "name": "shell_command", "call_id": "function-id", "arguments": "{}"});
+            let preserved = serde_json::json!({"type": "custom_tool_call", "name": "exec", "namespace": "already-attributed", "input": input});
+            let payload = serde_json::json!({"output": [custom.clone(), function, preserved]});
+            let events = [
+                serde_json::json!({"type": "response.output_item.added", "item": custom.clone()}),
+                serde_json::json!({"type": "response.output_item.done", "item": custom}),
+                serde_json::json!({"type": "response.completed", "response": payload.clone()}),
+            ];
+            let sse = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+            let mut response = ProxyResponse::with_defaults(
+                200,
+                payload,
+                std::collections::HashMap::new(),
+                Some(sse),
+            );
+            apply_openai_responses_tool_namespaces_to_response(&mut response, &namespaces);
+            writeln!(
+                log,
+                "namespaced={namespaced}\npayload={}\nsse={}",
+                response.payload,
+                response.sse_data.as_deref().expect("SSE retained")
+            )
+            .expect("record namespace evidence");
+            log.flush().expect("flush namespace evidence");
+            let hint = format!(
+                "test log: {} ({} bytes)",
+                log_path.display(),
+                log.metadata().expect("log metadata").len()
+            );
+            let expected_namespace = namespaced.then_some("functions");
+            let assert_custom = |item: &serde_json::Value| {
+                assert_eq!(item["type"], "custom_tool_call", "{hint}");
+                assert_eq!(
+                    item["input"], input,
+                    "plain source must be preserved; {hint}"
+                );
+                assert!(
+                    item.get("arguments").is_none(),
+                    "custom input is not JSON function arguments; {hint}"
+                );
+                assert_eq!(
+                    item.get("namespace").and_then(serde_json::Value::as_str),
+                    expected_namespace,
+                    "{hint}"
+                );
+            };
+            assert_custom(&response.payload["output"][0]);
+            assert_eq!(
+                response.payload["output"][1]
+                    .get("namespace")
+                    .and_then(serde_json::Value::as_str),
+                expected_namespace,
+                "legacy functions remain correct; {hint}"
+            );
+            assert_eq!(
+                response.payload["output"][2]["namespace"], "already-attributed",
+                "{hint}"
+            );
+            let output_events = response
+                .sse_data
+                .as_ref()
+                .expect("SSE retained")
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("valid SSE JSON")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(output_events.len(), 3, "all events preserved; {hint}");
+            assert_custom(&output_events[0]["item"]);
+            assert_custom(&output_events[1]["item"]);
+            assert_custom(&output_events[2]["response"]["output"][0]);
+        }
     }
 
     #[derive(Debug, Default)]

@@ -1,0 +1,455 @@
+#+TITLE: Session Lifecycle Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Operationalize explicit reconciliation decisions and alerting for uncertain deliveries; ambiguity remains quarantined and is never retried automatically.
+  :last_updated: 2026-09-15
+  :current_milestone: M1 delivery-integrity corrective work completed and verified
+  :executive_summary: The M1 corrective work restores durable ordered Session input before transport, integrates REST delivery with resume/materialization, requires an explicit structured-prompt consumer, and uses stable acknowledged operations that quarantine ambiguous suggestion and Manager-answer outcomes. SQLite, PostgreSQL, production REST, and real launcher socket paths are verified; no exactly-once claim is made for outcomes awaiting explicit reconciliation.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Introduce the Session abstraction that owns a session's durable identity/history, knows whether a live agent backs it (Live/Dormant/Resuming), exposes a single deliver(message) that routes push-vs-resume, and emits canonical session lifecycle events. This is the foundation for Manager-reply and session-leadership migration, and supplies the lifecycle events the analytics activity model consumes.
+  :related_specs: [[file:../specs/Session-Lifecycle.md][Session Lifecycle]], [[file:../specs/RunningAgent.md][RunningAgent]], [[file:../specs/Session-Events.md][Session Events]], [[file:../specs/Manager-Agent.md][Manager Agent]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:../specs/Session-Analytics.md][Session Analytics]]
+  :END:
+
+  The original design had =RunningAgent= as a purely live-process handle, dormant state in
+  separate types (=AgentExecutor=, =AgentSessionWriter=, =SessionForker=), and message delivery
+  split between a live recorder-socket push and an append-only instructions inbox. The completed
+  milestones introduced the unifying Session abstraction; the M1 integrity hardening below
+  closes a later-discovered gap where a recorder queue was incorrectly treated as a structured
+  prompt consumer.
+
+* Milestones
+
+** M0: Session State Model & Store
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Define the =Session= type wrapping durable identity/history + =Option<RunningAgent>= + a =Live | Dormant | Resuming= state, per [[file:../specs/Session-Lifecycle.md][Session Lifecycle]]
+    - [X] Persist the authoritative liveness/restore state on session records and expose it via REST (replacing today's behavior where =prompt_session= simply errors on a paused session)
+    - [X] A session registry/lookup that resolves a =Session= (live or dormant) by id
+
+*** Verification
+    - test_name: test_session_state_live_dormant_resuming
+      description: A Session reports Live while a process backs it, Dormant after the process exits, and Resuming while a process is being materialized
+      status: passing
+      file: crates/ah-running-agent/tests/session_state.rs
+
+    - test_name: test_session_state_persisted_and_exposed
+      description: Liveness/restore state is persisted and returned over REST; a dormant session is addressable
+      status: passing
+      file: crates/ah-rest-server/tests/session_liveness_state.rs
+
+** M1: Unified Delivery Routing
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [X] Implement =Session::deliver(message)=: append durably before pushing when Live; append durably and trigger resume when Dormant; append to the same durable queue when Resuming
+    - [X] Make =POST /api/v1/sessions/{id}/input= dispatch through =Session::deliver= (today it is a stub that only logs)
+    - [X] Persist each delivery operation and its ordered input before transport; project delivered user history only after the selected route acknowledges success
+    - [X] Route =respond_to_feedback= delivery through =Session::deliver= (today it only writes the DB and relies on external polling)
+    - [X] Require an explicit live structured-prompt subscriber; never fall back to a recorder or noninteractive PTY, and record durable user history only after the selected route succeeds
+    - [X] Route REST and ACP =session/prompt= through the same Session delivery boundary, returning =accepted=false, stopReason=structured_prompt_unavailable= for a live session without a consumer
+
+    Implementation notes:
+    - =Session::deliver(message, deliverer)= lives in
+      =crates/ah-running-agent/src/session.rs=. It appends the message to its
+      durable =SessionInbox= before routing on authoritative liveness: =Live= pushes via
+      =RunningAgent::send_input=;
+      =Dormant= emits =SessionResumed(deliverer)= (M3 event), invokes the attached
+      =SessionResumer= to materialize a fresh handle that consumes the queued
+      message, and adopts it; =Resuming= only queues. The two seams --
+      =SessionInbox= (durable ordered input) and =SessionResumer= (resume recipe) --
+      keep =ah-running-agent= storage-free; the daemon/REST adapter projects the
+      acknowledged message to durable history only after the selected route succeeds.
+      The generic =Session= and REST adapter both append to the same database-backed
+      inbox while =Provisioning= or =Resuming=; the active launcher/materializer drains
+      it in order.
+    - REST wiring lives in =crates/ah-rest-server/src/session_delivery.rs=
+      (=deliver_to_session= + =LiveAgentBridge= over =TaskController::send_prompt=,
+      =RestSessionInbox= over =session_delivery_operations=, =RestSessionResumer=).
+      =POST /api/v1/sessions/{id}/input= (=handlers/running_agent.rs::post_input=)
+      =POST /api/v1/sessions/{id}/prompt=, ACP =session/prompt=, and
+      =respond_to_feedback= (=handlers/feedback.rs=) dispatch through it.
+    - =PromptSubscriberRegistry= in =ah-core= is the shared live transport boundary for
+      =GenericLocalTaskManager= and the REST executor. A typed
+      =RegisterPromptSubscriber(session-id)= connection is registered independently of the
+      primary recorder. Each session has exactly one current consumer: a replacement takes
+      exclusive ownership for future operations while an operation already in flight finishes
+      against its original consumer. Readiness prunes closed channels, and success requires the
+      matching consumer acknowledgement after the complete =SendPromptOperation= frame. Missing,
+      closed, timed-out, and write-failed endpoints propagate.
+    - The interactive TUI ACP path and the direct ACP session path register that dedicated reverse
+      connection only once their ACP session is ready, then dispatch received stable
+      =SendPromptOperation= frames with the ACP session's =send_prompt= API and return a matching
+      acknowledgement. One-turn noninteractive launchers do not register a
+      structured consumer and therefore receive the stable rejection instead of terminal bytes--or
+      an unread in-process queue--being mislabeled as a delivered turn.
+    - Moderated suggestion approval and Manager feedback answers reserve stable durable delivery
+      operations before transport. Explicit rejection remains retryable; a lost acknowledgement or
+      database failure while recording acknowledgement recovers from =in_flight= to =uncertain=
+      for explicit reconciliation, never a blind retry. An acknowledgement already persisted before
+      a later finalization failure is recovered by DB-only finalization. Source state and delivered
+      history finalize atomically. Suggestion and feedback read projections recover expired leases
+      before exposing operation state, so polling after a crash cannot display =claimed= or
+      =in_flight= forever.
+    - A caller-supplied =operationId= (also exposed as CLI =--operation-id=) is the immutable
+      journal identity for a retry. Reuse returns the existing operation only when the complete
+      normalized payload, including attribution, is byte-for-byte identical; mismatched reuse is
+      a conflict. Rejected operations are rearmed only by an explicit exact retry, never by
+      background registration or recovery.
+    - Claim and renewal leases use database time only after taking the session/operation lock.
+      Recovery claims one ordered head immediately before dispatch, so a long sequential drain
+      cannot expire later claims and a newer live claim cannot be stolen.
+    - Hosted PostgreSQL uses a directly authenticated =ah_session_delivery_worker= LOGIN. It is
+      the one-way child of the platform =ah_worker= role, has exact product-table ACLs and FORCE
+      RLS policies, and is validated before background startup. A constrained =CREATEROLE=
+      migration principal creates it with safe privileged bits, refuses an existing elevated
+      role, and converges only its permitted LOGIN/INHERIT attributes plus exact operational
+      membership. PostgreSQL 16's implicit creator edge is accepted only when it is the sole
+      delivery-role member and has =ADMIN TRUE, INHERIT FALSE, SET FALSE= from a superuser
+      grantor; zero creator edges is valid for older PostgreSQL or superuser-created roles. It
+      never provisions a password, certificate, or managed-database credential.
+    - Finalized history projects SQL first, then strict AHR, cache, broadcast, and durable parent
+      fanout using stable operation/index identities. Concurrent recovery waits for the real
+      publication result, cross-process AHR writes use a per-session advisory file lock, and a
+      deployment with no AHR writer durably checkpoints that intentional no-writer outcome.
+    - A =not_delivered= reconciliation revokes the launcher's stale replay capability before a
+      retry. An ACP EndTurn remains repromptable only while a viewer, task manager, or reverse
+      structured-prompt source exists; a headless client returns to one-shot termination when its
+      last source ends.
+    - Real ACP launchers retain a bounded process-lifetime cache of accepted and ambiguous stable
+      operation ids plus payload digests. A repeated matching frame returns its original
+      acknowledgement without issuing another ACP turn; id reuse with a changed prompt is reported
+      as ambiguous, while explicit pre-dispatch rejection remains safely retryable.
+    - M1/M2 boundary: M1 implements delivery routing + acknowledged history persistence +
+      the trigger to leave =Dormant= (a real resume that materializes a process and
+      drains the queued message — proven in tests). The production resume
+      continuation (=SessionForker= + =AgentExecutor::import_session= + per-agent
+      =--resume=/=--session= flags + snapshot restore + history-continuity) is the
+      completed M2 implementation behind the =SessionResumer= / =RestSessionResumer= seams.
+
+*** Verification
+    - test_name: migrator_reconciles_delivery_role_as_restricted_createrole_principal
+      description: A real PostgreSQL migration under a non-superuser CREATEROLE database owner preserves the exact inert PostgreSQL 16 creator edge, removes hostile extra membership, rejects elevated role bits without partial reconciliation, and converges the exact worker parent
+      status: pending
+      file: crates/ah-migrate/tests/migration_pg.rs
+
+    - test_name: test_deliver_live_pushes_to_agent
+      description: deliver() on a Live session durably appends the message before pushing it to the running agent
+      status: passing
+      file: crates/ah-running-agent/tests/session_delivery.rs
+
+    - test_name: test_deliver_dormant_resumes_and_consumes
+      description: deliver() on a Dormant session resumes it and the resumed process consumes the queued message on startup
+      status: passing
+      file: crates/ah-running-agent/tests/session_delivery.rs
+
+    - test_name: e2e_input_route_dispatches_through_session_live
+      description: POST /sessions/{id}/input reaches a live agent through Session delivery instead of merely logging
+      status: passing
+      file: crates/ah-rest-server/tests/session_input_route_delivery.rs
+
+    - test_name: e2e_input_route_dispatches_through_session_dormant
+      description: POST /sessions/{id}/input resumes a dormant session and consumes the durably queued message
+      status: passing
+      file: crates/ah-rest-server/tests/session_input_route_delivery.rs
+
+    - test_name: rest_executor_prompt_subscriber_delivers_structured_turn_once
+      description: The production REST executor classifies the prompt side connection separately, writes the exact SendPrompt once, records one durable user event, and rejects the stale endpoint after disconnect
+      status: passing
+      file: crates/ah-rest-server/src/executor.rs
+
+    - test_name: direct_noninteractive_delivery_rejects_without_recording
+      description: A live direct noninteractive session with an ordinary recorder but no structured consumer rejects delivery and records no false user event
+      status: passing
+      file: crates/ah-rest-server/src/executor.rs
+
+    - test_name: prompt_subscriber_write_failure_propagates_and_is_pruned
+      description: A failed socket-writer acknowledgement propagates and removes the dead exclusive subscriber
+      status: passing
+      file: crates/ah-core/src/structured_prompt.rs
+
+    - test_name: replacement_during_in_flight_delivery_finishes_old_then_uses_new_exclusively
+      description: A subscriber replacement cannot steal an in-flight operation; that operation finishes on the original consumer and the replacement exclusively receives the next one
+      status: passing
+      file: crates/ah-core/src/structured_prompt.rs
+
+    - test_name: rest_executor_stalled_registration_is_bounded
+      description: A partial registration frame times out without retaining a stale consumer
+      status: passing
+      file: crates/ah-rest-server/src/executor.rs
+
+    - test_name: rest_executor_rejects_oversized_recorder_frame_before_payload
+      description: The executor rejects oversized framed input before allocating or reading its declared payload
+      status: passing
+      file: crates/ah-rest-server/src/executor.rs
+
+    - test_name: launcher_replay_cache_recovers_from_mutex_poisoning
+      description: A poisoned replay-cache lock recovers the retained bounded state instead of disabling stable-operation handling
+      status: passing
+      file: crates/ah-core/src/structured_prompt.rs
+
+    - test_name: test_local_task_harness_send_prompt_round_trip
+      description: A real ACP launcher consumes SendPrompt from its dedicated subscriber and dispatches it through AcpAgentSession::send_prompt
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/local_task_harness_tests.rs
+
+    - test_name: noninteractive_acp_client_does_not_advertise_structured_prompt
+      description: A one-turn noninteractive ACP client does not register the reverse subscriber that only the interactive dispatch loop can consume
+      status: passing
+      file: crates/ah-tui/src/acp_client.rs
+
+    - test_name: direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber
+      description: The direct ACP socket-forwarding launcher also withholds prompt readiness in one-turn noninteractive mode, including the mode REST creates
+      status: passing
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: cli_session_prompt_surfaces_structured_rejection_in_text_and_json
+      description: CLI text and JSON modes expose the stable structured_prompt_unavailable rejection
+      status: passing
+      file: crates/ah-cli/tests/complete_rest_m18_cli.rs
+
+    - test_name: rejected_approval_restores_pending_without_false_history
+      description: A suggestion approval rejected for missing structured capability remains retryable and adds no roster, attribution, or user-history events before a later single successful delivery
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
+
+    - test_name: immediate_auto_approval_claim_prevents_concurrent_duplicate_delivery
+      description: An in-flight immediate policy approval owns an exclusive claim, so a concurrent approver is rejected before a second structured turn can be sent
+      status: passing
+      file: crates/ah-rest-server/tests/session_sharing_moderated_m9.rs
+
+    - test_name: inflight_materialization_queues_durably_without_false_history
+      description: REST delivery to Provisioning or Resuming appends to the shared durable inbox for the existing materializer without launching a second runtime or recording premature delivered history
+      status: passing
+      file: crates/ah-rest-server/src/session_delivery.rs
+
+    - test_name: rejected_manager_answer_keeps_feedback_pending_without_false_history
+      description: A Manager answer rejected for missing structured capability leaves the feedback request Pending and writes no lifecycle or Manager-history event
+      status: passing
+      file: crates/ah-rest-server/tests/manager_decision_delivery.rs
+
+    - test_name: sqlite_claim_crash_recovery_quarantines_ambiguity_and_finalizes_once
+      description: SQLite recovers expired pre-send claims for retry, quarantines expired in-flight sends as uncertain, exposes recovered suggestion/feedback projections, supports explicit reconciliation, and finalizes delivered history exactly once
+      status: passing
+      file: crates/ah-local-db/src/session_delivery_operations.rs
+
+    - test_name: postgres_claim_crash_recovery_quarantines_ambiguity_and_finalizes_once
+      description: The same durable operation, ordering, projection recovery, reconciliation, and atomic suggestion/feedback finalization contract runs against real PostgreSQL
+      status: passing
+      file: crates/ah-local-db/src/session_delivery_operations.rs
+
+    - test_name: acknowledged_operation_survives_injected_finalize_db_failure_without_resend
+      description: An injected database outage after transport acknowledgement leaves feedback Pending with an acknowledged operation; restart performs DB-only finalization and never offers a second send
+      status: passing
+      file: crates/ah-local-db/src/session_delivery_operations.rs
+
+    - test_name: dormant_resume_waits_for_delayed_structured_prompt_registration
+      description: A controller-owned dormant resume waits for delayed structured-consumer registration, then consumes the durable operation once
+      status: passing
+      file: crates/ah-rest-server/src/session_delivery.rs
+
+    - test_name: explicit_direct_rejection_is_not_silently_drained_after_registration
+      description: An explicit live transport rejection is not later auto-delivered behind the caller's back when a consumer registers
+      status: passing
+      file: crates/ah-rest-server/src/session_delivery.rs
+
+    - test_name: prompt_subscriber_eof_unregisters_without_waiting_for_heartbeat
+      description: A closed reverse prompt connection is removed immediately, without retaining false capability until the heartbeat deadline
+      status: passing
+      file: crates/ah-core/src/local_task_manager.rs
+
+    - test_name: launcher_replay_cache_deduplicates_terminal_operations_and_bounds_memory
+      description: Accepted and ambiguous stable operations are deduplicated by id and payload, conflicting payload reuse is quarantined, explicit rejection remains retryable, and launcher memory remains bounded
+      status: passing
+      file: crates/ah-core/src/structured_prompt.rs
+
+    - test_name: interactive_acp_prompt_subscriber_delivers_typed_socket_frame
+      description: The real interactive launcher acknowledges one structured turn and returns the same acknowledgement for a matching replay without a second ACP dispatch
+      status: passing
+      file: crates/ah-tui/src/acp_client.rs
+
+    - test_name: test_manager_answer_marks_feedback_answered
+      description: A Manager answer reserves one stable operation and atomically finalizes feedback, attributed history, and delivered state after acknowledgement
+      status: passing
+      file: crates/ah-rest-server/tests/manager_decision_delivery.rs
+
+    - test_name: rest_multi_participant_moderated_approve
+      description: Real HTTP suggestion approval traverses the production registry, launcher reverse connection, typed stable operation frame, ACP turn dispatch, acknowledgement, and atomic delivery projection
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_multi_participant.rs
+
+    - test_name: startup_replays_sql_finalization_to_ahr_and_cache_exactly_once
+      description: Startup and repeated recovery project SQL-finalized history to strict AHR and the live cache/broadcast boundary once, including when no secondary writer is configured
+      status: passing
+      file: crates/ah-rest-server/src/session_delivery.rs
+
+    - test_name: multi_event_delivery_projection_publishes_each_event_once
+      description: Multi-event operations preserve event order and publish every committed index once across repeated projection recovery
+      status: passing
+      file: crates/ah-rest-server/src/session_delivery.rs
+
+    - test_name: strict_delivery_projection_is_idempotent_and_rejects_index_conflicts
+      description: AHR replay accepts only an identical operation-id and event-index payload and rejects any conflicting reuse
+      status: passing
+      file: crates/ah-rest-server/src/ahr_events.rs
+
+    - test_name: strict_delivery_projection_serializes_independent_registries
+      description: Independent server registries sharing one recording serialize the strict scan-and-append boundary and persist one exact AHR event
+      status: passing
+      file: crates/ah-rest-server/src/ahr_events.rs
+
+    - test_name: concurrent_delivery_projection_waits_for_the_real_publication_result
+      description: Concurrent recovery waits for the owning target publication, shares its success, and leaves a failed reservation retryable without advancing the durable checkpoint
+      status: passing
+      file: crates/ah-rest-server/src/models.rs
+
+    - test_name: delivery_recovery_rehydrates_parent_fanout_from_the_durable_dag
+      description: Startup recovery reconstructs parent fanout from the durable session DAG and appends each parent projection once across fresh stores
+      status: passing
+      file: crates/ah-rest-server/src/models.rs
+
+    - test_name: contended_renewal_starts_claim_lease_after_operation_lock
+      description: A contended claim renewal calculates its database-time deadline after acquiring the row write lock and cannot commit an already-expired lease
+      status: passing
+      file: crates/ah-local-db/src/session_delivery_operations.rs
+
+    - test_name: late_live_status_rejection_closes_pretransport_claim_immediately
+      description: A runtime stopping after durable live enqueue closes the caller claim as rejected before returning, with no transport or history delta
+      status: passing
+      file: crates/ah-rest-server/src/session_delivery.rs
+
+    - test_name: rest_prompt_retry_reports_an_existing_claim_without_masking_payload_conflicts
+      description: Concurrent exact operation retries report the existing claim while any changed prompt or attribution remains a conflict
+      status: passing
+      file: crates/ah-rest-server/tests/session_prompt_delivery.rs
+
+    - test_name: not_delivered_reconciliation_revokes_stale_launcher_replay_state
+      description: Evidence-backed not-delivered reconciliation removes stale launcher replay state before permitting an explicit exact retry
+      status: passing
+      file: crates/ah-rest-server/tests/session_prompt_delivery.rs
+
+    - test_name: ended_prompt_registration_revokes_the_headless_followup_source
+      description: A headless ACP process terminates after EndTurn when its only reverse structured-prompt source closes, while viewer-backed sessions remain repromptable
+      status: passing
+      file: crates/ah-tui/src/acp_client.rs
+
+** M2: Resume-from-Dormant Continuation
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [X] Wire =SessionForker= + =AgentExecutor::import_session= + per-agent resume flags (=--resume=/=--session=) into =Session= resume, adopting the new =RunningAgent= under the same session id
+    - [X] Complete the =ah session resume= path (today a handler stub) so a dormant session can be continued from its canonical history
+    - [X] Continuity guarantee: a turn served by a freshly resumed process is indistinguishable above the Session boundary from one served by the original process
+
+    Implementation notes:
+    - The production resume-from-dormant continuation lives in
+      =crates/ah-rest-server/src/resume_machinery.rs= (=ProductionResumeMachinery=).
+      =resume(ResumeContext)= runs the full recipe: (1) reconstruct the canonical
+      =ObservedEventTimeline= from the session's durable AHR history + accumulated
+      =observed_timeline=; (2) =SessionForker::fork_session= restores the FS
+      snapshot, regenerates the agent's native session file, and injects the
+      queued inbox messages, producing an =AgentLaunchConfig= carrying the
+      per-agent =--resume=/=--session= flag; (3) =AgentExecutor::import_session=
+      round-trips the regenerated native session into the resumed HOME; (4) the
+      handle is launched and adopted under the same session id.
+    - This fills the M1 =SessionResumer= seam: =RestSessionResumer=
+      (=crates/ah-rest-server/src/session_delivery.rs=) now delegates handle
+      materialization to =ProductionResumeMachinery::resume= (attached via
+      =with_machinery=; =deliver_to_session= wires it through
+      =ProductionResumeMachinery::for_controller=). The M1 deliver-routing path is
+      unchanged — the resume continuation is extended, not replaced — and falls
+      back to the M1 minimal live bridge when no snapshot provider/writer is
+      available for a session (best-effort, never a hard delivery failure).
+    - The single mocked boundary is the final process spawn (the LLM/network
+      boundary): the =ResumeLauncher= trait. Production uses =BridgeLauncher=
+      (a =LiveAgentBridge= over the dedicated structured-prompt =TaskController= path); tests use a
+      recording launcher returning a real =MockRunningAgent=. The
+      forker/timeline/import/resume-flag machinery is identical on both paths.
+    - =ah session resume= (=ah session resume <id> [--message ...]=) now completes:
+      =resume_session= (=crates/ah-rest-server/src/handlers/sessions.rs=) invokes
+      =session_delivery::resume_session_continuation=, materializing the fresh
+      process from canonical history; the CLI (=crates/ah-cli/src/session_cmd.rs=)
+      no longer rejects =--message= and delivers it as the next turn through the
+      unified route.
+    - Continuity guarantee: the resumed handle is adopted under the *same* session
+      id (=Session::adopt= asserts this) and the regenerated native session file
+      contains the pre-dormant history *followed by* the injected continuation, in
+      order — proven by =test_resume_adopts_handle_same_session_id=.
+
+*** Verification
+    - test_name: e2e_resume_dormant_session_continues
+      description: A dormant session is resumed into a new live agent process with continuous history and serves the next turn
+      status: passing
+      file: crates/ah-rest-server/tests/resume_dormant_continuation.rs
+
+    - test_name: test_resume_adopts_handle_same_session_id
+      description: Resume produces a new RunningAgent adopted by the same Session id with no history discontinuity
+      status: passing
+      file: crates/ah-rest-server/tests/resume_dormant_continuation.rs
+
+** M3: Session Lifecycle Events
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [X] Add =SessionStarted=, =SessionAwaitingInput=, =SessionResumed=, =SessionEnded= variants to the recorded =SessionEvent= stream (none exist today)
+    - [X] =SessionAwaitingInput= carries the opening request (e.g. feedback-request id); =SessionResumed= carries the deliverer (human | manager | system)
+    - [X] Emit the events at the corresponding Session state transitions
+
+    Implementation notes:
+    - Variants + payload structs (=SessionStartedEvent=, =SessionAwaitingInputEvent=,
+      =SessionResumedEvent=, =SessionEndedEvent=), the =SessionDeliverer= (human/manager/system)
+      and =SessionEndOutcome= (completed/failed/cancelled) enums, and their constructors live in
+      =crates/ah-rest-api-contract/src/types.rs= (appended to the SSZ union so existing
+      discriminants are undisturbed).
+    - The =Session= abstraction emits the events at its transitions via a =SessionLifecycleSink=
+      seam in =crates/ah-running-agent/src/session.rs=: =start= → =SessionStarted=, =await_input=
+      → =SessionAwaitingInput=, =resume(deliverer)= → =SessionResumed=, =end(outcome)= →
+      =SessionEnded=. The M0 state primitives (=mark_resuming=/=adopt=/=mark_dormant=) are
+      retained unchanged.
+    - Liveness reconciliation (M0-review carry-over): every emitting transition also persists,
+      through the sink, the =SessionStatus= whose =liveness()= matches the new in-memory liveness;
+      in particular =end= persists a Dormant-mapped status (=SessionEndOutcome::to_status=) so the
+      in-memory runtime liveness and the REST projection can never diverge on the transitions M3
+      owns. Wiring the registry+sink into the live request flow is M1/M2 delivery; this milestone
+      implements and tests the event-emission + reconciliation seam.
+
+*** Verification
+    - test_name: test_lifecycle_events_emitted_on_transitions
+      description: Started/AwaitingInput/Resumed/Ended events are emitted at the matching Session state transitions with their payloads
+      status: passing
+      file: crates/ah-running-agent/tests/session_lifecycle_events.rs
+
+    - test_name: test_resumed_event_carries_deliverer
+      description: SessionResumed records whether a human, the Manager, or the system delivered the resuming message
+      status: passing
+      file: crates/ah-running-agent/tests/session_lifecycle_events.rs
+
+    - test_name: test_session_ended_persists_dormant_mapped_status
+      description: The SessionEnded transition persists a Dormant-mapped status so in-memory liveness and the REST projection agree (M0-review reconciliation carry-over)
+      status: passing
+      file: crates/ah-running-agent/tests/session_lifecycle_events.rs
+
+    - test_name: integration_rest_api_session_lifecycle_event_sse_stream
+      description: Higher-layer wire contract — the four lifecycle variants tag the SSE envelope with their canonical kinds and round-trip losslessly through both JSON and SSZ
+      status: passing
+      file: crates/ah-rest-api-contract/tests/session_lifecycle_events_m3.rs
+
+    - test_name: session_resumed_event_carries_deliverer_for_metric
+      description: SessionResumed serializes the deliverer (incl. deliverer=manager that the Prevented-Halts metric reads) and round-trips
+      status: passing
+      file: crates/ah-rest-api-contract/tests/session_lifecycle_events_m3.rs

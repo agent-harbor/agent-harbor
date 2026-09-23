@@ -14,7 +14,7 @@
  *
  * Only the paid-purchase / entitlement flow and multi-tenant admin are commercial
  * (rendered by the `MarketplacePage` behind `PlatformOnly`); everything here is
- * OSS. See `specs/Public/Extras-Marketplace-WebUI.md`.
+ * OSS. See `specs/Extras-Marketplace-WebUI.md`.
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';

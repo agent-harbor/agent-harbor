@@ -95,8 +95,42 @@ fn terminate_for_broken_stdout() -> ! {
     std::process::exit(0);
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Drive `ah` from a thread whose stack we size ourselves.
+///
+/// This replaces `#[tokio::main]`, which runs `block_on` on the process main
+/// thread and therefore inherits whatever stack the platform handed that
+/// thread — 8 MiB on macOS, Linux and Windows alike. `ah server start` lands
+/// close enough to that limit for the target to decide the outcome: the
+/// daemon's `run_unified_server` future awaits
+/// `ah_rest_server::Server::with_state`, and the resulting chain of `poll`
+/// frames measures ~7.8 MiB on x86_64 Windows in a `dev` build — about 3%
+/// *under* the default, not over it. On the aarch64 macOS runners the same
+/// chain did not fit, and the spawned review-recording daemon died with
+///
+///     thread 'main' has overflowed its stack
+///     fatal runtime error: stack overflow, aborting
+///
+/// after logging "Runner started" and before it could signal readiness, which
+/// surfaced as `remote_review_projects_only_selected_provenance_into_private_child_store`
+/// failing with "daemon exited during initialisation before signalling
+/// readiness after 5 attempt(s)".
+///
+/// See `ah_core::async_entrypoint` for the bisection this is based on, its
+/// methodology, and what is and is not claimed per architecture. The runtime
+/// configuration below is exactly what `#[tokio::main]` builds, so nothing
+/// about scheduling changes; only the stack under it does.
+fn main() -> Result<()> {
+    ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?
+            .block_on(async_main())
+    })
+    .map_err(|error| anyhow::anyhow!("spawn the ah entrypoint thread: {error}"))?
+}
+
+async fn async_main() -> Result<()> {
     install_broken_stdout_pipe_handler();
     match run().await {
         Err(error) if is_broken_pipe_error(&error) => terminate_for_broken_stdout(),
@@ -219,8 +253,9 @@ async fn run() -> Result<()> {
         Some(Commands::BrowserProfiles(_)) => true,
         // browser automation lifecycle/doctor checks may launch Electron.
         Some(Commands::Browser(_)) => true,
-        // Daemon runs are long-lived services; harnesses and service managers
+        // Server runs are long-lived services; harnesses and service managers
         // pass AH_LOG_FILE so startup and health evidence lands in a file.
+        Some(Commands::Server(_)) => true,
         Some(Commands::Daemon(_)) => true,
         Some(Commands::Agent { subcommand }) => matches!(
             subcommand.as_ref(),
@@ -431,7 +466,7 @@ async fn run() -> Result<()> {
             AgentCommands::Sandbox(ref args) => {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
             }
-            AgentCommands::AccessPoint(ref args) => args.clone().run().await,
+            AgentCommands::AccessPoint(ref args) => (**args).clone().run().await,
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
                 let mut args = *args.clone();
@@ -585,7 +620,7 @@ async fn run() -> Result<()> {
             .await
         }
         Some(Commands::Health(args)) => args.run(cli.fs_snapshots).await,
-        Some(Commands::Onboard(args)) => args.run().await,
+        Some(Commands::Onboard(args)) => args.run(&config_result).await,
         Some(Commands::Open(args)) => args.run(&config_result.config).await,
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
@@ -593,7 +628,7 @@ async fn run() -> Result<()> {
         Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
-        Some(Commands::Daemon(args)) => args.run(cli.json).await,
+        Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Webui(args)) => args.run().await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
@@ -613,7 +648,7 @@ async fn run() -> Result<()> {
                 });
             ah_cli::search::run(args, &repo_root).await
         }
-        Some(Commands::Server(args)) => args.run().await,
+        Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Executor(args)) => args.run().await,
         Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,
@@ -658,6 +693,7 @@ async fn run() -> Result<()> {
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
+        Some(Commands::Grants(args)) => args.run(&config_result.config).await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {
             let repo_root =

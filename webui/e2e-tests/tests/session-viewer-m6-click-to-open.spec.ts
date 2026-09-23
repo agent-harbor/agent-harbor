@@ -14,8 +14,8 @@
  * linkifies the cited path in the activity timeline, and — on click — opens the
  * file in the files sidebar.
  *
- * See specs/Public/Click-To-Open-File.md and
- * specs/Public/Session-Viewer-UI-Extensions.milestones.org (M6).
+ * See specs/Click-To-Open-File.md and
+ * milestones/Session-Viewer-UI-Extensions.milestones.org (M6).
  */
 
 import { expect, test, type Page } from '@playwright/test';

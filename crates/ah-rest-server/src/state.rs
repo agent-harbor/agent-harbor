@@ -2175,7 +2175,7 @@ mod tests {
 /// previous catalog WITHOUT a server restart. Interior-mutable so every clone of
 /// the shared `AppState` reaches one instance.
 ///
-/// See `specs/Public/Extras.md` §"Catalog management via the general config
+/// See `specs/Extras.md` §"Catalog management via the general config
 /// reload".
 #[derive(Debug, Default)]
 pub struct MarketplaceCatalogState {
@@ -2370,6 +2370,15 @@ pub struct AppState {
     /// When absent, `format=pdf` returns 501 and platform capabilities report
     /// `pdfExport: false`.
     pub pdf_renderer: Option<Arc<dyn ConversationPdfRenderer>>,
+
+    /// The shared onboarding backend (Fleet-Connect M6).
+    ///
+    /// `ah-rest-server` cannot reach the autostart engine, the enrollment
+    /// registry or the fleet reconciler — they live above it — so the process
+    /// that owns those injects an implementation here. `None` means this
+    /// server was built without one, and the onboarding endpoints say so
+    /// rather than pretending a machine has no modes available.
+    pub onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
 
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,

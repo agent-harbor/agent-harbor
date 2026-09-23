@@ -111,7 +111,7 @@ services:
 
   # Optional: pgAdmin for database administration
   pgadmin:
-    image: dpage/pgadmin4:latest
+    image: dpage/pgadmin4:9.17
     container_name: agent-harbor-pgadmin
     restart: unless-stopped
     profiles:
@@ -141,7 +141,7 @@ services:
 
   # Optional: PostgreSQL metrics exporter for Prometheus
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:latest
+    image: prometheuscommunity/postgres-exporter:v0.20.1
     container_name: agent-harbor-postgres-exporter
     restart: unless-stopped
     profiles:

@@ -5,7 +5,7 @@
 //! state-mutating op is persisted to the
 //! [`ah_local_db::VmLifecycleStore`] BEFORE the adapter runs and the
 //! result is recorded AFTER. This is the "crash-safe lifecycle"
-//! contract from `specs/Public/Cloud-VM-Adapters.md`.
+//! contract from `specs/Cloud-VM-Adapters.md`.
 //!
 //! ## The persistence ordering rule
 //!
@@ -42,7 +42,7 @@ use crate::{AH_ATTEMPT_ID_TAG_KEY, ListedVm, Result, VmLifecycleError};
 /// Adapter-protocol surface the manager talks to.
 ///
 /// Mirrors the canonical CV13 op set
-/// (`specs/Public/Cloud-VM-Adapter-Protocol.md` §3.1) but only the
+/// (`specs/Cloud-VM-Adapter-Protocol.md` §3.1) but only the
 /// **state-mutating** subset that the lifecycle layer needs to
 /// instrument plus `list` (used by reconciliation).
 ///

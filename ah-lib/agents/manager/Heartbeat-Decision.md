@@ -1,7 +1,7 @@
 # Manager — Heartbeat Decision
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Public/Manager-Agent-Invocations.md` §Heartbeat decision. Static instruction body
+> `specs/Manager-Agent-Invocations.md` §Heartbeat decision. Static instruction body
 > first (cache-stable); injected context last.
 
 ---

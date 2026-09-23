@@ -30,6 +30,15 @@ COLD_STEP = "Verify Cargo registry FOD cold-start protocol"
 ARTIFACT_STEP = "Verify Cargo registry failure artifact contract"
 POLICY_STEP = "Verify Cargo registry policy"
 JUST_TARGET = "test-cargo-registry-fod-contract"
+TARGET_DRV = "/nix/store/exact-cargo-fod.drv"
+# Mirrors the real target's inputDrvs shape (mirrors-list out, bash out,
+# curl dev, stdenv out), already in the sorted order the policy emits.
+PREWARM_INPUTS = [
+    "/nix/store/00000000000000000000000000000000-bash-5.3.drv^out",
+    "/nix/store/11111111111111111111111111111111-curl-8.18.0.drv^dev",
+    "/nix/store/22222222222222222222222222222222-mirrors-list.drv^out",
+    "/nix/store/33333333333333333333333333333333-stdenv-linux.drv^out",
+]
 FAKE_NIX = '''#!/usr/bin/env python3
 import json
 import os
@@ -43,11 +52,31 @@ scenario = __SCENARIO__
 archive = bytes.fromhex(__ARCHIVE_HEX__)
 static_url = __STATIC_URL__
 api_url = __API_URL__
+target = __TARGET__
 args = sys.argv[1:]
 rebuild = "--rebuild" in args
+targeted = target in args
 record = {"args": args, "had_output": output.is_file(), "env": sorted(os.environ)}
 with ledger.open("a", encoding="utf-8") as stream:
     stream.write(json.dumps(record) + "\\n")
+
+if not targeted:
+    # A stage that does not name the crate derivation is pre-realizing its
+    # transport inputs. Real Nix would build only what was asked for, so the
+    # fixture must NOT create the crate archive here: that is precisely how a
+    # prewarm which names the target gets caught below.
+    if rebuild:
+        print("cannot --rebuild a derivation that was not requested", file=sys.stderr)
+        sys.exit(1)
+    if scenario == "prewarm-error":
+        print("transport prewarm failed", file=sys.stderr)
+        sys.exit(1)
+    if scenario == "prewarm-api":
+        print(api_url, file=sys.stderr)
+    for item in args:
+        if item.startswith("/nix/store/") and "^" in item:
+            print(item.replace(".drv^", "-"))
+    sys.exit(0)
 
 if rebuild and not output.is_file():
     print("some outputs are not valid, so checking is not possible", file=sys.stderr)
@@ -195,18 +224,25 @@ def validate_protected_wiring(
     import_line = "from cargo_registry_fod_contract import verify_fod_regressions"
     call_line = "    verify_fod_regressions()\n"
     source_line = "    sources = repository_sources()"
-    fod_line = "        build_exact_fod(crate_drv)"
+    # The prewarm list must be the REAL derivation's own inputDrvs, read back
+    # out of the same inspected derivation the gate builds -- never a literal,
+    # an empty list, or anything the caller invented.
+    inputs_line = "        ) = inspect_helper(expression)"
+    fod_line = "        build_exact_fod(crate_drv, crate_inputs)"
     offline_line = "        build_offline_package(package_drv, package_output, cargo_deps)"
     require(
         mandatory_main.count(import_line) == 1
         and mandatory_main.count(call_line) == 1
         and mandatory_main.count(source_line) == 1
+        and mandatory_main.count(inputs_line) == 1
         and mandatory_main.count(fod_line) == 1
         and mandatory_main.count(offline_line) == 1
         and mandatory_main.index(import_line) < mandatory_main.index(call_line)
         < mandatory_main.index(source_line)
+        and mandatory_main.index(inputs_line) < mandatory_main.index(fod_line)
         and mandatory_main.index(fod_line) < mandatory_main.index(offline_line),
-        "mandatory real Cargo policy disconnected the cold/warm or offline oracle",
+        "mandatory real Cargo policy disconnected the cold/warm, prewarm, or "
+        "offline oracle",
     )
 
 
@@ -221,6 +257,7 @@ def fake_nix_source(output: Path, ledger: Path, scenario: str) -> str:
         "__ARCHIVE_HEX__": repr(FIXTURE_ARCHIVE.hex()),
         "__STATIC_URL__": repr(policy.STATIC_URL),
         "__API_URL__": repr(policy.API_URL),
+        "__TARGET__": repr(f"{TARGET_DRV}^out"),
     }
     source = FAKE_NIX
     for marker, replacement in substitutions.items():
@@ -230,14 +267,17 @@ def fake_nix_source(output: Path, ledger: Path, scenario: str) -> str:
 
 
 def exercise(
-    build_fod: Callable[[str], None],
+    build_fod: Callable[[str, list[str]], None],
     scenario: str,
     *,
     warm: bool = False,
     expected_failure: str | None = None,
-    expected_calls: int = 2,
+    expected_calls: int = 3,
+    inputs: list[str] | None = None,
 ) -> None:
     """Run the unmodified policy through a disposable, stateful fake Nix."""
+
+    inputs = PREWARM_INPUTS if inputs is None else inputs
 
     with tempfile.TemporaryDirectory(prefix="cargo-fod-cold-warm-") as temp:
         directory = Path(temp)
@@ -264,7 +304,7 @@ def exercise(
         ):
             error = None
             try:
-                build_fod("/nix/store/exact-cargo-fod.drv")
+                build_fod(TARGET_DRV, inputs)
             except policy.ContractError as caught:
                 error = caught
 
@@ -286,7 +326,18 @@ def exercise(
             len(calls) == expected_calls,
             f"{scenario} used {len(calls)} Nix stages rather than {expected_calls}",
         )
-        exact_drv = "/nix/store/exact-cargo-fod.drv^out"
+        exact_drv = f"{TARGET_DRV}^out"
+        # Stage 1 pre-realizes ONLY the transport inputs, WITH substitution.
+        # Stages 2 and 3 are byte-identical to the two this contract has
+        # always pinned: the non-substituted cold realization and the forced
+        # static-CDN rebuild comparison.
+        prewarm = [
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            "--print-build-logs",
+            *inputs,
+        ]
         common = [
             "build",
             "--option",
@@ -297,21 +348,45 @@ def exercise(
             "--print-build-logs",
             exact_drv,
         ]
-        expected_argv = [common, common[:1] + ["--rebuild"] + common[1:]][
+        expected_argv = [prewarm, common, common[:1] + ["--rebuild"] + common[1:]][
             :expected_calls
         ]
         require(
             [call["args"] for call in calls] == expected_argv,
-            f"{scenario} lost cold-first ordering, exact drv, or substitute confinement",
+            f"{scenario} lost prewarm-first or cold-first ordering, the exact drv, "
+            "or substitute confinement",
         )
         if calls:
+            # The whole point of the prewarm is that substitution stays ON for
+            # it: `--option substitute false` is global, so carrying it here
+            # would once again force a source build of the entire input
+            # closure on a cold runner.
+            require(
+                "--option" not in calls[0]["args"]
+                and "substitute" not in calls[0]["args"]
+                and "--rebuild" not in calls[0]["args"],
+                f"{scenario} disabled substitution or forced a rebuild during the "
+                "transport prewarm",
+            )
+            require(
+                all(TARGET_DRV not in argument for argument in calls[0]["args"]),
+                f"{scenario} pre-realized the target derivation instead of its inputs",
+            )
             require(
                 calls[0]["had_output"] == warm,
-                f"{scenario} did not exercise the intended cold/warm first stage",
+                f"{scenario} did not exercise the intended cold/warm prewarm stage",
             )
-        if len(calls) == 2:
+        if len(calls) >= 2:
+            # Proves the prewarm did not realize the target: the cold
+            # realization must still find no output waiting for it.
             require(
-                calls[1]["had_output"],
+                calls[1]["had_output"] == warm,
+                f"{scenario} did not exercise the intended cold/warm first "
+                "realization stage",
+            )
+        if len(calls) == 3:
+            require(
+                calls[2]["had_output"],
                 f"{scenario} rebuilt without an already valid first output",
             )
         allowed_environment = {
@@ -478,6 +553,30 @@ def verify_protected_wiring_mutations(
                 "real offline gate removed",
             ),
         ),
+        (
+            "prewarm inputs disconnected",
+            workflow,
+            justfile,
+            wrapper,
+            replace_once(
+                mandatory_main,
+                "        build_exact_fod(crate_drv, crate_inputs)",
+                "        build_exact_fod(crate_drv, [])",
+                "prewarm inputs disconnected",
+            ),
+        ),
+        (
+            "prewarm inputs not derived from the real derivation",
+            workflow,
+            justfile,
+            wrapper,
+            replace_once(
+                mandatory_main,
+                "        ) = inspect_helper(expression)",
+                '        ) = (*inspect_helper(expression)[:4], ["/nix/store/x.drv^out"])',
+                "prewarm inputs not derived",
+            ),
+        ),
     ]
     for name, mutated_workflow, mutated_just, mutated_wrapper, mutated_main in mutations:
         try:
@@ -503,20 +602,22 @@ def verify_fod_regressions() -> None:
     )
 
     cases = (
-        ("cold", False, None, 2),
-        ("warm", True, None, 2),
-        ("realize-error", False, "realization failed", 1),
-        ("rebuild-error", False, "rebuild failed", 2),
-        ("realize-extra-output", False, "unexpected outputs", 1),
-        ("rebuild-extra-output", False, "unexpected output", 2),
-        ("rebuild-other-output", False, "unexpected output", 2),
-        ("realize-api", False, "contacted the crates.io API", 1),
-        ("rebuild-api", False, "contacted the crates.io API", 2),
-        ("rebuild-no-static", False, "did not fetch the static URL", 2),
-        ("realize-bad-hash", False, "checksum changed", 1),
-        ("rebuild-bad-hash", False, "checksum changed", 2),
-        ("realize-not-file", False, "not a regular file", 1),
-        ("rebuild-not-file", False, "not a regular file", 2),
+        ("cold", False, None, 3),
+        ("warm", True, None, 3),
+        ("prewarm-error", False, "transport prewarm failed", 1),
+        ("prewarm-api", False, "prewarm contacted the crates.io API", 1),
+        ("realize-error", False, "realization failed", 2),
+        ("rebuild-error", False, "rebuild failed", 3),
+        ("realize-extra-output", False, "unexpected outputs", 2),
+        ("rebuild-extra-output", False, "unexpected output", 3),
+        ("rebuild-other-output", False, "unexpected output", 3),
+        ("realize-api", False, "contacted the crates.io API", 2),
+        ("rebuild-api", False, "contacted the crates.io API", 3),
+        ("rebuild-no-static", False, "did not fetch the static URL", 3),
+        ("realize-bad-hash", False, "checksum changed", 2),
+        ("rebuild-bad-hash", False, "checksum changed", 3),
+        ("realize-not-file", False, "not a regular file", 2),
+        ("rebuild-not-file", False, "not a regular file", 3),
     )
     for scenario, warm, failure, call_count in cases:
         exercise(
@@ -527,12 +628,75 @@ def verify_fod_regressions() -> None:
             expected_calls=call_count,
         )
 
+    # Caller-supplied prewarm lists that would defeat the design must be
+    # refused before Nix is invoked at all, so neither can ever turn the cold
+    # realization into a warm one or silently pre-realize nothing.
+    guard_cases = (
+        (
+            PREWARM_INPUTS + [f"{TARGET_DRV}^out"],
+            "must not name the target derivation",
+        ),
+        ([], "no input derivations to realize"),
+    )
+    for guard_inputs, guard_failure in guard_cases:
+        exercise(
+            policy.build_exact_fod,
+            "cold",
+            inputs=guard_inputs,
+            expected_failure=guard_failure,
+            expected_calls=0,
+        )
+
     source = inspect.getsource(policy.build_exact_fod)
     rebuilt_call = '''    rebuilt = run(
         build_command[:2] + ["--rebuild"] + build_command[2:],
         env=credential_free_environment(),
     )'''
     mutations = (
+        # The two mutants the transport prewarm exists to make impossible.
+        (
+            "prewarm the target itself",
+            "        *input_selections,\n    ]",
+            '        *input_selections,\n        f"{crate_drv}^out",\n    ]',
+            "cold",
+            False,
+        ),
+        (
+            "leave substitution disabled during the prewarm",
+            '        "nix",\n        "build",\n        "--no-link",',
+            '        "nix",\n        "build",\n        "--option",\n'
+            '        "substitute",\n        "false",\n        "--no-link",',
+            "cold",
+            False,
+        ),
+        (
+            "skip the transport prewarm",
+            "    prewarmed = run(prewarm_command, env=credential_free_environment())",
+            '    prewarmed = subprocess.CompletedProcess(prewarm_command, 0, "", "")',
+            "cold",
+            False,
+        ),
+        (
+            "mask prewarm exit",
+            "        prewarmed.returncode == 0,",
+            "        prewarmed.returncode == 0 or True,",
+            "prewarm-error",
+            False,
+        ),
+        (
+            "leak prewarm credentials",
+            "    prewarmed = run(prewarm_command, env=credential_free_environment())",
+            "    prewarmed = run(prewarm_command, env=os.environ.copy())",
+            "cold",
+            False,
+        ),
+        (
+            "waive the prewarm API ban",
+            "        API_URL not in prewarmed.stderr,",
+            "        True,",
+            "prewarm-api",
+            False,
+        ),
         ("remove forced rebuild", rebuilt_call, "    rebuilt = realized", "warm", True),
         (
             "rebuild before first realization",
@@ -620,7 +784,8 @@ def verify_fod_regressions() -> None:
         raise policy.ContractError(f"FOD oracle accepted hostile mutation: {name}")
 
     print(
-        f"validated {len(cases)} cold/warm and failure scenarios; "
+        f"validated {len(cases)} prewarm/cold/warm and failure scenarios plus "
+        f"{len(guard_cases)} prewarm-input guard cases; "
         f"rejected {len(mutations)} FOD and {wiring_mutants} protected-CI mutations"
     )
 

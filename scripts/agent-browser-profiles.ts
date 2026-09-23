@@ -10,7 +10,7 @@
  * Implements the Agent Browser Profiles specification for discovering and managing
  * shared browser profiles used by automated agents.
  *
- * Specification: specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
+ * Specification: specs/Agent-Browsers/Agent-Browser-Profiles.md
  *
  * Key features:
  * - OS-specific base directory detection (macOS, Linux, Windows)
@@ -19,7 +19,7 @@
  * - Login expectation discovery
  *
  * References:
- * - Agent Browser Profiles spec: specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
+ * - Agent Browser Profiles spec: specs/Agent-Browsers/Agent-Browser-Profiles.md
  */
 
 import * as os from 'os';

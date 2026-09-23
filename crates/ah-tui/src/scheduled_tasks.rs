@@ -11,7 +11,7 @@
 //! [`ScheduledTasksApi`] trait so production wiring and tests share
 //! the same handler.
 //!
-//! See `specs/Public/TUI-PRD.md` §"Scheduled Tasks" for the spec.
+//! See `specs/TUI-PRD.md` §"Scheduled Tasks" for the spec.
 
 use async_trait::async_trait;
 use ratatui::{

@@ -257,7 +257,7 @@ How it works:
    bounded 320 GiB sparse runtime disk by default, backed by a reusable
    160 GiB image layer), holds one capacity lease per writable host
    filesystem, and applies the M37 per-host-class tightenings;
-   see `specs/Public/AH-Test-Resource-Profile.md` for the per-host
+   see `specs/AH-Test-Resource-Profile.md` for the per-host
    knobs.
 4. The full-suite `just test-in-vm` recipe fails closed unless a real
    backend is selected. On Linux, `AH_TEST_IN_VM_BACKEND=libvirt` uses

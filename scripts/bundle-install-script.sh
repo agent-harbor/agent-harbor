@@ -90,9 +90,9 @@ sed '/^#!/d; /SPDX-License-Identifier/d' "$ROOT_DIR/install/lib/common.sh" >>"$O
 
 # Inject store paths into the embedded script
 # These are populated by the caller (e.g., just generate-install-script)
-if [[ -n "${STORE_PATH_x86_64_linux:-}" ]] || [[ -n "${STORE_PATH_aarch64_darwin:-}" ]]; then
+if [[ -n "${STORE_PATH_x86_64_linux:-}" ]] || [[ -n "${STORE_PATH_aarch64_linux:-}" ]] || [[ -n "${STORE_PATH_aarch64_darwin:-}" ]]; then
   # Replace the empty defaults with actual store paths using sed
-  for var in STORE_PATH_x86_64_linux STORE_PATH_aarch64_darwin; do
+  for var in STORE_PATH_x86_64_linux STORE_PATH_aarch64_linux STORE_PATH_aarch64_darwin; do
     val="${!var:-}"
     if [[ -n "$val" ]]; then
       sed -i "s|${var}=\"\${${var}:-}\"|${var}=\"\${${var}:-${val}}\"|" "$OUTPUT_DIR/install.sh"
@@ -101,7 +101,7 @@ if [[ -n "${STORE_PATH_x86_64_linux:-}" ]] || [[ -n "${STORE_PATH_aarch64_darwin
 fi
 
 # Inject agent bundle store paths
-for var in STORE_PATH_AGENTS_x86_64_linux STORE_PATH_AGENTS_aarch64_darwin; do
+for var in STORE_PATH_AGENTS_x86_64_linux STORE_PATH_AGENTS_aarch64_linux STORE_PATH_AGENTS_aarch64_darwin; do
   val="${!var:-}"
   if [[ -n "$val" ]]; then
     sed -i "s|${var}=\"\${${var}:-}\"|${var}=\"\${${var}:-${val}}\"|" "$OUTPUT_DIR/install.sh"

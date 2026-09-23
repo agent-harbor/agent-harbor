@@ -3,7 +3,7 @@
 //
 //! Shell-aware command completion helpers for the TUI command palette.
 //! The helpers here implement the "Approach 2" strategy from
-//! `specs/Research/TUI/command-paletter-suggestions-enhancement.md`:
+//! `docs/research/TUI/command-paletter-suggestions-enhancement.md`:
 //! detect the user's active shell and ask that shell for completion
 //! candidates in a controlled, time-limited manner.
 

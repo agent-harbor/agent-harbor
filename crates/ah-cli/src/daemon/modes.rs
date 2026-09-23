@@ -1,0 +1,409 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah server autostart` and `ah server remote-tasks` — the two user-facing
+//! switches over software the installer already put on the machine.
+//!
+//! Neither command installs anything. The service artifacts are laid down once
+//! by the installer or the OS package, with the privileges that step already has
+//! (`specs/Public/Packaging.md` §_Installed Services vs. Activated Modes_).
+//! These commands activate *modes*: `autostart` writes a per-user login
+//! registration, `remote-tasks` writes a config key and reconciles a data row.
+//! Neither prompts for a password, in either direction, on any platform.
+//!
+//! The normative contract is `specs/Public/CLI.md`
+//! §`ah server autostart / ah server remote-tasks`; the model is
+//! `specs/Public/Auto-Daemonization.md` §_Resident modes_.
+
+use std::path::PathBuf;
+
+use ah_core::resident::{
+    AutostartEngine, AutostartError, AutostartSpec, AutostartStatus, DAEMON_APP, ModeStatus,
+    ModeUnavailable, ResidentMode, daemon_identity_environment,
+};
+use anyhow::{Context, Result};
+use clap::{Args, ValueEnum};
+use serde::Serialize;
+
+use crate::config::ConfigResult;
+use crate::fleet;
+
+/// The three verbs both mode commands share.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum ModeVerb {
+    /// Turn the mode on.
+    Enable,
+    /// Turn the mode off. A supported configuration, never an error state.
+    Disable,
+    /// Report what the platform supervisor and the daemon actually say.
+    Status,
+}
+
+/// `ah server autostart <enable|disable|status> [--json]`.
+#[derive(Args, Debug, Clone)]
+pub struct AutostartArgs {
+    #[arg(value_enum)]
+    pub action: ModeVerb,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `ah server remote-tasks <enable|disable|status> [--json]`.
+#[derive(Args, Debug, Clone)]
+pub struct RemoteTasksArgs {
+    #[arg(value_enum)]
+    pub action: ModeVerb,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+// =============================================================================
+// Rendered answers
+// =============================================================================
+
+/// What `ah server autostart` prints.
+#[derive(Debug, Clone, Serialize)]
+pub struct AutostartReport {
+    pub mode: &'static str,
+    /// `None` for `status`; the mutation that happened otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<&'static str>,
+    #[serde(flatten)]
+    pub status: AutostartStatus,
+    /// The same state in the shared shape the onboarding front-ends consume.
+    pub mode_status: ModeStatus,
+}
+
+/// What `ah server remote-tasks` prints.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteTasksReport {
+    pub mode: &'static str,
+    /// `enabled` | `disabled` | `not-signed-in` | `policy-denied`.
+    pub state: &'static str,
+    /// The user's recorded intent (`daemon.accept-remote-tasks`), which is a
+    /// different question from whether an enrollment is live.
+    pub configured: bool,
+    /// Where the intent was written, when this invocation wrote it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<PathBuf>,
+    /// The servers this machine holds an automatic enrollment with.
+    pub enrollments: Vec<RemoteTasksEnrollment>,
+    /// The daemon's reconciliation summary, when one was produced now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconciled: Option<serde_json::Value>,
+    pub notes: Vec<String>,
+    pub mode_status: ModeStatus,
+}
+
+/// One automatic enrollment, as `remote-tasks status` reports it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteTasksEnrollment {
+    pub name: String,
+    pub server: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+const STATE_ENABLED: &str = "enabled";
+const STATE_DISABLED: &str = "disabled";
+const STATE_NOT_SIGNED_IN: &str = "not-signed-in";
+const STATE_POLICY_DENIED: &str = "policy-denied";
+
+// =============================================================================
+// ah server autostart
+// =============================================================================
+
+impl AutostartArgs {
+    pub async fn run(self, global_json: bool) -> Result<()> {
+        let json = self.json || global_json;
+        let report = run_autostart(self.action)?;
+        emit(&report, json, || {
+            let mut out = report.status.summary();
+            if let Some(action) = report.action {
+                out = format!("{out}\n{action}");
+            }
+            for note in &report.status.notes {
+                out.push_str(&format!("\n{note}"));
+            }
+            out
+        })
+    }
+}
+
+/// The registration `ah server autostart` writes.
+///
+/// The argv is the **production** daemon spawn recipe, taken from the same
+/// builder `ensure_daemon_running` uses, so a daemon started at login is
+/// byte-identical to one any `ah` command spawns on demand. A second spawn
+/// recipe would be a second daemon identity, and the two would churn each other
+/// on every alternation.
+pub fn daemon_autostart_spec() -> Result<AutostartSpec> {
+    let options = crate::rest_cli::strict_local_daemon_ensure_options()
+        .context("resolve the daemon spawn recipe for the login registration")?;
+    let mut argv = options.spawn_args.into_iter();
+    let program = argv
+        .next()
+        .context("the daemon spawn recipe names an executable")
+        .map(PathBuf::from)?;
+    let args: Vec<String> = argv
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|bad| anyhow::anyhow!("daemon spawn argument is not valid UTF-8: {bad:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(AutostartSpec::new(DAEMON_APP, program)
+        .with_args(args)
+        .with_environment(daemon_identity_environment()))
+}
+
+pub(crate) fn run_autostart(verb: ModeVerb) -> Result<AutostartReport> {
+    let engine = AutostartEngine::for_current_host(DAEMON_APP)
+        .context("resolve the per-user login registration paths")?;
+    let spec = daemon_autostart_spec()?;
+
+    let (action, status) = match verb {
+        ModeVerb::Status => (None, engine.status(&spec)),
+        ModeVerb::Enable => {
+            let outcome = engine.enable(&spec).map_err(naming_error)?;
+            (Some(outcome.action.as_str()), outcome.status)
+        }
+        ModeVerb::Disable => {
+            let outcome = engine.disable(&spec).map_err(naming_error)?;
+            (Some(outcome.action.as_str()), outcome.status)
+        }
+    };
+
+    Ok(AutostartReport {
+        mode: ResidentMode::Autostart.as_str(),
+        action,
+        mode_status: ModeStatus::from(&status),
+        status,
+    })
+}
+
+/// Turn an [`AutostartError`] into the user's error without ever suggesting an
+/// elevated alternative.
+///
+/// `UnsupportedPlatform` and `Unmanaged` already carry the whole explanation;
+/// the point of this function is that there is exactly one conversion and it has
+/// no "…try with sudo" branch to grow one.
+fn naming_error(err: AutostartError) -> anyhow::Error {
+    match err {
+        AutostartError::Other(inner) => inner,
+        named => anyhow::anyhow!("{named}"),
+    }
+}
+
+// =============================================================================
+// ah server remote-tasks
+// =============================================================================
+
+impl RemoteTasksArgs {
+    pub async fn run(self, config: &ConfigResult, global_json: bool) -> Result<()> {
+        let json = self.json || global_json;
+        let report = run_remote_tasks(self.action, config).await?;
+        emit(&report, json, || {
+            let mut out = format!("accept remote tasks: {}", report.state);
+            // The recorded intent is shown alongside the live state because the
+            // two answer different questions: a signed-out machine reports
+            // `not-signed-in` while still remembering that the user wants it to
+            // accept work once they sign back in.
+            out.push_str(&format!(
+                "\n{} = {}",
+                ResidentMode::AcceptRemoteTasks.config_key(),
+                report.configured
+            ));
+            if let Some(path) = &report.config_file {
+                out.push_str(&format!(" ({})", path.display()));
+            }
+            for enrollment in &report.enrollments {
+                out.push_str(&format!(
+                    "\n  {} -> {} [{}]",
+                    enrollment.name, enrollment.server, enrollment.state
+                ));
+                if let Some(error) = &enrollment.last_error {
+                    out.push_str(&format!("\n    last error: {error}"));
+                }
+            }
+            for note in &report.notes {
+                out.push_str(&format!("\n{note}"));
+            }
+            out
+        })
+    }
+}
+
+pub(crate) async fn run_remote_tasks(
+    verb: ModeVerb,
+    config: &ConfigResult,
+) -> Result<RemoteTasksReport> {
+    let key = ResidentMode::AcceptRemoteTasks.config_key();
+    let mut notes = Vec::new();
+    let mut config_file = None;
+    let mut reconciled = None;
+
+    let configured = match verb {
+        ModeVerb::Status => fleet::accept_remote_tasks_from_config(config),
+        ModeVerb::Enable | ModeVerb::Disable => {
+            let desired = verb == ModeVerb::Enable;
+            // An enforced key is an administrator's decision about this host;
+            // silently writing a user-scope value that the merge would discard
+            // would report success for a change that never took effect.
+            if config.provenance.enforced.contains(key) {
+                anyhow::bail!("cannot change '{key}': it is enforced by system configuration");
+            }
+            let target = config.paths.user.clone();
+            crate::config_commands::write_config_key(&target, key, toml::Value::Boolean(desired))
+                .with_context(|| format!("record {key} = {desired} in {}", target.display()))?;
+            config_file = Some(target);
+
+            // Poke the running daemon so the change takes effect now rather
+            // than at the next daemon start. Enabling is a moment the user has
+            // asked to be reachable, so a missing daemon is started; disabling
+            // must never bring one up.
+            let spawn = if desired {
+                fleet::DaemonSpawn::IfAbsent
+            } else {
+                fleet::DaemonSpawn::Never
+            };
+            match fleet::poke_daemon_reconcile(spawn).await {
+                Ok(Some(summary)) => {
+                    reconciled = serde_json::from_str::<serde_json::Value>(&summary).ok();
+                }
+                Ok(None) => {
+                    // No daemon is running. The registry still holds whatever
+                    // the last pass left, so reconcile in process: turning the
+                    // mode off must remove this machine's automatic rows even
+                    // when nothing is up to be told about it.
+                    let ctx = reconciliation_context(config, desired)?;
+                    let (summary, _) = fleet::reconcile_once(&ctx)
+                        .await
+                        .context("reconcile the fleet for the new remote-tasks setting")?;
+                    reconciled = serde_json::from_str::<serde_json::Value>(&summary.to_json()).ok();
+                    notes.push(
+                        "no daemon was running, so the change was applied in place; the next \
+                         daemon start will honour it too"
+                            .to_owned(),
+                    );
+                }
+                Err(err) => notes.push(format!(
+                    "the setting was saved, but the running daemon could not be asked to \
+                     apply it now ({err:#}); the next daemon start will"
+                )),
+            }
+            desired
+        }
+    };
+
+    let ctx = reconciliation_context(config, configured)?;
+    let signed_in = platform_session_exists(&ctx);
+    let registry =
+        ah_enroll_config::EnrollmentRegistry::load_or_default(&ctx.paths.registry_path())
+            .unwrap_or_default();
+    let enrollments: Vec<RemoteTasksEnrollment> = registry
+        .enrollments
+        .iter()
+        .filter(|entry| entry.source == ah_enroll_config::EnrollmentSource::Auto)
+        .map(|entry| RemoteTasksEnrollment {
+            name: entry.name.clone(),
+            server: entry.remote_server.clone(),
+            state: format!("{:?}", entry.state).to_lowercase(),
+            last_error: entry.last_error.clone(),
+        })
+        .collect();
+
+    let policy_denied = enrollments.iter().find_map(|entry| {
+        entry
+            .last_error
+            .as_ref()
+            .filter(|error| error.contains(crate::server::enrollment_pool::POLICY_DENIED_MARKER))
+    });
+
+    let (state, mode_status) = if let Some(detail) = policy_denied {
+        (
+            STATE_POLICY_DENIED,
+            ModeStatus::unavailable(ModeUnavailable::PolicyDenied {
+                detail: (*detail).clone(),
+            }),
+        )
+    } else if !signed_in {
+        // Not signed in is an availability answer, not a failure: the control
+        // stays visible and says why it cannot be used.
+        (
+            STATE_NOT_SIGNED_IN,
+            ModeStatus::unavailable(ModeUnavailable::NotSignedIn),
+        )
+    } else if configured {
+        (STATE_ENABLED, ModeStatus::enabled(true))
+    } else {
+        (STATE_DISABLED, ModeStatus::enabled(false))
+    };
+
+    if !configured {
+        notes.push(
+            "This computer contributes no capacity. You stay signed in, credentials keep \
+             syncing, the fleet stays visible, and you can still reach sessions running on \
+             your other machines."
+                .to_owned(),
+        );
+    }
+
+    Ok(RemoteTasksReport {
+        mode: ResidentMode::AcceptRemoteTasks.as_str(),
+        state,
+        configured,
+        config_file,
+        enrollments,
+        reconciled,
+        notes,
+        mode_status,
+    })
+}
+
+/// A [`fleet::FleetContext`] whose `accept_remote_tasks` is the value this
+/// invocation just decided, rather than the one the on-disk config had when the
+/// process started.
+pub(crate) fn reconciliation_context(
+    config: &ConfigResult,
+    accept_remote_tasks: bool,
+) -> Result<fleet::FleetContext> {
+    let mut ctx = fleet::FleetContext::for_host(config)
+        .context("resolve this host's fleet-reconciliation inputs")?;
+    ctx.accept_remote_tasks = accept_remote_tasks;
+    Ok(ctx)
+}
+
+/// Whether a platform session exists at all.
+///
+/// "Signed in" is the availability precondition for this mode; the session's
+/// freshness is the daemon's problem, and reporting `not-signed-in` for a merely
+/// expired token would tell the user to do the wrong thing.
+pub(crate) fn platform_session_exists(ctx: &fleet::FleetContext) -> bool {
+    crate::login::session::SessionStore::load(&ctx.session_path)
+        .map(|store| !store.is_empty())
+        .unwrap_or(false)
+}
+
+// =============================================================================
+// Output
+// =============================================================================
+
+fn emit<T: Serialize>(value: &T, json: bool, text: impl FnOnce() -> String) -> Result<()> {
+    let rendered = if json {
+        serde_json::to_string_pretty(value).context("render the mode report as JSON")?
+    } else {
+        text()
+    };
+    // Direct stdout write; these are user-facing CLI commands.
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!("{rendered}");
+    }
+    Ok(())
+}

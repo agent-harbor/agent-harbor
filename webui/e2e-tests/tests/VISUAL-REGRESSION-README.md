@@ -300,7 +300,7 @@ Add visual regression tests to pre-commit:
 ## References
 
 - **Playwright Visual Comparisons:** <https://playwright.dev/docs/test-snapshots>
-- **M14 Plan:** `specs/Public/WebUI-E2E-Testing.status.org` (lines 1760-1826)
+- **M14 Plan:** `specs/WebUI-E2E-Testing.status.org` (lines 1760-1826)
 - **Playwright Config:** `playwright.config.ts` (visual-regression-tests project)
 - **Test Implementation:** `tests/visual-regression.spec.ts`
 

@@ -35,6 +35,7 @@ The invocation context will state whether this is a changed-code review with a d
    - Run `git add` on each edited or newly-created path that you intend to list in `fixes_applied`, then run `git commit -m "review(<reviewer>): <one-line summary>"`. Substitute `<reviewer>` with the name of this review role (e.g. `security-injection`, `idioms`).
    - If you made zero changes (a clean-pass verdict with an empty `fixes_applied`), you do not need to create a commit.
    - The supervisor merges per-reviewer commits from each reviewer's branch into a single coordinator branch; a `fixes_applied` entry that is not present as a real commit on your branch will be rejected and you will be nudged to commit before re-writing the report.
+   - If the review target uses git submodules and your fix needs a change inside one, do not leave the superproject pointing at a submodule commit that exists only in your workspace. Either push the submodule commit to a submodule remote and then commit the updated pointer, or keep your change inside the superproject and report the submodule problem as an issue instead. The supervisor refuses to merge or push a submodule pointer whose target commit is not reachable from a submodule remote, so an unpublished submodule commit means your work is rejected rather than landed.
 5. **REPORT**:
    - You MUST write your final report to the file specified in the prompt variable `${output_file}`.
    - Before writing the report, create the parent directory for `${output_file}` if it does not already exist.

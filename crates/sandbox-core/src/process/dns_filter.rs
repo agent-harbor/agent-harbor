@@ -25,7 +25,7 @@
 //! fresh timeout), **CDN IP rotation is tracked automatically** — the exact
 //! brittleness the static-IP EX8 mechanism had.
 //!
-//! Honest residual (documented in `specs/Public/Extras.md`): DNS-based filtering
+//! Honest residual (documented in `specs/Extras.md`): DNS-based filtering
 //! authorizes *IPs* keyed on the *name the guest asked for*; it does not verify
 //! the TLS SNI actually sent, so a shared-CDN edge IP or a domain-fronting guest
 //! could still reach an unintended origin behind an allowed IP. The transparent

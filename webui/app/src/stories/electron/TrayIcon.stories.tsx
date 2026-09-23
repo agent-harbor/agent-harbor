@@ -161,7 +161,7 @@ const meta: Meta = {
     docs: {
       description: {
         component:
-          'Animated system-tray indicator. Conveys the number of running agents (badge) and how the current LLM token-consumption rate compares to a user-configured target (color + breathing animation). On-target is intentionally calm — pulses only appear when off-target, with the most pronounced pulse reserved for `stalled` and `idleFresh`. See `specs/Public/Agent-Harbor-GUI.md` for the full design spec.',
+          'Animated system-tray indicator. Conveys the number of running agents (badge) and how the current LLM token-consumption rate compares to a user-configured target (color + breathing animation). On-target is intentionally calm — pulses only appear when off-target, with the most pronounced pulse reserved for `stalled` and `idleFresh`. See `specs/Agent-Harbor-GUI.md` for the full design spec.',
       },
     },
   },

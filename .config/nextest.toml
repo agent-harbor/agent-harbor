@@ -292,7 +292,7 @@ filter = '''
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-migrate) & binary(migration_pg)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
-  | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
+  | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
 
@@ -376,6 +376,17 @@ slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 # `cargo nextest list -p ah-vm-recipe --lib -E '<this filter>'`.
 filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_source_plan|checkout_materialization)/)'
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
+# platform server, an auth proxy and a per-user daemon, then drive the wizard
+# through the device grant on a pty and wait for the machine to appear in the
+# fleet. That is minutes of real work on a loaded machine, and the 30s default
+# terminates it mid-enrollment — reporting a timeout for a run that was making
+# progress. The two local-only tests in the same binary finish in seconds and
+# lose nothing by sharing the longer wall.
+filter = 'binary(onboard_wizard_e2e)'
+slow-timeout = { period = "120s", terminate-after = 3, grace-period = "15s" }
 
 [[profile.default.overrides]]
 # The production-derived Layer-4 budget test evaluates the shipped Nix Layer-2
@@ -1161,7 +1172,7 @@ filter = '''
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-migrate) & binary(migration_pg)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
-  | (package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
+  | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
 
@@ -1370,7 +1381,7 @@ package(ah-mux) & (
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)
 | package(ide-e2e-vim) & binary(vim9_fallback)
-| package(ah-daemon) & binary(session_socket_tunnel_cross_machine)
+| package(ah-server) & binary(session_socket_tunnel_cross_machine)
 | package(ah-remote-session-daemon) & binary(m3_command_exec)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
@@ -1694,7 +1705,7 @@ package(ah-mux) & (
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)
 | package(ide-e2e-vim) & binary(vim9_fallback)
-| package(ah-daemon) & binary(session_socket_tunnel_cross_machine)
+| package(ah-server) & binary(session_socket_tunnel_cross_machine)
 | package(ah-remote-session-daemon) & binary(m3_command_exec)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
@@ -1708,7 +1719,7 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # not time out while waiting on Cargo's package/build locks.
 filter = '''
 package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
-| package(ah-daemon) & binary(no_mux_in_daemon)
+| package(ah-server) & binary(no_mux_in_daemon)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
@@ -1718,7 +1729,7 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # binaries that invoke nested Cargo.
 filter = '''
 package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
-| package(ah-daemon) & binary(no_mux_in_daemon)
+| package(ah-server) & binary(no_mux_in_daemon)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }

@@ -3,7 +3,7 @@
 
 //! Slack-Chat M3 verification tests.
 //!
-//! Five test entries from `specs/Public/Slack-Chat.milestones.org` M3:
+//! Five test entries from `milestones/Slack-Chat.milestones.org` M3:
 //!
 //! 1. `slack_room_flow_a_token_bind` — `/connect <token>` inside a
 //!    Slack channel creates a `chat_room_bindings` row; subsequent

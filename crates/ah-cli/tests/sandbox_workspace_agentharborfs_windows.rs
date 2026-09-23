@@ -11,7 +11,7 @@
 // Both go through the `skip` / `diag` helpers below, which write with
 // `writeln!(std::io::stdout(), …)`.  `clippy.toml` disallows
 // `std::io::_print` / `std::io::_eprint` repo-wide (see
-// `specs/Public/Logging-Guidelines.md`), so `println!` / `eprintln!` are
+// `specs/Logging-Guidelines.md`), so `println!` / `eprintln!` are
 // out — and routing every message through two helpers is better than a
 // file-scope `allow` regardless, because it keeps the format in one
 // place.  Same pattern as `crates/agentharborfs-daemon/tests/windows_fd_open.rs`.
@@ -270,7 +270,7 @@ fn resolve_test_bash() -> String {
 
 /// The network posture a sandbox launch under test runs with.
 ///
-/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §6 and §7.1 require
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §6 and §7.1 require
 /// a session to get **no network capability unless `--allow-network` is set**,
 /// and `SandboxConfig::effective_allow_network` defaults the flag to `false`.
 /// Since `10ab87cb4` ("actually enforce NetworkIsolated — it was never wired
@@ -361,7 +361,7 @@ fn assert_network_posture_matches_probe(bash_cmd: &str, network: SandboxNetwork)
         panic!(
             "this sandbox probe contacts {url}, but it launches with the production \
              default network posture, under which \
-             `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §6/§7.1 requires \
+             `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §6/§7.1 requires \
              the session to have no network. The child will fail at the fetch \
              (`Failed to connect to …: Could not connect to server`) before reaching \
              the filesystem property under test.\n\
@@ -500,7 +500,7 @@ fn drive_letter_of(path: &std::path::Path) -> Option<char> {
 /// A launch installs a per-process device map over the *workspace's* whole
 /// drive letter, pointing it at the AgentHarborFS branch
 /// (`crates/ah-cli/src/sandbox.rs`), and per
-/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 row 3
 /// non-workspace paths on that drive are exposed **read-only** — so a log
 /// directory on the workspace's drive cannot be written by any sandboxed
 /// process. `crates/agentharborfs-interpose-shim/src/windows/log.rs`
@@ -711,7 +711,7 @@ fn shim_log_root_never_lands_on_the_workspace_drive() {
 ///
 /// Goes to stdout via `writeln!` rather than `eprintln!` because
 /// `clippy.toml` disallows `std::io::_eprint` repo-wide (see
-/// `specs/Public/Logging-Guidelines.md`); this mirrors the `skip`
+/// `specs/Logging-Guidelines.md`); this mirrors the `skip`
 /// helper in `crates/agentharborfs-daemon/tests/windows_fd_open.rs`.
 fn skip(test_name: &str, reason: &str) {
     use std::io::Write as _;
@@ -984,7 +984,7 @@ fn windows_sandbox_agentharborfs_auto_does_not_leak_writes() {
 
 /// A Windows AgentHarborFS mount must be **case-preserving but case-insensitive**.
 ///
-/// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 requires the
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 requires the
 /// shim and the AgentHarborFS server to canonicalize path forms consistently, and
 /// lists "case-preserving but case-insensitive lookup" among the Windows path
 /// forms that must be handled — alongside 8.3 short names and alternate data
@@ -1395,7 +1395,7 @@ fn windows_sandbox_agentharborfs_interpose_mkdir_over_existing_outside_dir_repor
     // redirects `HOME`/`XDG_CACHE_HOME`/`USERPROFILE` into the workspace
     // precisely so the Nim cache is a WORKSPACE path; it never exercises
     // outside-workspace policy. Per
-    // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 a
+    // `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2 a
     // build cache that must stay outside the workspace belongs to the
     // *Overlay-backed cache* class (`--overlay`: "Read existing host data
     // at same path; writes copy-up into session upper; discarded at
@@ -2249,7 +2249,7 @@ fn match_balanced_brace(src: &str, open_idx: usize) -> Option<usize> {
 // ── M5: Hook-coverage parity + observability ─────────────────────────
 //
 // The two tests below cover the M5 deliverables in
-// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`:
+// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`:
 //
 //   1. `e2e_windows_sandbox_interpose_hook_coverage_complete`
 //      — runs a sandboxed bash that exercises a curated set of the
@@ -4095,7 +4095,7 @@ fn nested_multi_repo_workspace() -> (tempfile::TempDir, PathBuf) {
 ///
 ///  1. **A process launched inside the sandbox can resolve its own
 ///     current directory.**  Per
-///     `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+///     `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
 ///     § "Drive-Shaped Branch Layout", the launcher installs a
 ///     per-process DOS device map redirecting the workspace's drive
 ///     letter to the branch root and sets the child's CWD to the
@@ -4163,7 +4163,7 @@ fn assert_winfsp_sandbox_resolves_cwd_without_leaking(provider: &str) {
          WinFsp per-process device map was not installed, so the child was \
          launched at the raw `<mount>\\branches\\<id>\\...` backing path \
          instead of its original host path (see \
-         specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md \
+         specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md \
          § \"Drive-Shaped Branch Layout\"). This is the \
          `sandbox-agentharborfs-winfsp-*` bench-nim failure \
          (`fatal: unable to get current working directory`). \
@@ -4242,7 +4242,7 @@ fn windows_sandbox_agentharborfs_winfsp_alias_child_resolves_own_cwd_without_lea
 // is `D:\ah\dev\...` and the compiler is
 // `D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe`.
 //
-// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.1 requires
+// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.1 requires
 // the sandbox to "present the host filesystem at its usual drive letters
 // and paths", and §5.2 classifies non-workspace locations as
 // **"Read-only passthrough — Read-only host access after policy
@@ -4346,7 +4346,7 @@ fn assert_passthrough_reachable_and_read_only(provider: &str) {
         stdout.contains(PASSTHROUGH_SENTINEL),
         "the sandbox could not READ {} — a path outside the workspace but on the \
          drive the per-process device map redirects. \
-         specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md 5.2 classifies these \
+         specs/Sandboxing/Local-Sandboxing-on-Windows.md 5.2 classifies these \
          as read-only passthrough and 5.1 requires the host filesystem to stay \
          present at its usual drive letters and paths; resolving them to NotFound \
          instead makes the whole drive vanish except the workspace, which severs \
@@ -4461,7 +4461,7 @@ fn windows_sandbox_agentharborfs_interpose_passthrough_is_reachable_and_read_onl
 // "daemon unreachable / transport failure / unexpected response" onto
 // Win32 `ERROR_GEN_FAILURE` (31) — see
 // `crates/agentharborfs-interpose-shim/src/windows/error_map.rs` and
-// `specs/Public/AgentHarborFS/Windows-FS-Hooks.md:100` — which `FormatMessage`
+// `specs/AgentHarborFS/Windows-FS-Hooks.md:100` — which `FormatMessage`
 // renders as "A device attached to the system is not functioning."  The
 // test therefore asserts on both the per-operation exit statuses AND the
 // absence of that text, so a partially-swallowed transport failure cannot
@@ -4614,7 +4614,7 @@ fn windows_sandbox_agentharborfs_interpose_concurrent_processes_all_succeed() {
          \"{ERROR_GEN_FAILURE_TEXT}\".  That code is reserved by \
          `crates/agentharborfs-interpose-shim/src/windows/error_map.rs` for \
          'daemon unreachable / transport failure / unexpected response' \
-         (specs/Public/AgentHarborFS/Windows-FS-Hooks.md:100), so seeing it here \
+         (specs/AgentHarborFS/Windows-FS-Hooks.md:100), so seeing it here \
          means a shim instance lost its daemon connection under \
          concurrency.  Full capture: {} ({log_size} bytes).\n\
          stdout:\n{stdout}\nstderr:\n{stderr}",
@@ -5107,7 +5107,7 @@ fn e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely() 
 }
 
 /// **T8. Large file, no reflink** —
-/// `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:19:
+/// `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:19:
 ///
 /// > Interpose open on big file where no reflink exists →
 /// > `FORWARDING_UNAVAILABLE`; same app can still open via mount and
@@ -5387,7 +5387,7 @@ fn e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount(
 }
 
 /// **T4. Interpose zero-overhead** —
-/// `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15:
+/// `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15:
 ///
 /// > Under shim, open→write→read→mmap large file; assert **no adapter
 /// > read/write callbacks**; contents correct.
@@ -5419,7 +5419,7 @@ fn e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount(
 /// A Windows interpose session installs a per-process device map that
 /// redirects the workspace's **whole drive letter** at the AgentHarborFS
 /// branch root (§ 5.8, and the 2026-07-30 decision record in
-/// `specs/Public/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`),
+/// `milestones/Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org`),
 /// and a DOS device map redirects a drive letter, never a subtree (§ 5.10).
 /// So the adapter also serves the sandboxed process tree's own image loads
 /// and DLL page-ins from that drive — reads that have nothing to do with
@@ -5701,7 +5701,7 @@ fn e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks() {
         (0, 0),
         "T4 VIOLATED ({TEST}): the AgentHarborFS WinFsp adapter served \
          {read_watched} read and {write_watched} write callbacks for `{target_name}`, \
-         but `specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 requires \
+         but `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 requires \
          NONE — under the shim, `fd_open` returns a transferable upper handle \
          (`AgentHarborFS-Core.md`:51-53) and the KERNEL is supposed to serve all data \
          I/O on it.\n\

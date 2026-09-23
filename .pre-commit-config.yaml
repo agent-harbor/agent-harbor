@@ -7,7 +7,7 @@
 # It uses `language: system` hooks that rely on tools being in PATH,
 # allowing it to work on:
 #   - Linux/macOS: Tools provided by the Nix devshell
-#   - Windows: Tools installed via winget/chocolatey/scoop
+#   - Windows: Tools provided by the Reprobuild dev environment
 #
 # Installation:
 #   prek install --install-hooks
@@ -58,13 +58,10 @@ repos:
         # hook runs. Python takes argv straight from CreateProcess.
         entry: python3 scripts/hooks/check-added-large-files.py
         language: system
-        # Exclude vendored third-party files and source-controlled lockfiles that exceed the size limit.
-        # `.yarn/releases/` holds the Yarn binary `.yarnrc.yml`'s `yarnPath`
-        # points at. Committing it is how Yarn 4 pins itself -- the version
-        # every contributor and every CI runner uses is the one in the tree,
-        # not whatever `corepack` resolves that day -- so it is a lockfile
-        # that happens to be executable, and belongs beside `yarn.lock` here.
-        exclude: (^third_party/detours-rs/|^yarn\.lock$|^\.yarn/releases/)
+        # Retain vendor and exact root lockfile exclusions. The pinned Yarn
+        # executable is checked by path, size and digest in the shared hook;
+        # excluding its directory would also admit unreviewed executable bytes.
+        exclude: (^third_party/detours-rs/|^yarn\.lock$)
         stages: [pre-commit, pre-push, manual]
         types: [file]
 
@@ -118,6 +115,37 @@ repos:
         files: ^(?:.*/)?Cargo\.(?:lock|toml)$
         pass_filenames: false
 
+      - id: migrations-append-only
+        name: database migrations are append-only (comment edits excepted)
+        # Refuses a commit that deletes or renames an existing file under a
+        # database migration root (crates/ah-local-db/migrations,
+        # crates/ah-notification-routing/migrations), adds one whose version
+        # is not above every existing one, or edits one beyond its comments
+        # and whitespace. The migration runner validates the recorded
+        # checksum of every applied migration's NORMALIZED SQL on each open,
+        # so a changed statement makes every already-migrated database
+        # unopenable while a reworded comment does not; schema changes are
+        # shipped as a NEW, higher-numbered migration instead. See
+        # docs/Database-Migrations.md and the pin test in
+        # crates/ah-local-db/tests/migration_policy.rs.
+        entry: python3 scripts/hooks/check-migrations-append-only.py
+        language: system
+        # `always_run`: pre-commit's changed-file list excludes deletions, and
+        # deleting a migration is exactly what must be caught. The hook is one
+        # `git diff --cached` call, so running it on every commit is cheap.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
+      - id: verify-migrations-append-only-guard
+        name: verify the append-only migrations guard
+        entry: python3 -m unittest scripts.test_check_migrations_append_only
+        language: system
+        # The corpus is the cross-implementation agreement proof with the Rust
+        # normalizer, so a corpus change re-runs the Python half here.
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py|tests/fixtures/sql-normalization/.*)$
+        pass_filenames: false
+
       - id: verify-cargo-lock-guard
         name: verify the cross-platform Cargo.lock guard
         entry: python3 -m unittest scripts.test_check_cargo_lock
@@ -126,6 +154,13 @@ repos:
         # fixtures spawn their subprocesses with; weakening it would
         # re-expose the host repository, so it belongs in this list too.
         files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py)$
+        pass_filenames: false
+
+      - id: verify-yarn-integrity
+        name: verify Yarn rejects altered package archives
+        entry: just test-yarn-integrity
+        language: system
+        files: ^(?:\.yarnrc\.yml|\.yarn/releases/.*|scripts/test_yarn_integrity\.py|Justfile|\.pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: verify-cargo-lock-refresher
@@ -194,6 +229,13 @@ repos:
         entry: python3 -m unittest scripts/test_parse_test_results.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:parse-test-results|test_parse_test_results)\.py)$
+        pass_filenames: false
+
+      - id: verify-platform-runner
+        name: verify platform tests require PostgreSQL
+        entry: just test-platform-runner
+        language: system
+        files: ^(?:Justfile|\.pre-commit-config\.yaml|scripts/(?:test_platform_runner\.py|with-ephemeral-postgres\.sh))$
         pass_filenames: false
 
       # ========================================================================
@@ -539,7 +581,7 @@ repos:
         language: system
         files: \.(milestones|plan)\.org$
         exclude: >-
-          ^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|specs/Public/(Managed-Agent-Sandbox-Executor\.plan\.org))$
+          ^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|milestones/(Managed-Agent-Sandbox-Executor\.plan\.org))$
         types: [file]
 
       - id: milestone-status-gate
@@ -567,10 +609,10 @@ repos:
           # cross-platform Cargo.lock as a side effect of resolving the graph.
           AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
           cargo build --locked -p ah-cli --bin ah >/dev/null
-          exec "$AH_BIN" lint --status-gate specs/Public/Durable-Execution-State-and-HA.milestones.org
+          exec "$AH_BIN" lint --status-gate milestones/Durable-Execution-State-and-HA.milestones.org
           ' --
         language: system
-        files: ^specs/Public/Durable-Execution-State-and-HA\.milestones\.org$
+        files: ^milestones/Durable-Execution-State-and-HA\.milestones\.org$
         pass_filenames: false
 
       # ========================================================================

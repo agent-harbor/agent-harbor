@@ -16,7 +16,7 @@
 
 use std::process::ExitCode;
 
-// `eprintln!` is disallowed repo-wide (`specs/Public/Logging-Guidelines.md`);
+// `eprintln!` is disallowed repo-wide (`specs/Logging-Guidelines.md`);
 // the direct-to-stderr form is what the Unix body already uses.
 #[cfg(not(unix))]
 use std::io::Write as _;

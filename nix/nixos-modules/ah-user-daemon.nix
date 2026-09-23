@@ -103,7 +103,7 @@ in
       export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
 
       agent_harbor_activate_installed_version() {
-        ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-installed-version \
+        ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
           --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
           --storage-mode external-immutable \
           --runtime-channel nix \
@@ -118,7 +118,7 @@ in
           --quiet \
           --collect \
           --unit="agent-harbor-activate-installed-version-$$" \
-          ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-installed-version \
+          ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
             --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
             --storage-mode external-immutable \
             --runtime-channel nix \
@@ -147,7 +147,7 @@ in
 
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${cfg.package}/bin/ah daemon serve";
+        ExecStart = "${cfg.package}/bin/ah server start --no-access-point-loop";
         Restart = "on-failure";
         RestartSec = 2;
       };

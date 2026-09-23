@@ -12,7 +12,7 @@ The `ah-fs-snapshots-daemon` is **required** for Agent Harbor's sandbox function
 - PTY forwarding for interactive sessions
 - Session management and cleanup
 
-See `specs/Public/Sandboxing/Local-Sandboxing-on-macOS.md` for technical details.
+See `specs/Sandboxing/Local-Sandboxing-on-macOS.md` for technical details.
 
 ## Installation
 

@@ -442,7 +442,7 @@ async fn start_mock_spire_workload_api(
     ))
 }
 
-/// Integration test covering specs/Public/Executor-Enrollment.status.org
+/// Integration test covering specs/Executor-Enrollment.status.org
 /// `test_access_point_presents_server_svid`.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_access_point_presents_server_svid() {
@@ -706,7 +706,7 @@ async fn run_executor_handshake(
     }
 }
 
-/// Integration test covering specs/Public/Executor-Enrollment.status.org
+/// Integration test covering specs/Executor-Enrollment.status.org
 /// `test_access_point_validates_executor_spiffe_id`.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_access_point_validates_executor_spiffe_id() -> Result<()> {
@@ -868,7 +868,7 @@ fn extract_server_cert_serial_from_connection(conn: &quinn::Connection) -> Optio
     Some(extract_cert_serial_hex(certs[0].as_ref()))
 }
 
-/// Integration test covering specs/Public/Executor-Enrollment.status.org
+/// Integration test covering specs/Executor-Enrollment.status.org
 /// `test_access_point_server_cert_rotation`.
 ///
 /// This test validates that:
@@ -1122,7 +1122,7 @@ async fn test_access_point_server_cert_rotation() -> Result<()> {
 // =============================================================================
 //
 // This is the most comprehensive test of the SPIFFE mTLS flow per
-// specs/Public/Executor-Enrollment.status.org M5 milestone.
+// specs/Executor-Enrollment.status.org M5 milestone.
 
 /// Extract SPIFFE ID from a DER-encoded X.509 certificate.
 fn extract_spiffe_id_from_cert(cert_der: &[u8]) -> Option<String> {
@@ -1188,7 +1188,7 @@ async fn send_control_message(
     Ok(())
 }
 
-/// END-TO-END TEST covering specs/Public/Executor-Enrollment.status.org
+/// END-TO-END TEST covering specs/Executor-Enrollment.status.org
 /// `e2e_mutual_spiffe_auth`.
 ///
 /// This is the most comprehensive test of the SPIFFE flow:

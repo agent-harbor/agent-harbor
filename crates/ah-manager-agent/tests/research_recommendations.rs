@@ -5,7 +5,7 @@
 //! (Manager-Decision-Making **M3**).
 //!
 //! These are the higher-layer tests named in
-//! `specs/Public/Manager-Decision-Making.milestones.org` §M3 Verification. Per
+//! `milestones/Manager-Decision-Making.milestones.org` §M3 Verification. Per
 //! the initiative's TEST-DETERMINISM note they mock BOTH the LLM boundary
 //! (`ScriptedManagerLlm`) AND the web-research surface (`ScriptedWebResearch`,
 //! behind the `WebResearch` seam) — never live web / providers. A recording
@@ -14,7 +14,7 @@
 //!
 //! @tag manager
 //! @tag manager-decision
-//! @spec specs/Public/Manager-Decision-Making.milestones.org
+//! @spec milestones/Manager-Decision-Making.milestones.org
 
 use std::time::Duration;
 

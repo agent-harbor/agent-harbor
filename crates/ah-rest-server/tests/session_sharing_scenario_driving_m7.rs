@@ -31,9 +31,9 @@
 //! @tag session-sharing
 //! @tag multi-participant
 //! @tag e2e
-//! @spec specs/Public/Session-Sharing.md
-//! @spec specs/Public/Session-Sharing.milestones.org
-//! @spec specs/Public/Scenario-Format.md
+//! @spec specs/Session-Sharing.md
+//! @spec milestones/Session-Sharing.milestones.org
+//! @spec specs/Scenario-Format.md
 
 use std::collections::HashMap;
 use std::sync::Arc;

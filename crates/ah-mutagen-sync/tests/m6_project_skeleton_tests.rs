@@ -20,7 +20,7 @@
 //!
 //! # References
 //!
-//! - M6 spec: `specs/Public/Multi-OS-Testing.status.md` section "M6 — Mutagen Project Skeleton"
+//! - M6 spec: `milestones/Multi-OS-Testing.status.md` section "M6 — Mutagen Project Skeleton"
 //! - Mutagen project files: <https://mutagen.io/documentation/projects>
 
 use std::sync::Arc;

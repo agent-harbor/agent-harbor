@@ -11,6 +11,8 @@ import { WelcomeScreen } from './welcome-screen';
 import { SystemSetupScreen } from './system-setup-screen';
 import { FskitActivationScreen } from './fskit-activation-screen';
 import { AgentSetupScreen } from './agent-setup-screen';
+import { ConnectAccountScreen } from './connect-account-screen';
+import { RunModesScreen } from './run-modes-screen';
 import { CompletionScreen } from './completion-screen';
 
 const WizardApp = () => {
@@ -151,6 +153,25 @@ const WizardApp = () => {
               onNext={nextStep}
               onBack={previousStep}
               onRefresh={refreshStatus}
+            />
+          </Show>
+
+          <Show when={currentStep() === 'connect-account'}>
+            <ConnectAccountScreen
+              state={state()!}
+              status={status()!}
+              onNext={nextStep}
+              onBack={previousStep}
+              onRefresh={refreshStatus}
+            />
+          </Show>
+
+          <Show when={currentStep() === 'run-modes'}>
+            <RunModesScreen
+              state={state()!}
+              status={status()!}
+              onNext={nextStep}
+              onBack={previousStep}
             />
           </Show>
 

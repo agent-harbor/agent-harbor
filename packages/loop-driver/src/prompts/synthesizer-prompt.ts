@@ -14,7 +14,7 @@
  * file paths) over paraphrased prose. Prose is output tokens at full
  * rate; downstream agents `git show <sha>` as cheap input tokens.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md (Learned-Context Supplement)
+ * @see specs/Long-Horizon-Task-Execution.md (Learned-Context Supplement)
  */
 
 export interface SynthesizerPromptArgs {

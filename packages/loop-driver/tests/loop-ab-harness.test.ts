@@ -12,7 +12,7 @@
  * Pattern: mirrors smart-loop-manager.test.ts and program-loop.test.ts —
  * dependency injection for testability, no real processes.
  *
- * @see specs/Public/Adaptive-Execution-Loops.milestones.org M6
+ * @see milestones/Adaptive-Execution-Loops.milestones.org M6
  */
 
 import { describe, it, expect } from 'vitest';

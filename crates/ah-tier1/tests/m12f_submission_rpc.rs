@@ -27,13 +27,13 @@ use ah_core::{
         TaskLaunchResult, TaskStopResult,
     },
 };
-use ah_daemon::{rpc::client::RpcTaskManager, rpc::server::serve_control_socket};
 use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, SplitMode, TaskExecution, TaskInfo,
 };
 use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
 };
+use ah_server::{rpc::client::RpcTaskManager, rpc::server::serve_control_socket};
 use ah_tier1::{Tier1LaunchClient, submit_task_via_session_launcher};
 use ah_tui_multiplexer::SessionLauncher;
 use async_trait::async_trait;

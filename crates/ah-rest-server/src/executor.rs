@@ -21,7 +21,7 @@ use ah_command_trace_proto::messages::{
 };
 use ah_core::{
     AgentExecutionConfig, AgentExecutor, ShimEventAdapter, WorkingCopyMode,
-    agent_executor::AgentProcessOutcome,
+    agent_executor::AgentProcessHandle,
     expected_events::{ApiFormat, ExpectedEvent},
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
@@ -81,24 +81,67 @@ const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 const REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REMOTE_REST_HANDOFF_CLEANUP_COMPLETED_KIND: &str = "remote_rest_handoff_cleanup_completed";
 
+/// Request cooperative retirement and join it.
+///
+/// Awaiting an [`AgentProcessHandle`] resolves only after its owner has
+/// finished physical cleanup (process retirement plus output-reader joins), so
+/// this returning is the caller's barrier: once it does, the agent process tree
+/// is already gone. Both callers (`stop_task`, `cancel_task`) proceed straight
+/// to `cleanup_provisioned_workspace`, which shells out to
+/// `ah agent workspace cleanup`, so nothing may still touch that workspace at
+/// the instant this returns.
+///
+/// A join failure (owner panic) is NOT retirement proof; it is reported as an
+/// error so the caller keeps the owner registered for a retry instead of
+/// tearing provider resources down on an unproven assumption.
 async fn abort_and_join_agent_process_task(
     session_id: &str,
-    handle: tokio::task::JoinHandle<AgentProcessOutcome>,
-) {
+    handle: AgentProcessHandle,
+) -> Result<()> {
     handle.abort();
     match handle.await {
         Ok(outcome) => {
             debug!(
                 %session_id,
                 success = outcome.success,
-                "agent process task completed before cancellation"
+                "agent process owner joined after retirement request"
             );
         }
-        Err(error) if error.is_cancelled() => {}
         Err(error) => {
             warn!(%session_id, %error, "agent process task join failed during cancellation");
+            anyhow::bail!("agent process retirement was not confirmed: {error}");
         }
     }
+    Ok(())
+}
+
+/// Retain the discoverable owner until physical retirement is joined. Cancelling
+/// this HTTP waiter must not let a second stop mistake pending cleanup for absence.
+async fn retire_registered_agent_process(
+    session_id: &str,
+    tasks: &Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
+) -> Result<()> {
+    let owner = {
+        let tasks = tasks.read().await;
+        tasks.get(session_id).map(|owner| {
+            // Publish intent while still registered, ordered against the
+            // completion collector's write-locked removal decision.
+            owner.abort();
+            owner.clone()
+        })
+    };
+    if let Some(owner) = owner {
+        abort_and_join_agent_process_task(session_id, owner.clone()).await?;
+        let mut tasks = tasks.write().await;
+        if let Some(current) = tasks.get(session_id) {
+            anyhow::ensure!(
+                current.same_owner(&owner),
+                "agent owner changed during retirement"
+            );
+            tasks.remove(session_id);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1296,11 +1339,22 @@ fn extract_host_url(url: &str) -> String {
     }
 }
 
+/// Observe the completed-owner snapshot without changing cleanup decisions.
+#[cfg(test)]
+#[derive(Default)]
+struct CompletionSweepTestProbe {
+    /// Signalled once the collector has taken its read-locked snapshot of
+    /// finished owners, before it acts on any of them.
+    entered: tokio::sync::Notify,
+    /// Holds the collector at that boundary while a test races a stop against it.
+    release: tokio::sync::Notify,
+}
+
 /// Task executor for managing the lifecycle of agent tasks
 pub struct TaskExecutor {
     db: Arc<Database>,
     session_store: Arc<DatabaseSessionStore>,
-    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
+    running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
     resuming_tasks: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Cleanup ownership returned by local workspace provisioning, retained
     /// until an explicit stop/cancel releases the task's isolated workspace.
@@ -1401,6 +1455,9 @@ pub struct TaskExecutor {
     /// in-memory source, so a paid Extra is refused unless a real source is
     /// injected — never an always-allow. Free Extras never consult it.
     entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync>,
+    /// Observation only: production builds contain no alternate sweep path.
+    #[cfg(test)]
+    completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
 }
 
 /// A single tool call the LLM proxy observed in a model response, captured for
@@ -1528,6 +1585,8 @@ impl TaskExecutor {
             // Extra (free Extras never consult it). Production overrides this with
             // the real platform HTTP client via `with_entitlement_source`.
             entitlement_source: Arc::new(ah_extras::InMemoryEntitlementSource::new()),
+            #[cfg(test)]
+            completion_sweep_test_probe: None,
         }
     }
 
@@ -1677,6 +1736,8 @@ impl TaskExecutor {
             enable_proxy_ahr_tool_bridge: self.enable_proxy_ahr_tool_bridge,
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
             entitlement_source: Arc::clone(&self.entitlement_source),
+            #[cfg(test)]
+            completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
     }
 
@@ -2001,12 +2062,8 @@ impl TaskExecutor {
     async fn acquire_resumed_launch_slot(
         &self,
         session_id: &str,
-    ) -> anyhow::Result<
-        tokio::sync::RwLockWriteGuard<
-            '_,
-            HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>,
-        >,
-    > {
+    ) -> anyhow::Result<tokio::sync::RwLockWriteGuard<'_, HashMap<String, AgentProcessHandle>>>
+    {
         let running_tasks = self.running_tasks.write().await;
         if running_tasks.contains_key(session_id) {
             anyhow::bail!("refusing duplicate resumed runtime for session {session_id}");
@@ -3202,7 +3259,7 @@ impl TaskExecutor {
         // origin (not in the connect-redirect host set), bypassing the MITM.
         // Cursor is such an agent: `--llm-api` sets `CURSOR_API_ENDPOINT` to the
         // mock and cursor-agent fails its native auth / hosted validation (exit 1)
-        // — see specs/Public/3rd-Party-Agents/Cursor-Recording-Notes.md and
+        // — see specs/3rd-Party-Agents/Cursor-Recording-Notes.md and
         // crates/ah-cli/tests/remote_agent_matrix.rs.
         let request_capture_active = env_vars.iter().any(|(key, value)| {
             key == "AH_REQUEST_CAPTURE"
@@ -4685,11 +4742,28 @@ impl TaskExecutor {
     /// Clean up completed tasks
     async fn cleanup_completed_tasks(&self) -> Result<()> {
         let completed_tasks: Vec<_> = {
-            let mut running_tasks = self.running_tasks.write().await;
+            let running_tasks = self.running_tasks.read().await;
             let completed_sessions: Vec<String> = running_tasks
                 .iter()
                 .filter_map(|(session_id, handle)| {
-                    if handle.is_finished() {
+                    // A stop/cancel waiter publishes its intent on the owner
+                    // while the owner is still registered. This collector must
+                    // leave that owner to its caller (or that caller's retry)
+                    // even once the process itself has exited.
+                    //
+                    // The stop-requested half of this predicate is an early
+                    // filter, NOT the guarantee: the write-locked recheck below
+                    // is the authoritative retention decision and strictly
+                    // subsumes this one (`CancellationToken` never un-cancels
+                    // and every clone of one owner shares it, so an owner that
+                    // is stop-requested here is still stop-requested there).
+                    // It is kept to skip the pointless join and the misleading
+                    // "Cleaning up completed task" record for an owner this
+                    // sweep is never allowed to claim. Mutating it away alone
+                    // is therefore not expected to fail any test; mutating the
+                    // recheck away is (see the `*_after_completion_snapshot_*`
+                    // tests).
+                    if handle.is_finished() && !handle.is_stop_requested() {
                         Some(session_id.clone())
                     } else {
                         None
@@ -4700,21 +4774,48 @@ impl TaskExecutor {
             completed_sessions
                 .into_iter()
                 .filter_map(|session_id| {
-                    running_tasks.remove(&session_id).map(|handle| (session_id, handle))
+                    running_tasks.get(&session_id).cloned().map(|handle| (session_id, handle))
                 })
                 .collect()
         };
 
+        #[cfg(test)]
+        if let Some(probe) = &self.completion_sweep_test_probe {
+            probe.entered.notify_one();
+            probe.release.notified().await;
+        }
+
         for (session_id, handle) in completed_tasks {
             info!("Cleaning up completed task {}", session_id);
 
-            let outcome = match handle.await {
+            let outcome = match handle.clone().await {
                 Ok(outcome) => outcome,
-                Err(err) => AgentProcessOutcome::failure(
-                    None,
-                    format!("agent process task ended without a normal outcome: {err}"),
-                ),
+                Err(err) => {
+                    // A panicked owner is a join failure, never retirement
+                    // proof. Keep it registered so an explicit stop/cancel can
+                    // observe the unconfirmed retirement instead of this sweep
+                    // authorizing provider teardown on its behalf.
+                    warn!(
+                        %session_id,
+                        %err,
+                        "Retaining agent process with unconfirmed retirement after owner failure"
+                    );
+                    continue;
+                }
             };
+            {
+                let mut tasks = self.running_tasks.write().await;
+                // A stop may arrive after the snapshot above. Preserve its
+                // registered receipt until that caller (or retry) joins it and
+                // chooses Stopped/Cancelled, even if the process already exited.
+                if tasks.get(&session_id).is_some_and(|current| {
+                    current.same_owner(&handle) && !current.is_stop_requested()
+                }) {
+                    tasks.remove(&session_id);
+                } else {
+                    continue;
+                }
+            }
             // Proxy -> AHR tool-event bridge (Agent-Test-Matrix-Completion M4):
             // The recorder has exited and drained its ownership-proven native
             // events. Mirror proxy-observed calls only when no authoritative
@@ -4954,10 +5055,7 @@ impl TaskExecutor {
                 .await?;
         }
 
-        let running_task = self.running_tasks.write().await.remove(session_id);
-        if let Some(handle) = running_task {
-            abort_and_join_agent_process_task(session_id, handle).await;
-        }
+        retire_registered_agent_process(session_id, &self.running_tasks).await?;
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -5013,10 +5111,7 @@ impl TaskExecutor {
             self.send_runtime_signal(session_id, libc::SIGTERM as u32).await?
         };
 
-        let running_task = self.running_tasks.write().await.remove(session_id);
-        if let Some(handle) = running_task {
-            abort_and_join_agent_process_task(session_id, handle).await;
-        }
+        retire_registered_agent_process(session_id, &self.running_tasks).await?;
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -5734,7 +5829,7 @@ fn non_empty_json_string(payload: &serde_json::Value, key: &str) -> Option<Strin
 async fn pause_session_core(
     session_store: Arc<dyn SessionStore>,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-    running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
+    running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
     session_id: &str,
 ) -> anyhow::Result<()> {
     let transition = |status: SessionStatus| {
@@ -5821,7 +5916,7 @@ pub trait RecorderPauseHook: Send + Sync {
 pub struct ExecutorPauseHook {
     pub session_store: Arc<dyn SessionStore>,
     pub recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
-    pub running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<AgentProcessOutcome>>>>,
+    pub running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
 }
 
 #[async_trait::async_trait]
@@ -7929,6 +8024,26 @@ fn starting_point_filesystem_snapshot_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_core::agent_executor::AgentProcessOutcome;
+
+    /// Existing bookkeeping fixtures own no OS workload. Keep their original
+    /// abort-and-join/Drop assertions while adapting to the cooperative handle:
+    /// a cancellation request drops the wrapped future (running its `Drop`
+    /// guards) and then joins, exactly as aborting the old `JoinHandle` did.
+    fn agent_task_fixture(
+        task: impl std::future::Future<Output = AgentProcessOutcome> + Send + 'static,
+    ) -> AgentProcessHandle {
+        AgentProcessHandle::spawn_test_owner(move |cancel| async move {
+            tokio::select! {
+                biased;
+                result = task => result,
+                _ = cancel.cancelled() => {
+                    AgentProcessOutcome::failure(None, "fixture cancelled after joined Drop")
+                }
+            }
+        })
+    }
+
     use crate::branch_maintenance_catalog::{DbLayer4ArtifactCatalog, layer4_summary_from_record};
     use crate::local_vm_image_launcher::{
         LocalVmImageLaunchRegistry, LocalVmImageLauncher, TARGET_REST_URL_METADATA_KEY,
@@ -8288,7 +8403,7 @@ mod tests {
 
         first.insert(
             session_id.to_string(),
-            tokio::spawn(async { std::future::pending::<AgentProcessOutcome>().await }),
+            agent_task_fixture(async { std::future::pending::<AgentProcessOutcome>().await }),
         );
         drop(first);
         let duplicate_error = second
@@ -8355,7 +8470,7 @@ mod tests {
 
         executor.running_tasks.write().await.insert(
             session_id.to_string(),
-            tokio::spawn(async { std::future::pending::<AgentProcessOutcome>().await }),
+            agent_task_fixture(async { std::future::pending::<AgentProcessOutcome>().await }),
         );
         let running = executor
             .reserve_resumed_task(session_id)
@@ -8460,7 +8575,7 @@ mod tests {
 
         let (ready_tx, ready_rx) = oneshot::channel();
         let (dropped_tx, mut dropped_rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = agent_task_fixture(async move {
             let drop_probe = DropProbe(Some(dropped_tx));
             ready_tx.send(()).expect("cancellation task ready receiver");
             std::future::pending::<()>().await;
@@ -8471,13 +8586,582 @@ mod tests {
             panic!("cancellation task did not become ready: {error}; {log_hint}")
         });
 
-        abort_and_join_agent_process_task("cancellation-join-regression", handle).await;
+        abort_and_join_agent_process_task("cancellation-join-regression", handle)
+            .await
+            .expect("joined cancellation");
         assert!(
             dropped_rx.try_recv().is_ok(),
             "agent task Drop guard must run before cancellation returns; {log_hint}"
         );
         std::fs::write(&log_path, "status=drop-observed-before-return\n")
             .expect("finalize cancellation log");
+    }
+
+    /// Build the fixture command line: a root process that records its own PID,
+    /// starts one long-lived descendant inside the same containment, records
+    /// that PID too, and then blocks. Killing this tree requires the real
+    /// platform containment (Windows Job object / Unix process group).
+    fn retirement_barrier_fixture_argv(
+        root_pid_path: &Path,
+        descendant_pid_path: &Path,
+    ) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                format!(
+                    "$PID | Set-Content -LiteralPath '{root}'; \
+                     $child = Start-Process -NoNewWindow -PassThru -FilePath 'cmd.exe' \
+                     -ArgumentList '/c','ping -n 600 127.0.0.1 > nul'; \
+                     $child.Id | Set-Content -LiteralPath '{descendant}'; \
+                     Start-Sleep -Seconds 600",
+                    root = root_pid_path.display(),
+                    descendant = descendant_pid_path.display(),
+                ),
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "echo $$ > '{root}'; sleep 600 & echo $! > '{descendant}'; wait",
+                    root = root_pid_path.display(),
+                    descendant = descendant_pid_path.display(),
+                ),
+            ]
+        }
+    }
+
+    fn read_recorded_pid(path: &Path) -> Option<u32> {
+        // PowerShell may prefix a BOM; keep only the digits it wrote.
+        let raw = std::fs::read_to_string(path).ok()?;
+        let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    }
+
+    /// The agent-process cancellation barrier: once
+    /// [`abort_and_join_agent_process_task`] returns for a registered
+    /// [`AgentProcessHandle`], the spawned process tree must *already* be
+    /// gone -- not merely on its way out.
+    ///
+    /// This is the ordering `stop_task` and `cancel_task` depend on: both reach
+    /// `abort_and_join_agent_process_task` (through
+    /// [`retire_registered_agent_process`]) and then run
+    /// `cleanup_session_snapshots` -> `cleanup_provisioned_workspace`, which
+    /// shells out to `ah agent workspace cleanup`. A tree that is still alive at
+    /// that instant races the workspace teardown. The guarantee is now native:
+    /// `handle.abort()` only *requests* cooperative retirement, and the
+    /// subsequent `handle.await` resolves only once `ah-core`'s owner has
+    /// finished physical retirement, so no `Drop`-side blocking barrier is
+    /// involved any more.
+    ///
+    /// The probe runs with no intervening `.await`, so "already dead" is what is
+    /// asserted, never "eventually dead". A real contained process is used so
+    /// the platform tree-kill is genuinely exercised. The runtime is
+    /// multi-threaded to match production (`#[tokio::main]` in `main.rs`),
+    /// though the awaited path no longer requires it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_process_cancellation_joins_process_tree_retirement_before_returning() {
+        let log_path = m64_log_path("agent-process-retirement-barrier")
+            .expect("create unique retirement barrier log path");
+        std::fs::write(&log_path, "status=starting\n").expect("write initial retirement log");
+
+        let pid_dir = tempfile::tempdir().expect("create retirement fixture pid dir");
+        let root_pid_path = pid_dir.path().join("root.pid");
+        let descendant_pid_path = pid_dir.path().join("descendant.pid");
+        let argv = retirement_barrier_fixture_argv(&root_pid_path, &descendant_pid_path);
+
+        let handle = ah_core::agent_executor::AgentProcessHandle::spawn_contained_command_for_test(
+            argv.clone(),
+        );
+
+        // Wait for the tree to actually exist before cancelling it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let (root_pid, descendant_pid) = loop {
+            if let (Some(root), Some(descendant)) = (
+                read_recorded_pid(&root_pid_path),
+                read_recorded_pid(&descendant_pid_path),
+            ) {
+                break (root, descendant);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture process tree never reported its PIDs; argv={argv:?} log={}",
+                log_path.display()
+            );
+            sleep(Duration::from_millis(50)).await;
+        };
+        let log_hint = format!(
+            "log={} root_pid={root_pid} descendant_pid={descendant_pid}",
+            log_path.display()
+        );
+        std::fs::write(
+            &log_path,
+            format!("status=tree-live\nroot={root_pid}\ndescendant={descendant_pid}\n"),
+        )
+        .expect("record live retirement fixture tree");
+        assert!(
+            crate::handlers::remote_view::any_pid_alive(&[root_pid]),
+            "fixture root must be alive before cancellation; {log_hint}"
+        );
+        assert!(
+            crate::handlers::remote_view::any_pid_alive(&[descendant_pid]),
+            "fixture descendant must be alive before cancellation; {log_hint}"
+        );
+
+        abort_and_join_agent_process_task("agent-process-retirement-barrier", handle.clone())
+            .await
+            .expect("joined agent process retirement");
+        // No `.await` between the join returning and the probe: this is the
+        // ordering assertion, so it must observe the instant of return.
+        let root_alive_at_return = crate::handlers::remote_view::any_pid_alive(&[root_pid]);
+        let descendant_alive_at_return =
+            crate::handlers::remote_view::any_pid_alive(&[descendant_pid]);
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "status=probed\nroot={root_pid} alive_at_return={root_alive_at_return}\n\
+                 descendant={descendant_pid} alive_at_return={descendant_alive_at_return}\n"
+            ),
+        )
+        .expect("record retirement probe result");
+
+        assert!(
+            !root_alive_at_return,
+            "agent process root must already be retired when cancellation returns, \
+             otherwise workspace teardown races it; {log_hint}"
+        );
+        #[cfg(windows)]
+        assert!(
+            !descendant_alive_at_return,
+            "contained descendant must already be retired when cancellation returns; {log_hint}"
+        );
+        #[cfg(not(windows))]
+        {
+            // `kill(pid, 0)` cannot tell a terminated-but-unreaped orphan from a
+            // running process. The group `SIGKILL` has certainly been delivered
+            // by the time the root is reaped (asserted above, immediately), but
+            // clearing the orphan's zombie entry is init's asynchronous job, so
+            // only that reaping is given a bound here.
+            let reap_deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while crate::handlers::remote_view::any_pid_alive(&[descendant_pid]) {
+                assert!(
+                    std::time::Instant::now() < reap_deadline,
+                    "contained descendant survived cancellation; {log_hint}"
+                );
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        // The owner really joined rather than being left to finish later.
+        assert!(
+            handle.is_finished(),
+            "agent process owner must have joined before cancellation returned; {log_hint}"
+        );
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "status=retired-before-return\n\
+                 root={root_pid} killed_before_join_returned={}\n\
+                 descendant={descendant_pid} killed_before_join_returned={}\n\
+                 owner_joined_before_return={}\n",
+                !root_alive_at_return,
+                !descendant_alive_at_return,
+                handle.is_finished(),
+            ),
+        )
+        .expect("finalize retirement barrier log");
+    }
+
+    /// The same ordering guarantee, on a *current-thread* runtime.
+    ///
+    /// The deleted `AgentProcessRetirementBarrier` blocked in a `Drop` via
+    /// `block_in_place`, which a current-thread runtime cannot serve: that
+    /// barrier deliberately gave up and logged rather than deadlock, so the
+    /// guarantee simply did not hold there. Nothing blocks any more --
+    /// `handle.await` yields to the runtime and the owner is an ordinary task
+    /// -- so the guarantee must now hold on either flavor. The multi-threaded
+    /// test above pins production's flavor and cannot observe a
+    /// current-thread-only regression, so this pins the other one.
+    #[tokio::test]
+    async fn agent_process_cancellation_joins_retirement_on_current_thread_runtime() {
+        let log_path = m64_log_path("agent-process-retirement-current-thread")
+            .expect("create unique current-thread retirement log path");
+        std::fs::write(&log_path, "status=starting\n").expect("write initial current-thread log");
+        let pid_dir = tempfile::tempdir().expect("create retirement fixture pid dir");
+        let root_pid_path = pid_dir.path().join("root.pid");
+        let descendant_pid_path = pid_dir.path().join("descendant.pid");
+        let argv = retirement_barrier_fixture_argv(&root_pid_path, &descendant_pid_path);
+        let handle = ah_core::agent_executor::AgentProcessHandle::spawn_contained_command_for_test(
+            argv.clone(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let (root_pid, descendant_pid) = loop {
+            if let (Some(root), Some(descendant)) = (
+                read_recorded_pid(&root_pid_path),
+                read_recorded_pid(&descendant_pid_path),
+            ) {
+                break (root, descendant);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture process tree never reported its PIDs; argv={argv:?} log={}",
+                log_path.display()
+            );
+            sleep(Duration::from_millis(50)).await;
+        };
+        let log_hint = format!(
+            "log={} root_pid={root_pid} descendant_pid={descendant_pid}",
+            log_path.display()
+        );
+        assert!(
+            crate::handlers::remote_view::any_pid_alive(&[root_pid]),
+            "fixture root must be alive before cancellation; {log_hint}"
+        );
+        assert!(
+            crate::handlers::remote_view::any_pid_alive(&[descendant_pid]),
+            "fixture descendant must be alive before cancellation; {log_hint}"
+        );
+        // Guard the premise: a future `#[tokio::test]` default change, or an
+        // added `flavor` attribute, must not silently turn this into a second
+        // copy of the multi-threaded test.
+        assert!(
+            matches!(
+                tokio::runtime::Handle::current().runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::CurrentThread
+            ),
+            "this test only has meaning on a current-thread runtime; {log_hint}"
+        );
+
+        abort_and_join_agent_process_task(
+            "agent-process-retirement-current-thread",
+            handle.clone(),
+        )
+        .await
+        .expect("joined agent process retirement");
+        // No `.await` between the join returning and the probe.
+        let root_alive_at_return = crate::handlers::remote_view::any_pid_alive(&[root_pid]);
+        std::fs::write(
+            &log_path,
+            format!(
+                "status=probed\nflavor=current_thread\n\
+                 root={root_pid} alive_at_return={root_alive_at_return}\n\
+                 owner_joined_before_return={}\n",
+                handle.is_finished(),
+            ),
+        )
+        .expect("record current-thread retirement probe result");
+        assert!(
+            !root_alive_at_return,
+            "agent process root must already be retired when cancellation returns on a \
+             current-thread runtime; {log_hint}"
+        );
+        assert!(
+            handle.is_finished(),
+            "agent process owner must have joined before cancellation returned; {log_hint}"
+        );
+    }
+
+    /// Keep early-return and panic diagnostics available before fixture setup.
+    struct RetirementTestLog {
+        path: PathBuf,
+        succeeded: bool,
+    }
+
+    impl RetirementTestLog {
+        fn new(name: &str) -> anyhow::Result<Self> {
+            let path = m64_log_path(name)?;
+            std::fs::write(&path, "phase=fixture-setup\n")?;
+            Ok(Self {
+                path,
+                succeeded: false,
+            })
+        }
+    }
+
+    impl Drop for RetirementTestLog {
+        fn drop(&mut self) {
+            if !self.succeeded || std::thread::panicking() {
+                use std::io::Write as _;
+
+                let size = std::fs::metadata(&self.path).map_or(0, |meta| meta.len());
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "REST retirement log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_stop_retains_process_owner_until_retry_joins() -> anyhow::Result<()> {
+        let mut test_log = RetirementTestLog::new("cancelled-stop-retirement-owner")?;
+        let log = &test_log.path;
+        let (executor, _, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let cleanup = RecordingCleanupImageLauncher::new();
+        let executor = Arc::new(executor.with_provider_native_image_launcher(cleanup.clone()));
+        let (requested, observed) = oneshot::channel();
+        let (release, pending) = oneshot::channel();
+        // Dropping this fixture guard unblocks the owner even if an assertion
+        // fails. It models a pending physical operation, not an agent/LLM.
+        struct ReleaseOnDrop(Option<oneshot::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+        let release = ReleaseOnDrop(Some(release));
+        let owner = AgentProcessHandle::spawn_test_owner(move |cancel| async move {
+            cancel.cancelled().await;
+            let _ = requested.send(());
+            let _ = pending.await;
+            AgentProcessOutcome::success(None)
+        });
+        executor.running_tasks.write().await.insert(session_id.clone(), owner.clone());
+        let first_executor = executor.clone();
+        let first_id = session_id.clone();
+        let first = tokio::spawn(async move { first_executor.stop_task(&first_id).await });
+        let stop_requested = timeout(Duration::from_secs(5), observed).await;
+        first.abort();
+        let _ = first.await;
+        let retained = executor
+            .running_tasks
+            .read()
+            .await
+            .get(&session_id)
+            .is_some_and(|current| current.same_owner(&owner));
+        executor.cleanup_completed_tasks().await?;
+        let no_early_cleanup = cleanup.cleanups().await.is_empty();
+        let mut retry = std::pin::pin!(executor.stop_task(&session_id));
+        let first_retry_result = timeout(Duration::from_millis(25), &mut retry).await;
+        let retry_pending = first_retry_result.is_err();
+        let no_retry_cleanup = cleanup.cleanups().await.is_empty();
+        drop(release);
+        match first_retry_result {
+            Ok(result) => result?,
+            Err(_) => timeout(Duration::from_secs(5), &mut retry).await??,
+        }
+        std::fs::write(
+            log,
+            format!(
+                "retained={retained}\nretry_pending={retry_pending}\nno_early_cleanup={no_early_cleanup}\nno_retry_cleanup={no_retry_cleanup}\n"
+            ),
+        )?;
+        stop_requested??;
+        assert!(
+            retained && retry_pending && no_early_cleanup && no_retry_cleanup,
+            "log={}",
+            log.display()
+        );
+        assert!(!executor.running_tasks.read().await.contains_key(&session_id));
+        assert_eq!(cleanup.cleanups().await, vec![session_id.clone()]);
+        test_log.succeeded = true;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_panicked_process_owner_cannot_authorize_rest_cleanup() -> anyhow::Result<()> {
+        let mut test_log = RetirementTestLog::new("panicked-process-retirement-owner")?;
+        let log = &test_log.path;
+        let (executor, _, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let cleanup = RecordingCleanupImageLauncher::new();
+        let executor = executor.with_provider_native_image_launcher(cleanup.clone());
+        let owner = AgentProcessHandle::spawn_test_owner(|_| async {
+            panic!("fixture owner lost before retirement proof")
+        });
+        executor.running_tasks.write().await.insert(session_id.clone(), owner.clone());
+        assert!(owner.clone().await.is_err());
+        executor.cleanup_completed_tasks().await?;
+        let stop = executor.stop_task(&session_id).await;
+        let cancel = executor.cancel_task(&session_id).await;
+        let retained = executor
+            .running_tasks
+            .read()
+            .await
+            .get(&session_id)
+            .is_some_and(|current| current.same_owner(&owner));
+        std::fs::write(
+            log,
+            format!(
+                "stop={stop:?}\ncancel={cancel:?}\nretained={retained}\ncleanups={:?}\n",
+                cleanup.cleanups().await
+            ),
+        )?;
+        assert!(
+            stop.is_err() && cancel.is_err() && retained,
+            "log={}",
+            log.display()
+        );
+        assert!(cleanup.cleanups().await.is_empty());
+        test_log.succeeded = true;
+        Ok(())
+    }
+
+    async fn cancelled_stop_completion_sweep_case(
+        cancel: bool,
+        stop_after_snapshot: bool,
+    ) -> anyhow::Result<()> {
+        let mut test_log = RetirementTestLog::new("cancelled-stop-completion-sweep")?;
+        let log = &test_log.path;
+        std::fs::write(
+            log,
+            format!("cancel={cancel}\nstop_after_snapshot={stop_after_snapshot}\n"),
+        )?;
+        let result = async {
+            let (mut executor, store, session_id) =
+                create_executor_session_with_status(SessionStatus::Running).await?;
+            let cleanup = RecordingCleanupImageLauncher::new();
+            let probe = Arc::new(CompletionSweepTestProbe::default());
+            if stop_after_snapshot {
+                executor.completion_sweep_test_probe = Some(probe.clone());
+            }
+            let executor = Arc::new(executor.with_provider_native_image_launcher(cleanup.clone()));
+            let (requested, observed) = oneshot::channel();
+            let (release, pending) = oneshot::channel();
+            // Closing this sender also releases the controlled owner on error.
+            let owner = AgentProcessHandle::spawn_test_owner(move |token| async move {
+                let _ = requested.send(token.clone());
+                if !stop_after_snapshot {
+                    token.cancelled().await;
+                }
+                let _ = pending.await;
+                AgentProcessOutcome::failure(None, "fixture joined after cancellation/drain")
+            });
+            executor.running_tasks.write().await.insert(session_id.clone(), owner.clone());
+            let cancellation = timeout(Duration::from_secs(5), observed).await??;
+            let stop = async {
+                if cancel {
+                    executor.cancel_task(&session_id).await
+                } else {
+                    executor.stop_task(&session_id).await
+                }
+            };
+            let mut stop = Box::pin(stop);
+            let mut sweep = Box::pin(executor.cleanup_completed_tasks());
+            if stop_after_snapshot {
+                let _ = release.send(());
+                timeout(Duration::from_secs(5), owner.clone()).await??;
+                // Poll the collector to its real snapshot boundary first.
+                tokio::select! {
+                    result = &mut sweep => anyhow::bail!("collector bypassed snapshot barrier: {result:?}"),
+                    result = timeout(Duration::from_secs(5), probe.entered.notified()) => { result?; }
+                }
+                // Hold the registry read lock so the real stop helper requests
+                // cancellation but cannot erase the owner before this waiter drops.
+                let registry = executor.running_tasks.read().await;
+                tokio::select! {
+                    result = &mut stop => anyhow::bail!("stop bypassed registry lock: {result:?}"),
+                    result = timeout(Duration::from_secs(5), cancellation.cancelled()) => { result?; }
+                }
+                anyhow::ensure!(
+                    futures::poll!(&mut stop).is_pending(),
+                    "stop must still wait for registry write lock"
+                );
+                drop(stop);
+                drop(registry);
+                probe.release.notify_one();
+            } else {
+                tokio::select! {
+                    result = &mut stop => anyhow::bail!("stop retired before fixture release: {result:?}"),
+                    result = timeout(Duration::from_secs(5), cancellation.cancelled()) => { result?; }
+                }
+                drop(stop);
+                let _ = release.send(());
+                timeout(Duration::from_secs(5), owner.clone()).await??;
+            }
+            timeout(Duration::from_secs(5), &mut sweep).await??;
+            // Freeze observations before the retry can hide incorrect collector cleanup.
+            let retained = executor
+                .running_tasks
+                .read()
+                .await
+                .get(&session_id)
+                .is_some_and(|current| current.same_owner(&owner));
+            let before =
+                store.get_session(&session_id).await?.expect("fixture session").session.status;
+            let cleanup_before = cleanup.cleanups().await;
+            let events_before = store.get_session_events(&session_id).await?;
+            let no_failure = !events_before.iter().any(|event| {
+                matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Failed)
+            });
+            let retry = if cancel {
+                executor.cancel_task(&session_id).await
+            } else {
+                executor.stop_task(&session_id).await
+            };
+            let after =
+                store.get_session(&session_id).await?.expect("fixture session").session.status;
+            let cleanup_after = cleanup.cleanups().await;
+            std::fs::write(log, format!("cancel={cancel}\nstop_after_snapshot={stop_after_snapshot}\nretained={retained}\nbefore={before:?}\ncleanup_before={cleanup_before:?}\nno_failure={no_failure}\nretry={retry:?}\nafter={after:?}\ncleanup_after={cleanup_after:?}\n"))?;
+            retry?;
+            anyhow::ensure!(
+                retained
+                    && before == SessionStatus::Stopping
+                    && cleanup_before.is_empty()
+                    && no_failure,
+                "completion sweep stole cancelled stop ownership"
+            );
+            anyhow::ensure!(
+                after
+                    == if cancel {
+                        SessionStatus::Cancelled
+                    } else {
+                        SessionStatus::Stopped
+                    },
+                "retry lost requested terminal status"
+            );
+            anyhow::ensure!(
+                cleanup_after == vec![session_id.clone()],
+                "retry must perform exactly one provider cleanup"
+            );
+            anyhow::ensure!(
+                !executor.running_tasks.read().await.contains_key(&session_id),
+                "joined retry must remove owner"
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        test_log.succeeded = result.is_ok();
+        result.with_context(|| {
+            format!(
+                "full log: {} ({} bytes)",
+                log.display(),
+                std::fs::metadata(log).map_or(0, |m| m.len())
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_stop_finished_owner_survives_completion_sweep() -> anyhow::Result<()> {
+        cancelled_stop_completion_sweep_case(false, false).await
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_cancel_finished_owner_survives_completion_sweep() -> anyhow::Result<()>
+    {
+        cancelled_stop_completion_sweep_case(true, false).await
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_stop_after_completion_snapshot_retains_owner() -> anyhow::Result<()> {
+        cancelled_stop_completion_sweep_case(false, true).await
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_cancel_after_completion_snapshot_retains_owner() -> anyhow::Result<()> {
+        cancelled_stop_completion_sweep_case(true, true).await
     }
 
     #[test]
@@ -9843,7 +10527,7 @@ mod tests {
             .with_provider_native_image_launcher(cleanup_launcher.clone());
 
         let (started_tx, started_rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = agent_task_fixture(async move {
             let _ = started_tx.send(());
             std::future::pending::<AgentProcessOutcome>().await
         });
@@ -9885,7 +10569,7 @@ mod tests {
         let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
 
         let (started_tx, started_rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = agent_task_fixture(async move {
             let _ = started_tx.send(());
             std::future::pending::<AgentProcessOutcome>().await
         });
@@ -9920,7 +10604,7 @@ mod tests {
             create_executor_session_with_status(SessionStatus::Running).await?;
         let cleanup_launcher = RecordingCleanupImageLauncher::new();
         let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
-        let handle = tokio::spawn(async { AgentProcessOutcome::success(Some(0)) });
+        let handle = agent_task_fixture(async { AgentProcessOutcome::success(Some(0)) });
         while !handle.is_finished() {
             tokio::task::yield_now().await;
         }
@@ -9949,7 +10633,7 @@ mod tests {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
         let (finished_tx, finished_rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = agent_task_fixture(async move {
             let outcome =
                 AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully");
             let _ = finished_tx.send(());
@@ -9993,7 +10677,7 @@ mod tests {
         let (executor, store, session_id) =
             create_executor_session_with_status(SessionStatus::Running).await?;
         let (finished_tx, finished_rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = agent_task_fixture(async move {
             let outcome =
                 AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully")
                     .with_output_tails(
@@ -10033,7 +10717,7 @@ mod tests {
         let (executor, _store, session_id, task_id) =
             create_executor_session_linked_to_task("running", SessionStatus::Running).await?;
         let (finished_tx, finished_rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = agent_task_fixture(async move {
             let outcome =
                 AgentProcessOutcome::failure(Some(1), "agent process exited unsuccessfully");
             let _ = finished_tx.send(());
@@ -10068,7 +10752,7 @@ mod tests {
         let cleanup_launcher = RecordingCleanupImageLauncher::new();
         let executor = executor.with_provider_native_image_launcher(cleanup_launcher.clone());
         let (finished_tx, finished_rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = agent_task_fixture(async move {
             let outcome = AgentProcessOutcome::success(Some(0));
             let _ = finished_tx.send(());
             outcome
@@ -10255,7 +10939,7 @@ mod tests {
         let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
 
         let (started_tx, started_rx) = oneshot::channel();
-        let handle = tokio::spawn(async move {
+        let handle = agent_task_fixture(async move {
             let _ = started_tx.send(());
             std::future::pending::<AgentProcessOutcome>().await
         });

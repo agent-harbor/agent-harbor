@@ -172,9 +172,51 @@ impl EnrollmentAgentArgs {
         external_stop: Option<Arc<Notify>>,
         on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<()> {
-        let paths =
-            EnrollmentPaths::resolve(self.state_dir.as_deref(), self.control_socket.as_deref())
-                .context("resolve enrollment-daemon paths")?;
+        // Fleet Connect M2 (§2.4.4) splits one registry between two owners: this
+        // daemon runs the `operator` rows and the per-user daemon runs the
+        // `auto` rows. Both therefore have to resolve the same
+        // `enrollments.toml`, which is what `[enrollment] state-dir` declares
+        // and what `resolve_for_host` reads. Loading the merged configuration is
+        // best-effort: a malformed config file must not stop the per-host daemon
+        // from serving the enrollments already on disk.
+        let resolved_config = match crate::config::load_config(None, None, None) {
+            Ok(config) => config.resolved_json,
+            Err(err) => {
+                warn!(
+                    component = "ah-enrollment-daemon",
+                    error = %format!("{err:#}"),
+                    "could not load the merged configuration; falling back to the default \
+                     enrollment state dir"
+                );
+                serde_json::Value::Null
+            }
+        };
+        let paths = EnrollmentPaths::resolve_for_host(
+            &resolved_config,
+            self.state_dir.as_deref(),
+            self.control_socket.as_deref(),
+        )
+        .context("resolve enrollment-daemon paths")?;
+
+        // A `--state-dir` that disagrees with the configured one is the exact
+        // shape that produces two registries — this daemon's `operator` rows in
+        // one file, the per-user daemon's `auto` rows in another — so it is
+        // never allowed to be silent.
+        if let (Some(flag), Some(configured)) = (
+            self.state_dir.as_deref(),
+            crate::enroll::paths::configured_state_dir(&resolved_config),
+        ) {
+            if flag != configured.as_path() {
+                warn!(
+                    component = "ah-enrollment-daemon",
+                    flag_state_dir = %flag.display(),
+                    configured_state_dir = %configured.display(),
+                    "--state-dir overrides [enrollment] state-dir; the per-user daemon \
+                     resolves the configured directory, so `auto` and `operator` rows will \
+                     live in two different enrollments.toml files"
+                );
+            }
+        }
 
         info!(
             component = "ah-enrollment-daemon",
@@ -279,8 +321,15 @@ impl EnrollmentAgentArgs {
             ),
         }
 
-        state.pool.start(&registry).await;
-        state.log_initial_inventory(&registry).await;
+        // Fleet Connect M2 §2.4.4: `auto` rows belong to the per-user daemon
+        // (`ah server start`), which mints them, owns their lifetime and says
+        // Goodbye for them. This daemon is the §2.3 per-host multiplexer an
+        // operator installs; running the same auto row here too would open a
+        // second QUIC connection for one executor id and make the server
+        // arbitrate between two claimants of the same identity.
+        let operator_rows = operator_owned_rows(&registry);
+        state.pool.start(&operator_rows).await;
+        state.log_initial_inventory(&operator_rows).await;
 
         // M11: pick the secure bind variant when the groups resolved;
         // fall back to the legacy 0600 variant in dev mode.
@@ -628,6 +677,38 @@ async fn run_idle_ticker(
     }
 }
 
+/// The rows `ah server enrollment-agent` is responsible for: the operator-owned
+/// ones (Executor-Enrollment.md §2.3).
+///
+/// Fleet Connect M2 splits enrollment ownership by provenance rather than by
+/// file: `source = "auto"` rows are minted, connected and torn down by the
+/// per-user daemon (§2.4), and `source = "operator"` rows by this one. The
+/// registry stays a single file — `ah enroll list` still shows both, and
+/// `ah enroll install` still promotes an auto row in place — but exactly one
+/// process dials for any given row.
+///
+/// The registry's `default` is carried through unchanged: it names the
+/// enrollment local sessions use, which is an operator-facing choice, and
+/// dropping it here would silently change which enrollment untagged AHR records
+/// route to on an operator host.
+pub(crate) fn operator_owned_rows(registry: &EnrollmentRegistry) -> EnrollmentRegistry {
+    let enrollments: Vec<_> = registry
+        .enrollments
+        .iter()
+        .filter(|row| !row.is_daemon_owned())
+        .cloned()
+        .collect();
+    let default = registry
+        .default
+        .clone()
+        .filter(|name| enrollments.iter().any(|row| &row.name == name));
+    EnrollmentRegistry {
+        version: registry.version,
+        default,
+        enrollments,
+    }
+}
+
 /// In-memory view of the running daemon. M10 holds:
 /// - the [`EnrollmentPool`] (one task per enrollment),
 /// - the on-disk [`EnrollmentRegistry`] snapshot (so `reload` can
@@ -671,8 +752,10 @@ impl DaemonState {
         &self,
         new_registry: EnrollmentRegistry,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let triple = self.pool.reload(&new_registry).await;
-        *self.registry.write().await = new_registry;
+        // Fleet Connect M2 §2.4.4: only operator rows are this daemon's to run.
+        let operator_rows = operator_owned_rows(&new_registry);
+        let triple = self.pool.reload(&operator_rows).await;
+        *self.registry.write().await = operator_rows;
         triple
     }
 
@@ -680,7 +763,7 @@ impl DaemonState {
     /// runtime `RuntimeState` is squashed into the M9 `Active|Paused`
     /// public shape so the existing control-protocol clients don't
     /// have to learn the M10 vocabulary in the same release.
-    pub(crate) async fn snapshot_status(&self) -> Vec<EnrollmentStatus> {
+    pub async fn snapshot_status(&self) -> Vec<EnrollmentStatus> {
         let default = self.pool.current_default().await;
         let entries = self.pool.list().await;
         let mut out = Vec::with_capacity(entries.len());
@@ -699,6 +782,12 @@ impl DaemonState {
                 // §2.4.4: the row's provenance travels with its status so the
                 // CLI can distinguish daemon-owned rows from operator rows.
                 source: handle.entry.source,
+                // Fleet Connect M3: re-mint activity travels with the status for
+                // the same reason the error does — it is the difference between
+                // "not connected and doing something about it" and "not
+                // connected and not".
+                remint_attempts: status.remint_attempts,
+                remints_succeeded: status.remints_succeeded,
             });
         }
         out

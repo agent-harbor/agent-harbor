@@ -5,7 +5,7 @@
 //! write-ahead).
 //!
 //! This is the durable local realization of R1 and R2 from
-//! [`specs/Public/Task-Resource-Management.md`] §2:
+//! [`specs/Task-Resource-Management.md`] §2:
 //!
 //! - **R1 — persist intent before allocation (write-ahead).** The branch
 //!   (ownership root) and a per-resource **intent** row (`state=creating`, the

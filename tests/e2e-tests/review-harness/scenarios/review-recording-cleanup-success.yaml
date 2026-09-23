@@ -4,7 +4,7 @@
 # The mocked PROVIDER for `review_shutdown_removes_projected_credentials_but_
 # keeps_recording_artifacts`. The REAL `claude` binary runs; only the upstream
 # LLM is simulated, per the policy at
-# `specs/Public/ah-workflow-commands.milestones.org` ("no test may reach a real
+# `milestones/ah-workflow-commands.milestones.org` ("no test may reach a real
 # cloud LLM service ... Everything below that seam is the real thing: the real
 # agent binary, the real argv contract, the real session files, the real
 # launcher").

@@ -113,7 +113,7 @@ pub struct VmLifecycleEvent {
 /// owns these tables on the host and there is no per-tenant cloud
 /// account isolation at this layer (the adapter binary discovered on
 /// PATH determines the auth scope — see
-/// `specs/Public/Cloud-VM-Adapter-Protocol.md` §6).
+/// `specs/Cloud-VM-Adapter-Protocol.md` §6).
 pub struct VmLifecycleStore<'a> {
     pool: &'a AnyPool,
 }

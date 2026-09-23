@@ -15,7 +15,7 @@
 //!   * `provision_prefers_local_then_falls_back_to_download`
 //!
 //! @tag ah-remote-session ssh-remote-sessions m11 provision download loopback
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
@@ -175,7 +175,7 @@ async fn assert_remote_has_downloader(executor: &SshRemoteExecutor) {
 /// checksum mismatch is rejected.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m11 provision download loopback
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn provision_download_from_url_checksum_verified() {
     use_short_socket_tmpdir();
@@ -321,7 +321,7 @@ async fn provision_download_from_url_checksum_verified() {
 /// download); when absent (no usable local path) the download fallback runs.
 ///
 /// @tag ah-remote-session ssh-remote-sessions m11 provision policy loopback
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn provision_prefers_local_then_falls_back_to_download() {
     use_short_socket_tmpdir();

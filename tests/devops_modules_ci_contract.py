@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import os
@@ -25,14 +26,38 @@ FLAKE_LOCK = ROOT / "flake.lock"
 JUSTFILE = ROOT / "Justfile"
 BENCHMARK_RUNNER = ROOT / "scripts" / "run-ci-benchmarks.sh"
 CONTRACT_RUNNER = ROOT / "tests" / "devops-modules-ci-contract-test"
+PLATFORM_IDENTITY_ORACLES = (
+    ROOT / "tests" / "ah_migrate_reproducibility_contract.py",
+    ROOT / "tests" / "nix_flake_output_contract.py",
+)
 
 SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
-EXPECTED_SETUP_CALLS = 50
-EXPECTED_PLATFORM_REV = "5df0808867e42ed82fe4cbac755d298439810c7a"
+# Kept in step with tests/attic_workflow_contract.py's EXPECTED_CALLERS, which
+# owns the reviewed per-workflow breakdown of these calls.
+EXPECTED_SETUP_CALLS = 55
+
+# The runner housekeeping steps call `nix-collect-garbage`, and every such call
+# is deliberately suffixed with `|| true` so that a failed reclamation never
+# fails the build. That resilience has a cost: a MISSPELLED FLAG is swallowed
+# too, so the garbage collection silently never happens and the runners slowly
+# fill up while CI still reports the step green. That is exactly what happened
+# with `--older-than`, which no Nix release has ever accepted -- the runners
+# (Nix 2.32.8) answered `error: unrecognised flag '--older-than'` on every
+# build for as long as the typo survived, with no red signal anywhere.
+#
+# So the accepted flags are pinned here from the documented synopsis:
+#   nix-collect-garbage [--delete-old] [-d] [--delete-older-than period]
+#                       [--max-freed bytes] [--dry-run]
+# https://nix.dev/manual/nix/2.32/command-ref/nix-collect-garbage
+GC_COMMAND = "nix-collect-garbage"
+GC_ALLOWED_FLAGS = frozenset(
+    {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
+)
+EXPECTED_PLATFORM_REV = "90fa859d82d5f6a0d37091cb44e186e07102380f"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1789663669,
-    "narHash": "sha256-lynzS53OfpOqAhznhy++1XOzR+mXYeuFx1ySZyl+UeY=",
+    "lastModified": 1790151718,
+    "narHash": "sha256-iPxo16rdAe0V3lodSSOBX2d9liNdUfjkLSjlphMWs6E=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
@@ -57,6 +82,16 @@ EXPECTED_ORIGINAL_IDENTITY = {
     "repo": "devops-modules",
     "type": "github",
 }
+# The benchmark workflow must route every toolchain call through a Just recipe
+# instead of invoking Cargo or Python itself. The token may not be PRECEDED by a
+# word character or a hyphen, so a hyphenated *recipe name* such as
+# `just sweep-cargo-target` -- which is the routing this contract demands -- is
+# not mistaken for a bare invocation, while `cargo`, `cargo build`,
+# `cargo-nextest`, `./cargo`, `/usr/bin/python3`, `python` and `python3` all
+# still match and are still rejected. The trailing `\b` is what keeps
+# `cargo-nextest` caught: a command may END in a hyphenated suffix, it may not
+# BEGIN with one.
+BARE_TOOLCHAIN_INVOCATION = re.compile(r"(?<![\w-])(?:cargo|python3?)\b")
 EXPECTED_SETUP_INPUTS = {
     "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
     "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
@@ -223,6 +258,29 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         f"expected {EXPECTED_SETUP_CALLS} exact setup-nix calls, found {setup_calls}",
     )
 
+    # Every `nix-collect-garbage` invocation is `|| true`-guarded, so a bogus
+    # flag cannot fail the step -- it just silently turns reclamation into a
+    # no-op. Validate the flags statically instead, naming the offender and the
+    # accepted set so the fix is obvious from the message alone.
+    for path, text in sorted(workflow_sources.items(), key=lambda item: item[0].name):
+        for number, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped.startswith(GC_COMMAND):
+                continue
+            for token in stripped.split():
+                if not token.startswith("-"):
+                    continue
+                flag = token.split("=", 1)[0]
+                require(
+                    flag in GC_ALLOWED_FLAGS,
+                    f"{path.name}:{number}: {GC_COMMAND} got unsupported flag "
+                    f"{flag!r}; Nix accepts only "
+                    f"{', '.join(sorted(GC_ALLOWED_FLAGS))}. Note the `|| true` "
+                    f"on this line means Nix's own 'unrecognised flag' error "
+                    f"CANNOT fail the step -- reclamation would silently "
+                    f"become a no-op. Did you mean '--delete-older-than'?",
+                )
+
     require(
         flake.count('nixos-modules.url = "github:metacraft-labs/devops-modules";') == 1,
         "flake input must retain its key while selecting devops-modules exactly once",
@@ -273,6 +331,28 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         effective_platform_revision() == EXPECTED_PLATFORM_REV,
         "platform submodule and Nix input must consume the exact landed dev revision",
     )
+    # A lock/gitlink-only bump previously stranded the executable Nix fixture
+    # oracle. Parse literal review constants, never execute or trust whatever
+    # identity a candidate lock or module computes for itself.
+    for oracle in PLATFORM_IDENTITY_ORACLES:
+        assignments = {}
+        for node in ast.parse(source_for(oracle, overrides)).body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name) and target.id in (
+                    "PLATFORM_REV", "PLATFORM_NAR", "PLATFORM_LAST_MODIFIED"
+                ):
+                    require(target.id not in assignments, "duplicate platform review constant")
+                    require(isinstance(node.value, ast.Constant), "platform review constant must be literal")
+                    assignments[target.id] = node.value.value
+        require(
+            assignments == {
+                "PLATFORM_REV": EXPECTED_PLATFORM_REV,
+                "PLATFORM_NAR": EXPECTED_PLATFORM_LOCKED_IDENTITY["narHash"],
+                "PLATFORM_LAST_MODIFIED": EXPECTED_PLATFORM_LOCKED_IDENTITY["lastModified"],
+            },
+            f"platform executable review identity drifted: {oracle.name}",
+        )
 
     bench_job = job_block(benchmark, "bench", "benchmarks.yml")
     token = step_block(
@@ -381,7 +461,7 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         "workflow input expression reached benchmark command text",
     )
     require(
-        re.search(r"\b(?:cargo|python3?)\b", benchmark) is None,
+        BARE_TOOLCHAIN_INVOCATION.search(benchmark) is None,
         "benchmark workflow must not invoke bare Cargo or Python",
     )
     require(
@@ -449,6 +529,13 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
     require("ARGS=" not in benchmark_runner, "benchmark runner must not flatten argv")
 
     lint_job = job_block(ci, "lint", "ci.yml")
+    # An explicit interpreter also avoids a leading quoted executable being
+    # misparsed by the native Windows Just -> Git Bash command-line boundary.
+    require(
+        recipe_body(justfile, "test-devops-modules-ci-contract")
+        == ['@bash "{{root-dir}}/tests/devops-modules-ci-contract-test"'],
+        "shared CI contract must retain its native-safe, fail-closed Just entry",
+    )
     gate = step_block(
         lint_job, "Verify shared CI source and benchmark workflow", "ci.yml/lint"
     )
@@ -505,6 +592,44 @@ def source_mutation_tests() -> int:
     }
     expect_rejected(all_workflow_overrides, "delete all setup actions")
     mutations += 1
+
+    # The garbage-collection flag guard. `--older-than` is the exact historical
+    # typo: it is `|| true`-guarded, so it produced a green step while Nix
+    # rejected the flag and reclaimed nothing. Each mutation must be caught
+    # STATICALLY, because no runtime signal exists to catch it.
+    gc_workflow = WORKFLOW_DIR / "nix-ci.yml"
+    gc_text = read(gc_workflow)
+    require(
+        gc_text.count(f"{GC_COMMAND} --delete-older-than") >= 2,
+        "nix-ci.yml must retain its reclamation calls for this mutation to bite",
+    )
+    for bogus, label in (
+        ("--older-than", "the historical unrecognised-flag typo"),
+        ("--delete-older", "a truncated reclamation flag"),
+        ("--remove-older-than", "an invented reclamation flag"),
+    ):
+        expect_rejected(
+            {
+                gc_workflow: gc_text.replace(
+                    f"{GC_COMMAND} --delete-older-than", f"{GC_COMMAND} {bogus}", 1
+                )
+            },
+            f"nix-collect-garbage {bogus} ({label})",
+        )
+        mutations += 1
+
+    # Positive control: the guard must not be a blanket flag ban. A legitimate
+    # documented flag on the same line has to keep passing, otherwise the three
+    # rejections above would prove nothing about flag VALIDITY.
+    validate_sources(
+        {
+            gc_workflow: gc_text.replace(
+                f"{GC_COMMAND} --delete-older-than 2d",
+                f"{GC_COMMAND} --delete-older-than 2d --max-freed 1000000 --dry-run",
+                1,
+            )
+        }
+    )
 
     bench_job = job_block(benchmark, "bench", "benchmarks.yml")
     token = step_block(
@@ -602,6 +727,43 @@ def source_mutation_tests() -> int:
     ):
         expect_rejected(
             {BENCHMARK_WORKFLOW: benchmark.replace(needle, replacement, 1)}, label
+        )
+        mutations += 1
+
+    # Pin the exact boundary semantics of BARE_TOOLCHAIN_INVOCATION. The
+    # reclaim step is free-form shell, so these mutants are caught by the
+    # bare-toolchain oracle itself rather than by a neighbouring structural
+    # assertion. The unmutated line -- `just sweep-cargo-target ...` -- is the
+    # positive control: validate_sources() above accepts it.
+    sweep_line = "          just sweep-cargo-target --max-age-hours=0 --orphans || true"
+    require(
+        benchmark.count(sweep_line) == 1,
+        "benchmark reclaim-step fixture missing",
+    )
+    for replacement, label in (
+        (
+            "          cargo sweep --max-age-hours=0 --orphans || true",
+            "bare Cargo in the reclaim step",
+        ),
+        (
+            "          cargo-nextest sweep --orphans || true",
+            "hyphen-SUFFIXED Cargo wrapper in the reclaim step",
+        ),
+        (
+            "          ./cargo sweep --orphans || true",
+            "path-qualified Cargo in the reclaim step",
+        ),
+        (
+            "          /usr/bin/python3 scripts/sweep.py || true",
+            "absolute-path Python in the reclaim step",
+        ),
+        (
+            "          python scripts/sweep.py || true",
+            "bare Python 2-style invocation in the reclaim step",
+        ),
+    ):
+        expect_rejected(
+            {BENCHMARK_WORKFLOW: benchmark.replace(sweep_line, replacement, 1)}, label
         )
         mutations += 1
 
@@ -749,6 +911,38 @@ def source_mutation_tests() -> int:
         "disable contract runner",
     )
     mutations += 1
+    for hostile, label in (
+        ('@"{{root-dir}}/tests/devops-modules-ci-contract-test"',
+         "restore native-unsafe leading quoted executable"),
+        ("@true", "bypass shared CI contract Just entry"),
+    ):
+        expect_rejected(
+            {
+                JUSTFILE: justfile.replace(
+                    '@bash "{{root-dir}}/tests/devops-modules-ci-contract-test"',
+                    hostile,
+                    1,
+                )
+            },
+            label,
+        )
+        mutations += 1
+    for oracle in PLATFORM_IDENTITY_ORACLES:
+        source = read(oracle)
+        for original, hostile in (
+            (f'PLATFORM_REV = "{EXPECTED_PLATFORM_REV}"',
+             'PLATFORM_REV = "2c915bc5e06dfcdbd0bd65eca83fc806d89ba7b8"'),
+            (f'PLATFORM_NAR = "{EXPECTED_PLATFORM_LOCKED_IDENTITY["narHash"]}"',
+             'PLATFORM_NAR = "sha256-INCOMPATIBLE"'),
+            (f'PLATFORM_LAST_MODIFIED = {EXPECTED_PLATFORM_LOCKED_IDENTITY["lastModified"]}',
+             'PLATFORM_LAST_MODIFIED = 1789531230'),
+        ):
+            require(source.count(original) == 1, "cross-oracle mutation requires one literal")
+            expect_rejected(
+                {oracle: source.replace(original, hostile, 1)},
+                f"stale executable review constant in {oracle.name}: {original}",
+            )
+            mutations += 1
     return mutations
 
 

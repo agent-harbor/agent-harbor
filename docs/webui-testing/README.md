@@ -30,7 +30,7 @@ The WebUI has 300+ comprehensive tests across 7 layers, achieving:
 
 ### Reference
 
-- **[Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md)** - Complete testing strategy
+- **[Testing Architecture](../../specs/WebUI-Testing-Architecture.md)** - Complete testing strategy
   - Architecture principles (MVVM, Effect.ts, scenarios)
   - Test organization and layers
   - Test execution and CI/CD
@@ -187,7 +187,7 @@ webui/
 
 1. **Start here**: Read [How to Run Tests](./How-To-Run-Tests.md)
 2. **Run tests locally**: `just webui-test-unit`
-3. **Read architecture**: [Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md)
+3. **Read architecture**: [Testing Architecture](../../specs/WebUI-Testing-Architecture.md)
 4. **Write first test**: Follow [How to Write Tests](./How-To-Write-Tests.md)
 
 ### For Test Authors
@@ -199,7 +199,7 @@ webui/
 
 ### For Maintainers
 
-1. **Architecture overview**: [Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md)
+1. **Architecture overview**: [Testing Architecture](../../specs/WebUI-Testing-Architecture.md)
 2. **Quality standards**: [Best Practices](./Best-Practices.md)
 3. **CI integration**: See `.github/workflows/webui-tests.yml`
 4. **Test health monitoring**: Run `just webui-test-all` regularly
@@ -351,14 +351,14 @@ Our testing achieves the following success criteria:
 
 ### WebUI Documentation
 
-- [WebUI PRD](../../specs/Public/WebUI-PRD.md) - Product requirements
-- [WebUI Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md) - Complete architecture
-- [WebUI Status](../../specs/Public/WebUI-E2E-Testing.status.org) - Implementation status
+- [WebUI PRD](../../specs/WebUI-PRD.md) - Product requirements
+- [WebUI Testing Architecture](../../specs/WebUI-Testing-Architecture.md) - Complete architecture
+- [WebUI Status](../../specs/WebUI-E2E-Testing.status.org) - Implementation status
 - [WebUI App README](../../webui/app/README.md) - Application overview
 
 ### Testing References
 
-- [TUI Testing Architecture](../../specs/Public/TUI-Testing-Architecture.md) - Reference implementation
+- [TUI Testing Architecture](../../specs/TUI-Testing-Architecture.md) - Reference implementation
 - [E2E Tests Design](../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md) - Scenario format
 - [Effect.ts Testing](https://effect.website/docs/testing/introduction) - Effect.ts docs
 - [SolidJS Testing](https://docs.solidjs.com/guides/testing) - SolidJS docs

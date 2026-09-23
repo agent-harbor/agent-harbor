@@ -16,7 +16,7 @@
 //! - **Agent-harbor executor**: Starts the loop driver in the background. The
 //!   loop driver creates task-scoped sessions for the selected strategy.
 //!
-//! See: specs/Public/Long-Horizon-Task-Execution.md for the Task/Session model.
+//! See: specs/Long-Horizon-Task-Execution.md for the Task/Session model.
 
 use crate::config::{DeploymentMode, ExecutionConfig};
 use crate::error::{ServerError, ServerResult};
@@ -851,6 +851,7 @@ fn misspelled_budget_field_in(body: &[u8]) -> Option<String> {
 pub async fn create_task(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     body_bytes: axum::body::Bytes,
 ) -> ServerResult<(StatusCode, Json<CreateTaskResponse>)> {
@@ -949,7 +950,7 @@ pub async fn create_task(
                 // literal stands in for the key it did not configure, and
                 // `ah_agents::llm_credentials` lists it so it can never
                 // displace a credential the operator exported for themselves.
-                // See specs/Public/LLM-Request-Capture.md §"Credential
+                // See specs/LLM-Request-Capture.md §"Credential
                 // precedence for a proxied agent".
                 api_key: ah_agents::llm_credentials::REST_DEFAULT_PROVIDER_PLACEHOLDER_KEY
                     .to_string(),
@@ -1243,11 +1244,26 @@ pub async fn create_task(
         id: Some(ah_local_db::TaskId(task_id.clone())),
         prompt: request.prompt.clone(),
         workspace_path,
-        // This OSS handler is scoped only by `TenantContext`; it carries no
-        // authenticated per-user identity (that flows in the commercial platform
-        // layer, which stamps the owning user for Platform-Analytics PM0). Leave
-        // the attribution unset here.
-        created_by_user_id: None,
+        // WHOSE task this is. Beyond Platform-Analytics PM0's attribution, this
+        // is the principal Fleet Connect M1 (§2.4.5) places the task's sessions
+        // for: a self-enrolled machine is owner-scoped, and `create_sub_session`
+        // reads the requesting principal off this column, because the SDK token
+        // a `spawnSession` arrives with names no user.
+        //
+        // Only a REAL principal is recorded. A single-user deployment resolves
+        // none, and it deliberately does not get the synthetic owner id the
+        // self-enroll mint anchors that deployment's executors to: this column
+        // is also PM0's attribution join key, and manufacturing a user there
+        // would put a person in the analytics who does not exist. The placement
+        // side supplies that anchor instead — see `owner_principal` — so the two
+        // agree about who the single user is without this column having to
+        // claim it.
+        created_by_user_id: principal
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
     };
     task_store_db.create(&task_params).await.map_err(|e| {
         tracing::error!(error = %e, task_id = %task_id, "Failed to create task record");
@@ -2032,7 +2048,7 @@ pub async fn create_task(
     }
 
     // 201 Created, per the `POST /api/v1/tasks` contract in
-    // specs/Public/REST-Service/API.md (and this handler's own utoipa
+    // specs/REST-Service/API.md (and this handler's own utoipa
     // annotation above). Returning a bare `Json` serialized as 200 OK, which
     // contradicted both.
     Ok((
@@ -3621,7 +3637,7 @@ pub struct CloseTaskResponse {
 /// no agent, so it has no session to stop, and neither route could ever end it.
 ///
 /// Ending it matters for two reasons, one of them a credential lifetime.
-/// `specs/Public/Task-Orchestration-SDK.md` promises that a task-scoped SDK
+/// `specs/Task-Orchestration-SDK.md` promises that a task-scoped SDK
 /// token "expires when the task reaches a terminal status", and
 /// [`crate::sdk_auth::ensure_task_not_terminal`] is the code that keeps that
 /// promise — it is the *only* early revocation there is, since the JWT's own
@@ -5521,15 +5537,15 @@ mod tests {
             "runtime": { "type": "disabled" },
             "agents": [{ "type": "claude-code", "version": "latest", "settings": { "model": "sonnet" } }],
             "output": { "format": "text", "flavor": "native" },
-            "contextFiles": ["specs/Public/Auth.md", "specs/Public/Login.md"]
+            "contextFiles": ["specs/Auth.md", "specs/Login.md"]
         });
 
         let request: CreateTaskRequest = serde_json::from_value(json).expect("should deserialize");
         assert_eq!(
             request.context_files,
             Some(vec![
-                "specs/Public/Auth.md".to_string(),
-                "specs/Public/Login.md".to_string()
+                "specs/Auth.md".to_string(),
+                "specs/Login.md".to_string()
             ])
         );
     }

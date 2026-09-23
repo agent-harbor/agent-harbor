@@ -21,8 +21,8 @@
 //! @tag session-sharing
 //! @tag multi-participant
 //! @tag e2e
-//! @spec specs/Public/Session-Sharing.md
-//! @spec specs/Public/Session-Sharing.milestones.org
+//! @spec specs/Session-Sharing.md
+//! @spec milestones/Session-Sharing.milestones.org
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -1446,9 +1446,10 @@ impl DaemonState {
              mount point (e.g. within AH_test_zfs/test_dataset) rather than creating separate \
              ZFS pools or operating on host system datasets.\n\n\
              To change allowed datasets, modify --allowed-zfs-dataset flags in \
-             scripts/start-ah-fs-snapshots-daemon.sh, or remove all flags to disable restrictions.",
+             scripts/start-ah-fs-snapshots-daemon.sh.{}",
             dataset,
             self.allowed_zfs_datasets.join(", "),
+            removing_flags_guidance(),
         ))
     }
 
@@ -1548,9 +1549,10 @@ impl DaemonState {
              'just create-test-filesystems'. Tests should create repos inside the test Btrfs \
              subvolume rather than creating separate Btrfs loop devices.\n\n\
              To change allowed paths, modify --allowed-btrfs-path flags in \
-             scripts/start-ah-fs-snapshots-daemon.sh, or remove all flags to disable restrictions.",
+             scripts/start-ah-fs-snapshots-daemon.sh.{}",
             path,
             self.allowed_btrfs_paths.join(", "),
+            removing_flags_guidance(),
         ))
     }
 
@@ -3686,6 +3688,22 @@ fn canonicalize_best_effort(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Explain what dropping every allowlist flag actually does.
+///
+/// This is deliberately colocated with [`unrestricted_required_msg`] so the
+/// two operator-facing explanations of the same rule cannot drift apart: an
+/// empty allowlist means "reject everything" in production, and only
+/// `--unrestricted` (or dev mode) restores the legacy default-open behaviour.
+/// Guidance that instead reads "remove all flags to disable restrictions"
+/// would send a production operator looking for a way out of a daemon that is
+/// refusing every request, and the only thing they would find is the
+/// default-open switch.
+fn removing_flags_guidance() -> &'static str {
+    " Removing every flag does NOT disable restrictions: with no allowlist the daemon fails \
+     CLOSED and rejects every operation, unless it was started with --unrestricted or in dev \
+     mode (AH_DEV_MODE=1). Prefer widening the allowlist over opting into default-open."
+}
+
 /// Error message returned when a destroy/clone is attempted with no
 /// allowlist configured and the daemon is not in unrestricted mode.
 fn unrestricted_required_msg(kind: &str, target: &str) -> String {
@@ -4675,23 +4693,56 @@ mod security_regression_tests {
             }
         }
 
+        /// Quote a path for a POSIX `sh` script that is generated, written to
+        /// disk and then executed by the code under test.
+        fn sh_quote(path: &std::path::Path) -> String {
+            let mut quoted = String::from("'");
+            for character in path.to_string_lossy().chars() {
+                if character == '\'' {
+                    quoted.push_str("'\\''");
+                } else {
+                    quoted.push(character);
+                }
+            }
+            quoted.push('\'');
+            quoted
+        }
+
         let _env_guard = crate::operations::ZFS_TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().expect("create fake ZFS directory");
         let fake_bin = temp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).expect("create fake ZFS bin directory");
         let fake_zfs = fake_bin.join("zfs");
         let marker = temp.path().join("renewal-started");
+        // Created by the test once it has issued the racing exact delete and
+        // observed that the fence held. Until it exists, the fake `zfs set`
+        // blocks, so the daemon's ZFS mutation lock is provably still held.
+        let release = temp.path().join("renewal-release");
         let log_path = write_zfs_security_test_log(
             "zfs-dispatch-serializes-renewal-against-exact-delete",
             "production dispatcher must not enter exact deletion while substrate renewal is active\n",
         );
+        // Absolute, so the transcript the fake writes does not depend on the
+        // child inheriting the test's working directory, and so the path this
+        // test prints on failure can be opened without knowing that directory.
+        let log_path = std::fs::canonicalize(&log_path).unwrap_or(log_path);
         let _failure_log = FailureLog(log_path.clone());
+        // The transcript and marker locations are baked into the script rather
+        // than passed through the environment. `PATH` still has to travel that
+        // way — it is the only channel the production resolver reads — but the
+        // two data paths do not, and coupling them to it made a delivery
+        // failure indistinguishable from a dispatch failure: both produce a
+        // transcript of exactly the header's length and no marker.
         std::fs::write(
             &fake_zfs,
-            r#"#!/bin/sh
-printf 'zfs' >> "$AH_FAKE_ZFS_LOG"
-for arg in "$@"; do printf '\t%s' "$arg" >> "$AH_FAKE_ZFS_LOG"; done
-printf '\n' >> "$AH_FAKE_ZFS_LOG"
+            format!(
+                r#"#!/bin/sh
+ah_log={log}
+ah_marker={marker}
+ah_release={release}
+printf 'zfs' >> "$ah_log"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$ah_log"; done
+printf '\n' >> "$ah_log"
 if [ "$1" = "get" ]; then
   printf 'ah:owner\tah-local\tlocal\n'
   printf 'ah:branch\tbranch-race\tlocal\n'
@@ -4701,19 +4752,43 @@ if [ "$1" = "get" ]; then
   exit 0
 fi
 if [ "$1" = "set" ]; then
-  printf 'renewal-start\n' >> "$AH_FAKE_ZFS_LOG"
-  : > "$AH_FAKE_ZFS_RENEWAL_MARKER"
-  sleep 1
-  printf 'renewal-end\n' >> "$AH_FAKE_ZFS_LOG"
+  printf 'renewal-start\n' >> "$ah_log"
+  : > "$ah_marker"
+  # Hold the renewal inside its substrate mutation until the test releases it.
+  # This used to be `sleep 1`, which made the test's own fence observation a
+  # race against a wall clock: the test had to notice the marker, spawn the
+  # exact delete and sample it, all within whatever was left of that second.
+  # Losing the race did not merely flake -- it turned the ordering assertions
+  # into no-ops, because a renewal that had already returned trivially
+  # "precedes" the delete. Blocking on an explicit release file removes the
+  # clock from the security property entirely.
+  #
+  # The bound is fail-closed, not a fallback: if the release never arrives the
+  # fake exits non-zero, the renewal reports an error, and the test fails
+  # loudly on the renewal assertion instead of passing vacuously.
+  waited=0
+  while [ ! -e "$ah_release" ]; do
+    if [ "$waited" -ge 300 ]; then
+      printf 'renewal-release-timeout\n' >> "$ah_log"
+      exit 90
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  printf 'renewal-end\n' >> "$ah_log"
   exit 0
 fi
 if [ "$1" = "list" ]; then
-  printf '%s\n' "${6:-${5:-${2:-pool/work-ah_branch_branch-race}}}"
+  printf '%s\n' "${{6:-${{5:-${{2:-pool/work-ah_branch_branch-race}}}}}}"
   exit 0
 fi
 if [ "$1" = "destroy" ]; then exit 0; fi
 exit 99
 "#,
+                log = sh_quote(&log_path),
+                marker = sh_quote(&marker),
+                release = sh_quote(&release),
+            ),
         )
         .expect("write fake ZFS executable");
         let mut permissions =
@@ -4726,8 +4801,6 @@ exit 99
         path.push(":");
         path.push(previous_path.unwrap_or_default());
         let _path_guard = EnvGuard::set("PATH", path);
-        let _log_guard = EnvGuard::set("AH_FAKE_ZFS_LOG", &log_path);
-        let _marker_guard = EnvGuard::set("AH_FAKE_ZFS_RENEWAL_MARKER", &marker);
 
         let state = Arc::new(state_with_allowlist(
             vec!["pool/work".to_string()],
@@ -4756,17 +4829,82 @@ exit 99
                 .await
         });
 
-        for _ in 0..200 {
+        // Liveness only. Reaching the substrate mutation costs three child
+        // processes -- `zfs get` twice from identity validation, then `zfs set`
+        // -- each a `fork`/`exec` of `/bin/sh` on a runner that is compiling the
+        // workspace and running the rest of the catalog at the same time.
+        //
+        // The previous bound was 2 s, and it was measurably too small: the
+        // macOS lane failed here while the renewal went on to return
+        // `Success([])`, and `handle_zfs_renew_lease` reaches its only
+        // `Response::success()` (operations.rs) solely by falling out of the
+        // `zfs set` loop -- so the fake's `set` branch had run and had created
+        // this marker, after the sampling window closed. Nothing about the
+        // property under test depends on how long that takes; with the release
+        // handshake above, the renewal waits for the test rather than the other
+        // way round, so this bound may be generous without becoming lenient.
+        const MARKER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+        const MARKER_POLL_ATTEMPTS: u32 = 3_000; // 30 s
+        for _ in 0..MARKER_POLL_ATTEMPTS {
             if marker.exists() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(MARKER_POLL_INTERVAL).await;
         }
-        assert!(
-            marker.exists(),
-            "renewal never reached its substrate mutation; log={}",
-            log_path.display()
-        );
+        if !marker.exists() {
+            // The renewal's own `Response` is by far the most diagnostic value
+            // in this test, and it used to be thrown away: the assertion fired
+            // while the task was still in flight, so a failure could say only
+            // that the substrate mutation was not reached, never why. Collect
+            // it under a bound — a genuinely wedged renewal still fails the
+            // test rather than hanging it — and record it alongside the state
+            // of the fake tool, so the transcript distinguishes "the
+            // dispatcher refused the request" from "the fake was never
+            // reachable".
+            // Unblock the fake before collecting the outcome. On this path the
+            // test is already failing; leaving an `sh` parked in the release
+            // wait would only add an orphan and hide the renewal's real result
+            // behind a timeout that this branch itself caused.
+            let _ = std::fs::write(&release, b"release\n");
+            let outcome =
+                match tokio::time::timeout(std::time::Duration::from_secs(5), renewal).await {
+                    Ok(Ok(Response::Error(message))) => {
+                        format!(
+                            "renewal returned Error({})",
+                            String::from_utf8_lossy(&message)
+                        )
+                    }
+                    Ok(Ok(response)) => format!("renewal returned {response:?}"),
+                    Ok(Err(error)) => format!("renewal task panicked or was cancelled: {error}"),
+                    Err(_) => "renewal was still running 5s after the marker deadline".to_string(),
+                };
+            let diagnostics = format!(
+                "{outcome}\nfake_zfs={} present={}\nmarker={} present={}\n",
+                fake_zfs.display(),
+                fake_zfs.exists(),
+                marker.display(),
+                marker.exists(),
+            );
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+                let _ = file.write_all(diagnostics.as_bytes());
+            }
+            // The log file lives on the runner and is never uploaded, so the
+            // discriminator has to travel in the panic message itself: a
+            // `Success` response with the marker present after the join means
+            // the renewal did reach `zfs set` and this deadline simply closed
+            // first, which is a different defect from the fake being
+            // unreachable. That distinction was invisible in CI before.
+            panic!(
+                "renewal never reached its substrate mutation within {:?}; {outcome}; \
+                 marker_present_after_join={}; fake_zfs_present={}; log={} ({} bytes)",
+                MARKER_POLL_INTERVAL * MARKER_POLL_ATTEMPTS,
+                marker.exists(),
+                fake_zfs.exists(),
+                log_path.display(),
+                std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0),
+            );
+        }
 
         let delete_state = Arc::clone(&state);
         let delete_target = target.clone();
@@ -4800,6 +4938,12 @@ exit 99
             "exact deletion mutated ZFS before renewal completed; log={}",
             log_path.display()
         );
+
+        // Both fence observations above were made while the renewal was
+        // provably still inside `zfs set`, because the fake blocks there until
+        // this file appears. Release it only now, so neither assertion could
+        // have been satisfied by a renewal that had already finished.
+        std::fs::write(&release, b"release\n").expect("release the in-flight renewal");
 
         assert!(
             matches!(renewal.await.expect("join renewal"), Response::Success(_)),
@@ -4869,6 +5013,52 @@ exit 99
         assert!(state.validate_zfs_dataset("pool/ok@snap1").is_ok());
         assert!(state.validate_zfs_dataset("pool/ok/child").is_ok());
         assert!(state.validate_zfs_dataset("pool/ok-ah_clone_42").is_ok());
+    }
+
+    /// The out-of-allowlist denial messages must not tell an operator that
+    /// dropping every flag disables restrictions. That advice was true only
+    /// under the old default-open behaviour; the validators now fail closed,
+    /// so following it leaves the daemon rejecting everything and points the
+    /// reader at `--unrestricted` as the apparent remedy. Assert the accurate
+    /// guidance instead, for both the ZFS and Btrfs messages.
+    #[test]
+    fn restriction_denials_do_not_advise_removing_the_allowlist() {
+        let log = write_zfs_security_test_log(
+            "restriction-denial-guidance",
+            "verifies out-of-allowlist denials describe fail-closed behaviour accurately\n",
+        );
+        // Match the crate convention: on panic the guard prints the log path
+        // and its size so a failing run points at the artifact directly.
+        let _failure_log = FailureLog(log.clone());
+        let state = state_with_allowlist(
+            vec!["pool/ok".to_string()],
+            vec!["/srv/ok".to_string()],
+            false,
+        );
+
+        let zfs = state.validate_zfs_dataset("pool/elsewhere").expect_err("expected ZFS denial");
+        let btrfs = state.validate_btrfs_path("/srv/elsewhere").expect_err("expected Btrfs denial");
+
+        for (kind, message) in [("ZFS", &zfs), ("Btrfs", &btrfs)] {
+            assert!(
+                !message.contains("remove all flags to disable restrictions"),
+                "{kind} denial still advises removing every flag to disable restrictions; \
+                 the validators fail closed. message={message:?}; log={}",
+                log.display()
+            );
+            assert!(
+                message.contains("fails CLOSED"),
+                "{kind} denial does not state that an empty allowlist fails closed; \
+                 message={message:?}; log={}",
+                log.display()
+            );
+            assert!(
+                message.contains("--unrestricted") && message.contains("AH_DEV_MODE=1"),
+                "{kind} denial does not name the two real default-open switches; \
+                 message={message:?}; log={}",
+                log.display()
+            );
+        }
     }
 
     #[test]

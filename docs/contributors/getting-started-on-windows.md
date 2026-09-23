@@ -128,8 +128,9 @@ the same reason — they cannot live in a per-user content-addressed store:
   source with the pinned Go toolchain), and PostgreSQL — `postgres`,
   `initdb`, `pg_ctl`, `psql`, `createdb` and friends, from the community
   Windows x64 build, backing the multi-tenant development mode and the
-  PostgreSQL cases in `crates/ah-local-db/tests/tenant_to_org_migration.rs`,
-  which stand up their own ephemeral cluster.
+  PostgreSQL cases in `crates/ah-local-db/tests/migration_policy.rs` and
+  `legacy_database_recreation.rs`, which `scripts/with-ephemeral-postgres.sh`
+  runs against an ephemeral cluster.
 - The AI coding-agent CLIs are packages as well: `claude`, `codex`,
   `codex-acp`, `copilot`, `goose` and `opencode` are realized as real
   `.exe` files, which is what lets the harness's `which::which(...)` lookups

@@ -3,9 +3,9 @@
 
 //! `FsConfig::case_sensitivity` behaviour, pinned in **both** directions.
 //!
-//! `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` declares
+//! `specs/AgentHarborFS/AgentHarborFS-Core.md` declares
 //! `CaseSensitivity { Sensitive, InsensitivePreserving }`, and
-//! `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 requires the
+//! `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 requires the
 //! shim and the AgentHarborFS server to canonicalize Windows path forms
 //! consistently, listing *"case-preserving but case-insensitive lookup"*
 //! alongside 8.3 short names and alternate data streams.

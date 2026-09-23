@@ -16,7 +16,7 @@
  * All dependencies (REST client, CLI executor, LLM client, template loader) are
  * injected so that tests can supply mocks without spawning real agents or servers.
  *
- * @see specs/Public/Manager-Agent-Invocations.md §Heartbeat decision
+ * @see specs/Manager-Agent-Invocations.md §Heartbeat decision
  * @see ah-lib/agents/manager/Heartbeat-Decision.md
  * @see ah-lib/agents/manager/Answer-Implementer-Question.md
  */

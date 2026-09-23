@@ -29,7 +29,7 @@
  * ├── feedback-requests/         # Any feedback requests created
  * └── SUMMARY.md                 # Auto-generated summary for review
  *
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org
+ * @see specs/Long-Horizon-Loop-Driver.status.org
  */
 
 import * as fs from 'node:fs/promises';

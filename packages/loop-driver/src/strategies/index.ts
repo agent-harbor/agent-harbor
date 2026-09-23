@@ -7,7 +7,7 @@
  * Provides execution strategies that determine how tasks are executed
  * based on the Start-Up Agent's decision.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Task-Execution.md
  */
 
 export { OneOffStrategy, createOneOffStrategy } from './one-off.js';
@@ -65,7 +65,7 @@ export function getStrategy(strategy: Strategy, apiBaseUrl?: string): ExecutionS
     case 'CUSTOM':
       // The default implementation of CUSTOM is the Curated Backlog Loop —
       // a persistent backlog file accumulates open items, completed iterations,
-      // and worked-example commit SHAs. See specs/Public/Long-Horizon-Task-Execution.md
+      // and worked-example commit SHAs. See specs/Long-Horizon-Task-Execution.md
       // (CUSTOM LOOP Strategy) for design rationale.
       return new CuratedBacklogStrategy();
 

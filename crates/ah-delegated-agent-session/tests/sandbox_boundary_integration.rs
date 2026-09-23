@@ -18,7 +18,7 @@
 //! ## Why "bwrap is available" is a hard requirement here
 //!
 //! The Wave F deferral note in
-//! `specs/Public/Delegated-Agent-Layer.milestones.org` § F.13
+//! `milestones/Delegated-Agent-Layer.milestones.org` § F.13
 //! explicitly tracks the production sandbox provisioner as the
 //! prerequisite for points 38 + 39 — the milestone status flips only
 //! when the production path is verified end-to-end.  If `bwrap` is

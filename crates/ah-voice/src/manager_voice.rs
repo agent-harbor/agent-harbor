@@ -4,7 +4,7 @@
 //! Live-manager voice prompt and call-state models.
 //!
 //! These types form the deterministic VMC1 foundation described in
-//! `specs/Public/Voice-Channel.md`. They are transport-neutral so WebUI,
+//! `specs/Voice-Channel.md`. They are transport-neutral so WebUI,
 //! Telegram, desktop capture, and future realtime bridges can share the same
 //! prompt snapshot and serialized call-state contract.
 

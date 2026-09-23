@@ -144,7 +144,7 @@ pub struct Hello {
     /// support) that omit this field receive an empty `Vec` via
     /// `#[serde(default)]`.
     ///
-    /// [Executor Enrollment §6.8 Hello extension]: ../../../../specs/Public/Executor-Enrollment.md
+    /// [Executor Enrollment §6.8 Hello extension]: ../../../../specs/Executor-Enrollment.md
     #[serde(default)]
     pub features: Vec<FeatureDescriptor>,
 
@@ -261,6 +261,40 @@ pub struct HelloAck {
     pub authorized_at: DateTime<Utc>,
 }
 
+/// The exact [`HelloAck::message`] an access point returns when the presented
+/// SVID is not active in its issuance store — unknown serial, expired issuance,
+/// or revoked identity (Executor-Enrollment.md §6.7.1, "the reaped executor's
+/// SVID is revoked").
+///
+/// This is a **contract between the two sides**, not a log string. The executor
+/// has to tell "the server refused my identity" (which is recoverable only by
+/// re-running the §2.4.2 mint) from "the handshake failed" (which is recoverable
+/// by retrying with the same identity), and the only channel the `HelloAck`
+/// carries that information on is its message. Both sides therefore go through
+/// this constant and [`hello_ack_refused_for_svid`] rather than spelling the
+/// sentence out twice, so a reworded refusal cannot silently turn revocation
+/// recovery into an endless reconnect loop.
+pub const HELLO_ACK_SVID_NOT_ACTIVE: &str = "executor SVID is unknown, expired, or revoked";
+
+/// Whether a rejecting [`HelloAck`] refused the executor's **identity** rather
+/// than something about this particular connection attempt.
+///
+/// Matching is on the [`HELLO_ACK_SVID_NOT_ACTIVE`] marker, with a lower-cased
+/// "revoked" fallback so an access point running an older or a differently
+/// worded build is still classified correctly — erring toward recovery, because
+/// a spurious re-mint costs one rate-limited round trip while a missed one
+/// leaves the machine out of the fleet until a human intervenes.
+pub fn hello_ack_refused_for_svid(message: Option<&str>) -> bool {
+    let Some(message) = message else {
+        return false;
+    };
+    if message.contains(HELLO_ACK_SVID_NOT_ACTIVE) {
+        return true;
+    }
+    let lowered = message.to_ascii_lowercase();
+    lowered.contains("revoked") || lowered.contains("svid is unknown")
+}
+
 /// Periodic heartbeat sent by executor to maintain connection liveness.
 ///
 /// The authz_context is included to continuously validate tenant binding
@@ -296,7 +330,7 @@ pub struct Heartbeat {
     /// form (a pre-M8.e executor's heartbeats), and `0` on either side
     /// is treated as "no drift information; skip the comparison".
     ///
-    /// [Executor Enrollment §6.8 "Heartbeat extension"]: ../../../../specs/Public/Executor-Enrollment.md
+    /// [Executor Enrollment §6.8 "Heartbeat extension"]: ../../../../specs/Executor-Enrollment.md
     #[serde(default)]
     pub feature_set_hash: FeatureSetHash,
 
@@ -311,7 +345,7 @@ pub struct Heartbeat {
     /// Backward compatible: defaults to `None` when missing from the
     /// wire form.
     ///
-    /// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Public/Executor-Enrollment.md
+    /// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Executor-Enrollment.md
     #[serde(default)]
     pub feature_health_diff: Option<FeatureHealthDiff>,
 }
@@ -384,7 +418,7 @@ impl Heartbeat {
 /// carries its current full `Vec<FeatureDescriptor>` and the
 /// authoritative hash. See [Executor Enrollment §6.8].
 ///
-/// [Executor Enrollment §6.8]: ../../../../specs/Public/Executor-Enrollment.md
+/// [Executor Enrollment §6.8]: ../../../../specs/Executor-Enrollment.md
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeaturesReannounceRequest {
     /// The executor whose inventory the server wants refreshed. Always
@@ -651,6 +685,73 @@ pub enum ControlMessage {
     /// Executor→server reply to a [`FeaturesReannounceRequest`] (M8.e).
     /// See [`FeaturesReannounceResponse`].
     FeaturesReannounceResponse(FeaturesReannounceResponse),
+
+    /// Server→executor request to attach to a session's live terminal
+    /// (Fleet-Connect M9). Opens a long-lived bidirectional stream whose body,
+    /// after the answer below, is the follower protocol verbatim.
+    AttachSessionTerminal(AttachSessionTerminal),
+
+    /// Executor→server: the attach succeeded (Fleet-Connect M9).
+    AttachOk(AttachOk),
+
+    /// Executor→server: the attach was refused (Fleet-Connect M9).
+    AttachErr(AttachErr),
+}
+
+/// Attach to a session's live terminal over the enrollment channel.
+///
+/// Carries only what the executor needs to resolve and size the attachment.
+/// The follower frames that follow are NOT described here: the stream becomes
+/// a byte pipe after the answer, which is what keeps the protocol
+/// single-sourced in `ah-passthrough-protocol` and means a future frame type
+/// needs no change on this path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachSessionTerminal {
+    pub session_id: String,
+    /// Which execution within the session. `None` means the live leader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    /// `"rw"` or `"ro"`. Resolved server-side, and enforced AGAIN by the
+    /// executor: it drops keystrokes on a read-only stream rather than
+    /// trusting this field to have been set honestly.
+    pub mode: String,
+    /// `"from_last_clear"` (default), `"none"`, or `"bytes:<n>"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    /// The connection generation this attach belongs to.
+    ///
+    /// Echoed back on the stream so frames from a superseded transport are
+    /// fenced: a reconnect that raced an in-flight attach must not have its
+    /// output mixed into the new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_epoch: Option<u64>,
+}
+
+/// The executor accepted an attach.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachOk {
+    /// The execution actually attached to, which the caller may not have named.
+    pub execution_id: String,
+    /// The negotiated PTY size — the smallest across live attachments, so it
+    /// may differ from what this client asked for.
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_epoch: Option<u64>,
+}
+
+/// The executor refused an attach.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachErr {
+    /// `session_not_found`, `no_live_execution`, or `already_terminal`.
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl ControlMessage {
@@ -675,6 +776,12 @@ impl ControlMessage {
             // control stream and don't carry org_id (M8.e).
             ControlMessage::FeaturesReannounceRequest(_) => None,
             ControlMessage::FeaturesReannounceResponse(_) => None,
+            // Attach messages ride a stream the connection already
+            // tenant-bound, exactly as the tunnel messages do. Carrying an
+            // org_id here would invite trusting it.
+            ControlMessage::AttachSessionTerminal(_) => None,
+            ControlMessage::AttachOk(_) => None,
+            ControlMessage::AttachErr(_) => None,
         }
     }
 
@@ -717,6 +824,13 @@ impl ControlMessage {
             // already-authenticated connection (M8.e).
             ControlMessage::FeaturesReannounceRequest(_) => Ok(()),
             ControlMessage::FeaturesReannounceResponse(_) => Ok(()),
+            // Attach messages ride the already-authenticated stream, as the
+            // tunnel messages do: the tenant was bound when the connection was
+            // established, and re-deriving it from a field the peer supplies
+            // would weaken that, not strengthen it.
+            ControlMessage::AttachSessionTerminal(_) => Ok(()),
+            ControlMessage::AttachOk(_) => Ok(()),
+            ControlMessage::AttachErr(_) => Ok(()),
         }
     }
 }
@@ -1276,5 +1390,36 @@ mod tests {
         );
         assert_eq!(resp.org_id(), None);
         assert!(resp.validate_tenant("any-tenant").is_ok());
+    }
+
+    /// Fleet Connect M3: the executor's whole revocation-recovery decision
+    /// hangs off this classifier, so it must say "re-run the mint" for the
+    /// refusal the access point actually sends and for the older/differently
+    /// worded variants it might meet across a version skew — and must NOT say
+    /// it for an ordinary per-attempt rejection.
+    #[test]
+    fn hello_ack_svid_refusal_is_told_apart_from_a_transient_rejection() {
+        assert!(hello_ack_refused_for_svid(Some(HELLO_ACK_SVID_NOT_ACTIVE)));
+        assert!(hello_ack_refused_for_svid(Some(&format!(
+            "rejecting executor: {HELLO_ACK_SVID_NOT_ACTIVE} (serial 00ff)"
+        ))));
+        // Version skew: an access point wording it differently still has to be
+        // classified as an identity refusal, because a missed one leaves the
+        // machine out of the fleet until a human intervenes.
+        assert!(hello_ack_refused_for_svid(Some(
+            "executor SVID has been REVOKED"
+        )));
+        assert!(hello_ack_refused_for_svid(Some("SVID is unknown here")));
+
+        // …and the things that are not identity refusals must not trigger a
+        // mint: a spurious re-mint burns the user's §2.4.5 rate-limit budget.
+        assert!(!hello_ack_refused_for_svid(None));
+        assert!(!hello_ack_refused_for_svid(Some("")));
+        assert!(!hello_ack_refused_for_svid(Some(
+            "executor tenant mismatch: expected org-a"
+        )));
+        assert!(!hello_ack_refused_for_svid(Some(
+            "gateway claim is held by another node"
+        )));
     }
 }

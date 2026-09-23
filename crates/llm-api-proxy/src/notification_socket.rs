@@ -106,12 +106,12 @@ pub enum ExpectedEventRequest {
     /// mode, or forwards a body it could not fully scan in `on` mode. The
     /// **secret value is never carried** — only its neutral placeholder name,
     /// occurrence counts, direction, and a non-sensitive reason. See
-    /// `specs/Public/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
+    /// `specs/AHR-Event-Fusion.md` → *Outbound Secret Shielding Events*.
     Shielding(ShieldingEventData),
     /// An agent-initiated **question** the proxy extracted from a genuine
     /// question tool call (`request_user_input`, `AskUserQuestion`, `ask_user`,
     /// …) BEFORE the agent rendered it (the "earliest signal" of
-    /// `specs/Public/AHR-Event-Fusion.md`).
+    /// `specs/AHR-Event-Fusion.md`).
     ///
     /// This carries the FULL question content (prompt, kind, options,
     /// `tool_use_id`) so the native-TUI question pipe can park with the

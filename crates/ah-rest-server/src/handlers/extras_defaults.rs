@@ -25,8 +25,8 @@
 //!   is never resurrected by a higher-scope enable. It then re-reads and returns
 //!   the updated view.
 //!
-//! See `specs/Public/Extras.md` §"Configuration-Backed Enablement" and
-//! `specs/Public/REST-Service/API.md` §"Extras".
+//! See `specs/Extras.md` §"Configuration-Backed Enablement" and
+//! `specs/REST-Service/API.md` §"Extras".
 
 use std::collections::BTreeMap;
 

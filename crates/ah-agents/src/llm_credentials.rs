@@ -4,14 +4,14 @@
 //! Which credential a proxied agent CLI presents, and to which variables.
 //!
 //! Pinning an agent at Agent Harbor's LLM proxy is unconditional: the base-URL
-//! variables in `specs/Public/LLM-Request-Capture.md` are always set, so the
+//! variables in `specs/LLM-Request-Capture.md` are always set, so the
 //! traffic always reaches the proxy. The CREDENTIAL is not unconditional, and
 //! this module is the one place that decides it — for all three launch paths,
 //! so `ah ask`'s dispatch, `ah agent start`'s session and the REST server's
 //! task executor cannot drift apart.
 //!
 //! The precedence, stated in
-//! `specs/Public/LLM-Request-Capture.md` §"Credential precedence for a proxied
+//! `specs/LLM-Request-Capture.md` §"Credential precedence for a proxied
 //! agent":
 //!
 //! 1. A real credential configured FOR THE DEPLOYMENT

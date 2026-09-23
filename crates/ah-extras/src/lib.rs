@@ -11,7 +11,7 @@
 //! translation) and EX3 (layered config) build on:
 //!
 //! - [`schema`] mirrors the `extra.toml` manifest format defined in
-//!   [`specs/Public/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Extras.md)
+//!   [`specs/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extras.md)
 //!   (`name`, `version`, `description`, `[[skills]]`, `[[mcp_servers]]`,
 //!   `[[credentials]]`, `[[plugins]]`, `[requires]`). All structs use
 //!   `#[serde(deny_unknown_fields)]` so typos surface as errors, and the
@@ -30,21 +30,31 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod active_proxy;
 pub mod audit;
+pub mod capability;
 pub mod enablement;
 pub mod entitlement;
 pub mod floor;
 pub mod fragment;
+pub mod grants;
+pub mod install;
 pub mod manage;
 pub mod market;
 pub mod options;
 pub mod org;
+pub mod part_requests;
+mod payload;
 pub mod provenance;
 pub mod resolver;
+mod revision;
 pub mod revocation;
 pub mod role;
+pub mod runtime_grant_projection;
 pub mod schema;
 pub mod store;
+pub mod update;
+pub mod update_policy;
 
 pub use enablement::{
     DisabledExclusion, EntitlementRefusal, ExtraFacts, ResolvedEnablement, resolve_enablement,
@@ -58,9 +68,23 @@ pub use fragment::{
     clear_disabled, disabled_extras, effective_enabled_set, enabled_flags, has_enabled_key,
     option_value, remove_enabled,
 };
-pub use market::{PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry};
+pub use grants::{
+    ApprovalStatus, GrantBinding, GrantError, GrantRole, PartGrant, PartGrantState,
+    RepositoryNarrowing, ResolvedPart, RuntimeSupport, TrustedGrants, TrustedScope, resolve_part,
+};
+pub use install::{
+    FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
+    InstallOutcome, InstallRequest, JournalRead, LoadedFragment, PendingEntry, PendingInstall,
+    RecoveryReport, UnresolvedJournal, install_verified_extra, pending_installs,
+    recover_interrupted_installs,
+};
+pub use market::{
+    PublishedArtifact, PublisherDesignation, PublisherIdentity, Registry, VerifiedArtifact,
+    VerifiedFetch,
+};
 pub use options::{WithSelector, parse_with_selector};
 pub use org::OrgContext;
+pub use part_requests::{PartRequests, derive_part_requests};
 pub use provenance::{ExtraProvenance, InstallSource, TrustClass};
 pub use resolver::{EffectiveExtraSet, ExtraRef, resolve};
 pub use revocation::{Revocation, RevocationList};
@@ -68,9 +92,17 @@ pub use role::{
     ResolvedRoleExtras, ReviewAgent, RoleExtras, RoleIneligibleExtra, parse_role_with,
     parse_role_without, resolve_role_extras,
 };
+pub use runtime_grant_projection::{
+    BrokeredUse, CollectingGrantAudit, DenialCause, GrantAuditSink, GrantReceipt, GrantState,
+    LayeredGrantState, RuntimeGrant, RuntimeGrantBroker, RuntimeGrantError, RuntimeGrantProjection,
+    UseDecision,
+};
 pub use schema::{
-    Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption, InjectTarget,
-    McpServer, OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin,
+    ActiveProxyPlugin, Credential, CredentialKind, Extra, ExtraError, ExtraManifest, ExtraOption,
+    InjectTarget, McpServer, OptionType, OptionValue, Plugin, Pricing, Requires, Skill, UiPlugin,
     VersionIdentity, interpolate_options, load_extra,
 };
 pub use store::{DirExtraStore, ExtraStore, extras_store_root, extras_store_roots};
+pub use update::{
+    InstalledRecordError, PlannedUpdate, UpdateError, apply_update, installed_revision, plan_update,
+};

@@ -44,6 +44,7 @@ pub mod autostart;
 pub mod tray;
 mod view_model;
 
+pub use ah_core::resident::autostart::{AutostartPlatform, AutostartSpec, SYSTEM_COMMAND_RUNNER};
 pub use animation::{
     HIDE_ANIMATION_DURATION, LauncherAnimationController, LauncherAnimationEffect,
     LauncherAnimationEffectKind, LauncherAnimationPhase, MAX_HIDE_ANIMATION_DURATION,
@@ -58,12 +59,14 @@ pub use audio::{
     parse_audio_device_selection, strip_leader_phrase, wav_data_is_effectively_empty_or_silent,
 };
 pub use autostart::{
-    AutostartAction, AutostartPaths, AutostartPlatform, AutostartReport, AutostartSpec,
-    AutostartTarget, CommandRunner, CommandSpec, SystemCommandRunner, install_for_current_platform,
-    install_linux, install_macos, install_windows, render_linux_systemd_unit,
-    render_macos_launchd_plist, render_windows_run_value, uninstall_for_current_platform,
-    uninstall_linux, uninstall_macos, uninstall_windows, windows_install_command,
-    windows_uninstall_command,
+    APP_ID, APP_NAME, AutostartAction, AutostartError, AutostartOutcome, AutostartPaths,
+    AutostartState, AutostartStatus, CommandOutput, CommandRunner, CommandSpec, LingerState,
+    SYSTEMD_UNIT_NAME, StartScope, SystemCommandRunner, TIER1_APP, WINDOWS_RUN_KEY_PATH,
+    WINDOWS_RUN_VALUE_NAME, install_for_current_platform, install_linux, install_macos,
+    install_windows, render_linux_systemd_unit, render_macos_launchd_plist,
+    render_windows_run_value, status_for_current_platform, tier1_spec, tier1_spec_for_current_exe,
+    uninstall_for_current_platform, uninstall_linux, uninstall_macos, uninstall_windows,
+    windows_install_command, windows_uninstall_command,
 };
 pub use tray::{
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayAudioState,
@@ -1863,7 +1866,7 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
         control_sock_path.clone().into_os_string(),
     ));
 
-    let opts = ah_daemon::EnsureDaemonOptions {
+    let opts = ah_server::EnsureDaemonOptions {
         pid_file_path,
         control_sock_path,
         spawn_args: vec![
@@ -1876,14 +1879,14 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
         ],
         spawn_env,
         expected_version: None,
-        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: Duration::from_secs(10),
     };
 
-    let stream = ah_daemon::ensure_daemon_running(opts)
+    let stream = ah_server::ensure_daemon_running(opts)
         .await
         .map_err(|err| format!("ensuring unified daemon is running: {err}"))?;
-    let task_manager = ah_daemon::rpc::client::RpcTaskManager::connect(stream)
+    let task_manager = ah_server::rpc::client::RpcTaskManager::connect(stream)
         .await
         .map_err(|err| format!("connecting RpcTaskManager to daemon control socket: {err}"))?;
     let session_launcher = build_tier1_session_launcher()?;
@@ -1921,7 +1924,7 @@ fn tier1_daemon_pid_file_path() -> PathBuf {
     env::var_os("AH_DAEMON_PID_FILE")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(ah_daemon::paths::default_pid_file_path)
+        .unwrap_or_else(ah_server::paths::default_pid_file_path)
 }
 
 #[cfg(unix)]
@@ -1929,7 +1932,7 @@ fn tier1_daemon_control_socket_path() -> PathBuf {
     env::var_os("AH_DAEMON_CONTROL_SOCK")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(ah_daemon::paths::default_control_socket_path)
+        .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
 #[cfg(not(unix))]
@@ -2534,7 +2537,7 @@ fn apply_visual_capture_scenario(
                 view_model.set_allow_web_search(true);
                 view_model.set_allow_containers(true);
                 view_model.set_context_summary("Keep public API stable; prefer narrow patches.");
-                view_model.set_attachments("specs/Public/Slint-Tier1-Launcher-PRD.md");
+                view_model.set_attachments("specs/Slint-Tier1-Launcher-PRD.md");
                 view_model.update_prompt_autocomplete(prompt);
             }
             VisualCaptureScenarioKind::ChatEmpty => {
@@ -2723,17 +2726,25 @@ fn visual_capture_backend_label() -> &'static str {
 
 fn install_autostart(binary_path: Option<PathBuf>) -> anyhow::Result<()> {
     let spec = match binary_path {
-        Some(path) => AutostartSpec::new(path),
-        None => AutostartSpec::current_exe()?,
+        Some(path) => autostart::tier1_spec(path),
+        None => autostart::tier1_spec_for_current_exe()?,
     };
-    let report = install_for_current_platform(&spec)?;
-    write_diagnostic(format_args!("ah-tier1 install: {}", report.summary()));
+    let outcome = install_for_current_platform(&spec)?;
+    write_diagnostic(format_args!(
+        "ah-tier1 install: {} — {}",
+        outcome.action.as_str(),
+        outcome.status.summary()
+    ));
     Ok(())
 }
 
 fn uninstall_autostart() -> anyhow::Result<()> {
-    let report = uninstall_for_current_platform()?;
-    write_diagnostic(format_args!("ah-tier1 uninstall: {}", report.summary()));
+    let outcome = uninstall_for_current_platform()?;
+    write_diagnostic(format_args!(
+        "ah-tier1 uninstall: {} — {}",
+        outcome.action.as_str(),
+        outcome.status.summary()
+    ));
     Ok(())
 }
 

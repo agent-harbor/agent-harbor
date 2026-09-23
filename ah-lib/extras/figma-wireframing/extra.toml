@@ -3,7 +3,7 @@
 # extra.toml — the first-class `figma-wireframing` Extra.
 #
 # This is the motivating worked example of the Extras initiative
-# (specs/Public/Extras.md): the Figma wireframing setup that a user once
+# (specs/Extras.md): the Figma wireframing setup that a user once
 # wired by hand — the official Figma MCP server, a Figma personal-access
 # token, and the `figma-wireframing` skill — collapses into ONE Extra
 # declaration. `ah` ships this Extra in its standard library (ah-lib), so

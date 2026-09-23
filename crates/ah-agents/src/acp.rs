@@ -398,7 +398,7 @@ impl AgentExecutor for AcpAgent {
 
         // IMPORTANT: Do NOT set HOME for `ah tui acp-client` itself.
         //
-        // HOME modification policy (see specs/Public/Credentials-Management.md):
+        // HOME modification policy (see specs/Credentials-Management.md):
         // - `ah tui acp-client` inherits the user's HOME to discover its own config files
         // - Only the actual ACP agent (e.g., claude-code-acp, codex-acp) should run with
         //   a session-specific HOME when using custom credentials

@@ -77,7 +77,7 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
       // keeps every option whose score is > 0, so NOTHING was ever filtered:
       // the dropdown showed the full list no matter what the user typed, and
       // the PRD's "Dropdown with fuzzy search using TOM Select"
-      // (`specs/Public/WebUI-PRD.md`, both the Repository and Branch selector
+      // (`specs/WebUI-PRD.md`, both the Repository and Branch selector
       // sections) did not actually work.
       //
       // A defensive object form is still accepted so a future TOM Select that

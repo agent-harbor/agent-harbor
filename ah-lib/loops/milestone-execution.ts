@@ -8,7 +8,7 @@
  * coordination → N independent reviewers → supervisor — and differ only in what
  * happens BETWEEN iterations: rigid runs the fixed cadence, smart additionally
  * asks a mostly-stateless Manager whether to keep going, widen the review, or
- * stop. That is Axis A as `specs/Public/Adaptive-Execution-Loops.milestones.org`
+ * stop. That is Axis A as `milestones/Adaptive-Execution-Loops.milestones.org`
  * (line 18-22) defines it, and it is the same split
  * `ah-lib/loops/refinement.ts` makes for `ah spec refine`.
  *
@@ -23,7 +23,7 @@
  * 2. **Every transition is recorded through the SDK.** `milestone_started`,
  *    `supervisor_decision` and `milestone_completed` are appended with
  *    `sdk.appendMilestoneEntry`, the task-scoped append-only log
- *    (`specs/Public/Task-Orchestration-SDK.md` §appendMilestoneEntry), so the
+ *    (`specs/Task-Orchestration-SDK.md` §appendMilestoneEntry), so the
  *    audit trail is written by the server against the task rather than by the
  *    loop editing org text.
  *

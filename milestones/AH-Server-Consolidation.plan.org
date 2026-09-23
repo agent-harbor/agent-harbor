@@ -1,0 +1,1944 @@
+#+TITLE: AH Server Consolidation — retire `ah daemon`, fold REST + fleet QUIC into `ah server start`
+
+* Document
+  :PROPERTIES:
+  :CUSTOM_ID: ah-server-consolidation-plan
+  :next_steps: SC1 — author both specs; main loop reviews and commits. SC2 starts after the specs land.
+  :last_updated: 2026-06-12
+  :current_milestone: SC1 in progress (this plan + Project-VM-Recipes.md)
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Materialize the single-topology architecture in [[file:../specs/REST-Service/API.md][REST-Service/API.md §"Single-topology architecture"]] by collapsing the parallel `ah daemon` and `ah server start` (access-point) processes into ONE long-lived per-host server that owns REST + fleet QUIC + AHR aggregation, and back the recipe-driven Layer-3 image build pipeline described in [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md]] with a real `ah vm build` implementation that the new server can drive.
+  :related_specs: [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md]], [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]], [[file:Legacy-Retirement-Integration.plan.org][Legacy-Retirement-Integration.plan.org]]
+  :END:
+
+  This is the **SC** ("Server Consolidation") track, a follow-up to
+  the **LR** track in [[file:Legacy-Retirement-Integration.plan.org][Legacy-Retirement-Integration.plan.org]]. LR1
+  through LR4 wired the new enrollment stack into the live `ah agent
+  start --sandbox vm` flow and retired the M4-M6 SSH-tunnel transport.
+  What LR left in place is the *two-process* topology on the host: a
+  long-lived `ah daemon serve` owning REST + recording aggregation +
+  ACP gateway + tray data, and a *separate* `ah server start`
+  (access-point) owning the fleet QUIC endpoint that enrolled
+  executors connect back to. The single-topology architecture in
+  [[file:../specs/REST-Service/API.md][REST-Service/API.md §"Single-topology architecture"]] says there is
+  one server per host; the LR track stopped short of making that
+  true.
+
+  SC1 ships the two specs that pin the contract (this plan plus
+  [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md]]). SC2 collapses `ah daemon` into `ah server
+  start`. SC3 verifies LR4 end-to-end against the consolidated
+  server. SC4 implements the `ah-vm-recipe` crate plus the `ah vm
+  {build,gc,promote,inspect,push}` CLI subcommands per
+  [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md]]. SC5 authors agent-harbor's own
+  `.ah/vm-recipe.toml` and dogfoods `ah vm build`. SC6 closes the
+  loop with a public demo: `ah codex --sandbox vm --project-image
+  ah-macos-agent-harbor` runs codex against a freshly built Layer-3
+  image with stdout streamed back to the host terminal via QUIC.
+
+  Goal of the consolidated server:
+
+  - **One** long-lived `ah server start` process per OS user.
+  - Hosts REST/SSE (today's `ah daemon serve`), fleet QUIC (today's
+    `ah server start` access-point), AHR aggregation, the
+    `TaskManager` socket, the ACP UDS bridge, the tray-metrics SSE
+    endpoint.
+  - Auto-spawned by any first `ah` invocation that needs it (the
+    auto-daemonization machinery already proven by
+    [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] §_On-demand spawn_).
+  - Acts as the local **server** in the single-topology model; the
+    co-resident `ah server enrollment-agent` (LR1) is the **executor**
+    that enrolls with it the same way a cloud VM's executor enrolls
+    with a remote server. Two processes; clean responsibilities;
+    same shape locally and remotely.
+
+* Milestones
+
+** SC1: Author specs
+   :PROPERTIES:
+   :STATUS: completed
+   :spec_anchor: this plan + Project-VM-Recipes.md
+   :END:
+
+   Write the two missing specs that pin the consolidation contract
+   and the recipe-driven Layer-3 build pipeline. SC2-SC6 implement
+   what these specs describe.
+
+*** Deliverables
+    - [X] [[file:../specs/Project-VM-Recipes.md][specs/Project-VM-Recipes.md]] — user-facing recipe
+      format + CLI surface + driver semantics + cache-key
+      composition + backend interaction notes.
+    - [X] [[file:AH-Server-Consolidation.plan.org][milestones/AH-Server-Consolidation.plan.org]] — this file.
+
+*** Verification
+    - test_name: spec_files_exist_and_are_non_empty
+      description: |
+        REGRESSION TEST. Asserts `specs/Project-VM-Recipes.md`
+        and `milestones/AH-Server-Consolidation.plan.org` are
+        present in the working tree and exceed a minimum byte count
+        (catches accidental truncation during merge / cherry-pick).
+      status: pending
+
+*** Key source files
+    - specs/Project-VM-Recipes.md (NEW)
+    - milestones/AH-Server-Consolidation.plan.org (NEW; this file)
+
+** SC2: Consolidate REST + fleet QUIC into `ah server start`
+   :PROPERTIES:
+   :STATUS: planned
+   :spec_anchor: REST-Service/API.md §"Single-topology architecture" + Auto-Daemonization.md
+   :END:
+
+   Collapse `ah daemon` into `ah server start`. The unified `ah
+   server start` becomes the single long-lived host-level process
+   that all CLI commands auto-spawn. `ah daemon serve` and the
+   `ah webui` shim go away; the auto-daemonization machinery
+   (PID file discovery, socket cleanup, hot upgrade) moves into the
+   server's lifecycle. The `ah server enrollment-agent` daemon
+   (LR1) is unchanged and continues to be the per-host executor
+   that enrolls with the local server.
+
+*** Deliverables
+    *Code moves.*
+
+
+    - [ ] Move the lifecycle skeleton from `crates/ah-cli/src/daemon.rs`
+      into `crates/ah-cli/src/server/start.rs` (currently the
+      `AccessPointArgs::run` body in
+      `crates/ah-cli/src/agent/access_point.rs:1307`). Specifically
+      port:
+      - The `ServeArgs` REST flags (`--rest-host`, `--rest-port`,
+        `--no-rest`, `--webui-pid-file`, `--no-acp`, `--acp-sock`,
+        `--task-manager-sock`, `--no-recording`, `--recordings-dir`,
+        `--remote-server`, `--target-tokens-per-sec`,
+        `--idle-timeout`, `--pid-file`, `--control-sock`,
+        `--upgrade-from`, `--daemon-child`). Source:
+        `crates/ah-cli/src/daemon.rs:78-167`.
+      - The PID-file write + stale-detection + hot-upgrade dance
+        (`crates/ah-cli/src/daemon.rs:1080-1192`).
+      - The REST listener bind + Axum server construction
+        (`crates/ah-cli/src/daemon.rs:1211-1492`), including the
+        token-encryption-key wiring (`AH_TOKEN_ENCRYPTION_KEY_PATH`)
+        and the platform-bot token source plumbing
+        (`AH_PLATFORM_BOT_TOKEN_FILE` / `AH_PLATFORM_BOT_TOKEN`).
+      - The control socket / ACP UDS / task-manager UDS bind loop
+        (the `tokio::select!` accept-or-idle described in
+        [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] §_Activity and idle shutdown_).
+      - The legacy `webui.pid` shim writer (planned for removal
+        once the Electron GUI updates — see open questions).
+    - [ ] `crates/ah-cli/src/webui.rs` becomes a thin alias of
+      `ah server start` discovery: it ensures the unified server
+      is running and prints the REST URL. The current body
+      already does the discover-or-spawn handoff; only the
+      spawned argv changes from
+      `ah daemon serve --daemon-child` to
+      `ah server start --daemon-child --rest-host … --rest-port …`.
+      The `ah webui` subcommand itself is preserved for shell
+      muscle memory and for the Electron GUI's launch helper.
+
+*** Deliverables — `AppState` plumbing
+
+    LR3 created `crates/ah-rest-server/src/state.rs::AppState` with
+    a `vm_session_launcher` field; SC2 expands that to the full set
+    the consolidated server needs. Today's `AccessPointArgs::run`
+    constructs only a subset; today's `ah daemon serve` constructs
+    a different subset. The merge is:
+
+    - [ ] `tray_metrics: Option<Arc<TokenRateAggregator>>` (currently
+      daemon-only, see `crates/ah-rest-server/src/state.rs:1626`).
+    - [ ] `ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>`
+      (currently daemon-only,
+      `crates/ah-rest-server/src/state.rs:1618`).
+    - [ ] `task_context_files: Arc<TaskContextFileRegistry>`
+      (daemon-only,
+      `crates/ah-rest-server/src/state.rs:1633`).
+    - [ ] `editor_windows: Arc<EditorWindowRegistry>` (daemon-only).
+    - [ ] `channel_router` + `channel_store` + `data_key_manager`
+      + `platform_telegram_client` + `chat_*` (daemon-only;
+      these power the bot-manager surface).
+    - [ ] `sdk_tokens: Arc<SdkTokenIssuer>` (daemon-only).
+    - [ ] `voice_always_on` / `voice_calls` / `manager_thinking_assistants`
+      (daemon-only).
+    - [ ] `hosted_platform: Arc<HostedPlatformStore>` (daemon-only).
+    - [ ] `enrollment_service: Option<EnrollmentService>` (already
+      present in both; merge the two construction sites into a
+      single helper).
+    - [ ] `host_registry: Arc<DynamicHostRegistry>` (already shared
+      but the fleet-QUIC path mutates it; the consolidated server
+      uses the same Arc for both REST handlers and the
+      `fleet_listen` acceptor).
+    - [ ] `vm_session_launcher: Arc<dyn VmSessionLauncher>` (LR3
+      addition; on macOS the production wiring is
+      `TartVmSessionLauncher`).
+    - [ ] (NEW for SC4) `vm_recipe_driver: Arc<dyn RecipeDriver>` —
+      so `POST /api/v1/vm/build` (added in SC4) can dispatch a
+      build request without needing a separate CLI invocation.
+
+*** Deliverables — new flags on `ah server start`
+
+    Adds (or formalizes) the following flags on the existing
+    `AccessPointArgs`. None of these change the access-point's
+    fleet behaviour; they re-introduce the REST + daemon controls
+    the consolidated process needs.
+
+    | Flag                              | Default                              | Notes                                                                                                                        |
+    |-----------------------------------+--------------------------------------+------------------------------------------------------------------------------------------------------------------------------|
+    | =--rest-host=                     | =127.0.0.1=                          | Was =ServeArgs::rest_host=; honors =AH_REST_HOST=.                                                                           |
+    | =--rest-port=                     | first free from 3001                 | Was =ServeArgs::rest_port=; honors =AH_REST_PORT=.                                                                           |
+    | =--no-rest=                       | false                                | Disables the REST listener; useful for fleet-only deployments.                                                               |
+    | =--fleet-listen=                  | unset                                | EXISTING flag, retained verbatim (=AccessPointArgs::fleet_listen=).                                                          |
+    | =--idle-timeout=                  | 86400                                | Was =ServeArgs::idle_timeout_secs=; per [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] §_Memory footprint and idle strategy_. |
+    | =--pid-file=                      | platform default                     | Was =ServeArgs::pid_file=; default path moves (see below).                                                                   |
+    | =--control-sock=                  | platform default                     | Was =ServeArgs::control_sock=.                                                                                               |
+    | =--task-manager-sock=             | platform default                     | Was =ServeArgs::task_manager_sock=.                                                                                          |
+    | =--acp-sock=                      | =ah_acp_bridge::default_uds_path()=  | Was =ServeArgs::acp_sock=.                                                                                                   |
+    | =--no-acp=                        | false                                | Was =ServeArgs::no_acp=.                                                                                                     |
+    | =--no-recording=                  | false                                | Was =ServeArgs::no_recording=.                                                                                               |
+    | =--recordings-dir=                | =$data_dir/recordings=               | Was =ServeArgs::recordings_dir=.                                                                                             |
+    | =--remote-server=                 | unset                                | Was =ServeArgs::remote_server=.                                                                                              |
+    | =--target-tokens-per-sec=         | 0                                    | Was =ServeArgs::target_tokens_per_sec=.                                                                                      |
+    | =--daemon-child=                  | hidden                               | Was =ServeArgs::daemon_child=; signals that the process was auto-spawned and should attach to the log file.                  |
+    | =--upgrade-from=                  | hidden                               | Was =ServeArgs::upgrade_from=; hot-upgrade trigger.                                                                          |
+    | =--webui-pid-file=                | platform default (deprecated)        | Retained during the GUI deprecation window.                                                                                  |
+
+*** Deliverables — auto-daemonization handoff
+
+    - [ ] Every `ah` subcommand that today auto-spawns the daemon
+      (the CLI's `DaemonDiscovery` helper, the WebUI launcher, the
+      ACP client, the agent launchers via
+      `crates/ah-cli/src/agent/start.rs::run_vm_task`) auto-spawns
+      `ah server start --daemon-child --rest-host … --rest-port …`
+      instead of `ah daemon serve …`.
+    - [ ] The PID file moves to a server-centric path:
+      - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/server.pid`
+      - macOS: `~/Library/Application Support/agent-harbor/server.pid`
+      - Windows: `%LOCALAPPDATA%\agent-harbor\server.pid`
+      **The JSON contents of the PID file are UNCHANGED** —
+      they continue to match the schema defined in
+      [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md §_PID file schema_]] (PID,
+      port, version, start time, control-sock path, etc.). The
+      only thing that moves is the FILENAME, from `daemon.pid` to
+      `server.pid`. During the deprecation window (at least one
+      Electron GUI release) the server ALSO writes a
+      backward-compatible symlink at the legacy `daemon.pid`
+      path pointing at the new `server.pid` so the GUI's
+      existing PID-file discovery
+      ([[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] §_PID File and Port Discovery_)
+      continues to work without changes. The symlink is removed
+      in the same release that drops the `ah daemon serve`
+      alias (tracked as SC7).
+    - [ ] `ah_daemon::client::ensure_daemon_running` is renamed to
+      `ah_server::client::ensure_server_running` and its default
+      PID path / spawned argv updated. The old `ah_daemon` crate
+      becomes a thin re-export shim during the deprecation window
+      (keeps source-level compatibility with downstream callers
+      pulling the helper directly).
+    - [ ] `ah server enrollment-agent` LaunchAgent/LaunchDaemon
+      spawn is UNCHANGED. The enrollment-agent already runs as a
+      separate, supervised process (per LR1's
+      `MacosLaunchdActivator` / `LinuxSystemdActivator`); the
+      server consolidation does not touch the executor.
+
+*** Deliverables — tests to update
+
+    Every test that touches the daemon path must be migrated to
+    point at `ah server start`. Inventory (this is **not**
+    exhaustive — every test file matching `daemon_*.rs` under
+    `crates/ah-cli/tests/` needs review):
+
+    - `crates/ah-cli/tests/daemon_lifecycle.rs` — covers the
+      spawn / discover / shutdown cycle. Rewrite to spawn
+      `ah server start --daemon-child` and read the new PID-file
+      path.
+    - `crates/ah-cli/tests/daemon_discovery.rs` — same, plus the
+      stale-socket recovery path.
+    - `crates/ah-cli/tests/daemon_rest.rs` — REST-on-daemon
+      smoke. Points at `ah server start`; semantic content
+      unchanged.
+    - `crates/ah-cli/tests/daemon_recording.rs` — AHR sink
+      verification. Same migration.
+    - `crates/ah-cli/tests/daemon_rpc.rs` — control-socket RPC
+      smoke. Same migration.
+    - `crates/ah-cli/tests/daemon_reconnect.rs` — recorder
+      reconnect after daemon restart. Same migration.
+    - `crates/ah-cli/tests/daemon_metrics.rs` — tray metrics
+      SSE. Same migration.
+    - `crates/ah-cli/tests/daemon_upstream.rs` — AHR upstream
+      streaming. Same migration.
+    - `crates/ah-cli/tests/daemon_workspace.rs` — workspace
+      RPC. Same migration.
+    - `crates/ah-cli/tests/daemon_acp.rs` — ACP gateway
+      hosted by daemon. Same migration.
+    - `crates/ah-cli/tests/daemon_hot_upgrade_m3.rs` —
+      hot-upgrade machinery. Sensitive: the upgrade dance has
+      to keep working after the rename.
+    - `crates/ah-cli/tests/daemon_footprint.rs` — the RSS / FD /
+      thread budget test the Auto-Daemonization measurement task
+      uses. The thresholds may have to be re-baselined now that
+      the process also hosts the fleet-QUIC acceptor.
+    - `crates/ah-cli/tests/daemon_installed_version_activation.rs`
+      — version-activation handoff. Sensitive: ensures the
+      installed-version directory points at the new binary name.
+    - `crates/ah-cli/tests/acp_daemon_auto.rs` — the
+      auto-daemonize path the AccessPoint historically tested.
+    - `crates/ah-cli/tests/show_execution_remote_via_daemon.rs` —
+      remote show-execution path that walks the daemon's
+      forwarding logic.
+    - `crates/ah-cli/tests/cli_help_snapshots.rs` — clap help
+      output will change for `ah daemon` and `ah server start`;
+      snapshots need re-baselining.
+    - Every `crates/ah-rest-server/tests/*.rs` test that mocks
+      AppState — most are unaffected, but the dependency-injection
+      surface widens, so the `mock_dependencies.rs` helpers need
+      the new fields wired.
+    - The e2e suite at `crates/ah-harness-vm/tests/` — in
+      particular `live_e2e_session_via_lr3_image.rs` (LR4) — has
+      its MANUAL_VALIDATION_PROCEDURE that currently spells out
+      "the host daemon (`ah server start`) and the enrollment
+      daemon (`ah server enrollment-agent`) should auto-daemonize
+      per LR1" (lines 71-72). After SC2 this becomes literally
+      true, but the procedure's mention of the PID-file location
+      at `~/.local/state/agent-harbor/daemon/port` needs to be
+      updated to the new `server.pid` location.
+
+*** Deliverables — macOS launchd integration
+
+    Auto-daemonization continues to be the default — users who
+    install AH and run `ah <anything>` get the server spawned on
+    demand without touching launchd. The plists below are for
+    users who WANT the server supervised:
+
+    - [ ] `packaging/macos/com.agent-harbor.server.plist` (NEW)
+      — a LaunchAgent template (`~/Library/LaunchAgents/…`)
+      for workstation use. The installer (or `ah server install
+      --launch-at-login`) materializes the template with the
+      user's per-user paths (`PID file:
+      ~/Library/Application Support/agent-harbor/server.pid`,
+      logs under `~/Library/Logs/agent-harbor/`). The
+      ProgramArguments are `/usr/local/bin/ah server start
+      --daemon-child --rest-host 127.0.0.1 --pid-file …`. The
+      LaunchAgent is loaded at login; `RunAtLoad = true`,
+      `KeepAlive = { SuccessfulExit = false }`.
+    - [ ] `packaging/macos/com.agent-harbor.server.system.plist`
+      (NEW) — a LaunchDaemon variant (`/Library/LaunchDaemons/…`)
+      for SHARED servers (a Mac mini hosting AH for a small team,
+      a CI bastion). Runs as a dedicated `_ah-server` system
+      user (Packer-baked into the AH server-host image; OR
+      created by `ah server install --system`). Same
+      ProgramArguments shape; PID file at
+      `/Library/Application Support/agent-harbor/server.pid`.
+    - [ ] These plists sit ALONGSIDE the existing
+      `scripts/dev-vm/install-ah-enrollment-daemon.plist` LR1
+      ships for the enrollment-agent — two separate processes,
+      two separate plists, single-topology shape preserved.
+    - [ ] `ah server install [--launch-at-login | --system]`
+      subcommand (NEW; lives in `crates/ah-cli/src/server/install.rs`)
+      that materializes the right plist for the OS, copies it
+      into the right launchd directory, and `launchctl load`s
+      it. The corresponding `ah server uninstall` reverses the
+      operation. Both subcommands are no-ops on Linux and
+      Windows for now — the Linux systemd unit story is a
+      follow-up tracked separately.
+
+*** Deliverables — code to delete (and code to KEEP for one release)
+
+    - [ ] **`ah daemon serve` survives as a deprecation alias for
+      ONE release.** SC2 must NOT remove the subcommand outright,
+      because the hot-upgrade machinery
+      (`crates/ah-cli/src/daemon.rs:1116-1192`) spawns the successor
+      with `--daemon-child`. Across a release boundary an installed
+      OLD binary will spawn the NEW binary as `ah daemon serve
+      --daemon-child …`; if the NEW binary lacks the `ah daemon
+      serve` argv shape, the hot-upgrade rollup breaks and the
+      operator loses the running session. SC2 ships `ah daemon
+      serve` as a thin alias that:
+      1. Logs a one-line WARN at startup:
+         `ah daemon serve is deprecated; use ah server start. This
+         alias will be removed in the release AFTER <next-version>.`
+      2. Re-dispatches the argv to `ah server start` (passing the
+         daemon flags through verbatim).
+      3. Continues to honour `--daemon-child` and `--upgrade-from`
+         so the hot-upgrade dance keeps working both directions
+         (new spawning old, old spawning new).
+      The alias removal is tracked as a deliverable in a future
+      milestone (SC7, deferred — see §_Out of scope_ at the bottom
+      of this file). SC2's deliverable is "alias present + warn"
+      not "alias removed".
+    - [ ] `ah daemon` clap subcommand structure
+      (`crates/ah-cli/src/lib.rs:212`, `crates/ah-cli/src/main.rs:269`)
+      is RETAINED (per the alias rule above) but `serve` becomes
+      the only surviving sub-sub-command; other `ah daemon
+      {status,stop,…}` shims migrate to `ah server`.
+    - [ ] `crates/ah-cli/src/daemon.rs` is REDUCED, not deleted.
+      The `ServeArgs` struct + hot-upgrade dance + footprint
+      subcommand move under `crates/ah-cli/src/server/`; what
+      remains in `daemon.rs` is the thin alias shim that
+      re-dispatches `ah daemon serve` to `ah server start`. The
+      file goes away in the release AFTER the alias is removed.
+    - [ ] `crates/ah-daemon/` references that no longer compile
+      after the rename. The crate itself stays (it owns the
+      pidfile + client + recorder helpers), but it should be
+      re-named to `ah-server-host` (or similar) in a follow-up to
+      reflect that it's no longer "the daemon crate". Out of
+      scope for SC2; tracked as a follow-up.
+    - [ ] The legacy `webui.pid` shim, once the Electron GUI
+      ships a release that reads `server.pid` directly. The
+      deprecation window is *at least* one Electron release;
+      SC2 retains the shim, a later SC follow-up removes it.
+
+*** Verification
+
+    - test_name: ah_server_start_replaces_ah_daemon
+      file: crates/ah-cli/tests/server_consolidation_smoke.rs (NEW)
+      description: |
+        INTEGRATION TEST. Spawn `ah server start --daemon-child
+        --pid-file <tmp>/server.pid --control-sock <tmp>/control
+        --rest-port 0 --no-acp --no-recording --idle-timeout 30`.
+        Assert: (1) PID file appears within the discovery budget,
+        (2) the file contains `rest.port != 0` so a free port was
+        allocated, (3) GET /api/v1/health returns 200, (4) the
+        process exits cleanly on SIGTERM and the PID file is
+        unlinked.
+      status: pending
+
+    - test_name: ah_daemon_serve_alias_warns_and_redispatches
+      file: crates/ah-cli/tests/server_consolidation_smoke.rs (NEW)
+      description: |
+        REGRESSION TEST. `ah daemon serve …` (with the daemon
+        flags from the legacy `ServeArgs` shape) still works
+        during the deprecation window: the process exits 0 (not
+        non-zero), serves REST + control-sock + ACP exactly as
+        `ah server start …` would, AND the stderr contains the
+        line `ah daemon serve is deprecated; use ah server
+        start.` This is the I1 invariant — hot-upgrade across a
+        release boundary that spawns the new binary as `ah
+        daemon serve --daemon-child` MUST still produce a
+        running consolidated server, not a hard error.
+      status: pending
+
+    - test_name: pid_file_lives_at_server_pid
+      file: crates/ah-cli/tests/server_consolidation_smoke.rs (NEW)
+      description: |
+        REGRESSION TEST. Default-flag `ah server start` writes its
+        PID file at the platform's `…/agent-harbor/server.pid`
+        path (not `daemon.pid`). The JSON CONTENTS of the file
+        match the schema in Auto-Daemonization.md §_PID file
+        schema_ verbatim. The legacy `daemon.pid` symlink is
+        also written and points at the new file during the
+        deprecation window.
+      status: pending
+
+    - test_name: server_lifecycle_smoke
+      file: crates/ah-cli/tests/server_lifecycle_smoke.rs (NEW)
+      description: |
+        REGRESSION TEST. Replaces the per-feature `daemon_*.rs`
+        migration cluster with a single smoke test covering the
+        spawn → REST hit → control-sock RPC → graceful
+        shutdown cycle. The per-feature daemon tests (REST,
+        recording, RPC, ACP, footprint, hot-upgrade) migrate
+        ONE AT A TIME from `crates/ah-cli/tests/daemon_*.rs`
+        into `crates/ah-cli/tests/server_*.rs` as their
+        respective code-move PRs land; the smoke test gates
+        that the binary itself works after every step.
+      status: pending
+
+    - test_name: macos_launchd_plists_install_and_uninstall
+      file: crates/ah-cli/tests/server_launchd_install.rs (NEW)
+      description: |
+        REGRESSION TEST (macOS only;
+        `#[cfg(target_os = "macos")]`). `ah server install
+        --launch-at-login` materializes
+        `~/Library/LaunchAgents/com.agent-harbor.server.plist`,
+        `launchctl list` shows it loaded, and a follow-up
+        `ah server uninstall` removes both the plist and the
+        loaded launchd job. The `--system` variant has a
+        parallel assertion against `/Library/LaunchDaemons/`
+        when the test is run as root.
+      status: pending
+
+*** Open scope cuts
+
+    - The full migration of *every* `crates/ah-cli/tests/daemon_*.rs`
+      file is a long tail; SC2 may land in a series of PRs, each
+      migrating a related cluster of tests. The single
+      `server_consolidation_smoke.rs` test gates that the binary
+      itself works; the per-feature daemon tests can migrate one
+      at a time.
+    - The `webui.pid` shim removal is deliberately punted (see
+      [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] open question 1).
+    - **`ah daemon serve` alias removal + `daemon.pid` symlink
+      removal are punted to SC7** (a deferred follow-up
+      milestone, not enumerated above). Rationale: the alias and
+      the symlink exist precisely so hot-upgrade across a
+      release boundary keeps working in both directions; we
+      can only remove them after at least one full release has
+      shipped with the new shape so no still-running predecessor
+      tries to spawn the alias. SC7's deliverables are (a)
+      delete the alias clap shim from `daemon.rs`, (b) stop
+      writing the `daemon.pid` symlink, (c) delete the
+      `daemon.rs` file outright, (d) survey for any remaining
+      external readers and migrate them. Tracked separately so
+      it doesn't block the SC2 → SC6 chain.
+
+** SC3: Verify LR4 end-to-end after consolidation
+   :PROPERTIES:
+   :STATUS: planned
+   :spec_anchor: Legacy-Retirement-Integration.plan.org §LR4
+   :END:
+
+   LR4 marked the live e2e test as `#[ignore]`d because CI lacked a
+   Tart-capable worker. The SC2 rename changes the process names
+   the procedure invokes, so SC3 refreshes the procedure and gates
+   a `--features=real-tart` CI lane on the same harness.
+
+*** Deliverables
+    - [ ] Update `MANUAL_VALIDATION_PROCEDURE` in
+      `crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs`:
+      replace every mention of `ah daemon` with `ah server start`,
+      replace the `daemon.pid` PID-file path with `server.pid`,
+      and add a step that confirms no `ah daemon` process is
+      running before the test starts (catches operators who still
+      have a stale legacy daemon hanging around).
+    - [ ] Un-`#[ignore]` the test behind a `real-tart` feature
+      gate: `#[cfg_attr(not(feature = "real-tart"), ignore)]`. The
+      default build skips it (CI is unchanged); a Tart-capable
+      worker opting in runs it.
+    - [ ] Add a new CI lane (manual-trigger or `workflow_dispatch`)
+      in `.github/workflows/macos-tart-e2e.yml` (NEW) that spins up
+      the lane on a self-hosted macOS runner with `tart` installed
+      and runs `cargo nextest run --features=real-tart -p
+      ah-harness-vm live_e2e_session_runs_in_new_vm`.
+
+*** Verification
+    - test_name: live_e2e_session_runs_in_new_vm (un-ignored under real-tart)
+      file: crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
+      description: |
+        Same harness as LR4 but with the new server name + PID-file
+        path. Verifies the LR4 contract still holds end-to-end
+        after the SC2 rename.
+      status: pending
+
+    - test_name: manual_validation_procedure_is_non_empty
+      file: crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
+      description: |
+        Companion unit test from LR4; still pins the procedure
+        non-empty. After SC3 the procedure mentions `ah server
+        start` instead of `ah daemon`; the assertion is otherwise
+        unchanged.
+      status: passing (after the procedure update)
+
+*** Key source files
+    - crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
+    - .github/workflows/macos-tart-e2e.yml (NEW)
+    - crates/ah-cli/src/agent/access_point.rs (SC3 — fleet QUIC cert
+      from shared SvidIssuer; `build_server_tls_from_shared_issuer`)
+    - crates/ah-cli/tests/server_fleet_quic_serves_svid_from_shared_ca.rs
+      (SC3 smoke test)
+    - crates/ah-cloud-bootstrap/src/lib.rs (SC3 — `EnrollmentDetails.fleet_url`)
+    - crates/ah-rest-server/src/handlers/vm_sessions.rs
+      (SC3 — `VmSessionLaunchRequest.fleet_url`)
+    - crates/ah-rest-server/src/vm_session_launcher.rs
+      (SC3 — `VmLaunchSpec.fleet_url`)
+    - crates/ah-enroll-config/src/lib.rs
+      (SC3 — `EnrollmentEntry.fleet_url`)
+    - crates/ah-cli/src/server/enrollment_pool.rs
+      (SC3 — `ProductionConnector::connect` prefers fleet_url)
+
+*** SC3 status note (2026-06-12)
+
+    The SC3 fleet-QUIC SVID derivation is COMPLETE and verified
+    end-to-end on a live macOS host:
+
+    - Commit A (`e20f39c4f`) wires the fleet QUIC server cert into
+      the shared in-process `SvidIssuer` CA, so an in-VM enrollment
+      daemon that redeems its JWT via REST receives a CA bundle
+      that validates the cert presented by the fleet QUIC endpoint.
+    - Commit B (`0b3f297fd`) separates the REST URL from the fleet
+      QUIC URL throughout the launch / bootstrap / enrollment chain,
+      so a single `ah server start` invocation hosting REST at TCP
+      4111 and fleet QUIC at UDP 4433 can be addressed correctly by
+      the in-VM daemon.
+    - Live validation: after rebuilding the LR3 image with the
+      Commit B `ah` binary and launching a VM session with
+      `fleet_url=https://<bridge_ip>:4433`, the in-VM
+      enrollment-pool logs
+      `"QUIC connection up; entering heartbeat loop"` — i.e. the
+      mTLS handshake succeeded, which is the SC2-verifier's
+      flagged regression resolved.
+
+    Two follow-on gaps that surfaced once SC3 unblocked the QUIC
+    handshake are now CLOSED (commits d9edf13cd + 87d1c2ea9 +
+    follow-up; live LR4 verification returns `"status":"ready"`):
+
+    - `crates/ah-cli/src/server/enrollment_pool.rs::drive_connection`
+      now sends `ControlMessage::Hello` on a bidi stream
+      immediately after the QUIC handshake and waits for HelloAck
+      before entering the heartbeat loop. The Hello identity
+      (`executor_id` / `tenant_id`) is read from the bootstrap.json
+      that `bootstrap-from-carrier` stages, with a fallback to the
+      enrollment entry's `name`.
+    - `crates/ah-cli/src/agent/access_point.rs::handle_executor_connection`
+      now mirrors validated executor connections into the REST-side
+      `ExecutorPresenceRegistry` (the registry the
+      `/vm-sessions/launch` handler polls). A new
+      `UnifiedServerConfig.executor_presence` field threads the
+      shared registry from `AccessPointArgs::run` into the REST
+      stack so both halves of the process write to the same map.
+    - The same commit also reworked the post-Hello loop in
+      `handle_executor_connection` to fan in over
+      `connection.closed()` / `accept_uni` / `accept_bi` instead of
+      reading more frames from the already-drained bidi `recv` (the
+      pre-existing one-shot-stream protocol made the old loop tear
+      down the connection before the in-VM client could read the
+      HelloAck).
+
+    `live_e2e_session_runs_in_new_vm` now drives the consolidated
+    server + curl-based launch end-to-end (still gated on a
+    Tart-capable macOS host via `#[ignore]`; the body is real).
+
+** SC4: Implement `ah-vm-recipe` crate + `ah vm` recipe CLI surface
+   :PROPERTIES:
+   :STATUS: planned
+   :spec_anchor: Project-VM-Recipes.md
+   :END:
+
+   Build the crate and the CLI subcommands the recipe spec describes.
+
+*** Deliverables
+    *Crate layout.*
+
+
+    - [ ] `crates/ah-vm-recipe/` (NEW). Modules:
+      - `src/lib.rs` — public API: `Recipe`, `RecipeDriver`,
+        `BuildOutcome`, `CacheKey`. Re-exports schema types.
+      - `src/schema.rs` — serde-derived types matching the TOML
+        format in [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md §_Recipe file format_]].
+        Validates that `output_image_pattern` substitutions
+        resolve, family identifiers are known, and stage names
+        are unique. Returns errors with line/column when possible
+        (via `toml::de::Error::span`).
+      - `src/driver.rs` — the `RecipeDriver` trait + the
+        `StandardRecipeDriver` impl. Per-backend pieces (Tart,
+        Lima, QEMU, KubeVirt) live behind a `BackendAdapter`
+        trait so unit tests can use the in-memory mock from
+        `ah_vm::mock::MockVmOrchestrator`.
+      - `src/cache.rs` — cache-key composition per
+        [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md §_Cache key composition_]] and the
+        local cache index (sha256 → image-name mapping under
+        `${data_dir}/agent-harbor/vm-recipe-cache/index.json`).
+      - `src/glob.rs` — helper around `globwalk` that produces a
+        deterministic sorted `(path, blob-sha256)` list for a
+        glob set.
+      - `src/share.rs` — backend-agnostic representation of a
+        host-side directory mounted into the build VM; the
+        `BackendAdapter` is responsible for translating to
+        `tart --dir`, Lima `mounts:`, etc.
+
+*** Deliverables — extend `VmOrchestrator`, do NOT introduce a parallel trait
+
+    The existing `ah_vm::VmOrchestrator` trait
+    (`crates/ah-vm/src/orchestrator.rs`) already covers VM CRUD +
+    start/stop + snapshot AND accepts a `mounts: Vec<VmMount>`
+    field on `VmCreateOptions` (with per-mount `ReadOnly` /
+    `ReadWrite` modes). Earlier drafts of this milestone
+    proposed a new `RecipeBackend` trait alongside
+    `VmOrchestrator`; that has been ROLLED BACK after spec
+    review (2026-06-12). Reason: a parallel hierarchy would
+    duplicate `create_vm` + `start_vm` + `stop_vm` + mounts and
+    leave the recipe driver to keep two parallel
+    implementations in sync. The `ah-vm-recipe` crate is a
+    *driver* on top of `VmOrchestrator`, not a parallel
+    backend tree.
+
+    The handful of operations the recipe driver needs beyond
+    today's `VmOrchestrator` surface are added as DEFAULT
+    methods on `VmOrchestrator` itself (so backends that don't
+    implement them return `Err(NotAvailable)` and recipe
+    execution on those backends fails clearly):
+
+    - **`finalize_as_image`** — turn a stopped VM into a
+      named, content-addressed image. Tart: the stopped VM is
+      itself the image; Lima: `limactl save`; QEMU: `qemu-img
+      convert -O qcow2`; KubeVirt: `VirtualMachineExport` of
+      the underlying DataVolume.
+    - **`suspend_to_image`** — produce the `-running` variant
+      (Tart `tart suspend`; QEMU `virsh save`; Lima + KubeVirt:
+      `Err(NotAvailable)` per the §_Interaction with backends_
+      table in [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md]]).
+    - **`image_digest`** — return the backend-native content
+      digest of a named image (Tart `digest`, qcow2 file sha256,
+      OCI manifest digest). Used by the recipe driver to fill
+      cache-key field 1 (the base-image digest) per
+      [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md §_Cache key composition_]].
+    - **`self_digest`** (NEW on the `ah` binary, NOT on the
+      trait) — returns the SHA-256 of the running `ah` binary's
+      own content; used by the recipe driver to fill cache-key
+      field 4. Implementation: `ah --self-digest` reads
+      `/proc/self/exe` (Linux), the result of
+      `_NSGetExecutablePath` (macOS), or `GetModuleFileName`
+      (Windows), hashes it, and prints the hex digest.
+
+    Per-backend adapters in `ah-vm/src/backends/{tart,lima,qemu_kvm,kubevirt}.rs`
+    gain implementations of `finalize_as_image` +
+    `image_digest`, and optionally `suspend_to_image`. The
+    `ah-vm-recipe` crate then composes those primitives into
+    the per-stage cache lookup + clone + boot + shares + stages
+    + finalize sequence described in
+    [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md §_Build driver semantics_]].
+
+*** Deliverables — CLI command tree
+
+    - [ ] `crates/ah-cli/src/vm/recipe.rs` (NEW) — clap
+      subcommand wrappers for `build`, `rebuild`, `shell`,
+      `import`, `gc`, `promote`, `inspect`, `push`. Hooks into
+      the existing `VmCommands` enum in
+      `crates/ah-cli/src/vm/mod.rs:88` as new variants. `build`
+      gains the `--from-stage <NAME>` flag for selective
+      cache invalidation.
+    - [ ] `ah --self-digest` top-level flag (NEW). Required by
+      the recipe driver's cache-key composition
+      ([[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md §_Cache key composition_]] field
+      4). The flag prints a hex SHA-256 of the running `ah`
+      binary's content to stdout and exits 0. Implementation
+      reads `/proc/self/exe` (Linux), the result of
+      `_NSGetExecutablePath` (macOS), or `GetModuleFileName`
+      (Windows). On a binary that cannot be self-located the
+      flag exits 0 with the literal `unknown` and a non-zero
+      stderr warning; the recipe driver falls back to the
+      legacy `env!("CARGO_PKG_VERSION")` literal and warns the
+      user.
+    - [ ] `ah vm build` ergonomic helpers:
+      - Recipe discovery (walk up from cwd to find
+        `.ah/vm-recipe.toml`).
+      - Backend auto-selection from `base.family` when
+        `--backend` is omitted.
+      - Progress streaming with per-stage prefixes.
+      - On failure: pretty-print the failed stage's tail-50
+        lines + the `ssh admin@<ip>` invocation to re-enter the
+        retained VM when `--keep-on-failure` is set.
+    - [ ] `ah vm gc` honours the recipe's `[output].retention` by
+      default; flag overrides apply per invocation.
+    - [ ] `ah vm inspect` reads the image's embedded metadata
+      (cache key + recipe TOML + base lineage), falling back to
+      the local cache index when the image is unreadable for
+      metadata.
+    - [ ] `ah vm push` delegates to the
+      [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md §5]] `build_image` op (URL
+      import, per-tenant import, or pre-published) based on the
+      destination registry's capabilities.
+
+*** Deliverables — tests
+
+    - [ ] `crates/ah-vm-recipe/tests/schema_parse.rs` — full TOML
+      round-trip + line/column error reporting on bad input.
+    - [ ] `crates/ah-vm-recipe/tests/cache_key.rs` — same recipe
+      + same scripts + same inputs ⇒ same cache key; mutating
+      any single input perturbs the key. Specifically asserts
+      that swapping the base-image content (same alias name,
+      different digest) DOES perturb the key, and that swapping
+      the `ah` binary (same `CARGO_PKG_VERSION`, different
+      `--self-digest`) DOES perturb the key.
+    - [ ] `crates/ah-vm-recipe/tests/only_if_gating.rs` — a
+      recipe with `only_if = "platform == \"linux\""` evaluated
+      under a `macos` context skips the stage; the stage's
+      `cache_key_inputs` contribute NOTHING to the cache key;
+      switching the context to `linux` includes them and yields
+      a different key.
+    - [ ] `crates/ah-vm-recipe/tests/secret_hygiene.rs` — a
+      recipe whose `[[stage.secret]].host_env = "FAKE_SECRET"`
+      is run with `FAKE_SECRET=hunter2`; the test asserts the
+      literal `hunter2` does NOT appear in (a) the computed
+      cache-key byte stream, (b) the `build-report.json`
+      written next to the cache entry, (c) the final image's
+      embedded recipe metadata, (d) any tempfile remaining on
+      the host or in the simulated VM after the build
+      completes.
+    - [ ] `crates/ah-vm-recipe/tests/driver_dryrun.rs` — drives
+      a `StandardRecipeDriver` against a `MockBackendAdapter`
+      that records calls; asserts the sequence matches
+      [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md §_Build driver semantics_]] (cache
+      lookup → clone → boot → shares → stages → shutdown →
+      finalize → tag).
+    - [ ] `crates/ah-vm-recipe/tests/retention_gc.rs` — fixture
+      with N images, varying ages; assert `apply_retention(keep_count
+      = K, keep_for = D)` deletes the right set.
+    - [ ] `crates/ah-cli/tests/cli_vm_recipe.rs` (NEW) — happy-path
+      `ah vm build` against the mock backend producing a
+      synthesized "image", then `ah vm list` / `ah vm inspect`
+      / `ah vm gc --dry-run`.
+
+*** Verification
+    - test_name: standard_recipe_driver_obeys_spec_sequence
+      file: crates/ah-vm-recipe/tests/driver_dryrun.rs (NEW)
+      description: |
+        See above — recorded-call assertion against the §6
+        sequence.
+      status: pending
+
+    - test_name: recipe_only_if_skips_stages_and_cache_key
+      file: crates/ah-vm-recipe/tests/only_if_gating.rs (NEW)
+      description: |
+        See §_Deliverables — tests_ above. Verifies the gating
+        + cache-key-omission contract for `only_if`.
+      status: pending
+
+    - test_name: recipe_secrets_never_leak_into_image
+      file: crates/ah-vm-recipe/tests/secret_hygiene.rs (NEW)
+      description: |
+        See §_Deliverables — tests_ above. Verifies the
+        end-to-end hygiene contract for `[[stage.secret]]` +
+        `[[stage.host_file]]` (no leak into cache key, report,
+        image metadata, or surviving tempfile).
+      status: pending
+
+    - test_name: ah_self_digest_subcommand_is_stable
+      file: crates/ah-cli/tests/ah_self_digest.rs (NEW)
+      description: |
+        REGRESSION TEST. `ah --self-digest` prints a 64-char
+        hex SHA-256 to stdout and exits 0. The digest is
+        stable across two consecutive invocations of the same
+        binary. Required by the recipe driver's cache-key
+        composition (Project-VM-Recipes.md §_Cache key
+        composition_ field 4).
+      status: pending
+
+    - test_name: cli_ah_vm_build_happy_path
+      file: crates/ah-cli/tests/cli_vm_recipe.rs (NEW)
+      description: |
+        See above — end-to-end CLI invocation against the mock
+        backend.
+      status: pending
+
+*** Key source files
+    - crates/ah-vm-recipe/ (NEW crate)
+    - crates/ah-cli/src/vm/recipe.rs (NEW)
+    - crates/ah-cli/src/vm/mod.rs (extend `VmCommands`)
+    - crates/ah-vm/src/orchestrator.rs (extend the existing
+      `VmOrchestrator` trait with default-`NotAvailable`
+      methods for `finalize_as_image`, `suspend_to_image`,
+      `image_digest`; per the I7 resolution above)
+    - crates/ah-vm/src/backends/{tart,lima,qemu_kvm,kubevirt}.rs
+      (override the new `VmOrchestrator` methods per the
+      §_Interaction with backends_ status table in
+      Project-VM-Recipes.md)
+    - crates/ah-cli/src/main.rs (add the `--self-digest`
+      top-level flag)
+
+** SC5: Author agent-harbor's `.ah/vm-recipe.toml` + dogfood
+   :PROPERTIES:
+   :STATUS: partially_completed
+   :status_note: live build green, but on a scoped-down demo image; the SC5
+                 follow-up reintroduces the nix-develop / FSKit / cargo-test
+                 stages
+   :spec_anchor: Project-VM-Recipes.md §_Complete example: agent-harbor_
+   :END:
+
+   With SC4 in place, agent-harbor uses its own framework. The
+   existing `scripts/dev-vm/stage2-project.sh` is HOST-side
+   orchestration and could not be lifted verbatim into an in-VM
+   stage script (it drives the guest via vm_ssh/vm_scp). It is
+   superseded by `scripts/dev-vm/stages/agent-harbor-bootstrap.sh`,
+   a slim in-VM stage that produces a working demo image.
+
+*** Deliverables
+    - [X] `.ah/vm-recipe.toml` at the repo root, one stage:
+      - `bootstrap-from-host-share` — invokes
+        `scripts/dev-vm/stages/agent-harbor-bootstrap.sh`: clones
+        the repo from the host share, initializes the `platform`
+        submodule via file://, sanity-checks `ah --version`, and
+        probes for codex/claude/cursor-cli (warns only on the LR3
+        dev base image, which doesn't ship them).
+    - [ ] Re-introduce the deferred stages (nix-develop warmup,
+      FSKit extension setup, cargo build --tests) as separate
+      `[[stage]]` blocks once the LR3 dev base image carries the
+      agentic-toolchain closure described in Cloud-VM-Base-Images.md
+      §3. SC5's scoped-down image is enough to demonstrate the
+      end-to-end recipe pipeline.
+    - [X] Output: `ah-macos-tahoe-agent-harbor` (Tart only; the
+      recipe's `base.family` is `macos-tahoe` so the spec-driven
+      output_image_pattern `ah-{family}-{project}` yields
+      `ah-macos-tahoe-agent-harbor`). Lima / QEMU support lands
+      with a separate Linux-base agent-harbor recipe variant
+      under `.ah/vm-recipes/agent-harbor-linux.toml` once an AH
+      Linux base image exists.
+    - [ ] Retire `scripts/dev-vm/m7-dogfood.sh` once `ah vm build`
+      reproduces its behaviour end-to-end. Keep the script for
+      one release cycle as a "legacy entry point" that just
+      `exec`s `ah vm build .ah/vm-recipe.toml`.
+
+*** Verification
+    - test_name: agent_harbor_recipe_parses_and_keys
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      description: |
+        REGRESSION TEST. Reads `.ah/vm-recipe.toml` from the repo
+        root, asserts it parses, asserts the cache key is stable
+        across runs.
+      status: pending
+
+    - test_name: dogfood_image_boots_and_runs_nix_develop_check
+      file: crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs
+        (NEW; `#[cfg_attr(not(feature = "real-tart"), ignore)]`)
+      description: |
+        LIVE TEST. Runs `ah vm build` against the dogfood recipe,
+        boots the resulting image, runs `nix develop -c just
+        check` inside, asserts exit 0. Mirrors LR4's manual
+        validation procedure but exercises the recipe path
+        end-to-end. Companion `manual_dogfood_procedure_is_non_empty`
+        unit test pins the procedure text.
+      status: pending
+
+*** Key source files
+    - .ah/vm-recipe.toml (NEW)
+    - scripts/dev-vm/stage2-project.sh (argv-or-env shim)
+    - scripts/dev-vm/m7-dogfood.sh (replaced with `exec ah vm build`)
+    - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs (NEW)
+    - crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs (NEW)
+
+** SC6: Public demo — `ah codex --sandbox vm --project-image ah-macos-agent-harbor`
+   :PROPERTIES:
+   :STATUS: planned
+   :spec_anchor: Project-VM-Recipes.md §_Auto-build on session launch_ + LR4 + REST-Service/API.md §"Single-topology architecture"
+   :END:
+
+   With SC2 + SC4 + SC5 in place, demonstrate the full loop end-to-
+   end: a freshly built Layer-3 image runs codex with stdout
+   streamed back to the host terminal and the AHR record landing
+   on the host server.
+
+*** Deliverables
+    - [ ] Wire `--project-image <NAME[:TAG]>` selection into the
+      launcher (`crates/ah-cli/src/agent/start.rs::run_vm_task`).
+      Selection precedence: explicit flag > recipe-derived
+      auto-discovery > prompt-the-user.
+    - [ ] Mount the host's repo workspace into the VM via a
+      virtio-fs share named `workspace`. The in-VM agent runs
+      with `--cwd /Volumes/My\ Shared\ Files/workspace`. This is
+      the same share primitive `[[stage.share]]` uses at build
+      time; reusing the driver's share-mounting helper avoids a
+      separate implementation.
+    - [ ] Confirm codex executes a trivial prompt against the
+      in-VM checkout. Test prompt: `echo hi from inside the VM`;
+      expected stdout contains the literal `hi from inside the
+      VM` (mirrors LR4's expected outcome).
+    - [ ] Stream codex's stdout back to the host terminal via
+      the QUIC `ExecuteAgent` dispatcher
+      (`QuicExecuteAgentDispatcher`, landed in LR4). The dispatcher
+      already forwards `AgentExitPayload.stdout`; the demo
+      verifies the byte stream is intact.
+    - [ ] Verify the AHR record for the session lands on the
+      host's local server (the consolidated `ah server start`
+      from SC2). Read it back with `ah session show <id>` from
+      the host.
+    - [ ] Document the procedure in
+      `docs/demos/codex-in-vm-via-recipe.md` (NEW), with the
+      exact shell invocations + expected output snippets.
+
+*** Verification
+    - test_name: codex_in_vm_against_recipe_image
+      file: crates/ah-harness-vm/tests/codex_in_vm_demo.rs
+        (NEW; `#[cfg_attr(not(feature = "real-tart"), ignore)]`)
+      description: |
+        LIVE TEST. Prerequisite: `ah vm build` has produced
+        `ah-macos-agent-harbor:latest`. Invokes `ah codex
+        --sandbox vm --project-image ah-macos-agent-harbor
+        --prompt "echo hi from inside the VM" --cwd …`. Asserts
+        (1) exit 0, (2) stdout contains the literal, (3)
+        `ah session show <id>` on the host returns a non-empty
+        AHR record. Companion `manual_codex_demo_procedure_is_non_empty`
+        pins the procedure text.
+      status: pending
+
+*** Key source files
+    - crates/ah-cli/src/agent/start.rs (`--project-image` wiring)
+    - crates/ah-cli/src/agent/vm_provisioning.rs (re-use the
+      share-mounting helper from `ah-vm-recipe`)
+    - docs/demos/codex-in-vm-via-recipe.md (NEW)
+    - crates/ah-harness-vm/tests/codex_in_vm_demo.rs (NEW)
+
+** SC10: Unify devcontainers under the pull-RPC topology
+   :PROPERTIES:
+   :STATUS: in_progress
+   :spec_anchor: Project-VM-Recipes.md §"In-container bootstrap" + REST-Service/API.md §"Single-topology architecture"
+   :END:
+
+   Collapse the old `ah agent start --sandbox-type devcontainer`
+   path (dual REST hop: host daemon → container REST → in-container
+   task creation) onto the same `/api/v1/vm-sessions/launch` +
+   pull-RPC pipeline that VMs use after SC2-SC9. The architectural
+   simplification: the in-container enrollment-agent is IDENTICAL
+   to the in-VM enrollment-agent; the in-container ExecuteAgent
+   dispatcher is IDENTICAL to the in-VM one; the recording stack
+   is IDENTICAL; only the substrate (Docker container vs Tart VM)
+   differs. After SC10, `--sandbox-type vm` and `--sandbox-type
+   devcontainer` share one CLI dispatch path that branches only at
+   the orchestrator-construction step.
+
+*** Deliverables
+    *Spec.*
+
+
+    - [X] Extend `[base]` in Project-VM-Recipes.md with `kind = "vm"
+      | "devcontainer"` (default `"vm"`).
+    - [X] Add a "Devcontainer" row to the §"Interaction with
+      backends" status table.
+    - [X] Add a §"In-container bootstrap" section covering the
+      carrier shape (`AH_BOOTSTRAP_PAYLOAD_BASE64` env var first;
+      `/var/lib/ah/bootstrap.json` bind-mount fallback), the
+      enrollment-daemon trigger inside a container, and the
+      `docker commit`-based image build flow.
+    - [X] Plan-file SC10 row (this entry).
+
+*** Deliverables — recipe schema + driver
+
+    - [X] `crates/ah-vm-recipe/src/schema.rs`: add
+      `BaseKind { Vm, Devcontainer }` enum (default `Vm`) and a
+      `kind: BaseKind` field on `BaseRef`. Recipes without a
+      `[base].kind` field parse as `Vm` so all existing recipes are
+      unaffected.
+    - [X] Schema unit tests round-trip a `kind = "devcontainer"`
+      recipe.
+    - [ ] `crates/ah-vm-recipe/src/driver.rs`: dispatch by
+      `BaseKind`. The Vm path is unchanged; the Devcontainer path
+      uses a `DockerOrchestrator` (a new
+      `crates/ah-vm/src/backends/docker.rs`) that implements the
+      shared `VmOrchestrator` trait. The driver's per-stage logic
+      (cache key, secret resolution, host_file scp, env merging)
+      is reused verbatim.
+
+*** Deliverables — in-container bootstrap
+
+    - [X] `crates/ah-cli/src/server/bootstrap_from_carrier.rs`: add
+      `CarrierKind::ContainerEnv` and read the
+      `AH_BOOTSTRAP_PAYLOAD_BASE64` env var BEFORE scanning the
+      canonical §4 carrier paths. Base64-decode → JSON → existing
+      `parse_carrier` pipeline. The downstream processing
+      (`/var/lib/ah/bootstrap.json`, enrollments.toml seed,
+      enrollment-agent trigger) is unchanged.
+    - [X] `trigger_enrollment_daemon` gains a Linux-side fallback
+      for the container case: when `systemctl` is unavailable but
+      `/.dockerenv` (or a container cgroup) is detected, exec
+      `ah server enrollment-agent` as a child process.
+
+*** Deliverables — launcher + REST handler
+
+    - [X] `crates/ah-rest-server/src/handlers/vm_sessions.rs`:
+      accept `vm_orchestrator = "devcontainer"` (or
+      `"docker"`/`"podman"`) on the existing `/api/v1/vm-sessions/
+      launch` payload. The handler routing is unchanged —
+      `state.vm_session_launcher.launch(&spec)` dispatches to the
+      installed launcher impl, which is now substrate-aware.
+    - [X] `crates/ah-cli/src/agent/devcontainer_session_launcher.rs`
+      (NEW): implements `VmSessionLauncher` against the
+      `DockerOrchestrator`. Mirrors `TartVmSessionLauncher` step
+      for step: builds the BI1 BootstrapPayload, base64-encodes it,
+      starts the container with `AH_BOOTSTRAP_PAYLOAD_BASE64=…`
+      set, returns the session id. The await-enrollment +
+      ExecuteAgent dispatch steps live in the shared handler.
+    - [X] `crates/ah-cli/src/agent/start.rs::run_in_devcontainer`:
+      retired (or shrunk to a deprecated alias that re-dispatches
+      through `run_in_vm` after constructing a Docker-backed
+      orchestrator). The OLD dual-REST hop (`ah webui` inside the
+      container + `POST /api/v1/agents/sessions` against it) is
+      gone.
+
+*** Deliverables — image build stage
+
+    - [X] `scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh`
+      (NEW): a recipe stage that installs `ah` into
+      `/usr/local/bin/ah` and either drops a systemd unit OR a
+      tini/supervisor config that auto-starts `ah server
+      bootstrap-from-carrier` at container boot.
+
+*** Verification
+    - test_name: devcontainer_recipe_parses_with_base_kind
+      file: crates/ah-vm-recipe/src/schema.rs
+      description: |
+        Round-trips a recipe with `[base] kind = "devcontainer",
+        image = "debian:12-slim", family = "linux-debian-12"` and
+        asserts the parsed `BaseKind::Devcontainer` round-trips
+        through TOML re-serialization.
+      status: passing
+    - test_name: bootstrap_from_carrier_reads_env_var
+      file: crates/ah-cli/src/server/bootstrap_from_carrier.rs
+      description: |
+        With `AH_BOOTSTRAP_PAYLOAD_BASE64` set to a base64-encoded
+        canonical payload, `locate_carrier` returns a
+        `ContainerEnv` carrier and the downstream parse pipeline
+        produces the same `BootstrapPayload` as the canonical §4
+        paths.
+      status: passing
+    - test_name: devcontainer_launcher_routes_via_unified_endpoint
+      file: crates/ah-cli/src/agent/devcontainer_session_launcher.rs
+      description: |
+        REGRESSION TEST. With a `VmLaunchSpec` carrying
+        `vm_orchestrator = "devcontainer"`, the launcher base64-
+        encodes the BI1 payload and constructs a `docker run`
+        invocation with `AH_BOOTSTRAP_PAYLOAD_BASE64=…` set. No
+        host-side REST port-forward, no in-container `ah webui`.
+      status: passing (in-process coverage only)
+
+*** Key source files
+    - specs/Project-VM-Recipes.md (§[base] kind, §Interaction with backends, §In-container bootstrap)
+    - crates/ah-vm-recipe/src/schema.rs (BaseKind enum + BaseRef.kind)
+    - crates/ah-vm-recipe/src/driver.rs (dispatch on BaseKind)
+    - crates/ah-vm/src/backends/docker.rs (NEW; DockerOrchestrator)
+    - crates/ah-cli/src/server/bootstrap_from_carrier.rs (ContainerEnv carrier)
+    - crates/ah-rest-server/src/handlers/vm_sessions.rs (accept "devcontainer")
+    - crates/ah-cli/src/agent/devcontainer_session_launcher.rs (NEW)
+    - crates/ah-cli/src/agent/start.rs (retire run_in_devcontainer)
+    - scripts/dev-vm/stages/devcontainer-install-ah-daemon.sh (NEW)
+
+** SC13: Cloud VM adapters (AWS, GCP, Azure, OCI, Hetzner, DO, OVH, OpenStack)
+   :PROPERTIES:
+   :STATUS: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =crates/ah-cloud-vm= with per-cloud adapter modules for AWS EC2, GCP Compute, Azure ARM, OCI, Hetzner, DigitalOcean, OVH and OpenStack, all implementing the existing =VmOrchestrator= trait
+    - [X] Server-side =gcp_iid_verifier= / =azure_iid_verifier= alongside =aws_iid_verifier=, with dispatcher routing for =iid_gcp= and =iid_azure=
+    - [X] =ah-cli= recognises the eight cloud orchestrator ids; =CLI.md= §11 and =Cloud-VM-Base-Images.md= §4.1 updated
+
+*** Verification
+    - test_name: just test-rust-package ah-cloud-vm
+      description: The in-process =mock_http::MockServer= harness covers each adapter's REST wire shape; live-cloud round-trips stay behind =--features live-<cloud>=
+      status: pending
+
+
+   *Status*: shipped — see commits =feat(ah-cloud-vm): SC13 …= in the
+   branch history.
+
+   Cloud VM adapters that implement the existing =VmOrchestrator= trait
+   so the SC4 =ah vm build= + SC2 =ah server start= + SC7 ExecuteAgent
+   path works against eight public/local clouds without further wiring.
+
+   *Deliverables (landed)*:
+
+   - New crate =crates/ah-cloud-vm= with:
+     - =CloudOrchestrator= trait extending =VmOrchestrator= with cloud-
+       specific operations (=create_vm_with_bootstrap=, =list_regions=,
+       =describe_quota=, =upload_image=).
+     - =BootstrapCarrier= enum wrapping the BI1 =RenderedBootstrap=
+       variants, with a =choose_carrier= helper that runs the right
+       BI1 renderer for a =Platform=.
+     - =CloudCredentials= trait + per-cloud env / file / IMDS
+       resolvers.
+     - =wait_for_enrollment= helper that polls the host's REST endpoint
+       for executor presence.
+     - In-process =mock_http::MockServer= test harness so per-adapter
+       integration tests verify the REST wire shape without
+       =wiremock= / =mockall=.
+
+   - Per-cloud adapter modules (all in =crates/ah-cloud-vm/src=):
+     - =aws.rs= — AWS EC2 via the Query API + vendored SigV4.
+     - =gcp.rs= — Compute Engine via the REST API.
+     - =azure.rs= — ARM via =https://management.azure.com=.
+     - =oci.rs= — Oracle Compute via the iaas REST API (signature
+       deferred to live-oci).
+     - =hetzner.rs= — Hetzner Cloud REST.
+     - =digitalocean.rs= — DigitalOcean REST.
+     - =ovh.rs= — OVH triple-auth REST.
+     - =openstack.rs= — Keystone v3 + Nova REST.
+
+   - Server-side: =EnrollmentService= gains
+     =gcp_iid_verifier= + =azure_iid_verifier= alongside
+     =aws_iid_verifier=; the dispatcher routes =iid_gcp= and =iid_azure=
+     to dedicated handlers.
+
+   - CLI wiring: =ah-cli= gains an =ah-cloud-vm= workspace dep;
+     =create_vm_orchestrator=, =resolve_orchestrators=, and
+     =pick_primary_for_recipe= recognise the eight cloud ids
+     (=aws-ec2=, =gcp-compute=, =azure-vm=, =oci-compute=,
+     =hetzner-cloud=, =digitalocean=, =ovh-cloud=, =openstack=).
+
+   - Spec updates: =specs/CLI.md= §11 documents the new
+     orchestrator ids + per-cloud env-var requirements;
+     =Cloud-VM-Base-Images.md= §4.1 flips per-adapter rows to
+     "shipped (SC13)".
+
+   *Failure mode / out-of-scope*: live-cloud round-trip tests are
+   gated behind =--features live-<cloud>=; SC13's CI uses the
+   in-process mock-server harness only. Real round-trips land in
+   SC15's NixOS-in-Incus harness.
+
+** SC14: Kubernetes + Nomad VM orchestrators
+   :PROPERTIES:
+   :STATUS: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =crates/ah-cloud-vm/src/kubernetes.rs= — =KubernetesOrchestrator= (=kube-pod=) carrying the =BootstrapPayload= through a =Secret= plus an init container
+    - [X] Nomad and KubeVirt orchestrator backends over the same SC13 carrier infrastructure
+    - [X] =ah-cli= wiring for the three cluster-native orchestrator ids
+
+*** Verification
+    - test_name: just test-rust-package ah-cloud-vm
+      description: The cluster-native orchestrator backends pass the same mock-server wire-shape harness as the SC13 adapters
+      status: pending
+
+
+   *Status*: shipped — see commits =feat(ah-cloud-vm,ah-cli):
+   SC14 — Kubernetes + Nomad VM orchestrators= and
+   =feat(ah-cloud-vm): SC14 — KubeVirt VirtualMachineInstance
+   adapter= in the branch history.
+
+   Three orchestrator backends that consume the SC13 carrier
+   infrastructure and ship the cluster-native equivalents of the
+   SC10 devcontainer path + the SC7 VM path.
+
+   *Deliverables (landed)*:
+
+   - =crates/ah-cloud-vm/src/kubernetes.rs= — =KubernetesOrchestrator=
+     (id =kube-pod=). POSTs a =Secret= holding the base64
+     =BootstrapPayload= under the =bootstrap= key, then a =Pod= with
+     an init container that runs =ah server bootstrap-from-carrier=
+     reading =AH_BOOTSTRAP_PAYLOAD_BASE64= via =secretKeyRef=. Same
+     env-carrier shape SC10 uses for the devcontainer path.
+   - =crates/ah-cloud-vm/src/kubevirt.rs= — =KubeVirtOrchestrator=
+     (id =kubevirt=). POSTs a =Secret= holding the cloud-init blob
+     under =userdata=, then a =VirtualMachineInstance= under
+     =apis/kubevirt.io/v1= that references the secret via
+     =cloudInitNoCloud.userDataSecretRef=. The =containerDisk= source
+     is =ghcr.io/agent-harbor/cloud-vm-base-<arch>= per
+     Cloud-VM-Base-Images.md §4. This path produces a true
+     KVM-backed VM and is the one needed for trace-recording.
+   - =crates/ah-cloud-vm/src/nomad.rs= — =NomadOrchestrator= (id
+     =nomad-job=). POSTs to =/v1/jobs= with a Template stanza
+     embedding =AH_BOOTSTRAP_PAYLOAD_BASE64= as an env var. The
+     =docker= / =qemu= / =raw_exec= drivers are dispatched by
+     =NOMAD_DRIVER=.
+
+   - CLI wiring: =agent::start::create_vm_orchestrator= gains
+     =kube-pod=, =kubevirt=, and =nomad-job= branches reading
+     =KUBE_API_SERVER= / =KUBE_NAMESPACE= / =KUBE_TOKEN= and
+     =NOMAD_ADDR= / =NOMAD_TOKEN= / =NOMAD_DC= / =NOMAD_DRIVER=.
+     =vm_provisioning= + =vm_session_launcher= allow-lists extend
+     to include all three SC14 ids.
+
+   - Spec updates: =specs/CLI.md= §"VM Sandbox" documents
+     the new orchestrator ids + env-var requirements;
+     =Cloud-VM-Base-Images.md= §4.1 flips the K8s + Nomad rows to
+     =shipped (SC14)= and adds a new §4.2 covering the three
+     adapter shapes.
+
+   - In-process integration test:
+     =crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs=
+     verifies each adapter's HTTP wire matches the documented BI1
+     contract (Secret/Pod, Secret/VMI, Job Template stanza).
+
+   *Failure mode / out-of-scope*: live-cluster verification (real
+   k3s + KubeVirt; real Nomad agent) is the SC15 harness's job.
+   SC14 ships the wire-shape contract under MockServer; the host's
+   bearer-token surface is the only auth surface today (server-
+   side IID verification for the workload identities clusters mint
+   is a follow-up CV milestone).
+
+** SC15: NixOS-in-Incus end-to-end harness
+   :PROPERTIES:
+   :STATUS: partially_completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =specs/SC15-NixOS-Incus-E2E.md= harness design, plus the =tests/sc15-incus= scaffolding and CI wiring
+    - [X] Substrate readiness checks for the SC13/SC14 adapters
+    - [ ] Per-scenario =ah=-bin execution lane — DEFERRED to SC24/SC26
+
+*** Verification
+    - test_name: just test-in-vm
+      description: Brings up the NixOS/Incus cluster and drives =ah codex --sandbox-type {vm,devcontainer}= against each substrate; the per-scenario execution lane is still deferred
+      status: pending
+
+
+   *Status*: shipped (harness scaffolding + substrate readiness);
+   per-scenario =ah=-bin execution lane DEFERRED — see SC24/SC26
+   notes below. Original commits: =docs(specs): SC15 — NixOS-in-
+   Incus E2E harness design= and the =feat(tests/sc15-incus):
+   SC15 — …= + =ci: SC15 — …= series in the branch history.
+
+   The validation milestone for SC8–SC14. Brings up a small
+   cluster of NixOS instances under Incus on a Linux host,
+   deploys =ah server start= on one, agent VMs/containers on
+   others, and drives =ah codex --sandbox-type {vm,devcontainer}=
+   end-to-end against each substrate the SC13/SC14 adapters added.
+
+   *Deliverables (landed)*:
+
+   - =specs/SC15-NixOS-Incus-E2E.md= — harness design:
+     topology, scenarios, why Incus, failure modes, CI
+     integration, cross-links to SC8/SC9/SC10/SC13/SC14 + CV12.
+
+   - =tests/sc15-incus/nixos-configs/= — seven NixOS modules,
+     one per role: ah-host, ah-executor, k3s-control,
+     k3s-worker, nomad-server, nomad-client, mock-cloud.
+
+   - =tests/sc15-incus/incus-profiles/= — five Incus profile
+     YAMLs (one per role group), with =security.nesting= +
+     =/dev/kvm= passthrough for the K8s + Nomad lanes.
+
+   - =tests/sc15-incus/cluster.nix= — Nix aggregator exposing
+     one nixos derivation per role.
+
+   - =tests/sc15-incus/run.sh= + =cleanup.sh= — idempotent
+     driver: probes Incus availability (exits 78 on non-Linux
+     hosts with a clear message), creates the ah-sc15 project,
+     applies profiles, launches the ten cluster instances,
+     runs one or every scenario, tears down.
+
+   - =tests/sc15-incus/scenarios/= — seven per-scenario scripts:
+     aws-mock, gcp-mock, hetzner-mock (wiremock-driven);
+     k8s-real-k3s, kubevirt-real (real k3s + KubeVirt);
+     nomad-real (real Nomad); devcontainer-direct (SC10 path).
+
+   - =.github/workflows/sc15-e2e-incus.yml= — CI workflow gated
+     behind a =run-sc15-e2e= PR label OR a nightly cron, with
+     image-cache + target/ cache + always-run log collection +
+     always-run cleanup.
+
+   *Failure mode / out-of-scope*: the harness is Linux-only
+   (Incus is Linux-only). macOS / Windows contributors push to CI
+   via the =run-sc15-e2e= label per the SC15 spec. The
+   wiremock-driven scenarios for Azure / OCI / DO / OVH / OpenStack
+   are listed as planned in =Cloud-VM-Adapters.status.md=; SC15
+   ships the three K8s / Nomad real-cluster scenarios + three
+   public-cloud wiremock scenarios (AWS / GCP / Hetzner) as the
+   minimum that closes the SC8–SC14 validation loop.
+
+   *SC24 follow-up (2026-06-15)*: =scripts/cross-compile/aarch64-linux.sh=
+   ships the cross-compile lane that produces an aarch64-linux =ah=
+   binary for the harness (commit =0c1d7c62e=); =run.sh= honours
+   POSIX exit 77 as SKIP (commit =92809643d=).
+
+   *SC26 closeout (2026-06-15)*:
+   - Substrate readiness verified live on aarch64 (Tart Ubuntu VM):
+     Incus + k3s + Nomad probes all pass after commit =1431710b4=
+     fixes the substrate-readiness diagnostic + pins
+     =cpu_total_compute= in the nomad-client NixOS module.
+   - The three SC15 scenarios that drive =ah codex= inside =ah-host=
+     (=devcontainer-direct=, =k8s-real-k3s=, =nomad-real=) remain
+     blocked on the missing =flake.nix#packages.<system>.sc15-images.*=
+     wiring: the per-role NixOS modules reference =pkgs.ah= but no
+     derivation overrides it with the cross-compiled binary, and
+     the cross-compile output binary's interpreter is a Nix-store
+     glibc path that doesn't resolve in stock NixOS Incus images
+     either.  See
+     =specs/SC16-Stabilization-Report.md= §"SC15 deferred
+     image wiring" for the full rationale.
+
+   *SC27 closeout (2026-06-16)*: SC15 image-wiring gap closed.
+   SC27 ships two parallel AH Layer-2 base-image flavors that the
+   SC15 harness picks at bring-up time via
+   =run.sh --base-family={nixos|ubuntu}=:
+
+   - *Family A* — =ah-linux-nixos-base=. Built from this repo's
+     flake via =nixosConfigurations.ah-linux-nixos-base-<arch>=.
+     The =pkgs.ah= derivation in the image resolves against the
+     image's own Nix store, eliminating the cross-store interpreter
+     mismatch SC26 documented. See
+     =nix/ah-linux-nixos-base.nix= and
+     =packaging/sc27-base-images/nixos/README.md=.
+   - *Family B* — =ah-linux-ubuntu-base=. Built via Dockerfile
+     under =packaging/sc27-base-images/ubuntu/= that runs
+     =install/install.sh --native --yes= and pulls a static-musl
+     =/usr/bin/ah= from =apt.agent-harbor.com= (overridable via
+     =--build-arg APT_REPO_URL=file:///srv/local-apt= for offline
+     test builds).
+
+   Harness wiring + convenience driver: =run.sh= grows the new
+   =--base-family= flag; per-flavor profile YAMLs live under
+   =tests/sc15-incus/incus-profiles/*-{nixos,ubuntu}.yaml=;
+   =tests/sc15-incus/scripts/build-base-images.sh= orchestrates
+   both families' builds + Incus imports.
+
+   The SC24 cross-compile lane (=scripts/cross-compile/aarch64-linux.sh=)
+   is no longer on the SC15 critical path — Family A subsumes it.
+   The script remains for ad-hoc developer cross-compilation.
+
+   The six target scenarios are (3 substrates × 2 families):
+   - =devcontainer-direct= × {nixos, ubuntu}
+   - =k8s-real-k3s=        × {nixos, ubuntu}
+   - =nomad-real=          × {nixos, ubuntu}
+
+   *Live verification 2026-06-16*: both family bring-ups exercised
+   end-to-end on aarch64 Tart Ubuntu VM; all 10 instances launch
+   cleanly per family. Scenarios SKIP/FAIL on the missing AH
+   base-image contents (docker, k3s, jq, =ah=) — exactly the gap
+   the two artifacts close. See =tests/sc15-incus/SC27-LIVE-VERIFICATION.md=
+   for the live log + the two blockers (no Nix in the VM for the
+   Family A build; =apt.agent-harbor.com= not publicly reachable
+   pre-release for Family B) along with the contributor next-steps
+   to fill in the 6-of-6 PASS once the base-image artifacts land
+   in the local Incus image store.
+
+   → See [[file:../specs/Linux-Build-Host-Required-Work.md][Linux-Build-Host-Required-Work.md]] §2 for the SC29
+   consolidated 6 × 2 = 12 PASS matrix and §3 for the SC27 base-image
+   artifact-build commands that gate it on a Linux build host.
+
+** SC17: In-VM MITM LLM proxy + command-trace shim (skeleton)
+   :PROPERTIES:
+   :STATUS: partially_completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] MITM dev CA + command-trace shim baked into the Linux and macOS base images
+    - [X] =PassthroughRecorder= spawns the MITM proxy and injects =LD_PRELOAD= / =DYLD_INSERT_LIBRARIES=
+    - [X] =InVmLocalServices= wires the proxy + shim into =PassthroughRecorder=; =PassthroughRecorderConfig= gained =mitm_proxy_listen=
+
+*** Verification
+    - test_name: just test-rust-package ah-recorder
+      description: The =PassthroughRecorder= MITM/shim wiring is exercised by the recorder crate's suite; this milestone ships a skeleton, not the full in-VM recording path
+      status: pending
+
+
+   *Status*: shipped (skeleton) — see commits
+   =feat(packaging/devcontainers,scripts/dev-vm): SC17 — bake MITM
+   CA + trace-shim into Linux + macOS base images=,
+   =feat(ah-recorder): SC17 — PassthroughRecorder spawns MITM proxy
+   + injects LD_PRELOAD/DYLD_INSERT_LIBRARIES=,
+   =feat(ah-cli): SC17 — InVmLocalServices wires MITM proxy + shim
+   into PassthroughRecorder=, and
+   =docs(specs): SC17 — flip MITM + trace-shim deferrals to shipped=
+   in the branch history.
+
+   Closes the two SC8 deferrals flagged in
+   =specs/SC8-In-VM-Recording.md= §"Failure modes & gaps":
+   the in-VM recording stack now bakes the MITM dev CA + the
+   command-trace shim into the project image, and the
+   =PassthroughRecorderConfig= surface gained =mitm_proxy_listen=,
+   =mitm_proxy_env=, and =trace_shim_path= so =InVmLocalServices=
+   can hand the recorder a fully-configured agent environment at
+   spawn time.
+
+   *Deliverables (landed)*:
+
+   - =packaging/devcontainers/nix-base/scripts/install-ah-mitm-ca.sh=
+     + =install-ah-trace-shim.sh= + Dockerfile wiring: writes the dev
+     CA to =/usr/local/share/ca-certificates/ah-mitm-dev.crt= +
+     =/etc/ssl/certs/ca-certificates.crt= (via
+     =update-ca-certificates=) and the shim to
+     =/usr/local/lib/ah-trace-shim.so=. Operators override via
+     =--build-arg AH_MITM_CA_PEM_PATH=...= /
+     =AH_TRACE_SHIM_PATH=...=.
+   - =scripts/dev-vm/build-tart-image.sh=: new =--mitm-ca-cert= /
+     =--trace-shim= flags do the macOS equivalent — adds the cert to
+     =System.keychain= via =security add-trusted-cert -d -r trustRoot=,
+     installs the dylib at =/usr/local/lib/ah-trace-shim.dylib=,
+     writes the same =/usr/local/share/ah-mitm/ca.{pem,fingerprint}=
+     markers the Linux path produces.
+   - =crates/ah-recorder/src/passthrough_recorder.rs=: new config
+     fields plus =default_mitm_proxy_env(SocketAddr)= +
+     =compose_recorder_env(&config)= helpers; both PTY (Unix) and
+     piped (Windows) backends now overlay the merged env on the
+     baseline before handing to portable-pty / std::process::Command.
+   - =crates/ah-cli/src/server/in_vm_local_services.rs=:
+     =probe_trace_shim()= + =probe_mitm_ca()= + =allocate_mitm_proxy_
+     addr()= helpers; populates =mitm_proxy_env= with provider base
+     URLs *plus* the Node/curl/Codex CA env vars; emits structured
+     warn lines when the image bake is missing.
+
+   *Out of scope / follow-up*:
+
+   - The actual MITM proxy startup using
+     =llm-api-proxy::mitm::TlsMitmProxy= is gated behind an opt-in
+     =AH_IN_VM_MITM_ENABLE=1= env var. Without the opt-in, the
+     env-var injection is computed but not handed to the recorder —
+     the agent would otherwise TLS-fail against a non-existent
+     listener. The body commit will start the proxy task inside the
+     recorder thread and tear it down on agent exit, using a per-
+     session CA private key the recorder mints in-memory.
+   - A full CA-fingerprint audit (read
+     =/usr/local/share/ah-mitm/ca.fingerprint=, hash the cert from
+     =/etc/ssl/certs/ca-certificates.crt=, compare) is left to the
+     same follow-up — today the recorder only confirms both files
+     exist before activating the MITM path.
+
+   *Failure mode*: when the image bake is missing the CA marker or
+   the shim binary, the recorder logs a structured =warn= line and
+   continues with PTY-only recording. The SC8 SSE / AHR upload paths
+   are unaffected; only =LlmRequest= + =CommandExecuted= AHR events
+   go missing.
+
+** SC28: Two-flavour devcontainer Layer-2 split
+   :PROPERTIES:
+   :STATUS: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] Family A — =agent-harbor-nixos-devcontainer-base= built by the flake (=packages.<system>.ah-devcontainer-nixos-base=), =/bin/ah= resolving against the image's own Nix store
+    - [X] Family B — =agent-harbor-ubuntu-devcontainer-base= built by a Dockerfile running =install/install.sh --native= with a static-musl =ah=
+
+*** Verification
+    - test_name: nix build .#ah-devcontainer-nixos-base
+      description: The Family-A devcontainer base image builds from the flake; Family B builds from =packaging/devcontainers/ubuntu-base/=
+      status: pending
+
+
+   *Status*: shipped (2026-06-16). Mirrors the SC27 VM-image
+   two-flavour pattern into the devcontainer substrate so the
+   SC11 single Layer-2 (Ubuntu+Nix hybrid) becomes a clean
+   two-axis matrix:
+
+   - *Family A* — =agent-harbor-nixos-devcontainer-base= built by
+     the flake via =packages.<system>.ah-devcontainer-nixos-base=
+     (uses =pkgs.dockerTools.buildLayeredImage=). =/bin/ah=
+     resolves against the image's own Nix store. See
+     =packaging/devcontainers/nixos-base/=.
+   - *Family B* — =agent-harbor-ubuntu-devcontainer-base= built by
+     a Dockerfile that runs =install/install.sh --native=; carries
+     a static-musl =ah= from =apt.agent-harbor.com=. See
+     =packaging/devcontainers/ubuntu-base/=.
+
+   The SC11 hybrid (=agent-harbor-nix-base=) was renamed to
+   =agent-harbor-nix-on-ubuntu-base= to clearly label what it is
+   (Ubuntu with Nix installed, *NOT* NixOS); kept for one release
+   as a deprecation alias with a compat symlink at the old path.
+
+   Layer-2.5 (=packaging/devcontainers/agents-base/=) gains three
+   flavour-specific variants — =Dockerfile.nixos=,
+   =Dockerfile.ubuntu=, =Dockerfile.legacy-hybrid= — dispatched by
+   the recipe driver based on =[base].flavor=. Layer-3
+   (=.devcontainer/Dockerfile= +
+   =.ah/devcontainer-recipe.toml=) accepts a =BASE_FLAVOR=
+   build arg that flips the whole chain in one step; an Ubuntu
+   sibling recipe =.ah/devcontainer-recipe-ubuntu.toml= is shipped
+   for operators that prefer a dedicated file.
+
+   Spec docs updated:
+   =specs/Nix-Devcontainer/Devcontainer-Design.md=
+   §"Layered Images" describes the two-flavour matrix and the
+   hybrid alias; =specs/Project-VM-Recipes.md= §"Examples"
+   gains a devcontainer Ubuntu example; =[base].flavor= docstring
+   adds the =hybrid= value and the devcontainer artifact names.
+   Status doc =Devcontainer-Design.status.md= deliverable 1 flips
+   to "two flavours shipped" with commit pointers; deliverable 3
+   notes the =BASE_FLAVOR= build arg.
+
+   *Live verification 2026-06-16*: =nix eval
+   .#packages.aarch64-linux.ah-devcontainer-nixos-base= succeeds
+   (eval-only; full build of the cross-arch Nix closure deferred to
+   a host with a remote Linux builder). Family B
+   =./packaging/devcontainers/ubuntu-base/scripts/build.sh
+   --apt-repo-url=local= dry-checks the Dockerfile but cannot
+   complete without a populated local APT mirror; the wiring is
+   ready for the SC15 harness driver to flip on.
+
+   *Out of scope / follow-up*: =[base].flavor= field validation
+   in =crates/ah-vm-recipe/src/schema.rs= (the spec text already
+   documents the field; schema enforcement is a separate
+   non-blocking change). CI publication of the new images to
+   =ghcr.io/agent-harbor/= alongside the existing SC11 tags.
+
+   → See [[file:../specs/Linux-Build-Host-Required-Work.md][Linux-Build-Host-Required-Work.md]] §4 for the SC28
+   Family A/B build commands and §5 for the GHCR publishing
+   pipeline. The schema-validation follow-up (host-portable) lives in
+   [[file:../specs/Accumulated-Followups.md][Accumulated-Followups.md]].
+
+** SC31: In-VM AgentHarborFS + shim-driven snapshot triggers
+   :PROPERTIES:
+   :STATUS: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =services.agentharborfs-daemon= NixOS module plus =boot.supportedFilesystems=["fuse"]= baked into the NixOS VM base image
+    - [X] =agent-harbor-fs= + =fuse3= installed in the Ubuntu VM base image
+    - [X] The in-VM agent runs under the same AgentHarborFS-branch + worldview-swap + snapshot semantics as a local =--fs-snapshots=agentharborfs*= launch
+
+*** Verification
+    - test_name: just test-in-vm
+      description: An in-VM agent session produces AgentHarborFS branch + snapshot state equivalent to a local =--fs-snapshots=agentharborfs= run
+      status: pending
+
+
+   *Status*: shipped (2026-06-16). Closes the SC30 "in-VM AgentHarborFS
+   gap" called out in =docs/Component-Architecture.md= §9. The
+   in-VM agent process now runs under the same
+   AgentHarborFS-branch + worldview-swap + snapshot semantics that local
+   agents get when they're launched with =--fs-snapshots=agentharborfs*=.
+
+   *Per-substrate bake* (one commit each on agent-dev):
+
+   - =feat(packaging/sc27-base-images/nixos): SC31 — bake
+     agentharborfs-daemon + FUSE into NixOS VM base= — new
+     =services.agentharborfs-daemon= NixOS module +
+     =boot.supportedFilesystems=["fuse"]= + systemd unit on
+     =/var/lib/agentharborfs-daemon/agentharborfs.sock=.
+   - =feat(packaging/sc27-base-images/ubuntu): SC31 — install
+     agent-harbor-fs + fuse3 in Ubuntu VM base= — Dockerfile
+     installs =fuse3=, =agent-harbor-fs= Nix derivation now
+     bundles =agentharborfs-daemon-binary=, new
+     =agentharborfs-daemon.service= systemd unit.
+   - =feat(packaging/devcontainers/{nixos,ubuntu,nix-on-ubuntu}-base):
+     SC31 — bake agentharborfs-daemon into ... devcontainer base= — same
+     shape applied to the SC28 devcontainer flavours; entrypoint
+     shim forks the daemon when the binary is on PATH.
+   - =feat(scripts/dev-vm): SC31 — bake agentharborfs-daemon + FSKit
+     ext into Tart macOS base= — adds =--agentharborfs-daemon PATH=
+     option to =build-tart-image.sh= and installs a LaunchDaemon
+     plist binding the daemon at boot.
+
+   *Dispatcher wiring* (two commits):
+
+   - =feat(ah-cli): SC31 — InVmLocalServices wires AgentHarborFsProvider
+     per ExecuteAgentRequest.fs_snapshots= — adds
+     =parse_agentharborfs_request=, =prepare_agentharborfs_session=,
+     =InVmAgentHarborFsSession=, and the =agentharborfs_sessions= per-session
+     map. When the host request asks for AgentHarborFS, the dispatcher
+     mints a CoW branch and pivots the agent's cwd to the branch's
+     =/branches/<id>/...= exec path. Daemon-absent / FUSE-unmounted
+     scenarios fall back to the raw-cwd path with a structured
+     warn line.
+   - =feat(ah-cli): SC31 — InVmLocalServices LocalServices methods
+     read live AgentHarborFS branch state (closes SC21-D3 stopgap)= —
+     =resolve_branch_cwd= consults =agentharborfs_sessions= first so
+     =read_branch_file=, =write_branch_file=, =branch_diff= and
+     =branch_status= all operate on the CoW overlay when an
+     AgentHarborFS branch is registered.
+
+   *Snapshot trigger* (one commit):
+
+   - =feat(ah-recorder,ah-cli): SC31 — trace-shim FileWritten
+     event fires AgentHarborFS snapshot (closes AHR-Event-Fusion primary
+     trigger)= — new =SnapshotTrigger= trait +
+     =AgentHarborFsSnapshotTrigger= implementation +
+     =spawn_cmdtrace_server_with_trigger= wires the SC17
+     command-trace shim's =FileWrite= events into
+     =provider.snapshot_now(...)= so each completed write
+     captures a post-mutation snapshot of the session's branch
+     (closes [[file:../specs/Accumulated-Followups.md][Accumulated-Followups.md]] §1.2).
+
+   *Tests*. Unit tests in
+   =crates/ah-cli/src/server/in_vm_local_services.rs=:
+
+   - =sc31_parse_agentharborfs_request_recognises_canonical_values= —
+     pins the =--fs-snapshots= vocabulary.
+   - =sc31_resolve_branch_cwd_prefers_agentharborfs_session_exec_path=
+     — locks the branch-aware resolver precedence.
+   - =sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent=
+     — pins the daemon-missing fallback contract.
+   - =sc31_cmdtrace_file_write_invokes_snapshot_trigger= — drives
+     a real =Request::FileWrite= through the cmdtrace UDS and
+     asserts the trigger fires + the sidecar AHR is still written.
+
+   The full =cargo test -p ah-cli --lib server::in_vm_local_services=
+   suite (25 tests including the four SC31 additions) passes on
+   the Darwin host.
+
+   *Live verification*: deferred to the SC15 harness re-run
+   with the new agentharborfs-daemon-baked base images. Same
+   no-Linux-build-host caveat as SC27/SC28; see
+   [[file:../specs/Linux-Build-Host-Required-Work.md][Linux-Build-Host-Required-Work.md]].
+
+** SC32: Unified RunningAgent trait
+   :PROPERTIES:
+   :STATUS: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] =crates/ah-running-agent= — the =RunningAgent= trait, =AgentInput=, capabilities, and =MockRunningAgent=
+    - [X] =AcpRunningAgent=, =PtyRunningAgent=, and =RemoteRunningAgent= impls plus the matching REST endpoints
+    - [ ] Call-site migrations (TUI submit, =AcpBridge= internal swap, =ah <agent> --sandbox=) — deferred to follow-up commits
+
+*** Verification
+    - test_name: just test-rust-package ah-running-agent
+      description: The trait surface and the four impls are covered by the crate's own suite; the call-site migrations are not yet done
+      status: pending
+
+
+   *Status*: in flight (2026-06-16). The trait, the four impls
+   (Mock, Acp, Pty, Remote), and the matching REST endpoints have
+   landed; call-site migrations (TUI submit, AcpBridge internal
+   swap, =ah <agent> --sandbox=) are deferred to follow-up commits.
+
+   *What landed*:
+   - =feat(ah-running-agent): SC32 — RunningAgent trait + AgentInput
+     + capabilities + MockRunningAgent= — new crate carrying the
+     trait surface plus a scripted in-memory mock for tests.
+   - =feat(ah-running-agent,ah-agents): SC32 — AcpRunningAgent
+     wrapping AcpAgentSession= — adapter that translates the
+     session's raw broadcast through =ah_acp_bridge::parse_acp_message=
+     + =acp_message_to_session_events= into canonical
+     =ah_core::task_manager::SessionEvent= s.
+   - =feat(ah-running-agent,ah-agents): SC32 — PtyRunningAgent
+     wrapping PassthroughRecorder + session-file watcher= —
+     writer-based adapter with an attached session-file watcher
+     that bridges per-agent JSONL events into the broadcast.
+   - =feat(ah-running-agent,ah-rest-server): SC32 — RemoteRunningAgent
+     + REST endpoints for input/model/permission= —
+     =RemoteAgentTransport= trait, =RemoteRunningAgent::connect=,
+     and three new POST endpoints under =/api/v1/sessions/{id}/=
+     (=input=, =model=, =permissions/{req_id}=).
+   - =refactor(ah-rest-server): SC32 — AcpBridge gets a RunningAgent
+     adapter= — =AcpBridgeRunningAgent= wraps =Arc<AcpAgentHandle>=
+     additively without breaking the legacy direct-call path.
+   - =docs(specs,architecture): SC32 — RunningAgent trait +
+     RemoteRunningAgent over REST/QUIC= — new
+     [[file:../specs/RunningAgent.md][RunningAgent.md]] design doc; cross-links
+     in =ACP.md= and =docs/Component-Architecture.md=.
+
+   *What's deferred* (see =RunningAgent.md= §Status):
+   - Server-side dispatch of =POST /sessions/{id}/input= into a
+     =Box<dyn RunningAgent>= registry (today it emits a typed
+     =SessionEvent::Log= mirror of the request envelope).
+   - Replacement of =AcpBridge='s internal =Arc<AcpAgentHandle>=
+     fields with =Arc<dyn RunningAgent>=.
+   - TUI =task_entry= submit + =ah <agent> --sandbox= migrations
+     to the trait-based path.
+   - =PtyRunningAgent::set_model= / =respond_to_permission= via
+     per-agent keystroke macros in =output_matchers/=.
+   - =AcpRunningAgent::send_input(AcpRequest(...))= passthrough
+     pending a public =AcpAgentSession::send_raw= helper.
+
+* Tests
+  :PROPERTIES:
+  :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking
+    table conventions; one row per verification test per milestone.
+  :END:
+
+  Genuinely NEW tests are listed below. The per-test migrations
+  of the existing `crates/ah-cli/tests/daemon_*.rs` files
+  (lifecycle, rest, recording, hot_upgrade, footprint, …) are
+  inventoried inside the SC2 body under §_Deliverables — tests
+  to update_; they are renames + path edits rather than new
+  test assets, so they do not get their own LR4-style rows here.
+
+  | Milestone | Test name                                       | File path                                                              | Status              |
+  |-----------+-------------------------------------------------+------------------------------------------------------------------------+---------------------|
+  | SC1       | spec_files_exist_and_are_non_empty              | tests/spec_files_present.rs                                            | not-yet-implemented |
+  | SC2       | ah_server_start_replaces_ah_daemon              | crates/ah-cli/tests/server_consolidation_smoke.rs                      | not-yet-implemented |
+  | SC2       | ah_daemon_serve_alias_warns_and_redispatches    | crates/ah-cli/tests/server_consolidation_smoke.rs                      | not-yet-implemented |
+  | SC2       | pid_file_lives_at_server_pid                    | crates/ah-cli/tests/server_consolidation_smoke.rs                      | not-yet-implemented |
+  | SC2       | server_lifecycle_smoke                          | crates/ah-cli/tests/server_lifecycle_smoke.rs                          | not-yet-implemented |
+  | SC2       | macos_launchd_plists_install_and_uninstall      | crates/ah-cli/tests/server_launchd_install.rs                          | not-yet-implemented |
+  | SC3       | live_e2e_session_runs_in_new_vm (real-tart)     | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | ignored-pending-in-vm-Hello |
+  | SC3       | manual_validation_procedure_is_non_empty        | crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs           | passing             |
+  | SC3       | server_fleet_quic_serves_svid_from_shared_ca    | crates/ah-cli/tests/server_fleet_quic_serves_svid_from_shared_ca.rs    | passing             |
+  | SC4       | standard_recipe_driver_obeys_spec_sequence      | crates/ah-vm-recipe/src/driver.rs                                      | passing             |
+  | SC4       | recipe_schema_parse_roundtrip                   | crates/ah-vm-recipe/src/schema.rs                                      | passing             |
+  | SC4       | recipe_cache_key_is_stable_and_sensitive        | crates/ah-vm-recipe/src/cache.rs                                       | passing             |
+  | SC4       | recipe_only_if_skips_stages_and_cache_key       | crates/ah-vm-recipe/src/cache.rs                                       | passing             |
+  | SC4       | recipe_secrets_never_leak_into_image            | crates/ah-vm-recipe/src/schema.rs                                      | passing             |
+  | SC4       | retention_gc_keeps_correct_set                  | crates/ah-vm-recipe/tests/retention_gc.rs                              | not-yet-implemented |
+  | SC4       | cli_ah_vm_build_happy_path                      | crates/ah-cli/tests/vm_build_invokes_driver.rs                         | passing             |
+  | SC4       | ah_self_digest_subcommand_is_stable             | crates/ah-cli/src/vm/recipe.rs                                         | passing             |
+  | SC5       | agent_harbor_recipe_parses_and_keys             | crates/ah-vm-recipe/tests/agent_harbor_recipe.rs                       | not-yet-implemented |
+  | SC5       | dogfood_image_boots_and_runs_nix_develop_check  | crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs                       | not-yet-implemented |
+  | SC6       | codex_in_vm_against_recipe_image                | crates/ah-harness-vm/tests/codex_in_vm_demo.rs                         | not-yet-implemented |
+  | SC10      | devcontainer_recipe_parses_with_base_kind       | crates/ah-vm-recipe/src/schema.rs                                      | passing             |
+  | SC10      | bootstrap_from_carrier_reads_env_var            | crates/ah-cli/src/server/bootstrap_from_carrier.rs                     | passing             |
+  | SC10      | devcontainer_launcher_routes_via_unified_endpoint | crates/ah-cli/src/agent/devcontainer_session_launcher.rs             | in-process-only     |
+  | SC13      | cloud_ids_are_unique_and_stable                 | crates/ah-cloud-vm/src/lib.rs                                          | passing             |
+  | SC13      | aws_run_instances_dispatches_correct_form_params | crates/ah-cloud-vm/src/aws.rs                                          | passing             |
+  | SC13      | aws_lifecycle_round_trip_dispatches_each_action | crates/ah-cloud-vm/tests/aws_integration.rs                            | passing             |
+  | SC13      | aws_create_vm_with_bootstrap_attaches_base64_user_data | crates/ah-cloud-vm/tests/aws_integration.rs                     | passing             |
+  | SC13      | aws_finalize_as_image_tags_with_ah_name         | crates/ah-cloud-vm/tests/aws_integration.rs                            | passing             |
+  | SC13      | gcp_create_vm_posts_to_zone_instances_endpoint  | crates/ah-cloud-vm/src/gcp.rs                                          | passing             |
+  | SC13      | gcp_lifecycle_round_trip                        | crates/ah-cloud-vm/src/gcp.rs                                          | passing             |
+  | SC13      | azure_create_vm_puts_with_custom_data_base64    | crates/ah-cloud-vm/src/azure.rs                                        | passing             |
+  | SC13      | azure_start_force_stop_dispatches_power_off     | crates/ah-cloud-vm/src/azure.rs                                        | passing             |
+  | SC13      | hetzner_create_vm_posts_to_servers_with_user_data_utf8 | crates/ah-cloud-vm/src/hetzner.rs                               | passing             |
+  | SC13      | hetzner_lifecycle_round_trip                    | crates/ah-cloud-vm/src/hetzner.rs                                      | passing             |
+  | SC13      | do_create_vm_posts_to_droplets_with_user_data_utf8 | crates/ah-cloud-vm/src/digitalocean.rs                              | passing             |
+  | SC13      | do_lifecycle_round_trip                         | crates/ah-cloud-vm/src/digitalocean.rs                                 | passing             |
+  | SC13      | oci_create_vm_posts_to_instances_with_b64_user_data | crates/ah-cloud-vm/src/oci.rs                                      | passing             |
+  | SC13      | oci_lifecycle_round_trip                        | crates/ah-cloud-vm/src/oci.rs                                          | passing             |
+  | SC13      | ovh_create_vm_posts_with_triple_auth_and_b64_user_data | crates/ah-cloud-vm/src/ovh.rs                                  | passing             |
+  | SC13      | openstack_create_vm_posts_to_servers_with_b64_user_data_and_config_drive | crates/ah-cloud-vm/src/openstack.rs                | passing             |
+  | SC13      | openstack_lifecycle_dispatches_os_action_endpoints | crates/ah-cloud-vm/src/openstack.rs                                 | passing             |
+  | SC13      | enroll_gcp_iid_validates_against_signing_keys   | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
+  | SC13      | enroll_azure_iid_validates_against_signing_keys | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
+  | SC13      | enroll_unsupported_iid_returns_501              | crates/ah-rest-server/tests/executor_enrollment.rs                     | passing             |
+  | SC14      | kube_id_and_namespace                           | crates/ah-cloud-vm/src/kubernetes.rs                                   | passing             |
+  | SC14      | kube_create_vm_posts_secret_then_pod            | crates/ah-cloud-vm/src/kubernetes.rs                                   | passing             |
+  | SC14      | kube_delete_vm_deletes_pod_and_best_effort_secret | crates/ah-cloud-vm/src/kubernetes.rs                                 | passing             |
+  | SC14      | kubevirt_id_and_namespace                       | crates/ah-cloud-vm/src/kubevirt.rs                                     | passing             |
+  | SC14      | kubevirt_create_vm_posts_secret_then_vmi        | crates/ah-cloud-vm/src/kubevirt.rs                                     | passing             |
+  | SC14      | kubevirt_delete_vm_deletes_vmi_and_best_effort_secret | crates/ah-cloud-vm/src/kubevirt.rs                               | passing             |
+  | SC14      | kubevirt_stop_vm_falls_back_to_delete           | crates/ah-cloud-vm/src/kubevirt.rs                                     | passing             |
+  | SC14      | nomad_id_and_dc                                 | crates/ah-cloud-vm/src/nomad.rs                                        | passing             |
+  | SC14      | nomad_create_vm_registers_job_with_bootstrap_template | crates/ah-cloud-vm/src/nomad.rs                                  | passing             |
+  | SC14      | nomad_stop_vm_deletes_job_with_purge            | crates/ah-cloud-vm/src/nomad.rs                                        | passing             |
+  | SC14      | kube_pod_wire_shape_matches_sc14_bi1_contract   | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
+  | SC14      | kubevirt_wire_shape_matches_sc14_bi1_contract   | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
+  | SC14      | nomad_job_wire_shape_matches_sc14_bi1_contract  | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
+  | SC14      | sc14_orchestrator_ids_are_stable                | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs                  | passing             |
+  | SC14      | kube_pod_delete_is_idempotent_and_cleans_up_secret | crates/ah-cli/tests/sc14_kubernetes_nomad_dispatch.rs               | passing             |
+  | SC15      | scenario_aws_mock                               | tests/sc15-incus/scenarios/aws-mock.sh                                 | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_gcp_mock                               | tests/sc15-incus/scenarios/gcp-mock.sh                                 | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_hetzner_mock                           | tests/sc15-incus/scenarios/hetzner-mock.sh                             | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_k8s_real_k3s                           | tests/sc15-incus/scenarios/k8s-real-k3s.sh                             | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_kubevirt_real                          | tests/sc15-incus/scenarios/kubevirt-real.sh                            | ships; SKIPs unconditionally without /dev/kvm + SC15 image wiring |
+  | SC15      | scenario_nomad_real                             | tests/sc15-incus/scenarios/nomad-real.sh                               | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | scenario_devcontainer_direct                    | tests/sc15-incus/scenarios/devcontainer-direct.sh                      | ships; SKIPs (exit 77); SC27 closes wiring, live PASS deferred to Linux build host per SC29 §2 |
+  | SC15      | sc15_substrate_readiness                        | tests/sc15-incus/substrate-readiness.sh                                | SC26: passing live on aarch64 Tart Ubuntu VM (Incus + k3s + Nomad all green) |
+  | SC17      | default_mitm_proxy_env_covers_known_providers   | crates/ah-recorder/src/passthrough_recorder.rs                         | passing             |
+  | SC17      | compose_recorder_env_overlays_proxy_env_on_baseline | crates/ah-recorder/src/passthrough_recorder.rs                     | passing             |
+  | SC17      | compose_recorder_env_prepends_trace_shim_to_existing_loader_var | crates/ah-recorder/src/passthrough_recorder.rs         | passing             |
+  | SC17      | compose_recorder_env_sets_trace_shim_when_loader_var_absent | crates/ah-recorder/src/passthrough_recorder.rs             | passing             |
+  | SC17      | allocate_mitm_proxy_addr_returns_loopback_with_assigned_port | crates/ah-cli/src/server/in_vm_local_services.rs          | passing             |
+  | SC17      | probe_trace_shim_does_not_panic                 | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
+  | SC17      | probe_mitm_ca_does_not_panic                    | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
+  | SC17      | allocate_addr_feeds_recorder_proxy_env_helper   | crates/ah-cli/src/server/in_vm_local_services.rs                       | passing             |
+  | SC18      | spec_cross_link_graph_complete                  | (docs-only milestone; spec-graph reconciliation)                       | shipped (commit e9700fcc5) |
+  | SC19      | substrate_readiness_passes_live                 | tests/sc15-incus/substrate-readiness.sh                                | passing live on aarch64 Tart Ubuntu VM (Incus + k3s + Nomad) |
+  | SC19      | dev_vm_mitm_ca_and_trace_shim_baked_in          | scripts/dev-vm/...                                                     | shipped (commit f0324fccc) |
+  | SC20      | exec_identity_provider_round_trip               | crates/ah-identity-provider/                                           | shipped (commit 2710308b4) |
+  | SC20      | rest_server_logs_auth_mode_at_startup           | crates/ah-rest-server/                                                 | shipped (commit a1a25fc59) |
+  | SC20      | rest_server_emits_auth_success_failure_events   | crates/ah-rest-server/                                                 | shipped (commit 989023ca2) |
+  | SC21      | in_vm_local_services_drops_to_agent_user        | crates/ah-cli/src/server/in_vm_local_services.rs                       | shipped (commit 71b1703c2; unit-tested) |
+  | SC21      | in_vm_local_services_seven_pull_rpc_methods     | crates/ah-cli/src/server/in_vm_local_services.rs                       | shipped (commit 70b618e2e; unit-tested per method) |
+  | SC21      | passthrough_recorder_spawns_mitm_proxy          | crates/ah-recorder/                                                    | shipped (commit 74b3ee7b5); integration-level deferred to SC29 follow-ups §3.3 |
+  | SC22      | server_consolidation_smoke                      | crates/ah-cli/tests/server_consolidation_smoke.rs                      | shipped (SC2 + SC22; covered by per-test isolation pattern) |
+  | SC22      | ah_vm_promote_tag_image_round_trip              | crates/ah-cli/src/vm/                                                  | shipped (commit b5838ddb5) |
+  | SC22      | ah_vm_shell_resolves_image_alias                | crates/ah-cli/src/vm/                                                  | shipped (commit 4461efcab) |
+  | SC22      | ah_vm_import_sideload_validates_artifact        | crates/ah-cli/src/vm/                                                  | shipped (commit 0d89c1b02) |
+  | SC22      | ah_vm_gc_older_than_image_created_at            | crates/ah-cli/src/vm/                                                  | shipped (commit 515a35832) |
+  | SC22      | per_stage_cache_keys_chain_is_deterministic     | crates/ah-vm-recipe/src/cache.rs                                       | shipped (commit 17354834f) |
+  | SC22      | per_stage_cache_key_changes_only_from_modified_stage_forward | crates/ah-vm-recipe/src/cache.rs                          | shipped (commit 17354834f) |
+  | SC22      | svid_issuer_from_pem_materials_round_trips_ca_identity | crates/ah-rest-server/src/enrollment/svid.rs                    | shipped (commit 085e0aeb4) |
+  | SC22      | svid_issuer_from_pem_materials_rejects_malformed_input | crates/ah-rest-server/src/enrollment/svid.rs                    | shipped (commit 085e0aeb4) |
+  | SC22      | static_executor_router_cleans_routes_on_disconnect | crates/ah-rest-server/                                              | shipped (commit 6d7d6abd4) |
+  | SC22      | ah_server_install_plists                        | crates/ah-cli/                                                         | shipped (commit 93126d38c) |
+  | SC22      | legacy_dual_rest_hop_path_removed               | crates/ah-cli/src/agent/start.rs                                       | shipped (commits ae7bba240 + aa00117b0 docstring cleanup) |
+  | SC22      | tls_mitm_proxy_actually_spawned_in_vm           | crates/ah-cli/src/server/                                              | shipped (commit 053102def; closes SC21 A1 gap) |
+  | SC22      | sandbox_path_class_contract                     | crates/sandbox/tests/sandbox_path_classes.rs                           | pinned failing per design; tracked in SC29 follow-ups §5.1 |
+  | SC23      | per_test_db_path_threaded_through_generic_local_task_manager | crates/ah-cli/tests/daemon_rpc.rs                          | shipped (commit 679bfac74; closes Caveat 1.1) |
+  | SC23      | llm_api_proxy_build_dep_resolution_in_ah_agents | crates/ah-agents/src/test_utils.rs                                     | shipped (commit 9612ec434) |
+  | SC23      | macosx_sdk_threaded_through_nix_dev_shell       | flake.nix                                                              | shipped (commit 7f79b1dc1; closes Caveat 2) |
+  | SC23      | ah_rest_server_clippy_clean                     | crates/ah-rest-server/                                                 | shipped (commit 5a4790b0a) |
+  | SC24      | aarch64_linux_cross_compile_lane                | scripts/cross-compile/aarch64-linux.sh                                 | shipped (commit 0c1d7c62e); retired by SC27 per b8373aa8d |
+  | SC24      | run_sh_honours_posix_exit_77_as_skip            | tests/sc15-incus/run.sh                                                | shipped (commit 92809643d) |
+  | SC25      | ah_health_caches_lists_cache_mounts             | crates/ah-cli/                                                         | shipped (commit eb7d967ae; closes C4b) |
+  | SC25      | docker_orchestrator_implements_vm_orchestrator_trait | crates/ah-vm/                                                     | shipped (commit 22d7a7e8e; closes C3) |
+  | SC25      | per_agent_hooks_post_session_moment_to_recorder_uds | packaging/devcontainers/agents-base/hooks/                         | shipped (commit 737edbf93); recorder ingestion endpoint tracked in SC29 follow-ups §1.1 |
+  | SC26      | sc17_to_sc25_deferrals_reconciled               | specs/SC16-Stabilization-Report.md §"SC17–SC26 reconciliation"  | shipped (commit 4294761e1) |
+  | SC26      | substrate_readiness_aarch64_fix                 | tests/sc15-incus/                                                      | shipped (commit 1431710b4) |
+  | SC27      | ah_linux_nixos_base_evaluatable                 | nix/sc27-base-images.nix                                               | shipped (commit 9072a21a0); live build tracked in SC29 §3 (Family A) |
+  | SC27      | ah_linux_ubuntu_base_dockerfile_lints           | packaging/sc27-base-images/ubuntu/                                     | shipped (commit ef0b14225); live build tracked in SC29 §3 (Family B) |
+  | SC27      | run_sh_two_flavor_base_image_support            | tests/sc15-incus/run.sh                                                | shipped (commit 3089c1b02) |
+  | SC28      | ah_devcontainer_nixos_base_evaluatable          | nix/sc28-devcontainer-images.nix                                       | shipped (commit 432f60104); live build tracked in SC29 §4 (Family A) |
+  | SC28      | ah_devcontainer_ubuntu_base_dockerfile_lints    | packaging/devcontainers/ubuntu-base/                                   | shipped (commit 1fdd34f7c); live build tracked in SC29 §4 (Family B) |
+  | SC28      | layer_25_agents_base_flavor_aware               | packaging/devcontainers/agents-base/                                   | shipped (commit baa2db674) |
+  | SC28      | layer_3_project_devcontainer_accepts_base_flavor | .devcontainer/Dockerfile                                              | shipped (commit ecafccfba) |
+  | SC29      | linux_build_host_required_work_outline_present  | specs/Linux-Build-Host-Required-Work.md                         | shipped (commit d400af48d) |
+  | SC29      | accumulated_followups_catalog_present           | specs/Accumulated-Followups.md                                  | shipped (commit e4a981056) |
+  | SC29      | every_status_doc_cross_links_consolidated_outline | specs/*.md + tests/sc15-incus/*.md + packaging/devcontainers/SC28-LIVE-VERIFICATION.md | shipped (commit 84f25b6e3) |
+  | SC29      | legacy_devcontainer_rest_hop_docstring_purged   | crates/ah-cli/src/agent/start.rs                                       | shipped (commit aa00117b0) |
+
+* Open questions
+
+  These are honest uncertainties surfaced while reading the source
+  before drafting this plan. They are flags for the main loop /
+  reviewer; the answers are not blocking SC1 but should be
+  resolved before or during SC2.
+
+  1. **Splitting `crates/ah-cli/src/daemon.rs` (~2200 lines) into
+     smaller modules before SC2 lands.** The file is monolithic
+     today: clap structs, hot-upgrade dance, PID-file write,
+     control-socket bind, REST listener bind, token-encryption-key
+     wiring, platform-bot token wiring, ACP listener bind,
+     task-manager listener bind, recording aggregator construction,
+     and the activate-installed-version subcommand all live
+     together. Moving the body into `crates/ah-cli/src/server/`
+     in one PR produces an unreviewable diff. Suggested
+     pre-factor: split `daemon.rs` into
+     `crates/ah-cli/src/daemon/{args.rs,serve.rs,upgrade.rs,
+     activate.rs,status.rs,footprint.rs}` *first*, in a no-op
+     refactor PR; then SC2 moves the `serve.rs` content into
+     `crates/ah-cli/src/server/start.rs` with a much smaller
+     diff.
+
+  2. **Token-encryption-key path.** The daemon currently honors
+     `AH_TOKEN_ENCRYPTION_KEY_PATH` for the M1 TokenCipher
+     (encrypts bot tokens at rest in the channels DB,
+     `crates/ah-cli/src/daemon.rs:1254-1265`). After SC2 the
+     consolidated server reads the same env var. Question: does
+     the access-point's existing fleet identity (the
+     `--fleet-identity` flag set in
+     `crates/ah-cli/src/agent/access_point.rs:1274-1279`)
+     conflict with the per-tenant DEK path? Both ultimately
+     touch `crates/ah-bot-manager/src/...::TenantDataKeyManager`;
+     confirm the two key sources are independent.
+
+  3. **AH lib loader (`ah_lib_loader::AhLib`) currently constructed
+     in CLI commands that need workflow templates** (e.g.
+     `crates/ah-cli/src/spec.rs`, `crates/ah-cli/src/review.rs`).
+     The consolidated server doesn't currently load this; the
+     loader is a per-CLI-invocation thing. Question: when the
+     server becomes the single owner of session orchestration
+     (post-Auto-Daemonization), should the loader move into the
+     server's AppState? Out of scope for SC2 but worth flagging:
+     the answer affects whether `ah spec apply` becomes a thin
+     RPC to the server or stays a CLI-resident workflow.
+
+  4. **ACP socket sharing.** Today both `ah daemon serve` and
+     `ah acp server` bind the ACP UDS at
+     `ah_acp_bridge::default_uds_path()`. The daemon's `--no-acp`
+     flag exists precisely so a separate `ah acp server` can own
+     the socket when the daemon is up. After SC2, the consolidated
+     server owns the socket by default; `ah acp server` becomes a
+     thin discovery+attach helper. Question: which test surface
+     covers the "user explicitly wants the standalone `ah acp
+     server` for an IDE that doesn't speak the server's wider
+     control protocol"? Likely
+     `crates/ah-cli/tests/acp_full_relay.rs`; verify before
+     deleting any ACP-only test fixtures.
+
+  5. **`--upgrade-from` semantics under the new name.** The
+     hot-upgrade dance (`crates/ah-cli/src/daemon.rs:1116-1192`
+     orchestrating the successor + draining the predecessor) is
+     exercised by `daemon_hot_upgrade_m3.rs`. Renaming the binary
+     doesn't change the protocol, but it does change the argv the
+     successor uses to spawn itself. Confirm the
+     `ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT` budget
+     is still appropriate for the larger consolidated process —
+     the server's cold start now also runs the fleet-QUIC
+     listener bind + executor presence registry migration, both of
+     which add measurable time. If the test starts flaking,
+     re-baseline the timeout BEFORE relaxing the test.
+
+  6. **Legacy `webui.pid` deprecation window.** The Electron GUI
+     code reads `webui.pid` ([[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] §_PID
+     File and Port Discovery_) and `daemon.pid` (via the
+     auto-daemonization spec). Question: are there other
+     external readers (Electron, Tier-1 launcher, IDE plugins)
+     we need to coordinate with before the shim goes? Survey
+     before SC2 lands; punt removal to a follow-up PR.
+
+  7. **macOS LaunchAgent / LaunchDaemon plists for the
+     consolidated server.** RESOLVED (2026-06-12, spec review):
+     SC2 SHIPS plists for the consolidated server. Rationale: the
+     consolidated `ah server start` binds a long-lived QUIC port
+     (fleet-listen), and a service supervisor is the natural
+     owner of a port-bound socket; auto-daemonization on first
+     CLI use remains the default, but the plist path is needed
+     for workstations that boot to the AH GUI (server should
+     start at login) and for shared servers (server should start
+     at boot regardless of any interactive `ah` invocation).
+     Both variants are SC2 deliverables (see §_Deliverables —
+     macOS launchd integration_ below).
+
+* References
+
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] §"Single-topology architecture: persistent
+    executor + server" — the architectural simplification this
+    track materializes.
+  - [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] — the unified-daemon design SC2
+    finishes implementing. SC2 reads this spec literally; the
+    main difference is that the daemon's process is no longer
+    called "daemon", it is the access-point server.
+  - [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md]] — the spec SC4 implements.
+  - [[file:Legacy-Retirement-Integration.plan.org][Legacy-Retirement-Integration.plan.org]] LR1-LR4 — the prior
+    track this builds on; in particular LR3's `vm_session_launcher`
+    and LR4's `QuicExecuteAgentDispatcher` are the building
+    blocks SC6's demo exercises.
+  - [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]] §5 — the publishing pipeline
+    `ah vm push` delegates to.
+  - [[https://github.com/metacraft-labs/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md][ah-vm-image-templates/docs/layered-image-architecture.md]] —
+    the four-layer model that Project-VM-Recipes.md operates on.

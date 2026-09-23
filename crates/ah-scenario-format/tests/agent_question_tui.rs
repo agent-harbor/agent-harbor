@@ -14,7 +14,7 @@
 //!
 //! @tag scenario-format
 //! @tag agent-question
-//! @spec specs/Public/Agent-Question-Automation.md
+//! @spec specs/Agent-Question-Automation.md
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -88,7 +88,7 @@ fn parse_question(timeline_body: &str) -> AgentQuestionData {
 /// This is the M1 verification test `test_tui_question_recognizer_detects_and_drives`.
 ///
 /// @tag agent-question
-/// @spec specs/Public/Agent-Question-Automation.md
+/// @spec specs/Agent-Question-Automation.md
 #[test]
 fn test_tui_question_recognizer_detects_and_drives() {
     codex_single_choice();

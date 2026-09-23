@@ -169,7 +169,7 @@ git push
 
 ### No sudo / privileged operations
 
-CI runners do not have `sudo` access. This means the FS snapshots daemon (`just start-ah-fs-snapshots-daemon`) cannot be started, which blocks any test that depends on ZFS/Btrfs snapshots, FUSE mounts, or AgentHarborFS functionality (see [FS-Snapshots-Overview](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md)).
+CI runners do not have `sudo` access. This means the FS snapshots daemon (`just start-ah-fs-snapshots-daemon`) cannot be started, which blocks any test that depends on ZFS/Btrfs snapshots, FUSE mounts, or AgentHarborFS functionality (see [FS-Snapshots-Overview](../../specs/FS-Snapshots/FS-Snapshots-Overview.md)).
 
 **Impact**: A significant number of tests that exercise filesystem snapshot providers, overlay mounts, or agent workspace isolation cannot run in CI.
 

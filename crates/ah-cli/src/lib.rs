@@ -42,7 +42,9 @@ pub mod executor;
 pub mod extras;
 pub mod extras_resolve;
 pub mod feedback_cmd;
+pub mod fleet;
 pub mod gc;
+pub mod grants;
 #[cfg(target_os = "linux")]
 pub(crate) mod headless_sway;
 pub mod health;
@@ -73,6 +75,9 @@ pub mod scheduled_task;
 pub mod search;
 pub mod server;
 pub mod service;
+pub mod session_attach;
+pub mod session_attach_resolve;
+pub mod session_attach_terminal;
 pub mod session_cmd;
 pub mod session_feature;
 pub mod session_file_cmd;
@@ -126,7 +131,7 @@ pub struct Cli {
     /// Print the SHA-256 of the running `ah` binary and exit.
     ///
     /// Used by the recipe driver's cache-key composition (SC4, see
-    /// `specs/Public/Project-VM-Recipes.md §"Cache key composition"`
+    /// `specs/Project-VM-Recipes.md §"Cache key composition"`
     /// field 4). When the binary cannot be self-located, prints the
     /// literal `unknown` to stdout.
     #[arg(long = "self-digest", global = true)]
@@ -253,7 +258,7 @@ pub enum Commands {
     ///
     /// Bundles are declared in `[bundles.<name>]` config sections and are the
     /// config-driven successor to ad-hoc `repomix-*` Justfile targets. See
-    /// `ah bundle --help` and `specs/Public/Configuration.md §[bundles.*]`.
+    /// `ah bundle --help` and `specs/Configuration.md §[bundles.*]`.
     Bundle(bundle::BundleArgs),
     /// Ask AI a question (quick answer from chat services or local agents)
     Ask(ask::AskArgs),
@@ -312,7 +317,7 @@ pub enum Commands {
     /// Browser automation commands
     #[command(name = "browser")]
     Browser(browser::BrowserArgs),
-    /// Unified daemon lifecycle commands (`serve`, `status`).
+    /// Unified daemon lifecycle commands (`autostart`, `remote-tasks`, `status`).
     Daemon(daemon::DaemonArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
@@ -375,6 +380,15 @@ pub enum Commands {
     /// Team administration (commercial platform): teams, members, workspace
     /// ownership, and executor enrollment under `/api/v1/orgs/:org/teams…`.
     Team(team_cmd::TeamArgs),
+    /// List and revoke the third-party (BYOS) grants on your account.
+    ///
+    /// Grants are revocable at any time from your own Agent Harbor account,
+    /// **independently of the site that asked for them** — a withdrawal path
+    /// that needed the third party to cooperate would not be a withdrawal path.
+    /// `ah grants list` shows the six things each grant binds, exactly as you
+    /// consented to them; `ah grants revoke` closes the site's relay sockets,
+    /// terminates its in-flight tool calls, and stops it reconnecting.
+    Grants(grants::GrantsArgs),
     /// VM management commands
     Vm(vm::VmArgs),
     /// Voice pipeline debugging commands
@@ -459,7 +473,7 @@ pub enum AgentCommands {
     Sandbox(sandbox::SandboxRunArgs),
     /// (Hidden) Use `ah server` instead.
     #[command(hide = true)]
-    AccessPoint(agent::access_point::AccessPointArgs),
+    AccessPoint(Box<agent::access_point::AccessPointArgs>),
     /// (Hidden) Use `ah executor enroll` instead.
     #[command(hide = true)]
     Enroll(agent::enroll::EnrollArgs),
@@ -516,13 +530,13 @@ CONFIGURATION:
     ///
     /// Grants (does not run) a privileged command: blocks until a human
     /// approves or denies. On approval, run `sudo <cmd>` normally afterward.
-    /// See `specs/Public/Sandboxing/Sudo-Broker.md`.
+    /// See `specs/Sandboxing/Sudo-Broker.md`.
     RequestSudo(agent::request_sudo::RequestSudoArgs),
     /// Request runtime access to a network domain via the egress broker.
     ///
     /// Grants (does not perform) egress to a domain: blocks until a human
     /// approves or denies. On approval, retry the connection normally afterward.
-    /// See `specs/Public/Sandboxing/Egress-Broker.md`.
+    /// See `specs/Sandboxing/Egress-Broker.md`.
     ///
     /// Unix-only (the egress broker's transport / peer-cred capture is Unix-only
     /// for now; Windows support is a follow-up milestone).
@@ -537,7 +551,7 @@ CONFIGURATION:
     ///
     /// Groups commands that an agent invokes during its own session. Each
     /// resolves the active session/executor context from the environment.
-    /// See `specs/Public/Session-Leadership-Migration.md`.
+    /// See `specs/Session-Leadership-Migration.md`.
     Command {
         #[command(subcommand)]
         subcommand: agent::command::CommandCommands,
@@ -659,6 +673,7 @@ impl Cli {
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
+            Some(Commands::Grants(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
             Some(Commands::Workspace(_)) => {}

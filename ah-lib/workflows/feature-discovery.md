@@ -65,7 +65,7 @@ The spec process also emits a Tier-1 `Authoritative-Requirements.md` at the
 project spec root, populated from the developer's description and the
 `:origin: developer` features (not from agent inference). Agent proposals are
 listed there separately, as unconfirmed. See
-[Spec-Writing.md](../../specs/Public/Spec-Writing.md) §Provenance.
+[Spec-Writing.md](../../specs/Spec-Writing.md) §Provenance.
 
 If your response is machine-parsed as JSON, each feature object should carry an
 `"origin": "developer" | "agent"` field and an optional

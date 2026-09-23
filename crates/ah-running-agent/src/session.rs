@@ -7,7 +7,7 @@
 //! Where [`RunningAgent`](crate::RunningAgent) is purely a handle to a *live
 //! agent process*, a [`Session`] is the **durable identity of a unit of agent
 //! work** that is aware of whether a live agent process currently backs it.
-//! See `specs/Public/Session-Lifecycle.md` for the design.
+//! See `specs/Session-Lifecycle.md` for the design.
 //!
 //! A `Session` wraps:
 //!
@@ -44,7 +44,7 @@ use crate::{AgentInput, RunningAgentError, RunningAgentResult, SharedRunningAgen
 /// Sink that receives the canonical session-lifecycle transition events emitted
 /// by a [`Session`] as it changes state.
 ///
-/// Per `specs/Public/Session-Lifecycle.md` the `Session` emits timestamped
+/// Per `specs/Session-Lifecycle.md` the `Session` emits timestamped
 /// `SessionStarted` / `SessionAwaitingInput` / `SessionResumed` / `SessionEnded`
 /// events into the recorded session-event stream. This trait is the seam
 /// through which those events are persisted: `ah-running-agent` stays free of
@@ -74,7 +74,7 @@ pub trait SessionLifecycleSink: Send + Sync {
     fn persist_status(&self, session_id: &str, status: SessionStatus);
 }
 
-/// The durable per-session inbox seam (`specs/Public/Session-Lifecycle.md`
+/// The durable per-session inbox seam (`specs/Session-Lifecycle.md`
 /// §Unified Delivery).
 ///
 /// Every message handed to [`Session::deliver`] is committed here before
@@ -100,7 +100,7 @@ pub trait SessionInbox: Send + Sync {
     ) -> RunningAgentResult<Option<SessionLiveness>>;
 }
 
-/// The **resume recipe** seam (`specs/Public/Session-Lifecycle.md` §Resume /
+/// The **resume recipe** seam (`specs/Session-Lifecycle.md` §Resume /
 /// Continuation).
 ///
 /// Materializes a fresh live [`RunningAgent`](crate::RunningAgent) for a dormant
@@ -209,7 +209,7 @@ pub struct Session {
     /// process. Injected lazily by [`Session::deliver_as`] the first time a
     /// *second* distinct participant is about to appear, so a solo owner session
     /// with no sharing / bound channel never pays for it (Multi-Participant M1,
-    /// static-framing-first per `specs/Public/Prompt-Engineering.md`).
+    /// static-framing-first per `specs/Prompt-Engineering.md`).
     preamble_injected: bool,
 }
 
@@ -443,7 +443,7 @@ impl Session {
     /// (Live push or Dormant restore+resume). This method adds **no** parallel
     /// release primitive — a blocking question is released only by `deliver`.
     ///
-    /// See `specs/Public/Agent-Question-Automation.md` §"Synchronous Blocking
+    /// See `specs/Agent-Question-Automation.md` §"Synchronous Blocking
     /// Questions vs. Async Feedback Requests".
     pub fn await_question(
         &mut self,
@@ -491,7 +491,7 @@ impl Session {
     /// method adds **no** parallel release primitive — a login park is released
     /// only by `deliver`, exactly like a blocking question.
     ///
-    /// See `specs/Public/Interactive-Login-Requests.md` §"The requester parks and
+    /// See `specs/Interactive-Login-Requests.md` §"The requester parks and
     /// resumes".
     pub fn await_login(
         &mut self,
@@ -525,7 +525,7 @@ impl Session {
     /// handle is installed afterwards with [`Session::adopt`].
     ///
     /// The `deliverer` is what lets the Prevented-Halts metric
-    /// (`specs/Public/Prevented-Halts-Metric.md`) count Manager-driven
+    /// (`specs/Prevented-Halts-Metric.md`) count Manager-driven
     /// continuations (`deliverer = Manager`).
     pub fn resume(&mut self, deliverer: SessionDeliverer) {
         self.mark_resuming();
@@ -537,7 +537,7 @@ impl Session {
     /// Participant-aware variant of [`Session::resume`]: emits a
     /// `SessionResumed` event that records the delivering [`Participant`]'s
     /// `participant_id` (the coarse `deliverer` remains the `kind` projection).
-    /// See `specs/Public/Multi-Participant-Sessions.md` (M0).
+    /// See `specs/Multi-Participant-Sessions.md` (M0).
     fn resume_from(&mut self, participant: &Participant) {
         self.mark_resuming();
         self.awaiting_input = false;
@@ -614,7 +614,7 @@ impl Session {
         self.emit(SessionEvent::session_ended(outcome, now_millis()));
     }
 
-    /// **Unified delivery** (`specs/Public/Session-Lifecycle.md` §Unified
+    /// **Unified delivery** (`specs/Session-Lifecycle.md` §Unified
     /// Delivery): the single entry point any producer (a human via the
     /// WebUI/TUI, the Manager Agent, a channel adapter) uses to send a message
     /// into a session, **liveness-agnostic to the caller**.
@@ -644,7 +644,7 @@ impl Session {
     ///
     /// `deliverer` records who sent the resuming message (human / Manager /
     /// system); it is the field the Prevented-Halts metric
-    /// (`specs/Public/Prevented-Halts-Metric.md`) reads to count Manager-driven
+    /// (`specs/Prevented-Halts-Metric.md`) reads to count Manager-driven
     /// continuations on the `Dormant` path.
     pub async fn deliver(
         &mut self,

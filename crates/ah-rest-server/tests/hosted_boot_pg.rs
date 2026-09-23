@@ -56,7 +56,6 @@
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
 //! and per-run-unique databases / `PgNames` keep parallel runs isolated.
 
-use std::borrow::Cow;
 use std::fs::{self, File, metadata};
 use std::io::Write;
 use std::process::Command;
@@ -105,13 +104,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
-use sqlx::migrate::Migrator;
 use sqlx::{AnyPool, Row};
 use tower::ServiceExt;
 
 static INSTALL: Once = Once::new();
-const PRE_RENAME_MAX_VERSION: i64 = 20260719000003;
-static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("../ah-local-db/migrations/postgres");
 
 struct TestLog {
     path: std::path::PathBuf,
@@ -147,19 +143,6 @@ impl Drop for TestLog {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.path.display());
         }
-    }
-}
-
-fn pre_rename_migrator() -> Migrator {
-    Migrator {
-        migrations: Cow::Owned(
-            POSTGRES_MIGRATOR
-                .iter()
-                .filter(|migration| migration.version <= PRE_RENAME_MAX_VERSION)
-                .cloned()
-                .collect(),
-        ),
-        ..Migrator::DEFAULT
     }
 }
 
@@ -257,8 +240,8 @@ async fn seed_live_byo_gateway(
     assert!(claim.claimed, "fresh BYO gateway claim must win");
 }
 
-/// Exercise the product stores whose PostgreSQL schema is added during the
-/// schema-only rolling-compatibility phase. This uses an already-migrated
+/// Exercise the product stores whose PostgreSQL schema the hosted-parity
+/// tables provide. This uses an already-migrated
 /// owner connection only to prove the shared `sqlx::Any` stores issue valid
 /// PostgreSQL SQL. It is not request-role evidence; the production server
 /// routes and explicit registered-store tests cover signed request transactions.
@@ -862,7 +845,6 @@ async fn prepare_shared_database_fixture(url: &str, names: &PgNames) {
         migration_database_url: url.to_string(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1494,7 +1476,7 @@ async fn hosted_catalog_fingerprint(pool: &AnyPool, names: &PgNames) -> String {
            'migrations', COALESCE(( \
              SELECT jsonb_agg(jsonb_build_array(version, description, success, encode(checksum, 'hex')) \
                               ORDER BY version) \
-             FROM public._sqlx_migrations \
+             FROM public.ah_schema_migrations \
            ), '[]'::jsonb) \
          )::text",
     )
@@ -1526,7 +1508,6 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
         migration_database_url: url.to_string(),
         org_context_signer: test_support::org_context_signer_for_tests(),
         phase: MigrationPhase::FullCurrent,
-        legacy_bridge_rollout: None,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1605,7 +1586,7 @@ fn due_worker_task(
 // claim that currently unregistered product/Admin tables are production-ready;
 // those remain a separate catalog and authority milestone.
 #[tokio::test(flavor = "multi_thread")]
-async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
+async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     let mut log = TestLog::new("background-worker-delivery-recovery");
     let admin_url = postgres_url().expect(
         "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
@@ -1619,15 +1600,10 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     // point must still release it (see `HostedFixture`).
     let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
-    pre_rename_migrator()
-        .run(&admin)
-        .await
-        .expect("prepare authentic pre-rename product catalog");
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1719,8 +1695,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1751,8 +1726,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1787,8 +1761,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1821,8 +1794,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1859,8 +1831,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -1894,8 +1865,7 @@ async fn real_hosted_background_worker_is_distinct_fail_closed_and_cross_org() {
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -2185,15 +2155,10 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     // point must still release it (see `HostedFixture`).
     let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
-    pre_rename_migrator()
-        .run(&admin)
-        .await
-        .expect("prepare authentic pre-rename product catalog");
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -2679,15 +2644,10 @@ async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
     // point must still release it (see `HostedFixture`).
     let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
-    pre_rename_migrator()
-        .run(&admin)
-        .await
-        .expect("prepare authentic pre-rename product catalog");
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -2995,15 +2955,10 @@ async fn real_hosted_project_repository_requests_use_signed_restricted_transacti
     // point must still release it (see `HostedFixture`).
     let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
 
-    pre_rename_migrator()
-        .run(&admin)
-        .await
-        .expect("prepare authentic pre-rename product catalog");
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
@@ -3944,27 +3899,17 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     // Guard the cluster-global footprint from here on: an abort after this
     // point must still release it (see `HostedFixture`).
     let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
-    // Reproduce the real mixed-version rollout boundary: the exact pre-rename
-    // embedded product manifest exists first, then the one-shot performs only
-    // additive schema expansion plus platform preparation. The current server
-    // must be functional without recording a migration the old binary rejects.
-    pre_rename_migrator()
-        .run(&admin)
-        .await
-        .expect("apply the exact pre-rename product manifest");
+    // The one-shot migrator creates the product schema from the genesis
+    // migration and prepares the platform catalog; the server then boots
+    // against that prepared database with restricted identities only.
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
         org_context_signer: test_support::org_context_signer_for_tests(),
-        phase: MigrationPhase::SchemaOnlyExpansion,
-        legacy_bridge_rollout: None,
+        phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
     .await
-    .expect("schema-only one-shot must expand product + prepare platform");
-    pre_rename_migrator()
-        .run(&admin)
-        .await
-        .expect("exact pre-rename manifest must restart after schema-only preparation");
+    .expect("full-current one-shot must create product schema + prepare platform");
     let serving_url = test_support::prepare_request_login(&admin, &url, &names).await;
     let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
     let worker_url = prepare_product_worker_login(&admin, &url, &names).await;

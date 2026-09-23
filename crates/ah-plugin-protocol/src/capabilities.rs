@@ -4,7 +4,7 @@
 //! Host capabilities: the resource-access layer (X2).
 //!
 //! Capabilities are the "trusted-ish still means _scoped_" contract of the
-//! Plugin Framework (`specs/Public/Plugin-Framework.md` §"Host Capabilities" and
+//! Plugin Framework (`specs/Plugin-Framework.md` §"Host Capabilities" and
 //! §"Trust and Security Model"). A plugin declares the capabilities it needs in
 //! its manifest; the host **grants** them at install and **re-checks** them at
 //! call time. Nothing here is reachable unless `experimental.plugins` is on (the

@@ -6,7 +6,7 @@
 //! right payload.
 //!
 //! Covers the `cli_thin_client_posts_to_rest_endpoint` entry from
-//! `specs/Public/Legacy-Retirement-Integration.plan.org §LR3`.
+//! `milestones/Legacy-Retirement-Integration.plan.org §LR3`.
 //!
 //! The test stands up an in-process mock REST server that mirrors the
 //! LR3 endpoint's shape (it accepts a `VmSessionLaunchRequest`, records

@@ -1,0 +1,165 @@
+#+TITLE: Version 0.5.0 Release Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M3's Windows COMPILE deliverables are landed on dev (ah-sudo-broker + four downstream fixes; `cargo build --release --bin ah --target x86_64-pc-windows-msvc` links cleanly locally minus the voice feature). Local `assert-ah-webui-embedded.ps1` FAILS with "ah daemon serve is not yet supported on this platform" — the anticipated M2-class runtime issue. Next: file / land a Windows-daemon follow-up (`run_unified_server` currently `#[cfg(unix)]`) so `ah webui` can serve, then re-run the release-dry-run's Windows job and close out M4.
+  :last_updated: 2026-07-04
+  :current_milestone: M3 (compile deliverable met; serve deliverable blocked on the anticipated M2-class Windows-daemon follow-up)
+  :executive_summary: Tracks what remains before a fully-green 0.5.0 release. The WebUI is now built + embedded + serve-verified across every packaging channel (M0), and three pre-existing compile blockers were cleared so the release workflow builds again (M1). Linux packages, Docker, and all Linux WebUI-serve/verify jobs are GREEN in the release dry-run. The macOS `ah webui` crash (M2) is now FIXED and CI-green — the "Build macOS app" job (build, CLI tarball, and `ah`-serves-WebUI verification) passes on the nix-darwin runner. M3's Windows COMPILE has landed on dev: `ah-sudo-broker` compiles for `x86_64-pc-windows-msvc` (unix-only modules cfg-gated behind `#[cfg(unix)]`, non-unix stubs preserve the public API surface, M1's `getentropy` branch replaced by the cross-platform `getrandom` crate, `win_helper`/`win_transport` cleaned up), four downstream Windows-compile blockers picked up on the current dev tip are fixed (`ah-agents::PtyRunningAgent::spawn`, `ah-cli::daemon::runtime`'s two pid-file cleanup helpers, `ah-tui::record` routed through the cross-platform IPC facade, and `ah-cli::login_acquisition` gets its Linux-only interactive-login import cfg-gated), and `cargo build --release --bin ah --target x86_64-pc-windows-msvc` links cleanly (minus the voice feature; unrelated local CMake env issue). M3's SERVE deliverable is BLOCKED on the anticipated M2-class runtime issue: `scripts/assert-ah-webui-embedded.ps1` fails locally because `ah daemon serve` is `#[cfg(unix)]` — needs its own Windows-daemon follow-up before the `build-windows` CI job can pass. M4 is the acceptance gate: an all-green multi-platform release dry-run.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Ship 0.5.0 with the WebUI correctly bundled and served across every publishing channel, and with the multi-platform release workflow (Linux packages, Docker, macOS app/DMG, Windows installers) green end-to-end on a dry-run before a tagged release.
+  :related_specs: [[file:../specs/Packaging.md][Packaging]], [[file:../../platform/specs/Platform-Deployment-Topology.md][Platform Deployment Topology]], [[file:Windows.Release.status.md][Windows Release Status]], [[file:First.Release.status.md][First Release Status]], [[file:Release-Workflow-Improvements.plan.org][Release Workflow Improvements]], [[file:Installed-Version-Activation.milestones.org][Installed Version Activation Milestones]]
+  :END:
+
+  This file was created to move the 0.5.0 release blockers out of ad-hoc tracking and
+  into a checked-in, machine-parseable plan. The evidence for the completed milestones is
+  the release workflow dry-run (=release.yml=, =workflow_dispatch= with =dry_run=true=): as
+  of run on OSS =d44f559e1=, the Linux package, Docker, Electron-Linux, and all Linux
+  verify jobs (including the WebUI-serve asserts) are green; only the macOS and Windows jobs
+  are red, for the reasons captured in M2 and M3.
+
+* Milestones
+
+** M0: Hermetic WebUI packaging + serve-verification across all channels
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [X] Hermetic in-Nix WebUI CSR build (=nix/webui-csr.nix=): offline yarn-berry deps FOD + offline =build-csr.sh=, overlaid into =rustWorkspaceSource= so =nix build .#ah= / =.#ah-rest-server= embed the WebUI with no out-of-band step (chosen at eval time: git-tracked fast path else hermetic build)
+    - [X] =crates/ah-rest-server/build.rs= re-embeds on CSR change (=rerun-if-changed=)
+    - [X] Release wiring: =just build-webui-csr-embed= runs before every package build in the =build-linux= job; =release-docker-image= one-shot for Docker; removed the dead =AH_WEBUI_DIST= / =WEBUI_EMBED_DIR= no-op vars
+    - [X] Post-build/post-install proof that the WebUI is SERVED (not the "WebUI not available" fallback): =scripts/assert-ah-webui-embedded.sh= (+ =.ps1= for Windows); the distro install verifiers (=verify-{deb,rpm,alpine,arch}-install.sh=) fetch =/= and fail on the fallback page; CI asserts the Linux portable / macOS / Windows binaries serve the WebUI
+    - [X] Packaging contract documented in [[file:../specs/Packaging.md][Packaging]] (WebUI embedding + verification section)
+
+*** Verification
+    - test_name: build-linux :: Verify portable ah serves the embedded WebUI
+      description: In the release dry-run, the portable musl `ah` serves the real CSR shell (not the fallback). GREEN.
+      status: passing
+    - test_name: verify-linux-packages (containers)
+      description: deb/rpm/AppImage install verifiers pass with the strict WebUI check. GREEN.
+      status: passing
+    - test_name: assert-ah-webui-embedded.sh (local, all channels)
+      description: `.#ah`, `.#ah-rest-server`, `.#ah-portable`, docker image, and the .deb payload each serve the embedded WebUI locally.
+      status: passing
+
+** M1: Unblock the release build — clear pre-existing compile errors
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [X] Bump the stale =inputs.platform= flake pin so =ah-rest-server= (and the infra production build) compile from the flake (was missing =hosted_boot=/=front_door=)
+    - [X] =browser-credentials-migration=: enable the =cbc= =alloc= feature so =decrypt_padded_vec_mut= exists (E0599); it is in the common dep tree, so it had failed every package build
+    - [X] =ah-sudo-broker= (macOS): =libc::getrandom= (Linux-only) → =libc::getentropy= on Darwin, cfg-gated; unblocks the macOS CLI compile
+    - [X] =ah-agents= (Windows): unix-only =tokio::net::UnixStream::connect= → cross-platform =ah_ipc::connect=; unblocks the Windows CLI compile past this crate
+
+*** Verification
+    - test_name: release-dry-run :: Build Linux packages + Docker
+      description: With the fixes, the Linux package and Docker jobs build fully green in the release dry-run on d44f559e1.
+      status: passing
+
+** M2: Fix the macOS `ah webui` runtime crash (SIGABRT)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0, M1
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [X] Diagnose the =Abort trap: 6= (SIGABRT) that =ah webui= raises immediately on the macOS runner. ROOT CAUSE (confirmed 2026-07-02, correcting the earlier "daemon spawn / libSystem" guess): it is a dyld *load-time* failure, before =main=, NOT a panic. The macOS =ah= links ONNX Runtime dynamically as =@rpath/libonnxruntime.<ver>.dylib= (pulled unconditionally via =fastembed= -> =ah-semantic-index=, plus the voice =neural-vad-onnx= feature) but carries no =LC_RPATH= and ships no bundled dylib, so *every* =ah= invocation aborts: =dyld: Library not loaded: @rpath/libonnxruntime.1.24.4.dylib / Reason: no LC_RPATH's found / Abort trap: 6=. A second, identical-class blocker sits right behind it: =ah= also hard-linked =/usr/local/lib/libfuse.2.dylib= (macFUSE) via the =fuser= crate.
+    - [X] Fix the crash so =ah webui= starts and serves on macOS (aarch64-apple-darwin), then confirm the served page is the real embedded CSR shell.
+      - [X] Electron =.app= path: embed the full onnxruntime dylib closure (~83 dylibs: onnxruntime + protobuf + abseil) at =Contents/Resources/cli/lib= with a =@loader_path/lib= rpath on =ah=, code-signed for hardened-runtime Library Validation; gate the =fuser=/macFUSE hard-link out of the shipped build (Linux-only, opt-in feature).
+      - [X] RAW-BINARY path (what the CI verification exercises): the dev shell now bakes an =LC_RPATH= to the Nix onnxruntime into every binary it builds (=RUSTFLAGS -C link-arg=-Wl,-rpath,$ORT_LIB_LOCATION=), so =target/*/ah= resolves =@rpath/libonnxruntime.<ver>.dylib= at load with NO env var. This is required because macOS SIP strips =DYLD_*= when spawning through system bash, so a =DYLD_FALLBACK_LIBRARY_PATH= export alone does not reach =ah= under git hooks or the CI =run:= step. The CI macOS build runs in the Nix dev shell (the =ort= build needs =ORT_LIB_LOCATION=), so the shipped release binary carries the rpath and the "Verify macOS ah serves the embedded WebUI" check passes on the nix-darwin runner.
+      - [X] END-USER packaging (non-Nix machines): the standalone CLI tarball now bundles the relocatable onnxruntime closure into =lib/= next to =ah=, strips the baked =/nix/store= rpath, and adds a =@loader_path/lib= rpath (=package-macos-cli-tarball.sh=); =verify-macos-cli-tarball-deps.sh= now also fails on any unresolved =@rpath= dep. The Homebrew formula installs =ah= into =libexec= with its =lib/= sibling and symlinks into =bin= (a plain =bin.install= would strip =lib/=). Verified locally: extracting the tarball and running =ah webui= under a fully clean environment serves the embedded CSR shell.
+    - [X] Requires a macOS environment to reproduce/verify (cannot repro on Linux) — verified on aarch64-apple-darwin.
+
+*** Findings (2026-07-02)
+    Before the fix, reproduced M2 with a clean environment (simulating the CI / CLI-tarball runtime): =ah webui= aborted with =dyld: Library not loaded: @rpath/libonnxruntime.1.24.4.dylib / Reason: no LC_RPATH's found / Abort trap: 6=. After baking the onnxruntime rpath into the binary, the same clean-environment run passes:
+    #+begin_example
+    $ env -u DYLD_FALLBACK_LIBRARY_PATH -u ORT_LIB_LOCATION \
+        ./scripts/assert-ah-webui-embedded.sh ./target/debug/ah
+    [assert-webui] Asset /manifest.js served (HTTP 200).
+    [assert-webui] PASS: serves the embedded WebUI (real CSR shell at http://127.0.0.1/).
+    #+end_example
+    See [[file:../specs/Packaging.md][Packaging]] (§Binary Portability / §Voice).
+
+    The standalone CLI tarball / Homebrew =ah= now bundle the onnxruntime closure next to the
+    binary (extract + clean-environment =ah webui= verified locally). CI CONFIRMED: the release
+    dry-run's "Build macOS app" job is green — "Build Electron App", "Package CLI tarball",
+    "Verify CLI tarball portability", and "Verify macOS ah serves the embedded WebUI" all pass on
+    the nix-darwin runner (run 28601034116, 2026-07-02). Follow-up (not blocking M2): the standalone
+    CLI tarball dylibs are ad-hoc signed, so Developer-ID signing + notarization of the standalone
+    CLI (for Gatekeeper on directly downloaded tarballs) is separate work if required.
+
+*** Verification
+    - test_name: release-dry-run :: Verify macOS ah serves the embedded WebUI
+      description: `ah webui` from target/aarch64-apple-darwin/release/ah starts, serves the real CSR shell, and the assert passes. Green on the CI nix-darwin runner in the release dry-run (run 28601034116, 2026-07-02).
+      status: passing
+
+** M3: Make `ah-sudo-broker` compile on Windows (cfg-gate now; finish Windows support later)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M1
+   :external_prereqs:
+   :END:
+
+   NOTE: =ah-sudo-broker= is NOT a unix-only crate to be dropped — it is the
+   cross-platform *policy engine* for the configurable sudo broker, and
+   [[file:../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker]] already specifies Windows
+   support: intercept the native "Sudo for Windows" (Win11 24H2), =runas=, and
+   =ShellExecute("runas")= front-ends and route them through the broker's own
+   policy engine + a per-session elevated helper (named-pipe transport, ConPTY
+   relay, Detours API hooks). Research confirms the design is current: native
+   Windows =sudo= is GA in 24H2, off by default, UAC-only, and has NO policy
+   layer (no sudoers), so it cannot replace this broker — and Microsoft's own
+   docs flag its in-session modes as an escalation-of-privilege vector, which is
+   why the spec intercepts/replaces rather than delegates. The build failure is
+   simply that the Windows implementation is unfinished and the unix-only code
+   is not cfg-gated, so unix APIs leak into the MSVC compile (63 errors:
+   =getpwnam=, =Permissions::from_mode=, =ExitStatus::signal=, =from_raw_fd=).
+
+*** Deliverables
+    - [X] Immediate (release unblock): cfg-gate the unix-only code (=getpwnam=, =PermissionsExt::from_mode=, =ExitStatusExt::signal=, =from_raw_fd=, and the =libc::getentropy= branch) behind =#[cfg(unix)]= so =ah-sudo-broker= COMPILES for =x86_64-pc-windows-msvc=; the not-yet-implemented Windows transport/elevated-helper paths may =unimplemented!()=/stub until the crate's Windows milestone lands. Do NOT drop the crate from the Windows binary — the Windows sudo-broker is a planned feature. — DONE: =arming=, =client=, =pty_exec=, =server=, =shim= modules are gated with =#[cfg(unix)]= in =lib.rs=; a new =not_unix_stubs= module preserves the public API (=Broker=, =BrokerConfig=, =Shim=, =request_sudo=, =run_client=, =GrantResult=, =SOCKET_ENV=, ...) with =io::ErrorKind::Unsupported= returns so downstream crates (=ah-cli=, =ah-rest-server=, =ah-tui=) compile unchanged. =transport= stays cross-platform for its wire types (=BrokerRequest=, =BrokerResponse=, =FD_COUNT=) so =win_transport= can reuse them; its unix-only helpers are cfg-gated per-item. =win_helper=/=win_transport= carry per-module =#![allow(unsafe_code)]= (each block still has SAFETY comments) and now build cleanly (=PIPE_ACCESS_DUPLEX= moved to =Win32::Storage::FileSystem=, =ReadFile=/=WriteFile= pointer types fixed for =windows-sys= 0.60, =Win32_System_Registry= added to the feature list to unlock =SHELLEXECUTEINFOW= / =ShellExecuteExW=). The =ah-sudo-broker= bin is now a stub on non-unix. The unix-only integration tests (=e2e.rs=, =daemon_backend.rs=) are file-scoped =#![cfg(unix)]=.
+    - [X] Tighten the M1 macOS cfg: the =getentropy= branch uses =#[cfg(not(target_os = "linux"))]= (also matches Windows — 2 of the 63 errors); narrow to =#[cfg(all(unix, not(target_os = "linux")))]= and add a Windows =RtlGenRandom=/=BCryptGenRandom= (or a portable =getrandom=-crate) path so randomness works on all targets. — DONE: both =shim::random_suffix= and =pty_exec::mint_token= now call =getrandom::fill(&mut bytes)= (the =getrandom= 0.3 crate is added to =ah-sudo-broker='s deps), so Linux hits =getrandom(2)=, macOS/BSD hits =getentropy(2)=, Windows hits =BCryptGenRandom= — no cfg-branching in the caller.
+    - [~] Windows =ah.exe= compiles for the MSVC target and the "Verify Windows ah.exe serves the embedded WebUI" step runs (serve confirmation may surface an M2-class runtime issue separately). — COMPILE: DONE. =cargo check --bin ah --target x86_64-pc-windows-msvc= is green locally under the VS 2022 =vcvars64= env, and a =cargo build --release= of =ah-cli= + =agentharborfs-winfsp-host= + =llm-api-proxy= + =ah-sandbox-interpose-shim= (WITHOUT the =voice= feature — the =whisper-rs-sys= cmake toolchain probe failed in the local sandbox, unrelated to M3 code) links cleanly in ~10 min. Along the way three adjacent Windows-compile blockers on the current dev tip were fixed: (a) =ah_agents::PtyRunningAgent::spawn= (unix-only PTY spawn) got a cfg-split into a =#[cfg(unix)]= impl + a =#[cfg(not(unix))]= stub returning an "Unsupported" error — only called from tests in the same file; (b) =ah_tui::record::execute_with_passthrough_api= no longer calls =tokio::net::UnixStream::connect= directly; it now goes through the existing cross-platform =ah_core::task_manager_ipc::connect= facade (unix socket on POSIX, named pipe on Windows) that this file already imported as =ipc_connect= — this is the exact pattern M1 introduced for =ah-agents=; (c) two pid-file cleanup helpers in =ah_cli::daemon::runtime= (=remove_daemon_pid_file_if_owned=, =remove_json_pid_file_if_owned=) got the =#[cfg(unix)]= their callers already had; (d) =ah_cli::login_acquisition::mod= got its Linux-only interactive-login import cfg-gated with a =#[cfg(not(target_os = "linux"))]= bail in the caller. SERVE: BLOCKED on a separate Windows-runtime gap. =scripts/assert-ah-webui-embedded.ps1= (the CI "Verify Windows ah.exe serves the embedded WebUI" step) fails locally — =ah webui= starts the daemon via =ah daemon serve=, whose =run_unified_server= is =#[cfg(unix)]= and returns "ah daemon serve is not yet supported on this platform" on Windows. This is exactly the "M2-class runtime issue" the deliverable warned about; addressing it needs its own Windows-daemon milestone (=ah daemon serve= + REST + control socket on Windows named pipes). The =build-windows= CI job will therefore still fail at the WebUI-serve step until that lands.
+    - [ ] Follow-up (tracked in [[file:../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker]], not a 0.5.0 blocker): implement the full Windows sudo-broker — intercept native =sudo= (24H2)/=runas=/=ShellExecute("runas")=, elevated helper via =ShellExecute(.., "runas", ..)=, named-pipe transport, ConPTY relay, Detours hooks.
+    - [ ] Follow-up (surfaced by M3, IS a 0.5.0 blocker for the Windows channel): =ah daemon serve= on Windows (=run_unified_server= is currently =#[cfg(unix)]=). Without this, =ah webui= cannot serve, so the =assert-ah-webui-embedded.ps1= smoke test and any =ah task= / REST-consuming flow fail closed on Windows. This blocks M4 for the Windows portion of the multi-platform release dry-run.
+
+*** Verification
+    - test_name: cargo check --bin ah --target x86_64-pc-windows-msvc (local)
+      description: With the fixes applied, the full ah workspace compiles for `x86_64-pc-windows-msvc` under the VS 2022 `vcvars64` env. Finished profile with 28 warnings and no errors.
+      status: passing
+    - test_name: cargo build --release ... --package ah-cli --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim (local, no voice feature)
+      description: Actual link-time build of the Windows CLI channel, matching `just build-cli-windows-x64` minus the voice feature. Produces target/x86_64-pc-windows-msvc/release/ah.exe (~83 MB); `ah --version` and `ah webui --help` run cleanly. Voice feature is skipped here because `whisper-rs-sys`'s cmake toolchain probe failed in this local sandbox (CI provides the DIY env that makes it work).
+      status: passing
+    - test_name: scripts/assert-ah-webui-embedded.ps1 (local, on target/.../release/ah.exe)
+      description: The CI "Verify Windows ah.exe serves the embedded WebUI" step. Fails locally on the M3 build with `Error: ah daemon serve is not yet supported on this platform` — `run_unified_server` in `ah_cli::daemon::runtime` is `#[cfg(unix)]`, so `ah webui`'s internally-spawned daemon never binds. This is the anticipated "M2-class runtime issue" the M3 deliverable flagged and is a SEPARATE work item from the sudo-broker compile-unblock. Blocks M4 for the Windows portion of the release-dry-run until the Windows `ah daemon serve` follow-up lands.
+      status: failing
+    - test_name: release-dry-run :: Build Windows Electron installers (NSIS + MSI)
+      description: The Windows CLI + installer build compiles (ah-sudo-broker compiles under cfg-gating) and produces the NSIS/MSI artifacts. Not yet triggered on the M3 dev tip; the `assert-ah-webui-embedded.ps1` step will fail for the reason above until the Windows daemon-serve follow-up lands.
+      status: pending
+
+** M4: All-green multi-platform release dry-run (acceptance gate)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :external_prereqs:
+   :END:
+
+*** Deliverables
+    - [ ] A =release.yml= =dry_run= on =dev= completes with every non-skipped job green: Linux packages, Docker, macOS app/DMG, Windows installers, plus the Verify jobs (incl. the macOS/Windows WebUI-serve asserts)
+    - [ ] Homebrew tap staging + package-repo jobs exercised (or explicitly deferred with rationale)
+    - [ ] Only after an all-green dry-run: cut the =v0.5.0= tag to run the real (publishing) release
+
+*** Verification
+    - test_name: release.yml (dry_run) — all jobs green
+      description: A tagged-equivalent dry-run of the release workflow passes on every platform.
+      status: pending

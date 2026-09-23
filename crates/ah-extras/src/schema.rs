@@ -3,7 +3,7 @@
 
 //! Extra manifest schema — serde-derived Rust types mirroring the
 //! `extra.toml` format defined in
-//! [`specs/Public/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Extras.md).
+//! [`specs/Extras.md`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Extras.md).
 //!
 //! All structs use `#[serde(deny_unknown_fields)]` so typos in a user's
 //! manifest surface as errors rather than being silently ignored, and the
@@ -11,8 +11,7 @@
 //! [`CredentialKind`] so unregistered kinds are rejected at parse time.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use ah_domain_types::McpTransportType;
 use serde::{Deserialize, Serialize};
@@ -252,7 +251,7 @@ pub struct Credential {
 /// launch path consults the injectable `EntitlementSource`
 /// ([`crate::entitlement`]) for the requesting org; an unentitled (or
 /// unknown/fail-closed) SKU is REFUSED before any materialization or credential
-/// injection. See `specs/Public/Extras.md` §"Extras Marketplace" (Paid Extras).
+/// injection. See `specs/Extras.md` §"Extras Marketplace" (Paid Extras).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
@@ -314,9 +313,20 @@ pub struct UiPlugin {
     pub path: String,
 }
 
+/// A dedicated Active Proxy part. Routing comes from this closed table type,
+/// never a filename, UI protocol field, or author-provided executable type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveProxyPlugin {
+    /// Stable ID unique among Active Proxy parts in this Extra.
+    pub id: String,
+    /// Extra-root-relative path to the dedicated TOML manifest.
+    pub manifest: String,
+}
+
 /// The declared type of an [`ExtraOption`] — mirrors the
 /// `string | bool | int | enum | secret-ref` set from
-/// `specs/Public/Extras.md` §"Options & Schema-Driven Dialogs".
+/// `specs/Extras.md` §"Options & Schema-Driven Dialogs".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OptionType {
@@ -453,6 +463,10 @@ pub struct ExtraManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_plugins: Vec<UiPlugin>,
 
+    /// Dedicated provider-item inspection/correction plugins, always inert here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_proxy_plugins: Vec<ActiveProxyPlugin>,
+
     /// `[[options]]` — the typed, user-settable options schema; values
     /// interpolate into pieces via `${options.<key>}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -492,19 +506,22 @@ impl ExtraManifest {
 
     /// Whether this Extra is **security-critical / privileged** for the purposes
     /// of the layered-defaults monotonic policy floor
-    /// (`specs/Public/Configuration.md` §"Security-critical keys and the
-    /// monotonic policy floor" and `specs/Public/Extras.md` §"Layered, but
+    /// (`specs/Configuration.md` §"Security-critical keys and the
+    /// monotonic policy floor" and `specs/Extras.md` §"Layered, but
     /// security-monotonic").
     ///
-    /// An Extra is privileged when its payload grants privileged access —
+    /// An Extra is privileged when its payload requests sensitive access —
     /// concretely, when it carries **any** of:
     ///
-    /// - a `[[credentials]]` entry (grants secret access — a vault-backed
+    /// - a `[[credentials]]` entry (requests secret access — a vault-backed
     ///   secret injected into the sandbox), OR
     /// - an `[[mcp_servers]]` entry (an MCP server is unsandboxed: `http`/`sse`
     ///   transports reach the network, and `stdio`/`local` transports execute an
     ///   arbitrary command), OR
-    /// - a `[[plugins]]` entry (an agent-native plugin/extension executes code).
+    /// - any code-bearing `[[plugins]]`, `[[ui_plugins]]` or
+    ///   `[[active_proxy_plugins]]` entry (requests code execution).
+    ///
+    /// This warning never grants execution, broker access or response mutation.
     ///
     /// A **non-privileged / repo-appropriate** Extra is therefore one that
     /// carries only skill files (and/or a bare `[requires]` demand): pure
@@ -512,7 +529,11 @@ impl ExtraManifest {
     /// non-privileged Extra freely, but may only add a privileged one if the
     /// user/org floor already permits it.
     pub fn is_privileged(&self) -> bool {
-        !self.credentials.is_empty() || !self.mcp_servers.is_empty() || !self.plugins.is_empty()
+        !self.credentials.is_empty()
+            || !self.mcp_servers.is_empty()
+            || !self.plugins.is_empty()
+            || !self.ui_plugins.is_empty()
+            || !self.active_proxy_plugins.is_empty()
     }
 
     /// The platform entitlement SKU this Extra requires when it is a **paid**
@@ -526,22 +547,24 @@ impl ExtraManifest {
 
     /// Whether this Extra affects agent sessions — the classification the
     /// resolver consumes to decide where the Extra is selectable
-    /// (per-task/per-role vs per-workspace; see `specs/Public/Extras.md`
+    /// (per-task/per-role vs per-workspace; see `specs/Extras.md`
     /// §"Enablement Resolution").
     ///
     /// **Derived** when [`affects_sessions`](Self::affects_sessions) is unset:
     /// `true` iff the Extra contributes any agent-affecting piece — a
     /// `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or agent-native
-    /// `[[plugins]]` entry. A pure `[[ui_plugins]]`-only Extra is
+    /// `[[plugins]]` entry. An Active Proxy part always affects sessions and
+    /// rejects an explicit `false`. A pure `[[ui_plugins]]`-only Extra is
     /// workspace-surface-only and derives `false`. An explicit declaration
-    /// overrides the derivation.
+    /// overrides the derivation only for packages without Active Proxy parts.
     pub fn affects_sessions(&self) -> bool {
-        self.affects_sessions.unwrap_or({
-            !self.skills.is_empty()
-                || !self.mcp_servers.is_empty()
-                || !self.credentials.is_empty()
-                || !self.plugins.is_empty()
-        })
+        !self.active_proxy_plugins.is_empty()
+            || self.affects_sessions.unwrap_or({
+                !self.skills.is_empty()
+                    || !self.mcp_servers.is_empty()
+                    || !self.credentials.is_empty()
+                    || !self.plugins.is_empty()
+            })
     }
 
     /// Resolve the effective `${options.<key>}` value map for this Extra from a
@@ -672,6 +695,14 @@ impl ExtraManifest {
             )));
         }
 
+        for value in [&self.name, &self.version] {
+            crate::payload::validate_registry_component(value)
+                .map_err(|error| ExtraError::Validation(error.to_string()))?;
+        }
+        if let Some(readme) = &self.readme {
+            validate_relative_payload_path("readme", readme)?;
+        }
+
         for skill in &self.skills {
             validate_relative_payload_path(
                 &format!("extra '{}': skill path", self.name),
@@ -775,6 +806,26 @@ impl ExtraManifest {
                     "extra '{}': ui_plugin path '{}' is referenced more than once",
                     self.name, ui_plugin.path
                 )));
+            }
+        }
+
+        if !self.active_proxy_plugins.is_empty() && self.affects_sessions == Some(false) {
+            return Err(ExtraError::Validation(
+                "Active Proxy parts require affects_sessions = true".into(),
+            ));
+        }
+        let mut active_ids = HashSet::new();
+        let mut active_paths = HashSet::new();
+        for part in &self.active_proxy_plugins {
+            crate::capability::validate_identifier(&part.id)
+                .map_err(|e| ExtraError::Validation(e.to_string()))?;
+            validate_relative_payload_path("active_proxy_plugins manifest", &part.manifest)?;
+            if !active_ids.insert(&part.id)
+                || !active_paths.insert(part.manifest.to_ascii_lowercase())
+            {
+                return Err(ExtraError::Validation(
+                    "duplicate Active Proxy ID or manifest path".into(),
+                ));
             }
         }
 
@@ -887,9 +938,24 @@ pub struct Extra {
     pub manifest: ExtraManifest,
     content_address: String,
     raw_manifest: String,
+    active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
 }
 
 impl Extra {
+    pub(crate) fn from_captured(
+        manifest: ExtraManifest,
+        raw_manifest: String,
+        content_address: String,
+        active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    ) -> Self {
+        Self {
+            manifest,
+            raw_manifest,
+            content_address,
+            active_proxy_inspection,
+        }
+    }
+
     /// Parse an Extra from a manifest TOML string (no payload). The content
     /// address is computed over the manifest bytes only; use [`load_extra`]
     /// when payload files should be folded into the address.
@@ -899,11 +965,12 @@ impl Extra {
     pub fn from_str(toml_str: &str) -> Result<Self, ExtraError> {
         let manifest: ExtraManifest = toml::from_str(toml_str)?;
         manifest.validate()?;
-        let content_address = compute_content_address(toml_str, &[]);
+        let content_address = compute_content_address(toml_str, []);
         Ok(Extra {
             manifest,
             content_address,
             raw_manifest: toml_str.to_string(),
+            active_proxy_inspection: Vec::new(),
         })
     }
 
@@ -926,6 +993,15 @@ impl Extra {
     /// The raw manifest text this Extra was parsed from.
     pub fn raw_manifest(&self) -> &str {
         &self.raw_manifest
+    }
+
+    /// Audit-only metadata parsed from captured nested bytes, never reopened
+    /// from disk. A manifest-only parse has no nested inspection evidence.
+    /// Mutating the public outer manifest does not change this captured view.
+    pub fn active_proxy_inspection(
+        &self,
+    ) -> &[ah_domain_types::active_proxy::ActiveProxyInspection] {
+        &self.active_proxy_inspection
     }
 
     /// Whether this Extra is security-critical / privileged for the monotonic
@@ -957,78 +1033,25 @@ impl Extra {
 /// download reduce to (fetch to a dir, then add from it). It:
 ///
 /// 1. reads and parses `<dir>/extra.toml` (parse-then-validate);
-/// 2. validates that every referenced payload path (skill `path`, ...) exists
-///    and is readable relative to `dir`;
-/// 3. folds the payload bytes into the content address for provenance.
+/// 2. captures declared skills, readme and complete UI trees through bounded,
+///    no-follow handle-relative reads (never executing a plugin);
+/// 3. folds the captured bytes and portable executable intent into the address.
 pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
-    let dir = dir.as_ref();
-    let manifest_path = dir.join("extra.toml");
-    let raw_manifest = fs::read_to_string(&manifest_path).map_err(|source| ExtraError::Io {
-        path: manifest_path.clone(),
-        source,
-    })?;
-
-    let manifest: ExtraManifest = toml::from_str(&raw_manifest)?;
-    manifest.validate()?;
-
-    // Read the payload (referenced skill files); a missing/unreadable payload
-    // path is a hard error — the manifest promised it.
-    let mut payload: Vec<(String, Vec<u8>)> = Vec::new();
-    for skill in &manifest.skills {
-        let payload_path = dir.join(&skill.path);
-        let bytes = fs::read(&payload_path).map_err(|source| ExtraError::MissingPayload {
-            path: payload_path.clone(),
-            source,
-        })?;
-        payload.push((skill.path.clone(), bytes));
-    }
-
-    // Validate each `[[ui_plugins]]` directory carries a parseable
-    // `ah-plugin.json` (the Plugin-Framework manifest) and fold its bytes into
-    // the content address. The plugin is validated but NOT executed here — the
-    // Plugin Host loads it under EX11's enablement projection.
-    for ui_plugin in &manifest.ui_plugins {
-        let plugin_manifest_rel =
-            format!("{}/ah-plugin.json", ui_plugin.path.trim_end_matches('/'));
-        let plugin_manifest_path = dir.join(&ui_plugin.path).join("ah-plugin.json");
-        let bytes =
-            fs::read(&plugin_manifest_path).map_err(|source| ExtraError::MissingPayload {
-                path: plugin_manifest_path.clone(),
-                source,
-            })?;
-        // Parseability: it must be valid JSON with a string `id` (the
-        // Plugin-Framework manifest's stable plugin identifier).
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).map_err(|source| {
-            ExtraError::Validation(format!(
-                "extra '{}': ui_plugin '{}' has an unparseable ah-plugin.json: {source}",
-                manifest.name, ui_plugin.path
-            ))
-        })?;
-        if parsed.get("id").and_then(serde_json::Value::as_str).is_none() {
-            return Err(ExtraError::Validation(format!(
-                "extra '{}': ui_plugin '{}' ah-plugin.json is missing a string 'id'",
-                manifest.name, ui_plugin.path
-            )));
-        }
-        payload.push((plugin_manifest_rel, bytes));
-    }
-
-    // Deterministic order so the content address is stable regardless of
-    // manifest declaration order.
-    payload.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let content_address = compute_content_address(&raw_manifest, &payload);
-    Ok(Extra {
-        manifest,
-        content_address,
-        raw_manifest,
-    })
+    crate::payload::PayloadSnapshot::capture(dir.as_ref())
+        .map(|snapshot| snapshot.extra().clone())
+        .map_err(|error| match error.downcast::<ExtraError>() {
+            Ok(typed) => typed,
+            Err(error) => ExtraError::Validation(format!("invalid Extra payload: {error:#}")),
+        })
 }
 
 /// Compute a blake3 content address over the manifest and (optionally) its
 /// payload. Uses tagged, length-prefixed framing (the agentharborfs-cas idiom) so
 /// the digest is unambiguous and stable.
-fn compute_content_address(manifest: &str, payload: &[(String, Vec<u8>)]) -> String {
+pub(crate) fn compute_content_address<'a>(
+    manifest: &str,
+    payload: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"ah.extra.manifest.v1");
     hasher.update(&(manifest.len() as u64).to_le_bytes());
@@ -1047,36 +1070,7 @@ fn compute_content_address(manifest: &str, payload: &[(String, Vec<u8>)]) -> Str
 /// under the Extra root (no absolute paths or `..` traversal, POSIX
 /// separators).
 fn validate_relative_payload_path(field: &str, value: &str) -> Result<(), ExtraError> {
-    if value.is_empty() {
-        return Err(ExtraError::Validation(format!(
-            "{field} must be a non-empty extra-relative path"
-        )));
-    }
-    if value.contains('\\') {
-        return Err(ExtraError::Validation(format!(
-            "{field} = '{value}' must use POSIX '/' separators and stay under the extra root"
-        )));
-    }
-
-    let mut has_normal_component = false;
-    for component in Path::new(value).components() {
-        match component {
-            Component::Normal(_) => has_normal_component = true,
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(ExtraError::Validation(format!(
-                    "{field} = '{value}' must stay under the extra root and must not contain \
-                     absolute paths or '..' components"
-                )));
-            }
-        }
-    }
-
-    if !has_normal_component {
-        return Err(ExtraError::Validation(format!(
-            "{field} = '{value}' must name a file under the extra root"
-        )));
-    }
-
-    Ok(())
+    crate::payload::validate_path(value).map_err(|error| ExtraError::Validation(format!(
+        "{field} = '{value}' must stay under the extra root with unambiguous POSIX '/' separators: {error}"
+    )))
 }

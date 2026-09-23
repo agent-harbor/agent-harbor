@@ -4,7 +4,7 @@
 //! Stable identifiers for every platform BI1 supports.
 //!
 //! Each entry corresponds to one row of
-//! `specs/Public/Cloud-VM-Bootstrap-Wire.md §3`. The identifiers are
+//! `specs/Cloud-VM-Bootstrap-Wire.md §3`. The identifiers are
 //! used by [`crate::renderer_for`] and by the capability-conformance
 //! tests.
 //!

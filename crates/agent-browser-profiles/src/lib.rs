@@ -4,7 +4,7 @@
 //! Cross-platform discovery and validation of agent browser profiles.
 //!
 //! This crate implements the minimal Agent Browser Profiles convention described in
-//! `specs/Public/Agent-Browsers/Agent-Browser-Profiles.md`. It provides:
+//! `specs/Agent-Browsers/Agent-Browser-Profiles.md`. It provides:
 //! - Base directory resolution with environment variable overrides.
 //! - Profile name validation and default profile handling.
 //! - Metadata loading/parsing (schemas v1 and v2) with validation of origins and usernames.

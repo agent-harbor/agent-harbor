@@ -1,0 +1,1546 @@
+#+TITLE: Long-Horizon Loop Driver Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Enable real agent spawning in RestTaskHarness E2E tests
+  :last_updated: 2026-01-20
+  :current_milestone: M7
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the execution loop that drives long-horizon task execution from status files
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../ACP.extensions.md][ACP.extensions.md]]
+  :END:
+
+  The Long-Horizon Loop Driver is the orchestration component that executes the
+  5-step loop described in Long-Horizon-Task-Execution.md:
+
+  0. Launch Start-Up Agent - analyzes task and selects execution strategy
+  1. Launch Implementation Agent - works on current milestone
+  2. Launch Coordinator Review Agent - decides which reviewers to invoke
+  3. Launch Review Agents - in parallel (with branching) or sequential
+  4. Launch Supervisor Agent - merges fixes and decides next action
+
+  **Phase 1 (M0-M6, completed)**: Rust loop driver POC using direct ACP sessions.
+  Proved the loop concept works with opencode-local and established the evidence
+  capture patterns.
+
+  **Phase 2 (M7-M16)**: TypeScript loop driver using REST API integration.
+  Adds Start-Up Agent, execution strategies, Task/Session model, human feedback
+  integration, and loop customization capabilities.
+
+  Phase 2 milestones:
+  - M7-M11: REST API infrastructure (real agent mode, workspace modes, database, feedback)
+  - M12: Basic execution environment (REST server + opencode + test filesystem safety)
+  - M13-M16: TypeScript loop driver (project setup, Start-Up Agent, strategies, main loop)
+
+  All agents are launched as ACP sessions (Phase 1) or via REST API (Phase 2).
+  The loop driver manages session lifecycle, sends follow-up messages when
+  verification fails, and handles workspace snapshots for parallel review execution.
+
+  *Iterative-planning (separate campaign).* See
+  [[file:Iterative-Planning.milestones.org][Iterative-Planning.milestones.org]]
+  for the =ah plan= workflow. The architecture revision (2026-06-05) made
+  iterative-planning a *prompt generator* driving a single agent
+  invocation; no special Loop Driver execution mode is required. The
+  standard task-launch path applies.
+
+** Session deadline policy (2026-09-07)
+
+   The current TypeScript loop driver and session-based =ah implement= loops do
+   not impose a per-session wall-clock deadline by default. An omitted
+   =--timeout= is represented as an absent option and schedules no timer;
+   implementation, coordination, review, supervision, synthesis, heartbeat,
+   and program-authoring sessions instead end through terminal lifecycle state,
+   explicit cancellation, or process/transport failure.
+
+   Operators may still supply an explicit positive millisecond deadline no
+   greater than 2147483647. The
+   runtime then reconciles an SSE deadline or transport failure with durable
+   session status, lets an already-persisted terminal status win the race, and
+   cancels a session that remains active after an explicit deadline. The
+   regression suites use fake clocks/event sources to cross the former
+   600000-ms boundary without a real ten-minute sleep and verify timer/listener
+   cleanup. The historical Phase 1 PoC idle-timeout descriptions below remain
+   descriptions of that PoC rather than the current Phase 2 policy.
+
+** Testing Methodology for TypeScript Loop Driver (Phase 2)
+
+   Agent behavior is inherently non-deterministic, making traditional automated unit
+   tests insufficient for verifying loop driver correctness. Instead, Phase 2 milestones
+   use **manual verification with data dump mode**.
+
+*** Test Environment
+
+    All manual tests run in the test filesystem created with:
+    #+begin_src bash
+    just create-test-filesystem
+    #+end_src
+
+    This creates ~/AH_test_zfs/test_dataset/~ with:
+    - Isolated workspace for agent execution
+    - Fast CoW snapshots for session branching
+    - Safe cleanup without affecting real projects
+
+*** Data Dump Mode
+
+    The TypeScript loop driver supports a ~--dump~ flag that captures all activity:
+
+    #+begin_src bash
+    # Run loop driver with data dump enabled
+    npx loop-driver run \
+      --workspace /AH_test_zfs/test_dataset/my-project \
+      --prompt "Implement user authentication" \
+      --dump /AH_test_zfs/test_dataset/dumps/auth-task-001
+    #+end_src
+
+    Data dump directory structure:
+    #+begin_example
+    dumps/auth-task-001/
+    ├── task-config.json           # Task configuration and prompt
+    ├── startup-decision.json      # Start-Up Agent's strategy selection
+    ├── loop-state-log.jsonl       # State machine transitions
+    ├── api-traffic/
+    │   ├── requests.jsonl         # All REST API requests
+    │   ├── responses.jsonl        # All REST API responses
+    │   └── sse-events.jsonl       # All SSE events received
+    ├── sessions/
+    │   ├── sess-001-implementation/
+    │   │   ├── prompt.txt         # Prompt sent to agent
+    │   │   ├── transcript.jsonl   # Full ACP message log
+    │   │   └── result.json        # Session outcome
+    │   ├── sess-002-coordinator/
+    │   └── ...
+    ├── status-file-snapshots/
+    │   ├── 00-initial.org
+    │   ├── 01-after-impl.org
+    │   └── ...
+    ├── feedback-requests/         # Any feedback requests created
+    └── SUMMARY.md                 # Auto-generated summary for review
+    #+end_example
+
+*** Manual Verification Process
+
+    For each milestone, the implementer:
+
+    1. *Prepares test repository*: Creates a project in the test filesystem with
+       appropriate complexity for the feature being tested (e.g., simple Python
+       project for ONE-OFF, multi-milestone project for PLANNING).
+
+    2. *Runs loop driver with dump mode*: Executes the loop driver against the
+       test repository with a realistic programming task.
+
+    3. *Reviews SUMMARY.md*: Checks the auto-generated summary for:
+       - Correct strategy selection by Start-Up Agent
+       - Reasonable number of iterations
+       - Expected phase transitions
+       - No unexpected errors or stalls
+
+    4. *Inspects session transcripts*: Verifies agents received appropriate prompts
+       and produced reasonable responses.
+
+    5. *Verifies workspace outcome*: Checks that the expected code changes were made
+       and any status file updates are correct.
+
+    6. *Documents in verification section*: Records the test run path, date, and
+       key observations in the milestone's verification section.
+
+*** Example Test Repositories
+
+    Standard test repositories for manual verification:
+
+    | Repository | Purpose | Complexity |
+    |------------|---------|------------|
+    | ~hello-world-py~ | ONE-OFF testing | Single file, trivial task |
+    | ~task-tracker-cli~ | PLANNING testing | 3 milestones, tests provided |
+    | ~web-scraper~ | RESEARCH testing | Requires external API knowledge |
+    | ~bug-hunt-target~ | CUSTOM LOOP testing | Known bugs to find |
+    | ~new-product-stub~ | SPEC_WRITING testing | Empty repo, product brief |
+
+* Milestones
+
+** M0: Rudimentary Loop Driver (Single Task Execution)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Before building the full loop driver, we implement a minimal Rust version that
+   reuses existing ACP infrastructure to launch an implementation agent with a
+   single task. This is NOT a loop yet - it simply:
+
+   1. Launches opencode-local via ACP (using existing ~AcpAgentSession~)
+   2. Sends a simple coding task (e.g., "create a hello world project")
+   3. Monitors for completion (session end or idle timeout)
+   4. Validates expected files were created
+
+   This establishes the foundation for the full loop by proving:
+   - The ACP session infrastructure works with opencode-local
+   - Safety guards prevent execution outside test filesystem
+   - We can programmatically detect agent completion
+
+   *Out of scope for PoC:*
+   - Anti-halting features (stall detection, process diagnostics, follow-up messages)
+   - Multiple milestones / looping
+   - Coordinator, reviewers, supervisor agents
+   - Workspace branching / snapshots
+
+*** Deliverables
+    - [ ] Standalone Rust binary: ~loop-driver-poc~ (single task, no loop)
+    - [ ] Safety guards that refuse to run outside test filesystem
+    - [ ] Integration with existing ~AcpAgentSession~ from ~ah-agents~ crate
+    - [ ] Completion detection (session end, exit code, idle timeout)
+    - [ ] Automatic verification: run tests, validate status file structure
+    - [ ] Structured run output directory with timestamped naming
+    - [ ] ~REVIEW_THIS.md~ generated for each run with checklist
+    - [ ] Test repository template with runnable tests and ~AGENTS.md~
+
+*** Verification
+
+**** Automatic Verification (performed by loop driver)
+    The loop driver performs these checks automatically after agent completion:
+
+    1. *Test execution*: Run the test command specified in status file/AGENTS.md
+       - Capture test output
+       - Record pass/fail status
+       - If tests fail, this is logged (future: send follow-up to agent)
+
+    2. *Status file validation*:
+       - Parse status file structure (valid org-mode)
+       - Check milestone status field was updated
+       - Verify deliverable checkboxes were modified
+
+    3. *Expected files check*:
+       - Verify files mentioned in deliverables exist
+       - Basic sanity checks (non-empty, valid syntax where applicable)
+
+    Results are saved to ~07_auto_verification.json~:
+    #+begin_src json
+    {
+      "tests_passed": true,
+      "test_output": "...",
+      "status_file_valid": true,
+      "status_file_updated": true,
+      "expected_files_exist": ["src/main.py", "README.md"],
+      "missing_files": [],
+      "overall_result": "PASS"
+    }
+    #+end_src
+
+**** Evidence Capture
+    The PoC captures all agent activity to a timestamped run directory:
+
+    #+begin_example
+    /AH_test_zfs/test_dataset/loop-driver-runs/
+    └── 2026-01-16T14-30-00_m0_hello-world/
+        ├── REVIEW_THIS.md              # Summary + auto-verification results
+        ├── 01_task_prompt.txt          # Exact prompt sent to agent
+        ├── 02_acp_transcript.jsonl     # Full ACP message log
+        ├── 03_agent_stdout.txt         # Agent's stdout
+        ├── 04_agent_stderr.txt         # Agent's stderr
+        ├── 05_workspace_diff.patch     # Git diff of changes
+        ├── 06_exit_status.json         # Exit code, completion reason
+        ├── 07_auto_verification.json   # Loop's automatic checks
+        └── workspace/                  # Snapshot of final workspace state
+    #+end_example
+
+**** Manual Review (only if auto-verification passes)
+    The ~REVIEW_THIS.md~ shows auto-verification results prominently.
+    If all automatic checks pass, manual review confirms:
+
+    - [ ] Agent's approach was reasonable (not gaming tests)
+    - [ ] Code quality is acceptable
+    - [ ] No suspicious file access patterns in transcript
+
+**** Test Repository Template
+    Test projects should be simple but realistic multi-milestone efforts.
+
+    *Example: Task Tracker CLI*
+
+    A command-line task manager - simple enough for a free-tier model,
+    but naturally breaks into multiple milestones:
+
+    #+begin_example
+    task-tracker/
+    ├── AGENTS.md                 # Instructions for agents
+    ├── task-tracker.plan.org   # Multi-milestone status file
+    ├── src/
+    │   └── (agent creates this)
+    ├── tests/
+    │   ├── test_add_task.py      # Pre-written test skeletons
+    │   ├── test_list_tasks.py
+    │   └── test_complete_task.py
+    └── pytest.ini
+    #+end_example
+
+    *Status file with multiple milestones:*
+    #+begin_src org
+    #+TITLE: Task Tracker CLI
+
+    * Document
+      :PROPERTIES:
+      :current_milestone: M1
+      :END:
+
+    * Milestones
+
+    ** M1: Core Data Model
+       :PROPERTIES:
+       :status: planned
+       :END:
+
+    *** Deliverables
+        - [ ] Task class with id, title, status fields
+        - [ ] TaskStore class for in-memory storage
+        - [ ] Save/load tasks to JSON file
+
+    *** Verification
+        pytest tests/test_add_task.py
+
+    ** M2: CLI Interface
+       :PROPERTIES:
+       :status: planned
+       :END:
+
+    *** Deliverables
+        - [ ] ~task add "title"~ command
+        - [ ] ~task list~ command
+        - [ ] ~task complete <id>~ command
+
+    *** Verification
+        pytest tests/test_list_tasks.py tests/test_complete_task.py
+
+    ** M3: Polish & Edge Cases
+       :PROPERTIES:
+       :status: planned
+       :END:
+
+    *** Deliverables
+        - [ ] Handle empty task list gracefully
+        - [ ] Error messages for invalid task IDs
+        - [ ] ~--help~ for all commands
+
+    *** Verification
+        pytest tests/
+    #+end_src
+
+    *Pre-written test skeletons* (agent must make them pass):
+    #+begin_src python
+    # tests/test_add_task.py
+    def test_add_task():
+        from src.task_store import TaskStore
+        store = TaskStore()
+        task = store.add("Buy groceries")
+        assert task.title == "Buy groceries"
+        assert task.status == "pending"
+
+    def test_persist_tasks():
+        from src.task_store import TaskStore
+        store = TaskStore("tasks.json")
+        store.add("Test task")
+        store.save()
+
+        store2 = TaskStore("tasks.json")
+        store2.load()
+        assert len(store2.tasks) == 1
+    #+end_src
+
+    This structure ensures:
+    - Tests exist before agent starts (can't be gamed easily)
+    - Each milestone has clear, testable deliverables
+    - Natural progression from data model → CLI → polish
+
+*** Implementation Details
+    This is a Rust implementation that reuses the existing ACP infrastructure:
+
+    - ~AcpAgentSession~ from ~crates/ah-agents/src/acp_session.rs~
+    - ~AcpSessionConfig~ for session configuration
+    - Existing workspace preparation and sandbox infrastructure
+
+    Testing uses ~opencode-local~ with the ~opencode/grok-code~ model (free tier).
+
+    The test filesystem at ~/AH_test_zfs/test_dataset/~ provides:
+    - Isolation from host filesystem
+    - Fast CoW snapshots for branching
+    - Safe cleanup without affecting real projects
+
+*** Key Source Files
+    - crates/ah-agents/src/acp_session.rs - AcpAgentSession implementation
+    - crates/ah-agents/src/acp.rs - ACP protocol types and client
+    - crates/ah-cli/src/agent/start.rs - Reference for agent launching CLI
+    - scripts/manual-test-agent-start.py - Reference for test setup patterns
+
+*** Outstanding Tasks
+    - [x] Research opencode CLI interface and ACP compatibility
+          ~opencode-local acp~ provides ACP server mode.
+          Available in nix dev shell.
+          Model: ~opencode/grok-code~ (free tier)
+    - [x] Verify test filesystem exists at ~/AH_test_zfs/test_dataset/~
+    - [x] Study existing ACP infrastructure in ~ah-agents~ crate
+    - [ ] Create ~crates/loop-driver-poc~ binary crate
+    - [ ] Implement safety guards (test filesystem validation)
+    - [ ] Wire up ~AcpAgentSession~ to launch opencode-local
+    - [ ] Implement completion detection
+    - [ ] Implement automatic verification (run tests, validate status file)
+    - [ ] Implement structured run output (timestamped dirs, numbered files)
+    - [ ] Generate ~REVIEW_THIS.md~ with auto-verification results
+    - [ ] Create test repository template (AGENTS.md, tests/, status file)
+
+    *Development Environment Setup*
+
+    **** Prerequisites
+    1. Test filesystem exists at ~/AH_test_zfs/test_dataset/~ (created via ~just create-test-filesystems~)
+    2. ~opencode-local~ available in nix dev shell (already vendored)
+    3. OpenRouter API key or free grok-code model credentials
+
+    **** Safety Guards (CRITICAL)
+
+    During development, we MUST prevent accidental execution in the host filesystem.
+    The loop driver and test harness include guards:
+
+    1. *Path validation*: Refuse to run unless workspace path starts with known
+       test filesystem prefixes:
+       - ~/AH_test_zfs/~ (ZFS test pool)
+       - ~/tmp/~ or ~$TMPDIR~ (temporary directories)
+       - ~$PROJECT_ROOT/test-runs/~ (fallback test directory)
+
+    2. *Environment variable*: Require ~AH_ALLOW_TEST_FILESYSTEM=1~ to be set
+       (defense in depth)
+
+    3. *Wrapper scripts*: All manual test scripts validate location before
+       creating repos or launching agents
+
+    #+begin_src rust
+    /// Validates workspace is in an allowed test filesystem location.
+    /// Returns error if workspace could interfere with host filesystem.
+    fn validate_test_filesystem_path(workspace: &Path) -> Result<()> {
+        let allowed_prefixes = [
+            PathBuf::from("/AH_test_zfs"),
+            PathBuf::from("/tmp"),
+            std::env::var("TMPDIR").map(PathBuf::from).unwrap_or_default(),
+            project_root().join("test-runs"),
+        ];
+
+        let workspace = workspace.canonicalize()?;
+        for prefix in &allowed_prefixes {
+            if workspace.starts_with(prefix) {
+                return Ok(());
+            }
+        }
+
+        bail!(
+            "SAFETY: Workspace '{}' is not in an allowed test filesystem.\n\
+             Allowed prefixes: {:?}\n\
+             Set AH_ALLOW_TEST_FILESYSTEM=1 and use --force to override.",
+            workspace.display(),
+            allowed_prefixes
+        )
+    }
+    #+end_src
+
+    **** Test Filesystem Layout
+    #+begin_example
+    /AH_test_zfs/test_dataset/
+    └── loop-driver-m0/
+        ├── repo/                    # Git repo for agent to work in
+        │   ├── .git/
+        │   └── hello.plan.org     # Minimal status file
+        └── user-home/               # Isolated $HOME for agent
+            └── .ah/                 # Agent Harbor config
+    #+end_example
+
+    **** Standalone PoC Binary (~loop-driver-poc~)
+
+    A minimal Rust binary that launches an ACP session:
+
+    #+begin_src rust
+    // crates/loop-driver-poc/src/main.rs
+
+    #[tokio::main]
+    async fn main() -> Result<()> {
+        let args = Args::parse();
+
+        // Safety check - refuse to run outside test filesystem
+        validate_test_filesystem_path(&args.workspace)?;
+
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand::from_command_string("opencode-local acp"),
+            workspace_dir: Some(args.workspace.clone()),
+            initial_prompt: Some(args.task.clone()),
+            ..Default::default()
+        };
+
+        let session_id = SessionId::new();
+        let mut session = AcpAgentSession::new(session_id, config)?;
+        session.start().await?;
+
+        // Wait for completion (session end or idle timeout)
+        let result = wait_for_completion(&mut session, args.timeout).await?;
+
+        println!("Session completed with exit code: {:?}", result.exit_code);
+        Ok(())
+    }
+    #+end_src
+
+    **** Usage
+
+    #+begin_src bash
+    # Build the PoC binary
+    cargo build -p loop-driver-poc
+
+    # Run a single task in a test filesystem workspace
+    ./"${CARGO_TARGET_DIR:-target}"/debug/loop-driver-poc \
+        --workspace /AH_test_zfs/test_dataset/my-test-repo \
+        --task "Create a hello world Python project with src/main.py and README.md"
+    #+end_src
+
+    **** Manual Test Script
+
+    A Python script sets up the test environment and invokes the PoC binary:
+
+    #+begin_src python
+    # scripts/test-long-horizon-m0.py
+
+    def main():
+        # 1. Validate we're in test filesystem
+        workspace = Path("/AH_test_zfs/test_dataset/loop-driver-m0/repo")
+        assert str(workspace).startswith("/AH_test_zfs"), "Must run in test filesystem"
+
+        # 2. Initialize git repo
+        workspace.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=workspace)
+
+        # 3. Run the PoC binary
+        result = subprocess.run([
+            "./target/debug/loop-driver-poc",
+            "--workspace", str(workspace),
+            "--task", "Create a hello world Python project with src/main.py"
+        ])
+
+        # 4. Verify expected files
+        assert (workspace / "src" / "main.py").exists()
+        print("SUCCESS: Hello world project created")
+    #+end_src
+
+    Script location: ~scripts/test-long-horizon-m0.py~
+
+** M1: Implementation Agent Session Management
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [ ] Launch implementation agent via ACP session (using existing AcpAgentSession)
+    - [ ] Generate implementation prompt from status file (milestone goals, deliverables)
+    - [ ] Monitor session for completion signals (status file update, session end, idle)
+    - [ ] Capture session logs for coordinator analysis
+    - [ ] Handle verification failures with follow-up messages
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m1-<timestamp>/~):
+    - Full ACP session transcript
+    - Generated prompt (from status file parsing)
+    - Status file before/after
+    - Verification command outputs
+    - Follow-up messages sent (if any)
+
+    Manual review checklist:
+    - [ ] Prompt correctly reflects status file milestone goals
+    - [ ] Agent updated deliverable checkboxes as it worked
+    - [ ] Completion detected correctly (status update or session end)
+    - [ ] If verification failed, follow-up message was sent with correct context
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M2: Coordinator Review Agent
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [ ] Launch coordinator agent after implementation completes
+    - [ ] Pass implementation logs and diff summary to coordinator
+    - [ ] Parse coordinator JSON output (abandonment detection or reviewer selection)
+    - [ ] Handle abandonment case (v1: flag for human intervention, no research agent)
+    - [ ] Extract selected reviewer list for Step 3
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m2-<timestamp>/~):
+    - Implementation agent logs passed to coordinator
+    - Diff summary passed to coordinator
+    - Coordinator's full session transcript
+    - Coordinator's JSON output file
+    - Parsed reviewer list or abandonment signal
+
+    Manual review checklist:
+    - [ ] Coordinator received correct context (logs, diff)
+    - [ ] Coordinator's analysis reasoning is sound
+    - [ ] JSON output matches expected schema
+    - [ ] Selected reviewers are appropriate for the changes
+    - [ ] (If abandonment) Research brief accurately describes the blocker
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M3: Sequential Review Execution
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [ ] Launch review agents sequentially (one at a time)
+    - [ ] Each reviewer works in the shared workspace
+    - [ ] Parse reviewer JSON output (Shared Review Harness schema)
+    - [ ] Collect fixes_applied, blocking_issues, warnings from each reviewer
+    - [ ] Handle schema validation failures with follow-up messages
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m3-<timestamp>/~):
+    - Each reviewer's full session transcript
+    - Each reviewer's JSON output file
+    - Workspace diffs after each reviewer
+    - Schema validation results
+    - Any follow-up messages sent for invalid output
+
+    Manual review checklist:
+    - [ ] Reviewers launched in correct sequence
+    - [ ] Each reviewer saw fixes from previous reviewers
+    - [ ] JSON outputs conform to Shared Review Harness schema
+    - [ ] fixes_applied accurately describe changes made
+    - [ ] blocking_issues are legitimate blockers
+    - [ ] (If invalid JSON) Follow-up message correctly requested fix
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M4: Supervisor Agent & Decision Loop
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [ ] Launch supervisor agent after reviews complete
+    - [ ] Pass reviewer outputs and patches to supervisor
+    - [ ] Parse supervisor JSON decision (CONTINUE, NEW_REVIEW_ROUND, COMPLETE, etc.)
+    - [ ] Execute decision: loop back to Step 1/3, exit, or flag for human
+    - [ ] Update status file based on supervisor's changes
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m4-<timestamp>/~):
+    - Reviewer outputs passed to supervisor
+    - Supervisor's full session transcript
+    - Supervisor's JSON decision file
+    - Status file before/after supervisor changes
+    - Test suite output (run by supervisor)
+    - Loop iteration count and state transitions
+
+    Manual review checklist:
+    - [ ] Supervisor received all reviewer outputs
+    - [ ] Patches were merged correctly (or conflicts flagged)
+    - [ ] Test suite was run after merging
+    - [ ] Decision reasoning is sound
+    - [ ] Status file updates reflect actual progress
+    - [ ] Loop transitioned to correct next state
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M5: ACP Extension Methods
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [ ] Implement _ah/session/new extension method (multi-agent session creation)
+    - [ ] Implement _ah/branch_create extension method (branch from snapshot + launch)
+    - [ ] Implement _ah/snapshot_create extension method
+    - [ ] Wire extensions to existing AcpAgentSession and snapshot infrastructure
+    - [ ] Add extension capability advertisement during ACP initialize
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m5-<timestamp>/~):
+    - ACP initialize response (capability advertisement)
+    - Request/response logs for each extension method
+    - Snapshot metadata (IDs, paths, providers)
+    - Branch workspace paths and isolation proof
+    - Session IDs created via _ah/session/new
+
+    Manual review checklist:
+    - [ ] Extensions advertised in ACP capabilities
+    - [ ] _ah/snapshot_create returns valid snapshot ID
+    - [ ] _ah/branch_create creates isolated workspace from snapshot
+    - [ ] _ah/session/new launches agent in branched workspace
+    - [ ] Multiple branches from same snapshot are isolated from each other
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M6: Parallel Review Execution (AgentHarborFS Integration)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [ ] Create base snapshot before launching reviewers
+    - [ ] Launch reviewers in parallel via _ah/branch_create
+    - [ ] Each reviewer gets isolated workspace branch
+    - [ ] Wait for all reviewers to complete
+    - [ ] Merge reviewer fixes back to main workspace
+    - [ ] Handle merge conflicts (flag for supervisor)
+
+*** Verification
+    Evidence capture (saved to ~test-runs/m6-<timestamp>/~):
+    - Base snapshot creation log
+    - Each reviewer's branch path and session ID
+    - Parallel execution timeline (start/end times)
+    - Each reviewer's session transcript and JSON output
+    - Merge operation logs (success or conflicts)
+    - Final workspace diff after merge
+
+    Manual review checklist:
+    - [ ] All reviewers ran in parallel (overlapping timestamps)
+    - [ ] Each reviewer's workspace was isolated (no cross-contamination)
+    - [ ] Fixes from all reviewers were merged correctly
+    - [ ] Merge conflicts were detected and flagged (if any)
+    - [ ] (If CoW unavailable) Fallback to sequential worked correctly
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+
+** M7: RestTaskHarness Real Agent Mode
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Enable real agent spawning in RestTaskHarness E2E tests, replacing simulation mode.
+   This is the foundation for all subsequent REST API-based loop driver work.
+
+   *Dependencies:* None (test infrastructure only, no production changes)
+
+*** Deliverables
+    - [ ] RestTaskHarness spawns real agents instead of simulating events
+    - [ ] All existing RestTaskHarness tests pass with real agents
+    - [ ] Test timeouts adjusted appropriately for real agent execution
+    - [ ] Mock agent available for fast test cycles when needed
+
+*** Verification
+    - test_name: e2e_rest_harness_real_agent_simple_task
+      description: RestTaskHarness with real agent completes simple task
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/rest_harness_real_agent.rs
+
+    - test_name: e2e_rest_harness_tool_execution
+      description: Real agent executes file and terminal tools via REST API
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/src/rest_harness_real_agent.rs
+
+*** Implementation Details
+    RestTaskHarness currently uses simulation mode (pre-scripted events).
+    This milestone enables:
+    - Real ACP agent process spawning
+    - SSE event streaming from real agent sessions
+    - Proper timeout handling for variable-duration agent work
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/src/harness/rest.rs - RestTaskHarness
+    - tests/e2e-tests/acp-client-runs-scenario/src/mock_agent.rs - Mock agent for testing
+
+*** Outstanding Tasks
+    - [ ] Add spawn_mode: SimulationMode | RealAgentMode to RestTaskHarness
+    - [ ] Implement RealAgentMode using existing REST API endpoints
+    - [ ] Update test timeouts for real agent execution
+    - [ ] Verify all existing tests pass with real agents
+
+** M8: REST API Workspace Mode Tests
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Test all workspace isolation modes via REST API: git worktree, COW overlays,
+   sandbox configurations, and devcontainer vs local execution.
+
+   *Dependencies:* M7 (RestTaskHarness real agent mode)
+
+*** Deliverables
+    - [ ] E2E tests for git worktree workspace mode
+    - [ ] E2E tests for OverlayFS workspace mode (where available)
+    - [ ] E2E tests for ZFS/Btrfs snapshot workspace modes (where available)
+    - [ ] E2E tests for sandbox modes (firejail, bubblewrap)
+    - [ ] E2E tests for devcontainer workspace mode
+    - [ ] Test matrix documentation showing mode availability
+
+*** Verification
+    - test_name: e2e_rest_workspace_git_worktree
+      description: Session uses git worktree for workspace isolation
+      status: pending
+
+    - test_name: e2e_rest_workspace_overlay
+      description: Session uses OverlayFS for workspace isolation
+      status: pending
+
+    - test_name: e2e_rest_workspace_zfs_snapshot
+      description: Session uses ZFS snapshot for workspace isolation
+      status: pending
+
+    - test_name: e2e_rest_workspace_sandbox_firejail
+      description: Session runs in firejail sandbox
+      status: pending
+
+    - test_name: e2e_rest_workspace_devcontainer
+      description: Session runs in devcontainer
+      status: pending
+
+*** Implementation Details
+    Each test verifies:
+    - Workspace is properly isolated from source
+    - Agent can read/write within workspace
+    - Changes are contained to workspace (don't leak to source)
+    - Cleanup happens correctly after session ends
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/tasks.rs - Task creation handler
+    - crates/ah-rest-api-contract/src/types.rs - WorkingCopyMode enum
+
+*** Outstanding Tasks
+    - [ ] Create test matrix for workspace modes
+    - [ ] Implement tests for each available mode
+    - [ ] Document which modes require specific system setup
+
+** M9: Task/Session Database Schema
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Update database schema to support Task as a first-class entity containing
+   multiple Sessions. Uses additive migrations only to avoid breaking existing code.
+
+   *Dependencies:* None (can be done in parallel with M7-M8)
+
+*** Deliverables
+    - [ ] TaskRecord table with loop_type, loop_state, iteration fields
+    - [ ] task_id nullable foreign key on SessionRecord
+    - [ ] session_role and session_iteration fields on SessionRecord
+    - [ ] Database migration script (additive only)
+    - [ ] Updated repository trait with Task operations
+
+*** Verification
+    - test_name: test_task_record_crud
+      description: Create, read, update, delete Task records
+      status: pending
+      file: crates/ah-local-db/src/tests.rs
+
+    - test_name: test_task_session_relationship
+      description: Sessions correctly linked to parent Task
+      status: pending
+      file: crates/ah-local-db/src/tests.rs
+
+    - test_name: test_existing_sessions_work
+      description: Existing code paths work with new nullable task_id
+      status: pending
+      file: crates/ah-local-db/src/tests.rs
+
+*** Implementation Details
+    Schema changes are additive:
+    - NEW table: tasks (id, prompt, loop_type, loop_state, iteration, status, etc.)
+    - MODIFIED table: sessions ADD task_id NULLABLE FK, role NULLABLE, iteration NULLABLE
+
+    This ensures existing code continues to work while enabling new Task-centric APIs.
+
+*** Key Source Files
+    - crates/ah-local-db/src/lib.rs - Database schema
+    - crates/ah-local-db/src/schema.sql - SQL definitions
+
+*** Outstanding Tasks
+    - [ ] Design TaskRecord struct
+    - [ ] Design migration strategy
+    - [ ] Implement TaskRepository trait
+    - [ ] Add indexes for common query patterns
+
+** M10: Task REST API Endpoints
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement new REST API endpoints for Task management. These are additive
+   endpoints that don't modify existing session endpoints.
+
+   *Dependencies:* M9 (Task/Session database schema)
+
+*** Deliverables
+    - [ ] POST /api/v1/tasks - Create task with loop_type
+    - [ ] GET /api/v1/tasks - List tasks with filtering
+    - [ ] GET /api/v1/tasks/{id} - Get task details
+    - [ ] GET /api/v1/tasks/{id}/sessions - List sessions for task
+    - [ ] POST /api/v1/tasks/{id}/pause - Pause task
+    - [ ] POST /api/v1/tasks/{id}/resume - Resume task
+    - [ ] DELETE /api/v1/tasks/{id} - Cancel task
+    - [ ] Task-level SSE events endpoint
+
+*** Verification
+    - test_name: e2e_task_api_create
+      description: Create task via REST API
+      status: pending
+
+    - test_name: e2e_task_api_list
+      description: List tasks with filtering
+      status: pending
+
+    - test_name: e2e_task_api_sessions
+      description: Get sessions for task
+      status: pending
+
+    - test_name: e2e_task_api_pause_resume
+      description: Pause and resume task
+      status: pending
+
+    - test_name: e2e_existing_session_api_unchanged
+      description: Existing session API endpoints still work
+      status: pending
+
+*** Implementation Details
+    New endpoints are additive. Existing session endpoints continue to work.
+    CreateTaskRequest now accepts optional loop_type field.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/tasks.rs - Task handlers
+    - crates/ah-rest-api-contract/src/types.rs - API types
+
+*** Outstanding Tasks
+    - [ ] Define Task API contract types
+    - [ ] Implement task handlers
+    - [ ] Add SSE event types for task lifecycle
+
+** M11: Human Feedback Database & API
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement feedback request storage and REST API endpoints for asynchronous
+   human feedback during loop execution. Feedback uses HTML for rich content
+   (images, videos, diagrams, live previews) to help users make informed decisions.
+
+   *Dependencies:* M10 (Task REST API)
+
+*** Deliverables
+    - [ ] FeedbackRequest table (id, task_id, session_id, type, question, options, content_dir, status, etc.)
+    - [ ] POST /api/v1/tasks/{id}/feedback - Create feedback request with optional content_dir
+    - [ ] GET /api/v1/tasks/{id}/feedback - List feedback requests
+    - [ ] POST /api/v1/tasks/{id}/feedback/{fid}/respond - Submit response
+    - [ ] DELETE /api/v1/tasks/{id}/feedback/{fid} - Withdraw request
+    - [ ] GET /api/v1/tasks/{id}/feedback/{fid}/ - Serve feedback HTML content
+    - [ ] GET /api/v1/tasks/{id}/feedback/{fid}/* - Serve feedback assets (images, etc.)
+    - [ ] SSE events for feedback requests and responses
+    - [ ] Feedback recording to status file (~* Feedback Log~ section)
+    - [ ] FeedbackSystemMessage delivery to relevant sessions via ACP
+
+*** Verification
+    - test_name: e2e_feedback_create
+      description: Create feedback request via REST API
+      status: pending
+
+    - test_name: e2e_feedback_respond
+      description: Submit response to feedback request
+      status: pending
+
+    - test_name: e2e_feedback_html_content
+      description: Serve HTML content from feedback content directory
+      status: pending
+
+    - test_name: e2e_feedback_sse_events
+      description: SSE events broadcast for feedback lifecycle
+      status: pending
+
+    - test_name: e2e_feedback_status_file_recording
+      description: Feedback request/response recorded in status file
+      status: pending
+
+    - test_name: e2e_feedback_session_delivery
+      description: Feedback response delivered as system message to session
+      status: pending
+
+    - test_name: e2e_feedback_expiration
+      description: Expired feedback requests handled correctly
+      status: pending
+
+*** Implementation Details
+    Feedback types: question, options, confirmation, information
+    Feedback states: pending, answered, expired, withdrawn
+
+    *Rich Content via HTML:*
+    Agents prepare feedback content in ~.ah/feedback/{task_id}/{feedback_id}/~:
+    - ~index.html~ - Main feedback content (screenshots, diagrams, comparisons)
+    - ~assets/~ - Images, videos, CSS, JS
+    - ~previews/~ - Optional live preview builds
+
+    The REST API serves this directory as static files. Users open the feedback
+    URL in their browser to see full rich content.
+
+    *Feedback Recording:*
+    - Requests/responses appended to ~* Feedback Log~ section in status file
+    - Provides audit trail of human decisions
+    - Enables future sessions to understand past choices
+
+    *Session Delivery:*
+    When feedback is received, a FeedbackSystemMessage is sent to:
+    - Requesting session (if still active) via ACP follow-up message
+    - Supervisor session (always, for decision-making)
+    - Next implementation session (in initial context)
+
+*** Key Source Files
+    - crates/ah-local-db/src/feedback.rs - Feedback storage (new file)
+    - crates/ah-rest-server/src/handlers/feedback.rs - Feedback handlers (new file)
+
+*** Outstanding Tasks
+    - [ ] Design FeedbackRequest schema with content_dir field
+    - [ ] Implement feedback repository
+    - [ ] Implement REST endpoints including static file serving
+    - [ ] Implement status file recording (~* Feedback Log~ section writer)
+    - [ ] Implement FeedbackSystemMessage ACP delivery
+    - [ ] Add SSE event types
+
+** M12: Basic Execution Environment
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Establish the foundational execution environment for the TypeScript loop driver.
+   This involves launching an Agent Harbor REST server, executing simple tasks via
+   opencode agent, and ensuring safe execution within the test filesystem only.
+
+   This is the simplest possible setup: in-place execution with no sandbox and no
+   FS snapshots. Safety guards prevent accidental execution outside the test filesystem.
+
+   *Dependencies:* M10 (Task REST API)
+
+*** Deliverables
+    - [ ] Script to launch REST server configured for test filesystem execution
+    - [ ] Safety guard that rejects workspaces outside ~/AH_test_zfs/~ or ~/tmp/~
+    - [ ] REST server configuration for opencode agent in ACP mode
+    - [ ] Configuration to use ~opencode/grok-code~ model (free tier)
+    - [ ] Simple test repository in test filesystem
+    - [ ] Manual test script that creates a task and monitors completion
+
+*** Verification
+    *Manual verification:*
+
+    *Test 1: Safety Guard Rejects Unsafe Paths*
+    1. Start REST server: ~just start-rest-server-test~
+    2. Attempt to create task with workspace ~/home/user/real-project~
+    3. Verify server returns 400 error with safety message
+    4. Verify no agent was spawned
+
+    *Test 2: Simple Task Execution*
+    1. Create test filesystem: ~just create-test-filesystem~
+    2. Create simple repo: ~/AH_test_zfs/test_dataset/hello-py/~
+       #+begin_src bash
+       mkdir -p /AH_test_zfs/test_dataset/hello-py
+       cd /AH_test_zfs/test_dataset/hello-py
+       git init
+       echo "# Hello Project" > README.md
+       git add . && git commit -m "Initial"
+       #+end_src
+    3. Start REST server: ~just start-rest-server-test~
+    4. Create task via REST API:
+       #+begin_src bash
+       curl -X POST http://localhost:8080/api/v1/tasks \
+         -H "Content-Type: application/json" \
+         -d '{
+           "prompt": "Create a file hello.py with a function greet(name) that prints Hello, {name}!",
+           "workspace": "/AH_test_zfs/test_dataset/hello-py",
+           "working_copy_mode": "in_place",
+           "agent": "opencode",
+           "model": "opencode/grok-code"
+         }'
+       #+end_src
+    5. Monitor SSE events until session completes
+    6. Verify ~/AH_test_zfs/test_dataset/hello-py/hello.py~ exists
+    7. Verify the file contains a ~greet~ function
+
+    *Verification Log:*
+    #+begin_example
+    (To be filled by implementer)
+    Date: YYYY-MM-DD
+    Test 1 (Safety guard): PASS/FAIL
+      - Error returned: YES/NO
+      - Error message: ...
+    Test 2 (Simple execution): PASS/FAIL
+      - Task ID: ...
+      - Session completed: YES/NO
+      - File created: YES/NO
+      - Function present: YES/NO
+      - Notes: ...
+    #+end_example
+
+*** Implementation Details
+    *REST Server Test Configuration:*
+
+    Create ~configs/rest-server-test.toml~ with:
+    #+begin_src toml
+    [server]
+    port = 8080
+
+    [execution]
+    # Safety: only allow workspaces in test filesystem
+    allowed_workspace_prefixes = [
+      "/AH_test_zfs/",
+      "/tmp/",
+    ]
+
+    # Default agent configuration
+    default_agent = "opencode"
+    default_model = "opencode/grok-code"
+
+    # Simplest mode: no sandbox, no snapshots
+    default_working_copy_mode = "in_place"
+    sandbox_enabled = false
+    fs_snapshots_enabled = false
+    #+end_src
+
+    *Safety Guard Implementation:*
+
+    The REST server's task creation handler validates workspace paths:
+    #+begin_src rust
+    fn validate_workspace_path(workspace: &Path, config: &Config) -> Result<()> {
+        let workspace = workspace.canonicalize()?;
+        for prefix in &config.execution.allowed_workspace_prefixes {
+            if workspace.starts_with(prefix) {
+                return Ok(());
+            }
+        }
+        bail!(
+            "SAFETY: Workspace '{}' is outside allowed test filesystems.\n\
+             Allowed prefixes: {:?}\n\
+             This is a safety measure to prevent accidental damage.",
+            workspace.display(),
+            config.execution.allowed_workspace_prefixes
+        )
+    }
+    #+end_src
+
+    *Justfile Targets:*
+    #+begin_src makefile
+    # Start REST server in test mode (restricted to test filesystem)
+    start-rest-server-test:
+        cargo run -p ah-rest-server -- --config configs/rest-server-test.toml
+
+    # Create test filesystem if not exists
+    create-test-filesystem:
+        # ... existing implementation ...
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-rest-server/src/main.rs - REST server entry point
+    - crates/ah-rest-server/src/handlers/tasks.rs - Task creation handler
+    - crates/ah-rest-server/src/config.rs - Server configuration
+
+*** Outstanding Tasks
+    - [ ] Create test configuration file
+    - [ ] Implement workspace path safety validation
+    - [ ] Add ~allowed_workspace_prefixes~ to config schema
+    - [ ] Create ~just start-rest-server-test~ target
+    - [ ] Create simple test repository
+    - [ ] Document manual test procedure
+
+** M13: TypeScript Loop Driver Project Setup
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Set up the TypeScript loop driver project with build configuration, core
+   interfaces, REST API client, and **data dump infrastructure** for manual testing.
+
+   *Dependencies:* M12 (Basic Execution Environment)
+
+*** Deliverables
+    - [ ] packages/loop-driver/ TypeScript project
+    - [ ] Core interfaces: LoopDriver, LoopConfig, LoopPhase, LoopResult
+    - [ ] REST API client (reuse webui/app/src/lib/api.ts types)
+    - [ ] Status file parser (org-mode to structured data)
+    - [ ] CLI entry point with ~--dump~ flag for data capture
+    - [ ] Data dump infrastructure (see Testing Methodology section)
+    - [ ] SUMMARY.md auto-generator for dump directories
+
+*** Verification
+    *Automated (build verification only):*
+    - test_name: just build-loop-driver
+      description: TypeScript project compiles without errors
+      status: pending
+      file: Justfile
+
+    *Manual verification:*
+    The implementer verifies the project setup by:
+    1. Running ~npx loop-driver --help~ shows CLI usage
+    2. Running ~npx loop-driver run --dump /tmp/test-dump --prompt "test"~ creates
+       the expected dump directory structure (even if the task fails)
+    3. Verifying dump contains: task-config.json, loop-state-log.jsonl, api-traffic/
+
+*** Implementation Details
+    Project structure:
+    #+begin_example
+    packages/loop-driver/
+    ├── package.json
+    ├── tsconfig.json
+    ├── src/
+    │   ├── index.ts              # Main exports
+    │   ├── types.ts              # Core type definitions
+    │   ├── driver.ts             # LoopDriver class
+    │   ├── api/
+    │   │   ├── client.ts         # REST API client
+    │   │   └── sse.ts            # SSE event stream handling
+    │   ├── dump/
+    │   │   ├── recorder.ts       # Data dump recording
+    │   │   └── summary.ts        # SUMMARY.md generator
+    │   ├── status-file/
+    │   │   ├── parser.ts         # Org-mode → structured data
+    │   │   └── writer.ts         # Structured data → org-mode
+    │   └── cli.ts                # CLI entry point
+    └── tests/
+    #+end_example
+
+*** Key Source Files
+    - webui/app/src/lib/api.ts - Existing REST API client
+
+*** Outstanding Tasks
+    - [ ] Create package.json with dependencies
+    - [ ] Set up TypeScript build configuration
+    - [ ] Define core interfaces
+    - [ ] Implement status file parser
+    - [ ] Implement data dump recorder
+    - [ ] Implement SUMMARY.md generator
+
+** M14: Start-Up Agent Implementation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement the Start-Up Agent that analyzes tasks and selects execution strategy.
+   The prompt is structured for LLM API cache efficiency.
+
+   *Dependencies:* M13 (TypeScript loop driver project)
+
+*** Deliverables
+    - [ ] StartupAgent class with task analysis
+    - [ ] Strategy selection logic (ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING)
+    - [ ] Reference loop driver code for agent review
+    - [ ] Cache-optimized prompt template (static content first)
+    - [ ] Strategy recommendation with reasoning
+    - [ ] Session creation via REST API
+
+*** Verification
+    *Manual verification with data dump mode.*
+
+    The implementer runs the loop driver against test repositories in
+    ~/AH_test_zfs/test_dataset/~ with various task prompts and verifies the
+    Start-Up Agent makes reasonable strategy selections.
+
+    *Test runs to perform:*
+
+    | Test | Repository | Prompt | Expected Strategy |
+    |------|------------|--------|-------------------|
+    | 1 | ~hello-world-py~ | "Add a goodbye() function" | ONE_OFF |
+    | 2 | ~task-tracker-cli~ | "Implement the task tracker per the status file" | PLANNING |
+    | 3 | ~empty-repo~ | "Build a WebAuthn passwordless auth system" | RESEARCH or SPEC_WRITING |
+    | 4 | ~bug-hunt-target~ | "Find and fix all bugs in this codebase" | CUSTOM |
+    | 5 | ~empty-repo~ | "Design a credential management system for AI agents" | SPEC_WRITING |
+
+    *For each test run:*
+    1. Run: ~npx loop-driver run --workspace <repo> --prompt "<prompt>" --dump <dump-dir>~
+    2. Inspect ~startup-decision.json~ in the dump directory
+    3. Verify ~strategy~ field matches expected (allow reasonable alternatives)
+    4. Verify ~reasoning~ field provides sensible justification
+    5. Record results in verification log below
+
+    *Verification Log:*
+    #+begin_example
+    (To be filled by implementer)
+    Date: YYYY-MM-DD
+    Test 1: PASS/FAIL - dump at /AH_test_zfs/.../dumps/m14-test1
+    Test 2: PASS/FAIL - dump at /AH_test_zfs/.../dumps/m14-test2
+    ...
+    #+end_example
+
+*** Implementation Details
+    *Cache-Optimized Prompt Structure:*
+
+    The prompt is structured for maximum LLM API cache efficiency. Modern LLM APIs
+    cache prompts from the prefix—identical prefixes get cache hits at reduced cost.
+
+    #+begin_example
+    STATIC SECTION (cached across all sessions):
+    1. Strategy documentation (ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING)
+    2. Reference loop driver TypeScript code
+    3. Repository context (languages, patterns, structure)
+    4. Output format specification
+
+    TASK-SPECIFIC SECTION (not cached, varies per session):
+    5. User's task prompt
+    #+end_example
+
+    This means for multiple tasks in the same repository:
+    - Strategy docs and loop driver code are cached across ALL sessions
+    - Repository context is cached across all tasks in the SAME repository
+    - Only the user's task prompt incurs full token costs
+
+    *Output:*
+    JSON in /tmp/startup_decision.json with:
+    - strategy, reasoning, custom_loop, planning_hints, research_questions, spec_writing
+
+*** Key Source Files
+    - packages/loop-driver/src/phases/startup.ts
+
+*** Outstanding Tasks
+    - [ ] Design strategy selection criteria
+    - [ ] Create reference loop driver code
+    - [ ] Implement cache-optimized prompt builder
+    - [ ] Implement task complexity heuristics
+    - [ ] Create test repositories in test filesystem
+
+** M15: One-Off and Planning Strategy Execution
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement ONE_OFF and PLANNING execution strategies in the TypeScript loop driver.
+
+   *Dependencies:* M14 (Start-Up Agent)
+
+*** Deliverables
+    - [ ] OneOffStrategy class (single session, direct completion)
+    - [ ] PlanningStrategy class (creates status.org, enters main loop)
+    - [ ] Planning session prompt for status file creation
+    - [ ] Status file writer (structured data to org-mode)
+    - [ ] Integration with main loop driver (Steps 1-4)
+
+*** Verification
+    *Manual verification with data dump mode.*
+
+    *Test 1: ONE_OFF Strategy*
+
+    Repository: ~hello-world-py~ (simple Python project)
+    Prompt: "Add a function greet(name) that returns 'Hello, {name}!'"
+
+    Verification steps:
+    1. Run: ~npx loop-driver run --workspace /AH_test_zfs/.../hello-world-py --prompt "..." --dump <dump-dir>~
+    2. Verify ~startup-decision.json~ shows ~strategy: "ONE_OFF"~
+    3. Verify only ONE session in ~sessions/~ directory (implementation only)
+    4. Verify workspace contains the new function
+    5. Verify ~SUMMARY.md~ shows single-session completion
+
+    *Test 2: PLANNING Strategy - Status File Creation*
+
+    Repository: ~empty-python-project~ (empty project with just pyproject.toml)
+    Prompt: "Build a simple CLI calculator with add, subtract, multiply, divide commands"
+
+    Verification steps:
+    1. Run loop driver with dump mode
+    2. Verify ~startup-decision.json~ shows ~strategy: "PLANNING"~
+    3. Verify a ~.plan.org~ file was created in the workspace
+    4. Verify status file has valid structure (milestones, deliverables, verification)
+    5. Verify at least 2 milestones were planned
+
+    *Test 3: PLANNING Strategy - Full Loop Execution*
+
+    Repository: ~task-tracker-cli~ (pre-existing status file with 3 milestones)
+    Prompt: "Continue implementing the task tracker per the status file"
+
+    Verification steps:
+    1. Run loop driver with dump mode (may take 10-30 minutes)
+    2. Verify multiple sessions in ~sessions/~ directory:
+       - At least one implementation session
+       - Coordinator session
+       - Review sessions (if coordinator selected reviewers)
+       - Supervisor session
+    3. Verify ~status-file-snapshots/~ shows progression
+    4. Verify ~loop-state-log.jsonl~ shows expected phase transitions
+    5. Verify at least one milestone was completed or progressed
+
+    *Verification Log:*
+    #+begin_example
+    (To be filled by implementer)
+    Date: YYYY-MM-DD
+    Test 1 (ONE_OFF): PASS/FAIL - dump at ...
+      - Sessions created: N
+      - Task completed: YES/NO
+      - Notes: ...
+    Test 2 (PLANNING creation): PASS/FAIL - dump at ...
+      - Status file created: YES/NO
+      - Milestones planned: N
+      - Notes: ...
+    Test 3 (PLANNING loop): PASS/FAIL - dump at ...
+      - Iterations completed: N
+      - Milestones progressed: N
+      - Notes: ...
+    #+end_example
+
+*** Implementation Details
+    ONE_OFF: Start-Up Agent → Implementation Agent → Done
+    PLANNING: Start-Up Agent → Planning Session → status.org → Main Loop
+
+    The main loop follows the 4-step structure:
+    1. Implementation Agent works on current milestone
+    2. Coordinator reviews and selects reviewers
+    3. Review Agents run (sequential or parallel)
+    4. Supervisor decides next action (continue, next milestone, complete)
+
+*** Key Source Files
+    - packages/loop-driver/src/strategies/one-off.ts
+    - packages/loop-driver/src/strategies/planning.ts
+
+*** Outstanding Tasks
+    - [ ] Design planning prompt template
+    - [ ] Implement org-mode writer
+    - [ ] Wire up strategy execution
+
+** M16: TypeScript Main Loop Driver
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Port the main 4-step loop (Implementation → Coordinator → Reviews → Supervisor)
+   from Rust to TypeScript with REST API integration.
+
+   *Dependencies:* M15 (Strategy execution)
+
+*** Deliverables
+    - [ ] LoopDriver class with full lifecycle
+    - [ ] Implementation phase (via REST API)
+    - [ ] Coordination phase (via REST API)
+    - [ ] Review phase (sequential or parallel)
+    - [ ] Supervision phase (via REST API)
+    - [ ] Decision handling (CONTINUE, NEW_REVIEW_ROUND, COMPLETE, etc.)
+    - [ ] Feedback integration (check for pending responses)
+
+*** Verification
+    *Manual verification with data dump mode.*
+
+    This milestone verifies the complete loop execution with all 4 steps and
+    various supervisor decisions.
+
+    *Test 1: Full Cycle to Completion*
+
+    Repository: ~task-tracker-cli~ (3 milestones, tests provided)
+    Prompt: "Implement the task tracker CLI according to the status file"
+
+    Verification steps:
+    1. Run loop driver with dump mode (allow 30-60 minutes)
+    2. Verify ~loop-state-log.jsonl~ shows all phases executed:
+       - startup → implementation → coordination → review → supervision
+    3. Verify supervisor made CONTINUE or DEVELOPMENT_COMPLETE decision
+    4. If CONTINUE: verify loop iterated back to implementation
+    5. Verify workspace has code changes matching deliverables
+    6. Verify ~SUMMARY.md~ shows coherent progression narrative
+
+    *Test 2: CONTINUE_DEVELOPMENT Decision*
+
+    Use a repository where first implementation attempt is incomplete.
+    Repository: ~incomplete-feature~ (status file with failing tests)
+
+    Verification steps:
+    1. Run loop driver with dump mode
+    2. Verify supervisor session received reviewer feedback
+    3. Verify supervisor output ~CONTINUE_DEVELOPMENT~ decision
+    4. Verify loop re-entered implementation phase
+    5. Check ~loop-state-log.jsonl~ shows iteration increment
+
+    *Test 3: NEW_REVIEW_ROUND Decision*
+
+    This tests the scenario where supervisor requests additional reviews.
+
+    Verification steps:
+    1. Find a dump where supervisor selected NEW_REVIEW_ROUND
+       (may need to run multiple tasks to encounter this)
+    2. Verify loop returned to review phase without new implementation
+    3. Verify different or additional reviewers were selected
+
+    *Test 4: Feedback Integration (if M11 complete)*
+
+    Repository: Any test repo
+    Prompt: A task that requires a decision (e.g., "Implement auth - choose JWT or sessions")
+
+    Verification steps:
+    1. Run loop driver with dump mode
+    2. If agent creates feedback request, verify:
+       - Request appears in ~feedback-requests/~ dump directory
+       - Request was registered via REST API
+    3. Respond to feedback via REST API or WebUI
+    4. Verify feedback response appears in subsequent session context
+    5. Verify ~status-file-snapshots/~ shows feedback logged
+
+    *Verification Log:*
+    #+begin_example
+    (To be filled by implementer)
+    Date: YYYY-MM-DD
+    Test 1 (Full cycle): PASS/FAIL - dump at ...
+      - Total iterations: N
+      - Milestones completed: N/3
+      - Final decision: DEVELOPMENT_COMPLETE / CONTINUE / ...
+      - Notes: ...
+    Test 2 (CONTINUE): PASS/FAIL - dump at ...
+      - Iterations before CONTINUE: N
+      - Notes: ...
+    Test 3 (NEW_REVIEW_ROUND): PASS/FAIL - dump at ...
+      - Notes: ...
+    Test 4 (Feedback): PASS/FAIL - dump at ...
+      - Feedback requested: YES/NO
+      - Feedback delivered: YES/NO
+      - Notes: ...
+    #+end_example
+
+*** Implementation Details
+    The TypeScript loop driver:
+    1. Uses REST API for session creation and monitoring
+    2. Uses SSE for real-time event streaming
+    3. Integrates with feedback API for human input
+    4. Supports custom loop modifications from Start-Up Agent
+
+    Key state transitions:
+    #+begin_example
+    startup → implementation → coordination → review → supervision
+                    ↑                                      │
+                    └──────── CONTINUE_DEVELOPMENT ────────┘
+                    ↑                                      │
+                    │           NEW_REVIEW_ROUND ──────────┤
+                    │                                      │
+                    └────── (next milestone) ──────────────┤
+                                                           │
+                                     DEVELOPMENT_COMPLETE ─┴→ exit
+    #+end_example
+
+*** Key Source Files
+    - packages/loop-driver/src/driver.ts
+    - packages/loop-driver/src/phases/
+
+*** Outstanding Tasks
+    - [ ] Port loop logic from Rust to TypeScript
+    - [ ] Implement session creation via REST API
+    - [ ] Handle SSE event streaming
+    - [ ] Integrate feedback API
+    - [ ] Implement state machine with all transitions
+    - [ ] Create test repositories for various scenarios
+
+* References
+  - [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] - Main specification
+  - [[file:Implementation-Agent.md][Implementation-Agent.md]] - Implementation agent prompt
+  - [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] - Status file format specification
+  - [[file:../ACP.extensions.md][ACP.extensions.md]] - ACP extension methods
+  - [[file:Code-Review-Agents/Code-Review-Agents-Overview.md][Code-Review-Agents-Overview.md]] - Review agent specifications
+  - [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] - Anti-halting measures (applied by infrastructure)

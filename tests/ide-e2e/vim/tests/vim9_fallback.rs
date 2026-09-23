@@ -418,7 +418,7 @@ struct TaskHistory {
     /// task's source-of-truth stream), so its `timelineEventCount` must be
     /// compared against that one session's daemon history — never the sum
     /// across sibling sub-agent sessions, which over-counts. See
-    /// `specs/Public/Editor-Support/Editor-Support.milestones.org` (M5
+    /// `milestones/Editor-Support/Editor-Support.milestones.org` (M5
     /// `vscode_wdio_single_task_runtime`): "compares the sidebar's selected
     /// stream to GET /api/v1/sessions/<selectedSessionId>/history instead of
     /// over-counting sibling sub-agent histories".

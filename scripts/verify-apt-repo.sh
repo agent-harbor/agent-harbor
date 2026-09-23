@@ -156,20 +156,21 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             apt-get update -qq >/dev/null
             apt-get install -y -qq python3 curl gnupg >/dev/null 2>&1
 
-            # Start a simple HTTP server serving the repository
+            # Start a simple HTTP server serving the repository on an ephemeral port
             cd /srv/repo
-            python3 -m http.server 8080 &
+            PORT=$(python3 -c "import socket; s=socket.socket(); s.bind((str(), 0)); print(s.getsockname()[1]); s.close()")
+            python3 -m http.server "${PORT}" &
             HTTP_PID=$!
             sleep 2
 
             # Verify server is running
             if ! kill -0 ${HTTP_PID} 2>/dev/null; then
-                echo "ERROR: Failed to start HTTP server" >&2
+                echo "ERROR: Failed to start HTTP server on port ${PORT}" >&2
                 exit 1
             fi
-            echo "      Local repository server started on port 8080"
+            echo "      Local repository server started on port ${PORT}"
 
-            REPO_URL="http://127.0.0.1:8080"
+            REPO_URL="http://127.0.0.1:${PORT}"
 
             echo "[2/6] Importing GPG key..."
             if [[ -f /srv/repo/gpg-key.asc ]]; then

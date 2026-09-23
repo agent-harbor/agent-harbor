@@ -100,7 +100,7 @@ forwarded.push(`--loop=${loopMode}`);
 
 // Switch on loop mode and emit the corresponding @run-script directive.
 //
-// Axis A of `specs/Public/Adaptive-Execution-Loops.milestones.org` (line 18-22).
+// Axis A of `milestones/Adaptive-Execution-Loops.milestones.org` (line 18-22).
 // All four modes are implemented here: `rigid` and `smart` share one fixed body
 // and differ in what the Manager injects between iterations, `agentic` renders
 // the driver playbook and hands the launch back through `@launch-supervisor`,

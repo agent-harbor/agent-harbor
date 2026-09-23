@@ -23,8 +23,8 @@
 //!   resume / OS-migration still resolves to the same session afterward.
 //!
 //! References:
-//! - specs/Public/Session-Sharing.md §"Permalink and Token Model" / §"Access Control"
-//! - specs/Public/Session-Sharing.milestones.org M6
+//! - specs/Session-Sharing.md §"Permalink and Token Model" / §"Access Control"
+//! - milestones/Session-Sharing.milestones.org M6
 //!
 //! @tag session-sharing permalink token
 

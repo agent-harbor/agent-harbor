@@ -4,7 +4,7 @@
 //! Lint rules for milestone files.
 //!
 //! This module implements the validation rules specified in
-//! `specs/Public/Milestones-Files.md` (also applied to legacy `.status.org`
+//! `specs/Milestones-Files.md` (also applied to legacy `.status.org`
 //! and `.plan.org` files).
 
 use super::parser::{StatusFile, VerificationEntry};
@@ -90,6 +90,19 @@ pub fn lint(
         check_file_paths(file, &mut result, repo_root.as_deref());
     }
 
+    result
+}
+
+/// Run *only* the Key Source Files path-existence rule.
+///
+/// `lint(.., check_paths = true)` returns structural errors mixed in with path
+/// errors. A caller that wants to gate on dangling citations specifically must
+/// not be made to fail on unrelated structural debt, nor to pass because it
+/// filtered the message text with a brittle prefix match — so the rule is
+/// exposed on its own. See [`crate::lint::key_source_path_errors`].
+pub fn key_source_paths_only(file: &StatusFile, file_path: &Path) -> LintResult {
+    let mut result = LintResult::default();
+    check_file_paths(file, &mut result, find_repo_root(file_path).as_deref());
     result
 }
 
@@ -395,7 +408,7 @@ fn check_no_prohibited_sections(file: &StatusFile, result: &mut LintResult) {
 }
 
 /// The closed vocabulary of runner commands that may open a **command
-/// pointer**, per `specs/Public/Milestones-Files.md` §"Verification Pointer
+/// pointer**, per `specs/Milestones-Files.md` §"Verification Pointer
 /// Forms" form 1. This list is normative: it is the *only* thing that makes a
 /// `test_name` a command. In particular, whitespace anywhere in a `test_name`
 /// carries no meaning — a TypeScript pointer is an `it()` title and titles are
@@ -473,7 +486,7 @@ fn is_command_pointer(test_name: &str) -> bool {
 /// A `test_name` is parsed raw to end-of-line (the property name is split off at
 /// the first `": "`, everything after it is the value, trimmed). That is
 /// deliberate — it is what lets a TypeScript `it()` title containing a colon be
-/// pointed at verbatim, per `specs/Public/Milestones-Files.md` §"Verification
+/// pointed at verbatim, per `specs/Milestones-Files.md` §"Verification
 /// Pointer Forms" form 3.
 ///
 /// The trap is the reverse of the one authors expect: seeing a colon inside the
@@ -754,7 +767,7 @@ fn check_verification_entry(
 /// Whether a `test_name` names something the linter should look for INSIDE
 /// `full_path`.
 ///
-/// Test pointers (`specs/Public/Milestones-Files.md` §"Verification Pointer
+/// Test pointers (`specs/Milestones-Files.md` §"Verification Pointer
 /// Forms", forms 2-4) always do: the pointer's whole purpose is to locate one
 /// test in one file. A COMMAND pointer (form 1) does NOT — it names a command
 /// to run, and its `file` is a human-useful association, not the command's
@@ -829,7 +842,7 @@ fn justfile_defines_target(content: &str, target: &str) -> bool {
 /// Verify that the test a verification pointer names really exists in `file`.
 ///
 /// Dispatches on the pointer form defined in
-/// `specs/Public/Milestones-Files.md` §"Verification Pointer Forms": Justfile
+/// `specs/Milestones-Files.md` §"Verification Pointer Forms": Justfile
 /// target, TypeScript/JavaScript block title, or Rust function name.
 ///
 /// Call this only when [`resolves_inside_file`] agrees: a command pointer's

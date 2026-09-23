@@ -5,7 +5,7 @@
 //! servers + plugins + the credentials they require (milestone EX5).
 //!
 //! The subcommands (`list | info | add | remove | install | publish`) match the
-//! documented surface in `specs/Public/CLI.md` §"ah extras". The shared logic
+//! documented surface in `specs/CLI.md` §"ah extras". The shared logic
 //! lives in [`ah_extras::manage`] (used by the REST server too); this module is
 //! the thin argv + rendering layer.
 

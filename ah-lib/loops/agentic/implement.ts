@@ -4,7 +4,7 @@
  *
  * The agentic implementation campaign — Axis A `agentic`: "a live agent session
  * drives every step via `ah` commands + sub-agents, no fixed loop"
- * (`specs/Public/Adaptive-Execution-Loops.milestones.org` line 20).
+ * (`milestones/Adaptive-Execution-Loops.milestones.org` line 20).
  *
  * There is no loop here by design. This script renders the canonical driver
  * playbook (`ah-lib/workflows/subagent-milestone-execution.md`) with the

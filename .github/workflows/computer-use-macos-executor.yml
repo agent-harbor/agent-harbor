@@ -1,0 +1,259 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Computer-Use M0.d — run the macOS executor-image suites unattended.
+#
+# ── Why this workflow exists ──────────────────────────────────────────────
+#
+# Every macOS computer-use suite has two halves. The definition half reads the
+# recipe and the sources and runs anywhere, Linux included. The live half is
+# gated on AH_MACOS_EXECUTOR_VM and skips with a stated reason without one.
+# Before this workflow, NEITHER half ran in CI: no workflow in this repository
+# invoked any `computer-use-*` just target, so a change that broke the image
+# definition was caught only when somebody ran the suite by hand.
+#
+# The `definition` job closes the cheap half on the Linux fleet. The `live` job
+# closes the expensive one by building a guest and handing it to the suites.
+#
+# ── Where the live job can run, and where it cannot ───────────────────────
+#
+# It needs a SELF-HOSTED Apple-Silicon macOS host. A GitHub-hosted macOS runner
+# cannot do this, and that is not a guess:
+#
+#   * GitHub documents, for both standard arm64 and larger macOS runners:
+#     "Nested-virtualization is not supported due to the limitation of Apple's
+#     Virtualization Framework."
+#     https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+#     https://docs.github.com/en/actions/reference/runners/larger-runners
+#     An older revision of the same sentence read "...Apple's Virtualization
+#     Framework, which our hypervisor uses", i.e. the runners are themselves VZ
+#     guests.
+#   * Apple exposes nested virtualization only on VZGenericPlatformConfiguration
+#     (macOS 15+, M3+) — the Linux-guest platform. VZMacPlatformConfiguration,
+#     which a macOS guest requires, has no such property.
+#     https://developer.apple.com/documentation/virtualization/vzgenericplatformconfiguration/isnestedvirtualizationsupported
+#   * Tart's own FAQ: "Virtualization.Framework supports nested virtualization
+#     only on M3 or M4 chips running macOS 15 (Sequoia) or later and only for
+#     Linux VMs." https://tart.run/faq/
+#
+# So `runs-on` is the label set the one existing tart-based workflow in this
+# repository uses — build-and-push-ah-base-images.yml, which runs packer/tart
+# macOS builds on [self-hosted, macOS, aarch64-darwin]. That runner is the only
+# one demonstrated to boot macOS guests. It additionally needs the Nix dev shell
+# (sshpass, just, python3, the Rust toolchain) and a free macOS guest slot.
+#
+# THAT SECOND REQUIREMENT IS THIS DESIGN'S LOAD-BEARING RISK, and it is not yet
+# settled. The repository's OTHER macOS label set,
+# [self-hosted, nix-darwin, aarch64-darwin], is the one demonstrated to provide
+# the dev shell, and no workflow has ever needed both at once. If the tart
+# runner turns out not to carry the dev shell, this workflow cannot work as
+# written and the two label sets have to be reconciled by whoever owns the
+# runners. That is why the item is recorded as partial in the milestone and why
+# this workflow has never been executed.
+#
+# All three requirements ARE checked, and each fails loudly rather than
+# producing a mystery timeout — but in three different places, so do not read
+# the preflight step below as covering all of them:
+#
+#   * host is Apple Silicon macOS with tart  — the preflight step below;
+#   * the Nix dev shell                      — the `Setup Nix` step, and again
+#     inside the driver (`command -v sshpass`, `command -v just`, both `die`);
+#   * a free macOS guest slot                — the driver, which refuses when
+#     the host already runs the two macOS guests Virtualization.framework
+#     allows, and equally when it cannot read the host's guest list at all:
+#     an undercount there produces exactly the 180-second "no IP address found"
+#     the check exists to prevent, so it fails closed rather than waving the
+#     run through.
+#
+# ── What the live job guarantees ──────────────────────────────────────────
+#
+# All of it is implemented in nix/vm-recipes/macos-executor/ci-macos-executor-suites.sh
+# (`just computer-use-macos-executor-ci`), so it can be run identically by hand:
+#
+#   * a FRESH guest every time — re-provisioning a long-lived one produced a
+#     clean 26/0/0 that later reproduced as 11/1/14;
+#   * the run happens inside the executor account's FIRST console login,
+#     asserted as `last <account> | grep -c console` == 1. The provisioning path
+#     reboots exactly once to get there (asserted as the DELTA in `last reboot`,
+#     because `wtmp` rides inside the disk image and the pinned base carries
+#     five inherited records, so no absolute count means anything); the
+#     `--from-published` path does not reboot at all, because the published
+#     artifact was never rebooted and a clone's first boot already IS that
+#     login;
+#   * kern.bootsessionuuid unchanged across the whole run — kern.boottime is
+#     not usable, the guest's clock can be stepped early in a boot;
+#   * a per-suite minimum pass count and skip allowance, so a suite that falls
+#     back to its definition half fails instead of going green;
+#   * teardown on success, failure and cancellation.
+#
+# ── Not wired: publishing ─────────────────────────────────────────────────
+#
+# This workflow builds a guest and throws it away. It does NOT publish the
+# image. Publishing is scripts/publish-macos-executor-image.sh, run
+# deliberately by an operator with a token; see
+# nix/vm-recipes/macos-executor/README.md.
+
+name: Computer-Use macOS executor
+
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: 'Comma-separated just targets to run (default: all five)'
+        type: string
+        default: ''
+      # Needs `tart login ghcr.io` to have been run ONCE on the runner: the
+      # package is internal on purpose (a macOS system image cannot be
+      # redistributed publicly under Apple's license), so an anonymous pull is
+      # a 401. The builder names that remedy rather than surfacing tart's raw
+      # AuthFailed.
+      from_published:
+        description: 'Select the published artifact instead of provisioning a guest (needs `tart login ghcr.io` on the runner)'
+        type: boolean
+        default: false
+      keep_guest:
+        description: 'Leave the guest running after the run (for debugging)'
+        type: boolean
+        default: false
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/computer-use-macos-executor.yml
+      - crates/ah-cli/src/use_cmd/desktop/**
+      - nix/vm-recipes/macos-executor/**
+      - scripts/publish-base-image.sh
+      - scripts/publish-macos-executor-image.sh
+      - tests/computer-use/**
+  # NO `schedule:` YET, deliberately. A nightly cron was written here first, and
+  # it contradicted the three places that say this workflow has never run and
+  # runs only once an infra owner has confirmed a runner: on `dev` it would have
+  # self-triggered the next night, unattended, taking one of the shared Mac's two
+  # macOS guest slots for up to 180 minutes before anybody had checked that the
+  # `[self-hosted, macOS, aarch64-darwin]` set also carries the Nix dev shell.
+  # Restore it -- `schedule: - cron: '0 3 * * *'` -- as part of the same change
+  # that flips the `computer-use-macos-executor-ci` pointer away from `pending`,
+  # so that the recipe keeps being measured during weeks when nobody touches it.
+  # Until then the only entry points are the two human-initiated ones above.
+
+permissions:
+  contents: read
+
+concurrency:
+  # Deliberately NOT cancel-in-progress. A cancelled run's teardown races the
+  # runner killing the step, and a leaked guest holds one of the host's two
+  # macOS slots. Serialise instead: these runs are long and there is one Mac.
+  group: computer-use-macos-executor-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  # --------------------------------------------------------------------------
+  # The definition half. Runs on the Linux fleet, needs no guest, and is what
+  # catches recipe drift on every PR that touches the recipe.
+  # --------------------------------------------------------------------------
+  definition:
+    name: Image definition (no guest)
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        with:
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      - name: Managed executor image definition
+        run: just computer-use-macos-managed-executor-image
+
+      - name: Isolated-session source contracts
+        run: just computer-use-macos-isolated-session-contract
+
+  # --------------------------------------------------------------------------
+  # The live half. Needs a self-hosted Apple-Silicon Mac with tart.
+  # --------------------------------------------------------------------------
+  live:
+    name: Live guest suites
+    needs: definition
+    runs-on: [self-hosted, macOS, aarch64-darwin]
+    timeout-minutes: 180
+
+    steps:
+      # Every one of these is a failure mode that otherwise surfaces as a
+      # 180-second "no IP address found" or as a suite silently skipping its
+      # live half and reporting success.
+      - name: Preflight — this runner can host a macOS guest
+        run: |
+          set -euo pipefail
+          problems=()
+          [[ "$(uname -s)" == "Darwin" ]] || problems+=("not macOS")
+          [[ "$(uname -m)" == "arm64" ]] || problems+=("not Apple Silicon (tart and VZ macOS guests are arm64-only)")
+          command -v tart >/dev/null 2>&1 || problems+=("tart is not on PATH")
+          if [[ ${#problems[@]} -gt 0 ]]; then
+            printf '::error::this runner cannot host a macOS guest: %s\n' "${problems[*]}"
+            echo "The live half needs a self-hosted Apple-Silicon Mac with tart — the same"
+            echo "class of host build-and-push-ah-base-images.yml uses. GitHub-hosted macOS"
+            echo "runners cannot do this: nested virtualization is unsupported there."
+            exit 1
+          fi
+          tart --version
+          tart list
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        with:
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      # The guest name carries the run id so two runs can never land on each
+      # other's VM, and so a leaked guest is traceable to the run that made it.
+      - name: Build a guest, reboot it once, run the suites
+        env:
+          AH_MACOS_EXECUTOR_CI_SUITES: ${{ inputs.suites }}
+          AH_MACOS_EXECUTOR_CI_FROM_PUBLISHED: ${{ inputs.from_published }}
+          AH_MACOS_EXECUTOR_CI_KEEP_GUEST: ${{ inputs.keep_guest }}
+        run: |
+          set -euo pipefail
+          args=(--vm-name "ah-macos-executor-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
+          if [[ -n "${AH_MACOS_EXECUTOR_CI_SUITES:-}" ]]; then
+            args+=(--suites "$AH_MACOS_EXECUTOR_CI_SUITES")
+          fi
+          if [[ "${AH_MACOS_EXECUTOR_CI_FROM_PUBLISHED:-false}" == "true" ]]; then
+            args+=(--from-published)
+          fi
+          if [[ "${AH_MACOS_EXECUTOR_CI_KEEP_GUEST:-false}" == "true" ]]; then
+            args+=(--keep-guest)
+          fi
+          just computer-use-macos-executor-ci "${args[@]}"
+
+      - name: Upload suite logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-executor-suites-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/test-logs/computer-use/
+          if-no-files-found: warn
+
+      # The driver script tears its own guest down on EXIT/INT/TERM, but a
+      # runner that kills the step hard never gives it the chance. This is the
+      # backstop: a leaked guest holds one of the host's two macOS slots, so the
+      # NEXT run fails to boot at all.
+      - name: Drop the guest
+        if: ${{ always() && !inputs.keep_guest }}
+        run: |
+          vm="ah-macos-executor-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tart stop "$vm" >/dev/null 2>&1 || true
+          tart delete "$vm" >/dev/null 2>&1 || true
+          echo "Remaining VMs on this host:"
+          tart list || true

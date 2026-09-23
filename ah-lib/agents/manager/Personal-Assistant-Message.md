@@ -1,7 +1,7 @@
 # Manager — Personal-Assistant DM
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Public/Manager-Agent-Invocations.md` §Personal-assistant DM. Static instruction body
+> `specs/Manager-Agent-Invocations.md` §Personal-assistant DM. Static instruction body
 > first (cache-stable); injected context last. Used for **private 1:1 DMs that are not pinned
 > to a single workspace** (the user can reach several) — distinct from the workspace-pinned
 > `Channel-Message.md` because here the Manager must disambiguate which workspace.

@@ -21,7 +21,7 @@
 //! 3. Return the draft id so the dispatcher can echo it back in
 //!    [`OutboundDecision::Drafted`].
 //!
-//! See `specs/Public/Delegated-Agent-Layer.md`
+//! See `specs/Delegated-Agent-Layer.md`
 //! §"Outbound policy and draft approval workflow".
 //!
 //! [`DraftEnqueuer`]: crate::outbound::DraftEnqueuer

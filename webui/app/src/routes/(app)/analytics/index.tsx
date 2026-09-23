@@ -5,7 +5,7 @@
  * Analytics screen — global entry (Session-Analytics M5).
  *
  * The destination of the top-bar navigation "Analytics" entry
- * (`specs/Public/WebUI-PRD.md` §top-bar navigation). With no session/project in
+ * (`specs/WebUI-PRD.md` §top-bar navigation). With no session/project in
  * context the screen opens at the installation-wide **global** tier; the
  * per-session and per-project tiers are reached from a session's deep-link
  * (`/analytics/sessions/:id`).

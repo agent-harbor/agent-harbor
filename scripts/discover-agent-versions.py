@@ -7,7 +7,7 @@ Discover new third-party agent releases and print a proposed
 toolchain-versions.env update as a unified diff.
 
 Rolling multi-version compatibility (see M1/M1x in
-specs/Public/Multi-Version-Agent-Compatibility.milestones.org) requires
+milestones/Multi-Version-Agent-Compatibility.milestones.org) requires
 that every ``DIY_<AGENT>_VERSIONS`` list enumerate every release in the
 rolling 60-day window.  This script does the discovery half: it queries
 each tool's upstream release feed (GitHub Releases API for github-release

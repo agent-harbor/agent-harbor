@@ -11,10 +11,10 @@
 //! and lives elsewhere.
 //!
 //! The behavior is specified in:
-//! - `specs/Public/Manager-Agent.md` §Manager Decision-Making and Autonomy
-//! - `specs/Public/Manager-Agent-Invocations.md` (the situation → template →
+//! - `specs/Manager-Agent.md` §Manager Decision-Making and Autonomy
+//! - `specs/Manager-Agent-Invocations.md` (the situation → template →
 //!   injected-context contract)
-//! - `specs/Public/Manager-Decision-Making.milestones.org` §M0
+//! - `milestones/Manager-Decision-Making.milestones.org` §M0
 //!
 //! # Pieces
 //!

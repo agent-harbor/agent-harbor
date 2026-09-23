@@ -20,8 +20,8 @@
 //! `DatabaseSessionStore` always returns `Some`, so none of them is reachable in
 //! production. The fix therefore belongs in the test stores — never in a "no
 //! inbox → record directly" fallback, which would reopen the non-atomic
-//! finalization hole `specs/Public/Session-Lifecycle.md:115` and
-//! `specs/Public/Session-Lifecycle.milestones.org:92` exist to close.
+//! finalization hole `specs/Session-Lifecycle.md:115` and
+//! `milestones/Session-Lifecycle.milestones.org:92` exist to close.
 //!
 //! # Why `status` cannot be owned by the cache alone
 //!

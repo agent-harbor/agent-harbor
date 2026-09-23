@@ -7,7 +7,7 @@
 // providing real-time display of terminal sessions with scroll, navigation, and instruction
 // overlay capabilities.
 //
-// See: specs/Public/ah-agent-record.md section 6 for complete specification
+// See: specs/ah-agent-record.md section 6 for complete specification
 
 use crate::session_viewer_deps::AgentSessionDependencies;
 use crate::settings::Settings;
@@ -250,7 +250,7 @@ pub(crate) fn handle_mouse_click_for_view(
 
 // TODO(M6): Replace `ah agent start --agent <type>` with the direct launcher
 // command `ah <type>` once the unified E2E test passes with the new flow.
-// See: specs/Public/CLI-Direct-Launchers.milestones.org M6
+// See: milestones/CLI-Direct-Launchers.milestones.org M6
 pub(crate) async fn launch_task_from_instruction(
     recording_terminal_state: Rc<RefCell<TerminalState>>,
     task_manager: Arc<dyn TaskManager>,

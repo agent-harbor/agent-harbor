@@ -11,7 +11,7 @@
 //! funnel through.
 //!
 //! @tag ah-cli ssh-remote-sessions m10
-//! @spec specs/Public/SSH-Remote-Sessions.md §1.2, §1.3, §3
+//! @spec specs/SSH-Remote-Sessions.md §1.2, §1.3, §3
 
 use std::path::PathBuf;
 
@@ -71,7 +71,7 @@ fn resolve_for_ssh(args: &SshArgs) -> ResolvedRemoteSession {
 /// AND records the profile.
 ///
 /// @tag ah-cli ssh-remote-sessions m10
-/// @spec specs/Public/SSH-Remote-Sessions.md §1.1, §1.3, §3
+/// @spec specs/SSH-Remote-Sessions.md §1.1, §1.3, §3
 #[test]
 fn ah_ssh_command_defaults_to_inplace_no_sandbox() {
     // Default: in-place, no sandbox.
@@ -166,7 +166,7 @@ fn ah_ssh_command_defaults_to_inplace_no_sandbox() {
 /// `ah ssh user@host` — same transport, same in-place default, same host/auth.
 ///
 /// @tag ah-cli ssh-remote-sessions m10
-/// @spec specs/Public/SSH-Remote-Sessions.md §1.3
+/// @spec specs/SSH-Remote-Sessions.md §1.3
 #[test]
 fn ah_task_remote_alias_maps_to_ah_ssh() {
     // `ah ssh user@host --key …` (default in-place, no sandbox).
@@ -222,7 +222,7 @@ fn ah_task_remote_alias_maps_to_ah_ssh() {
 /// only the transport execution is stubbed (M6).
 ///
 /// @tag ah-cli ssh-remote-sessions m10
-/// @spec specs/Public/SSH-Remote-Sessions.md §1.2, §6
+/// @spec specs/SSH-Remote-Sessions.md §1.2, §6
 #[test]
 fn ah_winrm_resolves_and_reports_not_yet_implemented() {
     let ssh = ssh_args(

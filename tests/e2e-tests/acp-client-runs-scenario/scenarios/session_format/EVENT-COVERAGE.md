@@ -266,7 +266,7 @@ as `UserInput`). A no-double-emit guard keeps ACP / native-file agents untouched
 This routes tool activity for non-ACP, no-native-file agents (gemini, qwen,
 copilot) into the AHR, so the REAL ScenarioExpectation assertion now fires for
 them and the `ci_skip_tracker` gap branch is not taken. See the M4 / M5 Status
-log in `specs/Public/Agent-Test-Matrix-Completion.milestones.org`.
+log in `milestones/Agent-Test-Matrix-Completion.milestones.org`.
 
 ## Qwen: applicable event -> concrete scenario step
 

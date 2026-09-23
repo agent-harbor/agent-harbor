@@ -4,7 +4,7 @@
 //! Cron-expression parser + next-fire iterator (Phase S.3).
 //!
 //! Accepts the 5-field POSIX cron form documented in
-//! `specs/Public/Scheduled-Tasks.md`:
+//! `specs/Scheduled-Tasks.md`:
 //!
 //! - 5 fields: `minute hour day-of-month month day-of-week`.
 //! - Aliases: `@yearly` / `@annually` / `@monthly` / `@weekly` /

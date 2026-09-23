@@ -34,8 +34,8 @@
 //! @tag session-sharing
 //! @tag cross-agent-messaging
 //! @tag e2e
-//! @spec specs/Public/Cross-Agent-Messaging.md
-//! @spec specs/Public/Notification-Routing.md
+//! @spec specs/Cross-Agent-Messaging.md
+//! @spec specs/Notification-Routing.md
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

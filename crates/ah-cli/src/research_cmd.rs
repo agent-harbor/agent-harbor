@@ -153,10 +153,10 @@ pub struct ResearchRefineArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Projects root the catalog lives under, i.e. the `specs/Public` of
-    /// `specs/Public/<Project>/features/` (`ah-lib/specs/Feature-Catalog.md`
+    /// Projects root the catalog lives under, i.e. the `specs` of
+    /// `specs/<Project>/features/` (`ah-lib/specs/Feature-Catalog.md`
     /// §"Directory Structure").
-    #[arg(long, default_value = "specs/Public")]
+    #[arg(long, default_value = "specs")]
     pub output_dir: PathBuf,
 
     /// Project name whose coverage ledger should be started or resumed.
@@ -278,10 +278,10 @@ pub struct ResearchConsolidateArgs {
     #[arg(long = "loop", value_enum, default_value_t = SpecRefineLoopMode::Smart)]
     pub loop_mode: SpecRefineLoopMode,
 
-    /// Projects root the catalog lives under, i.e. the `specs/Public` of
-    /// `specs/Public/<Project>/features/` (`ah-lib/specs/Feature-Catalog.md`
+    /// Projects root the catalog lives under, i.e. the `specs` of
+    /// `specs/<Project>/features/` (`ah-lib/specs/Feature-Catalog.md`
     /// §"Directory Structure").
-    #[arg(long, default_value = "specs/Public")]
+    #[arg(long, default_value = "specs")]
     pub output_dir: PathBuf,
 
     /// Project name whose catalog area(s) should be consolidated.
@@ -332,10 +332,10 @@ pub struct ResearchStatusArgs {
     #[arg(value_name = "BUNDLE_GLOB")]
     pub bundle_glob: Option<String>,
 
-    /// Projects root the catalog lives under, i.e. the `specs/Public` of
-    /// `specs/Public/<Project>/features/` (`ah-lib/specs/Feature-Catalog.md`
+    /// Projects root the catalog lives under, i.e. the `specs` of
+    /// `specs/<Project>/features/` (`ah-lib/specs/Feature-Catalog.md`
     /// §"Directory Structure").
-    #[arg(long, default_value = "specs/Public")]
+    #[arg(long, default_value = "specs")]
     pub output_dir: PathBuf,
 
     /// Project name whose coverage ledger should be rendered.
@@ -369,7 +369,7 @@ impl ResearchStatusArgs {
     ah research "Build me a clone of product P with features X, Y, Z"
 
     # Specify output directory and project name
-    ah research --project-name my-project --output-dir ./specs/Public/my-project/features/ \
+    ah research --project-name my-project --output-dir ./specs/my-project/features/ \
         "Build me a clone of product P with features X, Y, Z"
 
     # Use a specific AI provider
@@ -380,7 +380,7 @@ impl ResearchStatusArgs {
 
 OUTPUT:
     Creates org-mode feature files in the project's catalog directory:
-      specs/Public/<Project>/features/
+      specs/<Project>/features/
       ├── Feature-Index.org
       ├── canvas-rendering-engine.org
       ├── user-authentication.org
@@ -397,7 +397,7 @@ pub struct DiscoverArgs {
 
     /// Directory for output feature files.
     ///
-    /// Defaults to `specs/Public/<Project>/features/`, the layout
+    /// Defaults to `specs/<Project>/features/`, the layout
     /// `ah-lib/specs/Feature-Catalog.md` §"Directory Structure" defines, with
     /// `<Project>` taken from `--project-name` or derived from the description.
     #[arg(long, value_name = "DIR")]

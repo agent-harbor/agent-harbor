@@ -19,7 +19,7 @@
  * - Active ChatGPT session (logged in)
  * - Network access to chatgpt.com
  *
- * @see specs/Public/Cloud-Automation.status.md - Milestone M-Live-ChatGPT
+ * @see milestones/Cloud-Automation.status.md - Milestone M-Live-ChatGPT
  * @see docs/Browser-Automation-Development-Guide.md - ChatGPT selectors reference
  */
 

@@ -32,7 +32,7 @@
 //!    [`resolve_await_timeout`] maps the requester's autonomy level to the
 //!    fallback taken when no reply arrives.
 //!
-//! See `specs/Public/Cross-Agent-Messaging.md`.
+//! See `specs/Cross-Agent-Messaging.md`.
 
 use std::fmt;
 

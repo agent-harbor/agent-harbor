@@ -771,5 +771,5 @@ M-ChatGPT-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [ChatGPT.status.md](../../../specs/Public/Cloud-Providers/ChatGPT.status.md) - Status tracking
+- [ChatGPT.status.md](../../../specs/Cloud-Providers/ChatGPT.status.md) - Status tracking
 - [OpenAI Platform](https://platform.openai.com/docs) - API documentation (for reference)

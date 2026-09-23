@@ -66,7 +66,7 @@ impl InstallArgs {
             bail!(
                 "ah server install currently supports macOS only; \
                  Linux uses systemd units shipped under packaging/linux/. \
-                 See specs/Public/CLI.md §\"10) Server & Executor\"."
+                 See specs/CLI.md §\"10) Server & Executor\"."
             );
         }
         // clap enforces mutual exclusion via `conflicts_with`, but

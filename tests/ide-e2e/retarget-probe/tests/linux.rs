@@ -231,7 +231,7 @@ fn verify_retarget_behavior_linux_doc() {
         .parent()
         .expect("repo root")
         .to_path_buf();
-    let doc = root.join("specs/Public/AgentHarborFS/Retarget-Behavior-Linux.md");
+    let doc = root.join("specs/AgentHarborFS/Retarget-Behavior-Linux.md");
     let doc_text =
         fs::read_to_string(&doc).unwrap_or_else(|err| panic!("read {}: {err}", doc.display()));
     assert!(doc_text.contains("M34 status: blocked"));
@@ -242,9 +242,9 @@ fn verify_retarget_behavior_linux_doc() {
     assert!(doc_text.contains("CI and Packaging Requirements"));
 
     for prd in [
-        "specs/Public/Editor-Support/VS-Code-Extension-PRD.md",
-        "specs/Public/Editor-Support/Emacs-Extension-PRD.md",
-        "specs/Public/Editor-Support/Vim-Extension-PRD.md",
+        "specs/Editor-Support/VS-Code-Extension-PRD.md",
+        "specs/Editor-Support/Emacs-Extension-PRD.md",
+        "specs/Editor-Support/Vim-Extension-PRD.md",
     ] {
         let text =
             fs::read_to_string(root.join(prd)).unwrap_or_else(|err| panic!("read {prd}: {err}"));

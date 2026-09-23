@@ -157,7 +157,7 @@ fn create_test_repo() -> (TempDir, String) {
 ///
 /// @tag starting-points
 /// @tag cli
-/// @spec specs/Public/Session-Starting-Points.plan.org#M65
+/// @spec milestones/Session-Starting-Points.plan.org#M65
 #[tokio::test]
 async fn status_handles_persisted_image_artifact_storage_and_rejects_malformed_rows() {
     let mut log = TestLog::create(

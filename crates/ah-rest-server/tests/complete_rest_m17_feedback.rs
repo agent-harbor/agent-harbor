@@ -537,9 +537,9 @@ async fn test_feedback_content_serving_security() -> anyhow::Result<()> {
 /// same durable transaction that acknowledges the delivery.
 ///
 /// This is the documented `answered` outcome
-/// (`specs/Public/REST-Service/API.md`, "Session-bound feedback is finalized by
+/// (`specs/REST-Service/API.md`, "Session-bound feedback is finalized by
 /// the durable inbox"), and the atomic finalization required by
-/// `specs/Public/Session-Lifecycle.md`.
+/// `specs/Session-Lifecycle.md`.
 #[tokio::test]
 async fn test_session_feedback_respond_delivers_over_live_transport() -> anyhow::Result<()> {
     let mut log = TestLog::new("feedback-respond-live");
@@ -723,12 +723,12 @@ async fn test_session_feedback_respond_resumes_dormant_session() -> anyhow::Resu
 /// `Resuming` liveness) has an owning materializer, so the answer is queued
 /// behind it instead of being delivered inline.
 ///
-/// `specs/Public/REST-Service/API.md` documents this as the `pending` success
+/// `specs/REST-Service/API.md` documents this as the `pending` success
 /// outcome: the answer is durably committed and will be delivered, and the
 /// feedback row stays `pending` until the materializer acknowledges. Pinning it
 /// keeps the endpoint from being "fixed" by finalizing the feedback row before
 /// delivery is acknowledged, which is precisely what
-/// `specs/Public/Session-Lifecycle.md` forbids.
+/// `specs/Session-Lifecycle.md` forbids.
 #[tokio::test]
 async fn test_session_feedback_respond_reports_pending_when_queued_behind_materializer()
 -> anyhow::Result<()> {
@@ -995,7 +995,7 @@ async fn create_scenario_task_pinned_to(
 ///    resume as `NotRunning`, the answer is never transported, and the session
 ///    never reaches `Running`).
 ///
-/// The asserted outcomes are the ones `specs/Public/REST-Service/API.md`
+/// The asserted outcomes are the ones `specs/REST-Service/API.md`
 /// documents for `/respond`.
 #[tokio::test]
 async fn test_scenario_control_plane_delivers_session_feedback() -> anyhow::Result<()> {

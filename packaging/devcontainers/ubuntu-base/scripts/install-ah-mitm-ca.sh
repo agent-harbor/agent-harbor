@@ -4,8 +4,8 @@
 #
 # SC17 — bake an Agent Harbor MITM dev CA into the guest trust store.
 #
-# Background (see specs/Public/SC8-In-VM-Recording.md §"Failure modes &
-# gaps" and specs/Public/LLM-API-Proxy-MITM.status.md):
+# Background (see specs/SC8-In-VM-Recording.md §"Failure modes &
+# gaps" and milestones/LLM-API-Proxy-MITM.status.md):
 #
 #   Recording an in-VM agent session byte-for-byte equivalent to a local
 #   session requires the in-VM `PassthroughRecorder` to redirect every

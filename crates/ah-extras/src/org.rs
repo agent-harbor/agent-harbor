@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The Extras Marketplace's view of the **organizational context** grant model
-//! ([`specs/Public/Organizational-Context.md`]) — enough to gate the publish
+//! ([`specs/Organizational-Context.md`]) — enough to gate the publish
 //! path on the `publication.approve` grant.
 //!
 //! The parsing and grant model now live in the pure [`ah_org_context`] crate;

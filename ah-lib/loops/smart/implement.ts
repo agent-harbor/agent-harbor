@@ -4,7 +4,7 @@
  *
  * The smart implementation loop — Axis A `smart`: "fixed loop + a mostly-
  * stateless Manager injecting judgment"
- * (`specs/Public/Adaptive-Execution-Loops.milestones.org` line 19), and its M4
+ * (`milestones/Adaptive-Execution-Loops.milestones.org` line 19), and its M4
  * deliverable, "run the fixed loop with Manager heartbeats supervising it".
  *
  * The loop shape is the rigid one and does not change: the Manager does not get

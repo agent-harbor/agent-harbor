@@ -17,7 +17,7 @@
  *
  * References:
  * - Documentation: https://jules.google/docs/cli/reference/
- * - Spec: specs/Public/3rd-Party-Agents/Jules-Cloud.md
+ * - Spec: specs/3rd-Party-Agents/Jules-Cloud.md
  */
 
 import { spawn } from 'child_process';

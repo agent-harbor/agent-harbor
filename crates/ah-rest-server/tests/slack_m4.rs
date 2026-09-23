@@ -3,7 +3,7 @@
 
 //! Slack-Chat M4 verification tests.
 //!
-//! Three automated test entries from `specs/Public/Slack-Chat.milestones.org` M4:
+//! Three automated test entries from `milestones/Slack-Chat.milestones.org` M4:
 //!
 //! 1. `slack_enterprise_grid_routing` — an inbound event carrying BOTH
 //!    `enterprise_id` and `team_id` resolves through

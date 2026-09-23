@@ -8,8 +8,8 @@ This document describes the security model for the Agent Harbor multi-tenant acc
 
 **Related Specifications**:
 
-- `specs/Public/Multi-Tenant-Access-Point.status.org` (M1-M7)
-- `specs/Public/Proposed-Database-Schema.md` (Multi-tenancy design)
+- `specs/Multi-Tenant-Access-Point.status.org` (M1-M7)
+- `specs/Proposed-Database-Schema.md` (Multi-tenancy design)
 
 ## Table of Contents
 
@@ -645,8 +645,8 @@ For security issues, contact: **<security@agent-harbor.dev>**
 
 ### Internal Documentation
 
-- `specs/Public/Multi-Tenant-Access-Point.status.org` - Implementation roadmap
-- `specs/Public/Proposed-Database-Schema.md` - Database design
+- `specs/Multi-Tenant-Access-Point.status.org` - Implementation roadmap
+- `specs/Proposed-Database-Schema.md` - Database design
 - `crates/ah-rest-server/src/auth.rs` - Authentication implementation
 - `crates/ah-rest-server/src/middleware/tenant.rs` - Tenant middleware
 - `crates/ah-local-db/src/models.rs` - Database layer with tenant scoping

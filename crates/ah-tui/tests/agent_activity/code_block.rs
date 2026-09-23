@@ -11,7 +11,7 @@
 //! - **Body**: background: `code_bg`. Padding: 1 line vertical, 1 column horizontal.
 //! - **Highlighting**: Code content is syntax highlighted.
 //!
-//! See M13 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M13 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Theme Color Values
 //!

@@ -6,7 +6,7 @@
 //!
 //! ## What this implements
 //!
-//! `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+//! `specs/AgentHarborFS/AgentHarborFS-Core.md`
 //! § "Interpose / FD forwarding control-plane" specifies the copy-up
 //! ladder as **clone → bounded copy → decline**, and then:
 //!
@@ -22,7 +22,7 @@
 //! ## How the mount is reached — and why that is not a real syscall
 //!
 //! On Windows the KBP mount is reached **without respelling the path**.
-//! `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.8
+//! `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.8
 //! installs a per-process DOS device map on the sandboxed child that
 //! points the workspace's drive letter at the AgentHarborFS branch root
 //! in NT-object form. With that map live, the *original* Win32 path

@@ -31,8 +31,8 @@
 //!
 //! # References
 //!
-//! - Agent spec: `specs/Public/3rd-Party-Agents/Grok-Build.md`
-//! - Research doc: `specs/Research/Grok-Session-File-Format.md`
+//! - Agent spec: `specs/3rd-Party-Agents/Grok-Build.md`
+//! - Research doc: `docs/research/Grok-Session-File-Format.md`
 
 mod session_writer;
 

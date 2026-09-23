@@ -371,7 +371,7 @@ pub(crate) fn build_devcontainer_image_with_source_plan(
         let stderr = build_output.failure_text();
         // Treat "daemon not reachable" as a non-fatal degradation,
         // matching the failure mode in
-        // `specs/Public/Nix-Devcontainer/Devcontainer-Design.md`:
+        // `specs/Nix-Devcontainer/Devcontainer-Design.md`:
         // image not materialised, recipe + context still on disk for
         // operators to consume manually. Other failures (Dockerfile
         // errors, base image pull failures, etc.) surface as

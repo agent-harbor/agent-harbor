@@ -29,7 +29,7 @@
 //!
 //! # References
 //!
-//! - Multi-OS Testing spec: `specs/Public/Multi-OS-Testing.status.md` (M13.2)
+//! - Multi-OS Testing spec: `milestones/Multi-OS-Testing.status.md` (M13.2)
 //! - Fleet orchestrator: `crates/ah-fleet-orchestrator/`
 
 use anyhow::{Context, Result};

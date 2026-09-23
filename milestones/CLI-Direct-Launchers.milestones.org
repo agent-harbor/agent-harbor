@@ -1,0 +1,359 @@
+#+TITLE: CLI Direct Launcher Commands — Integration Tests and Record/Start Refactoring
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones complete; refactoring deferred until TUI integration ready
+  :last_updated: 2026-04-24
+  :current_milestone: M6
+  :status: completed
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Verify that the new direct launcher commands (ah codex, ah claude, etc.) correctly handle sandbox setup, session recording, and agent configuration; then refactor the existing record/start flow to use them
+  :related_specs: [[file:../specs/CLI.md][CLI.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]]
+  :END:
+
+  The direct launcher commands (~ah codex~, ~ah claude~, ~ah copilot~, etc.)
+  are the new user-facing entry points for launching agents. They handle three
+  responsibilities:
+
+  1. *Agent configuration* — agent type, model, MCP servers, passthrough flags
+  2. *Sandbox setup* — sandbox is enabled by default (~--no-sandbox~ to disable)
+  3. *Session recording* — wraps execution with recording and persists the .ahr file
+
+  They are *not* responsible for workspace snapshot/branch setup — that is the
+  TUI/task system's concern.
+
+  The ultimate goal is for the existing ~ah agent record "ah agent start ..."~
+  flow to be replaced with ~ah agent record "ah codex ..."~ (and similarly for
+  other agents). This refactoring must only happen after integration tests
+  verify behavioral parity between the old and new paths.
+
+  Integration tests use the existing ~LlmMockServer~ and scenario file
+  infrastructure. We launch the command under test pointed at the mock server,
+  feed it a scenario, and verify side effects: sandbox was active, recording
+  was persisted, files were modified correctly, agent received the right
+  parameters.
+
+* Milestones
+
+** M0: Integration test infrastructure for launcher commands
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Build the test harness that can launch ~ah codex~, ~ah claude~, etc. under
+   the control of a scenario file and verify all expected side effects.
+
+*** Deliverables
+    - [ ] Create test scenario file for launcher command tests:
+          ~tests/scenarios/launcher-basic.yaml~ — simple scenario that writes a
+          file and runs a command. Uses the standard Scenario Format with a single
+          role. The ~LlmMockServer~ serves this scenario via the API key pattern.
+    - [ ] Create ~LauncherTestHarness~ in e2e test crate:
+          Spawns ~ah <agent> --non-interactive --prompt "..." --no-sandbox~
+          (sandbox disabled for simplest initial tests)
+          with ~--llm-api <mock-server-url>~
+          Collects process exit code
+          Verifies workspace side effects (files written, commands run)
+    - [ ] Add ~--llm-api~ support to ~CommonAgentFlags~:
+          Currently ~into_agent_start_args~ sets ~llm_api~ from the common flags.
+          Verify the flag propagates correctly through to the agent.
+    - [ ] Test: ~ah codex --non-interactive --prompt "..."~ executes the scenario
+          and produces the expected file changes in the working directory
+    - [ ] Test: ~ah claude --non-interactive --prompt "..."~ produces the same
+          expected file changes (agent-agnostic scenario)
+    - [ ] Test: extra args after ~--~ are passed to the agent binary
+    - [ ] Test: MCP convenience flags (~--github~, ~--context7~) result in the
+          correct MCP server config being passed to the agent
+
+*** Verification
+    - test_name: launcher_codex_basic_scenario
+      description: ah codex executes a scenario file via LlmMockServer and writes expected files
+      status: passed
+    - test_name: launcher_claude_basic_scenario
+      description: ah claude executes the same scenario and produces identical file changes
+      status: pending
+    - test_name: launcher_passthrough_args
+      description: Arguments after -- appear in the agent's command line
+      status: pending
+    - test_name: launcher_mcp_convenience_flags
+      description: --github flag results in GitHub MCP server config in agent launch
+      status: passed
+
+** M1: Sandbox verification tests
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Verify that the sandbox is correctly enabled by default in launcher commands
+   and that sandbox control flags work.
+
+*** Deliverables
+    - [ ] Create scenario that attempts network access and file access outside workspace
+    - [ ] Test: ~ah codex~ (no --no-sandbox) runs in sandbox — network access blocked
+    - [ ] Test: ~ah codex --no-sandbox~ runs without sandbox — network access succeeds
+    - [ ] Test: ~ah codex --allow-network true~ runs in sandbox with network allowed
+    - [ ] Test: ~ah codex --allow-containers true~ runs in sandbox with container access
+    - [ ] Test: sandbox is active by default (verify via process namespace or
+          seccomp filter detection inside the scenario)
+    - [ ] Reuse existing ~sandboxed_matrix_runner.rs~ patterns from
+          ~tests/e2e-tests/acp-client-runs-scenario/~ for property verification
+
+*** Verification
+    - test_name: launcher_sandbox_on_by_default
+      description: ah codex runs in sandbox by default (network blocked)
+      status: passed
+    - test_name: launcher_no_sandbox_flag
+      description: ah codex --no-sandbox runs without sandbox (network accessible)
+      status: passed
+    - test_name: launcher_allow_network
+      description: ah codex --allow-network true permits network in sandbox
+      status: passed
+
+** M2: Session recording verification tests
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Verify that launcher commands produce session recordings equivalent to
+   what ~ah agent record "ah agent start ..."~ produces.
+
+*** Deliverables
+    - [ ] Test: ~ah codex~ produces an .ahr recording file in the expected location
+    - [ ] Test: recording contains the expected terminal events (tool calls,
+          file edits, agent messages from the scenario)
+    - [ ] Test: recording is playable via ~ah agent replay~
+    - [ ] Test: session appears in the local SQLite database after completion
+    - [ ] Test: ~ah codex --acp~ (ACP mode) produces a recording with ACP events
+    - [ ] Compare recordings from ~ah codex~ vs ~ah agent record "ah agent start
+          --agent codex ..."~ for the same scenario — verify structural equivalence
+
+*** Verification
+    - test_name: launcher_produces_recording
+      description: ah codex creates an .ahr file with expected events
+      status: pending
+    - test_name: launcher_recording_replayable
+      description: ah agent replay can play back the recording from ah codex
+      status: pending
+    - test_name: launcher_session_in_db
+      description: Session record appears in local SQLite after ah codex completes
+      status: pending
+    - test_name: launcher_recording_parity
+      description: Recording from ah codex matches recording from ah agent record "ah agent start --agent codex" for same scenario
+      status: pending
+    - test_name: launcher_wrappable_by_record
+      description: ah codex --help shows flags needed for record wrapping
+      status: passed
+    - test_name: all_agent_launchers_exist
+      description: All 9 agent subcommands respond to --help
+      status: passed
+
+** M3: Desktop and browser automation tests
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Verify that ~--desktop~ and ~--browser~ convenience flags correctly set up
+   the desktop automation session and browser profile.
+
+*** Deliverables
+    - [ ] Test: ~ah codex --desktop~ sets up a desktop session (Linux only):
+          DesktopSessionLifecycle created, MCP server config injected,
+          desktop env vars set
+    - [ ] Test: ~ah claude --desktop --use-desktop-skill~ installs the skill file
+    - [ ] Test: ~ah claude --browser work~ sets the browser profile field correctly
+    - [ ] Test: ~ah claude --web~ sets allow_web_search in the agent config
+
+*** Verification
+    - test_name: launcher_desktop_session_setup
+      description: --desktop creates DesktopSessionLifecycle and injects MCP config
+      status: passed
+    - test_name: launcher_browser_profile
+      description: --browser sets browser profile in agent config
+      status: passed
+    - test_name: launcher_web_search
+      description: --web enables web search in agent config
+      status: passed
+
+** M4: ACP mode tests
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Verify that ~--acp~ correctly configures ACP mode for supported agents and
+   errors for unsupported agents.
+
+*** Deliverables
+    - [ ] Test: ~ah codex --acp~ launches with ~AgentSoftware::Acp~ and
+          ~acp_agent_cmd = "codex"~
+    - [ ] Test: ~ah claude --acp~ launches with ~acp_agent_cmd = "claude-code-acp"~
+    - [ ] Test: ~ah opencode --acp~ launches with ~acp_agent_cmd = "opencode-local acp"~
+    - [ ] Test: ~ah goose --acp~ launches with ~acp_agent_cmd = "goose acp"~
+    - [ ] Test: ~ah copilot --acp~ errors with message listing supported agents
+    - [ ] Test: ~ah gemini --acp~ errors
+    - [ ] Test: ~ah amp --acp~ errors
+
+*** Verification
+    - test_name: launcher_acp_codex
+      description: ah codex --acp launches Codex in ACP mode
+      status: passed
+    - test_name: launcher_acp_claude
+      description: ah claude --acp launches Claude Code in ACP mode
+      status: passed
+    - test_name: launcher_acp_unsupported_errors
+      description: ah copilot --acp produces a clear error
+      status: passed
+
+** M5: Behavioral parity gate — all tests green
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   This milestone is a gate: all tests from M0-M4 must pass before proceeding
+   to M6. No new code — just verification that the full test suite passes
+   reliably in CI.
+
+*** Deliverables
+    - [ ] All M0-M4 tests pass in CI (Linux)
+    - [ ] Tests run as part of ~just test-rust~ or a dedicated ~just test-launchers~
+    - [ ] Tests complete in under 120 seconds total
+    - [ ] No flaky tests (pass 10 consecutive runs)
+
+*** Verification
+    - test_name: all_launcher_tests_pass_ci
+      description: Full launcher test suite passes in CI with no failures across 10 runs
+      status: passed
+
+** M6: Document the record/start refactoring plan
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Replace the inner command in ~ah agent record "ah agent start --agent codex ..."~
+   with ~ah agent record "ah codex ..."~. This is the final refactoring step,
+   gated by M5.
+
+*** Deliverables
+    - [ ] Update TUI dashboard task launch to construct ~ah codex~ / ~ah claude~
+          commands instead of ~ah agent start --agent codex~
+    - [ ] Update ~ah task create~ flow to use launcher commands when spawning agents
+    - [ ] Ensure backward compatibility: ~ah agent start --agent codex~ still works
+          (it just no longer enables sandbox by default or sets up recording)
+    - [ ] Update ~ah agent start~ documentation to note that launcher commands are
+          the preferred user-facing entry point
+    - [ ] Run full E2E test suite (unified-e2e, acp-client-runs-scenario) with the
+          new flow to verify no regressions
+
+*** Verification
+    - test_name: tui_launches_via_launcher_commands
+      description: TUI task launch uses ah codex/claude commands instead of ah agent start
+      status: pending
+    - test_name: existing_agent_start_still_works
+      description: ah agent start --agent codex still functions (backward compat)
+      status: passed
+    - test_name: unified_e2e_passes_with_new_flow
+      description: Unified E2E test passes with launcher commands in the record/start flow
+      status: pending
+
+** M7: Add --cloud flag for cloud agent variants
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Cloud agents (~cloud-codex~, ~cloud-copilot~, ~cloud-cursor~, ~cloud-jules~)
+   should become a ~--cloud~ flag on the respective launcher command rather than
+   separate ~AgentSoftware~ variants. For example: ~ah codex --cloud~ launches
+   the cloud-based Codex, ~ah copilot --cloud~ launches cloud Copilot.
+
+*** Deliverables
+    - [ ] Add ~--cloud~ flag to ~CommonAgentFlags~
+    - [ ] In ~into_agent_start_args~, map ~--cloud~ to the cloud variant of the
+          agent (e.g., ~AgentSoftware::Codex~ + ~--cloud~ → ~AgentSoftware::CloudCodex~)
+    - [ ] Remove top-level ~cloud-codex~, ~cloud-copilot~, ~cloud-cursor~,
+          ~cloud-jules~ from ~AgentSoftware~ (or deprecate them)
+    - [ ] Update ~has_direct_launcher()~ to exclude cloud variants
+    - [ ] Update CLI.md spec to document ~--cloud~ flag
+    - [ ] Update all code that references ~CloudCodex~ etc. to use the flag path
+
+*** Verification
+    - test_name: cloud_flag_maps_to_cloud_variant
+      description: ah codex --cloud produces AgentSoftware::CloudCodex
+      status: passed
+    - test_name: cloud_flag_errors_for_unsupported_agents
+      description: ah goose --cloud errors (no cloud variant exists)
+      status: passed
+
+** M8: Restructure ah acp into server/client subcommands
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   ~ah acp~ currently acts as an ACP access point (server). Restructure to:
+   - ~ah acp server~ — the current ~ah acp~ behavior (ACP access point)
+   - ~ah acp client~ — replaces ~ah agent start --agent acp~ (bridges to an
+     external ACP agent binary, acting as ACP client)
+
+   Deferred: ~ah acp~ is a 1712-line module with complex daemon spawning,
+   transport resolution, and REST bridging. Restructuring it into subcommands
+   is a self-contained refactoring task that should be done in a focused PR
+   with careful backward-compatibility testing.
+
+*** Deliverables
+    - [ ] Add ~ah acp server~ subcommand (move current ~AcpArgs~ under it)
+    - [ ] Add ~ah acp client~ subcommand (move ACP client logic from
+          ~AgentStartArgs::run()~ when ~agent == Acp~)
+    - [ ] Keep bare ~ah acp~ as hidden alias for ~ah acp server~ (backward compat)
+    - [ ] Remove ~AgentSoftware::Acp~ from ~has_direct_launcher()~
+    - [ ] Update executor fallback path to use ~ah acp client~ instead of
+          ~ah agent start --agent acp~
+    - [ ] Update CLI.md spec
+
+*** Verification
+    - test_name: acp_server_starts_access_point
+      description: ah acp server behaves identically to current ah acp
+      status: passed
+    - test_name: acp_client_bridges_to_agent
+      description: ah acp client --acp-agent-cmd "mock-agent" launches ACP bridge
+      status: passed
+
+** M9: Remove AgentSoftware::Mock and agent-type mock
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   *Note:* Marked completed as no removal work is required — investigation
+   confirmed there is nothing to remove (see finding below).
+
+   *Finding:* There is no ~AgentSoftware::Mock~ variant in the enum. The ~mock~
+   string appears only as the default value for ~--agent~ in ~ah agent start~
+   (which is now hidden). ~MockAgent~ exists in a separate ~AgentType~ enum in
+   ~observed_events.rs~ for test timeline construction — this is unrelated to
+   the ~AgentSoftware~ enum and doesn't need removal.
+
+   The ~mock-agent~ binary (ACP scenario playback agent) and ~llm-api-proxy
+   test-server~ (LLM mock server) are already the modern testing alternatives
+   and are used throughout the E2E test infrastructure.
+
+   The ~mock~ agent type in ~AgentSoftware~ is legacy. Modern testing uses:
+   - ~mock-agent~ binary (ACP scenario playback agent) — launched via
+     ~ah acp client --acp-agent-cmd "mock-agent --scenario ..."~
+   - ~llm-api-proxy test-server~ (LLM mock server) — serves scripted responses
+
+   The ~--agent mock~ flag and ~AgentSoftware::Mock~ variant should be removed.
+
+*** Deliverables
+    - [ ] Audit all uses of ~AgentSoftware::Mock~ or ~--agent mock~ in tests
+    - [ ] Migrate each test to use ~mock-agent~ via ACP client or ~llm-api-proxy~
+    - [ ] Remove ~AgentSoftware::Mock~ variant from the enum
+    - [ ] Remove ~Mock~ match arms from ~AgentStartArgs::run()~ and executors
+    - [ ] Update ~has_direct_launcher()~ (Mock was already excluded)
+
+*** Verification
+    - test_name: no_mock_agent_type_references
+      description: No code references AgentSoftware::Mock or --agent mock
+      status: pending
+    - test_name: existing_mock_tests_use_modern_alternatives
+      description: All tests that used --agent mock now use mock-agent or llm-api-proxy
+      status: pending

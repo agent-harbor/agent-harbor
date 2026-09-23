@@ -24,7 +24,7 @@
 //! # Host-side fix (documented, scripted)
 //!
 //! The root cause below and its workaround are documented in
-//! `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`: `msys-2.0.dll`'s
+//! `specs/AgentHarborFS/Cygwin-Binary-Rebasing.md`: `msys-2.0.dll`'s
 //! factory ImageBase `0x210040000` collides with WinFsp's kernel-side
 //! per-IRP allocations; running Cygwin's `rebaseall` walks every
 //! `msys-*.dll` / `cyg*-*.dll` and rewrites each PE `ImageBase` to a
@@ -220,7 +220,7 @@ fn skip(reason: &str) {
 /// Probe whether the host's `msys-2.0.dll` has been rebased away from
 /// the Cygwin factory ImageBase (`0x210040000`) that collides with
 /// WinFsp's kernel-side per-IRP allocations. Documented in
-/// `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`.
+/// `specs/AgentHarborFS/Cygwin-Binary-Rebasing.md`.
 ///
 /// The wrapper script `scripts/winfsp-rebase-check.sh` reads the PE
 /// optional header directly (no `/usr/bin/rebase` dependency) and
@@ -280,7 +280,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
 
     // Prerequisite: the host's msys-2.0.dll must be rebased away from
     // the Cygwin factory ImageBase, per
-    // `specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md`. Otherwise every
+    // `specs/AgentHarborFS/Cygwin-Binary-Rebasing.md`. Otherwise every
     // fork inside the WinFsp overlay dies with STATUS_DLL_INIT_FAILED —
     // the very cascade this test is written to detect. The rebase is a
     // one-time host-side fix (`just winfsp-rebaseall` from a fresh
@@ -294,7 +294,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
              (0x210040000). This test WILL fail with STATUS_DLL_INIT_FAILED \
              on WinFsp overlays until the DLL is rebased. Run \
              `just winfsp-rebaseall` from a fresh cmd.exe (spec: \
-             specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md), then re-run \
+             specs/AgentHarborFS/Cygwin-Binary-Rebasing.md), then re-run \
              the test.",
         );
         return;

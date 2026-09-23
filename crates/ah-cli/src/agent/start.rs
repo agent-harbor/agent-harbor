@@ -1532,7 +1532,7 @@ pub struct AgentStartArgs {
     /// - `<id>`: Use a specific starting point by its ID
     ///
     /// See the Session Starting Points specification for full details:
-    /// `specs/Public/Session-Starting-Points.md`
+    /// `specs/Session-Starting-Points.md`
     #[arg(long = "starting-point", value_name = "MODE|ID")]
     pub starting_point: Option<StartingPointMode>,
 
@@ -1563,7 +1563,7 @@ pub struct AgentStartArgs {
     ///
     /// See the [VM Orchestration spec] for details on each backend.
     ///
-    /// [VM Orchestration spec]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md
+    /// [VM Orchestration spec]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/VM-Orchestration/VM-Orchestration-Overview.md
     #[arg(long, default_value = "auto")]
     pub vm_orchestrator: String,
 
@@ -1759,7 +1759,7 @@ pub struct AgentStartArgs {
     /// Add an Extra (by `name` or `name@version`) to the effective set for this
     /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
     /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
-    /// --without`. See `specs/Public/Extras.md`.
+    /// --without`. See `specs/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
 
@@ -1773,7 +1773,7 @@ pub struct AgentStartArgs {
     /// role) for this launch. Format `ROLE:EXTRA[:key=value]`; repeatable. The
     /// role's effective set is `UNION(task session-affecting set, role set)`; only
     /// `affects_sessions = true` Extras are eligible per-role. See
-    /// `specs/Public/Extras.md` §"Per-Role & Sub-Agent Extras".
+    /// `specs/Extras.md` §"Per-Role & Sub-Agent Extras".
     #[arg(long = "role-with", value_name = "ROLE:EXTRA")]
     pub role_with_extras: Vec<String>,
 
@@ -1821,7 +1821,7 @@ pub struct AgentStartArgs {
     ///
     /// Patterns are shell-style globs over the canonical command string, e.g.
     /// `--allowed-sudo-commands 'apt-get *, npm i -g *'`. See
-    /// `specs/Public/Sandboxing/Sudo-Broker.md`.
+    /// `specs/Sandboxing/Sudo-Broker.md`.
     ///
     /// CLI: `--allowed-sudo-commands` · Config: `sudo.allowed-commands` ·
     /// Env: `AH_SUDO_ALLOWED_COMMANDS`
@@ -1854,7 +1854,7 @@ pub struct AgentStartArgs {
     /// Permit the agent to request runtime access to a network domain via
     /// `ah agent request-domain` (each request blocks until a human approves).
     /// Supplying this ARMS the egress broker. Security-critical: participates in
-    /// the monotonic policy floor. See `specs/Public/Sandboxing/Egress-Broker.md`.
+    /// the monotonic policy floor. See `specs/Sandboxing/Egress-Broker.md`.
     ///
     /// CLI: `--allow-dynamic-domains` · Config: `network.allow-dynamic-domains` ·
     /// Env: `AH_NET_ALLOW_DYNAMIC_DOMAINS`
@@ -2126,6 +2126,235 @@ pub(crate) fn resolve_agent_starting_point(
     None
 }
 
+// ---------------------------------------------------------------------------
+// Execution-target selectors (fail-closed dispatch guard)
+// ---------------------------------------------------------------------------
+
+/// Where an agent session will actually execute.
+///
+/// This is the single source of truth for the dispatch in
+/// [`AgentStartArgs::run`]: the devcontainer and VM branches are taken exactly
+/// when this resolves to [`ExecutionTarget::Devcontainer`] /
+/// [`ExecutionTarget::Vm`], and everything else falls through to the
+/// host-local sandbox (Linux namespaces / macOS Seatbelt) or to a bare host
+/// exec. Validation and dispatch therefore cannot drift apart, which is what
+/// allowed VM-only flags to be accepted and then silently dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionTarget {
+    /// No sandbox at all: the agent is exec'd directly on the host.
+    Host,
+    /// Host-local sandbox. Isolated, but still this host's kernel and network
+    /// namespace tree — not a VM and not a container image.
+    LocalSandbox,
+    /// Container executor driven by the devcontainer session launcher.
+    Devcontainer,
+    /// Virtual-machine executor driven by the VM session launcher.
+    Vm,
+}
+
+impl ExecutionTarget {
+    /// Resolve the execution target from the two flags that select it.
+    ///
+    /// `sandbox_type` is the already-normalized launcher spelling (`local`,
+    /// `devcontainer`, `vm`); `ah review` normalizes its `remote-*` aliases
+    /// through `review_launcher_sandbox_type` before calling in. Unrecognized
+    /// values resolve to [`Self::LocalSandbox`] because that is where the
+    /// dispatch in `run()` sends them (and where `validate_args` rejects them).
+    pub(crate) fn resolve(sandbox_enabled: bool, sandbox_type: &str) -> Self {
+        if !sandbox_enabled {
+            return Self::Host;
+        }
+        match sandbox_type {
+            "vm" => Self::Vm,
+            "devcontainer" => Self::Devcontainer,
+            _ => Self::LocalSandbox,
+        }
+    }
+
+    /// Human-readable description of the resolved target, including the flag
+    /// state that produced it, for the refusal message.
+    fn describe(self, sandbox_type: &str) -> String {
+        match self {
+            Self::Host => "the host itself (no sandbox is enabled)".to_string(),
+            Self::LocalSandbox => {
+                format!("the host-local sandbox (--sandbox-type {sandbox_type})")
+            }
+            Self::Devcontainer => {
+                "a devcontainer executor (--sandbox-type devcontainer)".to_string()
+            }
+            Self::Vm => "a VM executor (--sandbox-type vm)".to_string(),
+        }
+    }
+
+    /// Where the agent's code would actually run on this target.
+    fn execution_locus(self) -> &'static str {
+        match self {
+            Self::Host | Self::LocalSandbox => "on this host",
+            Self::Devcontainer => "inside a container",
+            Self::Vm => "inside a VM",
+        }
+    }
+}
+
+/// True when a starting-point id names an image-backed artifact rather than a
+/// filesystem snapshot, and therefore requires a VM or devcontainer executor.
+///
+/// Only the two image-artifact recorders in `ah-local-db`
+/// (`record_layer3_project_image_artifact` and
+/// `record_layer4_branch_starting_point_artifact`) insert a starting-point row
+/// whose **id** is the deterministic artifact identity minted by
+/// `StartingPointArtifact::compute_identity` (`sp-artifact-sha256-<sha256>`),
+/// and both write `storage_json` of `{"type":"image-artifact", …}`.
+/// Filesystem-snapshot starting points — the only kind the host-local
+/// `ah agent workspace prepare` path can restore, via
+/// `snapshot_ref_from_record`'s `StorageBackend::FsSnapshot` — are stored under
+/// provider-generated ids (`sp-host-…`, `sp-<n>`, …) and never take this shape.
+///
+/// An id in this shape is therefore an unambiguous request for a
+/// VM/devcontainer image, while every other `--starting-point <ID>` stays a
+/// legitimate local filesystem-snapshot restore (the long form of
+/// `--from-snapshot <ID>`) and is left alone.
+pub(crate) fn is_image_artifact_starting_point_id(id: &str) -> bool {
+    const IMAGE_ARTIFACT_ID_PREFIX: &str = "sp-artifact-sha256-";
+    const SHA256_HEX_LEN: usize = 64;
+
+    id.strip_prefix(IMAGE_ARTIFACT_ID_PREFIX).is_some_and(|digest| {
+        digest.len() == SHA256_HEX_LEN && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// The launch flags whose meaning depends on the execution target.
+///
+/// Flags that configure the *host-local* sandbox policy (`--allow-network`,
+/// `--allow-containers`, `--allow-vms`, `--allow-kvm`, `--seccomp`, …) are
+/// deliberately absent: they are consumed by
+/// `crate::sandbox::create_sandbox_from_args_with_cgroup_root` on the local
+/// path, so they are meaningful wherever the agent runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ExecutionTargetSelectors<'a> {
+    /// `--vm-orchestrator`; `"auto"` (or empty) means "not selected".
+    pub vm_orchestrator: &'a str,
+    /// `--vm-guest-os`; `"auto"` (or empty) means "not selected".
+    pub vm_guest_os: &'a str,
+    /// `--vm-name`.
+    pub vm_name: Option<&'a str>,
+    /// `--starting-point`; only the image-artifact id form is target-specific.
+    pub starting_point: Option<&'a StartingPointMode>,
+}
+
+/// Refuse a launch whose execution-target-specific selectors the resolved
+/// execution target cannot honour.
+///
+/// Without this check `--vm-orchestrator`, `--vm-guest-os`, `--vm-name` and an
+/// image-artifact `--starting-point` are parsed, ignored, and the agent runs on
+/// the host anyway — a fail-open that makes an operator believe a reviewer or
+/// agent is isolated in a VM while it executes with host privileges. The
+/// request is refused rather than coerced, because silently upgrading an
+/// invocation to a VM would be just as surprising as silently downgrading it.
+pub(crate) fn ensure_execution_target_honors_selectors(
+    sandbox_enabled: bool,
+    sandbox_type: &str,
+    selectors: ExecutionTargetSelectors<'_>,
+) -> anyhow::Result<()> {
+    let target = ExecutionTarget::resolve(sandbox_enabled, sandbox_type);
+
+    // Selectors only the VM executor reads. Evidence: `--vm-orchestrator` and
+    // `--vm-guest-os` are read by `validate_args` (under `sandbox_type == "vm"`),
+    // `resolve_vm_starting_point_image`, and `create_vm_orchestrator`;
+    // `--vm-name` by `resolve_vm_starting_point_image` and `run_in_vm`. None of
+    // them is read on the devcontainer or host-local paths.
+    let mut vm_only: Vec<String> = Vec::new();
+    // Selectors either image-backed executor can honour.
+    let mut image_only: Vec<String> = Vec::new();
+
+    if !matches!(selectors.vm_orchestrator, "" | "auto") {
+        vm_only.push(format!("--vm-orchestrator {}", selectors.vm_orchestrator));
+    }
+    if !matches!(selectors.vm_guest_os, "" | "auto") {
+        vm_only.push(format!("--vm-guest-os {}", selectors.vm_guest_os));
+    }
+    if let Some(vm_name) = selectors.vm_name {
+        vm_only.push(format!("--vm-name {vm_name}"));
+    }
+    if let Some(StartingPointMode::Specific(id)) = selectors.starting_point {
+        if is_image_artifact_starting_point_id(id.as_str()) {
+            image_only.push(format!("--starting-point {}", id.as_str()));
+        }
+    }
+
+    match target {
+        ExecutionTarget::Vm => {
+            vm_only.clear();
+            image_only.clear();
+        }
+        ExecutionTarget::Devcontainer => image_only.clear(),
+        ExecutionTarget::Host | ExecutionTarget::LocalSandbox => {}
+    }
+
+    if vm_only.is_empty() && image_only.is_empty() {
+        return Ok(());
+    }
+
+    let mut requirements: Vec<String> = Vec::new();
+    if !vm_only.is_empty() {
+        requirements.push(format!(
+            "{} {} a VM execution target",
+            vm_only.join(", "),
+            if vm_only.len() == 1 {
+                "requires"
+            } else {
+                "require"
+            }
+        ));
+    }
+    if !image_only.is_empty() {
+        requirements.push(format!(
+            "{} {} a VM or devcontainer execution target",
+            image_only.join(", "),
+            if image_only.len() == 1 {
+                "requires"
+            } else {
+                "require"
+            }
+        ));
+    }
+
+    // When any VM-only selector is present only `vm` will do; otherwise either
+    // image-backed executor satisfies the request.
+    let needed = if vm_only.is_empty() {
+        "--sandbox-type vm (or --sandbox-type devcontainer)"
+    } else {
+        "--sandbox-type vm"
+    };
+    let remedy = if sandbox_enabled {
+        format!("Pass {needed} to run there")
+    } else {
+        format!(
+            "Enable the sandbox and pass {needed} to run there \
+             (`ah agent start` spells this `--sandbox {needed}`; the direct launchers \
+             such as `ah codex` and `ah review` sandbox by default, so drop `--no-sandbox`)"
+        )
+    };
+
+    let offending_flags: Vec<&str> = vm_only
+        .iter()
+        .chain(image_only.iter())
+        .map(|rendered| rendered.split_whitespace().next().unwrap_or(rendered.as_str()))
+        .collect();
+
+    anyhow::bail!(
+        "refusing to launch: {}, but this session resolves to {}. \
+         Agent Harbor will not silently drop an execution-target request: the agent \
+         would run {} while the requested executor was ignored. \
+         {}, or drop {} to run on the resolved target on purpose.",
+        requirements.join("; "),
+        target.describe(sandbox_type),
+        target.execution_locus(),
+        remedy,
+        offending_flags.join(", ")
+    );
+}
+
 fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
     cwd.map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
@@ -2385,7 +2614,7 @@ impl AgentStartArgs {
         // the prompt file in the child ENV, which the copy above carries onto the
         // wrapper, and `run_prepared_command_and_exit` re-establishes the
         // redirect from it just before spawning.
-        // @spec specs/Public/LLM-Request-Capture.md
+        // @spec specs/LLM-Request-Capture.md
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             wrapper.env(ah_logging::AH_LOG_FILE_ENV, log_path);
         }
@@ -2610,6 +2839,24 @@ impl AgentStartArgs {
 
     fn skips_host_workspace_prep_for_remote_sandbox(&self) -> bool {
         self.sandbox && matches!(self.sandbox_type.as_str(), "vm" | "devcontainer")
+    }
+
+    /// The execution target this invocation dispatches to.
+    ///
+    /// `run()` branches on exactly this value, so a test that pins this pins
+    /// the real dispatch decision without booting anything.
+    pub(crate) fn execution_target(&self) -> ExecutionTarget {
+        ExecutionTarget::resolve(self.sandbox, &self.sandbox_type)
+    }
+
+    /// The execution-target-specific selectors carried by this invocation.
+    fn execution_target_selectors(&self) -> ExecutionTargetSelectors<'_> {
+        ExecutionTargetSelectors {
+            vm_orchestrator: self.vm_orchestrator.as_str(),
+            vm_guest_os: self.vm_guest_os.as_str(),
+            vm_name: self.vm_name.as_deref(),
+            starting_point: self.starting_point.as_ref(),
+        }
     }
 
     fn cwd_for_vm_session_rest(&self, image_workdir: Option<&str>) -> Option<String> {
@@ -4152,7 +4399,7 @@ impl AgentStartArgs {
                     // preload and either (hybrid) hand the AgentHarborFS socket to the
                     // in-tracee H5 file interpose, or fail loud (never leak).
                     // Dynamic agents fall straight through — byte-identical.
-                    // @spec specs/Public/Static-Binary-Command-Interception.md (SBI-M4b sibling)
+                    // @spec specs/Static-Binary-Command-Interception.md (SBI-M4b sibling)
                     #[cfg(unix)]
                     let static_immune =
                         ah_core::agent_binary::AgentBinary::from_agent_type(&agent_software)
@@ -4481,7 +4728,7 @@ impl AgentStartArgs {
         // Devcontainer sandbox: handle separately from local/VM sandbox paths.
         // When --sandbox --sandbox-type devcontainer is specified, the agent runs
         // entirely inside a devcontainer with the REST access point managing execution.
-        if self.sandbox && self.sandbox_type == "devcontainer" {
+        if self.execution_target() == ExecutionTarget::Devcontainer {
             tracing::info!("Devcontainer sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
@@ -4512,7 +4759,7 @@ impl AgentStartArgs {
         // VM sandbox: handle separately from local sandbox paths.
         // When --sandbox --sandbox-type vm is specified, the agent runs inside a
         // virtual machine with the REST access point managing execution.
-        if self.sandbox && self.sandbox_type == "vm" {
+        if self.execution_target() == ExecutionTarget::Vm {
             tracing::info!("VM sandbox mode enabled");
             let agent_home_cleanup =
                 self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
@@ -4996,7 +5243,7 @@ impl AgentStartArgs {
 
                 // ── Network isolation for the whole session tree ──────────
                 //
-                // `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §6
+                // `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §6
                 // requires the session get "no network capability unless
                 // `--allow-network` is set", and §7.1 makes that the default
                 // posture rather than an opt-in. §3/§4 name the Detours-based
@@ -6038,6 +6285,9 @@ impl AgentStartArgs {
                 match self.vm_orchestrator.as_str() {
                     // Local backends.
                     "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox"
+                    // gosti `vm-harness` subprocess binding (opt-in; not in the
+                    // `auto` sweep). Constructed in `create_vm_orchestrator`.
+                    | "gosti"
                     // SC13 cloud adapters + SC14 Kubernetes/Nomad adapters.
                     // These are constructed in `create_vm_orchestrator`; keep
                     // this whitelist in sync with that match's arms.
@@ -6048,7 +6298,7 @@ impl AgentStartArgs {
                         return Err(anyhow::anyhow!(
                             "Unsupported --vm-orchestrator '{}'. \
                              Supported values: auto, tart, lima, qemu, hyperv, virtualbox, \
-                             aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
+                             gosti, aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
                              digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
                             other
                         ));
@@ -6065,7 +6315,29 @@ impl AgentStartArgs {
                     }
                 }
             }
+        } else if !matches!(self.sandbox_type.as_str(), "" | "local") {
+            // `--sandbox-type` without `--sandbox` selects an executor that is
+            // never reached: `run()` dispatches on `execution_target()`, which
+            // is `Host` whenever the sandbox is off. Refuse instead of running
+            // on the host under a VM/devcontainer-shaped invocation.
+            return Err(anyhow::anyhow!(
+                "refusing to launch: --sandbox-type {} selects a non-local execution target, \
+                 but no sandbox is enabled, so the agent would run directly on the host. \
+                 Pass --sandbox alongside --sandbox-type {} (the direct launchers such as \
+                 `ah codex` sandbox by default; drop --no-sandbox instead), or drop \
+                 --sandbox-type to run on the host on purpose.",
+                self.sandbox_type,
+                self.sandbox_type
+            ));
         }
+
+        // Fail closed when an execution-target-specific selector cannot be
+        // honoured by the target this invocation actually dispatches to.
+        ensure_execution_target_honors_selectors(
+            self.sandbox,
+            &self.sandbox_type,
+            self.execution_target_selectors(),
+        )?;
 
         Ok(())
     }
@@ -6380,7 +6652,7 @@ impl AgentStartArgs {
     /// Fails closed (bubbling through `run`'s `anyhow::Result`) — before any
     /// vault open — on an Extra the monotonic policy floor withholds, or a
     /// requested Extra that is missing/unresolvable, so a launch never partially
-    /// injects. See `specs/Public/Extras.md` §"Per-Agent Translation" /
+    /// injects. See `specs/Extras.md` §"Per-Agent Translation" /
     /// §"Credential Integration".
     fn apply_launch_extras(
         &self,
@@ -6837,6 +7109,28 @@ impl AgentStartArgs {
                                     credential_path.to_string_lossy().to_string(),
                                 );
                             }
+                            if account.agent == AgentSoftware::Codex
+                                && (config.api_key.is_none() || config.api_key_is_placeholder)
+                                && ah_agents::codex::auth_value_allows_api_key_projection(
+                                    &projection.credentials,
+                                )
+                            {
+                                if let Some(credential) =
+                                    Self::codex_proxy_credential_info(&projection.credentials)
+                                        .filter(|credential| {
+                                            credential.auth_mode == AgentAuthMode::ApiKey
+                                        })
+                                {
+                                    // Codex strips native auth.json when a custom
+                                    // endpoint is selected, to exclude OAuth's
+                                    // fixed provider routing. Carry this already
+                                    // validated API-key account through the shared
+                                    // configured-credential path so ambient keys
+                                    // cannot replace it. Never promote OAuth or
+                                    // override an explicit deployment/session key.
+                                    config = config.api_key(credential.token);
+                                }
+                            }
                             if account.agent == AgentSoftware::Grok {
                                 if let Some(credential) =
                                     Self::grok_proxy_credential_info(&projection.credentials)
@@ -6991,7 +7285,7 @@ impl AgentStartArgs {
             // skip-guard on the wrapper so it does not rewrite/consume its
             // agent launch; `spawn_and_initialize` strips the guard from the
             // agent's env so the agent's command children ARE rewritten.
-            // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            // @spec specs/SSH-Remote-Sessions.md §4.5
             //
             // NATIVE-TUI request capture (`ah agent start --agent <native>`,
             // NO `--acp-agent-cmd`) has the SAME wrapper hazard: when
@@ -7010,7 +7304,7 @@ impl AgentStartArgs {
             // agent runs LOCALLY under the MITM redirect); `raw-tls-mitm-launch`
             // strips the guard from the agent child env so the agent's OWN tool
             // commands ARE still rewritten and forwarded to the remote.
-            // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+            // @spec specs/SSH-Remote-Sessions.md §4.5
             if shim_found
                 && (self.acp_agent_cmd.is_some()
                     || self.request_capture_should_wrap_agent(agent_software))
@@ -7667,10 +7961,16 @@ impl AgentStartArgs {
     ) -> bool {
         let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
         if let Err(error) = registry.load().await {
+            // The cause itself is withheld, as established by `3d48bd312`:
+            // `ah_credentials::Error` renders its source, and `Error::Toml`
+            // quotes the offending line of `accounts.toml` verbatim — a line
+            // that can itself be a secret. `public_classification` is derived
+            // from the variant, never from file content, so it keeps this WARN
+            // actionable without turning the log into a disclosure channel.
             tracing::warn!(
                 account = %account.name,
                 agent = ?account.agent,
-                error = %error,
+                error_kind = error.public_classification(),
                 "Could not load credential registry while checking agent-home credential ownership"
             );
             return false;
@@ -9616,7 +9916,7 @@ impl AgentStartArgs {
     /// # References
     ///
     /// - VM Orchestration spec:
-    ///   [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md)
+    ///   [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/VM-Orchestration/VM-Orchestration-Overview.md)
     /// - Devcontainer sandbox (analogous pattern): [`run_in_devcontainer`]
     async fn run_in_vm(
         &self,
@@ -10344,6 +10644,16 @@ impl AgentStartArgs {
                 })?;
                 Ok(Box::new(qemu))
             }
+            // gosti — the `vm-harness` subprocess binding. Selected explicitly
+            // (`--vm-orchestrator gosti`); it is NOT part of the `auto` sweep,
+            // so existing hosts are unaffected. Construction is infallible;
+            // per-host usability (a cloud-init-capable backend + the
+            // `vm-harness` binary, via `AH_VM_HARNESS_BIN`/`AH_VM_HARNESS_BACKEND`)
+            // is a deployment precondition surfaced LOUDLY as `NotAvailable` at
+            // create time, never a silent boot. `gosti` reports
+            // `supports_legacy_linux_vm_starting_points == false` (it is absent
+            // from that match's arms), which is intentional — do not regress it.
+            "gosti" => Ok(Box::new(ah_vm::backends::gosti::GostiOrchestrator::new())),
             "hyperv" => {
                 anyhow::bail!(
                     "Hyper-V orchestrator is not yet implemented. \
@@ -10889,7 +11199,7 @@ fn vm_session_daemon_options_for(
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     spawn_env: Vec<(OsString, OsString)>,
-) -> ah_daemon::client::EnsureDaemonOptions {
+) -> ah_server::client::EnsureDaemonOptions {
     let payload_version = crate::daemon::payload_version_for_executable(&executable);
     let mut spawn_env = spawn_env;
     let socket_dir = control_sock_path
@@ -10926,7 +11236,7 @@ fn vm_session_daemon_options_for(
         socket_dir.as_os_str(),
     );
 
-    ah_daemon::client::EnsureDaemonOptions {
+    ah_server::client::EnsureDaemonOptions {
         pid_file_path,
         control_sock_path,
         spawn_args: vec![
@@ -10945,8 +11255,8 @@ fn vm_session_daemon_options_for(
         ],
         spawn_env,
         expected_version: Some(payload_version),
-        version_match: ah_daemon::client::PayloadVersionMatch::Exact,
-        overall_timeout: ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
     }
 }
 
@@ -10967,11 +11277,11 @@ fn vm_session_daemon_control_socket_path(pid_file_path: &Path, fallback: PathBuf
 }
 
 async fn ensure_vm_session_daemon_endpoints_once(
-    opts: ah_daemon::client::EnsureDaemonOptions,
+    opts: ah_server::client::EnsureDaemonOptions,
 ) -> anyhow::Result<VmSessionDaemonEndpoints> {
     let pid_file_path = opts.pid_file_path.clone();
     let timeout = opts.overall_timeout;
-    let stream = ah_daemon::client::ensure_daemon_running(opts)
+    let stream = ah_server::client::ensure_daemon_running(opts)
         .await
         .context("ensuring fleet-capable local daemon is running for VM session launch")?;
     drop(stream);
@@ -12123,6 +12433,96 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// The agent-home credential-ownership check must not log the credential
+    /// registry's *source* when the registry fails to load.
+    ///
+    /// `ah_credentials::Error::Toml` renders the TOML decoder diagnostic, and
+    /// that diagnostic quotes the offending line of `accounts.toml` verbatim —
+    /// a line that can itself be a secret. Commit `3d48bd312` established the
+    /// rule for `resolve_account`; this WARN is the same leak on the ordinary
+    /// `ah agent start` path, where it fires without any opt-in and lands in
+    /// whatever log sink the launch is wired to.
+    ///
+    /// The WARN must stay useful rather than be blanked, so this also pins that
+    /// it still reports the account, the agent and a variant-derived
+    /// classification of the failure.
+    ///
+    /// The leak assertion is made over the **whole** captured log rather than
+    /// line by line: `toml::de::Error` renders multi-line and puts the offending
+    /// source on a continuation line, so a per-line assertion passes while the
+    /// secret is being written.
+    #[tokio::test]
+    async fn agent_home_ownership_check_does_not_log_the_registry_source() {
+        use std::io::Write as _;
+        use tracing::instrument::WithSubscriber as _;
+
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-agent-home-ownership-registry-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "starting agent-home ownership WARN leak regression\n",
+        )
+        .unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(std::sync::Mutex::new(
+                std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
+            ))
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let storage = tempfile::TempDir::new().expect("credentials storage");
+        let credentials_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        };
+        std::fs::write(
+            credentials_config.accounts_file().unwrap(),
+            "secret = start-ownership-secret-canary INVALID",
+        )
+        .unwrap();
+        let account = ah_credentials::Account::new("pinned".to_string(), AgentSoftware::Codex);
+
+        let multiple =
+            AgentStartArgs::has_multiple_active_accounts_for_agent(&credentials_config, &account)
+                .with_subscriber(dispatch.clone())
+                .await;
+        assert!(
+            !multiple,
+            "an unloadable registry cannot prove multiple active accounts; log: {}",
+            log_path.display()
+        );
+
+        drop(dispatch);
+        let captured = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !captured.contains("canary"),
+            "the credential registry source leaked into the ownership-check WARN; log: {}\n{captured}",
+            log_path.display()
+        );
+        assert!(
+            captured.contains(
+                "Could not load credential registry while checking agent-home credential ownership"
+            ),
+            "the WARN must still be emitted; log: {}\n{captured}",
+            log_path.display()
+        );
+        assert!(
+            captured.contains("pinned") && captured.contains("malformed TOML"),
+            "the WARN must still name the account and classify the failure; log: {}\n{captured}",
+            log_path.display()
+        );
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
+            "ownership check warned with a classification and without the registry source"
+        )
+        .unwrap();
+    }
+
     // ==================================================================
     // Home isolation — an isolated caller must be able to redirect every
     // location a launch writes to.
@@ -12380,7 +12780,7 @@ mod tests {
     /// file edits to the local disk.
     ///
     /// @tag ah-cli ssh-remote-sessions m12 gap1
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn prepend_path_var_in_config_merges_with_pending_fs_shim() {
         let fs_shim = "/lib/libagentharborfs_interpose_shim.so";
@@ -12518,7 +12918,7 @@ mod tests {
         assert_eq!(opts.spawn_args, expected_args);
         assert_eq!(
             opts.overall_timeout,
-            ah_daemon::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
+            ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT
         );
         assert!(opts.spawn_env.contains(&(OsString::from("AH_TEST_ENV"), OsString::from("1"))));
         assert!(opts.spawn_env.contains(&(
@@ -14096,6 +14496,25 @@ mod tests {
 
     /// Verifies host home-isolation preserves the real HOME and disables
     /// fallback credential copying.
+    ///
+    /// The fixture is fully controlled: `_AH_TEST_HOME` stands in for the OS
+    /// passwd home that `ah_core::resolve_real_user_home()` would otherwise
+    /// read, and `HOME` points at a *different* tempdir. Two reasons this is
+    /// not `dirs::home_dir()`:
+    ///
+    ///   1. Correctness. Production deliberately resolves host-home launches
+    ///      through `resolve_real_user_home()`, not `dirs::home_dir()`, so that
+    ///      a wrapper which overrides `HOME` (an agent sandbox, CI, Claude
+    ///      Code's own sandbox) cannot redirect the launch away from the real
+    ///      user home the agent CLIs expect. Asserting against
+    ///      `dirs::home_dir()` asserts the behaviour production rejects, and on
+    ///      Windows `dirs::home_dir()` is a registry read that no env var can
+    ///      move. The `assert_ne!` below keeps the fixture honest by proving
+    ///      the resolver ignored the ambient `HOME`.
+    ///   2. Safety. `dirs::home_dir()` is the developer's actual home. A
+    ///      host-home launch writes there — that is the 2026-07-17 pollution
+    ///      incident recorded on `build_agent_config`, where tests overwrote a
+    ///      real `~/.codex/config.toml`. Tests must never name it.
     #[tokio::test]
     async fn home_isolation_host_uses_real_home_without_copying_credentials() {
         use super::super::account_resolution::ResolvedCredentials;
@@ -14105,6 +14524,11 @@ mod tests {
             #[command(flatten)]
             args: AgentStartArgs,
         }
+
+        let real_home = tempfile::tempdir().expect("temp real HOME");
+        let sandbox_home = tempfile::tempdir().expect("temp sandbox HOME");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", real_home.path());
+        let _sandbox_home = EnvVarGuard::set_path("HOME", sandbox_home.path());
 
         let wrapper = Wrapper::parse_from([
             "cmd",
@@ -14128,7 +14552,15 @@ mod tests {
 
         assert_eq!(
             config.home_dir,
-            dirs::home_dir().expect("tests need a real HOME")
+            real_home.path(),
+            "host-home mode must launch against the real user home, not an \
+             isolated per-agent home"
+        );
+        assert_ne!(
+            config.home_dir,
+            sandbox_home.path(),
+            "host-home mode must resolve the real user home rather than the \
+             ambient HOME a sandbox wrapper exported"
         );
         assert!(
             !config.copy_credentials,
@@ -14283,9 +14715,10 @@ mod tests {
         );
         assert_eq!(
             config.api_key.as_deref(),
-            None,
-            "stored-account launches must not retain the placeholder API key"
+            Some("stored-account-secret"),
+            "stored-account launches must carry the selected API key, not a placeholder"
         );
+        assert!(!config.api_key_is_placeholder);
         assert!(
             !config.copy_credentials,
             "stored account credentials are copied explicitly, not via ambient fallback"
@@ -17375,6 +17808,148 @@ trust_level = "trusted"
         assert_eq!(copied_credentials, stored_credentials);
     }
 
+    /// The validated stored API-key projection is a configured launch
+    /// credential, while native OAuth (including mixed legacy files) is not.
+    /// This component test complements the real recorded Codex HTTP test; the
+    /// explicit-key cases test config precedence, not one-off admission.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence() {
+        let log = create_test_log("codex-stored-account-api-key-precedence");
+        let _failure_log = FailureLog(log.clone());
+        let host_home = tempfile::TempDir::new().unwrap();
+        let _host_home = EnvVarGuard::set_path("_AH_TEST_HOME", host_home.path());
+        let _credential_override = EnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV);
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", "ambient-openai-canary");
+        let _codex_key = EnvVarGuard::set("CODEX_API_KEY", "ambient-codex-canary");
+        let _key_file = EnvVarGuard::remove("OPENAI_API_KEY_FILE");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        for (name, payload, expected_key) in [
+            (
+                "api-key",
+                json!({"OPENAI_API_KEY": "stored-api-key-canary"}),
+                Some("stored-api-key-canary"),
+            ),
+            (
+                "native-api-key",
+                json!({"auth_mode": "apikey", "OPENAI_API_KEY": "stored-api-key-canary", "tokens": null}),
+                Some("stored-api-key-canary"),
+            ),
+            (
+                "oauth",
+                json!({"auth_mode": "chatgpt", "tokens": {"access_token": "oauth-canary", "id_token": "id-canary"}}),
+                None,
+            ),
+            (
+                "incomplete-oauth",
+                json!({"auth_mode": "chatgpt", "OPENAI_API_KEY": "stored-api-key-canary"}),
+                None,
+            ),
+            (
+                "malformed-oauth",
+                json!({"OPENAI_API_KEY": "stored-api-key-canary", "oauth": {"access_token": 7}}),
+                None,
+            ),
+            (
+                "malformed-tokens",
+                json!({"OPENAI_API_KEY": "stored-api-key-canary", "tokens": "invalid"}),
+                None,
+            ),
+            (
+                "unknown-auth-mode",
+                json!({"auth_mode": "future-auth-mode", "OPENAI_API_KEY": "stored-api-key-canary"}),
+                None,
+            ),
+            (
+                "mixed-oauth",
+                json!({"auth_mode": "chatgpt", "OPENAI_API_KEY": "test-api-key", "tokens": {"access_token": "oauth-canary", "id_token": "id-canary"}}),
+                None,
+            ),
+            // A bare top-level `access_token` sits outside the `oauth`/`tokens`
+            // containers the shape guard inspects, so the guard admits it and
+            // credential extraction still yields an OAuth subscription token.
+            // The auth-mode filter is the only control that stops that token
+            // from being promoted to API-key authority.
+            (
+                "top-level-oauth-token",
+                json!({"access_token": "oauth-canary"}),
+                None,
+            ),
+        ] {
+            for custom_endpoint in [false, true] {
+                let isolated = tempfile::TempDir::new().unwrap();
+                let _ah_home = EnvVarGuard::set_path("AH_HOME", isolated.path());
+                let mut args = Wrapper::parse_from([
+                    "cmd",
+                    "--agent",
+                    "codex",
+                    "--account",
+                    name,
+                    "--non-interactive",
+                    "--cwd",
+                    isolated.path().to_str().unwrap(),
+                ])
+                .args;
+                if custom_endpoint {
+                    args.llm_api = Some("http://127.0.0.1:52795/v1".into());
+                }
+                let storage = args.load_credentials_config().unwrap();
+                let account = ah_credentials::Account::new(name.into(), AgentSoftware::Codex);
+                let registry = ah_credentials::AccountRegistry::new(storage.clone());
+                registry.add_account(account.clone()).await.unwrap();
+                registry.save().await.unwrap();
+                ah_credentials::storage::write_account_credentials(
+                    &storage, &account, &payload, None, None,
+                )
+                .await
+                .unwrap();
+                let credentials = ResolvedCredentials::Account(Box::new(account));
+                let config =
+                    args.build_agent_config(AgentSoftware::Codex, &credentials).await.unwrap();
+                assert!(
+                    config.api_key.as_deref() == expected_key,
+                    "stored auth mode lost; case={name} custom_endpoint={custom_endpoint}"
+                );
+                assert!(!config.api_key_is_placeholder);
+                assert!(!config.copy_credentials);
+                assert!(
+                    config.model.is_none(),
+                    "credential propagation must not choose a model"
+                );
+                let projected: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(config.home_dir.join(".codex/auth.json")).unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    projected == payload,
+                    "native credential projection must remain intact"
+                );
+
+                // --llm-api-key is already deliberate configured authority at
+                // this boundary; an account must not displace it. Proxy-issued
+                // session keys use the same builder after account projection.
+                args.llm_api_key = Some("explicit-configured-key-canary".into());
+                let config =
+                    args.build_agent_config(AgentSoftware::Codex, &credentials).await.unwrap();
+                assert!(config.api_key.as_deref() == Some("explicit-configured-key-canary"));
+                assert!(!config.api_key_is_placeholder);
+                append_test_log(
+                    &log,
+                    &format!(
+                        "case={name} custom_endpoint={custom_endpoint}: native projection/auth mode and explicit key precedence verified"
+                    ),
+                );
+            }
+        }
+    }
+
     /// Verifies explicit API keys win over the custom-endpoint placeholder.
     #[tokio::test]
     async fn custom_llm_api_key_wins_over_placeholder_credentials() {
@@ -18435,7 +19010,7 @@ trust_level = "trusted"
     ///
     /// @tag workspace
     /// @tag unit
-    /// @spec specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
+    /// @spec specs/FS-Snapshots/FS-Snapshots-Overview.md
     #[test]
     fn test_is_already_isolated_workspace_detects_git_worktrees() {
         use std::path::Path;
@@ -20345,6 +20920,271 @@ trust_level = "trusted"
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Execution-target guard
+    //
+    // `ah agent start` / `ah codex` accept `--vm-orchestrator`,
+    // `--vm-guest-os`, `--vm-name` and an image-artifact `--starting-point`
+    // independently of `--sandbox --sandbox-type vm`. Before the guard those
+    // flags were parsed and then silently dropped, and the agent ran on the
+    // host in a local sandbox while the operator believed it was confined to a
+    // VM. These cells pin the refusal, pin the dispatch decision on the
+    // accepted side (`execution_target()` is what `run()` branches on, so no VM
+    // is booted), and pin that ordinary local selectors are NOT over-refused.
+    // -----------------------------------------------------------------------
+
+    /// Build args with explicit control over the two flags that select the
+    /// execution target (`vm_orch_test_args` ties `sandbox` to `sandbox_type`).
+    fn execution_target_args(
+        sandbox: bool,
+        sandbox_type: &str,
+        vm_orchestrator: &str,
+        vm_guest_os: &str,
+    ) -> AgentStartArgs {
+        let mut args = vm_orch_test_args(sandbox_type, vm_orchestrator, vm_guest_os);
+        args.sandbox = sandbox;
+        args
+    }
+
+    /// A syntactically valid Layer-4 image-artifact starting-point id, in the
+    /// exact shape `StartingPointArtifact::compute_identity` mints.
+    const IMAGE_ARTIFACT_STARTING_POINT_ID: &str =
+        "sp-artifact-sha256-c97aba93962f6aad6afeedd30701086982c7cadd47d93e592d2b96822df337d7";
+
+    #[test]
+    fn image_artifact_starting_point_ids_are_distinguished_from_snapshot_ids() {
+        let log = create_test_log("image-artifact-starting-point-id-shape");
+        let _failure_log = FailureLog(log.clone());
+
+        assert!(is_image_artifact_starting_point_id(
+            IMAGE_ARTIFACT_STARTING_POINT_ID
+        ));
+        // Filesystem-snapshot starting points carry provider-generated ids and
+        // must stay usable on the host-local path.
+        assert!(!is_image_artifact_starting_point_id("sp-host-19af3c-7"));
+        assert!(!is_image_artifact_starting_point_id("sp-7"));
+        assert!(!is_image_artifact_starting_point_id("clean"));
+        // Right prefix, wrong digest length / alphabet: not an artifact id.
+        assert!(!is_image_artifact_starting_point_id(
+            "sp-artifact-sha256-abc"
+        ));
+        assert!(!is_image_artifact_starting_point_id(
+            "sp-artifact-sha256-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        ));
+
+        append_test_log(&log, "artifact ids separated from snapshot ids");
+    }
+
+    #[test]
+    fn vm_selectors_with_local_sandbox_target_are_refused_before_launch() {
+        let log = create_test_log("vm-selectors-refused-on-local-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let mut args = execution_target_args(true, "local", "qemu", "linux");
+        args.vm_name = Some("ah-dev-vm".to_string());
+
+        // Pinning the dispatch decision: `run()` branches on this value, and it
+        // is not the VM branch.
+        assert_eq!(args.execution_target(), ExecutionTarget::LocalSandbox);
+
+        let error = args
+            .validate_args()
+            .expect_err("a VM-only selector on a host-local target must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(message.contains("--vm-guest-os linux"), "{message}");
+        assert!(message.contains("--vm-name ah-dev-vm"), "{message}");
+        assert!(
+            message.contains("require a VM execution target"),
+            "{message}"
+        );
+        assert!(
+            message.contains("the host-local sandbox (--sandbox-type local)"),
+            "{message}"
+        );
+        assert!(message.contains("--sandbox-type vm"), "{message}");
+
+        append_test_log(&log, "local target refused the VM selectors");
+    }
+
+    #[test]
+    fn vm_selectors_without_any_sandbox_are_refused_before_launch() {
+        let log = create_test_log("vm-selectors-refused-on-host-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let args = execution_target_args(false, "local", "qemu", "auto");
+        assert_eq!(args.execution_target(), ExecutionTarget::Host);
+
+        let error = args
+            .validate_args()
+            .expect_err("a VM-only selector with no sandbox must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(
+            message.contains("the host itself (no sandbox is enabled)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Enable the sandbox and pass --sandbox-type vm"),
+            "{message}"
+        );
+
+        append_test_log(&log, "no-sandbox target refused the VM selectors");
+    }
+
+    #[test]
+    fn vm_selectors_with_devcontainer_target_are_refused_before_launch() {
+        let log = create_test_log("vm-selectors-refused-on-devcontainer-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let args = execution_target_args(true, "devcontainer", "qemu", "auto");
+        assert_eq!(args.execution_target(), ExecutionTarget::Devcontainer);
+
+        let error = args
+            .validate_args()
+            .expect_err("a VM-only selector on a devcontainer target must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("--vm-orchestrator qemu"), "{message}");
+        assert!(
+            message.contains("a devcontainer executor (--sandbox-type devcontainer)"),
+            "{message}"
+        );
+        assert!(message.contains("--sandbox-type vm"), "{message}");
+
+        append_test_log(&log, "devcontainer target refused the VM-only selector");
+    }
+
+    #[test]
+    fn vm_selectors_with_vm_target_are_accepted_and_dispatch_to_the_vm() {
+        let log = create_test_log("vm-selectors-accepted-on-vm-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let mut args = execution_target_args(true, "vm", "qemu", "linux");
+        args.vm_name = Some("ah-dev-vm".to_string());
+
+        args.validate_args().expect("a VM selector on a VM target must be accepted");
+        // The accepted side asserts the dispatch decision rather than booting a
+        // VM: `run()` takes its VM branch on exactly this value.
+        assert_eq!(args.execution_target(), ExecutionTarget::Vm);
+
+        append_test_log(
+            &log,
+            "VM target accepted the VM selectors and dispatches to run_in_vm",
+        );
+    }
+
+    #[test]
+    fn image_artifact_starting_point_with_local_target_is_refused_before_launch() {
+        let log = create_test_log("image-artifact-starting-point-refused-on-local-target");
+        let _failure_log = FailureLog(log.clone());
+
+        let mut args = execution_target_args(true, "local", "auto", "auto");
+        args.starting_point = Some(StartingPointMode::Specific(
+            ah_domain_types::starting_point::StartingPointId::new(IMAGE_ARTIFACT_STARTING_POINT_ID),
+        ));
+
+        let error = args
+            .validate_args()
+            .expect_err("an image-artifact starting point on a host-local target must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "--starting-point {IMAGE_ARTIFACT_STARTING_POINT_ID}"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains("requires a VM or devcontainer execution target"),
+            "{message}"
+        );
+        assert!(
+            message.contains("--sandbox-type vm (or --sandbox-type devcontainer)"),
+            "{message}"
+        );
+
+        append_test_log(
+            &log,
+            "image-artifact starting point refused on local target",
+        );
+    }
+
+    #[test]
+    fn image_artifact_starting_point_is_accepted_by_both_image_backed_targets() {
+        let log = create_test_log("image-artifact-starting-point-accepted-on-image-targets");
+        let _failure_log = FailureLog(log.clone());
+
+        for (sandbox_type, expected) in [
+            ("vm", ExecutionTarget::Vm),
+            ("devcontainer", ExecutionTarget::Devcontainer),
+        ] {
+            let mut args = execution_target_args(true, sandbox_type, "auto", "auto");
+            args.starting_point = Some(StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new(
+                    IMAGE_ARTIFACT_STARTING_POINT_ID,
+                ),
+            ));
+            args.validate_args()
+                .unwrap_or_else(|error| panic!("{sandbox_type} must accept it: {error:#}"));
+            assert_eq!(args.execution_target(), expected);
+        }
+
+        append_test_log(
+            &log,
+            "image-artifact starting point accepted by vm and devcontainer",
+        );
+    }
+
+    /// The over-refusal guard: `--starting-point` MODE values drive host-local
+    /// workspace provisioning (`resolve_starting_point_record` in
+    /// `agent/workspace.rs` handles `auto`/`clean`/`dirty`), so they must keep
+    /// working on a host-local target.
+    #[test]
+    fn starting_point_modes_and_snapshot_ids_stay_accepted_on_local_targets() {
+        let log = create_test_log("starting-point-modes-accepted-on-local-target");
+        let _failure_log = FailureLog(log.clone());
+
+        for mode in [
+            StartingPointMode::Auto,
+            StartingPointMode::Clean,
+            StartingPointMode::Dirty,
+            StartingPointMode::Specific(ah_domain_types::starting_point::StartingPointId::new(
+                "sp-host-19af3c-7",
+            )),
+        ] {
+            let mut args = execution_target_args(true, "local", "auto", "auto");
+            args.starting_point = Some(mode.clone());
+            args.validate_args()
+                .unwrap_or_else(|error| panic!("{mode:?} must stay accepted locally: {error:#}"));
+            assert_eq!(args.execution_target(), ExecutionTarget::LocalSandbox);
+        }
+
+        append_test_log(&log, "MODE selectors and snapshot ids not over-refused");
+    }
+
+    #[test]
+    fn non_local_sandbox_type_without_a_sandbox_is_refused_before_launch() {
+        let log = create_test_log("non-local-sandbox-type-without-sandbox-refused");
+        let _failure_log = FailureLog(log.clone());
+
+        let args = execution_target_args(false, "vm", "auto", "auto");
+        assert_eq!(args.execution_target(), ExecutionTarget::Host);
+
+        let error = args
+            .validate_args()
+            .expect_err("--sandbox-type vm without --sandbox must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("--sandbox-type vm selects a non-local execution target"),
+            "{message}"
+        );
+        assert!(
+            message.contains("the agent would run directly on the host"),
+            "{message}"
+        );
+
+        append_test_log(&log, "unsandboxed non-local sandbox type refused");
+    }
+
     #[tokio::test]
     #[serial_test::serial(review_credential_env)]
     async fn projected_credential_storage_resolves_across_private_ah_home() {
@@ -20506,6 +21346,54 @@ trust_level = "trusted"
                     "explicit qemu must not be rejected as unimplemented; got: {message}"
                 );
             }
+        }
+    }
+
+    /// `--vm-orchestrator gosti` selects the gosti `vm-harness` binding in the
+    /// in-process `create_vm_orchestrator` path. Construction is infallible
+    /// (per-host readiness is a runtime `NotAvailable`, not a construction
+    /// failure), so this always resolves to the gosti orchestrator.
+    #[test]
+    fn gosti_vm_orchestrator_selects_the_gosti_binding() {
+        let args = vm_orch_test_args("vm", "gosti", "linux");
+
+        let orch = args
+            .create_vm_orchestrator()
+            .expect("gosti orchestrator construction is infallible");
+        assert_eq!(
+            orch.id(),
+            "gosti",
+            "--vm-orchestrator gosti must resolve to the gosti binding"
+        );
+    }
+
+    /// The default sandbox VM backend is unchanged: an unset selection resolves
+    /// to QEMU on Linux, never gosti. `create_vm_orchestrator` for the default
+    /// `auto`/`qemu` tokens never yields a gosti orchestrator.
+    #[test]
+    fn default_vm_orchestrator_is_not_gosti() {
+        for token in ["qemu", "auto"] {
+            let args = vm_orch_test_args("vm", token, "linux");
+            if let Ok(orch) = args.create_vm_orchestrator() {
+                assert_ne!(
+                    orch.id(),
+                    "gosti",
+                    "default token '{token}' must never resolve to gosti; gosti is opt-in only"
+                );
+            }
+        }
+    }
+
+    /// gosti must NOT claim the legacy Linux VM starting-point path — that stays
+    /// the QEMU/Tart contract. A regression here would wrongly route gosti
+    /// sessions through the legacy provisioning gate.
+    #[test]
+    fn gosti_does_not_support_legacy_linux_vm_starting_points() {
+        for guest in ["linux", "auto", "macos"] {
+            assert!(
+                !super::supports_legacy_linux_vm_starting_points("gosti", guest),
+                "gosti must report no legacy Linux VM starting-point support (guest={guest})"
+            );
         }
     }
 

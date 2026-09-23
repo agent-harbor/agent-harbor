@@ -12,15 +12,15 @@
   "dependencies": {
     "@agent-harbor/platform-contract": "workspace:*",
     "@agent-harbor/rest-client": "workspace:*",
-    "@solidjs/meta": "*",
-    "@solidjs/router": "*",
-    "solid-js": "*"
+    "@solidjs/meta": "^0.29.4",
+    "@solidjs/router": "^0.15.0",
+    "solid-js": "^1.9.9"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "*",
+    "@tailwindcss/vite": "^4.0.7",
     "typescript": "5.9.3",
-    "vite": "*",
-    "vite-plugin-solid": "*"
+    "vite": "^7.1.9",
+    "vite-plugin-solid": "^2.11.9"
   },
   "author": "Schelling Point Labs Inc",
   "license": "AGPL-3.0-only"

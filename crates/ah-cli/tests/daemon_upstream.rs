@@ -19,14 +19,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ah_cli::daemon::ServeArgs;
-use ah_daemon::client::EnsureDaemonOptions;
-use ah_daemon::recorder::DaemonSessionClient;
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
     RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest,
     RecordingFinalizeResponse,
 };
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use ah_server::client::EnsureDaemonOptions;
+use ah_server::recorder::DaemonSessionClient;
 use anyhow::Result;
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};

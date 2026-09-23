@@ -190,8 +190,8 @@ fn verify_docs_and_capability_registry_consistency() {
 
     // Every GUI-class agent has a description doc.
     for doc in [
-        "specs/Public/3rd-Party-Agents/AntiGravity.md",
-        "specs/Public/3rd-Party-Agents/Cursor.md",
+        "specs/3rd-Party-Agents/AntiGravity.md",
+        "specs/3rd-Party-Agents/Cursor.md",
     ] {
         assert!(repo_root.join(doc).exists(), "{doc} must exist");
     }
@@ -200,15 +200,14 @@ fn verify_docs_and_capability_registry_consistency() {
     // exposes — a doc naming a subcommand that does not exist is worse than no
     // doc, because it is actively misleading.
     let cursor_doc =
-        std::fs::read_to_string(repo_root.join("specs/Public/3rd-Party-Agents/Cursor.md")).unwrap();
+        std::fs::read_to_string(repo_root.join("specs/3rd-Party-Agents/Cursor.md")).unwrap();
     assert!(
         cursor_doc.contains("ah cursor-gui"),
         "Cursor.md must document the GUI launcher's real subcommand"
     );
 
     let agy_doc =
-        std::fs::read_to_string(repo_root.join("specs/Public/3rd-Party-Agents/AntiGravity.md"))
-            .unwrap();
+        std::fs::read_to_string(repo_root.join("specs/3rd-Party-Agents/AntiGravity.md")).unwrap();
     assert!(
         agy_doc.contains("ah antigravity"),
         "AntiGravity.md must document the GUI launcher's real subcommand"
@@ -216,7 +215,7 @@ fn verify_docs_and_capability_registry_consistency() {
 
     // The research spec backing the CLI integration must exist.
     assert!(
-        repo_root.join("specs/Research/AntiGravity-Session-File-Format.md").exists(),
+        repo_root.join("docs/research/AntiGravity-Session-File-Format.md").exists(),
         "the agy session-format research doc must be committed"
     );
 }

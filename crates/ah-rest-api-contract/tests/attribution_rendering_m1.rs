@@ -10,7 +10,7 @@
 //! @tag session-sharing
 //! @tag multi-participant
 //! @tag unit
-//! @spec specs/Public/Multi-Participant-Sessions.md
+//! @spec specs/Multi-Participant-Sessions.md
 
 use ah_rest_api_contract::{
     Participant, ParticipantKind, ParticipantOrigin, ParticipantTrust, escape_participant_framing,

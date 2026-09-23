@@ -163,7 +163,7 @@ pub struct ProcessConfig {
     /// allowlisted IP addresses. A non-allowlisted host is therefore genuinely
     /// unreachable from inside the session, while an allowlisted host stays
     /// reachable — the deny-by-default per-host egress enforcement realized by
-    /// EX8 (see `specs/Public/Extras.milestones.org`).
+    /// EX8 (see `milestones/Extras.milestones.org`).
     ///
     /// This is **IP-based**, not SNI/host-based: the caller resolves the
     /// declared MCP hostnames to IP addresses at launch and passes the resolved

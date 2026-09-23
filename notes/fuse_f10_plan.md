@@ -2,7 +2,7 @@
 
 ## Goals
 
-Track deliverables for the FUSE F10 milestone (`specs/Public/AgentHarborFS/FUSE.status.md`), focused on privilege boundaries, input validation, permission matrix coverage, sandbox escapes, and resilience under resource pressure.
+Track deliverables for the FUSE F10 milestone (`milestones/AgentHarborFS/FUSE.status.md`), focused on privilege boundaries, input validation, permission matrix coverage, sandbox escapes, and resilience under resource pressure.
 
 ## Current State Recap
 
@@ -37,7 +37,7 @@ Shared conventions:
 2. Implement privilege-escalation harness (T10.1) with config toggle for `root_bypass_permissions`.
 3. Add input validation + sandbox escape harnesses (T10.2/T10.4), reusing negative-ops primitives where possible.
 4. Extend stress coverage for robustness (T10.5) and update `notes/fuse_stress_plan.md` if new scenarios are added.
-5. Update `specs/Public/AgentHarborFS/FUSE.status.md` with passing log references as each track turns green.
+5. Update `milestones/AgentHarborFS/FUSE.status.md` with passing log references as each track turns green.
 
 ## Verification Snapshot – 2025-11-20
 

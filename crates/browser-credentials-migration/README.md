@@ -11,7 +11,7 @@ into an [Agent Browser Profile][abp-spec] so that headless automation tools
 (`ah ask`, `ah research`) can reuse existing logins without a manual setup
 step.
 
-[abp-spec]: ../../specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
+[abp-spec]: ../../specs/Agent-Browsers/Agent-Browser-Profiles.md
 
 ## Browser families
 

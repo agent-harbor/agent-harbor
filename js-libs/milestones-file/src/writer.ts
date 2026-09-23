@@ -5,9 +5,9 @@
  * Writer for org-mode milestone files.
  *
  * Converts structured data back to .milestones.org format following the
- * specification in specs/Public/Milestones-Files.md.
+ * specification in specs/Milestones-Files.md.
  *
- * @see specs/Public/Milestones-Files.md
+ * @see specs/Milestones-Files.md
  */
 
 import * as fs from 'node:fs/promises';

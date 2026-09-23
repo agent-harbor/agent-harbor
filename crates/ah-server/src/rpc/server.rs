@@ -1,0 +1,1029 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Server side of the TaskManager RPC over the control socket.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ah_core::control_plane_wire::{
+    CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
+    ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
+    OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
+    ReconcileFleetResponse, RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
+    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
+};
+use ah_core::task_manager::{
+    PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    TaskStopResult,
+};
+use ah_core::workspace_prep::{
+    CleanupWorkspaceRequestPayload, HostHandle, PrepareWorkspaceRequestPayload, PreparedWorkspace,
+    cleanup_workspace_local, prepare_workspace_local,
+};
+use ah_domain_types::AgentChoice;
+use ah_ipc::{BoxedIpcStream, IpcStream};
+use ah_rest_client::{RestClient, auth::AuthConfig};
+use anyhow::Result;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex;
+use tokio::sync::broadcast::error::RecvError;
+use tracing::{debug, warn};
+
+/// Owned write half of a control-plane IPC stream.
+type ControlWriter = tokio::io::WriteHalf<BoxedIpcStream>;
+
+/// M13e2 (N6a): callable injected at daemon startup that resolves a
+/// `(session_id, execution_id)` pair to the executor's local session-socket
+/// UDS path, or returns an error string if the executor lives behind a
+/// remote `ah serve` (in which case the daemon would need to open an HTTP
+/// CONNECT tunnel — stubbed today). The resolver is kept generic so tests
+/// can inject an in-memory map without depending on a full
+/// `LocalTaskManager`.
+pub type SessionSocketResolver = Arc<
+    dyn Fn(
+            &str,
+            &str,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// M13e2 (WS16): where a session's executor lives, as resolved for an
+/// `OpenSessionSocketTunnel` request. The daemon bridges the follower to
+/// either a **local** session-socket UDS (same-host executor, the original
+/// N6a path) or a **remote** pre-connected byte stream (the executor lives
+/// behind another `ah serve`, reached over the enrollment QUIC connection —
+/// see [`ah_connectivity::session_tunnel::open_session_socket_tunnel`]).
+pub enum TunnelEndpoint {
+    /// Same-host executor: connect this UDS and bridge.
+    Local(PathBuf),
+    /// Cross-machine executor: an already-connected duplex byte stream to the
+    /// remote session socket (typically a QUIC bidi stream). Bridged verbatim.
+    Remote(BoxedIpcStream),
+}
+
+/// M13e2 (WS16): the richer resolver the daemon consults for an
+/// `OpenSessionSocketTunnel` request. Unlike [`SessionSocketResolver`] (which
+/// can only name a local UDS path), this returns a [`TunnelEndpoint`], so the
+/// remote/cross-machine leg can hand back a live QUIC-backed byte stream.
+///
+/// A `SessionSocketResolver` is adapted into this shape (always yielding
+/// [`TunnelEndpoint::Local`]) by [`serve_control_socket_with_tunnel`], so the
+/// existing same-host callers and tests keep working unchanged.
+pub type SessionTunnelResolver = Arc<
+    dyn Fn(&str, &str) -> Pin<Box<dyn Future<Output = Result<TunnelEndpoint, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Adapt a local-only [`SessionSocketResolver`] into a [`SessionTunnelResolver`]
+/// that always yields [`TunnelEndpoint::Local`]. Keeps the same-host tunnel
+/// callers (`serve_control_socket_with_tunnel`, the daemon runtime resolver)
+/// working verbatim while the bridge itself is now remote-capable.
+fn path_resolver_as_tunnel(resolver: SessionSocketResolver) -> SessionTunnelResolver {
+    Arc::new(move |session_id: &str, execution_id: &str| {
+        let resolver = resolver.clone();
+        let session_id = session_id.to_string();
+        let execution_id = execution_id.to_string();
+        Box::pin(
+            async move { resolver(&session_id, &execution_id).await.map(TunnelEndpoint::Local) },
+        )
+    })
+}
+
+/// Fleet Connect M2: the daemon-side callable that runs a fleet-reconciliation
+/// pass for the `ReconcileFleet` control RPC.
+///
+/// Injected the same way [`SessionTunnelResolver`] is, and for the same reason:
+/// the reconciler lives in `ah-cli` (it needs the enrollment registry, the
+/// login session store and the enrollment pool), and `ah-cli` depends on
+/// `ah-daemon`, not the other way round. Returning `Result<String, String>`
+/// keeps this crate free of the reconciler's own types — the `Ok` payload is
+/// the JSON summary the CLI renders.
+pub type FleetReconciler = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a daemon with no reconciler wired in answers.
+///
+/// Deliberately an error rather than an empty success: a caller must be able to
+/// tell "this daemon reconciled and there was nothing to do" from "this daemon
+/// does not do fleet reconciliation at all".
+pub const FLEET_RECONCILER_UNCONFIGURED: &str = "fleet reconciler not configured in this daemon";
+
+const REMOTE_WORKSPACE_PREPARE_PATH: &str = "/api/v1/workspaces/prepare";
+const REMOTE_WORKSPACE_CLEANUP_PATH: &str = "/api/v1/workspaces/cleanup";
+
+/// Remote `ah serve` workspace-prep proxy used when the daemon runs with
+/// `--remote-server <http(s)://...>`.
+#[derive(Clone)]
+pub struct RemoteWorkspaceProxy {
+    client: RestClient,
+}
+
+impl RemoteWorkspaceProxy {
+    pub fn from_url(remote_url: &str) -> Result<Self, String> {
+        let client = RestClient::from_url(remote_url, rest_auth_from_env())
+            .map_err(|err| format!("construct remote workspace REST client: {err}"))?;
+        Ok(Self { client })
+    }
+
+    async fn prepare_workspace(
+        &self,
+        payload: &PrepareWorkspaceRequestPayload,
+    ) -> Result<PreparedWorkspace, String> {
+        let prepared: PreparedWorkspace = self
+            .client
+            .post_json(REMOTE_WORKSPACE_PREPARE_PATH, payload)
+            .await
+            .map_err(|err| {
+                format!(
+                    "remote prepare_workspace POST {REMOTE_WORKSPACE_PREPARE_PATH} failed: {err}"
+                )
+            })?;
+
+        validate_remote_prepared_workspace(prepared)
+    }
+
+    async fn cleanup_workspace(
+        &self,
+        cleanup_token: &str,
+        exec_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let payload = CleanupWorkspaceRequestPayload {
+            cleanup_token: cleanup_token.to_string(),
+            exec_path: exec_path.to_path_buf(),
+        };
+        self.client
+            .post_json::<(), _>(REMOTE_WORKSPACE_CLEANUP_PATH, &payload)
+            .await
+            .map_err(|err| {
+                format!(
+                    "remote cleanup_workspace POST {REMOTE_WORKSPACE_CLEANUP_PATH} failed: {err}"
+                )
+            })
+    }
+}
+
+fn rest_auth_from_env() -> AuthConfig {
+    if let Ok(token) = std::env::var("AH_REST_TOKEN") {
+        if !token.is_empty() {
+            return AuthConfig::with_api_key(token);
+        }
+    }
+    if let Ok(token) = std::env::var("AH_REST_BEARER") {
+        if !token.is_empty() {
+            return AuthConfig::with_bearer(token);
+        }
+    }
+    AuthConfig::default()
+}
+
+fn validate_remote_prepared_workspace(
+    prepared: PreparedWorkspace,
+) -> Result<PreparedWorkspace, String> {
+    if prepared.path.as_os_str().is_empty() {
+        return Err("remote prepare_workspace returned an empty path".to_string());
+    }
+
+    match &prepared.host_handle {
+        HostHandle::Remote {
+            executor_id,
+            session_socket_path,
+        } => {
+            if executor_id.trim().is_empty() {
+                return Err("remote prepare_workspace returned an empty executor_id".to_string());
+            }
+            if session_socket_path.as_os_str().is_empty() {
+                return Err(
+                    "remote prepare_workspace returned an empty session_socket_path".to_string(),
+                );
+            }
+            Ok(prepared)
+        }
+        HostHandle::Local => {
+            Err("remote prepare_workspace returned HostHandle::Local; expected Remote".to_string())
+        }
+    }
+}
+
+pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+) -> Result<()> {
+    serve_control_socket_inner(task_manager, Box::new(stream), None, None, None).await
+}
+
+pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+) -> Result<()> {
+    serve_control_socket_inner(task_manager, Box::new(stream), None, remote_workspace, None).await
+}
+
+/// M13e2 (N6a): same as [`serve_control_socket`] but with an optional
+/// `SessionSocketResolver` injected. When the resolver is `None`, an
+/// `OpenSessionSocketTunnel` request is rejected with
+/// `"session-socket tunnel resolver not configured"`. When present, the
+/// daemon resolves the session-socket UDS path, sends the OK response,
+/// reassembles the original stream, and bridges bytes between the
+/// (now-raw) control stream and the resolved UDS until either side closes.
+///
+/// **Connection-per-tunnel.** A tunnel hijacks the entire UDS stream that
+/// carried the request — once the OK response is on the wire, the framing
+/// flips to raw bytes and no further `ControlRequest`s are accepted. Clients
+/// that want a tunnel MUST open a fresh control-plane connection for it
+/// (the client side does this in
+/// [`crate::rpc::client::open_session_socket_tunnel_via_daemon`]).
+pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    resolver: Option<SessionSocketResolver>,
+) -> Result<()> {
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver.map(path_resolver_as_tunnel),
+        None,
+        None,
+    )
+    .await
+}
+
+/// M13e2 (WS16): same as [`serve_control_socket_with_tunnel`] but takes the
+/// remote-capable [`SessionTunnelResolver`], so an `OpenSessionSocketTunnel`
+/// request can be bridged to a **cross-machine** executor (over the enrollment
+/// QUIC connection) as well as a same-host UDS.
+pub async fn serve_control_socket_with_tunnel_resolver<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    resolver: Option<SessionTunnelResolver>,
+) -> Result<()> {
+    serve_control_socket_inner(task_manager, Box::new(stream), resolver, None, None).await
+}
+
+/// Same as [`serve_control_socket_with_remote`] but additionally injects an
+/// optional [`SessionSocketResolver`] so the production daemon serves BOTH the
+/// remote workspace-prep proxy AND the M13e2 `OpenSessionSocketTunnel` RPC on
+/// the same control socket (Session-Sharing M12 — `ah session view
+/// --remote-via-daemon`).
+pub async fn serve_control_socket_with_remote_and_tunnel<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    resolver: Option<SessionSocketResolver>,
+) -> Result<()> {
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver.map(path_resolver_as_tunnel),
+        remote_workspace,
+        None,
+    )
+    .await
+}
+
+/// M13e2 (WS16): same as [`serve_control_socket_with_remote_and_tunnel`] but
+/// takes the remote-capable [`SessionTunnelResolver`] so the production daemon
+/// can bridge `OpenSessionSocketTunnel` to a cross-machine executor.
+pub async fn serve_control_socket_with_remote_and_tunnel_resolver<
+    TM: TaskManager + ?Sized + 'static,
+>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    resolver: Option<SessionTunnelResolver>,
+) -> Result<()> {
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver,
+        remote_workspace,
+        None,
+    )
+    .await
+}
+
+/// Fleet Connect M2: the production daemon's full control-socket surface —
+/// remote workspace proxy, session tunnel, **and** the `ReconcileFleet` RPC
+/// `ah login` / `ah logout` poke.
+pub async fn serve_control_socket_with_remote_tunnel_and_fleet<
+    TM: TaskManager + ?Sized + 'static,
+>(
+    task_manager: Arc<TM>,
+    stream: impl IpcStream + 'static,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    resolver: Option<SessionSocketResolver>,
+    fleet_reconciler: Option<FleetReconciler>,
+) -> Result<()> {
+    serve_control_socket_inner(
+        task_manager,
+        Box::new(stream),
+        resolver.map(path_resolver_as_tunnel),
+        remote_workspace,
+        fleet_reconciler,
+    )
+    .await
+}
+
+async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: BoxedIpcStream,
+    resolver: Option<SessionTunnelResolver>,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    fleet_reconciler: Option<FleetReconciler>,
+) -> Result<()> {
+    let (mut reader, writer) = tokio::io::split(stream);
+    let writer = Arc::new(Mutex::new(writer));
+    let next_subscription_id = Arc::new(AtomicU64::new(1));
+
+    loop {
+        let req = match read_request(&mut reader).await {
+            Ok(req) => req,
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::UnexpectedEof) => {
+                debug!("control socket peer closed");
+                return Ok(());
+            }
+            Err(err) => {
+                warn!(?err, "control socket read failed; closing");
+                return Ok(());
+            }
+        };
+
+        // M13e2 (N6a): tunnel requests hijack the stream. After the response
+        // is written, we reunite reader+writer and bridge raw bytes against
+        // the resolved session-socket UDS until either side closes. The
+        // outer `loop` exits because no further `ControlRequest`s are
+        // expected on this connection.
+        if let ControlRequest::OpenSessionSocketTunnel(r) = req {
+            let id = r.request_id;
+            let session_id = String::from_utf8_lossy(&r.session_id).to_string();
+            let execution_id = String::from_utf8_lossy(&r.execution_id).to_string();
+
+            // M13e2 (WS16): resolve the session's executor location, then turn
+            // it into a connected byte stream *before* we ack. Doing the
+            // connect/open first means a local-UDS connect failure OR a remote
+            // QUIC-tunnel open failure both surface as `ok=false` (a clean
+            // error the follower sees) rather than a half-open, silently-dead
+            // tunnel.
+            let endpoint_result: Result<TunnelEndpoint, String> = match &resolver {
+                Some(resolve) => resolve(&session_id, &execution_id).await,
+                None => Err("session-socket tunnel resolver not configured".to_string()),
+            };
+            let target: Result<BoxedIpcStream, String> = match endpoint_result {
+                Ok(TunnelEndpoint::Local(uds_path)) => {
+                    ah_ipc::connect(&uds_path).await.map_err(|err| {
+                        format!(
+                            "connect executor session socket {}: {err}",
+                            uds_path.display()
+                        )
+                    })
+                }
+                Ok(TunnelEndpoint::Remote(stream)) => Ok(stream),
+                Err(err) => Err(err),
+            };
+
+            match target {
+                Ok(target) => {
+                    // Tell the client we're switching to tunnel mode. We
+                    // must finish writing this response *before* releasing
+                    // the writer and reuniting the stream halves.
+                    send(
+                        &writer,
+                        ControlResponse::OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse {
+                            request_id: id,
+                            ok: true,
+                            error: Vec::new(),
+                        }),
+                    )
+                    .await;
+
+                    // Drop the Arc<Mutex<_>> wrapping the writer so we can
+                    // unwrap to the raw write half and reunite with the
+                    // reader. There are no outstanding clones of `writer`
+                    // because `OpenSessionSocketTunnel` is dispatched inline
+                    // (no spawned subscription tasks share the writer at
+                    // this point in the loop).
+                    let writer = match Arc::try_unwrap(writer) {
+                        Ok(mu) => mu.into_inner(),
+                        Err(_arc) => {
+                            warn!(
+                                "session-socket tunnel: writer Arc has outstanding clones; aborting tunnel handoff"
+                            );
+                            return Ok(());
+                        }
+                    };
+                    let control_stream: BoxedIpcStream = reader.unsplit(writer);
+
+                    // Bridge bytes between the follower (control stream) and
+                    // the resolved executor session socket — a local UDS or a
+                    // remote QUIC bidi stream, transparently. Either direction
+                    // closing tears down the tunnel.
+                    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(control_stream);
+                    let (mut exec_r, mut exec_w) = tokio::io::split(target);
+
+                    let c_to_e = async move {
+                        let _ = tokio::io::copy(&mut ctrl_r, &mut exec_w).await;
+                        let _ = exec_w.shutdown().await;
+                    };
+                    let e_to_c = async move {
+                        let _ = tokio::io::copy(&mut exec_r, &mut ctrl_w).await;
+                        let _ = ctrl_w.shutdown().await;
+                    };
+
+                    tokio::join!(c_to_e, e_to_c);
+                    return Ok(());
+                }
+                Err(err) => {
+                    send(
+                        &writer,
+                        ControlResponse::OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse {
+                            request_id: id,
+                            ok: false,
+                            error: err.into_bytes(),
+                        }),
+                    )
+                    .await;
+                    // On failure the connection stays in SSZ mode; loop.
+                    continue;
+                }
+            }
+        }
+
+        dispatch(
+            req,
+            task_manager.clone(),
+            writer.clone(),
+            next_subscription_id.clone(),
+            remote_workspace.clone(),
+            fleet_reconciler.clone(),
+        )
+        .await;
+    }
+}
+
+async fn read_request<R>(reader: &mut R) -> std::io::Result<ControlRequest>
+where
+    R: AsyncReadExt + Unpin,
+{
+    ControlRequest::read_from(reader).await
+}
+
+async fn dispatch<TM: TaskManager + ?Sized + 'static>(
+    req: ControlRequest,
+    tm: Arc<TM>,
+    writer: Arc<Mutex<ControlWriter>>,
+    next_subscription_id: Arc<AtomicU64>,
+    remote_workspace: Option<RemoteWorkspaceProxy>,
+    fleet_reconciler: Option<FleetReconciler>,
+) {
+    match req {
+        ControlRequest::Ping(id) => {
+            send(&writer, ControlResponse::Pong(id)).await;
+        }
+        ControlRequest::LaunchTask(r) => {
+            let id = r.request_id;
+            let params: TaskLaunchParams = match serde_json::from_slice(&r.params_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode TaskLaunchParams: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let result: TaskLaunchResult = tm.launch_task(params).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode TaskLaunchResult: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::LaunchTask(LaunchTaskResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::GetInitialTasks(r) => {
+            let id = r.request_id;
+            let (drafts, executions) = tm.get_initial_tasks().await;
+            let drafts_json = match serde_json::to_vec(&drafts) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode drafts: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let executions_json = match serde_json::to_vec(&executions) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode executions: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::GetInitialTasks(GetInitialTasksResponse {
+                    request_id: id,
+                    drafts_json,
+                    executions_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::SaveDraftTask(r) => {
+            let id = r.request_id;
+            let draft_id = match std::str::from_utf8(&r.draft_id) {
+                Ok(s) => s.to_string(),
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode draft_id: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let description = String::from_utf8_lossy(&r.description).to_string();
+            let repository = String::from_utf8_lossy(&r.repository).to_string();
+            let branch = String::from_utf8_lossy(&r.branch).to_string();
+            let models: Vec<AgentChoice> = match serde_json::from_slice(&r.models_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode models: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let result: SaveDraftResult =
+                tm.save_draft_task(&draft_id, &description, &repository, &branch, &models).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode SaveDraftResult: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::SaveDraftTask(SaveDraftResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::StopTask(r) => {
+            let id = r.request_id;
+            let task_id = String::from_utf8_lossy(&r.task_id).to_string();
+            let result: TaskStopResult = tm.stop_task(&task_id).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode TaskStopResult: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::StopTask(StopTaskResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::SendPrompt(r) => {
+            let id = r.request_id;
+            let task_id = String::from_utf8_lossy(&r.task_id).to_string();
+            let text = String::from_utf8_lossy(&r.text).to_string();
+            let result: Result<(), String> = tm.send_prompt(&task_id, text).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode SendPrompt result: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::SendPrompt(SendPromptResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::ClearTask(r) => {
+            let id = r.request_id;
+            let task_id = String::from_utf8_lossy(&r.task_id).to_string();
+            let result: TaskStopResult = tm.clear_task(&task_id).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode TaskStopResult: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::ClearTask(ClearTaskResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::SetMcpConfigPath(r) => {
+            let id = r.request_id;
+            let mcp = if r.is_some {
+                Some(String::from_utf8_lossy(&r.mcp_config_path).to_string())
+            } else {
+                None
+            };
+            tm.set_mcp_config_path(mcp);
+            send(
+                &writer,
+                ControlResponse::SetMcpConfigPath(SetMcpConfigPathResponse { request_id: id }),
+            )
+            .await;
+        }
+        ControlRequest::SubscribeTaskEvents(r) => {
+            let id = r.request_id;
+            let task_id = String::from_utf8_lossy(&r.task_id).to_string();
+            let subscription_id = next_subscription_id.fetch_add(1, Ordering::SeqCst);
+            let mut rx = tm.task_events_receiver(&task_id);
+            send(
+                &writer,
+                ControlResponse::SubscribeTaskEventsAck(SubscribeAckResponse {
+                    request_id: id,
+                    subscription_id,
+                }),
+            )
+            .await;
+            let writer_for_task = writer.clone();
+            tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(event) => {
+                            let event_json = match serde_json::to_vec(&event) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    warn!(?e, "encode SessionEvent for push failed");
+                                    continue;
+                                }
+                            };
+                            if !try_send(
+                                &writer_for_task,
+                                ControlResponse::TaskEvent(TaskEventPush {
+                                    subscription_id,
+                                    event_json,
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            if !try_send(&writer_for_task, ControlResponse::lagged(subscription_id))
+                                .await
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+        ControlRequest::RegisterExternalSession(r) => {
+            let id = r.request_id;
+            let session_id = String::from_utf8_lossy(&r.session_id).to_string();
+            let mux_kind = String::from_utf8_lossy(&r.mux_kind).to_string();
+            let window_ref = String::from_utf8_lossy(&r.window_ref).to_string();
+            let pane_ref = String::from_utf8_lossy(&r.pane_ref).to_string();
+            let agent_choice: AgentChoice = match serde_json::from_slice(&r.agent_choice_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode AgentChoice: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let result = tm
+                .register_external_session(
+                    session_id,
+                    r.agent_pid,
+                    mux_kind,
+                    window_ref,
+                    pane_ref,
+                    agent_choice,
+                )
+                .await;
+            let error_bytes = match result {
+                Ok(()) => Vec::new(),
+                Err(e) => e.into_bytes(),
+            };
+            send(
+                &writer,
+                ControlResponse::RegisterExternalSession(RegisterExternalSessionResponse {
+                    request_id: id,
+                    error: error_bytes,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::PrepareSession(r) => {
+            let id = r.request_id;
+            let params: TaskLaunchParams = match serde_json::from_slice(&r.params_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode TaskLaunchParams: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let result: Result<PreparedSession, String> = tm.prepare_session(params).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode PreparedSession result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::PrepareSession(PrepareSessionResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::CleanupArenaWorkspace(r) => {
+            let id = r.request_id;
+            let session_id = String::from_utf8_lossy(&r.session_id).to_string();
+            let result: Result<(), String> = tm.cleanup_arena_workspace(&session_id).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode cleanup_arena_workspace result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::CleanupArenaWorkspace(CleanupArenaWorkspaceResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::LaunchCommands(r) => {
+            let id = r.request_id;
+            let params: TaskLaunchParams = match serde_json::from_slice(&r.params_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode TaskLaunchParams: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let commands = tm.launch_commands(&params);
+            let commands_json = match serde_json::to_vec(&commands) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode launch commands: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::LaunchCommands(LaunchCommandsResponse {
+                    request_id: id,
+                    commands_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::PrepareWorkspace(r) => {
+            // M13d (N4a/N4b/N4c): local mode shells out through the
+            // existing `ah agent workspace prepare` flow; remote mode
+            // proxies the same JSON payload to the configured REST
+            // `ah serve` and requires a remote host handle in return.
+            let id = r.request_id;
+            let payload: PrepareWorkspaceRequestPayload =
+                match serde_json::from_slice(&r.payload_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        send(
+                            &writer,
+                            ControlResponse::decode_error(
+                                id,
+                                &format!("decode PrepareWorkspaceRequestPayload: {e}"),
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+            let result: Result<PreparedWorkspace, String> = match remote_workspace.as_ref() {
+                Some(remote) => remote.prepare_workspace(&payload).await,
+                None => prepare_workspace_local(&payload).await,
+            };
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode PreparedWorkspace result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::PrepareWorkspace(PrepareWorkspaceResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::CleanupWorkspace(r) => {
+            let id = r.request_id;
+            let cleanup_token = String::from_utf8_lossy(&r.cleanup_token).to_string();
+            let exec_path =
+                std::path::PathBuf::from(String::from_utf8_lossy(&r.exec_path).to_string());
+            let result: Result<(), String> = match remote_workspace.as_ref() {
+                Some(remote) => remote.cleanup_workspace(&cleanup_token, &exec_path).await,
+                None => cleanup_workspace_local(&cleanup_token, &exec_path).await,
+            };
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode CleanupWorkspace result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::CleanupWorkspace(CleanupWorkspaceResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::OpenSessionSocketTunnel(r) => {
+            // M13e2 (N6a): handled inline by `serve_control_socket_with_tunnel`
+            // before dispatch. Reaching here means the caller used the
+            // tunnel-less wrapper (`serve_control_socket`) — return a clear
+            // unimplemented error so the client sees a typed response.
+            let id = r.request_id;
+            send(
+                &writer,
+                ControlResponse::OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse {
+                    request_id: id,
+                    ok: false,
+                    error: b"session-socket tunnel resolver not configured".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::ReconcileFleet(r) => {
+            // Fleet Connect M2 (Auto-Daemonization.md §_Automatic fleet
+            // enrollment_ step 2). The reconciler itself lives in `ah-cli`;
+            // this arm only carries its answer, and answers honestly when no
+            // reconciler was injected.
+            let id = r.request_id;
+            let result: Result<String, String> = match fleet_reconciler.as_ref() {
+                Some(reconcile) => reconcile().await,
+                None => Err(FLEET_RECONCILER_UNCONFIGURED.to_string()),
+            };
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode ReconcileFleet result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::ReconcileFleet(ReconcileFleetResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+    }
+}
+
+async fn send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse) {
+    let mut guard = writer.lock().await;
+    if let Err(err) = response.write_to(&mut *guard).await {
+        warn!(?err, "control socket write failed");
+    }
+}
+
+async fn try_send(writer: &Arc<Mutex<ControlWriter>>, response: ControlResponse) -> bool {
+    let mut guard = writer.lock().await;
+    response.write_to(&mut *guard).await.is_ok()
+}

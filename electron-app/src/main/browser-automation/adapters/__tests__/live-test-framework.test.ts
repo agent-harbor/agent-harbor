@@ -11,7 +11,7 @@
  *
  * These tests serve as the foundation for service-specific live tests (M-Live-ChatGPT, etc.).
  *
- * @see specs/Public/Cloud-Automation.status.md - Milestone M-Live-0
+ * @see milestones/Cloud-Automation.status.md - Milestone M-Live-0
  * @see docs/Browser-Automation-Development-Guide.md - Development workflow
  */
 

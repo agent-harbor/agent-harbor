@@ -21,7 +21,7 @@
 //! 3. The SDK ensures protocol correctness and handles ACP framing
 //! 4. Unlike the access point, the TUI doesn't need ID rewriting or session sharing
 //!
-//! See specs/Public/ACP-Gaps.status.org M5 for the rationale behind keeping
+//! See specs/ACP-Gaps.status.org M5 for the rationale behind keeping
 //! this architecture while using shared translation utilities from ah-acp-bridge.
 
 use std::io::{IsTerminal, Write};
@@ -44,6 +44,7 @@ use crate::{
     view_model::session_viewer_model::GutterConfig,
     viewer::ViewerConfig,
 };
+use ah_core::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS;
 use ah_core::task_manager::{
     SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager, TaskStopResult,
@@ -530,7 +531,7 @@ pub struct AcpClientConfig {
     ///   process will have HOME set to `session_home` if provided, enabling credential
     ///   isolation per session.
     ///
-    /// This policy is documented in specs/Public/Credentials-Management.md.
+    /// This policy is documented in specs/Credentials-Management.md.
     pub session_home: Option<PathBuf>,
     /// Optional path to task manager socket for direct event forwarding.
     /// When specified, CoreSessionEvents will be forwarded to this socket for
@@ -629,19 +630,14 @@ const ACP_AGENT_ENV_PASSTHROUGH_KEYS: &[&str] = &[
     "XAI_API_KEY",
 ];
 
-/// AH control-plane variables are capabilities of the recorder/daemon, not of
-/// the untrusted ACP agent process. Keep this boundary defensive even when a
-/// caller accidentally includes one in explicit agent environment overrides.
-const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
-    "AH_HOME",
-    "AH_DAEMON_PID_FILE",
-    "AH_DAEMON_CONTROL_SOCK",
-    "AH_DAEMON_DB_PATH",
-    "AH_SOCKET_DIR",
-    "AH_TASK_MANAGER_DIRECT_SOCKET",
-    "AH_TASK_MANAGER_PIPE",
-    "AH_TASK_MANAGER_SOCKET",
-];
+// AH control-plane variables are capabilities of the recorder/daemon, not of
+// the untrusted ACP agent process; `ACP_AGENT_FORBIDDEN_ENV_KEYS` (imported
+// from `ah_core::agent_paths`) keeps this boundary defensive even when a caller
+// accidentally includes one in explicit agent environment overrides. The single
+// definition lives in `ah-core` because the same list is applied a second time
+// at the actual vendor spawn (`ah_agents::agent_init::spawn_and_initialize`),
+// which strips the INHERITED process environment that this override filter
+// cannot reach.
 
 fn process_agent_env_passthrough() -> Vec<(String, String)> {
     ACP_AGENT_ENV_PASSTHROUGH_KEYS
@@ -1873,8 +1869,8 @@ async fn spawn_task_event_forwarder(
         return spawn_direct_socket_forwarder(socket_path, session_id).await.map(Some);
     }
 
-    let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
-    let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
+    let pid_file_path = ah_server::paths::pid_file_path_from_env_or_default();
+    let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
     let spawn_args: Vec<std::ffi::OsString> = vec![
         std::env::var_os("AH_BIN")
             .map(PathBuf::from)
@@ -1882,7 +1878,7 @@ async fn spawn_task_event_forwarder(
             .unwrap_or_else(|| PathBuf::from("ah"))
             .into(),
     ];
-    let client = ah_daemon::recorder::DaemonSessionClient::open(
+    let client = ah_server::recorder::DaemonSessionClient::open(
         session_id.clone(),
         pid_file_path,
         control_sock_path,
@@ -1961,7 +1957,7 @@ async fn spawn_direct_socket_forwarder(
 /// `CoreSessionEvent`s. The caller owns construction of the client (which
 /// in tests lets us inject an in-process daemon).
 fn spawn_task_event_forwarder_with_client(
-    mut client: ah_daemon::recorder::DaemonSessionClient,
+    mut client: ah_server::recorder::DaemonSessionClient,
     session_id: String,
 ) -> tokio::sync::mpsc::UnboundedSender<CoreSessionEvent> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
@@ -2464,8 +2460,8 @@ fn spawn_command_trace_forwarder_for_mode(
         ));
     }
 
-    let pid_file_path = ah_daemon::paths::pid_file_path_from_env_or_default();
-    let control_sock_path = ah_daemon::paths::control_socket_path_from_env_or_default();
+    let pid_file_path = ah_server::paths::pid_file_path_from_env_or_default();
+    let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
     let spawn_args: Vec<std::ffi::OsString> = vec![
         std::env::var_os("AH_BIN")
             .map(PathBuf::from)
@@ -2473,7 +2469,7 @@ fn spawn_command_trace_forwarder_for_mode(
             .unwrap_or_else(|| PathBuf::from("ah"))
             .into(),
     ];
-    let client = ah_daemon::recorder::DaemonSessionClient::open(
+    let client = ah_server::recorder::DaemonSessionClient::open(
         session_id.clone(),
         pid_file_path,
         control_sock_path,
@@ -2526,7 +2522,7 @@ fn spawn_command_trace_forwarder_with_event_sender(
 /// Drive `DaemonSessionClient` from a broadcast stream of `SessionEvent`s.
 /// Caller-injected client lets tests substitute an in-process daemon.
 fn spawn_command_trace_forwarder_with_client(
-    mut client: ah_daemon::recorder::DaemonSessionClient,
+    mut client: ah_server::recorder::DaemonSessionClient,
     mut event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
     session_id: String,
 ) -> tokio::task::JoinHandle<()> {
@@ -3169,10 +3165,10 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use ah_core::task_manager_wire::TaskManagerMessage;
-    use ah_daemon::client::EnsureDaemonOptions;
-    use ah_daemon::pidfile::{DaemonPidFile, write_pid_file_atomic};
-    use ah_daemon::recorder::{DaemonSessionClient, RecordingAggregator};
     use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+    use ah_server::client::EnsureDaemonOptions;
+    use ah_server::pidfile::{DaemonPidFile, write_pid_file_atomic};
+    use ah_server::recorder::{DaemonSessionClient, RecordingAggregator};
     use chrono::Utc;
     use std::time::Duration;
 

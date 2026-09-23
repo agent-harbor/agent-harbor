@@ -152,7 +152,7 @@ mod tests {
     use super::*;
 
     /// @tag ah-remote-session ssh-remote-sessions m1 probe
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn parses_linux_x86_64() {
         let p = parse_uname_sm("Linux x86_64").unwrap();
@@ -162,7 +162,7 @@ mod tests {
     }
 
     /// @tag ah-remote-session ssh-remote-sessions m1 probe
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn parses_darwin_arm64() {
         let p = parse_uname_sm("Darwin arm64").unwrap();
@@ -175,7 +175,7 @@ mod tests {
     }
 
     /// @tag ah-remote-session ssh-remote-sessions m1 probe
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn rejects_unknown_kernel() {
         assert!(parse_uname_sm("Plan9 x86_64").is_none());
@@ -187,7 +187,7 @@ mod tests {
     /// caller's configured daemon).
     ///
     /// @tag ah-remote-session ssh-remote-sessions provision portable
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[test]
     fn resolve_portable_daemon_matches_probed_arch() {
         let tmp = tempfile::tempdir().expect("tempdir");

@@ -17,8 +17,8 @@
  * All decision-making is delegated to `ManagerHeartbeatRunner` (which is
  * dependency-injected so tests can supply mocks).
  *
- * @see specs/Public/Adaptive-Execution-Loops.milestones.org M4
- * @see specs/Public/Manager-Agent-Invocations.md §Heartbeat decision
+ * @see milestones/Adaptive-Execution-Loops.milestones.org M4
+ * @see specs/Manager-Agent-Invocations.md §Heartbeat decision
  */
 
 import * as path from 'node:path';

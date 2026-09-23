@@ -61,6 +61,18 @@ const AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
 /// `kAXErrorInvalidUIElement` — the element went away mid-walk, which happens
 /// routinely when the UI updates underneath us.
 const AX_ERROR_INVALID_ELEMENT: AXError = -25202;
+/// `kAXErrorFailure` — the accessibility server declined to answer for this
+/// one attribute on this one element, with no reason given.
+///
+/// Measured on macOS 26.5: reading `AXTitle` off elements inside *VoiceOver
+/// Utility*'s menu bar returns this, so a full-depth `ah desktop tree --app
+/// "VoiceOver Utility"` aborted with `AXUIElementCopyAttributeValue(AXTitle)
+/// failed with AXError -25200` while a `--max-depth 3` read of the same app
+/// succeeded. An attribute the server refuses to produce is an *absent*
+/// attribute as far as a tree walk is concerned -- exactly the reading the
+/// name chain (`AXTitle` else `AXDescription` else `AXLabel`) already assumes
+/// -- and one such element must not cost the caller the whole tree.
+const AX_ERROR_FAILURE: AXError = -25200;
 
 /// `AXValueType` discriminants we read.
 const K_AX_VALUE_CG_POINT: u32 = 1;
@@ -146,8 +158,11 @@ const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
 
 // Modifier flag masks (`CGEventFlags`).
 const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
-const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
-const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+// Control and Option together are VoiceOver's own modifier, so the two masks
+// are reachable from `speech.rs`, whose `sr-navigate` combinations are asserted
+// against this very parser rather than against a second copy of the table.
+pub(super) const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+pub(super) const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 // ---------------------------------------------------------------------------
@@ -192,6 +207,50 @@ pub fn ensure_trusted() -> Result<()> {
 // Safe AXUIElement wrapper
 // ---------------------------------------------------------------------------
 
+/// What a non-value answer from `AXUIElementCopyAttributeValue` means to a
+/// tree walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttributeOutcome {
+    /// The element does not carry this attribute, as far as the caller is
+    /// concerned. The walk continues.
+    Absent,
+    /// The process is not allowed to use the accessibility API at all. Every
+    /// subsequent read would fail the same way, so this is worth its own
+    /// actionable message rather than a raw error number.
+    ApiDisabled,
+    /// An error nobody has classified. Propagated verbatim, on purpose: a new
+    /// `AXError` should surface as a loud failure once rather than be silently
+    /// folded into "absent" everywhere.
+    Fatal,
+}
+
+/// Classify an `AXError` returned by `AXUIElementCopyAttributeValue`.
+///
+/// Separated from [`AxElement::attribute`] so the classification can be tested
+/// without an accessibility server: every interesting case here is a *failure*
+/// of a specific element in a specific application, which a unit test cannot
+/// conjure and which is exactly what a tree walk has to survive.
+fn classify_attribute_error(err: AXError) -> AttributeOutcome {
+    match err {
+        // A success with a null value is an attribute that exists but holds
+        // nothing, which reads the same as not having it.
+        AX_ERROR_SUCCESS
+        | AX_ERROR_NO_VALUE
+        | AX_ERROR_ATTRIBUTE_UNSUPPORTED
+        | AX_ERROR_NOT_IMPLEMENTED
+        // Treat "busy" and "element vanished" as absent rather than fatal:
+        // a single unresponsive application must not fail a desktop-wide
+        // query, and the caller can still see the rest of the tree.
+        | AX_ERROR_CANNOT_COMPLETE
+        | AX_ERROR_INVALID_ELEMENT
+        // And likewise "the server declined to answer" -- see the comment on
+        // AX_ERROR_FAILURE.
+        | AX_ERROR_FAILURE => AttributeOutcome::Absent,
+        AX_ERROR_API_DISABLED => AttributeOutcome::ApiDisabled,
+        _ => AttributeOutcome::Fatal,
+    }
+}
+
 /// An owned `AXUIElementRef`.
 ///
 /// AX elements are CoreFoundation objects, so ownership follows CF rules: the
@@ -232,24 +291,18 @@ impl AxElement {
         let err = unsafe {
             AXUIElementCopyAttributeValue(self.0, cf_name.as_concrete_TypeRef(), &mut value)
         };
-        match err {
-            AX_ERROR_SUCCESS if !value.is_null() => {
-                Ok(Some(unsafe { CFType::wrap_under_create_rule(value) }))
-            }
-            AX_ERROR_SUCCESS
-            | AX_ERROR_NO_VALUE
-            | AX_ERROR_ATTRIBUTE_UNSUPPORTED
-            | AX_ERROR_NOT_IMPLEMENTED
-            // Treat "busy" and "element vanished" as absent rather than fatal:
-            // a single unresponsive application must not fail a desktop-wide
-            // query, and the caller can still see the rest of the tree.
-            | AX_ERROR_CANNOT_COMPLETE
-            | AX_ERROR_INVALID_ELEMENT => Ok(None),
-            AX_ERROR_API_DISABLED => bail!(
+        if err == AX_ERROR_SUCCESS && !value.is_null() {
+            return Ok(Some(unsafe { CFType::wrap_under_create_rule(value) }));
+        }
+        match classify_attribute_error(err) {
+            AttributeOutcome::Absent => Ok(None),
+            AttributeOutcome::ApiDisabled => bail!(
                 "the macOS Accessibility API is disabled for this process; \
                  grant Accessibility permission and retry"
             ),
-            other => bail!("AXUIElementCopyAttributeValue({name}) failed with AXError {other}"),
+            AttributeOutcome::Fatal => {
+                bail!("AXUIElementCopyAttributeValue({name}) failed with AXError {err}")
+            }
         }
     }
 
@@ -584,7 +637,7 @@ pub fn build_node(
             let subrole = element.string_attribute("AXSubrole").ok().flatten();
             normalize_role_with_subrole(&r, subrole.as_deref())
         })
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_else(|| UNKNOWN_ROLE.to_string());
 
     let name = element
         .string_attribute("AXTitle")?
@@ -668,6 +721,36 @@ pub struct RunningApp {
     /// record's `bundleID=` line, which is why this is captured during parsing
     /// instead of costing a second `lsappinfo info` call per lookup.
     pub bundle_id: Option<String>,
+}
+
+/// What `ah desktop list-apps --json` reports on macOS.
+///
+/// Deliberately *not* [`super::convenience::AppInfo`]: that is the Linux AT-SPI
+/// shape (`role`, `states`, `childCount`), read out of an accessibility tree,
+/// and macOS's Launch Services enumeration has none of those fields. There is
+/// no shared cross-platform `list-apps` schema to reuse the way M1.c's
+/// `ArtifactManifest` is shared across the capture verbs — so rather than
+/// inventing one from the macOS side, this names the shape macOS already
+/// printed, in one place, so the two legs of the M3.c isolated dispatch have a
+/// single definition to agree on.
+///
+/// `deny_unknown_fields`, for the same reason [`WindowInfo`] carries it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacAppSummary {
+    /// Display name, as Launch Services knows it.
+    pub name: String,
+    /// Process id.
+    pub pid: i32,
+}
+
+impl From<&RunningApp> for MacAppSummary {
+    fn from(app: &RunningApp) -> Self {
+        Self {
+            name: app.name.clone(),
+            pid: app.pid,
+        }
+    }
 }
 
 /// List applications that currently have a GUI presence.
@@ -810,17 +893,72 @@ pub fn bundle_id_for_app(app_name: &str) -> Result<String> {
     })
 }
 
+/// The role [`build_node`] emits when an element answers no `AXRole` at all.
+///
+/// Named rather than spelled twice: [`application_tree_is_unreadable`] decides
+/// on exactly this value, so the two cannot drift apart.
+pub(super) const UNKNOWN_ROLE: &str = "unknown";
+
+/// Whether a single-application tree describes an application whose
+/// accessibility interface is not up, rather than an application with an empty
+/// tree. Returns the reason, or `None` when the tree is readable.
+///
+/// # Why a successful-looking tree has to be rejected here
+///
+/// A process appears in `list_running_apps` as soon as it is launched, but its
+/// `AXUIElement` answers nothing until the application has built its UI. In
+/// that window `build_node` reads no `AXRole`, falls back to [`UNKNOWN_ROLE`],
+/// finds no children, and [`desktop_tree`] used to return that as a **success**:
+///
+/// ```json
+/// {"path":"/VoiceOver_Utility","role":"unknown","name":"","states":[],
+///  "actions":[],"children":[]}
+/// ```
+///
+/// Measured on a freshly booted managed guest: for the first ~3 seconds after
+/// `open -a 'VoiceOver Utility'` every read returns exactly that 120-byte
+/// document with exit status 0, and from ~5 seconds on the same read returns
+/// the real 177 KB tree. A caller therefore could not tell "the application is
+/// still launching" from "the application has nothing in it" — it received
+/// well-formed JSON describing nothing and failed later, at whichever lookup
+/// happened to come first, with no indication of why.
+///
+/// The desktop-wide branch of [`desktop_tree`] has always applied this test
+/// (it skips presence-less processes rather than emitting empty nodes). This
+/// makes the single-application branch apply the same one, and report it
+/// instead of swallowing it, so a caller can retry a launch race and still see
+/// a genuine "this application is not reachable".
+pub(super) fn application_tree_is_unreadable(node: &AccessibilityNode) -> Option<&'static str> {
+    if node.role == UNKNOWN_ROLE && node.children.is_empty() {
+        return Some(
+            "it answers no AXRole and vends no children, which is what a process that has been \
+             launched but has not yet built its accessibility interface looks like",
+        );
+    }
+    None
+}
+
 /// Build the desktop-wide tree, or the tree for one application.
 pub fn desktop_tree(app: Option<&str>, max_depth: u32) -> Result<AccessibilityNode> {
     ensure_trusted()?;
 
     if let Some(app_name) = app {
-        let element = application_element(app_name)?;
-        return build_node(
+        let resolved = resolve_running_app(app_name)?;
+        let element = AxElement::application(resolved.pid);
+        let node = build_node(
             &element,
             format!("/{}", app_name.replace(' ', "_")),
             max_depth,
-        );
+        )?;
+        if let Some(reason) = application_tree_is_unreadable(&node) {
+            bail!(
+                "running application `{}` (pid {}) has no readable accessibility tree: {reason}. \
+                 If it was just launched, it is probably still starting up.",
+                resolved.name,
+                resolved.pid,
+            );
+        }
+        return Ok(node);
     }
 
     // No single AX root spans applications, so synthesize one whose children
@@ -854,7 +992,19 @@ pub fn desktop_tree(app: Option<&str>, max_depth: u32) -> Result<AccessibilityNo
 }
 
 /// A window belonging to an application, as needed for window verification.
-#[derive(Debug, Clone, serde::Serialize)]
+///
+/// `Deserialize` and `deny_unknown_fields` are here for the M3.c dispatch
+/// boundary: when `ah desktop windows` is dispatched into the isolated session,
+/// the outer leg re-parses the inner leg's `--json` through *this* type rather
+/// than treating it as opaque JSON, so an inner leg that printed anything else
+/// — prose, an error, another verb's payload, a macOS-only extra field — fails
+/// at the boundary instead of being handed to the caller. Unlike M1.c's
+/// [`ah_domain_types::desktop_artifacts::ArtifactManifest`], which is shared
+/// cross-platform and therefore cannot carry `deny_unknown_fields` from the
+/// macOS side alone, this type is macOS-local, so the boundary can be strict in
+/// both directions.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowInfo {
     /// Owning application name.
     pub app: String,
@@ -1120,7 +1270,7 @@ fn virtual_keycode(key: &str) -> Option<u16> {
 /// Parse a combination such as `ctrl+s`, `cmd+shift+p`, or `Return`.
 ///
 /// Returns the modifier mask and the base keycode.
-fn parse_key_combination(combo: &str) -> Result<(u64, u16)> {
+pub(super) fn parse_key_combination(combo: &str) -> Result<(u64, u16)> {
     let mut flags = 0u64;
     let mut base = None;
 
@@ -1144,19 +1294,64 @@ fn parse_key_combination(combo: &str) -> Result<(u64, u16)> {
     Ok((flags, base))
 }
 
+/// One keyboard event [`press_key`] posts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyEventSpec {
+    /// The virtual keycode of the non-modifier key.
+    keycode: u16,
+    /// `true` for the press, `false` for the release.
+    down: bool,
+    /// The modifier mask to write with `CGEventSetFlags`, or `None` to post
+    /// the event carrying whatever flags it was born with.
+    set_flags: Option<u64>,
+}
+
+/// The keyboard events [`press_key`] posts for `combo`, in order.
+///
+/// `set_flags` is *always* `Some`, zero included, and that is the whole point
+/// of this function existing separately from [`press_key`]: a keyboard event
+/// created from an event source inherits that source's idea of which modifiers
+/// are held, so declining to call `CGEventSetFlags` for an unmodified key does
+/// not mean "no modifiers" -- it means "whatever was held last".
+///
+/// Measured on macOS 26.5 while driving VoiceOver, where the consequence is
+/// unmistakable because VoiceOver's own modifier is Control-Option: after one
+/// `ah desktop key ctrl+alt+right`, a subsequent plain `ah desktop key tab` was
+/// received as *VoiceOver+Tab* and announced "Ignoring next keypress" instead
+/// of moving focus. Every later key inherited the same ghost modifiers, so the
+/// fixture could not be navigated at all.
+///
+/// [`press_key`] itself posts real events into the window server and so cannot
+/// run under `cargo test`; this plan is the part a unit test can hold.
+fn key_event_plan(combo: &str) -> Result<[KeyEventSpec; 2]> {
+    let (flags, keycode) = parse_key_combination(combo)?;
+    Ok([
+        KeyEventSpec {
+            keycode,
+            down: true,
+            set_flags: Some(flags),
+        },
+        KeyEventSpec {
+            keycode,
+            down: false,
+            set_flags: Some(flags),
+        },
+    ])
+}
+
 /// Press (and release) a key combination.
 pub fn press_key(combo: &str) -> Result<()> {
     ensure_trusted()?;
-    let (flags, keycode) = parse_key_combination(combo)?;
     let source = event_source();
 
-    for down in [true, false] {
-        let event = CgEvent(unsafe { CGEventCreateKeyboardEvent(source.0, keycode, down) });
+    for spec in key_event_plan(combo)? {
+        let event =
+            CgEvent(unsafe { CGEventCreateKeyboardEvent(source.0, spec.keycode, spec.down) });
         if event.0.is_null() {
             bail!("failed to create a keyboard event for `{combo}`");
         }
         unsafe {
-            if flags != 0 {
+            if let Some(flags) = spec.set_flags {
                 CGEventSetFlags(event.0, flags);
             }
             CGEventPost(K_CG_HID_EVENT_TAP, event.0);
@@ -1307,6 +1502,159 @@ mod tests {
             parse_key_combination("super+a").unwrap(),
             parse_key_combination("cmd+a").unwrap()
         );
+    }
+
+    /// An unmodified key must *clear* the modifiers, not inherit them.
+    ///
+    /// The event source remembers which modifiers were last held, so a plan
+    /// that leaves the flags alone for a plain key (`set_flags: None`) posts
+    /// that key with whatever the previous combination set. Under VoiceOver,
+    /// whose modifier is Control-Option, that turned a plain Tab issued after
+    /// `ctrl+alt+right` into VoiceOver+Tab — "Ignoring next keypress" — and
+    /// every key after it inherited the same ghost modifiers.
+    #[test]
+    fn plain_keys_are_planned_with_an_explicit_empty_modifier_mask() {
+        // The exact sequence that ghosted: a VoiceOver command, then Tab.
+        let vo_command = key_event_plan("ctrl+alt+right").unwrap();
+        for spec in vo_command {
+            assert_eq!(
+                spec.set_flags,
+                Some(K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)
+            );
+        }
+
+        for combo in ["tab", "escape", "Return", "a"] {
+            let plan = key_event_plan(combo).unwrap();
+            for spec in plan {
+                assert_eq!(
+                    spec.set_flags,
+                    Some(0),
+                    "`{combo}` must be posted with an explicitly empty modifier \
+                     mask; `None` would let it inherit the event source's last \
+                     modifiers (VoiceOver's Control-Option, in the case this \
+                     guards)"
+                );
+            }
+        }
+    }
+
+    /// The plan is a press followed by a release of the same key, and both
+    /// halves carry the same modifiers — a release that dropped them would
+    /// leave the source holding them for the next key.
+    #[test]
+    fn key_plan_is_a_press_then_a_release_of_one_key() {
+        let [down, up] = key_event_plan("cmd+shift+p").unwrap();
+        assert!(down.down);
+        assert!(!up.down);
+        assert_eq!(down.keycode, 35); // 'p'
+        assert_eq!(up.keycode, down.keycode);
+        assert_eq!(up.set_flags, down.set_flags);
+
+        assert!(key_event_plan("ctrl+notakey").is_err());
+    }
+
+    /// A single-application read must not report "the application is still
+    /// launching" as a successful, empty tree.
+    ///
+    /// `desktop_tree` posts no events but does talk to the accessibility
+    /// server, so it cannot run under `cargo test`; the decision it makes is
+    /// therefore `application_tree_is_unreadable`, exactly as `press_key`'s
+    /// decision is `key_event_plan`. The first case below is the *verbatim*
+    /// document measured on a freshly booted guest during the ~3 seconds after
+    /// `open -a 'VoiceOver Utility'`, deserialized rather than hand-built so
+    /// the test is pinned to the real wire shape.
+    ///
+    /// Verified non-vacuous by restoring the predicate to `None` (i.e. removing
+    /// the check): the first assertion fails with
+    /// `the launching-application tree must be rejected`. Loosening it to test
+    /// only `children.is_empty()` instead fails the third case, and loosening
+    /// it to only `role == UNKNOWN_ROLE` fails the fourth.
+    #[test]
+    fn a_launching_application_is_not_a_readable_tree() {
+        let launching: AccessibilityNode = serde_json::from_str(
+            r#"{"path":"/VoiceOver_Utility","role":"unknown","name":"","states":[],
+                "actions":[],"children":[]}"#,
+        )
+        .expect("the measured document deserializes");
+        assert!(
+            application_tree_is_unreadable(&launching).is_some(),
+            "the launching-application tree must be rejected"
+        );
+
+        // The same application three seconds later: a real role, real children.
+        let settled: AccessibilityNode = serde_json::from_str(
+            r#"{"path":"/VoiceOver_Utility","role":"application","name":"VoiceOver Utility",
+                "states":[],"actions":[],"children":[
+                  {"path":"/VoiceOver_Utility/window[0]","role":"window","name":"VoiceOver Utility",
+                   "states":[],"actions":[],"children":[]}]}"#,
+        )
+        .expect("the settled document deserializes");
+        assert!(application_tree_is_unreadable(&settled).is_none());
+
+        // An application that answers a real role but has no windows open yet
+        // is readable — rejecting it would break every `--app` read of an
+        // agent or a menu-bar-only application.
+        let roled_but_childless: AccessibilityNode = serde_json::from_str(
+            r#"{"path":"/Dock","role":"application","name":"Dock","states":[],
+                "actions":[],"children":[]}"#,
+        )
+        .expect("deserializes");
+        assert!(application_tree_is_unreadable(&roled_but_childless).is_none());
+
+        // And an element that answers no role but *does* vend children has an
+        // accessibility presence, whatever its role reads as.
+        let childful_unknown: AccessibilityNode = serde_json::from_str(
+            r#"{"path":"/X","role":"unknown","name":"","states":[],"actions":[],
+                "children":[{"path":"/X/group[0]","role":"group","name":"","states":[],
+                             "actions":[],"children":[]}]}"#,
+        )
+        .expect("deserializes");
+        assert!(application_tree_is_unreadable(&childful_unknown).is_none());
+    }
+
+    /// One uncooperative element must not cost the caller the whole tree.
+    ///
+    /// `kAXErrorFailure` (-25200) is what the accessibility server returns for
+    /// `AXTitle` on elements inside *VoiceOver Utility*'s menu bar: a
+    /// full-depth `ah desktop tree --app "VoiceOver Utility"` aborted on it
+    /// while `--max-depth 3` of the same app succeeded.
+    #[test]
+    fn ax_error_failure_reads_as_an_absent_attribute() {
+        assert_eq!(
+            classify_attribute_error(AX_ERROR_FAILURE),
+            AttributeOutcome::Absent,
+            "kAXErrorFailure must be absorbed like the other \
+             this-element-has-no-such-attribute errors; propagating it aborts \
+             the whole walk over a single element"
+        );
+
+        // The rest of the absent family, so widening it cannot quietly drop
+        // one of the cases that already worked.
+        for err in [
+            AX_ERROR_SUCCESS, // success with a null value
+            AX_ERROR_NO_VALUE,
+            AX_ERROR_ATTRIBUTE_UNSUPPORTED,
+            AX_ERROR_NOT_IMPLEMENTED,
+            AX_ERROR_CANNOT_COMPLETE,
+            AX_ERROR_INVALID_ELEMENT,
+        ] {
+            assert_eq!(classify_attribute_error(err), AttributeOutcome::Absent);
+        }
+    }
+
+    /// Tolerating -25200 must not turn the classifier into a blanket
+    /// swallow-everything: a revoked Accessibility grant and an error nobody
+    /// has classified still have to be loud.
+    #[test]
+    fn permission_and_unclassified_ax_errors_stay_fatal() {
+        assert_eq!(
+            classify_attribute_error(AX_ERROR_API_DISABLED),
+            AttributeOutcome::ApiDisabled
+        );
+        // kAXErrorIllegalArgument and kAXErrorActionUnsupported: real errors
+        // this code has no story for, so they must surface.
+        assert_eq!(classify_attribute_error(-25201), AttributeOutcome::Fatal);
+        assert_eq!(classify_attribute_error(-25206), AttributeOutcome::Fatal);
     }
 
     /// A typo must fail loudly: silently pressing the wrong key would make a

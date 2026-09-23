@@ -34,7 +34,7 @@
 //!
 //! - SSH protocol: <https://www.openssh.com/manual.html>
 //! - WinRM: <https://learn.microsoft.com/en-us/windows/win32/winrm/portal>
-//! - SPIFFE enrollment: see `specs/Public/Executor-Enrollment.md`
+//! - SPIFFE enrollment: see `specs/Executor-Enrollment.md`
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
@@ -952,7 +952,7 @@ pub fn setup_btrfs(transport: &dyn RemoteTransport, os: &RemoteOs) -> Result<()>
 /// connects the executor to the access point and makes it available for task
 /// scheduling.
 ///
-/// The enrollment command is documented in `specs/Public/CLI.md` under
+/// The enrollment command is documented in `specs/CLI.md` under
 /// "ah agent enroll". It establishes a QUIC/mTLS connection to the access
 /// point and keeps the executor registered for incoming tasks.
 ///

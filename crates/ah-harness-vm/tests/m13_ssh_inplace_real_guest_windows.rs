@@ -50,7 +50,7 @@
 //!    `windows_lifecycle.rs`) AND a Windows `AH_REMOTE_SESSION_DAEMON_BIN`.
 //!
 //! @tag ah-harness-vm ssh-remote-sessions m6 m13 windows vm host-gated
-//! @spec specs/Public/SSH-Remote-Sessions.md §1.2, §6
+//! @spec specs/SSH-Remote-Sessions.md §1.2, §6
 
 #![allow(clippy::disallowed_methods)] // eprintln! for test progress visibility
 

@@ -3,8 +3,8 @@
 
 //! Research-backed recommendations (Manager-Decision-Making **M3**).
 //!
-//! Per `specs/Public/Manager-Agent.md` §"Research-backed recommendations" and
-//! `specs/Public/Manager-Agent-Invocations.md` §"Feedback recommendation", the
+//! Per `specs/Manager-Agent.md` §"Research-backed recommendations" and
+//! `specs/Manager-Agent-Invocations.md` §"Feedback recommendation", the
 //! Manager can produce a **recommended answer** for an outstanding
 //! user-feedback question, backed by **heavy web research**, on a configurable
 //! schedule; and when it later decides to *act* on that question it follows its

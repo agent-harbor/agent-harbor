@@ -34,7 +34,7 @@ pub enum MilestoneCommands {
         name: String,
 
         /// Directory to create the file in
-        #[arg(long, default_value = "specs/Public")]
+        #[arg(long, default_value = "milestones")]
         dir: PathBuf,
 
         /// Number of initial milestone stubs
@@ -849,7 +849,7 @@ pub struct Milestone {
     /// (`os.windows`, `gpu.metal`, …). Empty when absent.
     ///
     /// M19. See [`milestone_required_features`] for the parse, and
-    /// `specs/Public/ah-lib/specs/Milestones-Files.md` for why a property set
+    /// `specs/ah-lib/specs/Milestones-Files.md` for why a property set
     /// that deliberately forbids effort/time estimates admits this one.
     pub requires: Vec<String>,
     pub deliverables: Vec<Deliverable>,
@@ -1372,7 +1372,7 @@ fn split_milestone_heading(title: &str) -> Option<(String, String)> {
 /// mistaken for milestones.
 ///
 /// `milestone_parser_conformance` holds the two implementations to this shape
-/// on every `.milestones.org` in `specs/Public/`.
+/// on every `.milestones.org` in `specs/`.
 fn is_milestone_id(value: &str) -> bool {
     // Optional `PREFIX-`, where PREFIX is non-empty and all alphabetic.
     // `-` is not in the body character class, so only a leading prefix can

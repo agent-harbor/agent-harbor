@@ -28,7 +28,7 @@
 # - Fallback to round-robin if ip_hash fails
 # - Alternative: cookie-based sticky sessions (requires nginx-sticky-module)
 #
-# See specs/Public/Multi-Tenant-Access-Point.status.org M10 for design details.
+# See specs/Multi-Tenant-Access-Point.status.org M10 for design details.
 
 {
   config,

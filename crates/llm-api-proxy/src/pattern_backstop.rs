@@ -4,7 +4,7 @@
 //! Outbound Secret Shielding — pattern/entropy backstop (milestone M3).
 //!
 //! This module implements the **best-effort** detection path described in
-//! `specs/Public/Outbound-Secret-Shielding.md`
+//! `specs/Outbound-Secret-Shielding.md`
 //! ("Detection model → Pattern / entropy backstop"): a detect-secrets-style
 //! detector scans outbound request bodies for **undeclared** secrets that the
 //! known-value manifest (M1) does not cover. Detection has two complementary

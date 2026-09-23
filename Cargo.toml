@@ -81,7 +81,10 @@ members = [
   # Credentials management
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
-  "crates/ah-daemon",
+  # Shared schema-migration runner (normalized-SQL checksums, forward-only
+  # planning, per-consumer tracking tables, legacy-database recreation) used by
+  # ah-local-db here and by ah-billing in the platform repository.
+  "crates/ah-db-migrations",
   # Session lifecycle orchestration for delegated agents (Phase F.4)
   "crates/ah-delegated-agent-session",
   # Workspace template materialization for delegated agents (Phase F.3)
@@ -212,6 +215,8 @@ members = [
   # Manager-agent tool surface (Phase S.7 of Scheduled Tasks)
   "crates/ah-scheduled-tasks-tools",
   "crates/ah-semantic-index",
+  "crates/ah-server",
+  "crates/ah-session-supervision",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
   "crates/ah-ssh-bridge",
@@ -299,6 +304,7 @@ members = [
   "tests/e2e-tests/native-tui-mode",
   "tests/e2e-tests/review-harness",
   "tests/e2e-tests/task-executor-integration",
+  "tests/fleet-connect-e2e",
   "tests/fleet-connectivity-harness-local",
   "tests/fleet-connectivity-harness-local",
   "tests/fs-snapshots-test-harness",
@@ -324,7 +330,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.1"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -392,7 +398,7 @@ ah-container-runtime = { path = "./crates/ah-container-runtime" }
 ah-core = { path = "./crates/ah-core" }
 ah-credentials = { path = "./crates/ah-credentials" }
 ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
-ah-daemon = { path = "./crates/ah-daemon" }
+ah-db-migrations = { path = "./crates/ah-db-migrations" }
 ah-delegated-agent-session = { path = "./crates/ah-delegated-agent-session" }
 ah-delegated-agent-workspace = { path = "./crates/ah-delegated-agent-workspace" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
@@ -461,6 +467,7 @@ ah-scheduled-tasks-parser = { path = "./crates/ah-scheduled-tasks-parser" }
 ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
+ah-server = { path = "./crates/ah-server" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-source-snapshot = { path = "./crates/ah-source-snapshot" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
@@ -695,6 +702,10 @@ wait-timeout = "0.2"
 # Cross-platform file locking (for cargo-test-catalog concurrency control)
 fs2 = "0.4"
 
+# Handle-relative, no-follow filesystem access for untrusted Extra payloads.
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+
 # macOS-specific dependencies (used by agentharborfs-* crates)
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
@@ -739,6 +750,21 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # underflow race that wedges the pool maintenance task in a 100%-CPU non-yielding spin
 # (launchbadge/sqlx#3645). Patching sqlx-core covers all sqlx/sqlx-sqlite/sqlx-postgres
 # crates without a version bump. Drop this once #4289 lands upstream.
+#
+# The branch now also carries a second, independent repair on top of that
+# backport: `Pool::close()` drained the idle queue BEFORE each widening permit
+# wait, so a connection returning concurrently could pass its `is_closed` check,
+# await `after_release`/ping, and then insert itself into the idle queue after
+# the final drain. `close()` completed while a retained pool alias still owned a
+# live server backend. The repair tracks owned capacity separately from live
+# size, freezes parent-to-child permit transfer when the pool is marked closed,
+# and awaits the raw close of every idle entry before resetting counters.
+# `crates/ah-admin-api/tests/pool_close_pg.rs` is the real-PostgreSQL regression
+# and FAILS against the previous pin 166dbaa9; the pinned revision is therefore
+# a correctness floor, not a convenience. Any move back down this branch must
+# re-run that test. Branch head at the last repin:
+# 9227e4d9665a4975121b578a5ed4cb981a1e2c04 (see `Cargo.lock` for the exact
+# locked revision and `nix/packages.nix` for its fixed-output hash).
 #
 # MUST stay in lockstep with `platform/Cargo.toml`'s identical patch. The
 # `platform/` submodule is its own Cargo workspace, but the two share code by

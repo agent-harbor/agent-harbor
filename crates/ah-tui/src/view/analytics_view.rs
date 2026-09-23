@@ -7,8 +7,8 @@
 //! a scope tab strip (session / project / global) followed by the metric
 //! sections — prevented halts, agent wait time, CPU/IO ratio, models, tokens,
 //! snapshots + disk footprint, session activity, and the context-size heatmap
-//! bucketed by agent role. Per `specs/Public/Session-Analytics.md`
-//! §"Analytics Screen" and `specs/Public/TUI-PRD.md` (dashboard header entry).
+//! bucketed by agent role. Per `specs/Session-Analytics.md`
+//! §"Analytics Screen" and `specs/TUI-PRD.md` (dashboard header entry).
 
 use ah_analytics::{AnalyticsView, HeatmapSection};
 use ratatui::{prelude::*, widgets::*};

@@ -8,7 +8,7 @@
 //! do when the agent chooses to ask the user a question through its own question
 //! tool. It replaces the earlier substitution/degradation model
 //! ([`super::translation`]) with two governing decisions
-//! (specs/Public/Agent-Question-Automation.md §"Fixture-Grounded Capability
+//! (specs/Agent-Question-Automation.md §"Fixture-Grounded Capability
 //! Registry & Validity (no substitution)"):
 //!
 //! 1. **Invalid, never substitute.** When a scenario's `agentQuestion` cannot be
@@ -632,7 +632,7 @@ pub const REGISTRY: &[AgentCapability] = &[
     },
     // --- GitHub Copilot CLI: no captured agent-initiated STRUCTURED question tool.
     // The CLI's user-consent surface is a tool-approval / permission gate
-    // (`--allow-all-tools` auto-approves it; see specs/Public/3rd-Party-Agents/
+    // (`--allow-all-tools` auto-approves it; see specs/3rd-Party-Agents/
     // GitHub-Copilot-CLI.md), which is NEVER a question stand-in. A structured
     // agentQuestion is INVALID (ApprovalGateOnly) until a real fixture proves a
     // genuine question tool, at which point the drift-check forces a deliberate

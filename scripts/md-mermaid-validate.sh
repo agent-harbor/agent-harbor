@@ -74,7 +74,7 @@ validate_file() {
 }
 
 if [[ $# -eq 0 ]]; then
-  set -- specs/Public/*.md specs/Public/**/*.md 2>/dev/null || true
+  set -- specs/*.md specs/**/*.md 2>/dev/null || true
 fi
 
 shopt -s nullglob

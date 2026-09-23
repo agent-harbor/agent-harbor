@@ -1,0 +1,92 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+--
+-- Reverts the genesis migration: drops every object it created. Indexes,
+-- constraints, triggers and owned sequences are dropped implicitly with their
+-- tables; trigger functions are dropped afterwards.
+
+DROP TABLE IF EXISTS workspaces CASCADE;
+DROP TABLE IF EXISTS vault_team_members CASCADE;
+DROP TABLE IF EXISTS vault_objects CASCADE;
+DROP TABLE IF EXISTS vault_devices CASCADE;
+DROP TABLE IF EXISTS users CASCADE;
+DROP TABLE IF EXISTS unknown_resource_quarantine CASCADE;
+DROP TABLE IF EXISTS tenant_data_keys CASCADE;
+DROP TABLE IF EXISTS teams CASCADE;
+DROP TABLE IF EXISTS team_members CASCADE;
+DROP TABLE IF EXISTS tasks CASCADE;
+DROP TABLE IF EXISTS task_launch_params CASCADE;
+DROP TABLE IF EXISTS support_tickets CASCADE;
+DROP TABLE IF EXISTS starting_points CASCADE;
+DROP TABLE IF EXISTS start_token_uses CASCADE;
+DROP TABLE IF EXISTS share_grants CASCADE;
+DROP TABLE IF EXISTS shards CASCADE;
+DROP TABLE IF EXISTS sessions CASCADE;
+DROP TABLE IF EXISTS session_suggestions CASCADE;
+DROP TABLE IF EXISTS session_recovery_attempts CASCADE;
+DROP TABLE IF EXISTS session_obligations CASCADE;
+DROP TABLE IF EXISTS session_execution_epochs CASCADE;
+DROP TABLE IF EXISTS session_events CASCADE;
+DROP TABLE IF EXISTS session_event_cursors CASCADE;
+DROP TABLE IF EXISTS session_delivery_operations CASCADE;
+DROP TABLE IF EXISTS session_continuation_operations CASCADE;
+DROP TABLE IF EXISTS server_nodes CASCADE;
+DROP TABLE IF EXISTS scheduled_tasks_wakeup_signals CASCADE;
+DROP TABLE IF EXISTS scheduled_tasks CASCADE;
+DROP TABLE IF EXISTS scheduled_task_runs CASCADE;
+DROP TABLE IF EXISTS scheduled_task_run_extras CASCADE;
+DROP TABLE IF EXISTS salvage_window_extensions CASCADE;
+DROP TABLE IF EXISTS runtimes CASCADE;
+DROP TABLE IF EXISTS resource_intents CASCADE;
+DROP TABLE IF EXISTS resource_branches CASCADE;
+DROP TABLE IF EXISTS repos CASCADE;
+DROP TABLE IF EXISTS recordings_index CASCADE;
+DROP TABLE IF EXISTS policy_decision_log CASCADE;
+DROP TABLE IF EXISTS pkce_authorizations CASCADE;
+DROP TABLE IF EXISTS orgs CASCADE;
+DROP TABLE IF EXISTS org_executor_policies CASCADE;
+DROP TABLE IF EXISTS org_cell_routes CASCADE;
+DROP TABLE IF EXISTS org_cell_route_history CASCADE;
+DROP TABLE IF EXISTS org_cell_route_cache CASCADE;
+DROP TABLE IF EXISTS operations CASCADE;
+DROP TABLE IF EXISTS login_requests CASCADE;
+DROP TABLE IF EXISTS kv CASCADE;
+DROP TABLE IF EXISTS issued_svids CASCADE;
+DROP TABLE IF EXISTS instance_leases CASCADE;
+DROP TABLE IF EXISTS image_gc_reconciliation_runs CASCADE;
+DROP TABLE IF EXISTS hosted_executor_assignments CASCADE;
+DROP TABLE IF EXISTS hook_consents CASCADE;
+DROP TABLE IF EXISTS fs_snapshots CASCADE;
+DROP TABLE IF EXISTS feedback_requests CASCADE;
+DROP TABLE IF EXISTS executor_team_authorizations CASCADE;
+DROP TABLE IF EXISTS executor_session_assignments CASCADE;
+DROP TABLE IF EXISTS executor_gateways CASCADE;
+DROP TABLE IF EXISTS executor_command_journal CASCADE;
+DROP TABLE IF EXISTS executor_accepted_epochs CASCADE;
+DROP TABLE IF EXISTS events CASCADE;
+DROP TABLE IF EXISTS event_append_log CASCADE;
+DROP TABLE IF EXISTS event_append_acks CASCADE;
+DROP TABLE IF EXISTS enrollment_jtis CASCADE;
+DROP TABLE IF EXISTS drafts CASCADE;
+DROP TABLE IF EXISTS device_authorizations CASCADE;
+DROP TABLE IF EXISTS config_fragments CASCADE;
+DROP TABLE IF EXISTS config_files CASCADE;
+DROP TABLE IF EXISTS commands CASCADE;
+DROP TABLE IF EXISTS cloud_image_intents CASCADE;
+DROP TABLE IF EXISTS chat_user_bindings CASCADE;
+DROP TABLE IF EXISTS chat_room_bindings CASCADE;
+DROP TABLE IF EXISTS chat_rbac_mappings CASCADE;
+DROP TABLE IF EXISTS channels CASCADE;
+DROP TABLE IF EXISTS channel_secrets CASCADE;
+DROP TABLE IF EXISTS channel_messages CASCADE;
+DROP TABLE IF EXISTS bootstrap_pickups CASCADE;
+DROP TABLE IF EXISTS audit_events CASCADE;
+DROP TABLE IF EXISTS api_keys CASCADE;
+DROP TABLE IF EXISTS analytics_samples CASCADE;
+DROP TABLE IF EXISTS analytics_counters CASCADE;
+DROP TABLE IF EXISTS agents CASCADE;
+
+DROP FUNCTION IF EXISTS ah_hosted_parity_dual_key_fn();
+DROP FUNCTION IF EXISTS policy_decision_log_append_only();
+DROP FUNCTION IF EXISTS reject_session_effect_version_change();
+DROP FUNCTION IF EXISTS reject_session_obligation_capsule_mutation();

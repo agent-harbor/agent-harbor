@@ -3,7 +3,7 @@
 
 //! Session Activity Model — idle / non-idle / turn interval reconstruction.
 //!
-//! Implements the model defined in `specs/Public/Session-Analytics.md`
+//! Implements the model defined in `specs/Session-Analytics.md`
 //! §"Session Activity Model (idle, non-idle, turn)" from the canonical
 //! Session-Lifecycle M3 events (`SessionStarted` / `SessionAwaitingInput` /
 //! `SessionResumed{deliverer}` / `SessionEnded`) carried on the recorded

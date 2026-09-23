@@ -13,7 +13,7 @@
  * This module exposes the resolution as a pure function so TypeScript tests can
  * validate the selection logic independently of the driver infrastructure.
  *
- * @see specs/Public/Adaptive-Execution-Loops.milestones.org (Axis B, M3)
+ * @see milestones/Adaptive-Execution-Loops.milestones.org (Axis B, M3)
  */
 
 /** Raw --milestone-strategy values accepted by the CLI. */

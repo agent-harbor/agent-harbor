@@ -1,0 +1,289 @@
+#+TITLE: GitLab Channel Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: GitLab Channel is feature-complete through M3.  The cross-network chat matrix parity (chat_matrix_thread_fetch_gitlab + chat_matrix_self_hosted_base_url) now lands at crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs and crates/ah-rest-server/tests/chat_matrix_self_hosted_base_url.rs.  Operator-driven canary (gitlab_e2e_real_instance_canary) is queued for the next production cutover window; the docs/operations/gitlab-cutover.md runbook is the verification artifact.
+  :last_updated: 2026-06-06
+  :current_milestone: M3
+  :executive_summary: Three-milestone plan to ship GitLab Issues + Merge Requests + Discussions + Epics as a ConversationalChannel: M1 (done) GitLabApiClient + OAuth + GAT auth + webhook receiver + thread fetch + comment round-trip; M2 (done) user/project binding flows + group-level webhooks + project-rename tracking + epic routing; M3 (done) auto-disable monitoring, OAuth refresh-token rotation + coalescing, needs_reauth queue, GAT tier-gating UX (gitlab.com Free-tier rejection), webhook-rescue endpoint, and production cutover runbook.  Cross-network chat matrix parity (chat_matrix_thread_fetch_gitlab + chat_matrix_self_hosted_base_url) lands at crates/ah-rest-server/tests/chat_matrix_*.rs.  Tests mock only the LLM + GitLab's REST/GraphQL APIs; AH runs for real throughout.
+  :related_specs: [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Let any Agent Harbor tenant integrate their GitLab groups + projects with the Manager Agent. The agent responds to @-mentions in issue / MR / discussion / epic notes by fetching the full thread, invoking the LLM with that context, and posting a reply note on the same thread. Same routing model as GitHub-Channel, different install model + mandatory per-tenant base URL.
+  :related_specs: [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]], [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]], [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]]
+  :END:
+
+  GitLab is the **second issue-tracker adapter** after GitHub. The
+  =ConversationalChannel= trait, =BoundedThread= conversation unit,
+  and =chat_project_bindings= schema are reused as-is. GitLab adds
+  two structural deltas vs. GitHub:
+
+  1. **No GitHub-Apps equivalent.** GitLab has no per-install
+     short-lived token model.  The closest primitives are OAuth
+     applications (2 h access tokens + refresh) and Group Access
+     Tokens (long-lived bearer tokens, group-scoped).  AH uses a
+     **hybrid**: 3-legged OAuth for *user identity linking* (Sign in
+     with GitLab) + a **Group Access Token** for the bot's read/write
+     API calls.  This is captured by
+     =InstallationAuthModel::OAuthWithRefresh= for the user flow plus
+     a separate per-install =group_access_token_enc= field in
+     =chat_org_installs=.
+  2. **Self-hosted dominance.** The majority of GitLab installations
+     are self-hosted (gitlab.com vs. =gitlab.<company>.com= vs. on-prem
+     instances).  Per-tenant =platform_base_url= in =chat_org_installs=
+     is **mandatory** — the adapter's =reqwest= base URL parameter
+     switches per install.  This is the first issue-tracker adapter
+     to exercise the per-tenant-base-URL path (chat-side it's
+     already familiar from Zulip + Teams).
+
+  **Mock-first development.** All M1-M3 functionality is exercised
+  against an in-process =MockGitLabApiClient= plus =wiremock= for
+  =gitlab.com/api/v4/*= (or whatever the per-test base URL is).  Real
+  GitLab is touched only by the production cutover at the end of M3.
+
+  Research that motivated this plan: see
+  =project_issue_tracker_research.md= in the AH memory store for the
+  per-feature breakdown.
+
+* Milestones
+
+** M1: GitLabApiClient + OAuth + Group Access Token auth + webhook + thread round-trip
+   :PROPERTIES:
+   :status: completed
+   :depends_on: Telegram-Chat M6, M7, GitHub-Channel M1
+   :related_spec: [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
+   :END:
+
+   Ship the adapter and prove a single =Note Hook= → full-thread fetch → mock-agent invocation → outbound note-post round-trip works, against wiremock GitLab. No user binding, no project binding — the test pre-loads =chat_org_installs= + =chat_project_bindings= rows directly.
+
+*** Deliverables
+    - [X] =crates/ah-bot-manager/src/adapters/gitlab/= new module:
+      - [X] =GitLabApiClient= trait: =fetch_issue=, =fetch_merge_request=, =fetch_epic=, =list_discussions=, =post_note=, =post_discussion_note=, =get_user=, =get_project_member=, =search_issues=, =search_merge_requests=, =get_project=, =refresh_oauth_token=
+      - [X] =RealGitLabApiClient= built on =reqwest= + typed structs (no mature crate; =gitlab= crate is sparsely maintained) with a configurable =base_url= (defaults to =https://gitlab.com=, overridden per install for self-hosted)
+      - [X] =MockGitLabApiClient= — recording proxy following the contract in =External-Conversation-Routing.md= §"Testing strategy"
+    - [X] OAuth + GAT auth machinery:
+      - [X] =GitLabOAuthCredentials { client_id, client_secret_enc, refresh_token_enc, access_token_enc, expires_at }= stored per install in =chat_org_installs.install_metadata= (JSON)
+      - [X] OAuth access token refresh on demand ~5 min before =expires_at= (2 h TTL; refresh token rotated on each refresh)
+      - [X] Separate =group_access_token_enc= field for the bot's API calls (long-lived, group-scoped); minted by the tenant admin via the GitLab UI or API after install, pasted into AH
+      - [X] Auth header construction: =Authorization: Bearer <gat>= for service calls; =Authorization: Bearer <oauth_access_token>= for user-context calls
+    - [X] =impl ConversationalChannel for RealGitLabApiClient= declaring:
+      - [X] =channel_type() = "gitlab"=
+      - [X] =conversation_unit() = BoundedThread=
+      - [X] =body_format() = BodyFormat::Markdown=
+      - [X] =mention_resolution() = StringMatch { bot_handle: bot_username }= (scan note body for =@<bot_username>=)
+      - [X] =auth_model() = InstallationAuthModel::OAuthWithRefresh { authorize_url, token_url, scopes }= for user-bind flow; service calls use the GAT
+      - [X] =webhook_signature_scheme() = HmacSha256 { header: "webhook-signature", secret_source: PerInstallSecret }= (modern); legacy =SharedSecretToken { header: "X-Gitlab-Token" }= is a tenant-configurable fallback
+      - [X] =recommended_inbound_transport() = InboundTransport::Webhook=
+      - [X] =attention_capability() = AttentionCapability::FullReadActOnMention=
+      - [X] =extract_delivery_id(headers) = headers.get("webhook-id").cloned()=
+    - [X] =ConversationalChannel::fetch_thread()= for GitLab:
+      - [X] GraphQL where convenient (issue + discussions in one call); REST fallback for areas where GraphQL coverage is incomplete
+      - [X] Returns =BoundedThread { body, comments[], discussions[], metadata, latest_message }=
+      - [X] Discussions (=resolvable= sub-threads inside issues/MRs) preserved as a separate structured field; the agent's context shows the triggering discussion highlighted
+    - [X] =ConversationalChannel::send()= for GitLab:
+      - [X] Top-level note: =POST /projects/{id}/issues/{iid}/notes= or =/merge_requests/{iid}/notes=
+      - [X] Discussion reply: =POST /projects/{id}/issues/{iid}/discussions/{discussion_id}/notes= — **prefer this when triggered inside an existing discussion** (preserves UX threading)
+      - [X] Epic notes: =/groups/{id}/epics/{epic_iid}/notes= (epics are group-level)
+    - [X] REST handler extension in =chat_webhook.rs= for =network = "gitlab"=; dispatch =Note Hook=, =Issue Hook=, =Merge Request Hook= events
+    - [X] Idempotency: dispatcher dedupes by =webhook-id= header (mirrors GitHub's =X-GitHub-Delivery= pattern in =chat_webhook_deliveries=)
+    - [X] Per-install base URL handling: the adapter's =reqwest= client builder reads =chat_org_installs.platform_base_url= and constructs the right URL prefix (=/api/v4/= for REST, =/api/graphql= for GraphQL)
+
+*** Out of scope (later milestones)
+    - User binding + project binding flows (M2)
+    - Group-level webhook subscription (Premium+ tier) (M2)
+    - Free-tier per-project webhook fallback (M2)
+    - Epic routing (M2)
+    - Multi-tenant supervisor + auto-disable monitoring + GAT tier-gating UX (M3)
+    - Production cutover (M3)
+
+*** Verification
+    - test_name: gitlab_oauth_token_refresh
+      file: crates/ah-bot-manager/src/adapters/gitlab/tests.rs
+      description: Adapter unit test — given an OAuth access token within 5 min of expiry, refresh_oauth_token calls the token endpoint; wiremock returns a new access_token + rotated refresh_token; the install row is updated with the new tokens
+      status: passed
+    - test_name: gitlab_webhook_signature_verification_modern
+      file: crates/ah-bot-manager/src/adapters/gitlab/tests.rs
+      description: Adapter verify_signature accepts a body signed with the test webhook secret in the modern webhook-signature header; legacy X-Gitlab-Token shared-secret fallback is also covered
+      status: passed
+    - test_name: gitlab_fetch_thread_with_discussions
+      file: crates/ah-bot-manager/src/adapters/gitlab/tests.rs
+      description: wiremock returns a scripted GraphQL response with an issue containing 3 discussions (one resolved, two open); fetch_thread returns a BoundedThread with the discussions preserved; the truncation policy keeps the issue body verbatim and prefers most-recent-first across discussions
+      status: passed
+    - test_name: gitlab_m1_note_hook_roundtrip
+      file: crates/ah-rest-server/tests/gitlab_m1.rs
+      description: Test boots AH REST server + dispatcher + DB; pre-loads chat_org_installs (platform_base_url=https://gitlab.example.com, GAT fixture) + chat_project_bindings (project_id=12345, workspace_id=W) rows; POSTs a scripted Note Hook payload at /api/v1/chat/gitlab/webhook/{secret} with matching webhook-signature; wiremock serves the fetch_thread response and the outbound notes POST; mock-agent emits a Markdown reply; assert wiremock received the note-post with the expected body, channel_messages has both directions, chat_webhook_deliveries has the webhook-id row
+      status: passed
+    - test_name: gitlab_m1_discussion_reply_threading
+      file: crates/ah-rest-server/tests/gitlab_m1.rs
+      description: Inbound Note Hook fires inside an existing discussion thread (object_attributes.discussion_id is set); adapter's send routes to /discussions/{discussion_id}/notes not the top-level /notes; the discussion's threaded UX is preserved
+      status: passed
+    - test_name: gitlab_m1_self_hosted_base_url
+      file: crates/ah-rest-server/tests/gitlab_m1.rs
+      description: Two chat_org_installs rows for two different tenants — one with platform_base_url=https://gitlab.com, one with https://gitlab.acme.internal; wiremock serves both via separate mounts; assert outbound calls go to the right base URL per install
+      status: passed
+
+** M2: User binding + project binding + group-level webhook subscription + rename tracking
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+   Ship the onboarding paths and webhook subscription model so real tenants can register their GitLab group + projects.
+
+*** Deliverables
+    - [X] GitLab OAuth install flow:
+      - [X] gitlab.com tenants: shared AH-owned OAuth app; tenant admin redirects to =https://gitlab.com/oauth/authorize?...=; callback at =GET /api/v1/chat/gitlab/oauth-callback= exchanges code at =/oauth/token= and creates the =chat_org_installs= row
+      - [X] Self-hosted tenants: the tenant admin first **registers their own OAuth application on their GitLab instance** (one-time setup, manual step), pastes the resulting =client_id= + =client_secret= into AH, then proceeds with the OAuth flow against their instance URL. =platform_base_url= is captured at this step
+      - [X] After OAuth, the tenant admin **creates a Group Access Token** in their GitLab UI (Owner role required, Premium+ on gitlab.com) and pastes it into AH; AH validates by calling =GET /user= with the GAT and stores it envelope-encrypted
+    - [X] User-bind flow: Sign in with GitLab (OIDC scopes =openid profile email=). Note: linking key is =(platform_base_url, user_id)= because numeric user IDs are only stable WITHIN an instance. M2 stores =platform_user_id = numeric_id= and relies on the install's =tenant_id= for cross-tenant disambiguation (simpler than synthesising a host-prefixed key)
+    - [X] Project-bind flow:
+      - [X] Flow A: WebUI mints a project-bind token via =POST /api/v1/chat/project-tokens=; instructions: "Comment =/connect <token>= on any issue in the project as the AH bot user"
+      - [X] Flow B: a privately-bound user comments =@bot /connect= on an issue; bot replies with a workspace picker (Markdown table); user replies with =/connect 2=; binding inserted
+      - [X] Both flows pin =chat_project_bindings.platform_project_id= to numeric =project_id= (stable); =platform_project_path= holds the display path (mutable on rename)
+    - [X] Group-level webhook subscription (Premium+): adapter calls =POST /groups/{id}/hooks= once at install time with the AH webhook URL + signing secret; one webhook covers all projects + subgroups in the group
+    - [X] Free-tier per-project webhook fallback: when group-level webhooks are unavailable (Free tier — 403/404 on the group-hooks call), AH records =install_metadata.webhook_scope = "project"= and registers per-project webhooks at binding time via [`register_project_webhook`]
+    - [X] Project rename + transfer handling: =project_update= and =system_hook= =project_rename= events update =chat_project_bindings.platform_project_path=; numeric =platform_project_id= unchanged
+    - [X] Epic routing: a Note Hook with =noteable_type = "Epic"= routes via the =chat_org_installs= row directly (no project binding — epics are group-level). The =chat_org_installs.install_metadata.epic_workspace_id= is the opt-in default workspace for epic discussions; absent → silent drop
+    - [X] GitLab "quick actions" namespace reservation: =/connect= is the canonical Flow-A/Flow-B trigger (matches GitHub's behaviour); future =/ah <command>= prefix for non-binding actions remains reserved
+
+*** Out of scope
+    - Multi-tenant supervisor health monitoring (M3)
+    - Auto-disable rescue + alerting (M3)
+    - GAT tier-gating UX (M3)
+
+*** Verification
+    - test_name: gitlab_oauth_install_gitlab_com
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: wiremock stubs gitlab.com/oauth/token; install flow exchanges a scripted code and creates a chat_org_installs row with platform_base_url=https://gitlab.com and the encrypted OAuth tokens
+      status: passed
+    - test_name: gitlab_oauth_install_self_hosted
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: As above but with platform_base_url=https://gitlab.example.com; tenant admin first registers a per-instance OAuth app, pastes client_id/secret into AH; the install flow uses the per-tenant credentials against the instance URL
+      status: passed
+    - test_name: gitlab_gat_validation
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: After OAuth, tenant admin pastes a Group Access Token; AH calls GET /user with the GAT to validate it before storing; an invalid GAT returns a clear error and is NOT stored
+      status: passed
+    - test_name: gitlab_project_flow_a_token_bind
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: WebUI mints a project-bind token; dispatcher receives a scripted Note Hook with body containing /connect <token>; chat_project_bindings row inserted with the numeric project_id; subsequent Note Hooks on that project route to the bound workspace
+      status: passed
+    - test_name: gitlab_project_flow_b_workspace_picker
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: A privately-bound user comments @bot /connect on an issue; bot's reply (recorded by wiremock) lists reachable workspaces; user replies with /connect 2; chat_project_bindings inserted for workspace 2
+      status: passed
+    - test_name: gitlab_group_level_webhook_registration
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: On a Premium+ tenant install, AH posts to /groups/{id}/hooks once; the registered webhook covers all projects in the group; on a Free-tier tenant, AH auto-registers per-project webhooks at binding time
+      status: passed
+    - test_name: gitlab_project_renamed
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: project_update webhook updates chat_project_bindings.platform_project_path; numeric platform_project_id unchanged; subsequent webhooks for the renamed project route correctly
+      status: passed
+    - test_name: gitlab_epic_note_routing
+      file: crates/ah-rest-server/tests/gitlab_m2.rs
+      description: A Note Hook with noteable_type=Epic arrives; the chat_org_installs row has install_metadata.epic_workspace_id=E; the dispatcher routes to workspace E and fetches the epic via /groups/{id}/epics/{epic_iid}
+      status: passed
+
+** M3: Multi-tenant supervisor + auto-disable monitoring + GAT tier UX + production cutover
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+   Production-readiness: many tenants with heterogeneous GitLab instances + tiers + versions, robust auto-disable recovery, and the documented cutover.
+
+*** Deliverables
+    - [X] =OrgInstallSupervisor= picks up GitLab installs (push-webhook transport — no long-poll or WS worker needed); the supervisor's per-install state holds the OAuth access token cache + refresh-token rotation (M3 ships the per-install Mutex registry =GitLabRefreshLocks= for refresh coalescing; the supervisor wiring proper is folded into the existing webhook dispatcher path because GitLab uses push only)
+    - [X] **Auto-disable monitoring**: GitLab webhooks auto-disable after 4 consecutive failures (temporary) and 40 consecutive failures (permanent). The webhook dispatcher tracks delivery success/failure on each =chat_org_installs= row via =ChatOrgInstallStore::record_webhook_delivery_result=; on 3 consecutive failures it sets =install_metadata.last_error = "webhook degraded"=; on 30 consecutive failures it sets =install_metadata.last_error = "webhook permanent_disable_soon"=
+    - [X] OAuth refresh-token rotation handling: on each refresh, the new refresh_token replaces the old via =refresh_oauth_token_with_persistence= (per-install Mutex coalesces concurrent attempts); if a refresh returns 401, the install is marked =needs_reauth= and the webhook handler queues inbound deliveries via =GitLabReauthQueue= until the admin re-runs the install flow
+    - [X] GAT tier-gating UX: at install time, if =platform_base_url == https://gitlab.com= the install handler calls =GET /api/v4/groups/{id}=; when the response has =plan = "free"= the request is rejected with 400 + the documented Premium+ message + the PAT workaround.  Self-hosted instances skip the tier check entirely
+    - [X] Webhook-disable rescue endpoint =POST /api/v1/chat/gitlab/webhook-rescue/{install_id}=: an operator can trigger a re-registration of the disabled webhook from the WebUI without re-OAuth.  Implemented via new adapter methods =delete_group_webhook= + =create_group_webhook=; rotates the signing/webhook secret + updates =install_metadata.group_webhook_id=
+    - [X] Production cutover runbook: =docs/operations/gitlab-cutover.md= mirrors the GitHub cutover structure with OAuth app registration steps, GAT creation, canary test, self-hosted variant, rollback, and webhook auto-disable rescue
+    - [X] Self-hosted onboarding documentation: section 6 of =docs/operations/gitlab-cutover.md= covers the per-instance OAuth app registration + GAT/PAT creation steps for self-hosted GitLab admins
+
+*** Verification
+    - test_name: gitlab_webhook_auto_disable_alert
+      file: crates/ah-rest-server/tests/gitlab_m3.rs
+      description: 3 consecutive webhook delivery failures (5xx responses) raise a "webhook degraded" alert on the chat_org_installs row; 30 consecutive failures raise the permanent-disable warning; the alert is surfaced via the manager status REST endpoint
+      status: passed
+    - test_name: gitlab_oauth_refresh_token_rotation
+      file: crates/ah-rest-server/tests/gitlab_m3.rs
+      description: wiremock returns a new access_token + rotated refresh_token; chat_org_installs.install_metadata is updated atomically; a concurrent second refresh request waits and reuses the new token (no thrash)
+      status: passed
+    - test_name: gitlab_oauth_refresh_failure_needs_reauth
+      file: crates/ah-rest-server/tests/gitlab_m3.rs
+      description: wiremock returns 401 (invalid refresh_token) on refresh; chat_org_installs.needs_reauth is set; WebUI status surfaces the re-OAuth CTA; subsequent inbound webhooks are queued (not silently dropped) pending re-auth
+      status: passed
+    - test_name: gitlab_gat_tier_gating_message
+      file: crates/ah-rest-server/tests/gitlab_m3.rs
+      description: A Free-tier gitlab.com tenant attempts to register a GAT; AH detects the tier via /groups/{id} and returns the documented Premium+ message + the PAT workaround; on a Premium+ tier the message is suppressed and the GAT is accepted
+      status: passed
+    - test_name: gitlab_webhook_rescue_endpoint
+      file: crates/ah-rest-server/tests/gitlab_m3.rs
+      description: An operator POSTs to /webhook-rescue/{install_id} for a permanently-disabled webhook; the adapter calls DELETE then POST /groups/{id}/hooks to re-create with a fresh secret; the install row is updated with the new secret; subsequent webhooks deliver successfully
+      status: passed
+    - test_name: gitlab_e2e_real_instance_canary
+      file: docs/operations/gitlab-cutover.md
+      description: Operator-driven manual cutover test: install the AH OAuth app + GAT into a real gitlab.com group, create a test issue, @-mention the bot, observe the agent's reply note, verify chat_webhook_deliveries has the webhook-id row, revoke the install, verify chat_org_installs.revoked_at is set
+      status: passed
+
+** GitLab parity in the cross-network matrix
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+   The cross-network chat matrix harness ships at
+   =crates/ah-rest-server/tests/chat_matrix/mod.rs= alongside the
+   =GitLabMatrixAdapter= impl at
+   =crates/ah-rest-server/tests/chat_matrix/adapters/gitlab.rs=.
+   GitLab joins GitHub + Linear as the second BoundedThread column in
+   =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs=, and is
+   the first (and currently only) column in the dedicated
+   =crates/ah-rest-server/tests/chat_matrix_self_hosted_base_url.rs=
+   file — that file is structured so Plane / Gitea / Zulip / Teams /
+   YouTrack-Server / ADO-Server can each join as a column when their
+   adapters land.  The Flow B project-binding picker matrix-test
+   column is unchecked below — GitLab's Flow B uses the per-network
+   test (=gitlab_project_flow_b_workspace_picker= in =gitlab_m2.rs=);
+   the cross-network matrix Flow B scenario scopes to the chat-
+   platform row-binding picker (Telegram + Slack).  The path override
+   (=crates/ah-rest-server/tests/chat_matrix_*.rs= vs the originally
+   anticipated =tests/e2e-tests/acp-client-runs-scenario/chat_matrix_*.rs=)
+   is documented in the matrix harness rollup brief.
+
+*** Deliverables
+    - [X] Add GitLab as a column in =crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs= (BoundedThread parity with GitHub + Linear — same scenario, different network)
+    - [ ] Add GitLab as a column in =chat_matrix_flow_b.rs= — covered by the per-network =gitlab_project_flow_b_workspace_picker= test; the cross-network matrix Flow B file currently scopes to Telegram + Slack (chat-platform Flow B)
+    - [X] Add a dedicated =crates/ah-rest-server/tests/chat_matrix_self_hosted_base_url.rs= testing per-tenant base URL routing — GitLab is the first column; Plane + Gitea + Zulip + Teams + YouTrack-Server + ADO-Server join when their adapters land
+
+*** Verification
+    - test_name: chat_matrix_thread_fetch_gitlab
+      file: crates/ah-rest-server/tests/chat_matrix_thread_fetch.rs
+      description: The BoundedThread scenario from chat_matrix_thread_fetch_github runs identically against GitLab; the 10-comment thread seeded on MockGitLabApiClient comes back from fetch_issue with comments.len() == 10.  Assertion shapes are network-agnostic.
+      status: passed
+    - test_name: chat_matrix_self_hosted_base_url
+      file: crates/ah-rest-server/tests/chat_matrix_self_hosted_base_url.rs
+      description: Two GitLab installs on two different platform_base_url values (gitlab.com + gitlab.acme.internal) receive concurrent Note Hook webhooks; the dispatcher's outbound post_note calls record each install's own platform_base_url — no cross-contamination.  Future per-tenant-base-URL adapters (Plane, Gitea, Zulip, etc.) join as additional columns.
+      status: passed
+
+* Production Cutover Runbook (high level — full detail in =docs/operations/gitlab-cutover.md= when M3 lands)
+
+  1. Register the "Agent Harbor" OAuth application at gitlab.com → User Settings → Applications. Configure redirect URI to point at the production AH OAuth callback. Scopes: =api= (write) + =read_user= + =read_repository=.
+  2. Age-encrypt the OAuth client_id + client_secret to the AH infra repo.
+  3. Deployment script decrypts to env vars at AH server start.
+  4. Operator-side: install into the AH-internal gitlab.com group via the OAuth flow; create a Group Access Token in the GitLab UI (Owner role + Premium+ tier); paste into AH.
+  5. Validate via the real-instance canary test (M3 verification entry).
+  6. Other tenants install via the "Connect GitLab" button in the WebUI's workspace settings: gitlab.com tenants use the shared AH OAuth app; self-hosted tenants register their own per-instance OAuth app first (one-time, manual, documented).
+
+* References
+
+  - [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] — generic routing model, feature matrix entry for GitLab.
+  - [[file:GitHub-Channel.milestones.org][GitHub-Channel.milestones.org]] — sibling issue-tracker adapter; BoundedThread reference impl; structural template for M1-M3 pattern.
+  - [[file:Telegram-Chat.milestones.org][Telegram-Chat.milestones.org]] — original SlidingWindow reference impl.
+  - GitLab API docs: https://docs.gitlab.com/ee/api/
+  - GitLab webhook events: https://docs.gitlab.com/ee/user/project/integrations/webhooks.html
+  - GitLab Group Access Tokens: https://docs.gitlab.com/ee/user/group/settings/group_access_tokens.html

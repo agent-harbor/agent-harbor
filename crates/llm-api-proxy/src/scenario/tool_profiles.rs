@@ -3427,7 +3427,7 @@ pub struct DeclaredTools {
 ///
 /// Parsing those blocks is what keeps declared-tool reconciliation honest
 /// across the rolling codex window (see the "Rolling-window policy" section of
-/// `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`): codex
+/// `milestones/Multi-Version-Agent-Compatibility.milestones.org`): codex
 /// 0.137–0.143 declare `exec_command` flat, 0.144+ declare it nested, and the
 /// proxy has to emit whichever shape the connected build actually advertised
 /// rather than switching on a version number.
@@ -3891,7 +3891,7 @@ impl ToolProfiles {
     /// declared this capability flat under any of its alias spellings (codex
     /// ≤ 0.143 and every other agent family), or advertised no nested tool for
     /// it. That is what satisfies the rolling-window rule in
-    /// `specs/Public/Multi-Version-Agent-Compatibility.milestones.org`: both
+    /// `milestones/Multi-Version-Agent-Compatibility.milestones.org`: both
     /// shapes stay supported, and which one is emitted is decided purely by
     /// what the connected build declared.
     fn redirect_call_to_nested_host(call: &mut super::ToolCall, declared: &DeclaredTools) -> bool {

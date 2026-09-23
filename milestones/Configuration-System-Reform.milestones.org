@@ -1,0 +1,480 @@
+#+TITLE: Configuration System Reform Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Land CFG1 (unified layer model — new DB scopes, generalized non-overridable pins, source-agnostic injected layers) as the foundation the remaining milestones build on.
+  :last_updated: 2026-07-22
+  :current_milestone: CFG1
+  :executive_summary: Fold org/people/grants into layered config; add a database config source (org/team, workspace, repo) with named fragments, universal pins, and ah-db://ah-lib:// file-reference schemes backed by a virtual-files store; remove standalone org.toml.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make orgs/people/grants definable through the standard configuration system; add a database configuration source that mirrors the layered model at org/team, workspace, and repository scopes with named per-subsystem fragments; generalize non-overridable "pins" so any layer can constrain the layers above it; and expose a commercial-WebUI projection for editing the org-level org/people/grants fragment. Remove the standalone .ah/org/org.toml document.
+  :related_specs: [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Organizational-Context.md][Organizational-Context.md]], [[file:Platform-Commercial.milestones.org][Platform-Commercial.milestones.org]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  This initiative reforms the configuration system in two connected ways.
+
+  First, it **unifies org-context with configuration**. Today org structure
+  (roles/people/grants/escalation/spend) lives in a standalone
+  `.ah/org/org.toml` (schema `ah.org-context.v1`), parsed by the `ah-org-context`
+  crate outside the config engine. The reform expresses these as `[org]`
+  configuration sections resolved through the normal layered precedence, and
+  removes the standalone file.
+
+  Second, it **adds a database configuration source**. The engine currently
+  merges only file/env/CLI layers (on a `serde_json::Value` model, with
+  per-key provenance and a System-scope `enforced`/mask mechanism). The reform
+  adds three database layers — org/team, workspace, and repository — stored as
+  **named fragments** (each subsystem owns its fragment, avoiding
+  read-whole/write-whole), and generalizes the mask mechanism into **universal
+  non-overridable pins**: any layer can pin a key against the higher-precedence
+  layers above it, so an org/team admin pins policy developers cannot override,
+  a developer pins values their agents cannot override, and a system pin still
+  binds the org. The engine stays source-agnostic; callers inject the database
+  layers as pre-built JSON.
+
+  The first editing **projection** over a database fragment is a commercial-WebUI
+  editor for the org/team `org` fragment (roles/people/grants), gated so it is
+  unavailable in the OSS WebUI.
+
+* Milestones
+
+** CFG1: Unified layer model — scopes, precedence, generalized pins
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Extend the config-core `Scope` enum with the database scopes
+      (org/team, workspace, repo-database) at the precedence positions
+      defined in Configuration.md, keeping `Ord`-as-precedence.
+      (`DbOrgTeam`, `DbWorkspace`, `DbRepo` in `crates/config-core/src/provenance.rs`.)
+    - [X] Keep the engine **source-agnostic**: `load_all` accepts injected,
+      pre-built JSON layers tagged with any `Scope` (including the DB scopes),
+      exactly as the CLI/env layers are injected today.
+      (New `load_all_with_injected(paths, cli_layer, &[InjectedLayer])` in
+      `crates/config-core/src/lib.rs`; `load_all` delegates with no injected layers.)
+    - [X] Generalize the System-only `enforced` mask into **universal pins**: any
+      layer may declare `enforced` dotted keys; masking is applied
+      foundation-upward so a pinned key cannot be reintroduced by a
+      higher-precedence layer.
+    - [X] Implement pin-conflict resolution: when two layers pin the same key,
+      the lower-precedence (more foundational) pin wins.
+    - [X] Extend provenance to record, per key, the winning layer, whether it is
+      pinned and by which layer, and (for DB layers) the owning fragment.
+      (`Provenance.pinned_by` and `Provenance.fragment` in
+      `crates/config-core/src/provenance.rs`.)
+    - [X] Update Configuration.md precedence table, the generalized-pins section,
+      and cross-references (done in this change set; keep in sync).
+
+*** Verification
+    - test_name: test_precedence_db_scopes_order
+      description: Ordinary merge honors the full precedence lattice including the org/team, workspace, and repo-database scopes at their specified positions.
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
+
+    - test_name: test_pin_masks_higher_precedence_layers
+      description: A key pinned by a lower layer survives against a conflicting value set by any higher-precedence layer.
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
+
+    - test_name: test_pin_conflict_lower_scope_wins
+      description: When two layers pin the same key, the more-foundational (lower-precedence) pin wins; e.g. a System pin binds the org/team layer.
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
+
+    - test_name: test_provenance_records_pin_and_fragment_origin
+      description: Provenance reports the winning layer, the pinning layer, and the owning fragment for a database-sourced value.
+      status: passing
+      file: crates/config-core/tests/cfg1_db_layers.rs
+
+** CFG2: Org/people/grants as configuration sections
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFG1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Add `[org]`, `[[org.roles]]`, `[[org.people]]`, `[org.escalation]`,
+      `[org.spend]` to the config schema (`SchemaRoot`) and typed structs in
+      `ah-config-types`, matching the field shapes in Organizational-Context.md.
+      (New `crates/ah-config-types/src/org.rs` — `OrgConfig`, `OrgRole`,
+      `OrgPerson`, `OrgEscalation`, `OrgSpend`/`OrgSpendEnvelope`, `MonthlyUsd`;
+      wired as `SchemaRoot.org` in `crates/config-core/src/schema.rs`.)
+    - [X] Refactor `ah-org-context` to build an `OrgContext` from a parsed
+      configuration document (the merged `org` sections) instead of parsing a
+      standalone `org.toml`; preserve `resolve`, `escalation_chain`,
+      `escalation_people`, `spend_envelope`, and identity-match semantics
+      unchanged. (`OrgContext::from_config(Option<&OrgConfig>)` reusing the
+      shared `validate_structure` fail-closed checks; the legacy `parse` /
+      `load_for_workspace` path is retained until CFG4 migrates the resolver.)
+    - [X] Replace the standalone-file entry points (`parse`,
+      `load_for_workspace`) with a config-document constructor; keep `solo()` as
+      the unrestricted default when no `org` sections are present.
+      (Config-document constructor `OrgContext::from_config` added alongside;
+      `from_config(None)` returns `solo()`. NOTE: `parse`/`load_for_workspace`
+      are kept compiling for the server-side resolver and removed in CFG4, per
+      the milestone's split "add alongside now, replace in CFG4".)
+    - [X] Fold per-person prose into each `[[org.people]]` entry as an inline
+      multi-line `about` string, with an alternative `about-file` reference
+      (plain path or file-reference URI, resolved via CFG7; inline `about` wins
+      if both are set) — removing the standalone `.ah/org/people/<id>.md` files
+      and keeping the roster-wide "## Team" preamble output shape.
+      (`OrgPerson.about`/`about_file` + `Person.about`/`about_file`;
+      `OrgContext::people_prose_preamble_from_config` emits the "## Team"
+      preamble from inline `about`. `about-file` URI-scheme resolution and the
+      removal of the `people/*.md` files land in CFG7/CFG4.)
+
+*** Verification
+    - test_name: test_org_sections_parse_into_org_context
+      description: The `[org]` configuration sections deserialize into an OrgContext equivalent to the former org.toml document.
+      status: passing
+      file: crates/ah-org-context/src/lib.rs
+
+    - test_name: test_org_context_resolve_unchanged_from_config
+      description: Grant/authority resolution, escalation chains, and spend envelopes are identical whether built from the old file or the new config sections.
+      status: passing
+      file: crates/ah-org-context/src/lib.rs
+
+    - test_name: test_absent_org_sections_is_solo_default
+      description: A configuration with no `org` sections resolves to the unrestricted solo default.
+      status: passing
+      file: crates/ah-org-context/src/lib.rs
+
+** CFG3: Database configuration source — table, store, fragments, injection
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFG1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Add a dual-authored `config_fragments` table (SQLite migrations and the
+      Postgres twin) keyed by
+      `(org_id, scope, scope_key, fragment_name)` with
+      a JSON `document`, an `enforced` pins array, and `version`/`updated_by`/
+      `updated_at`; add a Postgres RLS policy for the hosted plane.
+    - [X] Implement a fragments store in `ah-local-db` (CRUD a single named
+      fragment; assemble a layer's effective document as the namespace-disjoint
+      union of its fragments plus the union of their pins).
+    - [X] Inject the database layers into configuration resolution from both the
+      client (`ah`, for local/`remote-server`) and the REST server (session
+      config resolution), at the scope positions from CFG1.
+    - [X] Detect and record database-repo vs in-tree-repo conflicts during
+      resolution and surface them as warnings (data path for the UI and
+      `ah config --explain`).
+
+*** Verification
+    - test_name: test_config_fragments_roundtrip_sqlite_and_postgres
+      description: A named fragment writes and reads back with its document and pins on both SQLite and Postgres backends.
+      status: passing
+      file: crates/ah-local-db/tests/config_fragments_cfg3.rs
+
+    - test_name: test_layer_document_is_disjoint_union_of_fragments
+      description: A layer's effective document is the union of its named fragments, with each fragment's pins preserved.
+      status: passing
+      file: crates/ah-local-db/tests/config_fragments_cfg3.rs
+
+    - test_name: test_injected_db_layers_merge_at_correct_scopes
+      description: Injected org/team, workspace, and repo-database layers merge at their specified precedence positions end to end.
+      status: passing
+      file: crates/config-core/src/lib.rs
+
+    - test_name: test_db_repo_vs_in_tree_conflict_is_reported
+      description: When the database repo layer and the in-tree repo scope set the same key differently, the database value wins and the conflict is reported as a warning.
+      status: passing
+      file: crates/config-core/src/lib.rs
+
+** CFG4: Resolver + hosted integration; remove standalone org.toml
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFG2 CFG3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Make `DefaultGranteeResolver` resolve org-context from the merged `org`
+      configuration (org/team database fragment authoritative and pinned in
+      hosted mode) instead of parsing `.ah/org/org.toml` from the workspace;
+      preserve the fail-closed viewer behavior for real-tenant + no-principal and
+      for broken configuration.
+      (New `ah_rest_server::config::resolve_session_org_context` reuses CFG3's
+      `resolve_session_config` to merge the org/team `org` fragment + in-tree
+      `[org]` sections, then builds the context via `OrgContext::from_config`.
+      `crates/ah-rest-server/src/grantee_resolver.rs` calls it; a malformed /
+      structurally-invalid org config fails closed to Viewer, never a 500.)
+    - [X] Update people-prose injection at agent launch to read each person's
+      inline `about` from the merged `org` configuration rather than scanning
+      `.ah/org/people/*.md` (removing `load_person_prose`).
+      (`crates/ah-rest-server/src/executor.rs` `start_task_inner` now calls
+      `resolve_session_org_context` + `OrgContext::people_prose_preamble_from_config`;
+      `load_person_prose` / `apply_people_prose_preamble` / the file-scanning
+      `people_prose_preamble` removed from `ah-org-context`.)
+    - [X] Remove all standalone `.ah/org/` usages across the codebase — the
+      `org.toml` document and the `people/*.md` prose files: the REST executor
+      path, unit/integration tests, and the multi-participant E2E harness
+      (`build_org_toml`), which must write the `org` configuration (fragment or
+      in-tree sections) instead of files.
+      (Removed `ah_org_context::load_for_workspace`; the E2E harness now seeds an
+      org/team `config_fragments` row (`build_org_fragment_document` +
+      `RestTaskHarness::seed_org_fragment`, pinned) and asserts
+      `assert_org_config_present`; the `ah-rest-server` RBAC integration tests
+      materialize the roster as in-tree `[org]` sections at `.agents/config.toml`
+      via the migration tool. The `ah-extras` marketplace still reads its own
+      `.ah/org/org.toml` publish-gate document via the retained `parse_lenient`,
+      per CFG2 — that subsystem is out of scope for CFG4.)
+    - [X] Provide a migration path/tool converting an existing
+      `.ah/org/org.toml` into the `org` configuration sections.
+      (`ah_org_context::migrate_org_toml_to_config` — parses the legacy
+      schema-gated document via `parse`, re-emits `[org]` / `[[org.roles]]` /
+      `[[org.people]]` / `[org.escalation]` / `[org.spend]` config TOML.)
+
+*** Verification
+    - test_name: test_resolver_reads_org_from_merged_config
+      description: The grantee resolver derives authority from the merged org configuration, with the org/team fragment authoritative.
+      status: passing
+      file: crates/ah-rest-server/src/grantee_resolver.rs
+
+    - test_name: test_resolver_fail_closed_preserved_without_org_config
+      description: Real-tenant + no-principal and broken/absent org configuration still fail closed to a viewer.
+      status: passing
+      file: crates/ah-rest-server/src/grantee_resolver.rs
+
+    - test_name: e2e_rest_multi_participant_moderated_approve_uses_config_org
+      description: The only-LLM-mocked multi-participant moderated-driving E2E runs green with org authority sourced from configuration instead of a workspace org.toml.
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_multi_participant.rs
+      note: >-
+        Implemented as `rest_multi_participant_moderated_approve` in
+        rest_multi_participant.rs. Harness seeds the org roster as a pinned
+        org/team config fragment (rest_multi_participant_harness.rs) and asserts
+        authority resolves from configuration (assert_org_config_present).
+        OBSERVED GREEN via `just test-rust-package acp-client-runs-scenario
+        rest_multi_participant_moderated_approve` (resource-guarded): "1 test
+        run: 1 passed" in 57.3s.
+
+    - test_name: test_org_toml_migration_tool
+      description: The migration tool converts a legacy .ah/org/org.toml into equivalent `org` configuration sections.
+      status: passing
+      file: crates/ah-org-context/src/lib.rs
+
+** CFG5: Commercial-WebUI org/people/grants projection
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFG3 CFG4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Add typed platform-API endpoints (in the `platform/` submodule) to read
+      and write the org/team `org` fragment (roles/people/grants), validating
+      against the org schema, enforcing optimistic concurrency (`version`),
+      recording `updated_by`, and pinning the `org.*` keys at the org/team
+      layer.
+      (New `platform/crates/ah-platform-api/src/org_config_handlers.rs`:
+      `GET|PUT /api/v1/orgs/:org_id/config/org-fragment`, admin-gated + org-scoped
+      via `require_permission_for_user(AdminOrg)`. The PUT deserializes the `org`
+      subtree into `ah_config_types::org::OrgConfig` (rejects off-schema with 400),
+      rejects a stale `expectedVersion` with 409, upserts the org/team `org`
+      fragment through `ah_local_db::ConfigFragmentsStore` with `enforced=["org"]`
+      (pins the whole `org.*` subtree) and `updated_by`. Mounted via
+      `org_config_router()` in `platform_router`. New cross-workspace dep on
+      `ah-config-types`.)
+    - [X] Add a platform capability flag (e.g. `orgAccess`) surfaced by the
+      capabilities endpoint; wire the platform-contract import seam and an OSS
+      upgrade stub.
+      (`orgAccess` added to `ah_platform_api::capabilities::PlatformCapabilities`
+      (false in `local()`, in `all_features_disabled()`) and to the served
+      `ah_rest_server` `PlatformCapabilitiesResponse` (false in local, true in
+      platform mode) and the WebUI `PlatformCapabilities` TS interface. OSS stub:
+      `js-libs/platform-contract/src/settings/index.tsx` exports a non-throwing
+      `OrgConfigEditorPage` fallback for the absent-submodule matrix.)
+    - [X] Build the SolidJS org/people/grants editor under `platform/src/settings/`
+      gated behind `<PlatformOnly feature="orgAccess">`; the OSS WebUI shows the
+      stub.
+      (`platform/src/settings/OrgConfigEditorPage.tsx` + `viewmodel/org-config-vm.ts`
+      (pure wire↔row conversion + validation) + barrel export + story. Route shell
+      `webui/app/src/routes/portal/org-config.tsx` wraps it in
+      `<PlatformOnly feature="orgAccess">`; nav item added with `requires:
+      'orgAccess'`; rest-client `getOrgConfigFragment`/`putOrgConfigFragment`
+      methods + types added.)
+    - [X] Audit-log fragment edits.
+      (`audit_org_fragment_edit` appends `org_config_fragment_updated` to the
+      immutable `admin_audit_log` on every successful write.)
+
+*** Verification
+    - test_name: test_org_fragment_endpoints_read_write_and_pin
+      description: The platform endpoints read/write only the org/team `org` fragment, validate the schema, bump version, and pin org.* keys.
+      status: passing
+      file: platform/crates/ah-platform-api/tests/org_config_integration.rs
+
+    - test_name: test_org_access_capability_gates_route
+      description: With platform mode off, the org-access capability is false and the org editor route/endpoints are unavailable (OSS stub shown).
+      status: passing
+      file: platform/crates/ah-platform-api/tests/org_config_integration.rs
+
+    - test_name: e2e_webui_org_editor_edits_org_grants
+      description: Editing roles/people/grants in the commercial WebUI updates the org/team `org` fragment and changes resolved authority.
+      status: passing
+      file: webui/e2e-tests/tests/org-config-editor.spec.ts
+      note: >-
+        Implemented as a Playwright spec that drives the real SSR-served
+        `/portal/org-config` route (the `OrgConfigEditorPage` via the
+        `@agent-harbor/platform-contract/settings` seam) against a stateful
+        `page.route` org-fragment backend, asserting an edit of roles/people bumps
+        the fragment version and pins `org`. OBSERVED GREEN via
+        webui/e2e-tests/start-servers.sh (Playwright, browser-tests project):
+        JUnit tests=1 failures=0, single-attempt pass in 9.2s. Getting the
+        never-run spec green required two fixes: (1) it was registered in no
+        Playwright project (testMatch), so it collected 0 tests — added
+        `**/org-config-editor.spec.ts` to the `browser-tests` project; and (2) the
+        CSRF `seedCsrfCookie` helper set the `__Host-`-prefixed cookie via the
+        `url` form, which Chromium/CDP rejects over http ("Invalid cookie
+        fields") — switched to the explicit domain/path/secure form used by the
+        sibling M13 org-settings spec.
+
+** CFG6: Explainability and conformance across database scopes
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFG1 CFG3 CFG4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Extend `ah config <key> --explain` to show database layers, the owning
+      fragment, pin state, and any database-repo vs in-tree-repo conflict warning.
+      (`render_explain` in `crates/ah-cli/src/config_commands.rs` now surfaces, for
+      DB-sourced keys, the winning database layer, owning fragment, explicit pin
+      state naming the binding scope, dropped overrides, and the db-repo vs
+      in-tree-repo conflict warning; file-only output preserved.)
+    - [X] Extend `ah config --explain-security` to cover the new scopes so a
+      would-be override dropped by a pin is visible and auditable.
+      (`render_explain_security` names the DB layer/fragment, shows the pin
+      outcome and the requested overrides a pin dropped, and surfaces DB-repo
+      conflicts. Provenance gained a `dropped` map — captured foundation-upward in
+      `config-core::load_all_with_injected` — recording higher-scope values a
+      foundational pin masked out. Pre-existing consent lines byte-preserved.)
+    - [X] Add end-to-end conformance tests spanning file + database layers: pin
+      precedence, conflict warnings, and org authority resolved from the
+      org/team fragment.
+      (`e2e_config_conformance_file_and_db_layers` is a real Rust integration test
+      over injected DB layers — asserts merged value = pinned org value, `enforced`
+      set, a recorded `ConflictRecord` with db/in-tree values+scopes, and both
+      explain renderers' warning/pin/dropped output; not stubbed. NOTE: the live
+      client-CLI DB-fragment injection into the explain path lives in
+      `ah-rest-server` (`assemble_db_injected_layers`/`resolve_session_config`) and
+      is exercised there; the CLI renderers consume injected layers.)
+
+*** Verification
+    - test_name: test_explain_reports_db_layer_fragment_and_pin
+      description: `ah config <key> --explain` reports the winning database layer, owning fragment, and pin state for a database-sourced key.
+      status: passing
+      file: crates/ah-cli/src/config_commands.rs
+
+    - test_name: test_explain_security_covers_db_scopes
+      description: `ah config --explain-security` reports requested vs effective values across the database scopes, including pins that dropped an override.
+      status: passing
+      file: crates/ah-cli/src/config_commands.rs
+
+    - test_name: e2e_config_conformance_file_and_db_layers
+      description: A conformance scenario mixing file and database layers resolves pins, conflicts, and org authority as specified.
+      status: passing
+      file: crates/ah-cli/src/config_commands.rs
+
+** CFG7: File-reference resolution and virtual files
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFG3 CFG4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] Add a shared file-reference resolver recognizing the `ah-db://$org/<name>`
+      and `ah-db://$team/<name>` and `ah-lib://<path>` schemes (`$org`/`$team`
+      resolve to the caller's current org/team; the scheme is extensible to
+      `$workspace`/`$repo`), leaving plain paths resolved per-host as today.
+      (New crate `crates/ah-file-ref`: `FileRef::parse` (scheme parse +
+      path-traversal guard), `DbScopeSelector` ($org/$team/$workspace/$repo),
+      `FileRefResolver::resolve`/`resolve_config_key`, `ScopeContext`,
+      `ResolvedFile`/`FileRefSource`. Plain paths stay per-host.)
+    - [X] Add a dual-authored `config_files` virtual-files table (SQLite +
+      Postgres twin, tenant RLS on the hosted plane) keyed by
+      `(org_id, scope, scope_key, name)` with `content`, `content_type`,
+      `version`, `updated_by`/`updated_at`; add a store to CRUD a named virtual
+      file and read its content for a resolved scope.
+      (Migration `20260723000001_add_config_files` (SQLite + postgres twin,
+      mirrors config_fragments; scope CHECK ∈ org|team|workspace|repo);
+      `crates/ah-local-db/src/config_files.rs` `ConfigFilesStore`
+      get/read_content/list/upsert/delete. Hosted RLS: `config_files` added to
+      `tenant_tables[]` in the platform `rls.sql` — same org_id forced-RLS as
+      config_fragments.)
+    - [X] Route the consumers that should support virtual files through the
+      resolver: `[[org.people]].about-file`, `[org].constraints-spec`,
+      review-agent prompt files, and `ah-lib` overlay assets — preserving each
+      consumer's fail-open/closed behavior and path-traversal guards.
+      (`ah-lib://` is genuinely routed through the real overlay→base→embedded
+      chain via new `AhLib::load_path`. NOTE — HONEST SCOPE: `about-file` /
+      `constraints-spec` / review-prompt config values have NO existing *runtime*
+      content-loading call site today (org-context is a pure, async-free crate;
+      review.rs loads reviewer prompts by name through `AhLib` typed helpers, not
+      via config file-reference values). The shared resolver + classification are
+      the entry point those consumers will use once the async content-loading
+      subsystem that injects them exists; the config-type docs point at the
+      resolver. So this deliverable is complete for `ah-lib` at runtime and
+      wired-by-contract (not yet a live runtime path) for the DB-backed doc
+      consumers.)
+    - [X] Keep credentials/secrets OUT of virtual files: `[[llm-provider]].api-key-file`,
+      executor/proxy cert+key paths, `token-encryption-key-path`, and
+      `[secret-shielding.secrets].from-files` bodies stay on the existing
+      encrypted team credential-sync (vault) path; document the boundary.
+      (`classify_file_ref_key` → `FileRefKeyClass::CredentialVaultOnly` refuses to
+      serve secret-bearing keys from the store even when a matching `ah-db://`
+      value is seeded — asserted by `test_credentials_excluded_from_virtual_files`
+      over 7 secret keys; boundary documented in `config_files.rs` + `ah-file-ref`.)
+    - [X] Leave host paths/directories (output, log, cache, recordings, VM image,
+      scan dirs) resolved per-host, unchanged.
+      (`FileRefKeyClass::HostPath`; asserted by
+      `test_plain_path_and_host_dirs_resolve_per_host_unchanged` — host filesystem
+      content wins and the store is never consulted for plain paths.)
+    - [~] Expose creating/editing org- and team-scoped virtual files through a
+      projection, reusing the platform capability gating from CFG5.
+      (DEFERRED to follow CFG5 — CFG5 is not yet implemented. The durable store
+      (`upsert_file`/`delete_file`) + resolver are in place; a clearly-marked
+      CFG5-projection seam is left in `config_files.rs` and the `ah-file-ref`
+      module docs. No UI/endpoint wired yet.)
+
+*** Verification
+    - test_name: test_ah_db_scheme_resolves_org_and_team_virtual_files
+      description: `ah-db://$org/<name>` and `ah-db://$team/<name>` resolve to the virtual-file content for the caller's current org and team.
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
+
+    - test_name: test_ah_lib_scheme_resolves_overlay_then_embedded
+      description: `ah-lib://<path>` resolves through the overlay chain (overlay dir → base dir → embedded).
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
+
+    - test_name: test_plain_path_and_host_dirs_resolve_per_host_unchanged
+      description: Plain file/dir references (including output/log/cache dirs) resolve per-host exactly as before, without consulting the virtual-files store.
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
+
+    - test_name: test_credentials_excluded_from_virtual_files
+      description: Secret-bearing keys (api-key-file, cert/key/token paths, from-files bodies) are not served from the virtual-files store and remain on the vault path.
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
+
+    - test_name: test_virtual_file_name_traversal_guard_and_fail_open
+      description: Virtual-file names are validated against path traversal, and an absent virtual file preserves the consumer's fail-open behavior.
+      status: passing
+      file: crates/ah-file-ref/src/lib.rs
+
+* References
+  - [[file:../specs/Configuration.md][Configuration.md]] — normative configuration model (precedence, generalized pins, database source, file-reference schemes, org sections)
+  - [[file:../specs/Organizational-Context.md][Organizational-Context.md]] — authority model consuming the org configuration
+  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone file format

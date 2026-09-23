@@ -31,9 +31,9 @@
 //! returns an empty set and the caller performs **no** materialization, vault
 //! access, or teardown — the launch path is unchanged.
 //!
-//! See `specs/Public/Extras.md` §"Per-Agent Translation" / §"Credential
+//! See `specs/Extras.md` §"Per-Agent Translation" / §"Credential
 //! Integration" / §"Executors" and the `EX4` milestone in
-//! `specs/Public/Extras.milestones.org`.
+//! `milestones/Extras.milestones.org`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -667,7 +667,7 @@ fn front_matter_name(content: &str) -> Option<String> {
 // --------------------------------------------------------------------------
 
 /// The source trust tier of a launched Extra set, used to derive a sandbox
-/// posture (`specs/Public/Extras.md` §"Extras Marketplace" → third-party Extras
+/// posture (`specs/Extras.md` §"Extras Marketplace" → third-party Extras
 /// run under the Inbound-Agent-Policies sandbox posture).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustTier {
@@ -686,7 +686,7 @@ pub enum TrustTier {
 /// its declared egress hosts are collected into [`egress_hosts`](Self::egress_hosts)
 /// and, on Linux, enforced as a deny-by-default per-host allowlist inside the
 /// session's network namespace (an nftables `output` chain; see EX8 in
-/// `specs/Public/Extras.milestones.org`). Only the declared MCP hosts are
+/// `milestones/Extras.milestones.org`). Only the declared MCP hosts are
 /// reachable; all other egress is blocked.
 ///
 /// **Fail-safe fallback.** A third-party set with **no** declared `http`/`sse`

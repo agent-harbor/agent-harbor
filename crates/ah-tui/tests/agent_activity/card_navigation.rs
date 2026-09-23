@@ -8,7 +8,7 @@
 //! > "If the currently selected card is outside the visible viewport, pressing navigate-down
 //! > selects the topmost visible card, and navigate-up selects the bottommost visible card."
 //!
-//! See M11 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M11 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Test Structure
 //!

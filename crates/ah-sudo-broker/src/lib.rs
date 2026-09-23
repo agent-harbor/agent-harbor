@@ -5,7 +5,7 @@
 //!
 //! This crate is the trusted core that decides whether a privileged invocation
 //! made by an (untrusted) agent may run. It mirrors the design in
-//! `specs/Public/Sandboxing/Sudo-Broker.md`.
+//! `specs/Sandboxing/Sudo-Broker.md`.
 //!
 //! The engine is deliberately transport-agnostic: it operates on a normalized
 //! [`SudoInvocation`] and returns a [`PolicyOutcome`]. Wiring it to a socket,

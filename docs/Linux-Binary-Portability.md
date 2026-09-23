@@ -316,8 +316,8 @@ docker run --rm -v ./result-agentharborfs-fuse-portable:/test ubuntu:24.04 \
 
 - `nix/packages.nix` - Package definitions including portable variants
 - `scripts/verify-portable-agentharborfs-fuse.sh` - Verification test suite
-- `specs/Public/Packaging.status.org` - M15: Portable Linux Binaries milestone
-- `specs/Public/REST-Service/Tech-Stack.md` - rustls migration guidance
+- `specs/Packaging.status.org` - M15: Portable Linux Binaries milestone
+- `specs/REST-Service/Tech-Stack.md` - rustls migration guidance
 - [patchelf documentation](https://github.com/NixOS/patchelf)
 - [musl libc](https://musl.libc.org/)
 - [rustls](https://github.com/rustls/rustls) - Pure Rust TLS implementation

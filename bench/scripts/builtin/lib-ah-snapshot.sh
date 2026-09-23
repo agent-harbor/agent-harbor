@@ -92,7 +92,7 @@ print(total)
 # `--cache-modes warm-overlay` needs a host-side build cache to exist BEFORE
 # the measured work starts, so the sandbox can be handed it as `--overlay
 # <dir>` (the "Overlay-backed cache" class in
-# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §5.2: reads fall
+# specs/Sandboxing/Local-Sandboxing-on-Windows.md §5.2: reads fall
 # through to the host cache, writes copy up into the session upper and are
 # discarded at teardown).
 #

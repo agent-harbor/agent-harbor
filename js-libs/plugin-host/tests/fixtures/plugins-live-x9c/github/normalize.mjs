@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Pure normalization: RECORDED GitHub REST JSON -> the frozen `forge.provider@1`
-// common model (see specs/Public/Forge-CI-Provider-Contracts.md). No I/O, no
+// common model (see specs/Forge-CI-Provider-Contracts.md). No I/O, no
 // token — this is the seam a T1 producer-golden test pins. `github` and `gitlab`
 // emit the IDENTICAL shape from different raw field names, which is what lets the
 // `repo-stats` aggregator stay platform-agnostic.
@@ -135,7 +135,7 @@ function reviewDecision(state) {
 
 /**
  * Normalize a RECORDED GitHub **webhook** payload (F3) into `forge.provider@1`
- * `ForgeEvent`s (see specs/Public/Forge-CI-Provider-Contracts.md §Events). Pure —
+ * `ForgeEvent`s (see specs/Forge-CI-Provider-Contracts.md §Events). Pure —
  * no I/O, no token — the seam a provider-golden test pins. Returns the payload's
  * `repo` (for subscription matching) plus the emitted events:
  *

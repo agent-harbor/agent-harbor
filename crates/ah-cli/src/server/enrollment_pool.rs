@@ -77,6 +77,25 @@ pub struct EnrollmentRuntimeStatus {
     /// to shut down gracefully. The supervisor loop exits as soon as
     /// it sees this flag.
     pub svid_revoked: bool,
+    /// Fleet Connect M3: how many times this enrollment has asked the
+    /// self-enroll mint for replacement identity material after the
+    /// server refused the one it held (§2.4.1 "long absence"). Reset
+    /// to 0 only when the access point has actually **accepted** this
+    /// identity, so it measures the *current* recovery episode rather
+    /// than the enrollment's whole life — and so a failed handshake
+    /// between two refusals cannot restart the schedule at zero.
+    ///
+    /// It is also the rate limiter's counter, and it is carried out
+    /// through [`crate::enroll::control_protocol::EnrollmentStatus`]
+    /// to `ah enroll status`, so a user looking at a machine that is
+    /// not connecting can tell a re-mint that is being backed off from
+    /// one that has not been attempted at all.
+    pub remint_attempts: u32,
+    /// Fleet Connect M3: re-mints that actually produced a fresh
+    /// capability. Monotonic for the life of the task, and likewise
+    /// reported by `ah enroll status`: `attempts` without `succeeded`
+    /// is a mint the server keeps refusing.
+    pub remints_succeeded: u64,
 }
 
 /// Lifecycle state of a per-enrollment task. Maps loosely to
@@ -88,8 +107,16 @@ pub struct EnrollmentRuntimeStatus {
 pub enum RuntimeState {
     /// Task started but has not yet completed its first connect.
     Connecting,
-    /// QUIC connection up; `Hello` has been sent and heartbeats are
-    /// flowing.
+    /// The connector returned a live QUIC connection for this
+    /// enrollment.
+    ///
+    /// Note what this does **not** claim: the state is published the
+    /// moment `connect` returns, which is strictly before
+    /// `drive_connection` sends the `Hello`, so a task reporting
+    /// `Available` may not yet have been authorized by the access
+    /// point — an identity refusal moves it straight to `Lost`. A
+    /// caller that needs "the server has answered" must observe the
+    /// server, not this field.
     Available,
     /// QUIC connection is up but heartbeats / streams are failing; we
     /// stay in this state during the reconnect backoff.
@@ -111,8 +138,54 @@ pub struct EnrollmentHandle {
     pub entry: EnrollmentEntry,
     pub status: Arc<RwLock<EnrollmentRuntimeStatus>>,
     pub notify_reload: Arc<Notify>,
+    /// Fleet Connect M2: the live QUIC connection and the identity its `Hello`
+    /// claimed, published by [`drive_connection`] once the `HelloAck` lands and
+    /// cleared the moment that connection ends.
+    ///
+    /// This exists so [`broadcast_goodbye`] can put a real `Goodbye` frame on
+    /// the wire at shutdown. Before M2 the connection was private to
+    /// `drive_connection` and the "Goodbye" was a log line only, which meant the
+    /// server learned an executor was gone by waiting out its heartbeat —
+    /// exactly the delay Auto-Daemonization.md §_Automatic fleet enrollment_
+    /// step 4 exists to remove.
+    pub live: Arc<RwLock<Option<LiveConnection>>>,
     abort: AbortHandle,
     spawned_at: Instant,
+}
+
+/// A connected enrollment: the QUIC connection plus the authorization context
+/// the `Goodbye` must echo back (the access point validates the tenant on
+/// every control message).
+#[derive(Clone)]
+pub struct LiveConnection {
+    pub conn: quinn::Connection,
+    pub executor_id: String,
+    pub org_id: String,
+    pub project_id: Option<String>,
+}
+
+/// The shared per-enrollment handles one task owns, created together in
+/// [`EnrollmentPool::spawn_task`] and threaded through the task body.
+///
+/// Bundled rather than passed one by one because the supervisor and the
+/// connection driver each need all four, and a seven- or eight-parameter
+/// signature is where a mis-ordered `Arc` stops being a compile error.
+pub struct TaskChannels {
+    /// Runtime telemetry surfaced by `ah enroll status`.
+    pub status: Arc<RwLock<EnrollmentRuntimeStatus>>,
+    /// Poked by [`EnrollmentPool::reload`] and [`EnrollmentPool::set_state`].
+    pub notify_reload: Arc<Notify>,
+    /// LR1 idle-shutdown counters for this enrollment.
+    pub activity: Arc<Mutex<EnrollmentActivity>>,
+    /// Fleet Connect M2: the live connection the shutdown Goodbye is sent on.
+    pub live: Arc<RwLock<Option<LiveConnection>>>,
+    /// Executor-Enrollment §6.7.1: buffered terminal `ExecuteAgent` results.
+    ///
+    /// Owned **per enrollment, not per connection** — that is the entire point.
+    /// A reattaching server fetches the result on a *different* QUIC connection
+    /// than the one that carried the request, so the store has to outlive the
+    /// connection that died.
+    pub agent_results: Arc<crate::server::agent_result_retention::AgentResultRetention>,
 }
 
 impl EnrollmentHandle {
@@ -125,6 +198,11 @@ impl EnrollmentHandle {
     /// Currently-observed runtime state. Cheap clone.
     pub async fn current_status(&self) -> EnrollmentRuntimeStatus {
         self.status.read().await.clone()
+    }
+
+    /// The live connection, if this enrollment currently has one.
+    pub async fn live_connection(&self) -> Option<LiveConnection> {
+        self.live.read().await.clone()
     }
 }
 
@@ -149,6 +227,104 @@ pub trait Connector: Send + Sync + 'static {
     /// the stub never produce revoked errors).
     fn last_error_is_revoked(&self) -> bool {
         false
+    }
+}
+
+/// Fleet Connect M3: how one enrollment recovers when the server refuses the
+/// identity it holds.
+///
+/// Executor-Enrollment.md §2.4.1 "long absence": the executor was `Reaped`, so
+/// §6.7.1 revoked its SVID; the daemon "notices the revocation on reconnect,
+/// transparently re-runs the §2.4.2 self-enroll mint, and gets a fresh SVID.
+/// Because the mint is keyed by the stable `device_id`, the server binds the new
+/// SVID to the **same executor row**."
+///
+/// It is a trait rather than a direct call into `crate::fleet` for two reasons.
+/// The pool is the §2.2 multiplexer and has no business knowing about platform
+/// sessions, the login store, or `enrollments.toml`; and the authority to
+/// re-mint is **provenance-scoped** — only the per-user daemon may re-mint, and
+/// only its own `auto` rows (§2.4.4) — so "can this enrollment re-mint?" is
+/// exactly "did whoever built this pool install a recovery?". A pool built with
+/// none (the operator-installed `ah server enrollment-agent`, and every existing
+/// test fixture) keeps §6.7.1's original behaviour verbatim: mark **that**
+/// enrollment terminal and stop its reconnect loop.
+#[async_trait]
+pub trait RevocationRecovery: Send + Sync + 'static {
+    /// Obtain replacement identity material for `entry` and return the row as
+    /// it now stands.
+    ///
+    /// Implementations must leave the enrollment ready to redeem on the next
+    /// connect attempt — stale SVID removed, fresh capability staged — and must
+    /// persist whatever the registry needs to survive a daemon restart.
+    ///
+    /// The two failure shapes are [`RemintRefusal`]'s, and the distinction is
+    /// the whole of §2.4.5's "fails closed with a diagnostic naming the policy".
+    async fn remint(
+        &self,
+        entry: &EnrollmentEntry,
+    ) -> std::result::Result<EnrollmentEntry, RemintRefusal>;
+}
+
+/// Why a re-mint did not produce replacement identity material.
+///
+/// Executor-Enrollment.md §2.4.5 ends with a requirement the backoff alone
+/// cannot meet: "a tenant that does not want personal laptops in its fleet at
+/// all revokes `executor.self_enroll` org-wide, and the daemon's self-enrollment
+/// then **fails closed with a diagnostic naming the policy** — it does not
+/// silently fall back to an unauthenticated local-only mode." A daemon that
+/// answers an administrator's org-wide decision by retrying forever at the 60 s
+/// cap is not failing closed; it is failing loudly and indefinitely, against an
+/// endpoint whose answer cannot change until a human changes it.
+///
+/// So the two are separate answers rather than one error string. Everything a
+/// later attempt might fix — offline, a 5xx, a 429, an expired login — is
+/// [`RemintRefusal::Transient`] and keeps the existing rate-limited retry.
+/// A `403 self_enroll_forbidden` is [`RemintRefusal::PolicyDenied`]: the episode
+/// ends, the policy's name is recorded where `ah enroll status` will read it,
+/// and the mint endpoint is left alone.
+#[derive(Debug)]
+pub enum RemintRefusal {
+    /// A later attempt may succeed. Retried under
+    /// [`PoolConfig::remint_backoff`].
+    Transient(anyhow::Error),
+    /// The tenant withholds the verb. Retrying cannot change the answer, so the
+    /// recovery episode stops here.
+    PolicyDenied {
+        /// The organization policy that withheld `executor.self_enroll`, named
+        /// so an administrator can look the thing up rather than guess.
+        policy: String,
+        /// The server's own words, carried verbatim into the diagnostic.
+        detail: String,
+    },
+}
+
+/// The sentence a recorded [`RemintRefusal::PolicyDenied`] starts with.
+///
+/// `ah server remote-tasks status` has to tell "the tenant withholds this verb"
+/// apart from "the network was down" while reading a row that only carries the
+/// rendered string. A shared constant is what keeps the writer and the reader
+/// from drifting into two different sentences.
+pub const POLICY_DENIED_MARKER: &str = "self-enrollment is withheld by organization policy";
+
+impl std::fmt::Display for RemintRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(err) => write!(f, "{err:#}"),
+            Self::PolicyDenied { policy, detail } => {
+                write!(f, "{POLICY_DENIED_MARKER} `{policy}`: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RemintRefusal {}
+
+impl From<anyhow::Error> for RemintRefusal {
+    /// Anything an implementation reports with `?` is transient unless it says
+    /// otherwise — the safe default, because treating an unclassified failure as
+    /// terminal would strand a machine over a blip.
+    fn from(err: anyhow::Error) -> Self {
+        Self::Transient(err)
     }
 }
 
@@ -285,6 +461,23 @@ pub struct PoolConfig {
     pub connector: Arc<dyn Connector>,
     pub backoff: BackoffPolicy,
     pub heartbeat: HeartbeatPolicy,
+    /// Fleet Connect M3: how this pool's enrollments recover from a
+    /// server-side revocation. `None` — the default, and what the
+    /// operator-installed enrollment daemon uses — keeps §6.7.1's original
+    /// behaviour: the affected enrollment goes terminal and its siblings are
+    /// untouched. See [`RevocationRecovery`].
+    pub remint: Option<Arc<dyn RevocationRecovery>>,
+    /// Fleet Connect M3: the rate limit on [`PoolConfig::remint`].
+    ///
+    /// Deliberately the same [`BackoffPolicy`] shape as the reconnect schedule
+    /// rather than a second bespoke knob — the question is identical ("how long
+    /// before the next attempt at something that just failed?") and one type
+    /// means one place for the schedule, the cap and the jitter to be right.
+    /// The **first** re-mint of an episode is not delayed: a laptop waking up
+    /// after its identity was reaped should rejoin the fleet immediately. It is
+    /// the *repeat* that is throttled, which is what keeps a persistently
+    /// revoked device from hammering the mint endpoint.
+    pub remint_backoff: BackoffPolicy,
 }
 
 impl PoolConfig {
@@ -293,6 +486,8 @@ impl PoolConfig {
             connector,
             backoff: BackoffPolicy::production(),
             heartbeat: HeartbeatPolicy::production(),
+            remint: None,
+            remint_backoff: BackoffPolicy::production(),
         }
     }
 
@@ -303,6 +498,18 @@ impl PoolConfig {
 
     pub fn with_heartbeat(mut self, heartbeat: HeartbeatPolicy) -> Self {
         self.heartbeat = heartbeat;
+        self
+    }
+
+    /// Install the §2.4.1 revocation recovery for every enrollment in this pool.
+    pub fn with_revocation_recovery(mut self, remint: Arc<dyn RevocationRecovery>) -> Self {
+        self.remint = Some(remint);
+        self
+    }
+
+    /// Override the rate limit applied to [`PoolConfig::remint`].
+    pub fn with_remint_backoff(mut self, remint_backoff: BackoffPolicy) -> Self {
+        self.remint_backoff = remint_backoff;
         self
     }
 }
@@ -672,6 +879,8 @@ impl EnrollmentPool {
             reconnect_attempts: 0,
             backoff_trace: Vec::new(),
             svid_revoked: false,
+            remint_attempts: 0,
+            remints_succeeded: 0,
         }));
         let notify_reload = Arc::new(Notify::new());
 
@@ -683,12 +892,31 @@ impl EnrollmentPool {
         let activity_entry = Arc::new(Mutex::new(EnrollmentActivity::default()));
         self.activity.write().await.insert(entry.name.clone(), activity_entry.clone());
 
+        let live: Arc<RwLock<Option<LiveConnection>>> = Arc::new(RwLock::new(None));
+
         let task_status = status.clone();
-        let task_notify = notify_reload.clone();
         let task_entry = entry.clone();
         let task_config = self.config.clone();
         let task_name = entry.name.clone();
-        let task_activity = activity_entry.clone();
+        // Executor-Enrollment §6.7.1: one retention store per enrollment, created
+        // here so it survives every reconnect this task performs. Its LR1
+        // activity reservation keeps the idle-shutdown ticker from stopping the
+        // daemon while an agent works on a dead connection, or while a finished
+        // result is waiting for the server to reattach and collect it.
+        let agent_results = Arc::new(
+            crate::server::agent_result_retention::AgentResultRetention::new(
+                crate::server::agent_result_retention::RetentionPolicy::production(),
+            )
+            .with_activity(activity_entry.clone()),
+        );
+
+        let task_channels = TaskChannels {
+            status: status.clone(),
+            notify_reload: notify_reload.clone(),
+            activity: activity_entry.clone(),
+            live: live.clone(),
+            agent_results,
+        };
 
         let mut join_set = self.join_set.lock().await;
         let abort = join_set.spawn(async move {
@@ -699,14 +927,8 @@ impl EnrollmentPool {
             // reason and lets the supervisor restart cleanly.
             use futures_util::FutureExt;
             let task_name_inner = task_name.clone();
-            let inner = run_enrollment_task(
-                task_name.clone(),
-                task_entry,
-                task_status.clone(),
-                task_notify,
-                task_config,
-                task_activity,
-            );
+            let inner =
+                run_enrollment_task(task_name.clone(), task_entry, task_channels, task_config);
             let result = std::panic::AssertUnwindSafe(inner).catch_unwind().await;
             let reason = match result {
                 Ok(()) => "exited normally".to_string(),
@@ -739,6 +961,7 @@ impl EnrollmentPool {
             entry,
             status,
             notify_reload,
+            live,
             abort,
             spawned_at: Instant::now(),
         });
@@ -758,26 +981,86 @@ impl EnrollmentPool {
     }
 }
 
+/// What ended one pass through the connect/serve cycle.
+///
+/// Fleet Connect M3 exists because these two were previously indistinguishable:
+/// a refused identity came back from `drive_connection` as "the connection
+/// ended", and the supervisor answered it with the §6.7.1 reconnect schedule —
+/// an endless loop against material the server had already decided it would
+/// never accept again.
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectionOutcome {
+    /// The access point **accepted** this enrollment's identity and the
+    /// connection later ended for a reason a reconnect can fix. Reaching this
+    /// state is the proof that any revocation episode in progress is over.
+    Disconnected,
+    /// The `Hello`/`HelloAck` exchange failed without the access point saying
+    /// anything about the identity — a stream error, or a rejection about this
+    /// *attempt* (wrong tenant, the gateway claim is held by another node).
+    ///
+    /// A reconnect can fix it, exactly as [`ConnectionOutcome::Disconnected`]
+    /// can, but it is deliberately a distinct answer: the identity was never
+    /// accepted, so it must NOT clear the re-mint rate limit's counter. Folding
+    /// the two together let one transport hiccup between two refusals restart
+    /// the mint schedule at zero, which is precisely the unthrottled mint loop
+    /// the limit exists to prevent.
+    HandshakeFailed,
+    /// The server refused the identity itself (§2.4.1 long absence). Carries the
+    /// refusal the peer sent, for the status surface.
+    IdentityRefused(String),
+}
+
+/// What the supervisor should do after a refused identity.
+enum RecoveryDecision {
+    /// Identity material was replaced; reconnect immediately with `entry`.
+    Reconnect(Box<EnrollmentEntry>),
+    /// This enrollment cannot recover here. §6.7.1: mark **that** enrollment
+    /// terminal and stop its reconnect loop, leaving every sibling alone.
+    Terminal,
+    /// The operator paused this enrollment while the episode was running. Hand
+    /// control back to the supervisor, whose loop head parks on `notify_reload`
+    /// until it is resumed. This is not terminal: a resumed enrollment re-enters
+    /// recovery on its next refusal.
+    Paused,
+}
+
 /// Per-enrollment task body. Runs an unbounded
-/// `connect → hello → heartbeat → (disconnect) → backoff` loop. The
-/// loop exits cleanly when the connector reports a revoked SVID (the
-/// daemon emits a structured "svid revoked" log line and the systemd
-/// unit's `Restart=` policy takes over). Other exits — panic (handled
+/// `connect → hello → heartbeat → (disconnect) → backoff` loop.
+///
+/// The loop exits cleanly when the server refuses this enrollment's identity
+/// **and** the pool has no [`RevocationRecovery`] to replace it with (the daemon
+/// emits a structured "svid revoked" log line and the systemd unit's `Restart=`
+/// policy takes over). With a recovery installed — the per-user daemon's pool,
+/// Fleet Connect M3 — the refusal instead drives a rate-limited re-mint and the
+/// loop continues with fresh material. Either way the handling is **scoped to
+/// this task**: §6.7.1 requires the parent process and every other multiplexed
+/// enrollment to survive one server's revocation. Other exits — panic (handled
 /// in [`EnrollmentPool::spawn_task`]) and task-abort (initiated by the
 /// supervisor on tear-down) — are unchanged.
 async fn run_enrollment_task(
     name: String,
     entry: EnrollmentEntry,
-    status: Arc<RwLock<EnrollmentRuntimeStatus>>,
-    notify_reload: Arc<Notify>,
+    channels: TaskChannels,
     config: PoolConfig,
-    activity: Arc<Mutex<EnrollmentActivity>>,
 ) {
+    let mut entry = entry;
+    let TaskChannels {
+        status,
+        notify_reload,
+        activity,
+        live,
+        agent_results,
+    } = channels;
     // 1-indexed attempt counter that drives the
     // `BackoffPolicy::delay_for_attempt` schedule. The first connect
     // happens immediately (no delay); each failed attempt advances the
     // counter so subsequent waits walk the §6.7.1 schedule.
     let mut attempt: usize = 0;
+    // Fleet Connect M3: re-mints performed during the *current* revocation
+    // episode. Drives the mint rate limit (`config.remint_backoff`) and is
+    // cleared the moment a connection is accepted, so an enrollment that
+    // recovers does not carry a penalty into its next, unrelated outage.
+    let mut remint_attempts: usize = 0;
 
     loop {
         // If we're paused, just wait for a wake-up.
@@ -828,58 +1111,118 @@ async fn run_enrollment_task(
                     "QUIC connection up; entering heartbeat loop"
                 );
 
-                drive_connection(
+                let outcome = drive_connection(
                     &name,
                     &entry,
                     &conn,
-                    &status,
-                    &notify_reload,
+                    &DriveHandles {
+                        status: &status,
+                        notify_reload: &notify_reload,
+                        activity: &activity,
+                        live: &live,
+                        agent_results: &agent_results,
+                    },
                     config.heartbeat,
-                    &activity,
                 )
                 .await;
 
-                // drive_connection returned → the connection ended
-                // (closed by peer, or the supervisor poked us). Set
-                // `attempt` so the next iteration applies the first
-                // step of the §6.7.1 backoff schedule rather than
-                // racing in with a zero-delay retry.
-                let mut s = status.write().await;
-                s.state = RuntimeState::Degraded;
-                s.stable_id = None;
-                attempt = 1;
+                match outcome {
+                    ConnectionOutcome::Disconnected => {
+                        // The connection ended (closed by peer, or the
+                        // supervisor poked us). Set `attempt` so the next
+                        // iteration applies the first step of the §6.7.1
+                        // backoff schedule rather than racing in with a
+                        // zero-delay retry.
+                        let mut s = status.write().await;
+                        s.state = RuntimeState::Degraded;
+                        s.stable_id = None;
+                        // The access point ACCEPTED this identity, so the
+                        // current revocation episode (if any) is over.
+                        s.remint_attempts = 0;
+                        drop(s);
+                        remint_attempts = 0;
+                        attempt = 1;
+                    }
+                    ConnectionOutcome::HandshakeFailed => {
+                        // Same reconnect treatment, but the episode counter
+                        // stands: nothing here says the server would accept
+                        // this identity.
+                        let mut s = status.write().await;
+                        s.state = RuntimeState::Degraded;
+                        s.stable_id = None;
+                        drop(s);
+                        attempt = 1;
+                    }
+                    ConnectionOutcome::IdentityRefused(reason) => {
+                        match recover_refused_identity(
+                            &name,
+                            &entry,
+                            &reason,
+                            &status,
+                            &notify_reload,
+                            &config,
+                            &mut remint_attempts,
+                        )
+                        .await
+                        {
+                            RecoveryDecision::Reconnect(fresh) => {
+                                entry = *fresh;
+                                // Fresh material: dial it now rather than
+                                // serving out a backoff earned by the identity
+                                // we just replaced.
+                                attempt = 0;
+                                continue;
+                            }
+                            RecoveryDecision::Terminal => return,
+                            // The loop head parks a paused enrollment on
+                            // `notify_reload`; going there is the whole answer.
+                            RecoveryDecision::Paused => continue,
+                        }
+                    }
+                }
             }
             Err(err) => {
                 let err_chain = format!("{err:#}");
-                // M14: terminal SVID-revoked error → graceful shutdown.
-                let revoked = config.connector.last_error_is_revoked();
-                if revoked {
+                // The identity material itself is refused (the identity
+                // provider reports it revoked or expired). Same §2.4.1 problem
+                // the `IdentityRefused` arm handles, detected one layer lower,
+                // so it goes through the same recovery rather than a second
+                // policy: without a recovery installed this is M14's graceful
+                // shutdown, verbatim.
+                if config.connector.last_error_is_revoked() {
+                    match recover_refused_identity(
+                        &name,
+                        &entry,
+                        &err_chain,
+                        &status,
+                        &notify_reload,
+                        &config,
+                        &mut remint_attempts,
+                    )
+                    .await
+                    {
+                        RecoveryDecision::Reconnect(fresh) => {
+                            entry = *fresh;
+                            attempt = 0;
+                            continue;
+                        }
+                        RecoveryDecision::Terminal => return,
+                        RecoveryDecision::Paused => continue,
+                    }
+                } else {
                     warn!(
                         component = "ah-enrollment-pool",
                         enrollment = %name,
-                        reason = "svid revoked",
                         error = %err_chain,
-                        "shutting down: SVID has been revoked by the server"
+                        attempt = attempt + 1,
+                        "connect attempt failed; will back off"
                     );
                     let mut s = status.write().await;
                     s.state = RuntimeState::Lost;
-                    s.last_error = Some(format!("svid revoked: {err_chain}"));
-                    s.svid_revoked = true;
-                    return;
+                    s.last_error = Some(err_chain);
+                    s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
+                    attempt = attempt.saturating_add(1);
                 }
-
-                warn!(
-                    component = "ah-enrollment-pool",
-                    enrollment = %name,
-                    error = %err_chain,
-                    attempt = attempt + 1,
-                    "connect attempt failed; will back off"
-                );
-                let mut s = status.write().await;
-                s.state = RuntimeState::Lost;
-                s.last_error = Some(err_chain);
-                s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
-                attempt = attempt.saturating_add(1);
             }
         }
 
@@ -907,6 +1250,185 @@ async fn run_enrollment_task(
         tokio::select! {
             _ = tokio::time::sleep(jittered) => {}
             _ = notify_reload.notified() => {}
+        }
+    }
+}
+
+/// Fleet Connect M3: drive one revocation-recovery episode for a single
+/// enrollment (Executor-Enrollment.md §2.4.1 "long absence").
+///
+/// The episode is deliberately **contained here** rather than folded into the
+/// supervisor's reconnect loop. Once the server has refused the identity,
+/// dialing again with the same material is pointless — it is refused again, by
+/// construction — so the only thing worth retrying is the mint, and this
+/// function retries exactly that, under [`PoolConfig::remint_backoff`], until it
+/// has fresh material to hand back. §6.7.1's scoping is what the containment
+/// buys: everything this function touches belongs to one task, so a revocation
+/// on one server cannot reach the daemon process or any sibling enrollment's
+/// live connection.
+///
+/// `remint_attempts` is the caller's, not this function's, because the rate
+/// limit has to survive the episode: a device whose freshly minted SVID is
+/// refused the moment it presents it would otherwise restart the schedule at
+/// zero every round trip and mint on every retry, which is precisely what the
+/// limit exists to prevent. It is reset only when a connection is actually
+/// accepted.
+///
+/// Containment cuts both ways, and an episode that owns its own loop owns the
+/// two ways out of it that the supervisor would otherwise have noticed:
+///
+/// * **A pause.** `EnrollmentPool::set_state` publishes `Paused` and pokes
+///   `notify_reload` — the same `Notify` this loop waits on — so an episode that
+///   did not re-read the state would answer a pause by minting *sooner*. It is
+///   re-read before every mint, and [`RecoveryDecision::Paused`] hands control
+///   back to the supervisor's parking loop.
+/// * **A terminal refusal.** A mint the tenant's policy withholds
+///   ([`RemintRefusal::PolicyDenied`]) cannot be fixed by waiting, so §2.4.5's
+///   "fail closed with a diagnostic naming the policy" ends the episode instead
+///   of retrying at the 60 s cap forever.
+#[allow(clippy::too_many_arguments)]
+async fn recover_refused_identity(
+    name: &str,
+    entry: &EnrollmentEntry,
+    reason: &str,
+    status: &Arc<RwLock<EnrollmentRuntimeStatus>>,
+    notify_reload: &Arc<Notify>,
+    config: &PoolConfig,
+    remint_attempts: &mut usize,
+) -> RecoveryDecision {
+    {
+        let mut s = status.write().await;
+        // A pause that landed while the connection was being refused must not be
+        // overwritten by the refusal record, or the loop below would read `Lost`
+        // and mint once against an enrollment the operator has stopped. The
+        // refusal itself is still recorded — `last_error` and `svid_revoked` are
+        // what the refusal *observed*, and they stay true of a paused row — but
+        // `Paused` is the operator's decision and outranks this task's view of
+        // the connection.
+        if !matches!(s.state, RuntimeState::Paused) {
+            s.state = RuntimeState::Lost;
+        }
+        s.stable_id = None;
+        s.last_error = Some(format!("svid revoked: {reason}"));
+        s.svid_revoked = true;
+    }
+
+    let Some(recovery) = config.remint.clone() else {
+        // §6.7.1 verbatim, and the behaviour every pre-M3 caller keeps: "mark
+        // that enrollment terminal and stop its reconnect loop — but the parent
+        // daemon process keeps running to service every other multiplexed
+        // enrollment."
+        warn!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            reason = "svid revoked",
+            error = %reason,
+            "enrollment is terminal: the server refused this identity and this pool \
+             has no self-enroll recovery; siblings are unaffected"
+        );
+        return RecoveryDecision::Terminal;
+    };
+
+    // A paused enrollment mints nothing. This is checked here rather than only
+    // in the supervisor's loop head because `notify_reload` is shared: the very
+    // poke `set_state` sends to publish a pause is the one that CUTS the wait
+    // below short, so an episode that did not re-read the state would answer
+    // "you have been paused" by minting sooner — and, because each successful
+    // mint hands back a `Reconnect` that starts the cycle again, would keep
+    // doing so for as long as the server kept refusing.
+    macro_rules! stop_if_paused {
+        () => {
+            if matches!(status.read().await.state, RuntimeState::Paused) {
+                info!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempts = *remint_attempts,
+                    "enrollment was paused mid-recovery; ending the re-mint episode \
+                     without asking the mint again"
+                );
+                return RecoveryDecision::Paused;
+            }
+        };
+    }
+
+    loop {
+        stop_if_paused!();
+
+        // Rate limit. Attempt 0 of an episode is not delayed — a laptop waking
+        // up after its identity was reaped should rejoin at once — and every
+        // repeat walks the schedule, jittered so a fleet that lost its
+        // identities together does not re-mint in lockstep.
+        let delay = config.remint_backoff.delay_for_attempt_jittered(*remint_attempts);
+        if !delay.is_zero() {
+            info!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                attempt = *remint_attempts + 1,
+                delay_ms = delay.as_millis() as u64,
+                "rate-limiting the self-enroll re-mint after a refused identity"
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = notify_reload.notified() => {}
+            }
+            // Re-read after the wait: see above — the wake-up may BE the pause.
+            stop_if_paused!();
+        }
+        *remint_attempts = remint_attempts.saturating_add(1);
+        {
+            let mut s = status.write().await;
+            s.remint_attempts = (*remint_attempts).min(u32::MAX as usize) as u32;
+        }
+
+        match recovery.remint(entry).await {
+            Ok(fresh) => {
+                info!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempt = *remint_attempts,
+                    "re-ran the self-enroll mint after a refused identity; reconnecting \
+                     with fresh material"
+                );
+                let mut s = status.write().await;
+                s.svid_revoked = false;
+                s.last_error = None;
+                s.remints_succeeded = s.remints_succeeded.saturating_add(1);
+                drop(s);
+                return RecoveryDecision::Reconnect(Box::new(fresh));
+            }
+            // §2.4.5's fail-closed exit. The tenant withholds the verb, so the
+            // next request would be refused for the same reason by the same
+            // policy; the episode stops and the diagnostic names the policy, on
+            // the row `ah enroll status` reads.
+            Err(RemintRefusal::PolicyDenied { policy, detail }) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempt = *remint_attempts,
+                    policy = %policy,
+                    error = %detail,
+                    "self-enrollment is withheld by organization policy; this enrollment \
+                     is terminal and no further mint will be attempted"
+                );
+                let mut s = status.write().await;
+                s.last_error = Some(format!(
+                    "self-enrollment is withheld by organization policy `{policy}`: {detail}"
+                ));
+                drop(s);
+                return RecoveryDecision::Terminal;
+            }
+            Err(refusal) => {
+                let err_chain = refusal.to_string();
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    attempt = *remint_attempts,
+                    error = %err_chain,
+                    "self-enroll re-mint failed; will retry under the mint rate limit"
+                );
+                let mut s = status.write().await;
+                s.last_error = Some(format!("re-mint failed: {err_chain}"));
+            }
         }
     }
 }
@@ -945,7 +1467,7 @@ static EXECUTOR_JOURNAL_RECOVERED: std::sync::atomic::AtomicBool =
 
 async fn build_executor_epoch_fence()
 -> Option<crate::server::pull_rpc_dispatcher::ExecutorEpochFence> {
-    let db_path = ah_daemon::recorder::default_daemon_db_path();
+    let db_path = ah_server::recorder::default_daemon_db_path();
     if let Some(parent) = db_path.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             warn!(
@@ -997,15 +1519,29 @@ async fn build_executor_epoch_fence()
     }
 }
 
+/// Borrowed view of [`TaskChannels`] for the duration of one connection.
+struct DriveHandles<'a> {
+    status: &'a Arc<RwLock<EnrollmentRuntimeStatus>>,
+    notify_reload: &'a Arc<Notify>,
+    activity: &'a Arc<Mutex<EnrollmentActivity>>,
+    live: &'a Arc<RwLock<Option<LiveConnection>>>,
+    agent_results: &'a Arc<crate::server::agent_result_retention::AgentResultRetention>,
+}
+
 async fn drive_connection(
     name: &str,
     entry: &EnrollmentEntry,
     conn: &quinn::Connection,
-    status: &Arc<RwLock<EnrollmentRuntimeStatus>>,
-    notify_reload: &Arc<Notify>,
+    handles: &DriveHandles<'_>,
     heartbeat: HeartbeatPolicy,
-    activity: &Arc<Mutex<EnrollmentActivity>>,
-) {
+) -> ConnectionOutcome {
+    let DriveHandles {
+        status,
+        notify_reload,
+        activity,
+        live,
+        agent_results,
+    } = handles;
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, org_id, project_id are pinned there by the
     // REST `/vm-sessions/launch` mint step). Falls back to the
@@ -1013,14 +1549,30 @@ async fn drive_connection(
     // that don't have a bootstrap payload on disk.
     let hello_ident = derive_hello_identity(entry).await;
 
-    if let Err(err) = send_hello_and_await_ack(name, conn, &hello_ident).await {
-        warn!(
-            component = "ah-enrollment-pool",
-            enrollment = %name,
-            error = %err,
-            "Hello/HelloAck handshake failed; treating as disconnect"
-        );
-        return;
+    match send_hello_and_await_ack(name, conn, &hello_ident).await {
+        Ok(HelloOutcome::Accepted) => {}
+        // Fleet Connect M3 / §2.4.1: the server did not refuse *this attempt*,
+        // it refused the identity. Reconnecting cannot fix that; the caller
+        // re-runs the §2.4.2 mint instead.
+        Ok(HelloOutcome::IdentityRefused(reason)) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                executor_id = %hello_ident.executor_id,
+                reason = %reason,
+                "the access point refused this enrollment's SVID"
+            );
+            return ConnectionOutcome::IdentityRefused(reason);
+        }
+        Err(err) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                error = %err,
+                "Hello/HelloAck handshake failed; treating as disconnect"
+            );
+            return ConnectionOutcome::HandshakeFailed;
+        }
     }
 
     info!(
@@ -1030,6 +1582,28 @@ async fn drive_connection(
         org_id = %hello_ident.org_id,
         "Hello acknowledged; entering heartbeat loop"
     );
+
+    // Fleet Connect M2: publish the live connection so the shutdown path can
+    // send a real `Goodbye` on it. Cleared on every exit from this function by
+    // the guard below, so a stale connection can never be announced to.
+    *live.write().await = Some(LiveConnection {
+        conn: conn.clone(),
+        executor_id: hello_ident.executor_id.clone(),
+        org_id: hello_ident.org_id.clone(),
+        project_id: hello_ident.project_id.clone(),
+    });
+    let live_slot: Arc<RwLock<Option<LiveConnection>>> = (*live).clone();
+    let _live_guard = scopeguard::guard((), move |()| {
+        // `drive_connection` is not `async fn drop`-capable, so clear the slot
+        // from a detached task. It is a single write to an `RwLock<Option<_>>`
+        // and the supervisor's next connect overwrites it regardless, so a lost
+        // race here degrades to "the slot briefly names a closed connection" —
+        // and `broadcast_goodbye` already tolerates a closed connection.
+        let live_slot = live_slot.clone();
+        tokio::spawn(async move {
+            *live_slot.write().await = None;
+        });
+    });
 
     // SC7 / M15: spawn the in-VM pull-RPC dispatcher. It accepts each
     // inbound bidi stream (the host opens one per RPC, e.g.
@@ -1058,10 +1632,21 @@ async fn drive_connection(
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }
-    let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
-        Arc::new(in_vm_services);
+    // Executor-Enrollment §6.7.1: wrap the in-VM services so `ExecuteAgent` runs
+    // detached from this connection's stream handler and its terminal result is
+    // buffered for a bounded window. Without this, the agent's exit code, stdout,
+    // stderr and every `--collect-output-file` payload exist only inside the
+    // single socket write on the connection that carried the request — so a
+    // mid-run reconnect discarded finished work. The store comes from the
+    // enrollment task, so it outlives this connection.
+    let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> = Arc::new(
+        crate::server::agent_result_retention::RetainingLocalServices::new(
+            Arc::new(in_vm_services),
+            (*agent_results).clone(),
+        ),
+    );
     let dispatcher_conn = conn.clone();
-    let dispatcher_activity = activity.clone();
+    let dispatcher_activity: Arc<Mutex<EnrollmentActivity>> = (*activity).clone();
 
     // M4 §4: build the executor-side epoch fence over a DURABLE executor-local
     // DB so a stale-epoch RPC is rejected in production AND the highest-accepted
@@ -1115,7 +1700,7 @@ async fn drive_connection(
                         enrollment = %name,
                         "peer closed connection; will reconnect"
                     );
-                    return;
+                    return ConnectionOutcome::Disconnected;
                 }
                 // Open a short uni stream and write a heartbeat marker.
                 // The marker is a single byte — tests count writes via
@@ -1138,7 +1723,7 @@ async fn drive_connection(
                             error = %err,
                             "heartbeat stream open failed; treating as disconnect"
                         );
-                        return;
+                        return ConnectionOutcome::Disconnected;
                     }
                 }
             }
@@ -1148,14 +1733,14 @@ async fn drive_connection(
                     enrollment = %name,
                     "connection closed by peer"
                 );
-                return;
+                return ConnectionOutcome::Disconnected;
             }
             _ = notify_reload.notified() => {
                 // Reload poke; check if the parent wants us to pause.
                 let s = status.read().await;
                 if matches!(s.state, RuntimeState::Paused) {
                     drop(s);
-                    return;
+                    return ConnectionOutcome::Disconnected;
                 }
             }
         }
@@ -1267,11 +1852,25 @@ fn persisted_org_id(value: &serde_json::Value) -> Option<&str> {
         })
 }
 
+/// How the access point answered this enrollment's `Hello`.
+///
+/// Separating "refused my identity" from "refused this attempt" is the whole
+/// point: only the former is recoverable by re-running the §2.4.2 mint, and only
+/// the latter is recoverable by retrying with what is already on disk. Getting
+/// this wrong in either direction is a real failure — a missed refusal loops
+/// forever against a revoked SVID, a spurious one burns the user's §2.4.5
+/// rate-limit budget on a certificate they already hold.
+#[derive(Debug, PartialEq, Eq)]
+enum HelloOutcome {
+    Accepted,
+    IdentityRefused(String),
+}
+
 async fn send_hello_and_await_ack(
     name: &str,
     conn: &quinn::Connection,
     ident: &HelloIdentity,
-) -> Result<()> {
+) -> Result<HelloOutcome> {
     use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
     use anyhow::Context;
 
@@ -1319,13 +1918,14 @@ async fn send_hello_and_await_ack(
                 org_id = %ack.org_id,
                 "received HelloAck (authorized)"
             );
-            Ok(())
+            Ok(HelloOutcome::Accepted)
         }
         ControlMessage::HelloAck(ack) => {
-            anyhow::bail!(
-                "HelloAck rejected enrollment: {}",
-                ack.message.unwrap_or_else(|| "no detail".to_string())
-            )
+            let detail = ack.message.unwrap_or_else(|| "no detail".to_string());
+            if ah_connectivity::control_messages::hello_ack_refused_for_svid(Some(&detail)) {
+                return Ok(HelloOutcome::IdentityRefused(detail));
+            }
+            anyhow::bail!("HelloAck rejected enrollment: {detail}")
         }
         other => anyhow::bail!(
             "expected HelloAck reply, got {:?}",
@@ -1932,6 +2532,87 @@ pub mod production_connector {
         })
     }
 
+    /// Create `path` as a fresh inode with exactly `mode`, then write
+    /// `contents` into it.
+    ///
+    /// Both properties are load-bearing for the redemption path, which
+    /// persists a PEM **private key** into a directory whose traversability
+    /// depends on how the deployment provisioned the enclosing state tree:
+    ///
+    /// * The inode is created *with* its final permissions (the `O_CREAT`
+    ///   mode argument), never created loose and tightened afterwards. A
+    ///   `write()`-then-`chmod()` sequence leaves the key readable to every
+    ///   local user for the whole window between the two syscalls, because
+    ///   the creating `open()` applies the process umask (commonly `0022`,
+    ///   yielding `0644`).
+    /// * `create_new(true)` is `O_CREAT | O_EXCL`, which by POSIX never
+    ///   follows a symlink and never adopts an existing inode. A temporary
+    ///   path pre-planted by another local user therefore cannot redirect
+    ///   key material somewhere of their choosing, and cannot donate its own
+    ///   looser mode to our write. See
+    ///   <https://pubs.opengroup.org/onlinepubs/9699919799/functions/open.html>.
+    ///
+    /// The temporary names are deterministic (`cert.pem.tmp` and friends) so
+    /// that a crash-looping daemon reclaims one known leftover per file
+    /// instead of littering the identity dir with unbounded unique temps.
+    /// The cost is that a run which died between create and rename would
+    /// otherwise wedge every later attempt on `EEXIST`, so a leftover
+    /// *regular* file is unlinked first. That reclaim stays fail-closed: an
+    /// attacker who wins the race between the unlink and the exclusive
+    /// create can only make the create fail, never make it follow a symlink.
+    /// Anything that is not a regular file — a symlink, a directory, a FIFO
+    /// — is refused outright rather than unlinked, so this never deletes a
+    /// path whose meaning it does not own.
+    async fn write_identity_material(
+        path: &std::path::Path,
+        contents: &str,
+        mode: u32,
+    ) -> Result<(), anyhow::Error> {
+        use tokio::io::AsyncWriteExt as _;
+
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(meta) if meta.file_type().is_file() => {
+                tokio::fs::remove_file(path).await.with_context(|| {
+                    format!("reclaim stale temporary file `{}`", path.display())
+                })?;
+            }
+            Ok(meta) => {
+                let kind = if meta.file_type().is_symlink() {
+                    "a symlink"
+                } else if meta.is_dir() {
+                    "a directory"
+                } else {
+                    "not a regular file"
+                };
+                anyhow::bail!(
+                    "refusing to write identity material to `{}`: it already exists and is {kind}",
+                    path.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("stat temporary path `{}`", path.display()));
+            }
+        }
+
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(mode);
+        #[cfg(not(unix))]
+        let _ = mode;
+        let mut file = options
+            .open(path)
+            .await
+            .with_context(|| format!("exclusively create `{}`", path.display()))?;
+        file.write_all(contents.as_bytes())
+            .await
+            .with_context(|| format!("write `{}`", path.display()))?;
+        file.sync_all().await.with_context(|| format!("sync `{}`", path.display()))?;
+        Ok(())
+    }
+
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
     /// POST its JWT to the access point's
     /// `/api/v1/executors/enroll` endpoint, and persist the returned
@@ -2041,27 +2722,31 @@ pub mod production_connector {
         tokio::fs::create_dir_all(identity_dir)
             .await
             .with_context(|| format!("create identity dir `{}`", identity_dir.display()))?;
-        // Write to a tempfile + rename so a crash mid-write leaves no
-        // half-populated cert/key on disk.
-        let tmp_cert = cert_path.with_extension("pem.tmp");
-        let tmp_key = key_path.with_extension("pem.tmp");
-        let tmp_ca = ca_path.with_extension("pem.tmp");
-        tokio::fs::write(&tmp_cert, cert_pem)
-            .await
-            .with_context(|| format!("write {}", tmp_cert.display()))?;
-        tokio::fs::write(&tmp_key, key_pem)
-            .await
-            .with_context(|| format!("write {}", tmp_key.display()))?;
-        tokio::fs::write(&tmp_ca, ca_cert_pem)
-            .await
-            .with_context(|| format!("write {}", tmp_ca.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600))
+            // `create_dir_all` applies the process umask, so a stock `0022`
+            // umask publishes the directory that holds the executor's
+            // private key as world-traversable `0755`. Tighten it to `0700`
+            // while it is still empty — before any key material lands in it
+            // — matching the mode `ah enroll` already gives its
+            // per-enrollment state dirs (see `enroll::write_bootstrap_source`
+            // and `fleet::write_bootstrap_source`).
+            tokio::fs::set_permissions(identity_dir, std::fs::Permissions::from_mode(0o700))
                 .await
-                .with_context(|| format!("chmod 0600 {}", tmp_key.display()))?;
+                .with_context(|| format!("chmod 0700 {}", identity_dir.display()))?;
         }
+        // Write to a tempfile + rename so a crash mid-write leaves no
+        // half-populated cert/key on disk. `rename` carries the temporary
+        // inode's mode across, so the modes requested here are the modes the
+        // published `cert.pem` / `key.pem` / `ca.pem` end up with; nothing
+        // chmods them afterwards.
+        let tmp_cert = cert_path.with_extension("pem.tmp");
+        let tmp_key = key_path.with_extension("pem.tmp");
+        let tmp_ca = ca_path.with_extension("pem.tmp");
+        write_identity_material(&tmp_cert, cert_pem, 0o644).await?;
+        write_identity_material(&tmp_key, key_pem, 0o600).await?;
+        write_identity_material(&tmp_ca, ca_cert_pem, 0o644).await?;
         tokio::fs::rename(&tmp_cert, cert_path)
             .await
             .with_context(|| format!("rename {} -> {}", tmp_cert.display(), cert_path.display()))?;
@@ -2668,6 +3353,402 @@ pub mod production_connector {
 
             server.abort();
         }
+
+        // ---------------------------------------------------------------
+        // Identity-material permission regressions.
+        //
+        // The redemption path persists a PEM *private key* into a directory
+        // under the service state tree. Two properties are security-relevant
+        // and neither is observable from the happy path's final bytes alone,
+        // so these tests drive the real `redeem_bootstrap_jwt` boundary and
+        // inspect inodes:
+        //
+        // 1. The key inode must never exist with group/other permission bits,
+        //    not even transiently. `write()`-then-`chmod()` creates it with
+        //    the process umask first, so the whole window between the two
+        //    syscalls is readable by any local user.
+        // 2. The temporary paths must be created exclusively. A plain
+        //    `write()` follows symlinks, so a pre-planted `key.pem.tmp` sends
+        //    key material wherever the planter chose.
+        // ---------------------------------------------------------------
+
+        /// RAII `umask(2)` override.
+        ///
+        /// Redemption's inode modes must not depend on the caller's umask, so
+        /// these tests run under the most permissive umask there is (`0o000`)
+        /// — the setting under which a create-loose-then-tighten sequence is
+        /// most visibly wrong.
+        ///
+        /// `umask` is process-global. `cargo nextest` runs every test in its
+        /// own process, and `#[serial]` keeps the override safe under a
+        /// thread-per-test `cargo test` run too.
+        #[cfg(unix)]
+        struct UmaskGuard(libc::mode_t);
+
+        #[cfg(unix)]
+        impl UmaskGuard {
+            fn permissive() -> Self {
+                // SAFETY: `umask` only swaps a per-process value, cannot
+                // fail, and has no memory safety implications.
+                Self(unsafe { libc::umask(0o000) })
+            }
+        }
+
+        #[cfg(unix)]
+        impl Drop for UmaskGuard {
+            fn drop(&mut self) {
+                // SAFETY: as above; restores whatever the harness had set.
+                unsafe { libc::umask(self.0) };
+            }
+        }
+
+        #[cfg(unix)]
+        fn mode_of(path: &Path) -> u32 {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            std::fs::symlink_metadata(path)
+                .unwrap_or_else(|err| panic!("stat {}: {err}", path.display()))
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+
+        /// Mock access point plus a staged bootstrap payload, wired exactly
+        /// the way the daemon wires them, so the tests exercise the real
+        /// redemption code path rather than a transcription of it.
+        #[cfg(unix)]
+        struct RedemptionFixture {
+            _tmp: tempfile::TempDir,
+            base_url: String,
+            server: tokio::task::JoinHandle<()>,
+            bootstrap_path: PathBuf,
+            identity_dir: PathBuf,
+        }
+
+        #[cfg(unix)]
+        impl RedemptionFixture {
+            async fn new() -> Self {
+                let identity = token_identity();
+                let response_identity = identity.clone();
+                let app = axum::Router::new().route(
+                    "/api/v1/executors/enroll",
+                    axum::routing::post(move || {
+                        let response_identity = response_identity.clone();
+                        async move { axum::Json(valid_enrollment_response(&response_identity)) }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind enrollment permission test server");
+                let base_url = format!("http://{}", listener.local_addr().expect("server address"));
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, app).await.expect("serve enrollment response");
+                });
+
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let profile_dir = tmp.path().join("enrollment-daemon");
+                tokio::fs::create_dir_all(&profile_dir).await.expect("create profile dir");
+                let bootstrap_path = profile_dir.join("bootstrap.json");
+                tokio::fs::write(
+                    &bootstrap_path,
+                    serde_json::to_vec(&serde_json::json!({
+                        "vm_id": identity.vm_id,
+                        "enrollment": { "token": bootstrap_token(&identity) }
+                    }))
+                    .expect("serialize bootstrap"),
+                )
+                .await
+                .expect("write bootstrap");
+
+                Self {
+                    identity_dir: profile_dir.join("identity"),
+                    _tmp: tmp,
+                    base_url,
+                    server,
+                    bootstrap_path,
+                }
+            }
+
+            fn cert_path(&self) -> PathBuf {
+                self.identity_dir.join("cert.pem")
+            }
+
+            fn key_path(&self) -> PathBuf {
+                self.identity_dir.join("key.pem")
+            }
+
+            fn ca_path(&self) -> PathBuf {
+                self.identity_dir.join("ca.pem")
+            }
+
+            fn tmp_key_path(&self) -> PathBuf {
+                self.key_path().with_extension("pem.tmp")
+            }
+
+            fn tmp_ca_path(&self) -> PathBuf {
+                self.ca_path().with_extension("pem.tmp")
+            }
+
+            async fn redeem(&self) -> Result<(), anyhow::Error> {
+                redeem_bootstrap_jwt(
+                    &self.bootstrap_path,
+                    &self.base_url,
+                    &self.identity_dir,
+                    &self.cert_path(),
+                    &self.key_path(),
+                    &self.ca_path(),
+                )
+                .await
+            }
+
+            /// Wedge the *last* of the three temp writes so redemption aborts
+            /// after the private key's temp inode has been created. A
+            /// directory at the CA temp path makes `open(O_WRONLY|O_CREAT)`
+            /// fail with `EISDIR`, which is the cheapest deterministic stand-in
+            /// for "the daemon died mid-sequence" — and it is exactly the
+            /// instant at which the pre-fix code has the key on disk with
+            /// umask permissions and has not yet run its `chmod`.
+            async fn block_ca_write(&self) {
+                tokio::fs::create_dir_all(self.tmp_ca_path()).await.expect("block ca temp path");
+            }
+        }
+
+        #[cfg(unix)]
+        impl Drop for RedemptionFixture {
+            fn drop(&mut self) {
+                self.server.abort();
+            }
+        }
+
+        /// Defect 1: the key inode must carry its final `0600` from creation.
+        ///
+        /// Pre-fix this observes `0666` (umask `0o000`) because
+        /// `tokio::fs::write` creates the inode before the `chmod` that
+        /// tightens it, and the `chmod` never runs when the sequence aborts.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn interrupted_redemption_never_exposes_the_private_key_to_other_users() {
+            let mut log = TestLog::new("interrupted_redemption_never_exposes_the_private_key");
+            let _umask = UmaskGuard::permissive();
+            let fixture = RedemptionFixture::new().await;
+            tokio::fs::create_dir_all(&fixture.identity_dir)
+                .await
+                .expect("pre-create identity dir");
+            fixture.block_ca_write().await;
+
+            let err =
+                fixture.redeem().await.expect_err("blocked CA temp path must abort redemption");
+            log.record(format!("redemption_error={err:#}"));
+
+            let tmp_key = fixture.tmp_key_path();
+            assert!(
+                tmp_key.exists(),
+                "the abort must happen after the key temp inode exists, otherwise this test proves nothing"
+            );
+            let mode = mode_of(&tmp_key);
+            log.record(format!("tmp_key_mode={mode:#o}"));
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "private key temp {} was left readable to group/other: observed mode {:#o} (want no bits in 0o077)",
+                tmp_key.display(),
+                mode
+            );
+            assert_eq!(
+                mode,
+                0o600,
+                "private key temp {} must be created as 0600, observed {:#o}",
+                tmp_key.display(),
+                mode
+            );
+        }
+
+        /// Defect 2: a pre-planted symlink at a temp path must be refused,
+        /// never followed.
+        ///
+        /// Pre-fix `tokio::fs::write` follows it, so the victim file is
+        /// overwritten with the executor's private key (and `chmod`ed to
+        /// `0600` through the link), and redemption reports success.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path() {
+            let mut log = TestLog::new("redemption_refuses_a_pre_planted_symlink");
+            let _umask = UmaskGuard::permissive();
+            let fixture = RedemptionFixture::new().await;
+            tokio::fs::create_dir_all(&fixture.identity_dir)
+                .await
+                .expect("pre-create identity dir");
+
+            // Stand-in for any path the planter can reach — in the real
+            // attack this is a file under the attacker's control, or a file
+            // whose contents they want to replace.
+            let victim = fixture.identity_dir.join("victim.txt");
+            tokio::fs::write(&victim, "attacker-owned contents").await.expect("seed victim");
+            let victim_mode_before = mode_of(&victim);
+            let tmp_key = fixture.tmp_key_path();
+            std::os::unix::fs::symlink(&victim, &tmp_key).expect("plant symlink at key temp path");
+
+            let outcome = fixture.redeem().await;
+            log.record(format!("redemption_outcome={outcome:?}"));
+
+            // The load-bearing property is checked first so a regression
+            // reports the actual leak rather than a missing error.
+            let victim_contents =
+                tokio::fs::read_to_string(&victim).await.expect("victim must still be readable");
+            log.record(format!("victim_contents={victim_contents}"));
+            assert_eq!(
+                victim_contents,
+                "attacker-owned contents",
+                "key material was written through the planted symlink into {}",
+                victim.display()
+            );
+            assert_eq!(
+                mode_of(&victim),
+                victim_mode_before,
+                "the symlink target's mode was changed through the link"
+            );
+
+            let err = outcome.expect_err("a symlink at the key temp path must abort redemption");
+            log.record(format!("redemption_error={err:#}"));
+            assert!(
+                format!("{err:#}").contains("symlink"),
+                "the refusal must name the symlink it declined to follow, got: {err:#}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&tmp_key)
+                    .expect("planted symlink must still be there")
+                    .file_type()
+                    .is_symlink(),
+                "the planted symlink must be left alone, not replaced or renamed"
+            );
+            assert!(
+                !fixture.key_path().exists(),
+                "no SVID key may be published when the temp path was hostile"
+            );
+        }
+
+        /// Deterministic temp names mean a crashed run leaves real leftovers.
+        /// Redemption must reclaim them instead of wedging forever on
+        /// `EEXIST` — this is the guard on the recovery half of the fix, and
+        /// it is why the exclusive create is paired with a regular-file
+        /// unlink rather than used bare.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn redemption_recovers_from_temp_files_left_by_a_crashed_run() {
+            let mut log = TestLog::new("redemption_recovers_from_crashed_run_temp_files");
+            let _umask = UmaskGuard::permissive();
+            let fixture = RedemptionFixture::new().await;
+            tokio::fs::create_dir_all(&fixture.identity_dir)
+                .await
+                .expect("pre-create identity dir");
+
+            // First attempt dies partway through, exactly as a killed daemon
+            // would, leaving cert+key temps behind.
+            fixture.block_ca_write().await;
+            let err = fixture.redeem().await.expect_err("first attempt must abort");
+            log.record(format!("first_attempt_error={err:#}"));
+            let tmp_key = fixture.tmp_key_path();
+            assert!(
+                tmp_key.exists(),
+                "the crashed run must leave a stale key temp to reclaim"
+            );
+
+            // The operator (or the next boot) clears whatever wedged the run;
+            // the stale temps stay.
+            tokio::fs::remove_dir_all(fixture.tmp_ca_path())
+                .await
+                .expect("unblock ca temp path");
+
+            fixture
+                .redeem()
+                .await
+                .expect("a stale temp file must not wedge redemption forever");
+
+            assert_eq!(
+                tokio::fs::read_to_string(fixture.key_path()).await.expect("read key"),
+                "test-key"
+            );
+            let key_mode = mode_of(&fixture.key_path());
+            log.record(format!("recovered_key_mode={key_mode:#o}"));
+            assert_eq!(
+                key_mode, 0o600,
+                "the reclaimed key must still land at 0600, observed {key_mode:#o}"
+            );
+            assert!(
+                !tmp_key.exists(),
+                "the temp path must be consumed by the rename, not left behind"
+            );
+        }
+
+        /// The happy path still yields a usable identity, and every inode it
+        /// publishes has the mode the product intends regardless of umask.
+        ///
+        /// The directory assertion is defect 3: `create_dir_all` applies the
+        /// umask too, so pre-fix this observes `0777` for the directory that
+        /// holds the private key.
+        #[cfg(unix)]
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn redeemed_identity_modes_do_not_depend_on_the_process_umask() {
+            let mut log = TestLog::new("redeemed_identity_modes_ignore_umask");
+            let _umask = UmaskGuard::permissive();
+            let fixture = RedemptionFixture::new().await;
+
+            fixture.redeem().await.expect("redemption should succeed");
+
+            let (cert, key, ca) = (fixture.cert_path(), fixture.key_path(), fixture.ca_path());
+            assert_eq!(
+                tokio::fs::read_to_string(&cert).await.expect("read cert"),
+                "test-cert"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&key).await.expect("read key"),
+                "test-key"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(&ca).await.expect("read ca"),
+                "test-ca"
+            );
+
+            let dir_mode = mode_of(&fixture.identity_dir);
+            let key_mode = mode_of(&key);
+            let cert_mode = mode_of(&cert);
+            let ca_mode = mode_of(&ca);
+            log.record(format!(
+                "dir={dir_mode:#o} key={key_mode:#o} cert={cert_mode:#o} ca={ca_mode:#o}"
+            ));
+
+            assert_eq!(
+                dir_mode,
+                0o700,
+                "identity dir {} holds a private key and must be 0700, observed {:#o}",
+                fixture.identity_dir.display(),
+                dir_mode
+            );
+            assert_eq!(
+                key_mode,
+                0o600,
+                "published key {} must be 0600, observed {:#o}",
+                key.display(),
+                key_mode
+            );
+            assert_eq!(
+                key_mode & 0o077,
+                0,
+                "published key must have no group/other bits"
+            );
+            assert_eq!(
+                cert_mode, 0o644,
+                "published cert must be 0644, observed {cert_mode:#o}"
+            );
+            assert_eq!(
+                ca_mode, 0o644,
+                "published CA must be 0644, observed {ca_mode:#o}"
+            );
+        }
     }
 }
 
@@ -2753,21 +3834,32 @@ impl IpcRouter {
 // Convenience: test/in-process channel-based AHR placeholder
 // =============================================================================
 
-/// M15: broadcast a `Goodbye{reason}` for every currently-connected
-/// enrollment.
+/// M15 / Fleet Connect M2: announce `Goodbye{reason}` for every
+/// currently-connected enrollment.
 ///
-/// Called from the daemon's SIGTERM path right before tearing down the
-/// pool. The current M15 wiring emits a structured log line per
-/// enrollment that journald / the operator dashboard observe; the
-/// on-wire frame ride-along depends on the per-enrollment
-/// `quinn::Connection` being promoted out of `drive_connection` into
-/// the handle, which is part of the production pull-RPC wiring
-/// follow-up. Tests assert the structured log is emitted; production
-/// observers (the access-point) treat a closed QUIC connection as the
-/// signal in the meantime.
+/// Called from the daemon's shutdown path right before tearing down the pool.
+/// Two things happen per enrollment:
 ///
-/// Returns the number of enrollments the daemon announced Goodbye for.
+/// * A `ControlMessage::Goodbye` frame is written on a fresh bidi stream of the
+///   live QUIC connection. The access point's
+///   `handle_executor_connection` reads it, stops servicing the connection,
+///   releases the gateway claim and forgets the presence row — so the executor
+///   goes offline at once instead of after the heartbeat timeout
+///   (Auto-Daemonization.md §_Automatic fleet enrollment_ step 4). This is the
+///   load-bearing half; before M2 it did not happen at all.
+/// * A structured log line is emitted for journald / the operator dashboard.
+///   The existing LR1 idle-shutdown coverage asserts on that line, so it stays.
+///
+/// Best-effort by construction: a connection that has already gone away cannot
+/// be told anything, and failing shutdown over it would be worse than the
+/// heartbeat timeout it is trying to avoid. A send failure is logged and the
+/// enrollment is still counted as announced only if the frame actually went
+/// out.
+///
+/// Returns the number of enrollments the daemon delivered a Goodbye for.
 pub async fn broadcast_goodbye(handles: SharedHandleMap, reason: &str) -> usize {
+    use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Goodbye};
+
     let map = handles.read().await;
     let mut announced = 0usize;
     for (name, handle) in map.iter() {
@@ -2778,15 +3870,70 @@ pub async fn broadcast_goodbye(handles: SharedHandleMap, reason: &str) -> usize 
         if !matches!(st.state, RuntimeState::Available | RuntimeState::Degraded) {
             continue;
         }
-        info!(
-            component = "ah-enrollment-pool",
-            enrollment = %name,
-            reason = %reason,
-            "executor goodbye announced"
-        );
-        announced += 1;
+        let Some(live) = handle.live_connection().await else {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                reason = %reason,
+                "enrollment reports a connection but published none; skipping Goodbye"
+            );
+            continue;
+        };
+
+        let mut authz = AuthzContext::new(live.org_id.clone());
+        if let Some(project) = live.project_id.as_deref() {
+            authz = authz.with_project(project);
+        }
+        let frame = ControlMessage::Goodbye(Goodbye::new(authz, reason));
+        match send_goodbye_frame(&live.conn, &frame).await {
+            Ok(()) => {
+                info!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    executor_id = %live.executor_id,
+                    reason = %reason,
+                    "executor goodbye announced"
+                );
+                announced += 1;
+            }
+            Err(err) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    executor_id = %live.executor_id,
+                    reason = %reason,
+                    error = %err,
+                    "failed to deliver executor goodbye; the server will fall back to the heartbeat timeout"
+                );
+            }
+        }
     }
     announced
+}
+
+/// Write one control frame on a fresh bidi stream and flush it.
+///
+/// The access point reads a follow-up control message per bidi stream until
+/// EOF, so the send half must be finished — and, critically, the data must have
+/// actually left this process before the daemon exits. `finish()` only marks
+/// the stream complete locally; `stopped()` waits for the peer's acknowledgement
+/// of the reset/finish, which is what makes "the server saw our Goodbye" true
+/// rather than hopeful.
+async fn send_goodbye_frame(
+    conn: &quinn::Connection,
+    frame: &ah_connectivity::control_messages::ControlMessage,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    let bytes = serde_json::to_vec(frame).context("serialize Goodbye")?;
+    let (mut send, _recv) = conn.open_bi().await.context("open Goodbye control stream")?;
+    send.write_all(&bytes).await.context("write Goodbye frame")?;
+    send.finish().context("finish Goodbye send half")?;
+    // Bounded: a peer that is itself going away must not hold the daemon's
+    // shutdown open. The frame is already queued by this point, and QUIC will
+    // deliver it with the connection close that follows.
+    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+    Ok(())
 }
 
 /// A `(name, frame_count)` accounting receiver used by the integration

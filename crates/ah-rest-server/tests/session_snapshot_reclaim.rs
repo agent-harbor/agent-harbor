@@ -12,7 +12,7 @@
 //! - `e2e_snapshot_delete_reclaims_disk` — deleting a deletable snapshot
 //!   frees its content on disk and lowers the recomputed session footprint.
 //!
-//! Validates specs/Public/Session-Analytics.md §"Snapshot Disk Accounting
+//! Validates specs/Session-Analytics.md §"Snapshot Disk Accounting
 //! & Reclamation".
 
 use std::{

@@ -44,7 +44,7 @@
 //! [`DbError::DuplicateFire`].  The scheduler runtime (S.4) treats
 //! that variant as "already claimed by another host; skip".
 //!
-//! [Scheduled Tasks §"Database schema"]: ../../../../specs/Public/Scheduled-Tasks.md
+//! [Scheduled Tasks §"Database schema"]: ../../../../specs/Scheduled-Tasks.md
 
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,

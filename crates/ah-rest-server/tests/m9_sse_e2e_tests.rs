@@ -16,7 +16,7 @@
 //! 6. Client reconnection works properly
 //!
 //! References:
-//! - specs/Public/Multi-OS-Testing.status.md (M9 section)
+//! - milestones/Multi-OS-Testing.status.md (M9 section)
 //! - REST-Service specification
 //! - ah-connectivity path events (Fixed, Degraded, Restored)
 

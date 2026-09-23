@@ -70,7 +70,7 @@ feature to `agent`, and never promote a discovered feature to
 developer confirmation. If you believe a discovered feature belongs in the
 authoritative set, mark it `:authoritative_proposal: true` (keeping
 `:origin: agent`). See
-[Spec-Writing.md](../../specs/Public/Spec-Writing.md) §Provenance.
+[Spec-Writing.md](../../specs/Spec-Writing.md) §Provenance.
 
 ## Guidelines
 
@@ -82,5 +82,5 @@ authoritative set, mark it `:authoritative_proposal: true` (keeping
   features just to fill space. Note that this is a per-angle judgment: the
   catalog is declared complete only when independent angles agree and the
   completeness gate is met (see
-  [Long-Horizon-Task-Execution.md](../../specs/Public/Long-Horizon-Task-Execution.md)
+  [Long-Horizon-Task-Execution.md](../../specs/Long-Horizon-Task-Execution.md)
   Phase 3), not because a single pass ran out of ideas.

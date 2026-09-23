@@ -4,7 +4,7 @@
 //! Server-side executor presence state machine (Milestone M14).
 //!
 //! Implements the per-executor presence FSM from
-//! `specs/Public/Executor-Enrollment.md §6.7.1`:
+//! `specs/Executor-Enrollment.md §6.7.1`:
 //!
 //! ```text
 //!   Available ─┬─(3 missed heartbeats)─→ Degraded
@@ -87,6 +87,134 @@ impl ExecutorPresence {
             ExecutorPresence::Degraded => "degraded",
             ExecutorPresence::Lost => "lost",
             ExecutorPresence::Reaped => "reaped",
+        }
+    }
+}
+
+/// Is an executor in this presence state eligible for **new** placements?
+///
+/// Executor-Enrollment.md §6.7.1 gives exactly one answer, and it does not
+/// depend on how the executor was enrolled: `Available` is "eligible for new
+/// `LaunchSession` placement", `Degraded` is "no new placements", and `Lost` /
+/// `Reaped` are past that. Fleet Connect M3's deliverable is the same sentence
+/// from the other side — "placement stops immediately on `Degraded` regardless
+/// of source; only the alerting differs" — so this function takes a presence and
+/// nothing else, which is what makes "regardless of source" true by
+/// construction rather than by review.
+pub fn accepts_new_placements(presence: ExecutorPresence) -> bool {
+    matches!(presence, ExecutorPresence::Available)
+}
+
+/// How an executor came to be in the fleet (Executor-Enrollment.md §2.4.4).
+///
+/// The server never takes this from anything the executor claims. It is derived
+/// from the issuance row behind the SVID the executor presented: only the
+/// self-enroll mint binds an `owner_user_id` onto a bootstrap token, so a bound
+/// owner *is* the durable record that a user's own daemon enrolled this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnrollmentProvenance {
+    /// `source = "auto"`: the per-user daemon enrolled this machine because its
+    /// owner is signed in. Its disappearance is a closed laptop lid.
+    Auto,
+    /// `source = "operator"`: a human asserted this host belongs to the fleet.
+    /// Its disappearance is an incident.
+    Operator,
+    /// No issuance row could be read. Treated as `Operator` for alerting,
+    /// because failing toward "tell somebody" is the safe direction when the
+    /// evidence for "this is a laptop" is missing.
+    #[default]
+    Unknown,
+}
+
+impl EnrollmentProvenance {
+    /// Derive provenance from an issued-SVID row's owner binding.
+    ///
+    /// One function, two callers — the fleet view (`GET /api/v1/executors`) and
+    /// the presence registry — so the field a user reads and the field an alert
+    /// hangs off cannot develop two answers.
+    pub fn from_owner_user_id(owner_user_id: Option<&str>) -> Self {
+        match owner_user_id {
+            Some(owner) if !owner.is_empty() => Self::Auto,
+            _ => Self::Operator,
+        }
+    }
+
+    /// The wire spelling used by `Executor.source` in the REST fleet view.
+    /// `Unknown` renders as `None` — §2.4.4 hangs an alerting decision off this
+    /// field and a guessed provenance is worse than an absent one.
+    pub fn as_wire_str(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => Some("auto"),
+            Self::Operator => Some("operator"),
+            Self::Unknown => None,
+        }
+    }
+
+    fn as_log_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Operator => "operator",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Does this executor's arrival in `to` warrant the **operator alert** that a
+/// fleet host vanishing raises?
+///
+/// Executor-Enrollment.md §6.7.1: "for an executor whose enrollment row is
+/// `source = "auto"` (§2.4.4), the whole `Degraded → Lost → Reaped` walk is the
+/// normal consequence of a closed laptop lid or a daemon idle-shutdown, and the
+/// server MUST NOT raise the operator alert it raises for an
+/// `operator`-enrolled host vanishing. The transitions still happen — new
+/// placements stop immediately, running sessions are handled per their
+/// `RestartPolicy` — but the UI phrases it as 'this machine is offline' rather
+/// than as a fleet incident."
+///
+/// So: the alert is a function of provenance *and* the state reached, and
+/// nothing else. `Unknown` provenance alerts, because the failure this is
+/// protecting against — a real fleet host going dark unnoticed — is worse than
+/// a spurious page about a laptop.
+pub fn raises_operator_alert(source: EnrollmentProvenance, to: ExecutorPresence) -> bool {
+    if !matches!(to, ExecutorPresence::Lost | ExecutorPresence::Reaped) {
+        return false;
+    }
+    !matches!(source, EnrollmentProvenance::Auto)
+}
+
+/// What the UI says about an `auto` executor that has gone away: not a fleet
+/// incident, just a machine that is not here right now (§6.7.1).
+pub const MACHINE_OFFLINE_PHRASING: &str = "this machine is offline";
+
+/// Resolve an executor's enrollment provenance from the SVID serial its
+/// connection presented.
+///
+/// Free-standing rather than a registry method because the caller that holds
+/// the evidence is the access point — it has the verified peer certificate and
+/// the gateway's `Database` handle — while the registry is constructed long
+/// before either exists. An unreadable or absent issuance row yields
+/// [`EnrollmentProvenance::Unknown`], which alerts: guessing "laptop" for a host
+/// whose evidence could not be read would silence a real incident.
+pub async fn resolve_enrollment_provenance(
+    database: Option<&Database>,
+    executor_id: &str,
+    svid_serial: &str,
+) -> EnrollmentProvenance {
+    let Some(database) = database else {
+        return EnrollmentProvenance::Unknown;
+    };
+    match IssuedSvidStore::new(database.pool()).get_by_serial(svid_serial).await {
+        Ok(Some(row)) => EnrollmentProvenance::from_owner_user_id(row.owner_user_id.as_deref()),
+        Ok(None) => EnrollmentProvenance::Unknown,
+        Err(error) => {
+            warn!(
+                component = "executor-presence",
+                executor_id = %executor_id,
+                error = %error,
+                "could not read the issued SVID behind this connection; treating the \
+                 executor's enrollment provenance as unknown"
+            );
+            EnrollmentProvenance::Unknown
         }
     }
 }
@@ -309,6 +437,10 @@ pub struct ExecutorRecord {
     pub state: PresenceState,
     /// Running sessions on this executor. Indexed by session_id.
     pub sessions: HashMap<String, SessionEntry>,
+    /// Fleet Connect M3 / §2.4.4: how this executor joined the fleet. Decides
+    /// whether its disappearance is an operator alert or a closed laptop lid.
+    /// Defaults to [`EnrollmentProvenance::Unknown`], which alerts.
+    pub source: EnrollmentProvenance,
     /// The durable instance-lease id this executor backs, when known. The
     /// periodic checkpoint ([`ExecutorPresenceRegistry::checkpoint_presence`])
     /// writes the minimum durable state — `last_seen_at` — for this lease, so
@@ -325,12 +457,19 @@ impl ExecutorRecord {
             state: PresenceState::newly_available(now),
             sessions: HashMap::new(),
             lease_id: None,
+            source: EnrollmentProvenance::Unknown,
         }
     }
 
     /// Builder: attach the durable lease id the periodic checkpoint touches.
     pub fn with_lease_id(mut self, lease_id: impl Into<String>) -> Self {
         self.lease_id = Some(lease_id.into());
+        self
+    }
+
+    /// Builder: record how this executor joined the fleet (§2.4.4).
+    pub fn with_source(mut self, source: EnrollmentProvenance) -> Self {
+        self.source = source;
         self
     }
 }
@@ -392,6 +531,15 @@ pub struct TransitionOutcome {
     /// Actions the reaper requested for the executor's sessions
     /// (empty unless `to == Reaped`).
     pub actions: Vec<SessionAction>,
+    /// Fleet Connect M3: whether this transition raised the operator alert an
+    /// `operator`-enrolled host vanishing raises (§6.7.1). Reported on the
+    /// outcome rather than left implicit in a log level so the decision is a
+    /// value callers — the UI, the alert sink, and the tests — can read.
+    pub operator_alert: bool,
+    /// How the executor joined the fleet, carried alongside the alert decision
+    /// so a caller rendering the transition can phrase an `auto` executor's
+    /// disappearance as [`MACHINE_OFFLINE_PHRASING`].
+    pub source: EnrollmentProvenance,
 }
 
 /// In-process presence registry.
@@ -585,6 +733,26 @@ impl ExecutorPresenceRegistry {
             .map(|binding| binding.connection.clone())
     }
 
+    /// Return the live connection for `executor_id` together with the hosted
+    /// tenant authorized on it, read under a **single** lock acquisition.
+    ///
+    /// Reattach (`Executor-Enrollment.md` §6.7.1) needs both facts to be about
+    /// the *same* binding: validating one connection's tenant and then using
+    /// another connection — which two separate `get_connection` /
+    /// `connection_tenant` calls permit if a reconnect lands between them —
+    /// would defeat the identity check that keeps one executor's buffered
+    /// `ExecuteAgent` result away from another.
+    pub async fn connection_with_tenant(
+        &self,
+        executor_id: &str,
+    ) -> Option<(quinn::Connection, Option<String>)> {
+        self.connections
+            .read()
+            .await
+            .get(executor_id)
+            .map(|binding| (binding.connection.clone(), binding.org_id.clone()))
+    }
+
     /// Return the hosted tenant authorization bound to the current connection.
     /// `None` denotes a local/development connection with no hosted tenant.
     pub async fn connection_tenant(&self, executor_id: &str) -> Option<String> {
@@ -625,12 +793,48 @@ impl ExecutorPresenceRegistry {
 
     /// Register a freshly-enrolled executor. Subsequent heartbeats
     /// keep its `last_heartbeat` current.
+    ///
+    /// Provenance is left [`EnrollmentProvenance::Unknown`], which alerts on
+    /// loss. Callers that can resolve it — the access point, which holds the
+    /// presented SVID's serial — should use [`register_with_source`].
+    ///
+    /// [`register_with_source`]: Self::register_with_source
     pub async fn register(&self, executor_id: &str, vm_id: &str, now: Instant) {
         let mut rows = self.rows.write().await;
         rows.insert(
             executor_id.to_string(),
             ExecutorRecord::new(executor_id, vm_id, now),
         );
+    }
+
+    /// Register a freshly-enrolled executor together with how it joined the
+    /// fleet (§2.4.4), so its `Degraded → Lost → Reaped` walk is alerted on
+    /// correctly.
+    pub async fn register_with_source(
+        &self,
+        executor_id: &str,
+        vm_id: &str,
+        source: EnrollmentProvenance,
+        now: Instant,
+    ) {
+        let mut rows = self.rows.write().await;
+        rows.insert(
+            executor_id.to_string(),
+            ExecutorRecord::new(executor_id, vm_id, now).with_source(source),
+        );
+    }
+
+    /// Fleet Connect M3: may new work be placed on `executor_id` right now?
+    ///
+    /// `Some(false)` is a tracked executor that is not `Available`
+    /// ([`accepts_new_placements`]); `None` is an executor this registry has no
+    /// row for at all, which callers must treat as "no opinion" rather than as
+    /// a refusal — most deployments place work on executors that never enter
+    /// this registry.
+    pub async fn accepts_new_placements(&self, executor_id: &str) -> Option<bool> {
+        let rows = self.rows.read().await;
+        rows.get(executor_id)
+            .map(|record| accepts_new_placements(record.state.presence))
     }
 
     /// Register a freshly-enrolled executor together with the durable lease id
@@ -740,11 +944,23 @@ impl ExecutorPresenceRegistry {
         let sessions: Vec<SessionEntry> = record.sessions.values().cloned().collect();
         let vm_id = record.vm_id.clone();
         let exec_id = record.executor_id.clone();
+        let source = record.source;
 
         drop(rows);
 
+        // Fleet Connect M3 / §6.7.1: the transitions are identical for both
+        // provenances — this is only about who gets told.
+        let operator_alert = raises_operator_alert(source, next.presence);
+
         // Emit the structured log line for this transition.
-        emit_transition_log(&exec_id, from, next.presence, next.missed_heartbeats);
+        emit_transition_log(
+            &exec_id,
+            from,
+            next.presence,
+            next.missed_heartbeats,
+            source,
+            operator_alert,
+        );
 
         // LR1: Lost → Reaped transition: try to activate the executor
         // before applying RestartPolicy. If activation succeeds and a
@@ -764,6 +980,9 @@ impl ExecutorPresenceRegistry {
                 from,
                 to: ExecutorPresence::Available,
                 actions: Vec::new(),
+                // The executor came back; nothing to alert about.
+                operator_alert: false,
+                source,
             });
         }
 
@@ -804,6 +1023,8 @@ impl ExecutorPresenceRegistry {
             from,
             to: next.presence,
             actions,
+            operator_alert,
+            source,
         })
     }
 
@@ -866,30 +1087,50 @@ fn emit_transition_log(
     from: ExecutorPresence,
     to: ExecutorPresence,
     missed_heartbeats: u32,
+    source: EnrollmentProvenance,
+    operator_alert: bool,
 ) {
-    // Reaped + Lost are warnings (operator-actionable); the rest are info.
-    match to {
-        ExecutorPresence::Reaped | ExecutorPresence::Lost => {
-            warn!(
-                component = "executor-presence",
-                executor_id = %executor_id,
-                from_state = from.as_str(),
-                to_state = to.as_str(),
-                missed_heartbeats,
-                "executor presence transitioned"
-            );
-        }
-        _ => {
-            info!(
-                component = "executor-presence",
-                executor_id = %executor_id,
-                from_state = from.as_str(),
-                to_state = to.as_str(),
-                missed_heartbeats,
-                "executor presence transitioned"
-            );
-        }
+    // Losing an operator-enrolled host is operator-actionable, and warns. Losing
+    // an auto-enrolled desktop is a closed laptop lid (§6.7.1) — the transition
+    // is identical, the telling is not: it stays at info, carries
+    // `operator_alert = false`, and says what the UI says.
+    if operator_alert {
+        warn!(
+            component = "executor-presence",
+            executor_id = %executor_id,
+            from_state = from.as_str(),
+            to_state = to.as_str(),
+            missed_heartbeats,
+            source = source.as_log_str(),
+            operator_alert = true,
+            "executor presence transitioned"
+        );
+        return;
     }
+    if matches!(to, ExecutorPresence::Lost | ExecutorPresence::Reaped) {
+        info!(
+            component = "executor-presence",
+            executor_id = %executor_id,
+            from_state = from.as_str(),
+            to_state = to.as_str(),
+            missed_heartbeats,
+            source = source.as_log_str(),
+            operator_alert = false,
+            phrasing = MACHINE_OFFLINE_PHRASING,
+            "executor presence transitioned"
+        );
+        return;
+    }
+    info!(
+        component = "executor-presence",
+        executor_id = %executor_id,
+        from_state = from.as_str(),
+        to_state = to.as_str(),
+        missed_heartbeats,
+        source = source.as_log_str(),
+        operator_alert = false,
+        "executor presence transitioned"
+    );
 }
 
 fn compute_reap_actions(sessions: &[SessionEntry]) -> Vec<SessionAction> {

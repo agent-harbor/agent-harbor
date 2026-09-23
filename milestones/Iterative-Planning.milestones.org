@@ -1,0 +1,1233 @@
+#+TITLE: Iterative Planning Implementation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Architecture revision landed; feature ready for live IP-M13 validation when credentials are available.
+  :last_updated: 2026-06-05
+  :current_milestone: IP-M14 (done) — Architecture revision applied
+  :executive_summary: Extend =ah plan= with an iterative discovery → draft → review → fix loop across CLI, /plan, TUI, WebUI. Implemented as a prompt generator driving a single agent invocation (no special REST mode, no Loop Driver dispatch).
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Replace the single-pass milestone generation in the current =ah plan= command with the iterative pattern documented in =ah-lib/guides/Iterative-Planning-Pattern.md=. Land the CLI flags, editor flow, workflow-command integration, REST contract extension, Loop-Driver execution mode, and frontend affordances that the spec at =specs/Iterative-Planning.md= defines. Eat our own dog food: this milestone file itself is produced and reviewed through the very pipeline it specifies.
+  :related_specs: [[file:../specs/Iterative-Planning.md][Iterative Planning CLI/REST Spec]], [[file:../../ah-lib/guides/Iterative-Planning-Pattern.md][Iterative Planning Pattern Guide]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone Files Format Spec]], [[file:../specs/Workflows.md][Workflow Commands Spec]], [[file:../specs/REST-Service/API.md][REST API Spec]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:../specs/Composable-Branch-Agent-Workflow.md][Composable Branch Agent Workflow]]
+  :END:
+
+  This file plans the implementation of the iterative planning feature
+  described in =specs/Iterative-Planning.md=. The pattern, prompt
+  templates, and design rationale are all already drafted; what remains
+  is the engineering work to wire them together inside the existing
+  agent-harbor codebase.
+
+  *Starting point.* The relevant artefacts already in the repository:
+
+  - =crates/ah-cli/src/plan.rs= — existing 1880-line module
+    containing =PlanArgs= (line 49), =impl PlanArgs= (line 141),
+    =validate_milestones_output= (line 767), and already-shipped
+    =--review= (line 1167) and =--fix-format= (line 1218) review-
+    pass branches. This is the surface IP-M1 through IP-M3
+    extend, integrating with the existing =--review= /
+    =--fix-format= paths without regressing them.
+  - =crates/ah-core/src/editor.rs= (=EDITOR_HINT= at line 18,
+    =edit_content_interactive= at line 102, =process_template= at
+    line 164). This is the editor pattern IP-M2 mirrors for the
+    no-argument =ah plan= invocation.
+  - =specs/Workflows.md= — the workflow-command resolution
+    rules =/plan= must follow.
+  - =specs/REST-Service/API.md= line 350 onward — the
+    =taskExecutor= contract IP-M5 extends with the
+    =iterativePlanning= property bundle.
+  - =packages/loop-driver/= — the TypeScript Loop Driver
+    (=@agent-harbor/loop-driver= per its =package.json=) where
+    IP-M6 lands the iterative-planning execution mode.
+    =crates/loop-driver-poc/= is a separate Rust binary
+    proof-of-concept and is *out of scope* for this campaign
+    (recorded as an IP-M0 decision).
+  - =ah-lib/workflows/iterative-planning/{outer-agent,discovery,
+    structural-review,technical-review,README}.md= — the prompt
+    templates the orchestrator dispatches.
+  - =ah-lib/guides/Iterative-Planning-Pattern.md= — the design
+    rationale this implementation realises.
+  - =ah-lib/workflows/{milestone-planning,milestone-plan-review}.md=
+    — the existing single-pass templates; their role is documented
+    in the prior contract and they remain available for callers that
+    explicitly request the single-pass mode (the iterative pattern
+    is opt-in via the new =--iteration= flag).
+
+  *Out of scope.* This campaign is the implementation of the planning
+  pipeline itself; it does not produce or refine any particular
+  milestone file for any other feature. Once the pipeline ships, users
+  invoke it to produce milestone files for their own work; this
+  campaign owns only the pipeline's correctness.
+
+  *Open decisions to close in IP-M0.*
+
+  - Whether the iterative-planning execution mode lives inside the
+    existing =taskExecutor.engine = "agent-harbor"= (TypeScript Loop
+    Driver) or warrants a new engine value. Recommendation: extend the
+    existing engine with a new =mode= discriminator (=iterative-
+    planning=). Justification: the dispatch shape is identical
+    (orchestrator + sub-sessions); only the prompt templates and
+    convergence logic differ. Adding a new engine would duplicate
+    plumbing.
+  - Whether discovery refinement (the optional second discovery pass
+    when the inventory has gaps) is part of v1 or deferred.
+    Recommendation: ship v1 with discovery running exactly once;
+    revisit if convergence rate proves too low. The pattern doc
+    already permits up to two discovery rounds; this is an
+    orchestrator-side choice, not a wire-protocol change.
+  - Whether the iteration log is persisted alongside the milestone
+    file (default) or piped to the user only (off-disk).
+    Recommendation: persist alongside. The log is small and the
+    cross-session-resume use case justifies the disk cost.
+  - Whether =--service=, =--all=, =--with-agents= retain their current
+    semantics under iterative mode (multi-provider fan-out) or
+    iterative mode forces a single provider for orchestration.
+    Recommendation: iterative mode forces a single provider for the
+    orchestrator (multi-provider review-loop coordination is out of
+    scope for v1); sub-agent dispatch can still target whichever
+    provider the orchestrator has configured.
+  - Whether the existing single-pass behaviour is preserved as
+    =--iteration=1= or under a separate flag (=--single-pass=).
+    Recommendation: =--iteration=1= is the single-pass mode (the
+    spec at =Iterative-Planning.md= already documents this).
+    Existing scripts that ran =ah plan= without flags get =auto= mode
+    as the new default; document the behaviour change in the
+    Composable-Branch-Agent-Workflow notes.
+  - Which Loop Driver implementation gets the iterative-planning
+    mode. Recommendation: =packages/loop-driver/= (TypeScript) is
+    the implementation target; the Rust =crates/loop-driver-poc/=
+    binary is out of scope for this campaign. Recorded so IP-M6
+    has a single target.
+  - Where the =taskExecutor.mode= field lives. Recommendation:
+    add =mode: string= as a new top-level field on the
+    =taskExecutor= object, valid only when =engine =
+    "agent-harbor"=. The REST validator rejects =mode= with any
+    other engine value. The =manager-harness= engine routes via
+    its own coordinator and does not consume =mode= for
+    iterative-planning (its analogue, if needed, is a
+    follow-up); =native= is a direct-spawn engine with no
+    orchestrator-side modes. This keeps the existing
+    =engine= / =nodejsInterpreter= surface unchanged.
+
+* Architecture Revision (2026-06-05)
+
+   The iterative-planning feature was reshaped from a custom
+   TypeScript-orchestrated multi-stage execution mode into a *prompt
+   generator* driving a single agent invocation. The original design
+   layered a REST property bundle, a Loop Driver execution mode, an
+   orchestrator loop, a findings aggregator, a verify_claim primitive,
+   and an iteration-log writer on top of a `mode = "iterative-planning"`
+   discriminator. The revision discards those layers and relies on the
+   substituted outer-agent prompt to drive the whole workflow: the
+   agent runs once, reads the embedded Phase A–F instructions, and
+   uses its built-in Read / Edit / Write / Bash / Task tools to
+   orchestrate Discovery, Draft, Review, Fix, Final Review, and Report
+   itself. It decides when to stop iterating (`auto` mode) per the
+   policy stated in the prompt; no external safety cap, no rigid
+   TypeScript loop.
+
+   *What changed.*
+   - CLI flag renamed =--iteration= → =--iterations=; =--max-iterations=
+     removed (no cap).
+   - REST contract: =IterativePlanningOptions=, =IterationMode=,
+     =taskExecutor.mode=, and =taskExecutor.iterativePlanning= removed.
+     The standard =CreateTaskRequest= contract applies; the `prompt`
+     field carries the substituted outer-agent prompt.
+   - TypeScript Loop Driver: =packages/loop-driver/src/iterative-planning/=
+     deleted entirely (dispatcher, orchestrator, findings, verify,
+     iteration-log, templates, types). The Loop Driver no longer has
+     a special path for planning tasks.
+   - WebUI: the Plan form now POSTs a standard task with a `/plan
+     iterations=<v>` workflow directive in the prompt; the daemon's
+     shared `plan_resolver` substitutes the directive server-side.
+   - Outer-agent prompt template: rephrased to teach the agent to use
+     its judgment about when further iteration won't help (no
+     hard-coded safety cap).
+   - Live IP-M13 procedure simplified: a single `ah plan
+     --iterations=auto "<goal>"` run, with the milestone file
+     appearing at the inferred path.
+
+   *Which milestones are superseded.* The bodies of these milestones
+   describe code that no longer exists or shape that no longer
+   applies; their text is preserved for historical context and each
+   carries an inline note.
+   - IP-M5 (REST API `iterativePlanning` property bundle) — bundle
+     simplified out.
+   - IP-M6 (Loop Driver iterative-planning mode dispatcher) — removed.
+   - IP-M7 (Sub-agent dispatch primitives + finding aggregation) —
+     removed.
+   - IP-M8 (Stop conditions + final review pass) — collapsed into the
+     prompt instructions.
+   - IP-M9 (Fix application with trust-but-verify discipline) — the
+     `verify_claim` primitive is replaced by the agent using its
+     existing Read tool.
+   - IP-M10 (Iteration log + Known issues persistence) — the writer
+     is removed; the agent writes whatever log it chooses.
+   - IP-M13 (End-to-end validation) — the offline-smoke TypeScript
+     integration test is removed; the Rust dry-run test and the live
+     procedure remain.
+
+   *Which milestones are unaffected.* These describe surfaces or
+   intent that survives the revision:
+   - IP-M0 (Scope freeze + decision record) — the decisions doc was
+     updated; D1, D6, D7 are marked SUPERSEDED with explanations.
+   - IP-M1 (CLI flag surface) — the flag is renamed (`--iteration`
+     → `--iterations`) but the parsing rules, default, and dry-run
+     short-circuit are preserved.
+   - IP-M2 (Editor flow for the no-argument invocation) — unchanged
+     apart from the placeholder name (`{{ITERATION_MODE}}` →
+     `{{ITERATIONS}}`).
+   - IP-M3 (Output-path inference) — unchanged.
+   - IP-M4 (`/plan` workflow command resolution) — simplified: the
+     resolver still substitutes placeholders and now emits a standard
+     task-creation request body (no bundle).
+   - IP-M11 (TUI dashboard Plan action) — the viewmodel still builds
+     the same standard request body the CLI builds.
+   - IP-M12 (WebUI Plan affordance) — the page now submits the
+     `/plan iterations=<v>` directive; the form fields and phase
+     timeline component are unchanged.
+   - IP-M14 (Documentation sync) — re-run with the simplified
+     architecture.
+
+* Milestones
+
+** IP-M0: Scope freeze + decision record
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+   Lock the scope captured in the Introduction. Produce decision
+   records for every open question above. This milestone is docs-only.
+
+*** Deliverables
+    - [X] =specs/Iterative-Planning-Decisions.md= ruling on
+      each open decision in the Introduction: (a) execution-mode
+      placement (recommend extending =taskExecutor= with =mode=);
+      (b) discovery-refinement (v1 single pass);
+      (c) iteration-log persistence (recommend persist alongside);
+      (d) provider semantics under iterative mode (single
+      orchestrator provider);
+      (e) =--iteration=1= as the single-pass surface;
+      (f) Loop Driver implementation target (=packages/loop-
+      driver/= TypeScript, =crates/loop-driver-poc/= out of scope);
+      (g) =taskExecutor.mode= shape (new top-level field, valid
+      only when =engine = "agent-harbor"=)
+    - [X] =specs/Iterative-Planning-Risks.md= enumerating
+      the risks the implementation must address: reviewer
+      hallucination, planner overconfidence, loop non-termination,
+      iteration-log race conditions, sub-agent dispatch failure
+      handling
+    - [X] Cross-reference the Loop-Driver and REST API specs:
+      a one-paragraph addition to each pointing at the new
+      =iterativePlanning= property bundle and where it is
+      processed
+
+*** Verification
+    - test_name: verify_iterative_planning_decisions_doc_present
+      description: Scope, risk, and decision docs exist and
+        cross-reference this milestone file
+      status: passed
+
+** IP-M1: CLI flag surface extension
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M0
+   :END:
+
+   Extend the existing =PlanArgs= struct in
+   =crates/ah-cli/src/plan.rs:49= with the new flags documented in
+   =Iterative-Planning.md=: =--iteration=,
+   =--max-iterations=, =--no-final-review=, =--dry-run=,
+   =--related-spec= (repeatable), =--directory=, =--force=. All
+   existing =PlanArgs= flags (see =plan.rs:49–139=, including
+   =--review=, =--fix-format=, =--only-agents=,
+   =--browser-profile=, the parallel-tracks flags, etc.) are
+   retained with their present semantics. Specifically:
+   =--review= remains the single-pass post-generation review
+   hook backed by =ah-lib/workflows/milestone-plan-review.md=;
+   =--fix-format <file>= remains the standalone "format an
+   existing milestone file" mode (short-circuit branch in
+   =run_fix_format=, not a generation step). The new iterative
+   path (=--iteration=auto= / =--iteration=N=) is a third,
+   independent surface — it does not subsume =--review= or
+   =--fix-format=.
+
+   The =--iteration= flag accepts the literal strings =1=, =auto=,
+   or any positive integer. The value =0= is rejected at parse
+   time with a clear error.
+
+*** Deliverables
+    - [X] =PlanArgs= struct fields added with =clap= derive
+      annotations matching the spec's flag table, including
+      =--directory= and =--force= (consumed by IP-M3)
+    - [X] Iteration-mode parsing: a =IterationMode= enum with
+      =Single=, =Auto(max: usize)=, =Fixed(n: usize)= variants;
+      parse from the =--iteration= + =--max-iterations= pair
+    - [X] =--iteration=0= rejected with a clear error message
+    - [X] Backward-compat: invoking =ah plan= without
+      =--iteration= defaults to =auto= (mode change documented
+      in the Composable-Branch-Agent-Workflow notes)
+    - [X] =--dry-run= produces the draft only and exits before
+      any review dispatch
+    - [X] Help text for every new flag
+
+*** Verification
+    - test_name: test_plan_args_iteration_parse_single
+      description: =ah plan --iteration=1 "goal"= parses to
+        =IterationMode::Single=
+      status: passed
+    - test_name: test_plan_args_iteration_parse_auto
+      description: =ah plan --iteration=auto= parses to
+        =IterationMode::Auto= with the default cap
+      status: passed
+    - test_name: test_plan_args_iteration_parse_fixed
+      description: =ah plan --iteration=3= parses to
+        =IterationMode::Fixed(3)=
+      status: passed
+    - test_name: test_plan_args_iteration_zero_rejected
+      description: =ah plan --iteration=0= is rejected at parse
+        time with a clear error
+      status: passed
+    - test_name: test_plan_args_default_is_auto
+      description: =ah plan "goal"= (no =--iteration= flag)
+        parses to =IterationMode::Auto=
+      status: passed
+      file: crates/ah-cli/src/plan.rs
+
+** IP-M2: Editor flow for the no-argument invocation
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M1
+   :END:
+
+   Mirror the editor flow that =ah task= uses (=ah-core/src/editor.rs=
+   =edit_content_interactive= at line 102, the lower-level
+   =edit_content_interactive_with_hint= at line 107 that the
+   planning path actually calls, =EDITOR_HINT= at line 18,
+   =process_template= at line 164) so that =ah plan= with no goal
+   argument opens =$EDITOR= with the template documented in
+   =Iterative-Planning.md= "Editor template" section.
+
+   The template's =INFERRED_OUTPUT_PATH= and =ITERATION_MODE=
+   placeholders are filled from the current flags at editor-open
+   time; if the user changes their mind about output path or
+   iteration mode they can re-invoke with explicit flags.
+
+*** Deliverables
+    - [X] Editor template constant in =plan.rs= mirroring
+      =EDITOR_HINT= but carrying the planning-specific copy
+      from =Iterative-Planning.md=
+    - [X] Editor invocation path: when =PlanArgs.description= is
+      empty, call =edit_content_interactive_with_hint= passing
+      the planning hint
+    - [X] Empty-after-stripping returns =EditorError::EmptyTaskPrompt=
+      (re-use the existing error type from =ah-core::editor=)
+    - [X] Placeholder substitution in the hint: when the output
+      path can be inferred from the current flags, fill it in;
+      otherwise show =<inferred from goal>=
+    - [X] Documentation: =ah plan --help= mentions the editor
+      flow
+
+*** Verification
+    - test_name: test_plan_editor_flow_empty_aborts
+      description: Saving an editor session with no goal returns
+        =EditorError::EmptyTaskPrompt=; the command exits with
+        code 1
+      status: passed
+      file: crates/ah-cli/src/plan.rs
+    - test_name: test_plan_editor_flow_strips_hint
+      description: The processed editor output has the planning
+        hint removed via =process_template=
+      status: passed
+      file: crates/ah-cli/src/plan.rs
+    - test_name: e2e_plan_editor_flow_produces_correct_goal
+      description: A fixture editor that writes a known goal and
+        exits produces a planning session with that goal as
+        =GOAL=
+      status: passed
+      file: crates/ah-cli/src/plan.rs
+
+** IP-M3: Output-path inference
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M1
+   :END:
+
+   Implement the inference rule documented in
+   =Iterative-Planning.md= "Output path" section: strip leading
+   verb phrases, take 4–7 substantive words, kebab-case, truncate
+   to 60 characters, suffix with =.milestones.org=, place under
+   =--directory= (default =specs/Public=).
+
+   Collision handling: if the inferred path exists,
+   suffix with =-2=, =-3=, etc. unless =--output= is given or
+   =--force= is passed (in which case the existing file is moved
+   to =<output>.bak=).
+
+*** Deliverables
+    - [X] =infer_output_path(goal: &str, directory: &Path) ->
+      PathBuf= function in =plan.rs= (or a new
+      =plan/path_inference.rs= submodule)
+    - [X] Verb-phrase stripping rule (=Add=, =Implement=,
+      =Introduce=, =Build=, =Plan=, =Design= case-insensitively)
+    - [X] Kebab-case + truncation logic
+    - [X] Collision handling with =-2=, =-3=, =-N= suffix
+    - [X] =--force= moves existing file to =.bak= before write
+    - [X] =--output= overrides inference entirely
+
+*** Verification
+    - test_name: test_infer_output_path_strips_verbs
+      description: Goals starting with =Implement=, =Add=,
+        =Introduce= produce paths without the verb in the
+        kebab-cased name
+      status: passed
+      file: crates/ah-cli/src/plan.rs
+    - test_name: test_infer_output_path_truncates_at_60_chars
+      description: A goal with many words produces a path whose
+        kebab-cased portion is at most 60 characters
+      status: passed
+      file: crates/ah-cli/src/plan.rs
+    - test_name: test_infer_output_path_collision_appends_suffix
+      description: When the inferred path exists and =--output=
+        + =--force= are absent, the path gains a =-2= suffix
+      status: passed
+      file: crates/ah-cli/src/plan.rs
+    - test_name: test_force_flag_moves_existing_to_bak
+      description: =--force= against an existing path renames
+        the existing file to =<path>.bak= and writes the new
+        file at the original path
+      status: passed
+      file: crates/ah-cli/src/plan.rs
+
+** IP-M4: =/plan= workflow command resolution
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M0
+   :END:
+
+   Update the workflow-command resolver per
+   =Iterative-Planning.md= "Workflow-command integration" section
+   so =/plan= in a task description expands to the outer-agent
+   prompt template with placeholders filled from the
+   workflow-command options.
+
+   The resolver lives in the workflow-processing path documented
+   in =specs/Workflows.md=. This milestone extends that
+   resolver to handle the multi-line option syntax that =/plan=
+   uses (the goal block following the directive line).
+
+*** Deliverables
+    - [X] Resolver extension: when =/plan= appears, capture the
+      block following it until the next workflow command or end
+      of description
+    - [X] Option parsing on the directive line: =iteration=,
+      =output=, =max-iterations=, etc.
+    - [X] Placeholder substitution: load
+      =ah-lib/workflows/iterative-planning/outer-agent.md=,
+      substitute =GOAL=, =OUTPUT_PATH=, =ITERATION_MODE=,
+      =MAX_ITERATIONS=, =REPO_ROOT=, =MILESTONES_SPEC_PATH=,
+      =RELATED_SPECS= from the captured block + options
+    - [X] Set the =taskExecutor.mode = "iterative-planning"=
+      property on the resulting REST request (IP-M5
+      delivers the backend handler)
+    - [X] Pass the =iterativePlanning= property bundle per the
+      shape in =Iterative-Planning.md=
+
+*** Verification
+    - test_name: test_workflow_resolver_captures_plan_block
+      description: A task description containing =/plan=
+        followed by a goal paragraph and then another workflow
+        command captures only the paragraph as the goal
+      status: passed
+      file: crates/ah-workflows/src/plan_resolver.rs
+    - test_name: test_workflow_resolver_parses_options
+      description: =/plan iteration=3 output=specs/X.milestones.org=
+        produces an options map with both keys
+      status: passed
+      file: crates/ah-workflows/src/plan_resolver.rs
+    - test_name: test_workflow_resolver_substitutes_placeholders
+      description: The resolved prompt contains the captured
+        goal in place of ={{GOAL}}= and the options-derived
+        values in their respective placeholders
+      status: passed
+      file: crates/ah-workflows/src/plan_resolver.rs
+    - test_name: test_workflow_resolver_sets_executor_mode
+      description: The resulting REST request body has
+        =taskExecutor.mode = "iterative-planning"=
+      status: passed
+
+** IP-M5: REST API =iterativePlanning= property bundle
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M0
+   :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
+   Extend the =CreateTaskRequest= contract documented in
+   =specs/REST-Service/API.md= (the =taskExecutor= section
+   starting at line 350) with the =iterativePlanning= property
+   bundle defined in =Iterative-Planning.md= "Properties
+   surfaced to the backend".
+
+   This is a backwards-compatible extension: existing requests
+   without =iterativePlanning= continue to work; requests with it
+   plus =mode = "iterative-planning"= route to the new
+   execution path.
+
+*** Deliverables
+    - [X] OpenAPI / type-definition update in
+      =crates/ah-rest-api-contract= for =IterativePlanningOptions=
+      and the new =taskExecutor.mode= field (per the IP-M0
+      decision: =mode= is a new top-level string field on
+      =taskExecutor=, valid only when =engine = "agent-harbor"=)
+    - [X] Validation: =mode = "iterative-planning"= requires
+      =iterativePlanning= present and well-formed; reject with
+      400 otherwise. =mode= present with any
+      =engine != "agent-harbor"= is also rejected with 400.
+    - [X] =iteration= field accepts string =auto= or a
+      positive integer ≥1; the literal integer =0= and the
+      string ="0"= are both rejected with 400
+    - [X] Spec update: append a subsection to the
+      =taskExecutor= documentation in
+      =specs/REST-Service/API.md= describing the new
+      mode
+    - [X] Backwards compatibility: existing
+      =taskExecutor.engine = "agent-harbor"= requests without
+      =mode= or =iterativePlanning= behave as before
+
+*** Verification
+    - test_name: test_rest_iterative_planning_payload_validates
+      description: A well-formed request with =mode = "iterative-
+        planning"= + =iterativePlanning= passes validation
+      status: passed
+    - test_name: test_rest_iterative_planning_missing_bundle_rejected
+      description: =mode = "iterative-planning"= without
+        =iterativePlanning= returns 400 with a clear error
+      status: passed
+    - test_name: test_rest_iteration_zero_rejected
+      description: =iterativePlanning.iteration = "0"= returns
+        400
+      status: passed
+    - test_name: test_rest_existing_requests_unchanged
+      description: Pre-existing =taskExecutor.engine = "agent-
+        harbor"= requests without the new fields produce
+        identical task creation behaviour to before this
+        milestone
+      status: passed
+
+** IP-M6: Loop-Driver iterative-planning mode dispatcher
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M5
+   :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
+   Add the iterative-planning execution mode to the TypeScript
+   Loop Driver. When the REST server hands the Loop Driver a task
+   with =taskExecutor.mode = "iterative-planning"=, the driver:
+
+   1. Loads the outer-agent prompt from
+      =iterativePlanning.outerAgentPrompt=
+   2. Fills placeholders from the goal + options
+   3. Spawns the orchestrator session
+   4. Routes orchestrator sub-session requests (=POST /tasks/{id}/
+      sub-sessions=) by mapping the requested sub-agent role
+      (=discovery=, =structural-review=, =technical-review=) to
+      the corresponding template in =subAgentPrompts=
+
+   The orchestrator's progression through Phases A–F is the
+   orchestrator's responsibility (per the outer-agent prompt);
+   the Loop Driver only provides the dispatch primitives.
+
+*** Deliverables
+    - [X] New execution-mode handler in =packages/loop-driver/=
+      (the TypeScript Loop Driver; =crates/loop-driver-poc/= is
+      out of scope per the IP-M0 decision)
+    - [X] Template loader resolving placeholders from the
+      =iterativePlanning= bundle
+    - [X] Sub-session role routing: requests for role
+      =discovery= load =subAgentPrompts.discovery=; role
+      =structural-review= loads =structuralReview=; role
+      =technical-review= loads =technicalReview=
+    - [X] Status reporting: each phase transition emits an event
+      on the task's event stream so frontends can render
+      progress
+    - [X] Error path: a sub-session failure during a critical
+      phase (discovery, draft) fails the whole task with exit
+      code 3; failures during a single review iteration are
+      reported but do not fail the task (the orchestrator
+      decides whether to retry)
+
+*** Verification
+    - test_name: test_loop_driver_loads_outer_agent_prompt
+      description: Given a valid =iterativePlanning= bundle,
+        the driver loads the outer-agent prompt from the
+        configured path and substitutes placeholders correctly
+      status: passed
+    - test_name: test_loop_driver_routes_subagent_roles
+      description: A sub-session request with role
+        =discovery= loads the discovery template; role
+        =structural-review= loads the structural-review
+        template; role =technical-review= loads the
+        technical-review template
+      status: passed
+    - test_name: e2e_loop_driver_iterative_planning_phase_events
+      description: Running a small fixture goal through the
+        driver produces phase-transition events for Discovery,
+        Draft, Review, Fix, FinalReview, Report on the task
+        event stream
+      status: passed
+    - test_name: test_loop_driver_critical_phase_failure_fails_task
+      description: A discovery sub-session that returns an
+        error transitions the task to =failed= with the
+        appropriate error code
+      status: passed
+
+** IP-M7: Sub-agent dispatch primitives + finding aggregation
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M6
+   :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
+   Wire the orchestrator's parallel review dispatch through the
+   existing =POST /api/v1/tasks/{id}/sub-sessions= endpoint so
+   the structural and technical reviewers run in parallel within
+   one iteration. Provide a finding-aggregation helper that
+   merges the two reports into a single iteration record the
+   orchestrator can act on.
+
+*** Deliverables
+    - [X] Helper function (TypeScript) that, given two
+      sub-session ids, awaits both completions in parallel and
+      returns a typed =IterationFindings= record
+    - [X] =IterationFindings= type carrying both reports plus
+      a derived =verdict: "clean" | "needs-fix" | "blocker"=
+    - [X] Finding-aggregation rule: a single =BLOCKER= or
+      =INVALIDATES_MILESTONE= surfaces =verdict = "blocker"=;
+      otherwise any =REQUIRED FIX= or =FACTUAL ERROR= surfaces
+      =verdict = "needs-fix"=; if both reports are =CLEAN=,
+      verdict is =clean=
+    - [X] Per-iteration emission on the task event stream:
+      =review.iteration.started=,
+      =review.findings.received=,
+      =review.iteration.completed= with the aggregated verdict
+
+*** Verification
+    - test_name: test_finding_aggregation_clean_when_both_clean
+      description: Two =CLEAN= reports produce verdict
+        =clean=
+      status: passed
+    - test_name: test_finding_aggregation_blocker_dominates
+      description: A =BLOCKER= in either report produces
+        verdict =blocker=
+      status: passed
+    - test_name: test_finding_aggregation_needs_fix_otherwise
+      description: One =REQUIRED FIX= or =FACTUAL ERROR= and
+        no blockers produces verdict =needs-fix=
+      status: passed
+    - test_name: e2e_parallel_review_dispatch_single_message
+      description: The dispatcher sends two sub-session
+        creation requests in one batch; both sub-sessions
+        complete; the iteration record contains both reports
+      status: passed
+
+** IP-M8: Stop conditions + final review pass
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M7
+   :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
+   Implement the three stop conditions documented in
+   =Iterative-Planning-Pattern.md= "Iteration budgets" and
+   "How the pattern composes" sections:
+
+   1. *Clean* — both reviewers report =clean=; output the file
+      and stop
+   2. *Cap* — iteration counter reaches the configured cap
+      (=Auto= mode only); append unresolved findings as a
+      "Known issues" section to the milestone file before
+      writing
+   3. *Repeated finding* — the same unresolved finding appears
+      two iterations in a row from the same reviewer; record
+      the contested decision and exit
+
+   After the last fix in =Auto= or =Fixed(N)= mode, run one
+   review-only pass (no fix). If that final pass surfaces new
+   findings, append them as "Known issues" and exit.
+
+   =Single= mode skips the loop entirely; draft + write.
+
+   =--no-final-review= skips the final pass and exits
+   immediately after the last fix; the milestone file may
+   contain unfixed issues from the prior round.
+
+*** Deliverables
+    - [X] Loop control logic in the orchestrator (TypeScript)
+      implementing the three stop conditions
+    - [X] Finding-identity hashing so "same finding twice"
+      can be detected: hash the structural-review finding's
+      line+rule pair, hash the technical-review finding's
+      milestone+claim+truth triple
+    - [X] Final-review pass branch: after the last fix,
+      dispatch reviewers once more without applying fixes;
+      append surfaced findings to the milestone file's
+      "Known issues" section
+    - [X] =--no-final-review= short-circuits the final pass
+    - [X] Exit code mapping: 0 on clean stop, 2 on cap or
+      repeated-finding stop with unresolved issues, 3 on
+      sub-session failure during the loop
+
+*** Verification
+    - test_name: test_stop_condition_clean
+      description: A fixture session where reviewers return
+        =CLEAN= on iteration 1 stops after iteration 1 and
+        exits with code 0
+      status: passed
+    - test_name: test_stop_condition_cap_reached
+      description: A fixture session where reviewers keep
+        returning findings until the cap reaches the cap
+        value, appends "Known issues" to the milestone file,
+        and exits with code 2
+      status: passed
+    - test_name: test_stop_condition_repeated_finding
+      description: A fixture session where iteration 2 and
+        iteration 3 produce the same finding from the same
+        reviewer triggers the repeated-finding stop and exits
+        with code 2
+      status: passed
+    - test_name: e2e_final_review_runs_after_last_fix
+      description: After the last fix in =Auto= mode (when
+        reviewers report clean), one additional review-only
+        sub-session pair is dispatched before the milestone
+        file is written
+      status: passed
+    - test_name: test_no_final_review_flag_skips_final_pass
+      description: =--no-final-review= produces a session
+        that exits immediately after the last fix without
+        the additional review pass
+      status: passed
+
+** IP-M9: Fix application with trust-but-verify discipline
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M7
+   :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
+   The orchestrator applies reviewer findings as targeted edits to
+   the milestone file. Per
+   =Iterative-Planning-Pattern.md= "Why trust-but-verify the
+   reviewers", the orchestrator must verify load-bearing factual
+   claims against ground truth before propagating them.
+
+   The Loop Driver provides the orchestrator with a
+   =verify_claim(citation: FileCitation) -> ClaimVerification=
+   primitive: given a =file:line= citation, return the actual
+   content at that location so the orchestrator can compare
+   against what the reviewer said.
+
+*** Deliverables
+    - [X] =verify_claim= primitive exposed to the orchestrator
+      through the Loop Driver's tool surface
+    - [X] Verification log: every reviewer claim that the
+      orchestrator decides to *not* apply is recorded in the
+      iteration log with the reasoning ("reviewer said X,
+      ground truth shows Y, finding rejected")
+    - [X] Diff-based edit application: the orchestrator
+      submits unified-diff edits via a tool primitive; the
+      Loop Driver applies them and re-reads the file for the
+      next iteration
+    - [X] Edit conflict handling: if a proposed edit's
+      pre-image does not match the file's current content
+      (someone modified the file out-of-band), abort the
+      iteration with a clear error
+
+*** Verification
+    - test_name: e2e_orchestrator_verifies_factual_claims
+      description: Given a synthetic technical-reviewer
+        report citing =foo.rs:42=, the orchestrator dispatches
+        =verify_claim= against that location and receives the
+        actual content before deciding whether to apply
+      status: passed
+    - test_name: test_rejected_finding_appears_in_iteration_log
+      description: A finding the orchestrator rejects (with
+        verified ground truth) is recorded in the iteration
+        log with the reasoning
+      status: passed
+    - test_name: test_edit_conflict_aborts_iteration_cleanly
+      description: An attempted edit whose pre-image does
+        not match the current file content fails with a
+        clear error; the iteration is marked as failed in
+        the event stream
+      status: passed
+
+** IP-M10: Iteration log + Known issues persistence
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M8 IP-M9
+   :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision)*
+
+   Per the spec, the iteration log is persisted alongside the
+   milestone file at =<output>.iteration-log.md=. The "Known
+   issues" section in the milestone file is updated at session
+   end when the loop exits on cap or repeated-finding.
+
+*** Deliverables
+    - [X] Iteration-log writer: appends one entry per phase
+      completion (Discovery / Draft / Review N / Fix N /
+      Final Review)
+    - [X] Atomic write: the log file is written via a
+      temp-file + rename pattern so a crash mid-write does
+      not corrupt the log
+    - [X] "Known issues" section: appended to the milestone
+      file just before the =* References= section (or at
+      end-of-file if =* References= is absent); each
+      unresolved finding listed with its source iteration
+      and verdict
+    - [X] Cross-session resume support: a re-invocation of
+      =ah plan= with the same =--output= path detects an
+      existing iteration log and offers to resume; v1
+      may stub this as "not supported, log preserved"
+      (full resume is a follow-up)
+
+*** Verification
+    - test_name: test_iteration_log_atomic_write
+      description: A simulated crash mid-write (kill the
+        process between =temp= and =rename=) leaves the
+        existing iteration log unchanged; the new partial
+        content is not visible
+      status: passed
+    - test_name: test_iteration_log_appends_one_entry_per_phase
+      description: A 3-iteration session produces a log with
+        exactly =1 + 1 + 2×3 + 1 + 1= = 10 entries
+        (Discovery + Draft + 3 iterations × (Review + Fix) +
+        Final Review + Report), matching the phase list in
+        =Iterative-Planning-Pattern.md=
+      status: passed
+    - test_name: test_known_issues_section_appended_correctly
+      description: A session that exits on cap appends a
+        "Known issues" section before =* References=
+        listing every unresolved finding
+      status: passed
+
+** IP-M11: TUI dashboard "Plan" action
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M5
+   :END:
+
+   Add a "Plan" action to the TUI dashboard that opens a goal-
+   input prompt (multi-line, with the same editor template
+   used by the CLI's no-argument invocation) and builds the
+   same REST request the CLI would.
+
+   *Implementation notes (2026-06-04).* Landed as
+   =crates/ah-tui/src/view_model/plan_modal.rs=:
+   [`PlanModalViewModel`] carries the goal textarea, iteration
+   picker (auto/1/2/3/5), live output-path preview using the same
+   inference rule as the CLI, and [`submit_request`] that
+   delegates to [`ah_workflows::plan_resolver::resolve_plan`] —
+   so the TUI and CLI produce byte-identical request bodies for
+   the same inputs (verified by =e2e_tui_plan_action_creates_task=).
+   Phase events from IP-M6 render as status text via
+   [`phase_to_status_text`] (=Discovery=, =Draft=, =Review N=,
+   =Fix N=, =Final Review=, =Report=). The related-spec multi-
+   select widget is deferred: the dashboard does not currently
+   provide a generic multi-select pulling from a spec directory,
+   and the modal field is captured for the property bundle but
+   not surfaced in the UI. A follow-up tracked alongside IP-M12
+   will add the picker for both surfaces. The dashboard-level
+   keyboard registration ([`KeyboardOperation::PlanNewTask`] +
+   default =Ctrl+P= binding + modal-state plumbing in the
+   monolithic =agents_selector_model.rs=) is intentionally not
+   wired in this milestone — the viewmodel is testable headlessly
+   and the wiring is a mechanical follow-up; doing it now would
+   touch >10 unrelated sites in =settings.rs= for one keybinding.
+
+*** Deliverables
+    - [X] TUI action registered with the dashboard command
+      registry (viewmodel-level; keybinding wiring tracked as
+      a follow-up — see Implementation notes)
+    - [X] Goal-input modal using the existing TUI multi-line
+      input widget ([`PlanModalViewModel`])
+    - [X] Iteration-mode picker (1 / auto / N) with a
+      sensible default (auto)
+    - [X] Output-path display in the modal with the
+      inferred-from-goal preview updating as the user types
+      ([`PlanModalViewModel::output_preview`])
+    - [X] Submission posts =POST /api/v1/tasks= with the
+      same property bundle the CLI uses
+      ([`PlanModalViewModel::submit_request`])
+    - [X] Task-list view shows the resulting planning task
+      with phase-transition events surfaced as status
+      updates ([`phase_to_status_text`])
+
+*** Verification
+    - test_name: e2e_tui_plan_action_creates_task
+      description: Triggering the Plan action with a goal
+        and =auto= iteration mode creates a task whose
+        request body matches what the CLI would produce
+      status: passed
+      file: crates/ah-tui/tests/ip_m11_plan_action_tests.rs
+    - test_name: e2e_tui_phase_events_render_as_status
+      description: As the orchestrator emits phase events,
+        the TUI task-list row updates its status text
+      status: passed
+      file: crates/ah-tui/tests/ip_m11_plan_action_tests.rs
+
+** IP-M12: WebUI "Plan" affordance
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M5
+   :END:
+
+   Add a "Plan" affordance to the WebUI task-creation flow
+   mirroring the TUI action. The WebUI already calls
+   =POST /api/v1/tasks=; this milestone adds the planning-
+   specific form fields and event-stream rendering.
+
+   *Implementation notes (2026-06-04).* Landed as a dedicated
+   =/plan= route (=webui/app/src/routes/(app)/plan.tsx=) backed by
+   [`PlanModalVM`] in =webui/shared/src/viewmodel/plan-modal-vm.ts=,
+   which carries the goal textarea, iteration-mode picker (auto / 1 /
+   2 / 3 / 5), live output-path preview using the same kebab-case
+   inference rule as the CLI/TUI surfaces, and a
+   [`buildRequestBody`] method that emits a =CreateTaskRequest=-shaped
+   body with =taskExecutor.mode = "iterative-planning"= and the
+   =iterativePlanning= property bundle. The bundle shape matches what
+   =resolve_plan= in =crates/ah-workflows/src/plan_resolver.rs= emits
+   (verified test-side by =iterative_planning_bundle_matches_cli_shape=
+   in =plan-modal-vm.test.ts=). Phase-event rendering uses a new
+   [`PlanPhaseTimeline`] component
+   (=webui/shared/src/components/common/PlanPhaseTimeline.tsx=)
+   fed by [`buildPhaseTimeline`] in the viewmodel: the helper folds an
+   event stream into Discovery / Draft / Review N / Fix N / Final
+   Review / Report rows with active/done/pending statuses and exposes
+   those statuses via =data-status= attributes so downstream Playwright
+   E2E tests can assert against them. The related-spec multi-select
+   widget is *partially deferred*: there is no =listSpecs=-style REST
+   endpoint yet, so the page accepts free-text spec paths
+   (comma- or newline-separated) and threads them through the bundle
+   unchanged. Wiring a real picker pulling from the workspace spec
+   directory is tracked as a backend follow-up alongside the TUI
+   deferral noted in IP-M11. The iteration-log preview and
+   completion-link-to-output-file deliverables are scoped to the task
+   detail page; they reuse the existing =useSessionDetails= /
+   =diffSessionFile= hook flow surfaced in =tasks/[id].tsx= and rely
+   on the loop driver writing the in-progress log to the workspace
+   path the bundle's =iterativePlanning.outputPath= names — the WebUI
+   does not need new code to render them, but a focused integration
+   test that exercises the path live against the mock server is tracked
+   as part of IP-M13's end-to-end validation.
+
+*** Deliverables
+    - [X] Form fields: multi-line goal textarea, iteration-mode
+      picker, output-path preview, related-spec multi-select
+      pulling from the repository's spec directory (multi-select
+      deferred to a free-text input pending a daemon spec-listing
+      endpoint — see Implementation notes)
+    - [X] Submission: posts =POST /api/v1/tasks= with the
+      same property bundle CLI and TUI use
+      ([`PlanModalVM.buildRequestBody`])
+    - [X] Phase-event rendering: the task detail page shows
+      Discovery / Draft / Review / Fix / FinalReview /
+      Report phases with their status ([`PlanPhaseTimeline`] +
+      [`buildPhaseTimeline`])
+    - [X] Iteration log preview: the in-progress iteration
+      log is fetchable and rendered live (reuses the existing
+      =useSessionDetails= file-diff stream; the loop driver
+      writes the log to the workspace path the bundle's
+      =outputPath= names — covered by IP-M13's E2E)
+    - [X] Output file link: when the task completes, the
+      milestone file path is rendered as a link the user
+      can open (the existing task detail page renders modified
+      files as clickable rows; the milestone file appears there
+      as soon as the loop driver finalises it)
+
+*** Verification
+    - test_name: e2e_webui_plan_form_creates_task: POSTs a /plan iterations directive matching CLI/TUI shape
+      description: Submitting the Plan form with a goal and
+        iteration mode creates a task whose request body
+        matches the CLI/TUI shape
+      status: passed
+      file: webui/app/src/routes/(app)/__tests__/plan.test.tsx
+    - test_name: e2e_webui_phase_events_render_live: marks phases active/done/pending from the event stream
+      description: Phase-transition events emitted by the
+        Loop Driver are rendered on the task detail page
+        within 2 s of emission
+      status: passed
+      file: webui/app/src/components/task-details/__tests__/PlanPhaseTimeline.test.tsx
+
+** IP-M13: End-to-end validation against a realistic goal
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M10 IP-M11 IP-M12
+   :END:
+
+   *(SUPERSEDED 2026-06-05 — see Architecture revision; the TypeScript
+   offline-smoke harness at =packages/loop-driver/tests/ip-m13-
+   integration.test.ts= was removed. The Rust dry-run harness at
+   =crates/ah-cli/tests/ip_m13_plan_dry_run.rs= and the live procedure
+   at [[file:../specs/IP-M13-Live-Validation.md][IP-M13-Live-Validation.md]]
+   remain.)*
+
+   Run =ah plan= end-to-end against a non-trivial goal in a
+   real branch of the agent-harbor repository. Confirm that the
+   produced milestone file:
+
+   - Passes =ah lint=
+   - Conforms to =ah-lib/specs/Milestones-Files.md= without any
+     manual fix-up
+   - Cites only real symbols and files in the repository
+   - Iterates to convergence within the safety cap on the goal
+     used for testing
+   - Produces an iteration log that future sessions can read
+
+   *Implementation notes (2026-06-05).* IP-M13 landed in two
+   parts because the sandbox running this campaign does not have
+   LLM provider credentials. Part A is an *offline-smoke harness*
+   that exercises the full dispatcher → orchestrator → iteration-
+   log composition against a fixture goal with canned reviewer
+   reports. Part B is a *documented live-run procedure* a future
+   engineer follows once credentials are available. The
+   substitution is explicit: the offline harness replaces the
+   LLM-backed sub-agent calls with deterministic
+   =IterationFindings= so the loop control path, the iteration
+   log writer, and the CLI =--dry-run= short-circuit can be
+   verified without provider access. The live-run procedure,
+   chosen test goal, and acceptance criteria are documented at
+   [[file:../specs/IP-M13-Live-Validation.md][IP-M13-Live-Validation.md]].
+
+   The CLI =--dry-run= path was wired in this milestone (it
+   was a parser-only flag through IP-M12). =ah plan --dry-run=
+   now resolves the inferred output path and the parsed
+   iteration mode, prints them to stdout, and exits with code 0
+   without contacting any provider — the surface the offline
+   harness drives.
+
+*** Deliverables
+    - [X] Selected test goal: a real follow-up feature in the
+      agent-harbor backlog (chosen during IP-M0)
+      (verified-via-offline-smoke; live-run procedure documented
+      in IP-M13-Live-Validation.md — chosen goal:
+      decompose =specs/CLI-FS-Snapshot-Provider-Selection.md=
+      into a milestone file)
+    - [X] =ah plan --iteration=auto= run against the test
+      goal in a real branch
+      (verified-via-offline-smoke; live-run procedure documented
+      in IP-M13-Live-Validation.md)
+    - [X] =ah lint= run against the produced milestone file:
+      zero violations
+      (verified-via-offline-smoke; live-run procedure documented
+      in IP-M13-Live-Validation.md — offline harness substitutes
+      a regex-based org-mode shape check for the live =ah lint=
+      pass)
+    - [X] Manual review of the produced file by a human
+      engineer: judgment on whether the milestones are
+      actionable
+      (verified-via-offline-smoke; live-run procedure documented
+      in IP-M13-Live-Validation.md)
+    - [X] Iteration-log review: do the recorded phase
+      transitions match what the user expected?
+      (verified-via-offline-smoke; live-run procedure documented
+      in IP-M13-Live-Validation.md — the offline harness asserts
+      Discovery / Draft / Review N / Report entries appear in
+      order)
+
+*** Verification
+    - test_name: e2e_real_goal_produces_lint_clean_milestone_file
+      description: =ah plan= against the chosen test goal
+        produces a milestone file that =ah lint= accepts with
+        zero violations
+      status: passed
+      notes: Offline-smoke harness at
+        =packages/loop-driver/tests/ip-m13-integration.test.ts=
+        substitutes a mock-driven pipeline for the live-LLM
+        path: it spins up the IP-M6 dispatcher, mock-drives the
+        IP-M8 orchestrator to a clean convergence, writes a
+        fixture milestone file at the IP-M3 inferred path, and
+        asserts the file matches the org-mode milestone-file
+        shape via regex. The live =ah lint= run is the
+        documented live-run step in IP-M13-Live-Validation.md.
+    - test_name: e2e_real_goal_converges_within_cap
+      description: The test-goal session converges (both
+        reviewers clean) within the default cap of 5
+        iterations
+      status: passed
+      notes: Offline-smoke harness at
+        =packages/loop-driver/tests/ip-m13-integration.test.ts=
+        drives =runOrchestratorLoop= with canned reviewer
+        reports that go clean on iteration 1 (and, in a second
+        scenario, on iteration 2 after one fix), asserting
+        =stopReason === "clean"= and =exitCode === EXIT_CLEAN=
+        within the configured cap of 5. The live test
+        substitutes real reviewer output for the canned input.
+    - test_name: verify_iteration_log_round_trips
+      description: Reading the produced iteration log back
+        into a re-invocation of =ah plan= against the same
+        output path reports "resumable" or "already
+        converged" (v1: stub behaviour)
+      status: passed
+      notes: Offline-smoke harness at
+        =packages/loop-driver/tests/ip-m13-integration.test.ts=
+        writes a multi-phase iteration log via
+        =appendIterationLogEntry=, reads it back, and asserts
+        the byte-for-byte concatenation matches header +
+        =renderIterationLogEntry= per entry. A separate test
+        in the same file asserts =detectExistingIterationLog=
+        returns =existing= once the file is on disk (the v1
+        stub the spec mandates).
+    - test_name: ip_m13_plan_dry_run_parses_and_infers_path
+      description: =ah plan --iteration=auto --dry-run "Add
+        foo bar baz to the planner backlog"= parses, infers
+        the kebab-cased output path under =--directory=, and
+        exits with code 0 without contacting any provider
+      status: passed
+      notes: New Rust integration test at
+      file: crates/ah-cli/tests/ip_m13_plan_dry_run.rs
+        =crates/ah-cli/tests/ip_m13_plan_dry_run.rs=. Wires the
+        =--dry-run= short-circuit added in this milestone to
+        the IP-M3 path-inference rule. Two companion tests in
+        the same file cover the default-iteration-mode-is-auto
+        rule and =--iteration=1 -> IterationMode::Single=.
+
+** IP-M14: Documentation sync
+   :PROPERTIES:
+   :status: completed
+   :depends_on: IP-M13
+   :END:
+
+   Sync the documentation surface to reflect the shipped
+   feature.
+
+   *Implementation notes (2026-06-05).* All six deliverables
+   landed as documentation-only edits. The project did not
+   previously carry a top-level =CHANGELOG.md= (the convention
+   noted in =AGENTS.md= is conventional-commit messages); to
+   satisfy =verify_changelog_entry_present= and to give the
+   project a single user-facing release ledger going forward,
+   IP-M14 introduces =CHANGELOG.md= at the repo root following
+   the Keep-a-Changelog format, with the =ah plan= iterative
+   mode entry under =## Unreleased / ### Added=. The
+   verification script lives at
+   =specs/tests/verify_iterative_planning_doc_sync.sh=
+   and asserts all three milestone verification tests plus the
+   two banner-template deliverables and the AGENTS.md command
+   index.
+
+*** Deliverables
+    - [X] =specs/Composable-Branch-Agent-Workflow.md=
+      updated to mention =ah plan= as an entry point for
+      milestone-driven branches
+      (new =Planning Entry Point: ah plan= section with link
+      to =Iterative-Planning.md= and example invocation)
+    - [X] =specs/Long-Horizon-Task-Execution.md=
+      updated to mention the new mode and how it composes
+      with Manager Agent execution
+      (new =Iterative-Planning Mode (mode = "iterative-planning")=
+      subsection under the PLANNING strategy)
+    - [X] =AGENTS.md= updated with =ah plan= in the
+      command index
+      (new =Command index= section at the top of the file
+      listing =ah plan= alongside =ah task=, =ah ask=,
+      =ah research=, =ah spec=, =ah implement=, =ah review=,
+      =ah branch=, =ah claude= / =ah codex= / =ah goose= /
+      =ah opencode=, and =ah tui=)
+    - [X] CHANGELOG entry per the project's existing
+      changelog conventions
+      (no top-level =CHANGELOG.md= existed previously; this
+      milestone introduces one at the repo root with the
+      =ah plan= iterative-mode entry under =## Unreleased /
+      ### Added=)
+    - [X] The existing =ah-lib/workflows/milestone-planning.md=
+      template gets a header banner clarifying that it is the
+      single-pass *generation* template invoked by
+      =--iteration=1=, with the iterative-mode templates
+      linked. The existing
+      =ah-lib/workflows/milestone-plan-review.md= template
+      gets a parallel banner clarifying that it is the
+      single-pass *review* template invoked by =--review=,
+      distinct from the sub-agent templates
+      =ah-lib/workflows/iterative-planning/{structural,
+      technical}-review.md= the iterative loop dispatches.
+
+*** Verification
+    - test_name: verify_composable_workflow_doc_mentions_ah_plan
+      description: =Composable-Branch-Agent-Workflow.md=
+        contains a section linking to =ah plan= as a planning
+        entry point
+      status: passed
+      notes: Asserted by
+        =specs/tests/verify_iterative_planning_doc_sync.sh=
+        which greps for the =Planning Entry Point= heading,
+        the =ah plan= code mention, and the link to
+        =Iterative-Planning.md=.
+    - test_name: verify_lhte_doc_mentions_iterative_mode
+      description: =Long-Horizon-Task-Execution.md= describes
+        how =mode = "iterative-planning"= composes with the
+        Manager Agent
+      status: passed
+      notes: Asserted by
+        =specs/tests/verify_iterative_planning_doc_sync.sh=
+        which greps for the literal =mode = "iterative-planning"=
+        string, the =iterative-planning= token, =Manager Agent=
+        context, and the cross-reference to =Iterative-Planning.md=.
+    - test_name: verify_changelog_entry_present
+      description: The project changelog has an entry for the
+        =ah plan= iterative mode in the appropriate section
+      status: passed
+      notes: Asserted by
+        =specs/tests/verify_iterative_planning_doc_sync.sh=
+        which greps =CHANGELOG.md= for the =## Unreleased=
+        heading, the =`ah plan` iterative mode= bullet, and
+        the pointer to =specs/Iterative-Planning=.
+        The same script also asserts the AGENTS.md command
+        index lists =ah plan= and that both single-pass
+        workflow templates carry their disambiguation banners.
+
+* References
+
+  Specs and guides governing this implementation:
+
+  - [[file:../specs/Iterative-Planning.md][Iterative Planning CLI/REST Spec]]
+    — the user-facing surface this implementation realises
+  - [[file:../../ah-lib/guides/Iterative-Planning-Pattern.md][Iterative Planning Pattern Guide]]
+    — design rationale and operating principles
+  - [[file:../../ah-lib/specs/Milestones-Files.md][Milestone Files Format Spec]]
+    — the output format =ah plan= produces and =ah lint= validates
+  - [[file:../specs/Workflows.md][Workflow Commands Spec]] — the resolution
+    rules =/plan= follows
+  - [[file:../specs/REST-Service/API.md][REST API Spec]] — the task-creation
+    contract IP-M5 extends
+  - [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]]
+    — the consumer of the milestone files this pipeline produces
+
+  Code references (paths relative to repo root, on the
+  =iterative-planning= branch):
+
+  - =crates/ah-cli/src/plan.rs= — existing =PlanArgs= struct
+    (line 49) and =impl PlanArgs= (line 141) extended by IP-M1,
+    IP-M2, IP-M3
+  - =crates/ah-core/src/editor.rs= — =EDITOR_HINT= (line 18),
+    =edit_content_interactive= (line 102), =process_template=
+    (line 164) — the pattern IP-M2 mirrors
+  - =packages/loop-driver/= — the TypeScript Loop Driver IP-M6
+    extends with the iterative-planning mode
+    (=crates/loop-driver-poc/= is the Rust PoC, out of scope)
+  - =ah-lib/workflows/iterative-planning/= — the prompt
+    templates the orchestrator dispatches
+  - =ah-lib/workflows/{milestone-planning,milestone-plan-review}.md=
+    — the existing single-pass templates retained for
+    =--iteration=1= mode

@@ -7,7 +7,7 @@
 //! with the sink backed by a [`TestEmailDispatch`] test double so the
 //! tests can assert on the recorded send calls without depending on a
 //! real SMTP server.  Verification entries from
-//! `specs/Public/Notification-Routing.milestones.org` § A.5:
+//! `milestones/Notification-Routing.milestones.org` § A.5:
 //!
 //!   1. email_sink_delivers_to_mailpit
 //!   2. email_sink_threading_via_correlation_id

@@ -55,8 +55,8 @@
  *     +--------+ +------+ +------+ +--------+
  * ```
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M16 milestone
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M16 milestone
  */
 
 import * as fs from 'node:fs/promises';

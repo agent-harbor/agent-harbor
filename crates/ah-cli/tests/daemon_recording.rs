@@ -29,10 +29,10 @@ use std::time::Duration;
 
 use ah_cli::daemon::{DaemonPidFile, ServeArgs};
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_daemon::client::EnsureDaemonOptions;
-use ah_daemon::recorder::connect_recorder_to_daemon_for_tests;
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+use ah_server::client::EnsureDaemonOptions;
+use ah_server::recorder::connect_recorder_to_daemon_for_tests;
 use anyhow::Result;
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;

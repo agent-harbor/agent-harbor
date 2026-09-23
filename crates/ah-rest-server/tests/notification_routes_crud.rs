@@ -5,7 +5,7 @@
 //!
 //! Exercises the public REST surface at `/api/v1/notification-routes`
 //! through a real `ah-rest-server` boot.  Verification entries from
-//! `specs/Public/Notification-Routing.milestones.org` §A.1:
+//! `milestones/Notification-Routing.milestones.org` §A.1:
 //!
 //!   1. notification_routes_crud_round_trip
 //!   2. notification_routes_tenant_scoped

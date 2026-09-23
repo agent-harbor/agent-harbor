@@ -152,7 +152,7 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         // Copilot/Cursor/Amp have NO structured multi-option question tool; their
         // genuine native consent surface is an on-screen approval / free-form
         // prompt (a tool-approval gate). We recognize that with a GENERIC prompt
-        // heuristic — an honest FALLBACK (see specs/Public/AHR-Event-Fusion.md:
+        // heuristic — an honest FALLBACK (see specs/AHR-Event-Fusion.md:
         // used when the proxy's upfront signal is unavailable), NOT a
         // per-agent-verified structured recognizer. It returns None on a
         // structured choice list, so these agents remain "no structured-choice

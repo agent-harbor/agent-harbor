@@ -35,7 +35,7 @@
 //!   non-`Available` cases) lives in `health_detail`. `Available` writes
 //!   `NULL` for `health_detail`.
 //!
-//! [Executor Enrollment §6.8 "Feature-set storage"]: ../../../../specs/Public/Executor-Enrollment.md
+//! [Executor Enrollment §6.8 "Feature-set storage"]: ../../../../specs/Executor-Enrollment.md
 
 use std::collections::BTreeMap;
 

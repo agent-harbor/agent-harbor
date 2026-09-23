@@ -1792,6 +1792,250 @@ fn dependency_warmup_recipes_cover_nix_cargo_yarn_and_platform_inputs() {
     });
 }
 
+/// Every declared dependency-input glob must match at least one tracked file
+/// in the REAL repository.
+///
+/// `capture_layer3_source_plan` fails closed when a glob matches nothing, so a
+/// stale entry left behind by a file deletion breaks `ah vm starting-point`
+/// outright: the Layer-3 project image cache key cannot be computed, and no
+/// VM or devcontainer starting point can be materialized at all.
+///
+/// The neighbouring dependency-warmup regressions deliberately run against a
+/// synthetic repository that fabricates one tracked match per declared input,
+/// which keeps them hermetic but makes them structurally incapable of noticing
+/// a glob that matches nothing here. This one therefore runs against
+/// `repo_root()` itself, which is the only place the rot is observable.
+/// Every yarn workspace member's `package.json` must be a declared Layer-3
+/// dependency input.
+///
+/// `yarn.lock` records one entry per workspace member. If a member's manifest
+/// is missing from the dependency context, yarn inside the image does not see
+/// that workspace, wants to drop its lock entry, and the immutable install
+/// fails with YN0028 — which is how a new member added to `package.json`
+/// without touching the recipes broke every starting-point build.
+///
+/// The sibling glob test cannot catch this: every declared glob still matches
+/// a tracked file: the problem is a file nothing declares at all.
+#[test]
+fn production_recipe_declares_every_yarn_workspace_manifest() {
+    run_logged_dependency_recipe_test("production-recipe-yarn-workspace-manifests", |log| {
+        let repo = repo_root();
+        let root_manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(repo.join("package.json"))?)?;
+        let members: Vec<String> = root_manifest["workspaces"]["packages"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("package.json has no workspaces.packages array"))?
+            .iter()
+            .filter_map(|member| member.as_str())
+            // `platform` is the submodule; the recipes overlay its manifest
+            // from the locked flake input rather than this checkout.
+            .filter(|member| *member != "platform")
+            .map(str::to_string)
+            .collect();
+        anyhow::ensure!(
+            !members.is_empty(),
+            "no yarn workspace members were discovered"
+        );
+
+        let mut recipe_paths = fs::read_dir(repo.join(".ah"))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        recipe_paths.sort();
+
+        let mut checked = BTreeSet::new();
+        for recipe_path in recipe_paths {
+            if recipe_path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let recipe_text = fs::read_to_string(&recipe_path)?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            if recipe.layer3_source.is_none() {
+                continue;
+            }
+            // Only recipes whose warmup actually installs yarn dependencies
+            // need the workspace manifests.
+            if !recipe.layer3_stages().iter().any(|stage| {
+                stage.script == "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
+            }) {
+                continue;
+            }
+            let relative_recipe = recipe_path.strip_prefix(&repo)?.to_path_buf();
+
+            let declared: BTreeSet<&str> = recipe
+                .layer3_stages()
+                .iter()
+                .flat_map(|stage| stage.cache_key_inputs.iter())
+                .map(String::as_str)
+                .collect();
+            let missing: Vec<&String> = members
+                .iter()
+                .filter(|member| !declared.contains(format!("{member}/package.json").as_str()))
+                .collect();
+            anyhow::ensure!(
+                missing.is_empty(),
+                "{} does not declare the package.json of yarn workspace member(s) {missing:?}; \
+                 the Layer-3 dependency context would hold a yarn.lock entry for a workspace it \
+                 cannot see, and the immutable install fails with YN0028 inside the image",
+                relative_recipe.display()
+            );
+
+            writeln!(
+                log,
+                "recipe={} workspace_members={}",
+                relative_recipe.display(),
+                members.len()
+            )?;
+            checked.insert(relative_recipe);
+        }
+
+        anyhow::ensure!(
+            !checked.is_empty(),
+            "no yarn-warmup recipe was checked; the workspace manifest surface would be unguarded"
+        );
+        Ok(())
+    });
+}
+
+/// Every declared dependency-input glob must match at least one tracked file.
+#[test]
+fn production_recipe_dependency_inputs_match_tracked_files() {
+    run_logged_dependency_recipe_test("production-recipe-dependency-inputs-tracked", |log| {
+        let repo = repo_root();
+        let mut recipe_paths = fs::read_dir(repo.join(".ah"))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        recipe_paths.sort();
+
+        let mut checked = BTreeSet::new();
+        for recipe_path in recipe_paths {
+            if recipe_path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let recipe_text = fs::read_to_string(&recipe_path)?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            // Only dependency-first recipes declare a Layer-3 input surface.
+            if recipe.layer3_source.is_none() {
+                continue;
+            }
+            let relative_recipe = recipe_path.strip_prefix(&repo)?.to_path_buf();
+
+            // Materializing runs the same capture the production cache-key
+            // path runs, so a glob matching no tracked file fails here exactly
+            // as it does in `ah vm starting-point`.
+            let destination = tempfile::tempdir()?;
+            materialize_layer3_dependency_context(&recipe, &repo, destination.path()).map_err(
+                |error| {
+                    anyhow::anyhow!(
+                        "{} declares a dependency input that matches no tracked file \
+                         in the real repository: {error:#}",
+                        relative_recipe.display()
+                    )
+                },
+            )?;
+
+            let declared_globs: usize =
+                recipe.layer3_stages().iter().map(|stage| stage.cache_key_inputs.len()).sum();
+            writeln!(
+                log,
+                "recipe={} declared_cache_key_input_globs={}",
+                relative_recipe.display(),
+                declared_globs
+            )?;
+            checked.insert(relative_recipe);
+        }
+
+        anyhow::ensure!(
+            !checked.is_empty(),
+            "no dependency-first recipe was checked; the production Layer-3 input \
+             surface would be unguarded"
+        );
+        Ok(())
+    });
+}
+
+/// The materialized Layer-3 dependency context must carry the vendored yarn
+/// release that `.yarnrc.yml` points at.
+///
+/// `.yarnrc.yml` is itself a declared dependency input, but declaring it is
+/// not enough: it only names `yarnPath`, and the bytes it references are a
+/// separate tracked file. When the release is missing from the context, the
+/// dependency-warmup stage dies inside the image with
+/// `ENOENT ... .yarn/releases/yarn-<version>.cjs` and no starting point can be
+/// built, even though every declared glob matched a tracked file.
+///
+/// Deriving the expectation from `.yarnrc.yml` rather than hard-coding a
+/// version keeps this correct across yarn upgrades.
+#[test]
+fn dependency_context_carries_the_vendored_yarn_release() {
+    run_logged_dependency_recipe_test("dependency-context-vendored-yarn-release", |log| {
+        let repo = repo_root();
+        let yarnrc = fs::read_to_string(repo.join(".yarnrc.yml"))?;
+        let yarn_path = yarnrc
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("yarnPath:"))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("`.yarnrc.yml` declares no yarnPath"))?;
+        anyhow::ensure!(
+            repo.join(yarn_path).is_file(),
+            "`.yarnrc.yml` yarnPath '{yarn_path}' is not a file in the repository"
+        );
+
+        let mut recipe_paths = fs::read_dir(repo.join(".ah"))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        recipe_paths.sort();
+
+        let mut checked = BTreeSet::new();
+        for recipe_path in recipe_paths {
+            if recipe_path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let recipe_text = fs::read_to_string(&recipe_path)?;
+            let recipe = Recipe::from_str(&recipe_text)?;
+            if recipe.layer3_source.is_none() {
+                continue;
+            }
+            // Only recipes whose warmup actually runs yarn need the release.
+            if !recipe.layer3_stages().iter().any(|stage| {
+                stage.script == "scripts/dev-vm/stages/agent-harbor-dependency-warmup.sh"
+            }) {
+                continue;
+            }
+            let relative_recipe = recipe_path.strip_prefix(&repo)?.to_path_buf();
+
+            let destination = tempfile::tempdir()?;
+            materialize_layer3_dependency_context(&recipe, &repo, destination.path())?;
+
+            let materialized = destination.path().join(yarn_path);
+            anyhow::ensure!(
+                materialized.is_file(),
+                "{} does not materialize the vendored yarn release '{yarn_path}'; \
+                 the dependency-warmup stage cannot start yarn inside the image",
+                relative_recipe.display()
+            );
+            let bytes = fs::metadata(&materialized)?.len();
+            anyhow::ensure!(
+                bytes > 0,
+                "materialized yarn release '{yarn_path}' is empty"
+            );
+
+            writeln!(
+                log,
+                "recipe={} yarn_path={yarn_path} bytes={bytes}",
+                relative_recipe.display()
+            )?;
+            checked.insert(relative_recipe);
+        }
+
+        anyhow::ensure!(
+            !checked.is_empty(),
+            "no yarn-warmup recipe was checked; the vendored yarn release would be unguarded"
+        );
+        Ok(())
+    });
+}
+
 #[test]
 fn dependency_warmup_recipes_materialize_executable_workspace_compiler_wrapper() {
     run_logged_dependency_recipe_test(
@@ -10324,7 +10568,7 @@ probe_daemon_as_enrollment_user
         writeln!(log, "installed unit:\n{unit}")?;
         let expected_unit = r#"[Unit]
 Description=AgentHarborFS control-plane daemon (in-VM compatibility unit)
-Documentation=https://github.com/blocksense-network/agent-harbor
+Documentation=https://github.com/agent-harbor/agent-harbor
 After=local-fs.target
 ConditionPathIsExecutable=/usr/local/bin/agentharborfs-daemon
 

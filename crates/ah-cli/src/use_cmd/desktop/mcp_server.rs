@@ -19,6 +19,17 @@ pub struct McpServerArgs {
     /// Appium endpoint
     #[arg(long, default_value = "http://127.0.0.1:4723")]
     pub endpoint: String,
+
+    /// Speak MCP over stdio.
+    ///
+    /// Accepted and ignored: stdio is the only transport this server has, and
+    /// the flag exists because every caller and every document already spells
+    /// the invocation `ah desktop mcp-server --stdio`. Rejecting it turned the
+    /// server into an immediate clap usage error with empty stdout, which reads
+    /// exactly like "the MCP server produced no result" — see the M3.c
+    /// CLI/MCP contract test, where that is precisely what it looked like.
+    #[arg(long)]
+    pub stdio: bool,
 }
 
 impl McpServerArgs {
@@ -125,22 +136,48 @@ impl McpServerArgs {
             .cloned()
             .unwrap_or(serde_json::Value::Object(Default::default()));
 
-        let desktop_request = match super::mcp_tools::mcp_input_to_request(tool_name, &arguments) {
-            Ok(req) => req,
+        let desktop_request =
+            match super::mcp_tools::mcp_input_to_tool_request(tool_name, &arguments) {
+                Ok(req) => req,
+                Err(e) => {
+                    return json_rpc_error(
+                        request.id.clone(),
+                        -32602,
+                        &format!("Invalid params: {}", e),
+                    );
+                }
+            };
+
+        // Computer-Use M3.c: when an isolated executor session is selected the
+        // request is *executed*, through the same `provider` functions the CLI
+        // verbs call — which is what makes the CLI and MCP payloads identical by
+        // construction rather than by hand. Without such a route the server
+        // keeps its describe-only behaviour (the Appium executor integration for
+        // current-user mode is tracked separately). See `super::mcp_exec`.
+        let result_text = match super::mcp_exec::execute_tool(
+            &desktop_request,
+            self.session.as_deref(),
+            &self.endpoint,
+        )
+        .await
+        {
+            Ok(Some(value)) => {
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+            }
+            Ok(None) => {
+                serde_json::to_string_pretty(&desktop_request).unwrap_or_else(|_| "{}".to_string())
+            }
+            // A failed automation call must surface as a JSON-RPC error. Falling
+            // back to a description here would hand the client a plausible
+            // looking success for something that never ran.
             Err(e) => {
                 return json_rpc_error(
                     request.id.clone(),
-                    -32602,
-                    &format!("Invalid params: {}", e),
+                    -32603,
+                    &format!("{tool_name} failed: {e:#}"),
                 );
             }
         };
-
-        // Serialize the DesktopRequest as the tool result.
-        // Actual execution will be wired in a follow-up when the Appium
-        // executor integration is ready.
-        let result_text =
-            serde_json::to_string_pretty(&desktop_request).unwrap_or_else(|_| "{}".to_string());
 
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -187,6 +224,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_documented_invocation_parses() {
+        // `ah desktop mcp-server --stdio` is how every caller spells it,
+        // including tests/computer-use/e2e_linux_mcp_roundtrip_matches_cli_tree_output.sh.
+        // When the flag was not declared, clap refused the command and wrote
+        // nothing to stdout — which is indistinguishable from an MCP server that
+        // ran and produced no result.
+        use clap::Parser;
+        crate::Cli::try_parse_from(["ah", "desktop", "mcp-server", "--stdio"])
+            .expect("`ah desktop mcp-server --stdio` must parse");
+    }
+
+    #[test]
     fn test_json_rpc_error_format() {
         let err = json_rpc_error(Some(serde_json::json!(1)), -32601, "Method not found");
         let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
@@ -208,6 +257,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(1)),
@@ -230,6 +280,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(2)),
@@ -254,6 +305,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(3)),
@@ -280,6 +332,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: None,
@@ -295,6 +348,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(99)),
@@ -311,6 +365,7 @@ mod tests {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         // Unknown method with no id = notification, should be silently ignored.
         let request = JsonRpcRequest {
@@ -322,11 +377,62 @@ mod tests {
         assert!(response.is_empty());
     }
 
+    /// A remote-view `tools/call` that names no session is refused by the
+    /// server, end to end, with the JSON-RPC error a client actually sees.
+    ///
+    /// The mapping-level refusal is asserted in `mcp_tools`; this is the same
+    /// property one layer out, where it matters: the server's *own*
+    /// `--session` is populated here, so a handler that quietly filled the gap
+    /// with it would answer this call successfully. That is precisely the
+    /// ambient "the" surface `specs/Interactive-Login-Requests.md` §"Guarantees
+    /// That Fix Current Bugs" #3 retired, and it would be invisible at the
+    /// mapping layer.
+    #[tokio::test]
+    async fn a_remote_view_tools_call_without_a_session_is_refused() {
+        let args = McpServerArgs {
+            session: Some("d-the-servers-own".to_string()),
+            endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
+        };
+        for tool in [
+            "desktop_remote_view_start",
+            "desktop_remote_view_stop",
+            "desktop_remote_view_status",
+        ] {
+            let request = JsonRpcRequest {
+                id: Some(serde_json::json!(7)),
+                method: "tools/call".to_string(),
+                // Every *other* required field is present, so `start` is
+                // refused for the missing session and not for a missing relay.
+                params: Some(serde_json::json!({
+                    "name": tool,
+                    "arguments": { "server_endpoint": "relay.example.com:21116" }
+                })),
+            };
+            let response = args.handle_request(&request).await;
+            let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                parsed["error"]["code"], -32602,
+                "{tool} must refuse a call that names no session, got {parsed}"
+            );
+            let message = parsed["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("session"),
+                "{tool}'s refusal must name the key it wanted, got {message}"
+            );
+            assert!(
+                parsed["result"].is_null(),
+                "{tool} answered a session-less call: {parsed}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_handle_tools_call_invalid_tool() {
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
+            stdio: true,
         };
         let request = JsonRpcRequest {
             id: Some(serde_json::json!(4)),

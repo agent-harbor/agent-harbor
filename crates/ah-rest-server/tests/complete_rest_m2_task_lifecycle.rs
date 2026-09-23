@@ -254,6 +254,7 @@ async fn spawn_m2_server_with_recordings_dir(
         tray_metrics: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
+        onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),

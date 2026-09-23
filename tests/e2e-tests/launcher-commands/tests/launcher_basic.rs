@@ -287,13 +287,13 @@ async fn test_codex_basic_launcher() -> Result<()> {
 /// Verifies that `ah grok` executes the basic launcher scenario through the
 /// LLM API proxy and writes the expected file artifact.
 #[tokio::test]
-async fn launcher_grok_basic_scenario() -> Result<()> {
+async fn test_launcher_grok_basic_scenario() -> Result<()> {
     run_basic_launcher_scenario("grok", "grok", &["--llm-api-key", "xai-test-key"]).await
 }
 
 /// Verifies that `ah agy` executes the basic launcher scenario through the
 /// LLM API proxy and writes the expected file artifact.
 #[tokio::test]
-async fn launcher_agy_basic_scenario() -> Result<()> {
+async fn test_launcher_agy_basic_scenario() -> Result<()> {
     run_basic_launcher_scenario("agy", "antigravity", &["--llm-api-key", "agy-test-key"]).await
 }

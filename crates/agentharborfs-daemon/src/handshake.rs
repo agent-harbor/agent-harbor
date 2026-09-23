@@ -49,7 +49,7 @@ pub struct AllowlistInfo {
 /// Capability flag (carried in [`ShimInfo::features`]) by which a shim or
 /// client declares it speaks the FD-less *remote* interpose protocol.
 ///
-/// See `specs/Public/SSH-Remote-Sessions.md` §5.1 (handshake capability
+/// See `specs/SSH-Remote-Sessions.md` §5.1 (handshake capability
 /// negotiation). A remote-session daemon advertises FD-less mode and a
 /// command-exec service and rejects any client that does **not** carry this
 /// feature, because SCM_RIGHTS / `DuplicateHandle` FD passing cannot survive

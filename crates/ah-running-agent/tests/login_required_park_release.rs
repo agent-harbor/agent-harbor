@@ -19,7 +19,7 @@
 //!
 //! @tag interactive-login-requests
 //! @tag integration
-//! @spec specs/Public/Interactive-Login-Requests.md
+//! @spec specs/Interactive-Login-Requests.md
 
 use std::sync::{Arc, Mutex};
 

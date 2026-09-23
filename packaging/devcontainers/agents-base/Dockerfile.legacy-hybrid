@@ -3,7 +3,7 @@
 #
 # SC11 — Layer-2.5 `agent-harbor-agents-base` image.
 #
-# Per `specs/Public/Nix-Devcontainer/Devcontainer-Design.md §"Layered
+# Per `specs/Nix-Devcontainer/Devcontainer-Design.md §"Layered
 # Images"` item 2: build on top of the Nix base, install the agentic
 # CLIs via Nix, and prepare per-agent hook bridges.
 #

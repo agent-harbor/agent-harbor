@@ -4,7 +4,7 @@
 //! WhatsApp-Channel M3 integration tests.
 //!
 //! Two automated verification entries from
-//! `specs/Public/WhatsApp-Channel.milestones.org`:
+//! `milestones/WhatsApp-Channel.milestones.org`:
 //!
 //! 1. `whatsapp_rate_limit_pause_and_resume` — wiremock returns 429
 //!    with `Retry-After: 2` on the first outbound POST; AH pauses the

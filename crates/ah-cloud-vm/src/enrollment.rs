@@ -89,7 +89,7 @@ pub fn wait_for_enrollment_with_opts(
     opts: WaitOptions,
 ) -> Result<EnrollmentWait, EnrollmentWaitError> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| EnrollmentWaitError::Http(format!("build client: {e}")))?;
     let url = format!(
@@ -104,7 +104,11 @@ pub fn wait_for_enrollment_with_opts(
             return Ok(EnrollmentWait::TimedOut { elapsed });
         }
 
-        let resp = client.get(&url).send();
+        // A fixed per-request timeout can overrun a short or nearly-expired
+        // enrollment deadline. Bound every poll by the remaining overall
+        // budget so callers never wait substantially longer than requested.
+        let remaining = opts.deadline.saturating_sub(elapsed);
+        let resp = client.get(&url).timeout(remaining.min(Duration::from_secs(10))).send();
         match resp {
             Ok(r) if r.status().is_success() => {
                 let body: serde_json::Value =
@@ -135,7 +139,8 @@ pub fn wait_for_enrollment_with_opts(
             }
         }
 
-        std::thread::sleep(opts.poll_interval);
+        let remaining = opts.deadline.saturating_sub(start.elapsed());
+        std::thread::sleep(opts.poll_interval.min(remaining));
     }
 }
 
@@ -146,6 +151,24 @@ pub fn wait_for_enrollment_with_opts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    fn write_test_log(name: &str, contents: &str) {
+        let log_dir = std::path::Path::new("target/test-logs/ah-cloud-vm");
+        std::fs::create_dir_all(log_dir).expect("create enrollment test log directory");
+        let unique = format!(
+            "{name}-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after Unix epoch")
+                .as_nanos()
+        );
+        let path = log_dir.join(unique);
+        let mut log = std::fs::File::create(&path).expect("create enrollment test log");
+        log.write_all(contents.as_bytes()).expect("write enrollment test log");
+    }
 
     #[test]
     fn wait_options_default_is_300s() {
@@ -168,5 +191,42 @@ mod tests {
             Ok(EnrollmentWait::TimedOut { .. }) => {}
             other => panic!("expected TimedOut, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn stalled_status_response_respects_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled HTTP server");
+        let address = listener.local_addr().expect("read stalled server address");
+        std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept enrollment status request");
+            // Keep the socket open without sending headers, reproducing a peer
+            // that accepts a connection and then stalls mid-response.
+            std::thread::sleep(Duration::from_secs(2));
+        });
+
+        let deadline = Duration::from_millis(100);
+        let started = Instant::now();
+        let result = wait_for_enrollment_with_opts(
+            &format!("http://{address}"),
+            "vm-stalled",
+            WaitOptions {
+                poll_interval: Duration::from_secs(1),
+                deadline,
+            },
+        );
+        let wall_time = started.elapsed();
+        write_test_log(
+            "stalled-status-response-respects-overall-deadline",
+            &format!("result={result:?}\nwall_time={wall_time:?}\ndeadline={deadline:?}\n"),
+        );
+
+        assert!(
+            matches!(result, Ok(EnrollmentWait::TimedOut { .. })),
+            "expected timeout after stalled response, got {result:?}"
+        );
+        assert!(
+            wall_time < Duration::from_secs(1),
+            "stalled response overran the overall deadline: {wall_time:?}"
+        );
     }
 }

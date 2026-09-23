@@ -6,7 +6,7 @@
 //! This test crate verifies the Agent Activity TUI implementation matches
 //! its specifications and reference implementations.
 //!
-//! See `specs/Public/Agent-Activity-TUI-Tests.status.org` for the full test plan.
+//! See `specs/Agent-Activity-TUI-Tests.status.org` for the full test plan.
 
 mod card_navigation;
 mod code_block;

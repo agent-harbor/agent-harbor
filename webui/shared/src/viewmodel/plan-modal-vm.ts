@@ -36,7 +36,7 @@
  * `DEFAULT_OUTPUT_DIRECTORY` in
  * `crates/ah-workflows/src/plan_resolver.rs`.
  */
-export const DEFAULT_OUTPUT_DIRECTORY = 'specs/Public';
+export const DEFAULT_OUTPUT_DIRECTORY = 'milestones';
 
 /**
  * Editor template prefixed into the goal textarea when the modal opens
@@ -480,7 +480,7 @@ export class PlanModalVM {
  * Canonical phase names emitted by the planning agent as part of its
  * streamed output. Order matches the `Discovery → Draft → Review → Fix
  * → FinalReview → Report` sequence documented in
- * `specs/Public/Iterative-Planning.md`.
+ * `specs/Iterative-Planning.md`.
  */
 export type PlanPhaseName = 'Discovery' | 'Draft' | 'Review' | 'Fix' | 'FinalReview' | 'Report';
 

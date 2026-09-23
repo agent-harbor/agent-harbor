@@ -8,7 +8,7 @@
 //! - `uninstall`: Stop and remove the daemon
 //! - `status`: Check installation and runtime status
 //!
-//! Per specs/Public/Logging-Guidelines.md, CLI user interface output
+//! Per specs/Logging-Guidelines.md, CLI user interface output
 //! (status commands, installation progress) may use eprintln!.
 
 #![allow(clippy::disallowed_methods)] // CLI user interface output, not logging

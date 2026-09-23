@@ -7,7 +7,7 @@
 # Guards the SBI-M1 invariant for `ah-command-trace-shim-static`: the injected
 # static shim MUST be a zero-DT_NEEDED, zero-undefined-dynsym cdylib, otherwise
 # it cannot load into a libc-less (static-pie / Go) target. See
-# specs/Public/Static-Binary-Command-Interception.md (SBI-M1).
+# specs/Static-Binary-Command-Interception.md (SBI-M1).
 #
 # It builds the release cdylib, then asserts via readelf:
 #   1. DT_NEEDED count == 0

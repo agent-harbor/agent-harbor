@@ -4,7 +4,7 @@
  *
  * The pure rules `ah plan` is specified by: iteration modes, milestone-file
  * structural validation, and the parallel-track master file. See
- * `specs/Public/Iterative-Planning.md` and `Iterative-Planning-Decisions.md`.
+ * `specs/Iterative-Planning.md` and `Iterative-Planning-Decisions.md`.
  */
 
 /** Parsed form of `--iterations`. */
@@ -275,7 +275,7 @@ export function generateMasterFile(
 
 /**
  * The hint shown when `ah plan` is invoked without a goal. The copy mirrors
- * the "Editor template" section of `specs/Public/Iterative-Planning.md`.
+ * the "Editor template" section of `specs/Iterative-Planning.md`.
  */
 export const PLAN_EDITOR_HINT = `# Please describe what you want to plan above. Be specific about
 # WHAT is being built, not HOW. The planning agent decomposes the

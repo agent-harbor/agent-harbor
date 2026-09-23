@@ -5,7 +5,7 @@
 //! sandbox/workspace/LLM cost is incurred. Layer 7 of the security
 //! architecture (alongside the audit log for forensic traceability).
 //!
-//! See `specs/Public/Delegated-Agent-Layer.md` §"Configuration model"
+//! See `specs/Delegated-Agent-Layer.md` §"Configuration model"
 //! ([`EngagementFilter`]) and §"Session lifecycle" step 2.
 //!
 //! # Design

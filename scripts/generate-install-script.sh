@@ -18,7 +18,7 @@ echo "Generating bundled install script with embedded store paths..."
 echo "Evaluating install payload store paths..."
 # Linux installer payload must include both `ah` and `ah-fs-snapshots-daemon`.
 linux_env=""
-if linux_env=$("$eval_helper" eval -o env -p x86_64-linux '.#packages.{system}.agent-harbor'); then
+if linux_env=$("$eval_helper" eval -o env -p x86_64-linux -p aarch64-linux '.#packages.{system}.agent-harbor'); then
   :
 else
   eval_status=$?
@@ -49,7 +49,7 @@ fi
 
 eval "$linux_env"
 eval "$darwin_env"
-export STORE_PATH_x86_64_linux STORE_PATH_aarch64_darwin
+export STORE_PATH_x86_64_linux STORE_PATH_aarch64_linux STORE_PATH_aarch64_darwin
 
 # Rename STORE_PATH_* to STORE_PATH_AGENTS_* for agents bundle.
 while IFS='=' read -r key val; do

@@ -15,7 +15,7 @@
  * This module positions those server-provided spans onto the xterm grid. It
  * performs NO path detection of its own — it only maps spans the executor
  * already resolved (the no-client-side-detection rule of
- * `specs/Public/Click-To-Open-File.md`). Two pieces:
+ * `specs/Click-To-Open-File.md`). Two pieces:
  *
  * 1. {@link TerminalAnchorTracker} — mirrors the same PTY byte stream xterm
  *    renders and records, for each line start, which xterm absolute buffer line

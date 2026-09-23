@@ -205,7 +205,7 @@ async fn deps_builder_threads_share_client_and_session_id() {
 ///    through the tunnel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_via_daemon_resolves_via_runtime_resolver() {
-    use ah_daemon::rpc::server::serve_control_socket_with_remote_and_tunnel;
+    use ah_server::rpc::server::serve_control_socket_with_remote_and_tunnel;
 
     let tmp = tempfile::tempdir().unwrap();
     // The runtime resolver reads XDG_RUNTIME_DIR and builds

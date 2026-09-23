@@ -617,7 +617,7 @@ unsafe fn emit_exec_command_start(
 /// lose passthrough after its first spawn, and later commands would run locally
 /// instead of being rewritten and forwarded to the remote command-exec service.
 /// Without remote routing the historical consuming behaviour is preserved
-/// byte-for-byte. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+/// byte-for-byte. @spec specs/SSH-Remote-Sessions.md §4.5
 fn passthrough_config_for_spawn() -> Option<PassthroughConfig> {
     if std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some() {
         PassthroughConfig::from_env_keep_marker()

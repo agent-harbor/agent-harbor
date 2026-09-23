@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Integration tests for the M3 CLI discovery + auto-spawn helper
-//! (`ah_daemon::client::ensure_daemon_running`).
+//! (`ah_server::client::ensure_daemon_running`).
 //!
 //! Each test uses [`ensure_daemon_running_for_tests`] with an in-process
 //! protocol peer that binds a real `ah_ipc` listener and publishes a real
@@ -36,7 +36,7 @@ use std::time::Duration;
 use std::{fs::File, io::Write as _, sync::Mutex};
 
 use ah_cli::daemon::{DaemonPidFile, write_pid_file_atomic};
-use ah_daemon::client::{
+use ah_server::client::{
     EnsureDaemonOptions, INPROC_ENV_VAR, ensure_daemon_running, ensure_daemon_running_for_tests,
 };
 use anyhow::Result;
@@ -82,7 +82,7 @@ impl TestEnv {
             spawn_args: vec!["unused-by-tests".into()],
             spawn_env: Vec::new(),
             expected_version: None,
-            version_match: ah_daemon::client::PayloadVersionMatch::Exact,
+            version_match: ah_server::client::PayloadVersionMatch::Exact,
             overall_timeout: COLD_SPAWN_LATENCY_BUDGET,
         }
     }

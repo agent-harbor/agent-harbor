@@ -320,3 +320,140 @@ fn control_socket_rejects_unauthenticated_pokes() {
         "daemon UID should still be able to drive the socket: {resp:?}"
     );
 }
+
+/// Fleet Connect M2 defect A: `ah enroll status` must report BOTH owners' rows.
+///
+/// M2 split enrollment ownership by provenance (Executor-Enrollment.md §2.4.4):
+/// the per-user daemon (`ah server start`) runs the `source = auto` rows and
+/// `ah server enrollment-agent` runs the `source = operator` rows, out of one
+/// `enrollments.toml`. Only the enrollment-agent answers this control socket, so
+/// on a host where it runs, a status reply contains operator rows only.
+///
+/// §2.4.2 requires a failed automatic enrollment to be "recorded on the
+/// enrollment row and surfaced by `ah enroll status`". Before the fix,
+/// `ah enroll status` printed the control-socket reply verbatim whenever a
+/// daemon answered, so exactly on the hosts where an enrollment-agent is
+/// installed the `auto` row — and with it the recorded `last_error` that answers
+/// "why is this machine not in my fleet?" — was invisible. The registry is the
+/// union of both owners' rows, so status now renders that union: the responding
+/// daemon's live view for the rows it owns, and the on-disk row for the rest.
+///
+/// The test is deliberately staged against a **real** `ah server enrollment-agent`
+/// rather than a stub socket, because the premise under test — that the agent
+/// reports operator rows only — is the agent's own behaviour.
+#[test]
+fn test_enroll_status_reports_both_owners_rows() {
+    let xdg_state = tempdir().expect("tempdir");
+    let xdg_runtime = socket_safe_runtime_tempdir();
+
+    let daemon = DaemonGuard::spawn(xdg_state.path(), xdg_runtime.path());
+    let registry = daemon.registry_path();
+
+    // One row per owner in the single registry, exactly as a host running both
+    // processes has it. The auto row carries the §2.4.2 diagnostic.
+    const AUTO_ERROR: &str = "executor.self_enroll not granted by tenant policy";
+    std::fs::write(
+        &registry,
+        format!(
+            "version = 1\n\
+             \n[[enrollment]]\n\
+             name = \"ops.example.com\"\n\
+             remote-server = \"https://ops.example.com\"\n\
+             identity-provider = \"spiffe\"\n\
+             state = \"active\"\n\
+             source = \"operator\"\n\
+             \n[[enrollment]]\n\
+             name = \"fleet.example.com\"\n\
+             remote-server = \"https://fleet.example.com\"\n\
+             identity-provider = \"spiffe\"\n\
+             state = \"active\"\n\
+             source = \"auto\"\n\
+             last-error = \"{AUTO_ERROR}\"\n"
+        ),
+    )
+    .expect("write two-owner registry");
+
+    let resp = send_request(
+        &daemon.socket,
+        serde_json::json!({"verb": "reload"}),
+        Duration::from_secs(5),
+    )
+    .expect("reload");
+    assert_eq!(resp["kind"], "reloaded", "{resp}");
+
+    // Premise: the live daemon really does report only the operator row.
+    let live_names: Vec<String> = status_entries(&daemon.socket)
+        .iter()
+        .filter_map(|e| e["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        live_names,
+        vec!["ops.example.com".to_string()],
+        "the enrollment-agent is supposed to own operator rows only; got {live_names:?}. \
+         If this fails the test's premise has changed, not its conclusion."
+    );
+
+    let out = Command::new(ah_bin())
+        .args([
+            "enroll",
+            "--state-dir",
+            registry.parent().unwrap().to_str().unwrap(),
+            "--control-socket",
+            daemon.socket.to_str().unwrap(),
+            "status",
+        ])
+        .env("XDG_STATE_HOME", xdg_state.path())
+        .env("XDG_RUNTIME_DIR", xdg_runtime.path())
+        .output()
+        .expect("run ah enroll status");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    eprintln!("---- ah enroll status ----\n{stdout}\n---- stderr ----\n{stderr}\n----");
+    assert!(out.status.success(), "ah enroll status failed: {stderr}");
+
+    assert!(
+        stdout.contains("ops.example.com"),
+        "the responding daemon's own row must still be reported, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("fleet.example.com"),
+        "the auto row is in the registry but absent from the daemon's reply; \
+         `ah enroll status` must report both owners' rows, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(AUTO_ERROR),
+        "§2.4.2's recorded reconciliation failure must be surfaced by \
+         `ah enroll status` even when an enrollment-agent owns the socket, got:\n{stdout}"
+    );
+
+    // Filtering by name must reach the row its owner does not report either.
+    let filtered = Command::new(ah_bin())
+        .args([
+            "enroll",
+            "--state-dir",
+            registry.parent().unwrap().to_str().unwrap(),
+            "--control-socket",
+            daemon.socket.to_str().unwrap(),
+            "status",
+            "fleet.example.com",
+        ])
+        .env("XDG_STATE_HOME", xdg_state.path())
+        .env("XDG_RUNTIME_DIR", xdg_runtime.path())
+        .output()
+        .expect("run ah enroll status <name>");
+    let filtered_stdout = String::from_utf8_lossy(&filtered.stdout).into_owned();
+    eprintln!("---- ah enroll status fleet.example.com ----\n{filtered_stdout}\n----");
+    assert!(
+        filtered.status.success(),
+        "`ah enroll status fleet.example.com` must not report the row as missing: {}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    assert!(
+        filtered_stdout.contains("fleet.example.com") && filtered_stdout.contains(AUTO_ERROR),
+        "a name filter must resolve against the union too, got:\n{filtered_stdout}"
+    );
+    assert!(
+        !filtered_stdout.contains("ops.example.com"),
+        "a name filter must still exclude other rows, got:\n{filtered_stdout}"
+    );
+}

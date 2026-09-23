@@ -18,7 +18,7 @@
  * column layout can adapt (see {@link ../../lib/terminal-layout}).
  */
 
-import { onCleanup, onMount, type JSX } from 'solid-js';
+import { Show, onCleanup, onMount, type JSX } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
@@ -84,6 +84,16 @@ export interface TerminalPanelProps {
   wsUrl: string;
   /** Read-only observer: never forward keystrokes. */
   readOnly?: boolean;
+  /**
+   * Why this terminal is read-only, shown to the user (Fleet-Connect M12).
+   *
+   * Without it a viewer meets a terminal that silently swallows every
+   * keystroke, which reads as broken rather than as restricted. The panel is
+   * read-only for a reason the caller knows — usually a missing
+   * `executor.attach_terminal` — and saying so is the difference between "you
+   * may watch this" and "this is not working".
+   */
+  readOnlyReason?: string;
   initialCols?: number;
   initialRows?: number;
   /** Reports the agent's fixed grid so the column layout can adapt. */
@@ -247,15 +257,51 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       // Connect the terminal WebSocket (skipped in envs without WebSocket unless
       // a socket factory is injected).
+      //
+      // Fleet-Connect M12: the connection is re-established when the transport
+      // drops. A terminal that went dead on the first network blip would be
+      // useless on a laptop, and the server replays backlog on every attach,
+      // so a reconnect repaints the current screen rather than resuming
+      // mid-stream with a gap the user cannot see.
       let socket: TerminalSocket | null = null;
-      const makeSocket = props.createSocket;
-      if (makeSocket) {
-        socket = makeSocket(props.wsUrl);
-      } else if (typeof WebSocket !== 'undefined') {
-        socket = new WebSocket(props.wsUrl) as unknown as TerminalSocket;
-      }
+      let reconnectAttempts = 0;
+      let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+      let closedForGood = false;
 
-      socket?.addEventListener('message', (event: { data: string }) => {
+      const openSocket = (): TerminalSocket | null => {
+        const makeSocket = props.createSocket;
+        if (makeSocket) return makeSocket(props.wsUrl);
+        if (typeof WebSocket !== 'undefined') {
+          return new WebSocket(props.wsUrl) as unknown as TerminalSocket;
+        }
+        return null;
+      };
+
+      const scheduleReconnect = () => {
+        // Not after an intentional teardown: a panel being unmounted must not
+        // resurrect its own socket.
+        if (closedForGood) return;
+        reconnectAttempts += 1;
+        // Capped exponential backoff. Uncapped doubling leaves a terminal dark
+        // long after the server came back.
+        const delay = Math.min(1000 * 2 ** (reconnectAttempts - 1), 30_000);
+        reconnectTimer = setTimeout(() => {
+          socket = wire(openSocket());
+        }, delay);
+      };
+
+      const wire = (next: TerminalSocket | null): TerminalSocket | null => {
+        next?.addEventListener('open', () => {
+          // A successful connection resets the backoff, so a link that flaps
+          // repeatedly recovers quickly each time rather than compounding.
+          reconnectAttempts = 0;
+        });
+        next?.addEventListener('close', () => scheduleReconnect());
+        next?.addEventListener('message', onMessage);
+        return next;
+      };
+
+      const onMessage = (event: { data: string }) => {
         let frame: Record<string, unknown>;
         try {
           frame = JSON.parse(event.data) as Record<string, unknown>;
@@ -293,9 +339,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           default:
             break;
         }
-      });
+      };
+
+      socket = wire(openSocket());
 
       cleanup = () => {
+        closedForGood = true;
+        if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
         try {
           socket?.close();
         } catch {
@@ -322,13 +372,24 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   });
 
   return (
-    <div
-      ref={container}
-      class={`h-full min-h-0 w-full overflow-auto bg-[#0b0f14] p-2 ${props.class ?? ''}`}
-      data-testid="terminal-panel"
-      data-session-id={props.sessionId}
-      data-readonly={props.readOnly === true ? 'true' : 'false'}
-    />
+    <div class={`flex h-full min-h-0 w-full flex-col ${props.class ?? ''}`}>
+      <Show when={props.readOnly === true && props.readOnlyReason}>
+        <div
+          class="shrink-0 border-b border-amber-700/40 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200"
+          data-testid="terminal-readonly-reason"
+          role="status"
+        >
+          {props.readOnlyReason}
+        </div>
+      </Show>
+      <div
+        ref={container}
+        class="min-h-0 w-full flex-1 overflow-auto bg-[#0b0f14] p-2"
+        data-testid="terminal-panel"
+        data-session-id={props.sessionId}
+        data-readonly={props.readOnly === true ? 'true' : 'false'}
+      />
+    </div>
   );
 }
 

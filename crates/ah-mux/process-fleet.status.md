@@ -132,4 +132,4 @@ _(To be filled after implementation begins)_
 
 - Multiplexer core traits: `crates/ah-mux-core/src/lib.rs`
 - Existing multiplexer implementations: `crates/ah-mux/src/tmux.rs`, `crates/ah-mux/src/kitty.rs`
-- Terminal multiplexer specifications: `specs/Public/Terminal-Multiplexers/`
+- Terminal multiplexer specifications: `specs/Terminal-Multiplexers/`

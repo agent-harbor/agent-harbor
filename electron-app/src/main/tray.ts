@@ -31,6 +31,7 @@ import {
   formatTooltip,
   type ActivityState,
   type TrayActivity,
+  fleetMenuSection,
 } from './tray-activity';
 
 // ES module equivalent of __dirname
@@ -439,6 +440,25 @@ function buildContextMenu(status: WebuiStatus): Menu {
     label: `Status: ${getStatusLabel(status)}`,
     enabled: false,
   });
+
+  // Fleet-Connect M8: a read-only listing of the machines the tray's numbers
+  // now cover. Selecting one opens the WebUI fleet view; nothing here acts on
+  // a machine, because the tray is not where a fleet gets administered.
+  const fleetRows = currentActivity ? fleetMenuSection(currentActivity) : [];
+  if (fleetRows.length > 0) {
+    menuItems.push({ type: 'separator' });
+    for (const row of fleetRows) {
+      menuItems.push({
+        label: row.label,
+        enabled: row.enabled,
+        click: row.deviceName
+          ? () => {
+              if (onShowWindow) onShowWindow();
+            }
+          : undefined,
+      });
+    }
+  }
 
   menuItems.push(
     { type: 'separator' },

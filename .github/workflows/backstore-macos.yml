@@ -16,10 +16,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      # The dev shell provides the toolchain, as it does for every other Nix
+      # job in this repository. It replaces a `dtolnay/rust-toolchain@stable`
+      # step, which installed whatever `stable` meant on the day the job ran
+      # rather than the version this repo pins — so a rustc release could
+      # turn this leg red without anything here changing, and a clippy lint
+      # that fires on the pinned toolchain could pass here or vice versa.
+      #
+      # `devshell: default` exports the shell into the job environment, so
+      # the bare `just` / `cargo` calls below inherit it. See the `lint` job
+      # in ci.yml for the same shape.
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
         with:
-          components: rustfmt, clippy
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v3
@@ -41,5 +53,7 @@ jobs:
       - name: Check compilation
         run: just check
 
+      # `cargo nextest` needs a subcommand: `run`. Without it nextest exits
+      # with "unrecognized subcommand", so this step could never have passed.
       - name: Run backstore-macos tests
-        run: cargo nextest -p agentharborfs-backstore-macos
+        run: cargo nextest run -p agentharborfs-backstore-macos

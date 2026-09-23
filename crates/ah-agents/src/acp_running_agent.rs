@@ -10,7 +10,7 @@
 //! events on a `tokio::sync::broadcast` channel that any number of
 //! subscribers can consume.
 //!
-//! See `specs/Public/RunningAgent.md` for the trait surface and the
+//! See `specs/RunningAgent.md` for the trait surface and the
 //! capability profile this adapter declares.
 
 use std::sync::Arc;
@@ -199,7 +199,7 @@ impl RunningAgent for AcpRunningAgent {
                 // callers can express intent; the actual delivery lands
                 // when the session crate exposes a generic JSON-RPC
                 // injection helper (tracked as a follow-up in
-                // specs/Public/RunningAgent.md).
+                // specs/RunningAgent.md).
                 let _ = value;
                 Err(RunningAgentError::not_supported(
                     "AcpRunningAgent: generic AcpRequest passthrough pending acp_session::send_raw",

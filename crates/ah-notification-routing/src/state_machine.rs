@@ -3,7 +3,7 @@
 
 //! Notification + Delivery state machine helpers.
 //!
-//! See `specs/Public/Notification-Routing.md` §"Inbox State Machine".
+//! See `specs/Notification-Routing.md` §"Inbox State Machine".
 //!
 //! ## A.6 scope
 //!

@@ -268,8 +268,10 @@ pub async fn install(
 /// `DELETE /api/v1/chat/irc/install/{id}`.
 pub async fn revoke(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ServerError> {
+    super::chat_install_access::require_install(&state, &tenant, "irc", id).await?;
     state
         .chat_org_installs
         .revoke(id)

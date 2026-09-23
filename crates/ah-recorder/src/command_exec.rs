@@ -7,7 +7,7 @@
 //! command-exec channel between the *local* passthrough recorder
 //! ([`crate::passthrough_recorder::PtySource::Remote`]) and the *remote*
 //! daemon's command-exec service (in `ah-remote-session-daemon`). See
-//! `specs/Public/SSH-Remote-Sessions.md` §4.5 / §5.3.
+//! `specs/SSH-Remote-Sessions.md` §4.5 / §5.3.
 //!
 //! # Channel shape
 //!
@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     /// @tag ah-recorder ssh-remote-sessions m3
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[tokio::test]
     async fn spawn_request_round_trip() {
         use tokio::io::duplex;
@@ -257,7 +257,7 @@ mod tests {
     }
 
     /// @tag ah-recorder ssh-remote-sessions m3
-    /// @spec specs/Public/SSH-Remote-Sessions.md
+    /// @spec specs/SSH-Remote-Sessions.md
     #[tokio::test]
     async fn spawn_ack_round_trip() {
         use tokio::io::duplex;

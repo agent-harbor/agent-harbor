@@ -2,7 +2,7 @@
 
 # Agent Browser Profile Baseline
 
-This document records the known-good state of the Agent Browser Profiles on the maintainer's workstation as of the date below. It is the reference that the M0 milestone of [AH-Browser.milestones.org](../../specs/Public/Browser-Automation/AH-Browser.milestones.org) was established against, and the input to `just check-browser-profiles` until [`ah browser doctor`](../../specs/Public/Browser-Automation/Browser-Command.md#ah-browser-doctor) lands in M2 and supersedes the cookie-heuristic check.
+This document records the known-good state of the Agent Browser Profiles on the maintainer's workstation as of the date below. It is the reference that the M0 milestone of [AH-Browser.milestones.org](../../milestones/Browser-Automation/AH-Browser.milestones.org) was established against, and the input to `just check-browser-profiles` until [`ah browser doctor`](../../specs/Browser-Automation/Browser-Command.md#ah-browser-doctor) lands in M2 and supersedes the cookie-heuristic check.
 
 **Last verified:** 2026-06-01
 **Verified by:** Interactive login flow through `ah browser-profiles login --profile <P> --services <SVC>` plus visual confirmation of the signed-in landing page.
@@ -86,7 +86,7 @@ Once `ah browser doctor` lands (M2), replace this loop with `for p in ...; do ah
 
 ## Source files referenced
 
-- [`specs/Public/Browser-Automation/AH-Browser.milestones.org`](../../specs/Public/Browser-Automation/AH-Browser.milestones.org) — milestone plan; M0 is this baseline.
-- [`specs/Public/Browser-Automation/Browser-Command.md`](../../specs/Public/Browser-Automation/Browser-Command.md) — `ah browser doctor` contract (M2).
-- [`specs/Public/Agent-Browsers/Agent-Browser-Profiles.md`](../../specs/Public/Agent-Browsers/Agent-Browser-Profiles.md) — profile directory layout and metadata schema.
+- [`milestones/Browser-Automation/AH-Browser.milestones.org`](../../milestones/Browser-Automation/AH-Browser.milestones.org) — milestone plan; M0 is this baseline.
+- [`specs/Browser-Automation/Browser-Command.md`](../../specs/Browser-Automation/Browser-Command.md) — `ah browser doctor` contract (M2).
+- [`specs/Agent-Browsers/Agent-Browser-Profiles.md`](../../specs/Agent-Browsers/Agent-Browser-Profiles.md) — profile directory layout and metadata schema.
 - `crates/ah-cli/src/browser_profiles/commands.rs` — current implementation of the `ah browser-profiles` subcommands, including the cookie heuristic.

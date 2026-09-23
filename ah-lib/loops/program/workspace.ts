@@ -4,7 +4,7 @@
  *
  * The workspace the `program`-mode authoring Manager is launched in.
  *
- * `specs/Public/Long-Horizon-Task-Execution.md` §Axis A item 4 specifies that
+ * `specs/Long-Horizon-Task-Execution.md` §Axis A item 4 specifies that
  * the Manager is handed "the automation SDK, the harness workspace (loop-driver
  * code), the workflow examples" — and names two properties of that hand-over as
  * load-bearing, both of which an implementation had violated:

@@ -4,7 +4,7 @@
 //! Multi-OS fleet domain types for follower selection, fencing metadata, and
 //! run-everywhere aggregation.
 //!
-//! These types follow the behavior outlined in `specs/Public/Multi-OS-Testing.md`
+//! These types follow the behavior outlined in `specs/Multi-OS-Testing.md`
 //! and are shared across CLI, REST, and harness layers. They are intentionally
 //! serde-friendly and carry validation helpers so that config and API payloads
 //! can be validated consistently before execution.

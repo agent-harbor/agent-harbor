@@ -7,6 +7,7 @@ pub mod agentharborfs;
 pub mod analytics;
 pub mod branches;
 pub mod capabilities;
+mod chat_install_access;
 pub mod chat_install_placement;
 pub mod chat_onboarding;
 pub mod chat_projects;

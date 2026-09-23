@@ -24,7 +24,7 @@
 //!
 //! # References
 //!
-//! - M8 spec: `specs/Public/Multi-OS-Testing.status.md` section "M8"
+//! - M8 spec: `milestones/Multi-OS-Testing.status.md` section "M8"
 //! - Mutagen documentation: <https://mutagen.io/documentation>
 
 #![allow(clippy::disallowed_methods)]

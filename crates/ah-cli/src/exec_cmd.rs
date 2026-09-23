@@ -160,7 +160,7 @@ impl ExecContext {
             cmd.env("AH_API_KEY", &self.auth_token);
         }
         // The TaskOrchestrationSDK wrapper reads `AH_SDK_TOKEN` (see
-        // `specs/Public/Task-Orchestration-SDK.md` §Language wrappers) and
+        // `specs/Task-Orchestration-SDK.md` §Language wrappers) and
         // refuses to construct without it. This is a *task-scoped SDK token*
         // minted for this run's task, NOT the REST API key: exporting the API
         // key here — as this command used to — authorized nothing, because the
@@ -569,7 +569,7 @@ const CLOSE_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5
 /// the task reaches a terminal status — the JWT's own expiry is thirty days
 /// out. So a run that returns without closing its task leaves a live credential
 /// behind for a month, and every `ah spec new` / `ah plan new` / `ah research`
-/// mints another. `specs/Public/Task-Orchestration-SDK.md` says the credential
+/// mints another. `specs/Task-Orchestration-SDK.md` says the credential
 /// "expires when the task reaches a terminal status"; this type is what makes
 /// that true. The task row also stops listing as live work.
 ///

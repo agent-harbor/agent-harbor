@@ -266,6 +266,6 @@ Report the login status.
 ## References
 
 - [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp)
-- [Cloud-Automation.status.md](../specs/Public/Cloud-Automation.status.md)
-- [Agent-Browser-Profiles.md](../specs/Public/Agent-Browsers/Agent-Browser-Profiles.md)
+- [Cloud-Automation.status.md](../milestones/Cloud-Automation.status.md)
+- [Agent-Browser-Profiles.md](../specs/Agent-Browsers/Agent-Browser-Profiles.md)
 - [Claude Code MCP Docs](https://docs.anthropic.com/en/docs/agents-and-tools/claude-code/tutorials/set-up-model-context-protocol)

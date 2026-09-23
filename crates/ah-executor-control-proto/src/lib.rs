@@ -280,6 +280,41 @@ pub enum PullRpcRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         output_files: Vec<String>,
     },
+
+    /// Reattach (`Executor-Enrollment.md` §6.7.1): ask the executor for the
+    /// **buffered** terminal result of an [`PullRpcRequest::ExecuteAgent`]
+    /// dispatch whose response could not be delivered because the QUIC
+    /// connection it was issued on died mid-run.
+    ///
+    /// §6.7.1 requires that when a `Lost` executor reattaches inside its
+    /// `reattach_window` "the server re-emits any RPC-in-flight responses it
+    /// buffered". This is the wire verb that makes that possible for
+    /// `ExecuteAgent`, whose exit code, stdout, stderr and
+    /// `--collect-output-file` payloads all live in one terminal frame.
+    ///
+    /// ## Why this is NOT a re-send of `ExecuteAgent`
+    ///
+    /// At-most-once execution is a **structural** property here, not a
+    /// convention: the server never sends `ExecuteAgent` twice for one launch.
+    /// Re-sending it would ask the guest to run the agent again, and an
+    /// executor predating reattach support would happily do so — a second,
+    /// unwanted agent run with real side effects. `AwaitAgentResult` can only
+    /// ever return the result of a run that has **already** started:
+    ///
+    /// - run still in flight → the responder joins it and answers when it ends;
+    /// - run finished → the buffered [`AgentExitPayload`] is returned verbatim;
+    /// - nothing retained under that `session_id` → a structured
+    ///   [`AGENT_RESULT_NOT_RETAINED_CODE`] error.
+    ///
+    /// An executor that predates this variant fails to decode it and drops the
+    /// stream, which surfaces on the caller as a codec error — a clear failure,
+    /// never a second agent run and never a hang.
+    AwaitAgentResult {
+        /// The `ExecuteAgent.session_id` of the dispatch whose terminal result
+        /// is wanted. Host-assigned and unique per launch, so it identifies
+        /// exactly one run on exactly one executor.
+        session_id: String,
+    },
 }
 
 /// **Canonical identity tuple carried on every executor RPC**
@@ -313,6 +348,14 @@ pub struct FencedPullRpcRequest {
 /// shard_id)` key — a stale-owner RPC (Durable-Execution-State-and-HA M4 §4).
 pub const STALE_EPOCH_CODE: &str = "stale_shard_epoch";
 
+/// The error code an executor returns for an
+/// [`PullRpcRequest::AwaitAgentResult`] it cannot answer: no run for that
+/// `session_id` is retained any more (it was never started here, or its bounded
+/// retention window expired). Distinct from `not_found` so a caller can tell
+/// "this reattach came too late" from a generic lookup miss, and distinct from
+/// any success shape so a lost result is never mistaken for an empty one.
+pub const AGENT_RESULT_NOT_RETAINED_CODE: &str = "agent_result_not_retained";
+
 impl PullRpcError {
     /// Build the stale-epoch rejection envelope.
     pub fn stale_epoch(detail: impl Into<String>) -> Self {
@@ -344,6 +387,7 @@ impl PullRpcRequest {
             PullRpcRequest::Heartbeat { .. } => "heartbeat",
             PullRpcRequest::Goodbye { .. } => "goodbye",
             PullRpcRequest::ExecuteAgent { .. } => "execute_agent",
+            PullRpcRequest::AwaitAgentResult { .. } => "await_agent_result",
         }
     }
 }
@@ -597,6 +641,15 @@ impl PullRpcError {
             message: detail.into(),
         }
     }
+
+    /// Build the reattach-too-late rejection envelope
+    /// ([`AGENT_RESULT_NOT_RETAINED_CODE`]).
+    pub fn agent_result_not_retained(detail: impl Into<String>) -> Self {
+        Self {
+            code: AGENT_RESULT_NOT_RETAINED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
 }
 
 // =============================================================================
@@ -788,6 +841,30 @@ mod tests {
         };
         let err = write_message(&mut sink, &req).await.expect_err("should fail");
         assert!(matches!(err, CodecError::TooLarge(_)));
+    }
+
+    /// The reattach verb must survive a round trip AND must not be
+    /// confusable with `ExecuteAgent` on the wire — a responder that decoded a
+    /// reattach fetch as an execute request would re-run the agent.
+    #[tokio::test]
+    async fn round_trip_await_agent_result_is_distinct_from_execute_agent() {
+        let (mut a, mut b) = duplex(64 * 1024);
+        let req = PullRpcRequest::AwaitAgentResult {
+            session_id: "vm-session-launch-1".into(),
+        };
+        write_message(&mut a, &req).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, req);
+        assert_eq!(decoded.method_name(), "await_agent_result");
+        assert!(
+            !matches!(decoded, PullRpcRequest::ExecuteAgent { .. }),
+            "a reattach fetch must never decode as an execute request"
+        );
+        let json = serde_json::to_string(&req).expect("serialize");
+        assert!(
+            json.contains("await_agent_result"),
+            "method tag must be on the wire: {json}"
+        );
     }
 
     #[test]

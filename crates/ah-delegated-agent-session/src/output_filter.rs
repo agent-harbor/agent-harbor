@@ -10,7 +10,7 @@
 //! regex filter at the start of the chain (defense in depth on top of
 //! F.8's pre-dispatch impersonation detector).
 //!
-//! See `specs/Public/Delegated-Agent-Layer.md` §"Layered security
+//! See `specs/Delegated-Agent-Layer.md` §"Layered security
 //! architecture" layer 4 + §"Configuration model" `OutputFilter`.
 //! Verification points 17-21 of the spec.
 //!

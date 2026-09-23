@@ -4,7 +4,7 @@
 //! GitLab-Channel M2 integration tests.
 //!
 //! Eight verification entries from
-//! `specs/Public/GitLab-Channel.milestones.org`:
+//! `milestones/GitLab-Channel.milestones.org`:
 //!
 //! - `gitlab_oauth_install_gitlab_com` — OAuth install for the
 //!   gitlab.com tenant creates a `chat_org_installs` row.

@@ -5,7 +5,7 @@
 //! algorithm.
 //!
 //! This module defines the **source map** produced by the executor's eager
-//! path resolver (see `specs/Public/Click-To-Open-File.md`) and the
+//! path resolver (see `specs/Click-To-Open-File.md`) and the
 //! self-contained hit-test logic that clients use to answer "is there a link
 //! under this cursor position, and what are its targets?".
 //!
@@ -278,7 +278,7 @@ pub struct SessionLinkSpansEvent {
 ///
 /// The broker forwards this to the executor that owns the workspace; the
 /// executor resolves it with the same index behind `list_session_files`
-/// (`specs/Public/Click-To-Open-File.md` §Transport).
+/// (`specs/Click-To-Open-File.md` §Transport).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ResolvePathRequest {

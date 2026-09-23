@@ -334,7 +334,7 @@ pub(crate) struct Branch {
     /// the original host path).  `None` preserves the legacy "workspace
     /// at branch root" layout for non-Windows hosts and for tests that
     /// don't go through the sandbox.  See
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
+    /// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
     pub workspace_prefix: Option<String>,
     /// Optional per-branch `PathPolicyConfig`.  When `Some`, every VFS
     /// access in this branch consults THIS policy tree first (workspace
@@ -346,7 +346,7 @@ pub(crate) struct Branch {
     /// its CLI flags (`--mount-rw`, `--overlay`, `--blacklist`) plus
     /// platform-default sensitive paths so distinct sandbox sessions
     /// served by the same WinFsp host don't share a single host-wide
-    /// policy.  See `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`
+    /// policy.  See `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
     /// §5.2.
     pub path_policy: Option<crate::config::PathPolicyConfig>,
 }
@@ -898,8 +898,8 @@ impl FsCore {
     /// Every name lookup, creation, removal and rename in the upper layer
     /// goes through `crate::casefold` with this value, so the whole VFS
     /// agrees on when two spellings denote one entry.  See
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` (`FsConfig::case_sensitivity`)
-    /// and `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6.
+    /// `specs/AgentHarborFS/AgentHarborFS-Core.md` (`FsConfig::case_sensitivity`)
+    /// and `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6.
     #[inline]
     fn case_sensitivity(&self) -> crate::config::CaseSensitivity {
         self.config.case_sensitivity
@@ -1491,7 +1491,7 @@ impl FsCore {
     /// "byte copy" is a metadata-only block-clone, preserving the
     /// coherent-inode-identity guarantee at O(metadata) cost.  When
     /// reflink isn't available we fall back to the read-to-end +
-    /// byte-copy path.  See `specs/Public/AgentHarborFS/AgentHarborFS.md`
+    /// byte-copy path.  See `specs/AgentHarborFS/AgentHarborFS.md`
     /// § "Overlay Mode".
     fn copy_up_from_lower(&self, pid: &PID, path: &Path) -> FsResult<()> {
         let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
@@ -2251,7 +2251,7 @@ impl FsCore {
     /// has one set; otherwise falls back to the host-level
     /// `FsConfig.overlay.path_policy`.  This is the per-branch
     /// enforcement point that makes
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
     /// classes operative across concurrent sandbox sessions served by a
     /// single shared WinFsp host.
     ///
@@ -3483,7 +3483,7 @@ impl FsCore {
     ///
     /// The content identifier is derived from the immutable AgentHarborFS node tree
     /// rooted at the snapshot and follows the `ah1s:` format defined in
-    /// specs/Public/AgentHarborFS/Cross-Machine-Branch-Sharing.md.
+    /// specs/AgentHarborFS/Cross-Machine-Branch-Sharing.md.
     pub fn snapshot_metadata(
         &self,
         snapshot_id: SnapshotId,
@@ -5281,7 +5281,7 @@ impl FsCore {
     /// Delegates to [`crate::reflink::supports_reflink_cached`]: per-backstore
     /// answer is computed once and cached for the process lifetime.  Spec
     /// reference: `MaterializationMode::Eager` in
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`.
+    /// `specs/AgentHarborFS/AgentHarborFS-Core.md`.
     pub fn can_reflink(path: &Path) -> bool {
         crate::reflink::supports_reflink_cached(path)
     }
@@ -7701,7 +7701,7 @@ impl FsCore {
     /// the fd to the client via `SCM_RIGHTS`.
     /// Materialize `upper_path` from `lower_path` for an interpose-mode
     /// `fd_open`, following the copy-up ladder specified in
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+    /// `specs/AgentHarborFS/AgentHarborFS-Core.md`
     /// § "Interpose / FD forwarding control-plane":
     ///
     /// > On first interposed open of a path—even if `O_RDONLY`—AgentHarborFS

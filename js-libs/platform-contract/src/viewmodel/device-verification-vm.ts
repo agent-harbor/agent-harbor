@@ -15,7 +15,7 @@
  * `POST /api/v1/auth/device/approve`; on denial it calls
  * `POST /api/v1/auth/device/deny`. Both endpoints are bearer-authenticated and
  * take a normalized `userCode`. See:
- *   - specs/Public/Platform-Login-and-Credential-Sync.md (M3 fused approval)
+ *   - specs/Platform-Login-and-Credential-Sync.md (M3 fused approval)
  *   - platform/crates/ah-platform-api/src/device_auth_handlers.rs (backend)
  *   - RFC 8628 §3.3 (user interaction) / §3.5 (error codes)
  *

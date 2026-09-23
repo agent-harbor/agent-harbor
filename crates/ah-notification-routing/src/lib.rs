@@ -25,7 +25,7 @@
 //!
 //! See [`Notification-Routing.md`] for the architecture overview.
 //!
-//! [`Notification-Routing.md`]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Notification-Routing.md
+//! [`Notification-Routing.md`]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/Notification-Routing.md
 
 pub mod builtin;
 pub mod handlers;

@@ -8,7 +8,7 @@
 //! churn point where its `O(n)` member-removal rekey becomes a bottleneck and
 //! decide whether an MLS/TreeKEM group-key scheme (RFC 9420, `openmls`) is
 //! worth the migration. The companion decision record lives at
-//! `specs/Public/Vault-Group-Key-Scaling-Decision.md`.
+//! `specs/Vault-Group-Key-Scaling-Decision.md`.
 //!
 //! ## What is measured
 //!

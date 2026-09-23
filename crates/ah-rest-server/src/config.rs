@@ -23,8 +23,8 @@ use std::{net::SocketAddr, path::PathBuf};
 
 /// Deployment mode determines authentication and tenant resolution behavior.
 ///
-/// See specs/Public/Multi-Tenant-Access-Point.status.org and
-/// specs/Public/Proposed-Database-Schema.md for design rationale.
+/// See specs/Multi-Tenant-Access-Point.status.org and
+/// specs/Proposed-Database-Schema.md for design rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeploymentMode {
     /// Single-user mode (default for SQLite).
@@ -810,7 +810,7 @@ pub struct ExecutionConfig {
     /// expected tool-use notifications and, at session end, mirrors them into
     /// the AHR as `ToolUse` events for a non-ACP agent that has no native
     /// session-file watcher (gemini/qwen/copilot) — the proxy is that agent's
-    /// only tool-boundary observer (see `specs/Public/AHR-Event-Fusion.md`).
+    /// only tool-boundary observer (see `specs/AHR-Event-Fusion.md`).
     /// A no-double-emit guard keeps ACP and native-file agents untouched: the
     /// bridge stays silent whenever an authoritative source already wrote tool
     /// events. `None` (the default) disables the bridge entirely.

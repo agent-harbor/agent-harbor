@@ -11,7 +11,7 @@
 
 [Unit]
 Description=AgentHarborFS control-plane daemon (SC31, in-VM)
-Documentation=https://github.com/blocksense-network/agent-harbor
+Documentation=https://github.com/agent-harbor/agent-harbor
 After=local-fs.target
 Before=ah-server-enrollment-agent.service
 

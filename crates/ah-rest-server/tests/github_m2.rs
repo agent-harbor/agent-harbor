@@ -3,7 +3,7 @@
 
 //! GitHub-Channel M2 integration tests.
 //!
-//! Six verification entries from `specs/Public/GitHub-Channel.milestones.org`:
+//! Six verification entries from `milestones/GitHub-Channel.milestones.org`:
 //!
 //! - `github_app_install_callback` — install flow records the
 //!   `chat_org_installs` row + cached repo allowlist.

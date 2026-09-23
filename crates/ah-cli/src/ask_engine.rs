@@ -115,7 +115,7 @@ impl CliAskService {
     /// operator exported. With no such preset the agent keeps the operator's
     /// own credential and only falls back to [`PROXY_PLACEHOLDER_KEY`] when
     /// there is none — see [`ah_agents::llm_credentials`] and
-    /// `specs/Public/LLM-Request-Capture.md`.
+    /// `specs/LLM-Request-Capture.md`.
     fn endpoint_with_credential(
         llm_provider_url: Option<String>,
         model: Option<String>,
@@ -144,7 +144,7 @@ impl CliAskService {
     /// The credential a `[[llm-provider]]` preset declares for `base_url`.
     ///
     /// The presets are the documented place a deployment names a real provider
-    /// credential (`specs/Public/Configuration.md` §"LLM Provider Presets",
+    /// credential (`specs/Configuration.md` §"LLM Provider Presets",
     /// resolution order `api-key-file > api-key-env > api-key`). Matched by base
     /// URL rather than by name because the ask fan-out is handed a URL — the
     /// deployment's proxy — and not the alias it may have been written as.

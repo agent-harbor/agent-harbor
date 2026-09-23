@@ -388,6 +388,25 @@ pub trait LocalServices: Send + Sync {
             "execute_agent not implemented in this LocalServices",
         ))
     }
+
+    /// Reattach (`Executor-Enrollment.md` §6.7.1): return the terminal result of
+    /// an `ExecuteAgent` run this executor already started, identified by the
+    /// host-assigned `session_id`.
+    ///
+    /// **This must never start an agent.** It either joins a run already in
+    /// flight or returns a buffered one; see
+    /// [`crate::server::agent_result_retention::RetainingLocalServices`], which
+    /// is the implementation production installs. The default returns
+    /// `not_implemented`, so an executor build without retention refuses the
+    /// fetch with a structured envelope instead of hanging — and, critically,
+    /// without re-running anything.
+    async fn await_agent_result(&self, session_id: &str) -> Result<AgentExitPayload, PullRpcError> {
+        let _ = session_id;
+        Err(PullRpcError::not_implemented(
+            "await_agent_result not implemented in this LocalServices (this executor cannot \
+             resume an ExecuteAgent across a reconnect)",
+        ))
+    }
 }
 
 /// LR3: borrowed view of the [`PullRpcRequest::ExecuteAgent`] payload
@@ -405,6 +424,61 @@ pub struct ExecuteAgentRequest<'a> {
     pub credential_files: &'a [AgentCredentialFile],
     pub credential_env: &'a [AgentCredentialEnv],
     pub output_files: &'a [String],
+}
+
+/// Owned counterpart of [`ExecuteAgentRequest`].
+///
+/// Needed because reattach support runs the agent in a **detached** task (see
+/// [`crate::server::agent_result_retention`]): a `'static` task cannot hold the
+/// borrowed view, whose lifetime is tied to the decoded request on the stream
+/// handler's stack — the very stack that disappears when the connection dies.
+#[derive(Debug, Clone)]
+pub struct OwnedExecuteAgentRequest {
+    pub session_id: Option<String>,
+    pub agent: String,
+    pub prompt: Option<String>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub acp_agent_cmd: Option<String>,
+    pub non_interactive: bool,
+    pub fs_snapshots: Option<String>,
+    pub credential_files: Vec<AgentCredentialFile>,
+    pub credential_env: Vec<AgentCredentialEnv>,
+    pub output_files: Vec<String>,
+}
+
+impl OwnedExecuteAgentRequest {
+    pub fn from_borrowed(request: &ExecuteAgentRequest<'_>) -> Self {
+        Self {
+            session_id: request.session_id.map(ToString::to_string),
+            agent: request.agent.to_string(),
+            prompt: request.prompt.map(ToString::to_string),
+            cwd: request.cwd.map(ToString::to_string),
+            model: request.model.map(ToString::to_string),
+            acp_agent_cmd: request.acp_agent_cmd.map(ToString::to_string),
+            non_interactive: request.non_interactive,
+            fs_snapshots: request.fs_snapshots.map(ToString::to_string),
+            credential_files: request.credential_files.to_vec(),
+            credential_env: request.credential_env.to_vec(),
+            output_files: request.output_files.to_vec(),
+        }
+    }
+
+    pub fn borrowed(&self) -> ExecuteAgentRequest<'_> {
+        ExecuteAgentRequest {
+            session_id: self.session_id.as_deref(),
+            agent: self.agent.as_str(),
+            prompt: self.prompt.as_deref(),
+            cwd: self.cwd.as_deref(),
+            model: self.model.as_deref(),
+            acp_agent_cmd: self.acp_agent_cmd.as_deref(),
+            non_interactive: self.non_interactive,
+            fs_snapshots: self.fs_snapshots.as_deref(),
+            credential_files: self.credential_files.as_slice(),
+            credential_env: self.credential_env.as_slice(),
+            output_files: self.output_files.as_slice(),
+        }
+    }
 }
 
 /// Accept and serve one inbound bidi stream. Decodes the request,
@@ -662,6 +736,17 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
                 output_files: output_files.as_slice(),
             };
             match services.execute_agent(req).await {
+                Ok(p) => PullRpcResponse::AgentExited(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        // Reattach fetch (`Executor-Enrollment.md` §6.7.1). Deliberately routed
+        // to a DIFFERENT `LocalServices` method than `ExecuteAgent`: there is no
+        // code path from here that can spawn an agent, which is what makes
+        // at-most-once execution across a reconnect structural rather than a
+        // convention the caller has to honour.
+        PullRpcRequest::AwaitAgentResult { session_id } => {
+            match services.await_agent_result(&session_id).await {
                 Ok(p) => PullRpcResponse::AgentExited(p),
                 Err(e) => PullRpcResponse::Error(e),
             }

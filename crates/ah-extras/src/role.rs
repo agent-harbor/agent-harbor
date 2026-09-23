@@ -28,9 +28,9 @@
 //! This lives in `ah_extras` so the CLI launch path and the REST server share one
 //! definition of per-role resolution, exactly as the per-task resolver does.
 //!
-//! See `specs/Public/Extras.md` §"Per-Role & Sub-Agent Extras",
-//! `specs/Public/Configuration.md` §"`[extras]` Section" (review-role Extra
-//! sets), and the EX14 milestone in `specs/Public/Extras.milestones.org`.
+//! See `specs/Extras.md` §"Per-Role & Sub-Agent Extras",
+//! `specs/Configuration.md` §"`[extras]` Section" (review-role Extra
+//! sets), and the EX14 milestone in `milestones/Extras.milestones.org`.
 
 use std::collections::HashSet;
 

@@ -60,7 +60,7 @@
 //! and the simpler policy never hides a reason that operators may
 //! need to fix.
 //!
-//! [Executor Enrollment §6.8 "Placement matching"]: ../../../../specs/Public/Executor-Enrollment.md
+//! [Executor Enrollment §6.8 "Placement matching"]: ../../../../specs/Executor-Enrollment.md
 
 use std::sync::Arc;
 
@@ -220,8 +220,8 @@ impl PlacementScope {
     }
 }
 
-/// The owner predicate, shared verbatim by both scoped branches of
-/// `list_executor_ids` so the two can never drift apart. It expects two
+/// The owner predicate, shared verbatim by every scoped branch of
+/// `list_executor_ids` so they can never drift apart. It expects two
 /// bindings in order: the requesting user id (twice — once for the direct
 /// ownership test, once for the live-team-membership test).
 ///
@@ -246,6 +246,30 @@ const OWNER_SCOPE_PREDICATE: &str = r#"
                                 )
                            )
 "#;
+
+/// Which of the two candidate-enumeration filters a [`PlacementScope`] is being
+/// applied as.
+///
+/// The two answer different questions and neither subsumes the other, which is
+/// why they are distinct rather than one predicate with a flag:
+///
+/// * [`ScopeFilter::Enrollment`] asks "is this executor part of the scope's
+///   fleet at all?". An executor with **no** enrollment row for the org is not a
+///   candidate, and that exclusion is what makes OT5's cross-org isolation hold.
+/// * [`ScopeFilter::OwnerOnly`] asks only "is this executor someone ELSE's
+///   personal machine?" (Fleet Connect M1, Executor-Enrollment.md §2.4.5). An
+///   executor with no enrollment row is left alone, for the same reason
+///   `ah_rest_server::placement::drop_executors_not_accepting_placements` keeps
+///   an executor with no presence row: a deployment whose work runs on
+///   locally-configured hosts produces no enrollment rows at all, and reading
+///   "absent" as "somebody else's laptop" would refuse every placement in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScopeFilter {
+    /// OT5 org + team enumeration.
+    Enrollment(PlacementScope),
+    /// Fleet Connect M1 §2.4.5 owner scoping, and nothing else.
+    OwnerOnly(PlacementScope),
+}
 
 /// Phase E.2: typed unmet-constraint kind.
 ///
@@ -447,9 +471,9 @@ pub struct ExecutorPlacementMatcher<'pool> {
     store: ExecutorFeaturesStore<'pool>,
     pool: &'pool sqlx::AnyPool,
     in_flight_counts: Option<Arc<InFlightSessionCounts>>,
-    /// OT5 org+team selection scope. `None` ⇒ enumerate every executor with
+    /// Candidate-enumeration scope. `None` ⇒ enumerate every executor with
     /// advertised inventory (pre-OT5 no-filter behavior).
-    scope: Option<PlacementScope>,
+    scope: Option<ScopeFilter>,
 }
 
 impl<'pool> ExecutorPlacementMatcher<'pool> {
@@ -473,7 +497,42 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
     /// Without a scope the matcher enumerates every executor with advertised
     /// inventory, exactly as before OT5 (the documented no-filter behavior).
     pub fn with_scope(mut self, scope: PlacementScope) -> Self {
-        self.scope = Some(scope);
+        self.scope = Some(ScopeFilter::Enrollment(scope));
+        self
+    }
+
+    /// Apply **only** the owner half of the scope: Fleet Connect M1
+    /// (Executor-Enrollment.md §2.4.5) "the resulting executor is created
+    /// owner-scoped: placement only considers it for sessions whose requesting
+    /// principal is its enrolling user, unless the user explicitly widens it
+    /// with `ah enroll share --team <id>`".
+    ///
+    /// This is what a session-launch path wants, and [`Self::with_scope`] is
+    /// not. `with_scope` answers "which executors belong to this org's fleet",
+    /// so it drops every executor with no enrollment row — including every
+    /// locally-configured host in a deployment that never enrolled anything,
+    /// which would turn one milestone's owner check into a fleet-wide placement
+    /// outage. This filter drops an executor only when the org has a live
+    /// enrollment binding it to a **different** owner:
+    ///
+    /// * no live enrollment row for this org ⇒ kept (unchanged behaviour);
+    /// * a live row with `owner_user_id IS NULL` (every operator and cloud-VM
+    ///   enrollment) ⇒ kept;
+    /// * a live row owned by the requesting principal, or widened to a team that
+    ///   principal is a **live** member of ⇒ kept;
+    /// * otherwise ⇒ dropped.
+    ///
+    /// A scope with no `requesting_user_id` keeps only the first two, which is
+    /// the fail-closed direction: a caller that cannot name a principal cannot
+    /// borrow somebody's laptop.
+    ///
+    /// `PlacementScope::team_id` takes no part here. §2.4.5's widening is
+    /// authorized against the requesting principal's **live** team memberships
+    /// (`team_members.status = 'active'`), not against whichever team the
+    /// caller currently has selected, so honouring an active-team hint could
+    /// only ever narrow a grant the spec states unconditionally.
+    pub fn with_owner_scope(mut self, scope: PlacementScope) -> Self {
+        self.scope = Some(ScopeFilter::OwnerOnly(scope));
         self
     }
 
@@ -621,9 +680,13 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
     /// in `executor_features`. Returns IDs in ascending order for
     /// deterministic candidate enumeration.
     ///
-    /// When an OT5 [`PlacementScope`] is attached, the set is additionally
+    /// When an OT5 [`PlacementScope`] is attached with
+    /// [`ExecutorPlacementMatcher::with_scope`], the set is additionally
     /// filtered to executors enrolled for the scope's org that satisfy the team
     /// predicate (org-enrolled OR team-enrolled-for-team OR authorized-for-team).
+    /// When it is attached with
+    /// [`ExecutorPlacementMatcher::with_owner_scope`] only the §2.4.5 owner
+    /// predicate applies.
     async fn list_executor_ids(&self) -> Result<Vec<String>> {
         let rows = match &self.scope {
             // Pre-OT5 no-filter path: every executor with advertised inventory.
@@ -635,13 +698,55 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                 "#;
                 sqlx::query(sql).fetch_all(self.pool).await?
             }
+            // Fleet Connect M1 §2.4.5: owner scoping and nothing else. See
+            // [`ExecutorPlacementMatcher::with_owner_scope`] for why an executor
+            // with no enrollment row in this org survives this filter while the
+            // OT5 branches below drop it.
+            Some(ScopeFilter::OwnerOnly(PlacementScope {
+                org_id,
+                team_id: _,
+                requesting_user_id,
+            })) => {
+                let sql = portable(
+                    self.pool,
+                    &format!(
+                        r#"
+                    SELECT DISTINCT ef.executor_id
+                    FROM executor_features ef
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM issued_svids s
+                         WHERE s.vm_id = ef.executor_id
+                           AND s.tenant = ?
+                           AND s.revoked_at IS NULL
+                           AND s.owner_user_id IS NOT NULL
+                    )
+                       OR EXISTS (
+                        SELECT 1 FROM issued_svids s
+                         WHERE s.vm_id = ef.executor_id
+                           AND s.tenant = ?
+                           AND s.revoked_at IS NULL
+                           {OWNER_SCOPE_PREDICATE}
+                    )
+                    ORDER BY ef.executor_id ASC
+                    "#
+                    ),
+                )
+                .await?;
+                sqlx::query(&sql)
+                    .bind(org_id)
+                    .bind(org_id)
+                    .bind(requesting_user_id.as_deref())
+                    .bind(requesting_user_id.as_deref())
+                    .fetch_all(self.pool)
+                    .await?
+            }
             // Org-level scope: every executor enrolled for the org (a live,
             // non-revoked issuance keyed by vm_id == executor_id).
-            Some(PlacementScope {
+            Some(ScopeFilter::Enrollment(PlacementScope {
                 org_id,
                 team_id: None,
                 requesting_user_id,
-            }) => {
+            })) => {
                 let sql = portable(
                     self.pool,
                     &format!(
@@ -670,11 +775,11 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
             // Team-scoped selection: org-enrolled (enrollment team NULL) OR
             // team-enrolled for the active team OR authorized-for-team via
             // executor_team_authorizations.
-            Some(PlacementScope {
+            Some(ScopeFilter::Enrollment(PlacementScope {
                 org_id,
                 team_id: Some(team_id),
                 requesting_user_id,
-            }) => {
+            })) => {
                 let sql = portable(
                     self.pool,
                     &format!(

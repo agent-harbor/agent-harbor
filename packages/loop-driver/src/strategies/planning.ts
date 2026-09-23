@@ -20,8 +20,8 @@
  *    - MILESTONE_COMPLETE: advance to next milestone, loop to 2a
  *    - DEVELOPMENT_COMPLETE: exit with success
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M15 milestone
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M15 milestone
  */
 
 import * as fs from 'node:fs/promises';
@@ -602,7 +602,7 @@ export class PlanningStrategy implements ExecutionStrategy {
    * Any error thrown here is caught by the caller and logged as non-fatal so
    * a heartbeat failure never blocks the implementation loop.
    *
-   * @see specs/Public/Adaptive-Execution-Loops.milestones.org M4
+   * @see milestones/Adaptive-Execution-Loops.milestones.org M4
    */
 
   protected async onAfterImplementationPhase(

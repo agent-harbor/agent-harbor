@@ -284,7 +284,7 @@ The following selectors are based on common patterns and should be verified:
    - Add message count detection for incremental sync
 
 8. **Documentation**:
-   - Update `specs/Public/Cloud-Automation.status.md` with test results
+   - Update `milestones/Cloud-Automation.status.md` with test results
    - Document any DeepSeek-specific quirks or edge cases
    - Add DeepSeek examples to README
 

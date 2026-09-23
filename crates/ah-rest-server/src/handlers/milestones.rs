@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn discover_milestone_files_skips_dependency_and_build_dirs() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
-        write_milestone_file(&tmp.path().join("specs/Public/Feature.milestones.org"));
+        write_milestone_file(&tmp.path().join("specs/Feature.milestones.org"));
         write_milestone_file(
             &tmp.path()
                 .join("node_modules/@agent-harbor/platform/specs/Dependency.milestones.org"),
@@ -313,20 +313,20 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(relative, vec!["specs/Public/Feature.milestones.org"]);
+        assert_eq!(relative, vec!["specs/Feature.milestones.org"]);
     }
 
     #[test]
     fn milestone_path_hints_from_prompt_extracts_referenced_files() {
         let hints = milestone_path_hints_from_prompt(
-            "Read `/repo/specs/Public/Feature.milestones.org` and also \
+            "Read `/repo/specs/Feature.milestones.org` and also \
              specs/Other.milestones.org.",
         );
 
         assert_eq!(
             hints,
             vec![
-                "/repo/specs/Public/Feature.milestones.org",
+                "/repo/specs/Feature.milestones.org",
                 "specs/Other.milestones.org"
             ]
         );
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn filter_milestone_files_for_prompt_hides_nested_catalog_without_explicit_reference() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
-        let feature = tmp.path().join("specs/Public/Feature.milestones.org");
+        let feature = tmp.path().join("specs/Feature.milestones.org");
         let unrelated = tmp.path().join("platform/specs/Unrelated.milestones.org");
         write_milestone_file(&feature);
         write_milestone_file(&unrelated);
@@ -365,8 +365,8 @@ mod tests {
     #[test]
     fn filter_milestone_files_for_prompt_selects_referenced_file_only() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
-        let feature = tmp.path().join("specs/Public/Feature.milestones.org");
-        let unrelated = tmp.path().join("specs/Public/Unrelated.milestones.org");
+        let feature = tmp.path().join("specs/Feature.milestones.org");
+        let unrelated = tmp.path().join("specs/Unrelated.milestones.org");
         write_milestone_file(&feature);
         write_milestone_file(&unrelated);
         let discovered = discover_milestone_files(tmp.path()).expect("discover milestone files");

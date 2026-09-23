@@ -236,6 +236,26 @@ pub struct EnrollmentEntry {
     /// contained.
     #[serde(default)]
     pub source: EnrollmentSource,
+
+    /// Fleet Connect M2: the last fleet-reconciliation failure recorded against
+    /// this row, or `None` when the last pass succeeded.
+    ///
+    /// Executor-Enrollment.md §2.4.2 requires that a self-enrollment failure
+    /// (offline, expired login, `executor.self_enroll` denied by tenant policy)
+    /// "is recorded on the enrollment row and surfaced by `ah enroll status`,
+    /// but it **never** fails the user's actual command". The row is the record
+    /// because the daemon that observed the failure may well have exited by the
+    /// time the user asks; an in-memory status would lose exactly the
+    /// diagnostic that matters.
+    ///
+    /// Only reconciliation writes this field, and only on [`EnrollmentSource::Auto`]
+    /// rows — an operator row's troubles are the operator's to narrate (§2.4.4).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "last-error"
+    )]
+    pub last_error: Option<String>,
 }
 
 impl EnrollmentEntry {
@@ -263,6 +283,7 @@ impl EnrollmentEntry {
             bootstrap_source: None,
             state: EnrollmentState::Active,
             source: EnrollmentSource::Operator,
+            last_error: None,
         }
     }
 
@@ -301,6 +322,100 @@ impl Default for EnrollmentRegistry {
             version: CURRENT_SCHEMA_VERSION,
             default: None,
             enrollments: Vec::new(),
+        }
+    }
+}
+
+/// File name of the advisory lock that serializes whole read-modify-write
+/// cycles over `enrollments.toml`.
+///
+/// Lives beside the registry rather than being the registry file itself:
+/// [`EnrollmentRegistry::save_atomic`] replaces `enrollments.toml` by rename,
+/// which would detach any lock held on the old inode and silently let a second
+/// writer in.
+pub const REGISTRY_LOCK_FILE: &str = "enrollments.lock";
+
+/// Fleet Connect M2: an exclusive advisory lock over the enrollment registry.
+///
+/// [`EnrollmentRegistry::save_atomic`] already makes a single *write* atomic
+/// (temp file + fsync + rename), so no reader ever sees a half-written file.
+/// That is not the property the daemon needs. Reconciliation and
+/// `ah enroll install` each perform a **read-modify-write**: load the registry,
+/// change one row, save the whole thing back. Two of those interleaving loses
+/// whichever row was written second-to-last — a torn *registry*, assembled out
+/// of two atomic writes. The Fleet Connect M2 deliverable ("a concurrent
+/// `ah enroll install` cannot produce a torn row") is about that window, so the
+/// lock spans the cycle, not the write.
+///
+/// The lock is `flock`-style and advisory: it binds only processes that ask for
+/// it, which is every writer in this workspace. It is released when the guard
+/// drops, including on unwind, so a panicking writer cannot wedge the daemon.
+#[derive(Debug)]
+pub struct RegistryLock {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl RegistryLock {
+    /// Path of the lock file guarding the registry at `registry_path`.
+    pub fn path_for(registry_path: &Path) -> PathBuf {
+        match registry_path.parent() {
+            Some(parent) => parent.join(REGISTRY_LOCK_FILE),
+            None => PathBuf::from(REGISTRY_LOCK_FILE),
+        }
+    }
+
+    /// Block until the registry lock is held.
+    ///
+    /// Creates the lock file (and the registry's parent directory) when absent,
+    /// so a first-run host does not have to have been enrolled before.
+    pub fn acquire(registry_path: &Path) -> Result<Self, RegistryError> {
+        use fs2::FileExt;
+
+        let path = Self::path_for(registry_path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| RegistryError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Same 0640 shape `save_atomic` gives the registry: readable by the
+            // `ah-enroll-admin` auditors, writable by nobody else.
+            options.mode(0o640);
+        }
+        let file = options.open(&path).map_err(|source| RegistryError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        file.lock_exclusive().map_err(|source| RegistryError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(Self { file, path })
+    }
+
+    /// The lock file's path, for diagnostics.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        // Best-effort: the kernel releases the lock when the descriptor closes
+        // anyway, so an error here cannot leak the lock — it is only worth a
+        // trace line.
+        if let Err(err) = fs2::FileExt::unlock(&self.file) {
+            tracing::debug!(
+                path = %self.path.display(),
+                error = %err,
+                "releasing the enrollment-registry lock failed; the descriptor close will release it"
+            );
         }
     }
 }
@@ -598,7 +713,7 @@ mod tests {
     /// and legacy rows defaulting to operator."
     ///
     /// @tag fleet-connect
-    /// @spec specs/Public/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
+    /// @spec specs/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
     #[test]
     fn test_enrollment_registry_roundtrips_source_field() {
         let mut log = TestLog::new("test_enrollment_registry_roundtrips_source_field");

@@ -84,6 +84,16 @@
  *                         (equivalent to visibility=1) so old behaviour is kept.
  *     --switch-back       if release does not shrink the list, switch the
  *                         console back to the original session and retry release.
+ *     --hold SECONDS      after a successful create, keep the session alive for
+ *                         SECONDS before releasing it. Stage B needs the created
+ *                         session to still exist while a *separate* process
+ *                         inspects it (launchctl print gui/<uid>, the session
+ *                         list, loginwindow's state); without this the session
+ *                         is released before anything can look at it.
+ *     --no-release        skip the release entirely and exit with the session
+ *                         still up. This is the Stage B persistence control:
+ *                         the session must outlive the creating process and the
+ *                         SSH connection that started it.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
@@ -225,9 +235,15 @@ int main(int argc, char **argv) {
   bool use_vis = false;
   int visibility = 0;
   bool switch_back = false;
+  int hold_seconds = 0;
+  bool no_release = false;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--i-am-on-a-disposable-vm") == 0) acknowledged = true;
     else if (strcmp(argv[i], "--switch-back") == 0) switch_back = true;
+    else if (strcmp(argv[i], "--no-release") == 0) no_release = true;
+    else if (strcmp(argv[i], "--hold") == 0 && i + 1 < argc) {
+      hold_seconds = (int)strtol(argv[++i], NULL, 0);
+    }
     else if (strcmp(argv[i], "--visibility") == 0 && i + 1 < argc) {
       use_vis = true;
       visibility = (int)strtol(argv[++i], NULL, 0);
@@ -356,6 +372,24 @@ int main(int argc, char **argv) {
    * --switch-back was requested, switch the console back to the original
    * session and retry (a session that currently holds the console cannot be
    * released). */
+  /* Stage B: keep the session up long enough for another process to look at
+   * it, and optionally leave it up entirely. Announce the id first so an
+   * observer tailing this output knows what to inspect. */
+  if (grew && target != 0 && hold_seconds > 0) {
+    printf("HOLDING sessionId=%u seconds=%d\n", target, hold_seconds);
+    fflush(stdout);
+    sleep((unsigned)hold_seconds);
+    enumerate("AFTER-HOLD", after_ids, 64, &after_console);
+  }
+  if (grew && target != 0 && no_release) {
+    printf("RELEASE-SKIPPED sessionId=%u -- left up on purpose "
+           "(--no-release)\n",
+           target);
+    printf("ROUNDTRIP-RESULT done\n");
+    dlclose(sky);
+    return 0;
+  }
+
   if (grew && target != 0 && release) {
     long n = try_release(release, target, before, "direct");
     if (n != before && switch_back && switch_console && before_console != 0) {

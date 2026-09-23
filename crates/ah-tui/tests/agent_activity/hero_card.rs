@@ -8,7 +8,7 @@
 //! - DockedBottom: hero pins above instructions when scrolled away (auto_follow=false)
 //! - ForkBottom: hero moves below instructions when forked (fork_index is set)
 //!
-//! See M3 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M3 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Test Structure
 //!
@@ -862,7 +862,7 @@ fn test_hero_thinking_state() {
 // - While active (ToolStatus::Started): shows elapsed duration as MM:SS (e.g., "00:45")
 // - Upon completion (ToolStatus::Completed): shows static end time as HH:MM (e.g., "14:22")
 //
-// See M4 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+// See M4 in `specs/Agent-Activity-TUI-Tests.status.org`.
 
 /// Test that an active hero card (ToolStatus::Started) displays elapsed time in MM:SS format.
 ///

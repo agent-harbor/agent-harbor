@@ -18,7 +18,7 @@
  * host wires to `ApiClient.answerQuestion(sessionId, request, answer)` — the
  * answer is delivered via `Session::deliver`, resolving the held permission RPC
  * so the agent unblocks and continues. See
- * `specs/Public/Agent-Question-Automation.md` §"Human Fallback".
+ * `specs/Agent-Question-Automation.md` §"Human Fallback".
  */
 
 import { createSignal, For, Show, type JSX } from 'solid-js';

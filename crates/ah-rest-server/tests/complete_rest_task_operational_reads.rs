@@ -605,7 +605,7 @@ fn assert_auth_error(
 /// @tag complete-rest
 /// @tag rest
 /// @tag security
-/// @spec specs/Public/Task-Orchestration-SDK.md#spend-budget
+/// @spec specs/Task-Orchestration-SDK.md#spend-budget
 #[tokio::test]
 async fn complete_rest_task_budget_reports_structured_spend_and_enforces_sdk_scope()
 -> anyhow::Result<()> {
@@ -738,7 +738,7 @@ async fn complete_rest_task_budget_reports_structured_spend_and_enforces_sdk_sco
 /// @tag complete-rest
 /// @tag rest
 /// @tag security
-/// @spec specs/Public/Task-Orchestration-SDK.md#requirements-not-resources
+/// @spec specs/Task-Orchestration-SDK.md#requirements-not-resources
 #[tokio::test]
 async fn complete_rest_task_placements_reports_empty_and_structured_records_with_operator_auth()
 -> anyhow::Result<()> {

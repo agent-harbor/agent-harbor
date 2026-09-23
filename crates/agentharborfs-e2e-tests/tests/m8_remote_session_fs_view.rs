@@ -37,7 +37,7 @@
 //! and could not see the agent's forwarded writes).
 //!
 //! @tag agentharborfs-e2e ssh-remote-sessions m8 loopback layer2
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(all(unix, not(target_os = "windows")))]
 
@@ -177,7 +177,7 @@ async fn run_remote_command(
 /// daemon; this is its real-`RemoteSession` analog (M8 Part 1).
 ///
 /// @tag agentharborfs-e2e ssh-remote-sessions m8 loopback layer2
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_session_child_shares_agent_harbor_fs_view() {
     use_short_socket_tmpdir();

@@ -1,0 +1,323 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Detached child-process spawn primitive (Unix `setsid()` + null stdio).
+
+use std::ffi::{OsStr, OsString};
+
+use anyhow::{Context, Result};
+
+/// Spawn the detached child and hand back its [`std::process::Child`].
+///
+/// The handle is returned rather than dropped so the caller can arm
+/// [`ah_ipc::ReadinessWaiter::watch_child`] with it: on Windows that process
+/// handle is the only way a child that dies before signalling readiness can be
+/// observed as an event instead of as an elapsed timeout. Callers that do not
+/// need it may drop it immediately — the child is already detached, so dropping
+/// the handle neither kills nor waits for it.
+#[cfg(unix)]
+pub fn spawn_detached(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let stderr = stderr_for_log_file(&args)?;
+    let mut iter = args.into_iter();
+    let program = iter
+        .next()
+        .context("spawn_detached requires at least the program path as the first arg")?;
+    let mut cmd = Command::new(program);
+    for arg in iter {
+        cmd.arg(arg);
+    }
+    configure_detached_daemon_env(&mut cmd, env);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
+
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    cmd.spawn().context("spawning detached daemon child")
+}
+
+/// See the Unix variant for why the [`std::process::Child`] is returned.
+#[cfg(windows)]
+pub fn spawn_detached(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    // CreateProcessW flags. Mirror what the Unix path achieves with
+    // `setsid()` + null stdio: detach the child from the parent's
+    // console group so it survives the parent's exit, and give it its
+    // own process group so Ctrl+C in the parent's console does not
+    // reach it. Values are from Windows API documentation
+    // (winbase.h); we hard-code them here to avoid pulling
+    // `windows-sys` for two integer constants.
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let stderr = stderr_for_log_file(&args)?;
+    let mut iter = args.into_iter();
+    let program = iter
+        .next()
+        .context("spawn_detached requires at least the program path as the first arg")?;
+    let mut cmd = Command::new(program);
+    for arg in iter {
+        cmd.arg(arg);
+    }
+    configure_detached_daemon_env(&mut cmd, env);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+
+    // Setting all three stdio slots to NUL is enough on Unix, where the
+    // redirect closes fds 0/1/2 and every other descriptor is CLOEXEC. It is
+    // NOT enough on Windows: `CreateProcessW` is called with
+    // `bInheritHandles = TRUE` (std must, to hand the child its stdio), so
+    // EVERY handle the parent holds with `HANDLE_FLAG_INHERIT` set is
+    // duplicated into the child regardless of what STARTUPINFO says.
+    //
+    // When `ah` is launched with its output captured — `Command::output()`, a
+    // shell pipeline, a CI runner — the parent's stdout and stderr ARE such
+    // handles. The daemon then holds the read end open for its whole lifetime,
+    // so the capturing caller blocks on EOF long after `ah` itself exited: the
+    // command succeeds, produces its files, and still appears to hang. That is
+    // what made the loop-mode E2E matrix time out on Windows while the same
+    // command redirected to a file finished in seconds.
+    //
+    // Clearing the inherit flag for the duration of the spawn is the narrow
+    // fix. It is restored immediately afterwards so later children of this
+    // process (agent CLIs, node loop scripts) still inherit the console.
+    with_std_handles_uninheritable(|| cmd.spawn()).context("spawning detached daemon child")
+}
+
+/// Serializes the clear/spawn/restore window below.
+///
+/// The flags being flipped are process-global, so two threads running this
+/// concurrently would interleave as clear-A, clear-B, restore-A, restore-B —
+/// and A's restore would hand B's `CreateProcessW` an inheritable pipe again,
+/// resurrecting exactly the hang this is here to prevent. The critical section
+/// is three handle-flag calls plus one `CreateProcessW`, so serializing it
+/// costs nothing that matters; the race it removes is silent when it fires.
+#[cfg(windows)]
+static STD_HANDLE_INHERIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `spawn` with this process's std handles temporarily non-inheritable.
+///
+/// Scoped to the spawn itself so nothing else loses console inheritance, and
+/// serialized by [`STD_HANDLE_INHERIT_LOCK`] so a concurrent detached spawn on
+/// another thread cannot restore the flag while this one is still spawning.
+#[cfg(windows)]
+fn with_std_handles_uninheritable<T>(spawn: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // A poisoned lock must not turn into an unsynchronized flag flip: the
+    // guarded state is a pair of Win32 flags this function always leaves
+    // consistent, so recovering the guard is the correct handling.
+    let _guard = STD_HANDLE_INHERIT_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let mut restore = Vec::with_capacity(3);
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain Win32 handle-flag queries on this process's own std
+        // handles. Every failure path is treated as "leave it alone".
+        unsafe {
+            let handle = GetStdHandle(id);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut flags = 0u32;
+            if GetHandleInformation(handle, &mut flags) == 0 {
+                continue;
+            }
+            if flags & HANDLE_FLAG_INHERIT == 0 {
+                continue;
+            }
+            if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0 {
+                restore.push(handle);
+            }
+        }
+    }
+
+    let spawned = spawn();
+
+    for handle in restore {
+        // SAFETY: restoring a flag this function just cleared on a handle it
+        // just validated.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        }
+    }
+
+    spawned
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn spawn_detached(
+    _args: Vec<OsString>,
+    _env: Vec<(OsString, OsString)>,
+) -> Result<std::process::Child> {
+    anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
+}
+
+/// The file a detached daemon spawned from `args` will have its stderr
+/// redirected into, if any.
+///
+/// Exposed because the redirect makes that file the ONLY place a daemon which
+/// dies during initialisation says why: its stdout and stdin are `/dev/null`
+/// and the launcher never sees its output. A caller that reports such a death
+/// therefore needs the same answer this module already computes, and must not
+/// re-derive it from a second copy of the `--log-file` convention.
+pub fn daemon_log_file_from_args(args: &[OsString]) -> Option<std::path::PathBuf> {
+    args.windows(2).find_map(|window| {
+        (window[0] == "--log-file").then(|| std::path::PathBuf::from(&window[1]))
+    })
+}
+
+#[cfg(any(unix, windows))]
+fn stderr_for_log_file(args: &[OsString]) -> Result<std::process::Stdio> {
+    let Some(log_file) = daemon_log_file_from_args(args) else {
+        return Ok(std::process::Stdio::null());
+    };
+    if let Some(parent) = log_file.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating daemon log parent {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+        .with_context(|| format!("opening daemon stderr log {}", log_file.display()))?;
+    Ok(std::process::Stdio::from(file))
+}
+
+#[cfg(any(unix, windows))]
+fn configure_detached_daemon_env(cmd: &mut std::process::Command, env: Vec<(OsString, OsString)>) {
+    cmd.env_clear();
+    cmd.envs(sanitized_detached_daemon_env(std::env::vars_os(), env));
+}
+
+#[cfg(any(unix, windows))]
+fn sanitized_detached_daemon_env<I, J>(inherited: I, explicit: J) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+    J: IntoIterator<Item = (OsString, OsString)>,
+{
+    inherited
+        .into_iter()
+        .chain(explicit)
+        .filter(|(key, _)| !is_recorder_scoped_env_key(key))
+        .collect()
+}
+
+#[cfg(any(unix, windows))]
+fn is_recorder_scoped_env_key(key: &OsStr) -> bool {
+    let key = key.to_string_lossy();
+    key.starts_with("AH_CMDTRACE_")
+        || matches!(
+            key.as_ref(),
+            "AH_RECORDER_IPC_SOCKET"
+                | "LD_PRELOAD"
+                | "DYLD_INSERT_LIBRARIES"
+                | "STACKABLE_HOOKS_LOG"
+                | "STACKABLE_HOOKS_FORK_PROBE_DIR"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{daemon_log_file_from_args, sanitized_detached_daemon_env};
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn os_pair(key: &str, value: &str) -> (OsString, OsString) {
+        (OsString::from(key), OsString::from(value))
+    }
+
+    /// The stderr redirect and any caller that reports on the redirected file
+    /// must agree on which file that is, so both read it from here.
+    #[test]
+    fn daemon_log_file_is_read_from_the_log_file_flag() {
+        let args: Vec<OsString> = ["ah", "--log-file", "/var/log/ah.log", "server", "start"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(
+            daemon_log_file_from_args(&args),
+            Some(PathBuf::from("/var/log/ah.log"))
+        );
+
+        let without: Vec<OsString> = ["ah", "server", "start"].iter().map(OsString::from).collect();
+        assert_eq!(daemon_log_file_from_args(&without), None);
+
+        // A trailing `--log-file` has no value to redirect into; it must not be
+        // mistaken for one, and must not panic on the missing pair.
+        let dangling: Vec<OsString> =
+            ["ah", "server", "--log-file"].iter().map(OsString::from).collect();
+        assert_eq!(daemon_log_file_from_args(&dangling), None);
+    }
+
+    #[test]
+    fn detached_daemon_spawn_strips_recorder_trace_environment() {
+        let env = sanitized_detached_daemon_env(
+            [
+                os_pair("AH_CMDTRACE_SOCKET", "/tmp/session-cmdtrace.sock"),
+                os_pair("AH_RECORDER_IPC_SOCKET", "/tmp/recorder.sock"),
+                os_pair("LD_PRELOAD", "/tmp/libah_command_trace_shim.so"),
+                os_pair("STACKABLE_HOOKS_LOG", "0"),
+                os_pair("AH_DAEMON_DB_PATH", "/tmp/daemon.sqlite"),
+            ],
+            [
+                os_pair("AH_CMDTRACE_LOG", "1"),
+                os_pair(
+                    "DYLD_INSERT_LIBRARIES",
+                    "/tmp/libah_command_trace_shim.dylib",
+                ),
+                os_pair("AH_DAEMON_READY_TOKEN", "ready-token"),
+                os_pair("CUSTOM_DAEMON_ENV", "kept"),
+            ],
+        );
+        let env = env.into_iter().collect::<HashMap<_, _>>();
+
+        for stripped in [
+            "AH_CMDTRACE_SOCKET",
+            "AH_CMDTRACE_LOG",
+            "AH_RECORDER_IPC_SOCKET",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "STACKABLE_HOOKS_LOG",
+        ] {
+            assert!(
+                !env.contains_key(OsString::from(stripped).as_os_str()),
+                "detached daemon must not inherit per-session recorder env {stripped}"
+            );
+        }
+
+        assert_eq!(
+            env.get(OsString::from("AH_DAEMON_DB_PATH").as_os_str()),
+            Some(&OsString::from("/tmp/daemon.sqlite"))
+        );
+        assert_eq!(
+            env.get(OsString::from("AH_DAEMON_READY_TOKEN").as_os_str()),
+            Some(&OsString::from("ready-token"))
+        );
+        assert_eq!(
+            env.get(OsString::from("CUSTOM_DAEMON_ENV").as_os_str()),
+            Some(&OsString::from("kept"))
+        );
+    }
+}

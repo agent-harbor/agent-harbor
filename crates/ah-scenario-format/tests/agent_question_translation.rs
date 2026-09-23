@@ -19,7 +19,7 @@
 //!
 //! @tag scenario-format
 //! @tag agent-question
-//! @spec specs/Public/Agent-Question-Automation.md
+//! @spec specs/Agent-Question-Automation.md
 
 use ah_scenario_format::agent_question::{
     AgentMode, InvalidReason, QuestionAgent, QuestionMechanism, QuestionValidity, build_tool_call,
@@ -98,7 +98,7 @@ const CONFIRMATION: &str = r#"  - agentQuestion:
 /// intra-tool behavior (auto-"Other" free-form) stays Supported.
 ///
 /// @tag agent-question
-/// @spec specs/Public/Agent-Question-Automation.md
+/// @spec specs/Agent-Question-Automation.md
 #[test]
 fn test_unsupported_question_is_invalid_not_substituted() {
     let single = parse_event(SINGLE_CHOICE);

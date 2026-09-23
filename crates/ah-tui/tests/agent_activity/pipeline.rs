@@ -9,7 +9,7 @@
 //! - Failed commands use error color
 //! - Skipped commands use muted color
 //!
-//! See M2 in `specs/Public/Agent-Activity-TUI-Tests.status.org`.
+//! See M2 in `specs/Agent-Activity-TUI-Tests.status.org`.
 //!
 //! ## Test Structure
 //!

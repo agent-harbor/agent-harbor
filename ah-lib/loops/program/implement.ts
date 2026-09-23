@@ -5,7 +5,7 @@
  * The program implementation loop — Axis A `program`: "the Manager, given the
  * SDK + examples, *authors* a deterministic loop program that then runs — the
  * Transparent-Mode / prompt-recognition mode"
- * (`specs/Public/Adaptive-Execution-Loops.milestones.org` line 21), and its M5
+ * (`milestones/Adaptive-Execution-Loops.milestones.org` line 21), and its M5
  * deliverables.
  *
  * Two steps, and the seam between them is the point:

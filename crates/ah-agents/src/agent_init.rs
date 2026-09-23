@@ -226,12 +226,26 @@ pub async fn spawn_and_initialize(
         // launched commands DO need to be rewritten (so they forward to the
         // remote command-exec service over SSH-Remote-Sessions). Strip it here so
         // the agent process starts with passthrough still armed.
-        // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+        // @spec specs/SSH-Remote-Sessions.md §4.5
         .env_remove("AH_CMDTRACE_SKIP_REWRITE")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true);
+
+    // The ACP client deliberately retains its OWN control-plane environment
+    // (daemon discovery, task-manager sockets, `AH_HOME`) — it is the trusted
+    // recorder side. The vendor agent is not. Filtering `config.env_vars` in the
+    // caller only removes the EXPLICIT vector; anything present in this
+    // process's environment would still be INHERITED by the child. Strip the
+    // control-plane keys here, at the actual vendor spawn and AFTER `.envs(...)`,
+    // so neither vector survives. On Windows the `Command` environment map is
+    // case-insensitive, so this also removes case-variant spellings.
+    // Single definition: `ah_core::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS`,
+    // shared with the ACP client's override filter in `ah-tui`.
+    for key in ah_core::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS {
+        cmd.env_remove(key);
+    }
 
     // ACP binaries are frequently distribution wrappers (Bubblewrap, npm
     // launchers, shell scripts) rather than the long-lived protocol process
@@ -255,7 +269,7 @@ pub async fn spawn_and_initialize(
     // wins even when these vars come from `config.env_vars` (not just the inherited
     // process env). The acp-client (this process) keeps AH_REMOTE_COMMAND_EXEC_SOCKET
     // in its OWN env, so delegated commands still route to the remote.
-    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    // @spec specs/SSH-Remote-Sessions.md §4.5
     //
     // Three agent classes under remote routing:
     //   * SELF-EXEC, single clean tool command (codex): keep the rewrite-route
@@ -273,7 +287,7 @@ pub async fn spawn_and_initialize(
     // The env_remove happens AFTER `.envs(...)` above so it wins even when these
     // vars come from `config.env_vars`. Scoped to remote sessions; local
     // passthrough recording is unchanged.
-    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    // @spec specs/SSH-Remote-Sessions.md §4.5
     let remote_session = std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some();
     let keep_routing =
         agent_self_execs_commands(&command.binary) || agent_uses_command_allowlist(&command.binary);
@@ -405,7 +419,7 @@ fn agent_self_execs_commands(binary: &std::path::Path) -> bool {
 ///     [`crate::acp_session::AcpAgentSession::maybe_append_allowlisted_command`])
 ///     so only that command routes remote while cursor's helpers stay local.
 ///
-/// @spec specs/Public/SSH-Remote-Sessions.md §4.5
+/// @spec specs/SSH-Remote-Sessions.md §4.5
 pub fn agent_uses_command_allowlist(binary: &std::path::Path) -> bool {
     binary
         .file_name()
@@ -422,7 +436,7 @@ pub fn agent_uses_command_allowlist(binary: &std::path::Path) -> bool {
 /// shim's exec/posix_spawn hooks catch via the allowlist — no Claude hook applies
 /// (qwen ignores the `_meta.claudeCode` field anyway). Kept separate from
 /// [`agent_uses_command_allowlist`] so we do not write an irrelevant Claude hook
-/// file for qwen. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+/// file for qwen. @spec specs/SSH-Remote-Sessions.md §4.5
 pub fn agent_uses_claude_bash_hook(binary: &std::path::Path) -> bool {
     binary
         .file_name()
@@ -436,6 +450,215 @@ mod agent_self_execs_tests {
         agent_self_execs_commands, agent_uses_claude_bash_hook, agent_uses_command_allowlist,
     };
     use std::path::Path;
+
+    /// Component proof at the real subprocess boundary, not an inspection of an
+    /// override vector. `ah-tui`'s
+    /// `agent_env_vars_do_not_expose_recorder_daemon_discovery_env` proves only
+    /// that the ACP client does not *explicitly* hand these keys to the agent;
+    /// it never spawns anything, so it cannot see a key the child would
+    /// INHERIT from the client's own environment. This test sets every
+    /// forbidden key in the parent process and reads the actual child's
+    /// `os.environ`, covering both vectors. The fixed Python peer only
+    /// implements `initialize`; the real vendor/LLM integration remains a
+    /// separate required gate.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_acp_vendor_spawn_removes_inherited_and_explicit_control_environment()
+    -> anyhow::Result<()> {
+        use anyhow::Context;
+        use futures::FutureExt;
+        use std::io::Write;
+
+        let (mut log, log_path) = tempfile::Builder::new()
+            .prefix("ah-acp-vendor-env-")
+            .suffix(".log")
+            .tempfile()?
+            .keep()?;
+        writeln!(
+            log,
+            "starting actual ACP vendor child environment regression"
+        )?;
+        log.flush()?;
+
+        // The control-plane keys under test, followed by the four keys whose
+        // existing (and different) policies must survive this change: the
+        // skip-guard and the remote-routing pair are stripped for a delegating
+        // peer, while HOME remains an allowed vendor input.
+        let forbidden = ah_core::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS;
+        let mut keys: Vec<&'static str> = forbidden.to_vec();
+        keys.extend_from_slice(&[
+            "HOME",
+            "AH_CMDTRACE_SKIP_REWRITE",
+            "AH_REMOTE_COMMAND_EXEC_SOCKET",
+            "AH_CMDTRACE_PASSTHROUGH",
+        ]);
+
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(key, value),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(keys.iter().map(|key| (*key, std::env::var_os(key))).collect());
+
+        let result = std::panic::AssertUnwindSafe(async {
+            let root = tempfile::tempdir()?;
+            let script = root.path().join("initialize_env.py");
+            // Persist stderr outside the temporary script root as well. The
+            // child has no descendants and waits for stdin closure before exit.
+            let peer_log = log_path.with_extension("peer.log");
+            std::fs::write(
+                &script,
+                r#"import json, os, sys, traceback
+sys.stderr = open(sys.argv[1], 'w', buffering=1)
+try:
+    request = json.loads(sys.stdin.readline())
+    keys = json.loads(sys.argv[2])
+    observed = {key: os.environ[key] for key in keys if key in os.environ}
+    print(json.dumps({'jsonrpc':'2.0', 'id':request['id'], 'result':{'observed':observed}}), flush=True)
+    sys.stdin.read()
+    print('peer released and exiting', file=sys.stderr)
+except BaseException:
+    traceback.print_exc()
+    raise
+"#,
+            )?;
+
+            // THE INHERITED VECTOR: every key is planted in this process's own
+            // environment, which the child would receive by default.
+            for key in &keys {
+                unsafe {
+                    std::env::set_var(key, format!("fixture-inherited-{key}"));
+                }
+            }
+
+            let python = which::which(if cfg!(windows) { "python.exe" } else { "python3" })?;
+            for explicit in [false, true] {
+                let command = ah_domain_types::AcpLaunchCommand {
+                    binary: python.clone(),
+                    args: vec![
+                        "-u".into(),
+                        script.to_string_lossy().into_owned(),
+                        peer_log.to_string_lossy().into_owned(),
+                        serde_json::to_string(&keys)?,
+                    ],
+                };
+                let mut config = super::AgentInitConfig::new();
+                if explicit {
+                    // THE EXPLICIT VECTOR, spelled in the case variant that a
+                    // Windows environment map treats as the same name.
+                    config = config.env_vars(
+                        keys.iter()
+                            .map(|key| {
+                                (
+                                    if cfg!(windows) {
+                                        key.to_ascii_lowercase()
+                                    } else {
+                                        (*key).to_string()
+                                    },
+                                    format!("fixture-explicit-{key}"),
+                                )
+                            })
+                            .collect(),
+                    );
+                }
+
+                let mut initialized = super::spawn_and_initialize(&command, &config).await?;
+                let observed = initialized.init_response.clone();
+                drop(initialized.stdin_writer);
+                let status = match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    initialized.child.wait(),
+                )
+                .await
+                {
+                    Ok(status) => status?,
+                    Err(error) => {
+                        initialized.child.start_kill()?;
+                        let status = initialized.child.wait().await?;
+                        anyhow::bail!(
+                            "peer did not exit after stdin closure: {error}; exact cleanup={status}"
+                        );
+                    }
+                };
+                writeln!(
+                    log,
+                    "explicit={explicit}; exact child exit={status}; response={observed}"
+                )?;
+                writeln!(log, "peer output: {}", std::fs::read_to_string(&peer_log)?)?;
+                log.flush()?;
+                assert!(status.success());
+
+                let environment = observed
+                    .pointer("/result/observed")
+                    .context("peer environment missing")?;
+                for key in forbidden {
+                    assert!(
+                        environment.get(*key).is_none(),
+                        "actual ACP vendor inherited forbidden {key}; explicit={explicit}; \
+                         observed={environment}; full log: {}",
+                        log_path.display()
+                    );
+                }
+                assert!(environment.get("AH_CMDTRACE_SKIP_REWRITE").is_none());
+                // Python is a delegating peer: preserve existing remote-route
+                // policy, while client HOME remains an allowed vendor input.
+                assert!(environment.get("AH_REMOTE_COMMAND_EXEC_SOCKET").is_none());
+                assert!(environment.get("AH_CMDTRACE_PASSTHROUGH").is_none());
+                assert_eq!(
+                    environment.get("HOME").and_then(serde_json::Value::as_str),
+                    Some(if explicit {
+                        "fixture-explicit-HOME"
+                    } else {
+                        "fixture-inherited-HOME"
+                    })
+                );
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .catch_unwind()
+        .await;
+
+        match result {
+            Ok(Ok(())) => {
+                writeln!(
+                    log,
+                    "inherited and explicit/case-variant controls removed; HOME and remote routing preserved"
+                )?;
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                writeln!(log, "FAILED: {error:#}")?;
+                log.flush()?;
+                // Surface the evidence path through the failure itself rather
+                // than `eprintln!` (disallowed, see specs/Logging-Guidelines.md).
+                let bytes = log.metadata()?.len();
+                Err(error.context(format!(
+                    "ACP child evidence: {} ({bytes} bytes)",
+                    log_path.display()
+                )))
+            }
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic");
+                // The assertion messages above already carry `log_path`, so the
+                // resumed panic keeps pointing at the same evidence file.
+                let _ = writeln!(log, "PANIC: {message}");
+                let _ = log.flush();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
 
     #[test]
     fn qwen_claude_and_cursor_use_command_allowlist() {

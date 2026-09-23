@@ -10,7 +10,14 @@
 //! | Platform | Tree source | Element actions | Raw input |
 //! |----------|-------------|-----------------|-----------|
 //! | Linux    | AT-SPI via the Appium WebDriver session | Appium | Appium actions / virtual pointer |
-//! | macOS    | Appium **Mac2** WebDriver session | Mac2 | `CGEvent` |
+//! | macOS, current-user | Appium **Mac2** WebDriver session | Mac2 | `CGEvent` |
+//! | macOS, isolated executor session | `AXUIElement`, inside the managed image's Aqua session | `AXUIElement` | `CGEvent` |
+//!
+//! The macOS isolated row is Computer-Use **M3.c**; [`super::macos_isolated`]
+//! explains why it cannot use Mac2 (XCTest needs a full Xcode the managed image
+//! does not carry) and why the work is dispatched through
+//! `launchctl bootstrap gui/<uid>` rather than simply run (TCC attributes to the
+//! responsible process, and the image revokes the blanket `sshd` grant).
 //!
 //! Routing through one module keeps the per-verb command code platform-free,
 //! so a change to the vocabulary or the session-resolution rules lands in a
@@ -57,6 +64,14 @@ pub async fn fetch_tree(
 
     #[cfg(target_os = "macos")]
     {
+        // Computer-Use M3.c: the managed executor image's long-lived
+        // `agent-harbor` Aqua session reads through `AXUIElement`, not Mac2 —
+        // Mac2 is XCTest and needs a full Xcode the image does not carry. See
+        // `super::macos_isolated`.
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.fetch_tree(app, max_depth).await;
+        }
+
         let mac2 = macos::open(session, force_new, endpoint, app).await?;
         let tree = mac2.client().read_tree(mac2.id(), max_depth).await;
         mac2.close().await;
@@ -88,6 +103,9 @@ pub async fn fetch_tree(
 pub async fn type_text(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.type_text(text).await;
+        }
         let text = text.to_string();
         return tokio::task::spawn_blocking(move || super::macos_substrate::type_text(&text))
             .await?;
@@ -104,6 +122,9 @@ pub async fn type_text(text: &str) -> Result<()> {
 pub async fn press_key(combo: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.press_key(combo).await;
+        }
         let combo = combo.to_string();
         return tokio::task::spawn_blocking(move || super::macos_substrate::press_key(&combo))
             .await?;
@@ -128,6 +149,9 @@ pub async fn perform_action(
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.perform_action(path, action, value).await;
+        }
         let mac2 = macos::open(session, force_new, endpoint, app).await?;
         let outcome = async {
             let element = mac2.client().element_at_path(mac2.id(), path).await?;
@@ -160,6 +184,9 @@ pub async fn focus_element(
 pub async fn click_at(x: f64, y: f64, button: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(isolated) = super::macos_isolated::active()? {
+            return isolated.click_at(x, y, button).await;
+        }
         let button = button.to_string();
         return tokio::task::spawn_blocking(move || {
             super::macos_substrate::click_at(x, y, &button)
@@ -205,12 +232,106 @@ pub async fn drag(from: (f64, f64), to: (f64, f64)) -> Result<()> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The two macOS listings
+// ---------------------------------------------------------------------------
+//
+// These two have no cross-platform signature, and inventing one would be a
+// lie rather than an abstraction: `ah desktop windows` has no Linux
+// implementation at all, and the two `list-apps` implementations describe
+// different things (AT-SPI `role`/`states`/`childCount` read out of an
+// accessibility tree, versus a Launch Services `{name, pid}`). M3.c therefore
+// named the macOS shapes locally — [`super::macos_substrate::WindowInfo`] and
+// [`super::macos_substrate::MacAppSummary`] — rather than promoting either
+// into `ah-domain-types`, and that decision is asserted by the M3.c listings
+// suite.
+//
+// What they *do* share with the rest of this module is the routing rule, and
+// that is why they live here rather than in the two command files: the CLI
+// verbs ([`super::windows::WindowsArgs`], [`super::convenience::ListAppsArgs`])
+// and the MCP server ([`super::mcp_exec`]) must be the *same code path*, not
+// two implementations kept in step by hand. That is the invariant
+// `e2e_macos_isolated_session_cli_and_mcp_contract_match` measures for the
+// tree, and the listings suite now measures for these two.
+
+/// List the applications with a GUI presence, as the CLI's `ah desktop
+/// list-apps` and the MCP server's `desktop_list_apps` both see them.
+///
+/// Computer-Use M3.c: `lsappinfo` answers for the *caller's* Launch Services
+/// session, so on the managed image an SSH child enumerates its own (empty)
+/// session rather than the isolated one — a silently impoverished answer rather
+/// than a refusal, which is precisely why this verb has to be dispatched too.
+#[cfg(target_os = "macos")]
+pub async fn list_apps() -> Result<Vec<super::macos_substrate::MacAppSummary>> {
+    // `!running_inside()`: the dispatched job *is* the ordinary code path, so
+    // routing it back through here would dispatch a job from inside a job.
+    if let Some(isolated) = super::macos_isolated::active()? {
+        if !isolated.running_inside() {
+            return isolated.list_apps().await;
+        }
+    }
+
+    Ok(super::macos_substrate::list_running_apps()?.iter().map(Into::into).collect())
+}
+
+/// List top-level windows, as the CLI's `ah desktop windows` and the MCP
+/// server's `desktop_windows` both see them.
+///
+/// Computer-Use M3.c: window enumeration goes through `AXUIElement`, which TCC
+/// gates on the *responsible process*; over SSH on the managed image that is
+/// `sshd`, whose blanket grants the image deliberately revokes.
+///
+/// When the read is dispatched, the filters travel *with* the dispatch and what
+/// comes back is already filtered — see [`super::macos_isolated::windows_argv`]
+/// for why the inner leg is kept the single authority on what a filter means.
+/// The local branch below is therefore the only place the same three filters are
+/// spelled out a second time, and it is the branch the dispatched job itself
+/// runs.
+#[cfg(target_os = "macos")]
+pub async fn list_windows(
+    app: Option<&str>,
+    focused: bool,
+    workspace: Option<&str>,
+) -> Result<Vec<super::macos_substrate::WindowInfo>> {
+    if let Some(isolated) = super::macos_isolated::active()? {
+        if !isolated.running_inside() {
+            return isolated.list_windows(app, focused, workspace).await;
+        }
+    }
+
+    let owned_app = app.map(str::to_string);
+    let mut windows = tokio::task::spawn_blocking(move || {
+        super::macos_substrate::list_windows(owned_app.as_deref())
+    })
+    .await??;
+
+    if focused {
+        windows.retain(|window| window.focused);
+    }
+
+    if let Some(workspace) = workspace {
+        windows.retain(|window| {
+            window.document.as_deref().is_some_and(|doc| doc.contains(workspace))
+                || window.title.contains(workspace)
+        });
+    }
+
+    Ok(windows)
+}
+
 /// Whether this platform drives the user's real, already-running desktop.
 ///
 /// Callers surface this so an operator understands that automation is about to
 /// move their cursor and type into their session, rather than into an isolated
 /// nested one.
 pub fn drives_local_session() -> bool {
+    // Computer-Use M3.c: on the managed executor image the automation goes into
+    // the `agent-harbor` account's own Aqua session, not the operator's, so the
+    // warning this gates would be false there.
+    #[cfg(target_os = "macos")]
+    if super::macos_isolated::selected() {
+        return false;
+    }
     cfg!(target_os = "macos")
 }
 

@@ -211,5 +211,5 @@ The server supports graceful shutdown via a `oneshot::Receiver<()>`. When the sh
 
 ## References
 
-- [Command Execution Tracing Design Rationale](../../specs/Public/Command-Execution-Tracing.md) - Design spec with detailed rationale
-- [Repository Layout](../../specs/Public/Repository-Layout.md) - Crate organization and relationships
+- [Command Execution Tracing Design Rationale](../../specs/Command-Execution-Tracing.md) - Design spec with detailed rationale
+- [Repository Layout](../../specs/Repository-Layout.md) - Crate organization and relationships

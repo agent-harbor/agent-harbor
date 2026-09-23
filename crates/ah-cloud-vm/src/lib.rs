@@ -97,7 +97,7 @@ use ah_vm::{VmCreateOptions, VmError, VmId, VmOrchestrator, VmState};
 // ---------------------------------------------------------------------------
 
 /// Request for the [`CloudOrchestrator::build_image`] op
-/// ([Cloud-VM-Base-Images.md §5](../../../specs/Public/Cloud-VM-Base-Images.md)).
+/// ([Cloud-VM-Base-Images.md §5](../../../specs/Cloud-VM-Base-Images.md)).
 ///
 /// `build_image` is the **build** half of the build/upload split: it
 /// produces or imports the cloud-native image for an AH-canonical name
@@ -342,7 +342,7 @@ pub trait CloudOrchestrator: VmOrchestrator {
     /// the created substrate resource — at minimum the M1
     /// `ah-lease-id=<lease_id>` + `ah-owner=<deployment-id>` pair
     /// ([`ah_local_db::lease_tags`]) that invariant **I2** of
-    /// `specs/Public/Durable-Execution-State-and-HA.md` §2 requires so the
+    /// `specs/Durable-Execution-State-and-HA.md` §2 requires so the
     /// reconciler can match a discovered resource back to its lease (and
     /// enumerate everything the deployment owns) even when the returned id
     /// was never persisted. Adapters MUST stamp every entry onto the
@@ -452,7 +452,7 @@ pub trait CloudOrchestrator: VmOrchestrator {
         IdempotencyCapability::deterministic_name_only()
     }
 
-    /// Reconciler-facing tagged inventory (`specs/Public/Durable-Execution-State-and-HA.md`
+    /// Reconciler-facing tagged inventory (`specs/Durable-Execution-State-and-HA.md`
     /// §3; the in-process equivalent of the Cloud-VM-Adapter-Protocol §3.4
     /// `list`). Enumerate every resource visible to the adapter's auth that
     /// matches ALL of `filter.tags` (AND-combined), returning each with its
@@ -521,7 +521,7 @@ pub trait CloudOrchestrator: VmOrchestrator {
 
     /// Build / import the cloud-native image for an AH-canonical name and
     /// return the id `provision` references, per
-    /// [Cloud-VM-Base-Images.md §5](../../../specs/Public/Cloud-VM-Base-Images.md).
+    /// [Cloud-VM-Base-Images.md §5](../../../specs/Cloud-VM-Base-Images.md).
     ///
     /// Three patterns exist across clouds (§5.1 native URL import, §5.2
     /// per-tenant snapshot import via an embedded helper, §5.3
@@ -564,7 +564,7 @@ pub use ovh::OvhCloudOrchestrator;
 #[cfg(test)]
 mod tests {
     /// Verify all cloud orchestrator stable ids are unique and match
-    /// the values documented in `specs/Public/CLI.md §"11) VM
+    /// the values documented in `specs/CLI.md §"11) VM
     /// Management"`.
     #[test]
     fn cloud_ids_are_unique_and_stable() {

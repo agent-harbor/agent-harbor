@@ -1,0 +1,134 @@
+#+TITLE: Running Agent Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M0 (durable sequenced event stream) — per-session monotonic seq, cursor replay, backpressure with GapDetected, complete-prefix-before-full-monitoring.
+  :last_updated: 2026-07-08
+  :current_milestone: M0
+  :executive_summary: Planned: durable sequenced replayable event stream (seq/cursor/GapDetected) and input idempotency (idempotency keys + input sequence numbers + duplicate acks + concurrent ordering) across input/model/permissions.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the RunningAgent trait a durable, replayable, exactly-once control surface: a reconnecting recorder/UI proves it has a gap-free prefix of the session's events, and the mutating endpoints (input, model, permissions) apply at most once under a client-supplied idempotency key with deterministic ordering.
+  :related_specs: [[file:../specs/RunningAgent.md][RunningAgent.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  These milestones replace the best-effort broadcast with a sequence-numbered,
+  replayable event stream and add an idempotency envelope to the mutating trait
+  methods and their REST endpoints, so retries and reconnects are safe and a full
+  monitoring claim is backed by a complete, contiguous event prefix.
+
+* Milestones
+
+** M0: Durable sequenced event stream
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Assign every =SessionEvent= a monotonic, gap-free per-session =seq= (the
+      server is the source of truth; the Remote backend preserves the origin =seq=
+      rather than reassigning), and order/dedupe readers by =seq=.
+    - [ ] Change =subscribe_events= to take a =Cursor=: =Cursor::Latest= for
+      live-only, =Cursor::After(seq)= to replay every event after a durably
+      processed =seq= before joining the live tail, returning an
+      =EventSubscription=.
+    - [ ] Retain a bounded replay buffer; =Cursor::After(seq)= for a =seq= older
+      than the retained window returns =CursorExpired= so the caller re-syncs from
+      a snapshot instead of assuming continuity.
+    - [ ] Apply backpressure up to a bounded per-subscriber buffer, and on overflow
+      emit an explicit =SessionEvent::GapDetected { after_seq, next_seq }= rather
+      than silently dropping events.
+    - [ ] Require an unbroken =seq=-contiguous prefix (no =GapDetected=, no
+      =CursorExpired=) before a recorder may report =event_fusion: "full"=; any
+      gap downgrades monitoring to =degraded= and fails closed for a
+      =third_party_no_store= grant.
+
+*** Verification
+    - test_name: test_event_seq_monotonic_gap_free
+      description: Every SessionEvent carries a monotonic gap-free per-session seq that the Remote backend preserves rather than reassigning.
+      status: pending
+    - test_name: test_cursor_after_replays_then_joins_live_tail
+      description: Cursor::After(seq) replays every event after seq before joining the live tail; Cursor::Latest is live-only.
+      status: pending
+    - test_name: test_cursor_expired_beyond_retained_window
+      description: Cursor::After(seq) for a seq older than the retained buffer returns CursorExpired.
+      status: pending
+    - test_name: test_overflow_emits_gap_detected_and_downgrades
+      description: A per-subscriber buffer overflow emits GapDetected(after_seq,next_seq) and downgrades the session below full monitoring.
+      status: pending
+
+** M1: Input idempotency and ordering
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Add an =InputIdempotency { idempotency_key, client_seq }= argument and an
+      =InputAck { accepted, input_seq, duplicate }= return to =send_input=,
+      =set_model=, and =respond_to_permission=.
+    - [ ] Record applied =idempotency_key=s for the session lifetime: a repeated
+      key is not re-applied and returns the original =InputAck= (same =input_seq=)
+      with =duplicate: true=.
+    - [ ] Stamp a monotonic =client_seq= per client, assign a monotonic
+      session-side =input_seq=, apply inputs in =input_seq= order, and reject a
+      regressing =client_seq= as stale/duplicate rather than reordering.
+    - [ ] Serialize concurrent =input=/=model=/=permissions= calls into a single
+      deterministic order by =input_seq=; make =respond_to_permission= idempotent
+      on =req_id= so a duplicated approval does not double-resolve the prompt.
+
+*** Verification
+    - test_name: test_duplicate_idempotency_key_not_reapplied
+      description: A repeated idempotency_key returns the original InputAck with duplicate:true and does not re-apply the effect.
+      status: pending
+    - test_name: test_regressing_client_seq_rejected_stale
+      description: A client_seq that regresses below one already applied is rejected as stale rather than reordered.
+      status: pending
+    - test_name: test_concurrent_inputs_serialized_by_input_seq
+      description: Concurrent input/model/permissions calls are serialized into a single deterministic input_seq order.
+      status: pending
+    - test_name: test_respond_to_permission_idempotent_on_req_id
+      description: A duplicated approval for a req_id does not double-resolve the permission prompt.
+      status: pending
+
+** M2: REST wire schema — idempotency envelope and cursor replay
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M0 M1
+   :END:
+
+*** Deliverables
+    - [ ] Carry the idempotency envelope (=Idempotency-Key= header + =clientSeq=
+      body field) on =/sessions/{id}/input=, =/sessions/{id}/model=, and
+      =/sessions/{id}/permissions/{req_id}=, echoing the session-assigned
+      =inputSeq= and a =duplicate= flag in the response.
+    - [ ] Return the original =inputSeq= with =duplicate: true= (no re-apply) for a
+      replayed =Idempotency-Key=, and reject a request whose =clientSeq= regresses
+      below one already applied as stale.
+    - [ ] Carry the per-session =seq= on the =GET /sessions/{id}/events= SSE stream
+      and support cursor replay via =Last-Event-ID= / a =from= query parameter.
+    - [ ] Keep legacy =/sessions/{id}/prompt= working, treating a =prompt= call
+      without an =Idempotency-Key= as a unique one-shot input.
+
+*** Verification
+    - test_name: test_rest_input_endpoints_echo_input_seq_and_duplicate
+      description: The input/model/permissions endpoints accept the Idempotency-Key + clientSeq and echo inputSeq and duplicate.
+      status: pending
+    - test_name: test_rest_replayed_key_returns_duplicate_no_reapply
+      description: A replayed Idempotency-Key returns the original inputSeq with duplicate:true and does not re-apply the effect.
+      status: pending
+    - test_name: test_rest_events_sse_cursor_replay
+      description: The events SSE stream carries per-session seq and replays from Last-Event-ID / a from query parameter.
+      status: pending
+
+* References
+
+  - [[file:../specs/RunningAgent.md][RunningAgent.md]] — canonical trait spec (durable event stream, input idempotency, REST wire schema).
+  - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — the complete-prefix requirement backing full monitoring claims.
+  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

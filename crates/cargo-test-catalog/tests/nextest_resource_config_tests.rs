@@ -90,10 +90,9 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS: &[&str] = &[
-    "(package(ah-platform-api) & binary(/^(legacy_signed_context_pg|m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))",
+    "(package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))",
 ];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
-    "legacy_signed_context_pg",
     "m0b_schema_security",
     "m0d_hosted_cell",
     "m10_executor_pg",
@@ -269,7 +268,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(ide-e2e-emacs)",
     "package(ide-e2e-vim)",
     IDE_E2E_HARNESS_EDITOR_SELECTOR,
-    "package(ah-daemon) & binary(session_socket_tunnel_cross_machine)",
+    "package(ah-server) & binary(session_socket_tunnel_cross_machine)",
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)",
     "package(ah-remote-session)",
 ];
@@ -682,8 +681,8 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     CoveredPtySource {
         // The cross-machine socket tunnel terminates in a real
         // `PassthroughRecorder` PTY running `cat` on a dedicated thread.
-        path: "crates/ah-daemon/tests/session_socket_tunnel_cross_machine.rs",
-        filter_fragments: &["package(ah-daemon) & binary(session_socket_tunnel_cross_machine)"],
+        path: "crates/ah-server/tests/session_socket_tunnel_cross_machine.rs",
+        filter_fragments: &["package(ah-server) & binary(session_socket_tunnel_cross_machine)"],
     },
     CoveredPtySource {
         path: "crates/ah-remote-session-daemon/tests/m3_command_exec.rs",

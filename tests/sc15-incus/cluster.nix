@@ -20,7 +20,7 @@
 # SC24 (commit 92809643d). The substrate-readiness probe
 # (`substrate-readiness.sh`) runs end-to-end on both x86_64-linux
 # and aarch64-linux Tart VMs and is the actual upstream-of-run.sh
-# acceptance gate today. See specs/Public/SC16-Stabilization-Report.md
+# acceptance gate today. See specs/SC16-Stabilization-Report.md
 # §"SC15 deferred image wiring" for the closeout note.
 
 {

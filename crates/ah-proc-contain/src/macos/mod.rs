@@ -19,7 +19,7 @@
 //! [`container`] for the trait implementation.
 //!
 //! This mirrors the algorithm `ah_mux_ah::AhPane::kill` already ships, and the
-//! spec section `specs/Public/Agent-Anti-Halting.md`, "macOS: Process-Tree
+//! spec section `specs/Agent-Anti-Halting.md`, "macOS: Process-Tree
 //! Snapshot Termination", is normative for both.
 //!
 //! # The reported tier, and why it is still `ProcessGroupOnly`

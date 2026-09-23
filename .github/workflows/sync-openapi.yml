@@ -51,6 +51,8 @@ jobs:
       - name: Checkout private repo
         uses: actions/checkout@v5
         with:
+          token: ${{ steps.app-token.outputs.token }}
+          submodules: recursive
           path: private
 
       - name: Setup Nix
@@ -67,8 +69,22 @@ jobs:
       - name: Generate OpenAPI spec
         working-directory: private
         run: |
-          ./target/release/ah server --dump-openapi > openapi.json
-          echo "Generated OpenAPI spec:"
+          AH_BIN=""
+          for candidate in "${CARGO_TARGET_DIR:-}/release/ah" "target/release/ah" "./target/release/ah"; do
+            if [[ -n "$candidate" && -x "$candidate" ]]; then
+              AH_BIN="$candidate"
+              break
+            fi
+          done
+          if [[ -z "$AH_BIN" ]]; then
+            AH_BIN="$(find "${CARGO_TARGET_DIR:-target}" -name ah -type f -perm -111 2>/dev/null | grep 'release/ah' | head -n 1)"
+          fi
+          if [[ -z "$AH_BIN" || ! -x "$AH_BIN" ]]; then
+            echo "Error: could not locate compiled ah binary" >&2
+            exit 1
+          fi
+          "$AH_BIN" server --dump-openapi > openapi.json
+          echo "Generated OpenAPI spec using $AH_BIN:"
           head -5 openapi.json
           wc -l openapi.json
 

@@ -1442,7 +1442,7 @@ impl Server {
             // bootstrap JWT, calls into the pluggable VmSessionLauncher
             // to stage the share and boot the VM, then awaits the in-
             // VM daemon's enrollment via the live presence registry.
-            // See `specs/Public/Legacy-Retirement-Integration.plan.org
+            // See `milestones/Legacy-Retirement-Integration.plan.org
             // §LR3`.
             .route("/vm-sessions/launch", post(handlers::vm_sessions::launch))
             // Capability-aware placement dry-run (M8.f).  Runs the
@@ -2101,6 +2101,13 @@ impl Server {
         // Onboarding routes (separate from /api/v1 namespace)
         let onboard_routes = Router::new()
             .route("/onboard/status", get(handlers::onboard::get_status))
+            // Fleet-Connect M6: the two onboarding decisions, for the GUI.
+            .route("/onboard/sign-in", post(handlers::onboard::sign_in))
+            .route(
+                "/onboard/sign-in/status",
+                get(handlers::onboard::sign_in_status),
+            )
+            .route("/onboard/modes", post(handlers::onboard::set_mode))
             .route(
                 "/onboard/system-setup",
                 post(handlers::onboard::system_setup),

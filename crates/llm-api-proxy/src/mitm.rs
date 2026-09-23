@@ -135,7 +135,7 @@ pub struct TlsMitmConfig {
     /// exactly its declared tool command to the remote command-exec service. The
     /// same `Arc` backs the socket the agent's shim consumes from via
     /// `AllowlistMatchConsume`. `None` (ACP path / no routing) leaves the response
-    /// path untouched. @spec specs/Public/Proxy-Driven-Command-Routing.md
+    /// path untouched. @spec specs/Proxy-Driven-Command-Routing.md
     pub allowlist: Option<ah_command_trace_server::SharedAllowlist>,
     /// Optional plaintext artifact directory. When set, the MITM writes
     /// per-exchange request/response header files and exact body bytes for
@@ -148,7 +148,7 @@ pub struct TlsMitmConfig {
     /// [`RequestRecorder`](crate::request_recorder::RequestRecorder) the mock
     /// path uses, so the real path can refresh the change-point `agent-requests/`
     /// corpus identically. `None` (existing callers) leaves the tee a no-op.
-    /// @spec specs/Public/Agent-Request-Fixtures.md
+    /// @spec specs/Agent-Request-Fixtures.md
     pub request_record_tee: Option<RequestRecordTee>,
     /// Optional task tracker that owns the per-connection MITM handler
     /// tasks. The caller can `tracker.close()` + `tracker.wait()` after
@@ -485,13 +485,74 @@ pub fn generate_ca(common_name: &str) -> Result<GeneratedCa> {
     })
 }
 
+/// Create `path` afresh with exactly `mode` and write `bytes` into it.
+///
+/// `create_new` is `O_CREAT | O_EXCL`, which never follows a symlink and never
+/// adopts an existing inode's permissions, and the mode is supplied to the
+/// creating `open(2)` so the file is never momentarily readable at the process
+/// umask. A leftover *regular* file is unlinked first so a re-run can replace
+/// it; anything else at the path (a symlink, a directory) is refused rather
+/// than removed. See
+/// <https://pubs.opengroup.org/onlinepubs/9699919799/functions/open.html>.
+fn write_ca_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write as _;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(path)
+            .with_context(|| format!("replace existing CA file {}", path.display()))?,
+        Ok(meta) => bail!(
+            "refusing to write CA material to {}: it already exists and is {}",
+            path.display(),
+            if meta.file_type().is_symlink() {
+                "a symlink"
+            } else if meta.is_dir() {
+                "a directory"
+            } else {
+                "not a regular file"
+            }
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("exclusively create {}", path.display()))?;
+    file.write_all(bytes).with_context(|| format!("write {}", path.display()))?;
+    file.sync_all().with_context(|| format!("sync {}", path.display()))?;
+    Ok(())
+}
+
 /// Write generated CA material to a directory as `ca.pem` and `ca-key.pem`.
+///
+/// `ca-key.pem` is an interception CA's **signing key**: whoever reads it can
+/// mint a certificate that every client trusting this CA will accept. It is
+/// therefore created with `0600` already in place, rather than written at the
+/// process umask (commonly `0644`) and tightened afterwards — the caller in
+/// `llm-api-proxy`'s own `main` did tighten it, but only after the bytes were
+/// on disk, and `ah-cli`'s `spawn_session_mitm_proxy` never tightened it at
+/// all.
+///
+/// The *directory* mode is deliberately left to the caller. `ca.pem` is
+/// handed to the intercepted process through `SSL_CERT_FILE` /
+/// `NODE_EXTRA_CA_CERTS`, which may run under a different uid, so this
+/// function must not unilaterally make the directory owner-only; the `0600`
+/// on the key is what keeps the signing material private either way.
 pub fn write_ca_to_dir(ca: &GeneratedCa, dir: &Path) -> Result<(PathBuf, PathBuf)> {
     std::fs::create_dir_all(dir)?;
     let cert_path = dir.join("ca.pem");
     let key_path = dir.join("ca-key.pem");
-    std::fs::write(&cert_path, ca.cert_pem.as_bytes())?;
-    std::fs::write(&key_path, ca.key_pem.as_bytes())?;
+    write_ca_file(&cert_path, ca.cert_pem.as_bytes(), 0o644)?;
+    write_ca_file(&key_path, ca.key_pem.as_bytes(), 0o600)?;
     Ok((cert_path, key_path))
 }
 
@@ -1758,7 +1819,7 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
     // otherwise qwen-native's declared shell command is never inserted into the
     // per-command allowlist and its self-exec'd marker runs local instead of
     // routing to the remote command-exec service.
-    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    // @spec specs/Proxy-Driven-Command-Routing.md
     if path.ends_with("/compatible-mode/v1/chat/completions")
         || path.ends_with("/compatible-mode/v1/completions")
         || path.ends_with("/compatible-mode/v1/responses")
@@ -1967,7 +2028,7 @@ where
         // register any COMPLETE tool_use command it completes into the allowlist
         // and await the (in-process) ack, so the agent's shim finds the entry the
         // instant it execs the tool command. @spec
-        // specs/Public/Proxy-Driven-Command-Routing.md
+        // specs/Proxy-Driven-Command-Routing.md
         if let Some(populator) = allowlist_scan.as_mut() {
             populator.observe_and_insert(&chunk);
         }
@@ -2329,7 +2390,7 @@ const ALLOWLIST_SCAN_BYTES: usize = 256 * 1024;
 /// consumes from). The caller invokes [`observe_and_insert`](Self::observe_and_insert)
 /// on each chunk BEFORE releasing that chunk downstream, so a partial tool_use
 /// never reaches the agent ahead of its allowlist entry.
-/// @spec specs/Public/Proxy-Driven-Command-Routing.md
+/// @spec specs/Proxy-Driven-Command-Routing.md
 struct AllowlistPopulator {
     allowlist: ah_command_trace_server::SharedAllowlist,
     scan_buf: Vec<u8>,
@@ -2407,7 +2468,7 @@ fn tool_commands_from_response(body: &[u8]) -> Vec<String> {
         // complete tool call in any single frame, so the per-frame scan above
         // extracts nothing. Reassemble the fragments across the whole buffer, then
         // extract the command once the concatenated arguments parse as complete
-        // JSON. @spec specs/Public/Proxy-Driven-Command-Routing.md
+        // JSON. @spec specs/Proxy-Driven-Command-Routing.md
         collect_tool_commands_from_sse_stream(text, &mut out);
     }
     // Cursor CLI: the shell tool is delivered as a Connect/protobuf
@@ -2418,7 +2479,7 @@ fn tool_commands_from_response(body: &[u8]) -> Vec<String> {
     // instead of leaking onto the local FS. Gated on the leading Connect message
     // frame flag byte (`0x00`), which a JSON (`{`/whitespace) or SSE (`data:`)
     // body never starts with, so this never runs for the other provider wires.
-    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    // @spec specs/Proxy-Driven-Command-Routing.md
     if matches!(body.first(), Some(0x00)) {
         for shell in crate::cursor_proto::parse_agent_shell_commands_from_connect_body(body) {
             let command = shell.command.trim();

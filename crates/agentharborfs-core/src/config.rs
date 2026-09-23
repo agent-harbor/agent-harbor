@@ -45,7 +45,7 @@ impl Default for FsLimits {
     fn default() -> Self {
         Self {
             // 65536, as specified by the `FsLimits` construction in
-            // `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` §"Usage
+            // `specs/AgentHarborFS/AgentHarborFS-Core.md` §"Usage
             // Sketch (Rust)". The code previously defaulted to 10000, which
             // disagreed with the spec and had no documented derivation.
             //
@@ -194,7 +194,7 @@ fn default_case_sensitivity() -> CaseSensitivity {
 /// answer in one place.
 ///
 /// - **Windows → [`CaseSensitivity::InsensitivePreserving`].**
-///   `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 requires
+///   `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 requires
 ///   the shim and the AgentHarborFS server to canonicalize consistently, and lists
 ///   *"case-preserving but case-insensitive lookup"* among the Windows path
 ///   forms that must be handled.  A case-sensitive Windows mount makes
@@ -203,7 +203,7 @@ fn default_case_sensitivity() -> CaseSensitivity {
 /// - **Everything else → [`CaseSensitivity::Sensitive`].**  Linux
 ///   filesystems genuinely are case-sensitive.  macOS is the one arguable
 ///   case (default APFS is case-insensitive/preserving, and
-///   `specs/Public/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md` says to default to
+///   `specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md` says to default to
 ///   case-insensitive-preserving there) — but its real mounts already opt in
 ///   explicitly at their own entry points (`agentharborfs-ffi`'s `c_api`, and
 ///   `agentharborfs-fskit-host`), so this function deliberately does not change
@@ -361,7 +361,7 @@ static PLACEMENT_MEMO: std::sync::OnceLock<
 ///
 /// ## Why this is not simply "a per-user cache directory"
 ///
-/// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` § "Interpose / FD
+/// `specs/AgentHarborFS/AgentHarborFS-Core.md` § "Interpose / FD
 /// forwarding control-plane" specifies copy-up as a ladder whose first
 /// rung is "**reflink/clone** (O(metadata) cost) when supported by the
 /// backstore filesystem".  Clone primitives are **intra-volume** on
@@ -519,7 +519,7 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 /// overlay's lower layer (`OverlayConfig::lower_root`).  Nesting upper
 /// inside lower breaks three separate contracts:
 ///
-///  1. `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Kernel-Backstore Proxy (KBP)":
+///  1. `specs/AgentHarborFS/AgentHarborFS.md` § "Kernel-Backstore Proxy (KBP)":
 ///     *"The backstore path is **never visible** to applications."*  A
 ///     backstore under `<workspace>/.ah/backstore` is served straight back
 ///     out through the same overlay at exactly that path.
@@ -597,10 +597,10 @@ impl FsConfig {
     /// remains the historical InMemory + overlay-off configuration so existing
     /// unit tests keep compiling unchanged.
     ///
-    /// Spec: `specs/Public/Configuration.md` § "Filesystem Snapshots" /
-    /// `[agentharborfs]` section, `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+    /// Spec: `specs/Configuration.md` § "Filesystem Snapshots" /
+    /// `[agentharborfs]` section, `specs/AgentHarborFS/AgentHarborFS-Core.md`
     /// § "Materialization Modes" (the reflink-using `Eager` mode), and
-    /// the workspace-root definition in `specs/Public/Glossary.md`
+    /// the workspace-root definition in `specs/Glossary.md`
     /// § "Workspace".
     ///
     /// What this produces (the new default user experience):
@@ -626,7 +626,7 @@ impl FsConfig {
     ///   the default the specs state:
     ///   `specs/AgentHarborFS/Branch-Directory-Architecture.md` documents the
     ///   host CLI as `--materialization <MODE>  lazy|eager (default: lazy)`
-    ///   and `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Branch Isolation
+    ///   and `specs/AgentHarborFS/AgentHarborFS.md` § "Branch Isolation
     ///   Guarantees" describes read-through from the lower layer as what
     ///   happens "when using the default `Lazy` materialization mode".
     ///   Callers that want ZFS-like point-in-time isolation opt in with
@@ -659,7 +659,7 @@ impl FsConfig {
     /// The workspace's drive-relative POSIX prefix, derived from
     /// `overlay.lower_root`.  Used by the WinFsp host to lay out the
     /// workspace inside a branch at its drive-shaped path — see
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` for the
+    /// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` for the
     /// architectural rationale.
     ///
     /// Examples:
@@ -920,7 +920,7 @@ pub enum CopyUpMode {
 /// creation time. This is distinct from `CopyUpMode` which controls per-file
 /// copy-up timing during operations.
 ///
-/// See [AgentHarborFS.md §Overlay Materialization Modes](specs/Public/AgentHarborFS/AgentHarborFS.md)
+/// See [AgentHarborFS.md §Overlay Materialization Modes](specs/AgentHarborFS/AgentHarborFS.md)
 /// for detailed semantics and use case guidance.
 ///
 /// **Two modes only.**  An earlier draft of the spec had a third
@@ -1013,7 +1013,7 @@ impl Default for InterposeConfig {
 
 /// `interpose-max-copy-bytes` default: the byte budget for the
 /// **bounded copy** rung of the copy-up ladder in
-/// `specs/Public/AgentHarborFS/AgentHarborFS-Core.md`
+/// `specs/AgentHarborFS/AgentHarborFS-Core.md`
 /// § "Interpose / FD forwarding control-plane". Files larger than this
 /// are only forwardable via the clone rung; beyond that, forwarding is
 /// declined with `FORWARDING_UNAVAILABLE`.
@@ -1211,7 +1211,7 @@ mod tests {
 
     // ── Default backstore placement ────────────────────────────────
     //
-    // `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Kernel-Backstore Proxy (KBP)"
+    // `specs/AgentHarborFS/AgentHarborFS.md` § "Kernel-Backstore Proxy (KBP)"
     // states the backstore path is *never visible* to applications.  The
     // backstore is the overlay's UPPER layer and the workspace is its
     // LOWER layer, so a backstore nested inside the workspace is served
@@ -1306,7 +1306,7 @@ mod tests {
     }
 
     /// Windows mounts must be case-preserving but case-insensitive
-    /// (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6);
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6);
     /// Linux filesystems genuinely are case-sensitive.
     #[test]
     fn host_case_sensitivity_is_insensitive_only_on_windows() {
@@ -1321,9 +1321,9 @@ mod tests {
         }
     }
 
-    /// `specs/Public/AgentHarborFS/Branch-Directory-Architecture.md` documents
+    /// `specs/AgentHarborFS/Branch-Directory-Architecture.md` documents
     /// the host CLI as `--materialization <MODE>  lazy|eager (default:
-    /// lazy)`, and `specs/Public/AgentHarborFS/AgentHarborFS.md` § "Branch Isolation
+    /// lazy)`, and `specs/AgentHarborFS/AgentHarborFS.md` § "Branch Isolation
     /// Guarantees" describes lower-layer read-through as what happens
     /// "when using the default `Lazy` materialization mode".
     #[test]

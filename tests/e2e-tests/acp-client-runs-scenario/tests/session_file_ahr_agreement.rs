@@ -2383,7 +2383,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     // injection makes cursor trust the MITM leaf. This mirrors the exact env
     // recipe `crates/ah-cli/tests/remote_agent_matrix.rs` drives over
     // `ah agent start`; here it is forwarded through the REST server's per-agent
-    // environment instead. See specs/Public/LLM-Request-Capture.md.
+    // environment instead. See specs/LLM-Request-Capture.md.
     if config.software == AgentSoftware::CursorCli {
         let backend = format!("http://127.0.0.1:{}", proxy.port());
         let out_dir = temp_dir.path().join("cursor-request-capture");

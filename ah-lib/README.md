@@ -83,14 +83,14 @@ Full prompt templates can also be replaced in the overlay, such as
 ## Relationship to specs/
 
 This directory is the **authoritative source** for all files it contains.
-The `specs/Public/` directory has symlinks pointing here — not copies.
+The `specs/` directory has symlinks pointing here — not copies.
 Edit files here directly; `specs/` follows automatically.
 
 **Exception — Manager Agent.** The Manager's _behavioral specification_ is a standalone spec
-at `specs/Public/Manager-Agent.md` (a real file, **not** a symlink). `agents/Manager-Agent.md`
+at `specs/Manager-Agent.md` (a real file, **not** a symlink). `agents/Manager-Agent.md`
 here holds only the Manager's **shared system-prompt prefix**, and the per-situation Manager
 prompts live in `agents/manager/`. This keeps the spec (behavior/system-fit) separate from the
-prompts (overridable assets) — see `specs/Public/Manager-Agent-Invocations.md`.
+prompts (overridable assets) — see `specs/Manager-Agent-Invocations.md`.
 
 This ensures:
 

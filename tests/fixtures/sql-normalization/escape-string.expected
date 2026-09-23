@@ -1,0 +1,1 @@
+INSERT INTO t (v) VALUES (E'it\'s -- not a comment'); INSERT INTO t (v) VALUES (E'trailing backslash\\'); INSERT INTO t (v) VALUES (e'doubled '' quote -- kept'); SELECT CASE'x' WHEN 1 THEN 2 END;

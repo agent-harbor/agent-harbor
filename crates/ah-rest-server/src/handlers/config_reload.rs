@@ -21,8 +21,8 @@
 //! untouched — the pinned disabled marker shadows it as the fail-safe), reported
 //! in the same reload result.
 //!
-//! See `specs/Public/REST-Service/API.md` §"Config Reload",
-//! `specs/Public/CLI.md` §"`ah config reload`", and `specs/Public/Extras.md`
+//! See `specs/REST-Service/API.md` §"Config Reload",
+//! `specs/CLI.md` §"`ah config reload`", and `specs/Extras.md`
 //! §"Catalog management via the general config reload".
 
 use std::collections::{BTreeMap, BTreeSet};

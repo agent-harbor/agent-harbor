@@ -64,6 +64,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 ah-proc-contain = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+ah-proc-contain = { workspace = true }
 # Used by the PTY recorder's child-exit watchdog to wait on the spawned
 # process by PID (ConPTY does not reliably deliver EOF on child exit).
 winapi = { version = "0.3", features = [

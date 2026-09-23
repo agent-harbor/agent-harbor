@@ -37,7 +37,7 @@
 //!
 //! # References
 //!
-//! - Multi-OS Testing spec: `specs/Public/Multi-OS-Testing.status.md` (M13.4)
+//! - Multi-OS Testing spec: `milestones/Multi-OS-Testing.status.md` (M13.4)
 
 use ah_domain_types::OperatingSystem;
 use fleet_e2e::scenarios::{

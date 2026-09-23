@@ -12,6 +12,8 @@ repository.workspace = true
 
 [features]
 default = []
+# Controlled lifecycle fixtures for consumer tests; never a production factory.
+test-support = []
 
 [dependencies]
 agent-browser-profiles = { workspace = true }
@@ -21,6 +23,7 @@ ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }
+ah-proc-contain = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }

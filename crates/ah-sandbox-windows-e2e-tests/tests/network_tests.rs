@@ -130,7 +130,7 @@ mod windows_network_e2e_tests {
 
     /// Assert that Winsock actually came up inside the sandboxed process.
     ///
-    /// Spec: `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §7 makes
+    /// Spec: `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §7 makes
     /// the sandbox responsible for network *policy* — default-deny egress,
     /// `--allow-network` for outbound (§7.1), and the localhost port-window
     /// strategies of §7.2 that the tests below exercise. Every one of those
@@ -462,7 +462,7 @@ mod windows_network_e2e_tests {
 ///    hook, a sandboxed process was blocked while anything it spawned was not,
 ///    so an agent escaped network isolation just by shelling out.
 ///
-/// Spec: `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` section 6
+/// Spec: `specs/Sandboxing/Local-Sandboxing-on-Windows.md` section 6
 /// ("no network capability unless `--allow-network` is set"), section 7.1
 /// (default posture plus `--allow-network` semantics) and section 4 (the
 /// interpose DLL is the primary isolation mechanism for the whole sandboxed

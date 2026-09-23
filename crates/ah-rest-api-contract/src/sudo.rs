@@ -10,7 +10,7 @@
 //! so the same approval UI (TUI/WebUI/REST) renders sudo decisions, but are kept
 //! independent of the broker crate so the API contract has no broker dependency.
 //!
-//! Endpoints (per `specs/Public/Sandboxing/Sudo-Broker.md` "REST integration"):
+//! Endpoints (per `specs/Sandboxing/Sudo-Broker.md` "REST integration"):
 //!
 //! - `GET  /api/v1/sessions/{id}/sudo-approvals` → [`SudoApprovalListResponse`]
 //! - `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision`

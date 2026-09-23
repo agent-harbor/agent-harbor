@@ -28,7 +28,7 @@ const createItem = (
   }> = {},
 ): SpecSuggestionItem => ({
   spec: {
-    path: overrides.path ?? 'specs/Public/example.md',
+    path: overrides.path ?? 'specs/example.md',
     title: overrides.title ?? 'Example Spec',
     score: overrides.score ?? 0.5,
     snippet: 'This is a snippet from the spec...',
@@ -117,10 +117,10 @@ export const Searching: Story = {
 export const AllAboveThreshold: Story = {
   args: createProps({
     items: [
-      createItem({ path: 'specs/Public/Auth-Flow.md', title: 'Auth Flow', score: 0.85 }),
-      createItem({ path: 'specs/Public/User-Model.md', title: 'User Model', score: 0.62 }),
+      createItem({ path: 'specs/Auth-Flow.md', title: 'Auth Flow', score: 0.85 }),
+      createItem({ path: 'specs/User-Model.md', title: 'User Model', score: 0.62 }),
       createItem({
-        path: 'specs/Public/Session-Management.md',
+        path: 'specs/Session-Management.md',
         title: 'Session Management',
         score: 0.45,
       }),
@@ -134,24 +134,24 @@ export const AllAboveThreshold: Story = {
 export const MixedResults: Story = {
   args: createProps({
     items: [
-      createItem({ path: 'specs/Public/Auth-Flow.md', title: 'Auth Flow', score: 0.85 }),
-      createItem({ path: 'specs/Public/User-Model.md', title: 'User Model', score: 0.52 }),
+      createItem({ path: 'specs/Auth-Flow.md', title: 'Auth Flow', score: 0.85 }),
+      createItem({ path: 'specs/User-Model.md', title: 'User Model', score: 0.52 }),
       createItem({
-        path: 'specs/Public/Database-Schema.md',
+        path: 'specs/Database-Schema.md',
         title: 'Database Schema',
         score: 0.28,
         isAboveThreshold: false,
         isSelected: false,
       }),
       createItem({
-        path: 'specs/Public/Logging.md',
+        path: 'specs/Logging.md',
         title: 'Logging Standards',
         score: 0.18,
         isAboveThreshold: false,
         isSelected: false,
       }),
       createItem({
-        path: 'specs/Public/Error-Handling.md',
+        path: 'specs/Error-Handling.md',
         title: 'Error Handling',
         score: 0.12,
         isAboveThreshold: false,
@@ -168,28 +168,28 @@ export const AllBelowThreshold: Story = {
   args: createProps({
     items: [
       createItem({
-        path: 'specs/Public/Config.md',
+        path: 'specs/Config.md',
         title: 'Configuration Guide',
         score: 0.25,
         isAboveThreshold: false,
         isSelected: false,
       }),
       createItem({
-        path: 'specs/Public/Deploy.md',
+        path: 'specs/Deploy.md',
         title: 'Deployment Guide',
         score: 0.2,
         isAboveThreshold: false,
         isSelected: false,
       }),
       createItem({
-        path: 'specs/Public/Monitoring.md',
+        path: 'specs/Monitoring.md',
         title: 'Monitoring Setup',
         score: 0.15,
         isAboveThreshold: false,
         isSelected: false,
       }),
       createItem({
-        path: 'specs/Public/Backup.md',
+        path: 'specs/Backup.md',
         title: 'Backup Strategy',
         score: 0.08,
         isAboveThreshold: false,
@@ -205,9 +205,9 @@ export const AllBelowThreshold: Story = {
 export const WithManualOverrides: Story = {
   args: createProps({
     items: [
-      createItem({ path: 'specs/Public/Auth-Flow.md', title: 'Auth Flow', score: 0.85 }),
+      createItem({ path: 'specs/Auth-Flow.md', title: 'Auth Flow', score: 0.85 }),
       createItem({
-        path: 'specs/Public/User-Model.md',
+        path: 'specs/User-Model.md',
         title: 'User Model',
         score: 0.62,
         selectionState: 'force-excluded',
@@ -215,7 +215,7 @@ export const WithManualOverrides: Story = {
         isManualOverride: true,
       }),
       createItem({
-        path: 'specs/Public/Database-Schema.md',
+        path: 'specs/Database-Schema.md',
         title: 'Database Schema',
         score: 0.28,
         selectionState: 'force-selected',
@@ -224,7 +224,7 @@ export const WithManualOverrides: Story = {
         isManualOverride: true,
       }),
       createItem({
-        path: 'specs/Public/Logging.md',
+        path: 'specs/Logging.md',
         title: 'Logging Standards',
         score: 0.18,
         isAboveThreshold: false,
@@ -241,10 +241,10 @@ export const WithManualOverrides: Story = {
 export const Collapsed: Story = {
   args: createProps({
     items: [
-      createItem({ path: 'specs/Public/Auth-Flow.md', title: 'Auth Flow', score: 0.85 }),
-      createItem({ path: 'specs/Public/User-Model.md', title: 'User Model', score: 0.62 }),
+      createItem({ path: 'specs/Auth-Flow.md', title: 'Auth Flow', score: 0.85 }),
+      createItem({ path: 'specs/User-Model.md', title: 'User Model', score: 0.62 }),
       createItem({
-        path: 'specs/Public/Logging.md',
+        path: 'specs/Logging.md',
         title: 'Logging Standards',
         score: 0.18,
         isAboveThreshold: false,
@@ -279,7 +279,7 @@ export const SingleResult: Story = {
   args: createProps({
     items: [
       createItem({
-        path: 'specs/Public/WebUI-PRD.md',
+        path: 'specs/WebUI-PRD.md',
         title: 'WebUI Product Requirements',
         score: 0.92,
       }),

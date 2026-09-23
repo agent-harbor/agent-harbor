@@ -27,13 +27,13 @@ Example invocations:
 
 ```sh
 # Recommended: agentic loop (the default)
-ah plan refine --output specs/Public/my.milestones.org
+ah plan refine --output specs/my.milestones.org
 
 # Deterministic single mechanical round
-ah plan refine --output specs/Public/my.milestones.org --loop rigid --rounds 1
+ah plan refine --output specs/my.milestones.org --loop rigid --rounds 1
 
 # Dry-run to see the rendered driver prompt without launching the supervisor
-ah plan refine --output specs/Public/my.milestones.org --loop agentic --dry-run
+ah plan refine --output specs/my.milestones.org --loop agentic --dry-run
 ```
 
 ## The "Use `ah` as a User" Rule

@@ -48,7 +48,7 @@ these surfaces while the inner task agent drives the issue-fixing work:
 - WebUI visibility: the Task Details page shows the expected session graph,
   live agents, activity timeline, header health chips, files/diff panel,
   feedback surfaces, and live SSE updates described in
-  `specs/Public/WebUI-PRD.md`.
+  `specs/WebUI-PRD.md`.
 - Browser automation: `ah browser` can inspect and capture the WebUI so the
   monitoring validation is automated, not visual hand-waving.
 
@@ -75,9 +75,9 @@ target/debug/ah browser --help
 The outer supervising agent must also read the relevant orchestration and UI
 specs before launch:
 
-- `specs/Public/Long-Horizon-Task-Execution.md`
-- `specs/Public/WebUI-PRD.md`
-- `specs/Public/Browser-Automation/Browser-Command.md`
+- `specs/Long-Horizon-Task-Execution.md`
+- `specs/WebUI-PRD.md`
+- `specs/Browser-Automation/Browser-Command.md`
 
 Capture the current failure baseline. Start with one Rust workspace run so the
 failed-results listing is fresh:
@@ -559,7 +559,7 @@ target/debug/ah browser eval \
   })'
 ```
 
-The WebUI must show the content required by `specs/Public/WebUI-PRD.md`:
+The WebUI must show the content required by `specs/WebUI-PRD.md`:
 
 - route-linked Task Details page
 - header with task status, session count, elapsed time, pending feedback

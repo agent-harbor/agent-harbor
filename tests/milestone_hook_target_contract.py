@@ -24,7 +24,7 @@ TARGET_EXPRESSION = "${CARGO_TARGET_DIR:-target}/debug/ah"
 BUILD_COMMAND = "cargo build --locked -p ah-cli --bin ah >/dev/null"
 UNLOCKED_BUILD_COMMAND = "cargo build -p ah-cli --bin ah >/dev/null"
 LINT_EXEC = 'exec "$AH_BIN" lint "$@"'
-STATUS_PATH = "specs/Public/Durable-Execution-State-and-HA.milestones.org"
+STATUS_PATH = "milestones/Durable-Execution-State-and-HA.milestones.org"
 STATUS_EXEC = f'exec "$AH_BIN" lint --status-gate {STATUS_PATH}'
 
 

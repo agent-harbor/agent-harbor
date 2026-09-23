@@ -3,7 +3,7 @@
 
 //! M15 integration test for the branch file read/write executor-routing
 //! path. Covers the entry from
-//! `specs/Public/Executor-Enrollment.plan.org §M15.Verification`:
+//! `milestones/Executor-Enrollment.plan.org §M15.Verification`:
 //!
 //! `branch_file_read_write_routes_to_executor`
 //!

@@ -6,13 +6,13 @@
 //! Aggregates per-session token-rate samples + activity timestamps and
 //! exposes a [`TrayActivity`] snapshot driving the SSE stream at
 //! `GET /api/v1/metrics/tokens`. The shape mirrors the GUI contract in
-//! `specs/Public/Agent-Harbor-GUI.md` §_Data source_ exactly: camelCase
+//! `specs/Agent-Harbor-GUI.md` §_Data source_ exactly: camelCase
 //! field names, `idleSinceMs` is `null` while sessions are active, and
 //! `rateHistory` carries up to 16 per-2-second buckets of recent
 //! tokens/sec.
 
 use ah_rest_api_contract::SessionEvent;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,7 +33,11 @@ pub const RATE_HISTORY_LEN: usize = 16;
 
 /// Tray activity snapshot — exact JSON shape consumed by the Electron
 /// tray UI per `Agent-Harbor-GUI.md` §_Data source_.
-#[derive(Clone, Debug, Serialize)]
+///
+/// `Deserialize` as well as `Serialize` because Fleet-Connect M7 has the daemon
+/// SUBSCRIBE to these frames upstream and re-publish them locally: it has to
+/// read the shape it also writes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrayActivity {
     pub active_agents: u32,
@@ -43,6 +47,48 @@ pub struct TrayActivity {
     pub idle_since_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_history: Option<Vec<f64>>,
+
+    // Fleet-Connect M7. Additive by construction: `scope` defaults to `local`
+    // on the way in, and the two optional fields are omitted when absent, so a
+    // consumer reading only the original five fields parses a fleet frame
+    // unchanged.
+    /// Whether these numbers describe this machine or the whole fleet.
+    #[serde(default)]
+    pub scope: TrayScope,
+    /// Set when a fleet frame is being served from local data because the
+    /// upstream subscription is unavailable. Absent means "not degraded",
+    /// which is why it is an `Option<bool>` rather than a plain `bool`: a
+    /// local frame has nothing to say about degradation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
+    /// Per-executor breakdown, present only on a fleet frame that has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executors: Option<Vec<ExecutorActivity>>,
+}
+
+/// Whose activity a frame describes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayScope {
+    /// This machine only. The default, and what an absent `scope` means.
+    #[default]
+    Local,
+    /// Every executor the authenticated principal runs sessions on.
+    Fleet,
+}
+
+/// One executor's contribution to a fleet frame.
+///
+/// Carries the human-facing device name rather than an executor id: the tray
+/// shows this to a person, and M6's anti-requirement about not surfacing
+/// enrollment internals does not stop at the wizard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutorActivity {
+    pub device_name: String,
+    pub active_agents: u32,
+    pub tokens_per_sec: f64,
+    pub online: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +105,13 @@ struct SessionTokenState {
     last_activity_ms: u64,
     /// Cached active flag refreshed by [`TokenRateAggregator::snapshot`].
     is_active: bool,
+    /// Which machine is running this session (Fleet-Connect M7).
+    ///
+    /// Recorded here rather than in a separate index so the fleet breakdown
+    /// de-duplicates for free: the session key IS the identity, so a session
+    /// reported by two routes updates one entry instead of becoming two.
+    /// `None` means this server's own host.
+    device_name: Option<String>,
 }
 
 type SessionMetricKey = (Option<String>, String);
@@ -114,6 +167,101 @@ impl TokenRateAggregator {
     /// Feed a tenant-scoped `SessionEvent` into the aggregator. Multi-tenant
     /// REST surfaces must use tenant snapshots so one tenant cannot observe
     /// another tenant's token activity.
+    /// Note which machine a session runs on (Fleet-Connect M7).
+    ///
+    /// Separate from recording an event because the mapping arrives from the
+    /// enrollment side rather than from the session's own event stream, and
+    /// because a session that has produced no tokens yet is still a session
+    /// the fleet breakdown should list.
+    pub fn attribute_session(&self, org_id: Option<&str>, session_id: &str, device_name: &str) {
+        let mut guard = self.inner.per_session.lock().expect("per_session mutex");
+        let key = (org_id.map(str::to_owned), session_id.to_string());
+        let state = guard.entry(key).or_insert_with(|| SessionTokenState {
+            samples: VecDeque::new(),
+            last_activity_ms: current_unix_ms(),
+            is_active: false,
+            device_name: None,
+        });
+        state.device_name = Some(device_name.to_owned());
+    }
+
+    /// A fleet frame: this tenant's sessions grouped by the machine running
+    /// them (Fleet-Connect M7).
+    ///
+    /// Returns `None` when no session has been attributed to a machine — a
+    /// server with no fleet answers `local` rather than an empty fleet frame,
+    /// which would read as "your fleet is idle" when the truth is "you have
+    /// no fleet".
+    pub fn fleet_snapshot(&self, org_id: Option<&str>) -> Option<TrayActivity> {
+        let now_ms = current_unix_ms();
+        let mut guard = self.inner.per_session.lock().expect("per_session mutex");
+        let active_threshold_ms = self.inner.active_threshold.as_millis() as u64;
+        let window_start_ms = now_ms.saturating_sub(TOKEN_RATE_WINDOW.as_millis() as u64);
+
+        let mut per_device: std::collections::BTreeMap<String, (u32, f64)> =
+            std::collections::BTreeMap::new();
+        let mut any_attributed = false;
+        let mut total_agents = 0u32;
+        let mut total_tokens = 0u64;
+
+        for ((session_org, _session_id), state) in guard.iter_mut() {
+            if session_org.as_deref() != org_id {
+                continue;
+            }
+            prune(state, now_ms);
+            let active = now_ms.saturating_sub(state.last_activity_ms) <= active_threshold_ms;
+            state.is_active = active;
+            if !active {
+                continue;
+            }
+            let tokens: u64 = state
+                .samples
+                .iter()
+                .filter(|sample| sample.ts_ms >= window_start_ms)
+                .map(|sample| sample.delta_tokens)
+                .sum();
+
+            total_agents += 1;
+            total_tokens += tokens;
+
+            if let Some(device) = &state.device_name {
+                any_attributed = true;
+                let entry = per_device.entry(device.clone()).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += tokens as f64 / TOKEN_RATE_WINDOW.as_secs_f64();
+            }
+        }
+
+        if !any_attributed {
+            return None;
+        }
+
+        let executors = per_device
+            .into_iter()
+            .map(
+                |(device_name, (active_agents, tokens_per_sec))| ExecutorActivity {
+                    device_name,
+                    active_agents,
+                    tokens_per_sec,
+                    // Attribution only survives while the machine reports; a
+                    // session still counted here is on a machine still talking.
+                    online: true,
+                },
+            )
+            .collect();
+
+        Some(TrayActivity {
+            active_agents: total_agents,
+            tokens_per_sec: total_tokens as f64 / TOKEN_RATE_WINDOW.as_secs_f64(),
+            target_tokens_per_sec: self.inner.target_tokens_per_sec,
+            idle_since_ms: None,
+            rate_history: None,
+            scope: TrayScope::Fleet,
+            degraded: None,
+            executors: Some(executors),
+        })
+    }
+
     pub fn record_event_for_tenant(
         &self,
         org_id: impl AsRef<str>,
@@ -135,6 +283,7 @@ impl TokenRateAggregator {
             samples: VecDeque::new(),
             last_activity_ms: 0,
             is_active: false,
+            device_name: None,
         });
         if delta > 0 {
             state.samples.push_back(TokenSample {
@@ -228,6 +377,11 @@ impl TokenRateAggregator {
             bucket_totals.into_iter().map(|t| t as f64 / secs_per_bucket).collect();
 
         TrayActivity {
+            // A snapshot from this machine's own aggregator is, by
+            // definition, local: the fleet roll-up is assembled above it.
+            scope: TrayScope::Local,
+            degraded: None,
+            executors: None,
             active_agents,
             tokens_per_sec,
             target_tokens_per_sec: self.inner.target_tokens_per_sec,
@@ -503,5 +657,120 @@ mod tests {
         let snap = agg.snapshot();
         assert_eq!(snap.active_agents, 0);
         assert!(snap.idle_since_ms.is_some());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fleet-Connect M7: rolling every executor's activity into one frame
+// ---------------------------------------------------------------------------
+
+/// One executor's report, as the fleet roll-up consumes it.
+///
+/// `sessions` are session ids rather than counts, and that is the whole point:
+/// a session reachable by more than one route — the local daemon and the
+/// executor it also enrolled through — is reported by both, and counting
+/// reports instead of sessions would show one agent as two.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecutorReport {
+    pub device_name: String,
+    pub online: bool,
+    /// Ids of the sessions this executor sees for the principal.
+    pub sessions: Vec<String>,
+    pub tokens_per_sec: f64,
+    /// The principal these sessions belong to. Reports for anyone else are
+    /// dropped by the roll-up rather than trusted to have been filtered.
+    pub principal: String,
+}
+
+/// Roll every executor's report into one fleet frame for `principal`.
+///
+/// Two rules, both load-bearing and both tested:
+///
+/// 1. **Each session counts once.** Sessions are de-duplicated by id across
+///    executors, so a session visible through two routes contributes one agent
+///    and one set of token deltas.
+/// 2. **Only this principal's work.** Reports naming a different principal are
+///    dropped here rather than assumed to have been filtered upstream. A tray
+///    that showed a colleague's agents would be a data leak, not a display bug.
+///
+/// Aggregation happens HERE, on the server, and never in a client: two clients
+/// summing the same executors would each have to solve the de-duplication
+/// above, and they would not agree.
+pub fn roll_up_fleet(
+    principal: &str,
+    reports: &[ExecutorReport],
+    target_tokens_per_sec: f64,
+) -> TrayActivity {
+    use std::collections::HashSet;
+
+    let mine: Vec<&ExecutorReport> =
+        reports.iter().filter(|report| report.principal == principal).collect();
+
+    let mut counted: HashSet<&str> = HashSet::new();
+    let mut executors = Vec::with_capacity(mine.len());
+    let mut tokens_per_sec = 0.0;
+
+    for report in &mine {
+        // Per-executor `activeAgents` counts only the sessions this executor
+        // contributes that nothing before it already claimed, so the breakdown
+        // sums to the total rather than over-counting a shared session.
+        let mut new_here = 0u32;
+        for session in &report.sessions {
+            if counted.insert(session.as_str()) {
+                new_here += 1;
+            }
+        }
+        // An offline executor's rate is not counted: it is reporting what it
+        // last saw, not what is happening now.
+        if report.online {
+            tokens_per_sec += report.tokens_per_sec;
+        }
+        executors.push(ExecutorActivity {
+            device_name: report.device_name.clone(),
+            active_agents: new_here,
+            tokens_per_sec: if report.online {
+                report.tokens_per_sec
+            } else {
+                0.0
+            },
+            online: report.online,
+        });
+    }
+
+    TrayActivity {
+        active_agents: counted.len() as u32,
+        tokens_per_sec,
+        target_tokens_per_sec,
+        idle_since_ms: None,
+        rate_history: None,
+        scope: TrayScope::Fleet,
+        degraded: None,
+        executors: Some(executors),
+    }
+}
+
+/// Answer a `scope=fleet` request on a server that has no fleet.
+///
+/// Truthfully local rather than an error: a machine with no enrolled executors
+/// is a supported configuration, and the tray asking about a fleet it turns out
+/// not to have is not a fault. The frame says `scope: "local"` so the caller
+/// renders what it actually got instead of believing it asked and received.
+pub fn fleetless_frame(local: TrayActivity) -> TrayActivity {
+    TrayActivity {
+        scope: TrayScope::Local,
+        ..local
+    }
+}
+
+/// Serve a fleet frame from local data because upstream is unreachable.
+///
+/// The local SSE stream is never dropped for this: a tray that went blank
+/// whenever the platform hiccuped would be worse than one showing fewer
+/// agents, so the frame degrades and says so.
+pub fn degraded_to_local(local: TrayActivity) -> TrayActivity {
+    TrayActivity {
+        scope: TrayScope::Local,
+        degraded: Some(true),
+        ..local
     }
 }

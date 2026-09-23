@@ -10,7 +10,7 @@
 //! prompt without first proving which window received it risks typing into
 //! whatever the operator happened to have focused.
 //!
-//! The shared concerns, specified once in `specs/Public/Antigravity-Launcher.md`
+//! The shared concerns, specified once in `specs/Antigravity-Launcher.md`
 //! and binding both launchers, are:
 //!
 //! 1. **Branch-exec composition** — the launcher runs *inside* the branch

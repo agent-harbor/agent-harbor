@@ -6,7 +6,7 @@
 //! `ah lint` — Unified linting for AH-specific file formats.
 //!
 //! The milestone-file linter runs in-process here. It validates milestone
-//! files according to the specification in `specs/Public/Milestones-Files.md`
+//! files according to the specification in `specs/Milestones-Files.md`
 //! (also applied to legacy `.status.org` and `.plan.org` files). It checks:
 //!
 //! - Property syntax (must use :PROPERTIES: blocks, not #+PROPERTY:)
@@ -99,7 +99,7 @@ pub async fn run(args: &LintArgs, repo_root: &Path) -> anyhow::Result<()> {
     }
 
     // Test-existence and path checking are both opt-in, per
-    // `specs/Public/Milestones-Files.md` §"Test Name Validation" /
+    // `specs/Milestones-Files.md` §"Test Name Validation" /
     // §"Path Validation": plain `ah lint` (what the pre-commit hook runs)
     // validates structure and vocabulary only. `check_paths` used to be
     // hard-wired to `false`, which made `check_file_paths` unreachable from
@@ -250,6 +250,61 @@ pub fn plain_lint_errors(path: &Path) -> anyhow::Result<Vec<String>> {
             None => error.message,
         })
         .collect())
+}
+
+/// Every dangling Key Source Files citation in one milestone file, as error
+/// messages. An empty vector means every cited path exists.
+///
+/// This is `ah lint --check-paths`'s findings *and nothing else*: the
+/// structural rules are deliberately excluded so a gate on dangling citations
+/// cannot be reddened by unrelated structural debt, and — the direction that
+/// actually bites — cannot be quietly greened by a caller filtering message
+/// text. Conflating the modes is the mistake
+/// `crates/ah-cli/tests/milestone_lint_exclude_list.rs` documents at length for
+/// `--check-tests`; the same applies here.
+///
+/// Exposed so the repository can audit its own milestone files in-process,
+/// without a built `ah` binary; see
+/// `crates/ah-cli/tests/milestone_key_source_paths.rs`.
+pub fn key_source_path_errors(path: &Path) -> anyhow::Result<Vec<String>> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))?;
+    let status_file = StatusFile::parse(&content, path)?;
+
+    Ok(rules::key_source_paths_only(&status_file, path)
+        .errors
+        .into_iter()
+        .map(|error| match error.line {
+            Some(line) => format!("line {}: {}", line, error.message),
+            None => error.message,
+        })
+        .collect())
+}
+
+/// Every Key Source Files path cited by one milestone file, in document order.
+///
+/// The companion to [`key_source_path_errors`]: a gate that only ever asserts
+/// "no errors" passes just as happily when nothing was parsed at all, which is
+/// exactly how a broken extractor hides. Callers use this to assert the audit
+/// actually read the entries it claims to have checked.
+pub fn key_source_paths(path: &Path) -> anyhow::Result<Vec<String>> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))?;
+    let status_file = StatusFile::parse(&content, path)?;
+
+    let mut paths = Vec::new();
+    let Some(milestones) = status_file
+        .find_section("Milestones")
+        .or_else(|| status_file.find_section("Milestone Content"))
+    else {
+        return Ok(paths);
+    };
+    for milestone in &milestones.subsections {
+        for section in milestone.subsections.iter().filter(|s| s.title == "Key Source Files") {
+            paths.extend(section.file_paths.iter().map(|entry| entry.path.clone()));
+        }
+    }
+    Ok(paths)
 }
 
 /// Print lint results for a file.

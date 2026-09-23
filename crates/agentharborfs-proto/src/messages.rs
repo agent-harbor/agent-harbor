@@ -222,7 +222,7 @@ pub enum Request {
     /// Wire format: `(Vec<u8> version, FsRequest)`.  The daemon's
     /// interpose loop dispatches the inner verb against its `FsCore`
     /// and replies with [`Response::Fs`].  See
-    /// `specs/Public/SSH-Remote-Sessions.md` §4.4 / §5.
+    /// `specs/SSH-Remote-Sessions.md` §4.4 / §5.
     ///
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable across already-deployed daemons + shims.
@@ -509,7 +509,7 @@ pub struct BranchCreateRequest {
     /// its CWD at the original host path.  `None` preserves the legacy
     /// "workspace at branch root" behavior (used by non-Windows hosts
     /// and by tests that don't go through the sandbox).  See
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
+    /// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
     pub workspace_prefix: Option<Vec<u8>>,
     /// Optional per-branch path-policy payload, JSON-encoded.  When
     /// present, this is `serde_json::to_vec(&agentharborfs_core::PathPolicyConfig)`
@@ -719,7 +719,7 @@ pub struct FdOpenWindowsResponse {
     /// to the daemon's `HandleId` (the same id the daemon's
     /// `Request::DirRead` consumes) when the open is for a directory;
     /// set to `0` for regular-file opens.  See M3.7 in
-    /// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
+    /// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
     pub fd_id: u64,
 }
 
@@ -2872,7 +2872,7 @@ impl Response {
     /// Build a Windows-specific FdOpen response for a directory open,
     /// carrying both the duplicated NTFS HANDLE and the daemon-side
     /// directory-stream HandleId.  See M3.7 of
-    /// `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org`:
+    /// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`:
     /// the shim threads `fd_id` into its HANDLE map so subsequent
     /// `NtQueryDirectoryFile` calls on the HANDLE can route through
     /// `Request::DirRead { handle: fd_id }` (which applies the daemon's

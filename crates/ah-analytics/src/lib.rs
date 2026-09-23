@@ -4,8 +4,8 @@
 //! Session-analytics foundation (Session-Analytics **M0**).
 //!
 //! This crate is the greenfield analytics substrate specified by
-//! `specs/Public/Session-Analytics.md` and the M0 section of
-//! `specs/Public/Session-Analytics.milestones.org`. It provides:
+//! `specs/Session-Analytics.md` and the M0 section of
+//! `milestones/Session-Analytics.milestones.org`. It provides:
 //!
 //! - [`store`] — a typed sample/counter store mirroring the
 //!   `delegated_agent_outbound_counters` precedent, with session/project/global

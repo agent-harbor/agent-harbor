@@ -16,7 +16,7 @@
  * not visual presentation values (colors, CSS classes). The View layer maps
  * these to visual properties.
  *
- * **Spec Reference**: specs/Public/Agent-Time-Travel.md
+ * **Spec Reference**: specs/Agent-Time-Travel.md
  *
  * **Usage**:
  * ```typescript

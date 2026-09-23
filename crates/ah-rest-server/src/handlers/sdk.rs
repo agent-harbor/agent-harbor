@@ -677,8 +677,40 @@ pub(crate) async fn create_sub_session(
         &state.placements.task_requires(&task_id),
         &request.requires,
     );
-    let executor_id =
-        crate::placement::choose_executor(state.db.pool(), &required_features).await?;
+    // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
+    // owner-scoped — "placement only considers it for sessions whose requesting
+    // principal is its enrolling user" — so placement has to be told the
+    // principal, and this route is the one place that knows it.
+    //
+    // The principal is the TASK's owner, not the caller's credential. This
+    // route is reached with a task-scoped SDK token (`spawnSession`) and by the
+    // task-graph scheduler (which has no request at all), neither of which
+    // carries a user: a Manager spawning a sub-session is acting for the person
+    // whose task it is, and that is exactly what `tasks.created_by_user_id`
+    // records. A task with no attribution resolves through the same
+    // `owner_principal` rule the self-enroll mint binds owners with, so the two
+    // sides cannot disagree about who the single user of a single-user
+    // deployment is.
+    let requesting_user = crate::handlers::executor_enrollment::owner_principal(
+        state.config.deployment_mode,
+        task.created_by_user_id.as_deref(),
+    );
+    let mut scope =
+        ah_local_db::placement::PlacementScope::org(tenant_ctx.org_id().as_ref().to_string());
+    if let Some(user_id) = requesting_user {
+        scope = scope.for_user(user_id);
+    }
+    // Fleet Connect M3: the capability match decides WHICH executors could do
+    // the work; the presence registry decides which of those may be given new
+    // work at all. §6.7.1 stops placement at `Degraded`, regardless of how the
+    // executor was enrolled.
+    let executor_id = crate::placement::choose_executor(
+        state.db.pool(),
+        &required_features,
+        Some(state.executor_presence.as_ref()),
+        &scope,
+    )
+    .await?;
 
     let session = Session {
         id: session_id.clone(),
@@ -2371,9 +2403,9 @@ fn default_agent() -> AgentChoice {
 /// The agent a session falls back to, as the DEPLOYMENT configured it.
 ///
 /// `execution.default-agent` / `execution.default-model` are documented in
-/// `specs/Public/Configuration.md` as "the default agent to use when not
+/// `specs/Configuration.md` as "the default agent to use when not
 /// specified in [the] task creation request", and a sub-session is exactly
-/// that case: `specs/Public/Task-Orchestration-SDK.md` §`spawnSession` says
+/// that case: `specs/Task-Orchestration-SDK.md` §`spawnSession` says
 /// the server fills the rest of the request in "from the parent task's
 /// `agents`" — and an `ah exec` workflow task deliberately carries NONE
 /// (`ah-cli/src/exec_cmd.rs`: a workflow run must not launch an agent
@@ -2679,7 +2711,7 @@ pub(crate) fn resolve_envelope_agent(
             //
             // The DEPLOYMENT's default is still honoured, because it is not a
             // silent one: `execution.default-agent` is a name an operator wrote
-            // down, documented in `specs/Public/Configuration.md` as "the
+            // down, documented in `specs/Configuration.md` as "the
             // default agent to use when not specified in the task creation
             // request". What is removed is the invented fallback beneath it —
             // the hardcoded Claude of [`default_agent`], which no operator ever

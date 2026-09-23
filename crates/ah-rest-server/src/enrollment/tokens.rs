@@ -3,8 +3,8 @@
 
 //! Bootstrap-token JWT minting + validation (M13).
 //!
-//! See `specs/Public/Cloud-VM-Bootstrap-Wire.md §2` for the on-the-wire
-//! shape and `specs/Public/Executor-Enrollment.md §3.7` for the
+//! See `specs/Cloud-VM-Bootstrap-Wire.md §2` for the on-the-wire
+//! shape and `specs/Executor-Enrollment.md §3.7` for the
 //! enrollment semantics.
 //!
 //! Bootstrap tokens are signed with HS256 against a service secret (same

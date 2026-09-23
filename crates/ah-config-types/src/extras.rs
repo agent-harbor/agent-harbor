@@ -4,10 +4,10 @@
 //! Configuration types for the `[extras]` section.
 //!
 //! An Extra bundles skill files, MCP servers, plugins, and the credentials
-//! those pieces require (see `crates/ah-extras` and `specs/Public/Extras.md`).
+//! those pieces require (see `crates/ah-extras` and `specs/Extras.md`).
 //! The `[extras] default` key declares the default Extra set for a scope, as a
 //! list of `name[@version]` references — mirroring `[bundles.<name>]` and
-//! resolved like `manager.auto-answer` (`specs/Public/Configuration.md`).
+//! resolved like `manager.auto-answer` (`specs/Configuration.md`).
 //!
 //! ```toml
 //! # .agents/config.toml (repo scope) — applies to every workspace including
@@ -18,7 +18,7 @@
 //!
 //! Extra grants are **security-critical**: because Extras carry code execution,
 //! network egress, and secret access, `extras.default` participates in the
-//! **monotonic policy floor** (`specs/Public/Configuration.md`
+//! **monotonic policy floor** (`specs/Configuration.md`
 //! §"Security-critical keys and the monotonic policy floor"). This crate only
 //! carries the raw declaration; the privilege classification and floor clamp run
 //! at resolution time in `ah-cli` (which depends on `ah-extras`), because
@@ -77,7 +77,7 @@ impl ExtrasConfig {
 /// Because third-party Extras run code, request credentials, and reach the
 /// network, installing an unsigned/untrusted one is a security decision. This
 /// section declares how the installer treats such a source
-/// (`specs/Public/Extras.md` §"Extras Marketplace").
+/// (`specs/Extras.md` §"Extras Marketplace").
 ///
 /// ```toml
 /// [extras.trust]

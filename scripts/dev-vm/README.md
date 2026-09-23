@@ -233,7 +233,7 @@ sudo scripts/dev-vm/build-tart-image.sh
 
 The result is a Tart image named `ah-test-runner-macos-v2`. The LR4
 end-to-end verification (`live_e2e_session_runs_in_new_vm`) consumes
-this image; see `specs/Public/Legacy-Retirement-Integration.plan.org`
+this image; see `milestones/Legacy-Retirement-Integration.plan.org`
 §LR4.
 
 ### Re-provisioning after destroying
@@ -254,6 +254,6 @@ state never accumulates across builds.
 ## See also
 
 - [`ah-lib/skills/Onboard-Project-VM.md`](../../ah-lib/skills/Onboard-Project-VM.md) — the project-agnostic pattern this script implements
-- [`specs/Public/Session-Starting-Points.md`](../../specs/Public/Session-Starting-Points.md) — runtime starting-point model
-- [`specs/Public/VM-Recipes-for-Multi-OS-Testing.md`](../../specs/Public/VM-Recipes-for-Multi-OS-Testing.md) — base-image build pipelines
+- [`specs/Session-Starting-Points.md`](../../specs/Session-Starting-Points.md) — runtime starting-point model
+- [`specs/VM-Recipes-for-Multi-OS-Testing.md`](../../specs/VM-Recipes-for-Multi-OS-Testing.md) — base-image build pipelines
 - [`docs/contributors/how-to-set-up-code-signing-for-fskit-development.md`](../../docs/contributors/how-to-set-up-code-signing-for-fskit-development.md) — host-side codesign setup

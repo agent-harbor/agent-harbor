@@ -3,7 +3,7 @@
 
 //! Extras management REST endpoints (`/api/v1/extras`) — the list/info/add/
 //! remove/install/publish surface used by the CLI, GUI, and (later) the
-//! Marketplace. See `specs/Public/Extras.md` §"REST surface".
+//! Marketplace. See `specs/Extras.md` §"REST surface".
 //!
 //! The handlers delegate to the SHARED service ([`ah_extras::manage`]) that the
 //! `ah extras` CLI uses, so the REST surface and the CLI never diverge:
@@ -97,6 +97,9 @@ fn to_contract_info(info: manage::ExtraInfoData) -> ExtraInfo {
             })
             .collect(),
         plugins: info.plugins,
+        ui_plugins: info.ui_plugins,
+        active_proxy_plugins: info.active_proxy_plugins,
+        affects_sessions: info.affects_sessions,
     }
 }
 
@@ -141,6 +144,9 @@ fn to_marketplace_summary(published: PublishedExtra) -> MarketplaceExtraSummary 
             })
             .collect(),
         plugins: info.plugins,
+        ui_plugins: info.ui_plugins,
+        active_proxy_plugins: info.active_proxy_plugins,
+        affects_sessions: info.affects_sessions,
     }
 }
 

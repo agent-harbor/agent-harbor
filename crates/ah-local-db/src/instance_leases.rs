@@ -9,7 +9,7 @@
 //! It is the single source of truth for cleanup and the join key for the
 //! reconciler/reaper. The schema is migrated by
 //! `20260618000002_add_instance_leases.up.sql`; see that file and
-//! `specs/Public/Durable-Execution-State-and-HA.md` §1/§2/§4 for the design.
+//! `specs/Durable-Execution-State-and-HA.md` §1/§2/§4 for the design.
 //!
 //! The [`LeaseStore`] enforces the three crash-safe write-ahead invariants:
 //!

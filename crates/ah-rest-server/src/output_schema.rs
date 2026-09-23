@@ -7,7 +7,7 @@
 //! validate one: `submitResult` (a session says what it produced) and `ask`
 //! with a `schema` (a provider is asked for a shape). They are deliberately the
 //! same mechanism seen from opposite ends — see
-//! `specs/Public/Task-Orchestration-SDK.md` §"Structured results" — so they
+//! `specs/Task-Orchestration-SDK.md` §"Structured results" — so they
 //! share this module rather than each carrying a validator.
 //!
 //! That sharing is the point, not an economy. Two validators pinned to

@@ -178,7 +178,7 @@ async fn list_tasks_is_tenant_scoped_and_reports_unpaginated_total() {
 ///
 /// @tag rest
 /// @tag task-lifecycle
-/// @spec specs/Public/REST-Service/API.md#list-tasks
+/// @spec specs/REST-Service/API.md#list-tasks
 #[tokio::test]
 async fn list_and_detail_reconcile_stale_running_tasks_from_terminal_session_history() {
     let mut log = TestLog::new("event-authoritative-lifecycle-projection");
@@ -511,7 +511,7 @@ async fn list_and_detail_reconcile_stale_running_tasks_from_terminal_session_his
 /// @tag rest
 /// @tag task-lifecycle
 /// @tag recording
-/// @spec specs/Public/REST-Service/API.md#list-tasks
+/// @spec specs/REST-Service/API.md#list-tasks
 #[tokio::test]
 async fn list_and_detail_reconcile_lifecycle_from_ahr_only_history() {
     let mut log = TestLog::new("ahr-only-lifecycle-projection");
@@ -621,7 +621,7 @@ async fn list_and_detail_reconcile_lifecycle_from_ahr_only_history() {
 /// @tag task-lifecycle
 /// @tag recording
 /// @tag tenant-isolation
-/// @spec specs/Public/REST-Service/API.md#list-tasks
+/// @spec specs/REST-Service/API.md#list-tasks
 #[tokio::test]
 async fn task_list_isolates_corrupt_ahr_recordings_per_session() {
     let mut log = TestLog::new("corrupt-ahr-recording-isolation");
@@ -804,7 +804,7 @@ async fn task_list_isolates_corrupt_ahr_recordings_per_session() {
 /// @tag rest
 /// @tag task-lifecycle
 /// @tag tenant-isolation
-/// @spec specs/Public/REST-Service/API.md#list-tasks
+/// @spec specs/REST-Service/API.md#list-tasks
 #[tokio::test]
 async fn task_projection_rejects_forged_loop_state_session_references() {
     let mut log = TestLog::new("loop-state-session-authorization");
@@ -969,7 +969,7 @@ async fn task_projection_rejects_forged_loop_state_session_references() {
 ///
 /// @tag rest
 /// @tag task-lifecycle
-/// @spec specs/Public/REST-Service/API.md#list-tasks
+/// @spec specs/REST-Service/API.md#list-tasks
 #[tokio::test]
 async fn task_projection_reports_malformed_durable_session_history() {
     let mut log = TestLog::new("malformed-durable-session-history");

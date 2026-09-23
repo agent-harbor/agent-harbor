@@ -277,7 +277,7 @@ For production:
 
 ## Related Documentation
 
-- [Packaging.status.org](../specs/Public/Packaging.status.org) - M6 milestone details
+- [Packaging.status.org](../specs/Packaging.status.org) - M6 milestone details
 - [FSKit-Integration-Points.md](FSKit-Integration-Points.md) - FSKit architecture
 - [FSKit-Mounting-Guide.md](FSKit-Mounting-Guide.md) - FSKit usage guide
 - [how-to-set-up-code-signing-for-fskit-development.md](contributors/how-to-set-up-code-signing-for-fskit-development.md)

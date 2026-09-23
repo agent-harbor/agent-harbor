@@ -4,7 +4,7 @@
  *
  * What the `program`-mode authoring Manager is handed, and what it may not be.
  *
- * `specs/Public/Long-Horizon-Task-Execution.md` §Axis A item 4 specifies a
+ * `specs/Long-Horizon-Task-Execution.md` §Axis A item 4 specifies a
  * workspace — the typed SDK packages, the loop-driver code, the workflow
  * examples — and the implementation handed out a base URL, a bearer token and no
  * loop directory. The observable consequence was authored loops that called
@@ -15,7 +15,7 @@
  *
  * These are content and resolution tests deliberately. What a real Manager
  * *decides* given this prompt is an eval, not a regression test
- * (`specs/Public/E2E-Orchestration-SDK-Testing-Design.md` §"What is actually
+ * (`specs/E2E-Orchestration-SDK-Testing-Design.md` §"What is actually
  * under test"); what the SYSTEM hands it is checkable here and nowhere cheaper.
  */
 
@@ -170,11 +170,19 @@ describe('the authoring workspace', () => {
   it('checks out a full copy of ah-lib including workflows, review-agents, and root assets', () => {
     const ws = prepareAuthoringWorkspace(tmp);
     expect(ws.workflowFiles).toBeGreaterThan(0);
-    expect(fs.existsSync(path.join(ws.root, 'workflows', 'milestone-execution', 'implementation.md'))).toBe(true);
-    expect(fs.existsSync(path.join(ws.root, 'review-agents', 'Shared-Review-Harness.md'))).toBe(true);
-    expect(fs.existsSync(path.join(ws.root, 'agents', 'manager', 'Heartbeat-Decision.md'))).toBe(true);
+    expect(
+      fs.existsSync(path.join(ws.root, 'workflows', 'milestone-execution', 'implementation.md')),
+    ).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'review-agents', 'Shared-Review-Harness.md'))).toBe(
+      true,
+    );
+    expect(fs.existsSync(path.join(ws.root, 'agents', 'manager', 'Heartbeat-Decision.md'))).toBe(
+      true,
+    );
     expect(fs.existsSync(path.join(ws.root, 'agents', 'Manager-Agent.md'))).toBe(true);
-    expect(fs.existsSync(path.join(ws.root, 'roles', 'implementation', 'lite-prompt.md'))).toBe(true);
+    expect(fs.existsSync(path.join(ws.root, 'roles', 'implementation', 'lite-prompt.md'))).toBe(
+      true,
+    );
     expect(fs.existsSync(path.join(ws.root, 'guides', 'AI-Development-Guide.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AH-lite-system-prompt.md'))).toBe(true);
     expect(fs.existsSync(path.join(ws.root, 'AH-full-system-prompt.md'))).toBe(true);

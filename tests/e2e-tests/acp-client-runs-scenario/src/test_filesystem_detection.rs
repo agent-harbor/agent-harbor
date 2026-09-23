@@ -194,7 +194,7 @@ impl TestFilesystemCapabilities {
 
         // Check if the ah-fs-snapshots-daemon is available
         // This daemon handles privileged ZFS/Btrfs operations without requiring root
-        // See specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
+        // See specs/FS-Snapshots/FS-Snapshots-Overview.md
         let daemon_available = if autospawn_daemon {
             Self::check_agentharborfs_socket_with_autospawn()
         } else {

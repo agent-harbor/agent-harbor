@@ -4,9 +4,9 @@ This document captures the custom ACP surface we expose so IDEs can drive Harbor
 
 References:
 
-- `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md`
-- `specs/Public/ah-agent-record.md`
-- `specs/ACP.server.status.md`
+- `specs/FS-Snapshots/FS-Snapshots-Overview.md`
+- `specs/ah-agent-record.md`
+- `milestones/ACP.server.status.md`
 
 ---
 
@@ -97,7 +97,7 @@ Branches extend the above with `branchId`, `name`, `status`, `snapshotId`, `moun
 
 ---
 
-> **Note:** REST counterparts for pipeline introspection (`GET /api/v1/sessions/{sessionId}/executions/{executionId}/pipelines…`) are documented in `specs/Public/REST-Service/API.md`. This section focuses on the ACP extensions that mirror those capabilities.
+> **Note:** REST counterparts for pipeline introspection (`GET /api/v1/sessions/{sessionId}/executions/{executionId}/pipelines…`) are documented in `specs/REST-Service/API.md`. This section focuses on the ACP extensions that mirror those capabilities.
 
 ## Custom Methods (Client → Harbor)
 

@@ -282,6 +282,37 @@ pub struct SendPromptResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Fleet Connect M2: ask the per-user daemon to run a fleet-reconciliation
+/// pass right now.
+///
+/// `ah login` and `ah logout` send this so a membership change takes effect
+/// immediately instead of waiting for the next daemon start
+/// (`Auto-Daemonization.md` §_Automatic fleet enrollment_ step 2). The request
+/// carries no parameters: the daemon's inputs are the platform session store
+/// and `enrollments.toml`, both of which the CLI has already written by the
+/// time it pokes. Making the RPC parameterless is deliberate — a daemon that
+/// accepted "reconcile *this* server" from a client would be taking the
+/// client's word for which rows it owns, and §2.4.4 puts that authority in
+/// exactly one place.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ReconcileFleetRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`ReconcileFleetRequest`].
+///
+/// `result_json` is a JSON-encoded `Result<ReconcileFleetSummary, String>`
+/// (the summary type lives in `ah-cli`, which owns the reconciler). A daemon
+/// build with no reconciler wired in answers `Err(...)` rather than silently
+/// reporting success, so a caller can tell "nothing to do" from "this daemon
+/// cannot do it".
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ReconcileFleetResponse {
+    pub request_id: u64,
+    /// JSON-encoded `Result<serde_json::Value, String>`.
+    pub result_json: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -326,6 +357,7 @@ pub enum ControlRequest {
     CleanupWorkspace(CleanupWorkspaceRequest),
     OpenSessionSocketTunnel(OpenSessionSocketTunnelRequest),
     SendPrompt(SendPromptRequest),
+    ReconcileFleet(ReconcileFleetRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -353,6 +385,7 @@ pub enum ControlResponse {
     CleanupWorkspace(CleanupWorkspaceResponse),
     OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse),
     SendPrompt(SendPromptResponse),
+    ReconcileFleet(ReconcileFleetResponse),
 }
 
 impl ControlRequest {
@@ -374,6 +407,7 @@ impl ControlRequest {
             ControlRequest::CleanupWorkspace(r) => r.request_id,
             ControlRequest::OpenSessionSocketTunnel(r) => r.request_id,
             ControlRequest::SendPrompt(r) => r.request_id,
+            ControlRequest::ReconcileFleet(r) => r.request_id,
         }
     }
 

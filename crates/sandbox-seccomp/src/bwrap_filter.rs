@@ -16,7 +16,7 @@
 //! ## Policy
 //!
 //! The Phase-F Linux sandboxing spec
-//! (`specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md`, §"seccomp")
+//! (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`, §"seccomp")
 //! prescribes: *permit common dev syscalls; deny/notify risky ones (module
 //! load, kexec, `bpf`, raw mount APIs, `open_by_handle_at`, namespace
 //! creation beyond initial setup, `process_vm_*`)*.  For the static

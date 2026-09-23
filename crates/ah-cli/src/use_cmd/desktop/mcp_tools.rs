@@ -271,6 +271,20 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
             }),
         },
         McpToolDef {
+            name: "desktop_windows".into(),
+            description: "List top-level windows with their title, AXDocument, focus state and \
+                          bounds (macOS)."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Restrict the listing to one application" },
+                    "focused": { "type": "boolean", "description": "Only list the focused window" },
+                    "workspace": { "type": "string", "description": "Only list windows whose document or title contains this path" }
+                }
+            }),
+        },
+        McpToolDef {
             name: "desktop_wait".into(),
             description:
                 "Wait for a condition to be met in the accessibility tree (polls until match)."
@@ -330,10 +344,68 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
                 "required": ["duration"]
             }),
         },
-        // Remote-view session MCP tools were removed with the globally reachable
-        // ad-hoc remote-view session (Interactive-Login-Requests M6). Login
-        // surfaces are now created, scoped, authorized, and torn down through a
-        // durable `LoginRequest`, not a global session an MCP tool could start.
+        // -- Session-scoped remote view (M2.e) --
+        //
+        // The *global* remote-view MCP tools were removed with the globally
+        // reachable ad-hoc remote-view session (Interactive-Login-Requests M6):
+        // a login surface is created, scoped, authorized and torn down through a
+        // durable `LoginRequest`, never through a global session an MCP tool
+        // could start. These three are not that shape and must never become it.
+        //
+        // Every one of them declares `session` as **required**, so there is no
+        // call an MCP client can make that reaches a surface without naming
+        // whose it is — the guarantee
+        // `specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current
+        // Bugs" #3 states. The CLI verb can afford an optional `--session`
+        // because it falls back to `AH_DESKTOP_SESSION` and then refuses; an MCP
+        // client has no such environment speaking for it, and defaulting to the
+        // *server's* `--session` would be an ambient "the" surface by another
+        // name. The schema half of that property is asserted here, the mapping
+        // half in `mcp_input_to_request`'s `remote_view_session` helper, and
+        // both are re-asserted from outside Rust by the two macOS shell suites.
+        McpToolDef {
+            name: "desktop_remote_view_start".into(),
+            description: "Start a remote-view host for one desktop session (RustDesk, or wayvnc \
+                          on Linux). The session that will own the surface must be named."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Desktop session id or name that will own the surface" },
+                    "provider": {
+                        "type": "string",
+                        "enum": ["rustdesk", "wayvnc"],
+                        "description": "Remote-view provider to launch (default: rustdesk)"
+                    },
+                    "server_endpoint": { "type": "string", "description": "Relay/signalling endpoint (RustDesk hbbs/hbbr), or the host:port wayvnc binds to" },
+                    "access_token": { "type": "string", "description": "Access password/token for the host" },
+                    "web_client_url": { "type": "string", "description": "Browser client URL to record on the surface entry" }
+                },
+                "required": ["session", "server_endpoint"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_remote_view_stop".into(),
+            description: "Stop the remote-view host owned by one desktop session.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Desktop session id or name whose surface is stopped" }
+                },
+                "required": ["session"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_remote_view_status".into(),
+            description: "Report the remote-view surface owned by one desktop session.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Desktop session id or name to report" }
+                },
+                "required": ["session"]
+            }),
+        },
         // -- Screen reader tools (M2.g1/g2/g3) --
         McpToolDef {
             name: "desktop_sr_start".into(),
@@ -417,10 +489,94 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
     ]
 }
 
+// ---------------------------------------------------------------------------
+// The one tool whose request is not in the shared vocabulary
+// ---------------------------------------------------------------------------
+
+/// `desktop_windows`' arguments — the same three filters `ah desktop windows`
+/// takes, forwarded verbatim.
+///
+/// # Why this is not a `DesktopRequest` variant
+///
+/// [`DesktopRequest`] is the *cross-platform* vocabulary: every variant in it
+/// is a verb both the Linux and the macOS substrates implement, which is what
+/// makes "the CLI and the MCP server accept the same parameters" a contract
+/// rather than a coincidence. `ah desktop windows` has no Linux implementation
+/// at all — its own `bail!` sends a Linux caller to
+/// `ah desktop find --role frame` — and the payload it returns
+/// ([`super::macos_substrate::WindowInfo`]) is deliberately macOS-local so that
+/// it can carry `deny_unknown_fields` at the M3.c dispatch boundary, which a
+/// shared type could not.
+///
+/// Promoting a `Windows` variant into `ah-domain-types` to reach the MCP server
+/// would therefore claim a cross-platform contract nothing on Linux produces —
+/// the exact decision M3.c already took for these two listings and the M3.c
+/// listings suite already asserts. So the macOS-local verb gets a macOS-local
+/// request, and [`DesktopToolRequest`] is the seam that lets the MCP server
+/// carry both kinds without the shared enum growing a platform-specific arm.
+///
+/// The three remote-view variants added for M2.e are the contrasting case, and
+/// the contrast is the test rather than the mood: `RemoteViewProvider` already
+/// has a Linux arm (`Wayvnc`) behind the same provider-neutral trait, so a
+/// remote-view request *is* something both substrates answer. Being in the
+/// shared enum is a claim about implementations, and that claim is true there
+/// and false here.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(tag = "command", rename = "windows", rename_all = "camelCase")]
+pub struct WindowsToolRequest {
+    /// Restrict the listing to one application (`--app`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Only list the focused window (`--focused`).
+    pub focused: bool,
+    /// Only list windows whose document or title contains this path
+    /// (`--workspace`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// Everything an MCP `tools/call` can ask for: the shared vocabulary, plus the
+/// macOS-local verbs that have no place in it.
+///
+/// `untagged` because each arm already serializes with its own `command` tag,
+/// so the describe-only fallback in [`super::mcp_server`] prints the same shape
+/// it always did.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum DesktopToolRequest {
+    /// A verb in the shared cross-platform vocabulary.
+    Shared(DesktopRequest),
+    /// `desktop_windows`. See [`WindowsToolRequest`] for why it is not in it.
+    Windows(WindowsToolRequest),
+}
+
+/// Convert MCP tool input JSON to a [`DesktopToolRequest`].
+///
+/// This is the mapping the MCP server uses. It delegates to
+/// [`mcp_input_to_request`] for every tool in the shared vocabulary, so a tool
+/// that belongs there cannot be handled here by accident, and an unknown tool
+/// is still an error rather than a silently empty request.
+pub fn mcp_input_to_tool_request(
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> Result<DesktopToolRequest, String> {
+    if tool_name == "desktop_windows" {
+        return Ok(DesktopToolRequest::Windows(WindowsToolRequest {
+            app: input["app"].as_str().map(|s| s.to_string()),
+            focused: input["focused"].as_bool().unwrap_or(false),
+            workspace: input["workspace"].as_str().map(|s| s.to_string()),
+        }));
+    }
+
+    mcp_input_to_request(tool_name, input).map(DesktopToolRequest::Shared)
+}
+
 /// Convert MCP tool input JSON to a [`DesktopRequest`].
 ///
 /// The `tool_name` is the MCP tool name (e.g., `"desktop_get_tree"`),
-/// and `input` is the JSON object passed by the MCP client.
+/// and `input` is the JSON object passed by the MCP client. Tools outside the
+/// shared vocabulary are rejected here and handled by
+/// [`mcp_input_to_tool_request`].
 pub fn mcp_input_to_request(
     tool_name: &str,
     input: &serde_json::Value,
@@ -603,6 +759,36 @@ pub fn mcp_input_to_request(
             }),
             app: input["app"].as_str().map(|s| s.to_string()),
         }),
+        "desktop_remote_view_start" => {
+            let server_endpoint = input["server_endpoint"]
+                .as_str()
+                .ok_or("missing required field: server_endpoint")?;
+            // Round-tripped through the canonical enum rather than matched on
+            // strings here, so an unknown provider is an error at the MCP
+            // boundary and the accepted tokens cannot drift from the ones
+            // `RemoteViewProvider` serializes.
+            let provider = if input["provider"].is_null() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value(input["provider"].clone())
+                        .map_err(|e| format!("invalid provider: {e}"))?,
+                )
+            };
+            Ok(DesktopRequest::RemoteViewStart {
+                session: remote_view_session(input)?,
+                provider,
+                server_endpoint: server_endpoint.to_string(),
+                access_token: input["access_token"].as_str().map(|s| s.to_string()),
+                web_client_url: input["web_client_url"].as_str().map(|s| s.to_string()),
+            })
+        }
+        "desktop_remote_view_stop" => Ok(DesktopRequest::RemoteViewStop {
+            session: remote_view_session(input)?,
+        }),
+        "desktop_remote_view_status" => Ok(DesktopRequest::RemoteViewStatus {
+            session: remote_view_session(input)?,
+        }),
         "desktop_sr_start" => Ok(DesktopRequest::SrStart {
             socket: input["socket"].as_str().map(|s| s.to_string()),
         }),
@@ -643,6 +829,32 @@ pub fn mcp_input_to_request(
     }
 }
 
+/// The owning desktop session for a remote-view tool call.
+///
+/// This is the mapping half of the "no ambient surface" guarantee
+/// (`specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current Bugs"
+/// #3). `DesktopRequest`'s `session` field is a plain `String`, so the *type*
+/// already refuses a request that carries no key; this function is what refuses
+/// a key that is present and empty.
+///
+/// Blank is refused rather than passed on, and that is not pedantry about
+/// whitespace. `session_remote_view::resolve_session_key` treats an empty
+/// `--session` as *absent* and falls back to `AH_DESKTOP_SESSION`, so handing it
+/// `""` would silently aim the call at whatever session the server process
+/// happens to have in its environment — an ambient "the" surface reached by a
+/// caller who never named one. There is exactly one place that can happen and
+/// this is it.
+fn remote_view_session(input: &serde_json::Value) -> Result<String, String> {
+    match input["session"].as_str().map(str::trim) {
+        Some(session) if !session.is_empty() => Ok(session.to_string()),
+        _ => Err(
+            "missing required field: session. The remote-view surface is scoped to a \
+                  desktop session and is never global; name the session to act on."
+                .to_string(),
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -671,6 +883,7 @@ mod tests {
             "desktop_ocr",
             "desktop_launch",
             "desktop_list_apps",
+            "desktop_windows",
             "desktop_wait",
             "desktop_record",
             "desktop_sr_start",
@@ -680,6 +893,9 @@ mod tests {
             "desktop_sr_navigate",
             "desktop_sr_speak_element",
             "desktop_sr_assert_speech",
+            "desktop_remote_view_start",
+            "desktop_remote_view_stop",
+            "desktop_remote_view_status",
         ];
 
         let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
@@ -798,6 +1014,116 @@ mod tests {
                 to: [300.0, 400.0],
                 motion: None,
             }
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Computer-Use M3.c — `desktop_windows`, the macOS-local tool.
+    // -----------------------------------------------------------------
+
+    /// The tool has to be *declared*, or an MCP client never learns it exists
+    /// however well the execution path works — and it has to declare all three
+    /// filters, or a client can only ask for the unfiltered listing.
+    #[test]
+    fn desktop_windows_is_declared_with_every_cli_filter() {
+        let tool = desktop_mcp_tools()
+            .into_iter()
+            .find(|t| t.name == "desktop_windows")
+            .expect("desktop_windows must appear in tools/list");
+
+        let properties = tool.input_schema["properties"]
+            .as_object()
+            .expect("desktop_windows must declare an object schema");
+        for filter in ["app", "focused", "workspace"] {
+            assert!(
+                properties.contains_key(filter),
+                "desktop_windows drops the CLI's --{filter} filter: {properties:?}"
+            );
+        }
+        // Nothing may be required: `ah desktop windows` with no filters is the
+        // whole listing, and the tool must be callable the same way.
+        assert!(
+            tool.input_schema.get("required").is_none(),
+            "desktop_windows must be callable with no arguments, like the CLI verb"
+        );
+    }
+
+    /// The filters must survive the mapping, not only the declaration. A schema
+    /// that advertises `--workspace` while the mapping drops it is worse than
+    /// not offering it: the client's filter silently does nothing.
+    #[test]
+    fn desktop_windows_forwards_every_cli_filter() {
+        let input = serde_json::json!({
+            "app": "Fixture",
+            "focused": true,
+            "workspace": "/Users/agent/work/branch"
+        });
+        let req = mcp_input_to_tool_request("desktop_windows", &input).unwrap();
+        assert_eq!(
+            req,
+            DesktopToolRequest::Windows(WindowsToolRequest {
+                app: Some("Fixture".into()),
+                focused: true,
+                workspace: Some("/Users/agent/work/branch".into()),
+            })
+        );
+    }
+
+    /// The unfiltered call is the common one, and `focused` must default to
+    /// *false* rather than to "whatever `as_bool` did with a missing key".
+    #[test]
+    fn desktop_windows_defaults_to_the_unfiltered_listing() {
+        let req = mcp_input_to_tool_request("desktop_windows", &serde_json::json!({})).unwrap();
+        assert_eq!(
+            req,
+            DesktopToolRequest::Windows(WindowsToolRequest {
+                app: None,
+                focused: false,
+                workspace: None,
+            })
+        );
+    }
+
+    /// The seam must not become a catch-all. `mcp_input_to_tool_request`
+    /// delegates everything it does not own, so an unknown tool still has to be
+    /// an error — otherwise a typo'd tool name would arrive at the executor as
+    /// some plausible request.
+    #[test]
+    fn the_tool_request_seam_still_rejects_an_unknown_tool() {
+        let err = mcp_input_to_tool_request("desktop_teleport", &serde_json::json!({}))
+            .expect_err("an unknown tool must not map to a request");
+        assert!(
+            err.contains("desktop_teleport"),
+            "the error must name the tool it rejected, got {err}"
+        );
+    }
+
+    /// Everything in the shared vocabulary must still go through
+    /// [`mcp_input_to_request`] unchanged, so the seam adds a tool rather than
+    /// forking the mapping.
+    #[test]
+    fn the_tool_request_seam_delegates_the_shared_vocabulary() {
+        let input = serde_json::json!({"app": "firefox", "max_depth": 3});
+        assert_eq!(
+            mcp_input_to_tool_request("desktop_get_tree", &input).unwrap(),
+            DesktopToolRequest::Shared(mcp_input_to_request("desktop_get_tree", &input).unwrap()),
+        );
+    }
+
+    /// The describe-only fallback prints the request it parsed, so
+    /// `desktop_windows` has to serialize with the same `command`-tagged shape
+    /// every other request has — an untagged blob would read as a different
+    /// kind of object in the one place both appear.
+    #[test]
+    fn the_windows_request_serializes_with_a_command_tag() {
+        let req = mcp_input_to_tool_request(
+            "desktop_windows",
+            &serde_json::json!({"app": "Fixture", "focused": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({"command": "windows", "app": "Fixture", "focused": true})
         );
     }
 
@@ -965,5 +1291,188 @@ mod tests {
         let input = serde_json::json!({"x": 0, "y": 0, "motion": "garbage"});
         let res = mcp_input_to_request("desktop_click", &input);
         assert!(res.is_err(), "expected error, got {res:?}");
+    }
+
+    // -----------------------------------------------------------------
+    // Computer-Use M2.e — the session-scoped remote-view tools.
+    // -----------------------------------------------------------------
+
+    /// The three tool names, collected from the definitions themselves rather
+    /// than written down twice. Used by the property tests below so that a
+    /// fourth remote-view tool is covered the day it is added, and so that
+    /// *deleting* one cannot make a property pass vacuously.
+    fn declared_remote_view_tools() -> Vec<McpToolDef> {
+        desktop_mcp_tools()
+            .into_iter()
+            .filter(|t| t.name.starts_with("desktop_remote_view_"))
+            .collect()
+    }
+
+    /// Every remote-view tool declares its session key as **required**.
+    ///
+    /// This is the schema half of the guarantee that no MCP call can reach a
+    /// surface without naming whose it is — the thing that keeps these three
+    /// from reinstating the global `/remote-view` that
+    /// `specs/Interactive-Login-Requests.md` §"Guarantees That Fix Current
+    /// Bugs" #3 removed. Asserted as a *property* over whatever remote-view
+    /// tools exist, with the count checked first: a filter that matched nothing
+    /// would otherwise satisfy "every one of them requires a session".
+    #[test]
+    fn every_remote_view_tool_requires_a_session() {
+        let tools = declared_remote_view_tools();
+        assert!(
+            tools.len() >= 3,
+            "expected at least the start/stop/status trio, found {} — the requirement \
+             check below would pass vacuously",
+            tools.len()
+        );
+        for name in [
+            "desktop_remote_view_start",
+            "desktop_remote_view_stop",
+            "desktop_remote_view_status",
+        ] {
+            assert!(
+                tools.iter().any(|t| t.name == name),
+                "missing MCP tool definition: {name}"
+            );
+        }
+
+        for tool in &tools {
+            let properties = tool.input_schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{} must declare an object schema", tool.name));
+            assert!(
+                properties.contains_key("session"),
+                "{} does not offer a session key at all: {properties:?}",
+                tool.name
+            );
+            let required = tool.input_schema["required"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{} must declare required fields", tool.name));
+            assert!(
+                required.iter().any(|f| f == "session"),
+                "{} lets a client omit the session: an unowned surface is the retired \
+                 global shape; required = {required:?}",
+                tool.name
+            );
+        }
+    }
+
+    /// The mapping half of the same property. A schema that says "required"
+    /// while the mapping defaults the value is worse than no schema at all: the
+    /// client is told it must name a session and the server acts as if it had
+    /// not.
+    #[test]
+    fn a_remote_view_call_without_a_session_is_refused() {
+        // `start` is given every *other* required field, so what is being
+        // measured is the missing session and not the missing endpoint.
+        let cases: [(&str, serde_json::Value); 3] = [
+            (
+                "desktop_remote_view_start",
+                serde_json::json!({"server_endpoint": "relay.example.com:21116"}),
+            ),
+            ("desktop_remote_view_stop", serde_json::json!({})),
+            ("desktop_remote_view_status", serde_json::json!({})),
+        ];
+        for (tool, input) in cases {
+            let err = mcp_input_to_tool_request(tool, &input)
+                .expect_err("a remote-view call naming no session must be refused");
+            assert!(
+                err.contains("session"),
+                "{tool}'s refusal must name the key it wanted, got {err}"
+            );
+        }
+    }
+
+    /// A *blank* session is refused too, and this is the sharper half of the
+    /// check. `resolve_session_key` reads an empty `--session` as absent and
+    /// falls back to `AH_DESKTOP_SESSION`, so a mapping that forwarded `""`
+    /// would aim the call at whatever session the server's environment names —
+    /// a defaulted surface reached by a caller who named none. Deleting the
+    /// blank guard in `remote_view_session` leaves
+    /// `a_remote_view_call_without_a_session_is_refused` green and turns this
+    /// one red.
+    #[test]
+    fn a_blank_remote_view_session_is_refused_rather_than_defaulted() {
+        for blank in ["", "   ", "\t\n"] {
+            for tool in declared_remote_view_tools() {
+                let input = serde_json::json!({
+                    "session": blank,
+                    // Present so that `start` fails on the session and not on a
+                    // missing endpoint.
+                    "server_endpoint": "relay.example.com:21116",
+                });
+                let result = mcp_input_to_tool_request(&tool.name, &input);
+                let err = match result {
+                    Err(err) => err,
+                    Ok(request) => panic!(
+                        "{} accepted the blank session {blank:?} and built {request:?}; \
+                         `resolve_session_key` would then fall back to AH_DESKTOP_SESSION",
+                        tool.name
+                    ),
+                };
+                assert!(
+                    err.contains("session"),
+                    "{}'s refusal must name the key it wanted, got {err}",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    /// Every flag `ah desktop session remote-view start` takes survives the
+    /// mapping. A schema that advertises `--provider` while the mapping drops it
+    /// silently starts RustDesk for a caller who asked for wayvnc.
+    #[test]
+    fn remote_view_start_forwards_every_cli_flag() {
+        use ah_domain_types::remote_view::RemoteViewProvider;
+
+        let input = serde_json::json!({
+            "session": "d-abc",
+            "provider": "wayvnc",
+            "server_endpoint": "127.0.0.1:5900",
+            "access_token": "hunter2",
+            "web_client_url": "https://web.example.com/?id=x",
+        });
+        assert_eq!(
+            mcp_input_to_tool_request("desktop_remote_view_start", &input).unwrap(),
+            DesktopToolRequest::Shared(DesktopRequest::RemoteViewStart {
+                session: "d-abc".into(),
+                provider: Some(RemoteViewProvider::Wayvnc),
+                server_endpoint: "127.0.0.1:5900".into(),
+                access_token: Some("hunter2".into()),
+                web_client_url: Some("https://web.example.com/?id=x".into()),
+            })
+        );
+    }
+
+    /// An unknown provider is an error at the boundary rather than a silent
+    /// fallback to RustDesk — the same discipline the cadence/motion fields get.
+    #[test]
+    fn remote_view_start_refuses_an_unknown_provider() {
+        let input = serde_json::json!({
+            "session": "d-abc",
+            "provider": "teamviewer",
+            "server_endpoint": "relay:21116",
+        });
+        let err = mcp_input_to_request("desktop_remote_view_start", &input)
+            .expect_err("an unknown provider must not silently become rustdesk");
+        assert!(err.contains("provider"), "{err}");
+    }
+
+    /// The tool name each request reports is the tool that produced it, so the
+    /// `mcp_exec` refusal arm names the verb rather than "this request".
+    #[test]
+    fn the_remote_view_requests_report_their_own_tool_names() {
+        for tool in ["desktop_remote_view_stop", "desktop_remote_view_status"] {
+            let req = mcp_input_to_request(tool, &serde_json::json!({"session": "d-1"})).unwrap();
+            assert_eq!(req.mcp_tool_name(), tool);
+        }
+        let start = mcp_input_to_request(
+            "desktop_remote_view_start",
+            &serde_json::json!({"session": "d-1", "server_endpoint": "relay:21116"}),
+        )
+        .unwrap();
+        assert_eq!(start.mcp_tool_name(), "desktop_remote_view_start");
     }
 }

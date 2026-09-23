@@ -197,7 +197,7 @@ export class TestContext {
    * the other's fixtures mid-run: that is what made the M66 Task Details
    * ah-browser spec time out waiting for `[data-testid="task-details"]`, because
    * its starting-points expectation had been dropped and the route rendered
-   * not-found. See `specs/Public/Mock-Server-Design.md` principle 5
+   * not-found. See `specs/Mock-Server-Design.md` principle 5
    * ("Parallel Safety").
    */
   public readonly ownerId: string;

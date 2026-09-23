@@ -225,14 +225,14 @@ out/
 **/.agentharborfs-runtime/
 
 # AgentHarborFS default backstore + AH per-workspace state (see
-# specs/Public/Configuration.md § "[agentharborfs]" and the workspace-root
-# definition in specs/Public/Glossary.md).  The new default config
+# specs/Configuration.md § "[agentharborfs]" and the workspace-root
+# definition in specs/Glossary.md).  The new default config
 # from `FsConfig::for_workspace` puts HostFs upper-layer writes
 # under `<workspace>/.ah/backstore/`.
 #
 # Ignore the contents of .ah/ (backstore, runtime state) but keep the
 # Project VM recipes are AH-managed Layer-3 build descriptors (see
-# specs/Public/Project-VM-Recipes.md) and MUST be checked in.
+# specs/Project-VM-Recipes.md) and MUST be checked in.
 .ah/*
 !.ah/vm-recipe.toml
 !.ah/vm-recipe-linux.toml

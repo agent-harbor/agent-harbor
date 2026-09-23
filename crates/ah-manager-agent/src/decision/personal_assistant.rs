@@ -4,7 +4,7 @@
 //! Manager-Decision-Making **M5** — the Personal-Assistant agent role
 //! (deliverable 3).
 //!
-//! Per `specs/Public/External-Conversation-Routing.md` §"Two routing modes" a
+//! Per `specs/External-Conversation-Routing.md` §"Two routing modes" a
 //! private 1:1 DM is handled by a *personal-assistant* agent that "knows every
 //! workspace the user can reach across all their tenants" and disambiguates per
 //! prompt — this "can't be the same handler" as the workspace-pinned path

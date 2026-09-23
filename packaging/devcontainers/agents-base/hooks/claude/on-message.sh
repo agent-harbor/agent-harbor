@@ -4,7 +4,7 @@
 #
 # SC25 C4a — Claude Code `UserPromptSubmit` / message hook.
 #
-# Per `specs/Public/AHR-Event-Fusion.md §Design` step 4, the
+# Per `specs/AHR-Event-Fusion.md §Design` step 4, the
 # session-watcher path is the canonical source of structured
 # message events for the fusion layer.  Claude Code fires this
 # hook on each user message submission and each assistant reply

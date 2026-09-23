@@ -32,7 +32,7 @@
 //!   backoff when the stream drops (M14).
 //! - [`interval`] — a reusable background-sync interval driver for the daemon.
 //!
-//! See `specs/Public/Platform-Login-and-Credential-Sync.md` (§"Sync Protocol").
+//! See `specs/Platform-Login-and-Credential-Sync.md` (§"Sync Protocol").
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

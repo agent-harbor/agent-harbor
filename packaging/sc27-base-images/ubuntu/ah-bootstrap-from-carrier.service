@@ -8,7 +8,7 @@
 
 [Unit]
 Description=Agent Harbor first-boot bootstrap pickup
-Documentation=https://github.com/blocksense-network/agent-harbor
+Documentation=https://github.com/agent-harbor/agent-harbor
 
 After=cloud-config.service cloud-init.target local-fs.target
 Wants=cloud-config.service cloud-init.target ah-server-enrollment-agent.service

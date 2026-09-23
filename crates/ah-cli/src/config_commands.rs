@@ -303,6 +303,25 @@ fn config_write_path(scope: &str, paths: &config_core::paths::Paths) -> Result<P
 }
 
 fn write_config_value(path: &std::path::Path, key: &str, value: &str) -> Result<()> {
+    write_config_key(path, key, toml::Value::String(value.to_string()))
+}
+
+/// Persist one dotted key into a TOML config file, leaving every other key
+/// alone.
+///
+/// Typed rather than string-only, because a boolean key written as the string
+/// `"true"` reads back as a non-boolean and every consumer that pointer-reads it
+/// falls through to its default — a setting that reports success and does
+/// nothing. `ah server remote-tasks` writes `daemon.accept-remote-tasks` through
+/// here for exactly that reason.
+///
+/// The write is atomic (temp file in the same directory, then rename), so an
+/// interrupted run cannot leave the user with a truncated config. Replacing a
+/// file by rename replaces its metadata too, so an existing file's mode is
+/// carried onto the replacement: an operator who tightened `config.toml` to
+/// `0600` must not have `ah config set` silently widen it back to the umask
+/// default.
+pub fn write_config_key(path: &std::path::Path, key: &str, value: toml::Value) -> Result<()> {
     let mut document = if path.exists() {
         let content = std::fs::read_to_string(path)
             .map_err(|err| anyhow::anyhow!("failed to read config '{}': {err}", path.display()))?;
@@ -317,20 +336,45 @@ fn write_config_value(path: &std::path::Path, key: &str, value: &str) -> Result<
         toml::Value::Table(Default::default())
     };
 
-    insert_toml_dotted(&mut document, key, toml::Value::String(value.to_string()))?;
+    insert_toml_dotted(&mut document, key, value)?;
     let rendered = toml::to_string_pretty(&document)
         .map_err(|err| anyhow::anyhow!("failed to serialize config '{}': {err}", path.display()))?;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            anyhow::anyhow!(
-                "failed to create config directory '{}': {err}",
-                parent.display()
-            )
-        })?;
+    let parent = path.parent().ok_or_else(|| {
+        anyhow::anyhow!("config path '{}' has no parent directory", path.display())
+    })?;
+    std::fs::create_dir_all(parent).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to create config directory '{}': {err}",
+            parent.display()
+        )
+    })?;
+
+    let temp = parent.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|name| name.to_str()).unwrap_or("config.toml"),
+        std::process::id()
+    ));
+    std::fs::write(&temp, rendered)
+        .map_err(|err| anyhow::anyhow!("failed to write config '{}': {err}", temp.display()))?;
+    #[cfg(unix)]
+    if let Ok(existing) = std::fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = existing.permissions().mode();
+        if let Err(err) =
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode & 0o7777))
+        {
+            let _ = std::fs::remove_file(&temp);
+            return Err(anyhow::anyhow!(
+                "failed to carry the permissions of config '{}' onto its replacement: {err}",
+                path.display()
+            ));
+        }
     }
-    std::fs::write(path, rendered)
-        .map_err(|err| anyhow::anyhow!("failed to write config '{}': {err}", path.display()))?;
+    std::fs::rename(&temp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&temp);
+        anyhow::anyhow!("failed to replace config '{}': {err}", path.display())
+    })?;
     Ok(())
 }
 
@@ -605,7 +649,7 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     // is security-critical and obeys the monotonic policy floor — a lower-trust
     // scope (repo/repo-user) may turn it OFF (narrow) but may not self-grant the
     // dynamic-domain capability above the user/org floor. See
-    // `specs/Public/Sandboxing/Egress-Broker.md`.
+    // `specs/Sandboxing/Egress-Broker.md`.
     "network.allow-dynamic-domains",
     // M13: `agent-session-user` selects the OS identity an agent session is
     // spawned as. It is the most authoritative of the three identity sources,
@@ -613,7 +657,7 @@ const SECURITY_CRITICAL_KEYS: &[&str] = &[
     // privilege-escalation vector and must be visible to an operator running
     // `ah config --explain-security`. See
     // `crate::server::session_identity` and
-    // `specs/Public/Configuration.md` §"Agent session identity".
+    // `specs/Configuration.md` §"Agent session identity".
     "agent-session-user",
 ];
 
@@ -1204,6 +1248,92 @@ mod tests {
                 && sec.contains("ENFORCED (pinned by db-org")
                 && sec.contains("requested override dropped by pin: repo requested true"),
             "explain-security must show the org pin dropping the repo relaxation:\n{sec}"
+        );
+    }
+    /// `write_config_key` preserves the value's TOML type, leaves every other
+    /// key alone, and does not widen the file's permissions.
+    ///
+    /// The typing half is the bug `ah server remote-tasks` hit: the string-only
+    /// writer produced `accept-remote-tasks = "false"`, which every
+    /// pointer-reading consumer treats as "not a boolean" and answers with its
+    /// default — a setting that reports success and changes nothing.
+    ///
+    /// The permissions half is a property of the atomic write: replacing a file
+    /// by rename replaces its metadata too, so an operator who tightened
+    /// `config.toml` to `0600` would otherwise have it widened back to the umask
+    /// default by the next `ah config set`.
+    #[test]
+    fn write_config_key_is_typed_and_preserves_the_file_it_replaces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[repo]\nname = \"keep-me\"\n").expect("seed config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("tighten the seeded config");
+        }
+
+        write_config_key(
+            &path,
+            "daemon.accept-remote-tasks",
+            toml::Value::Boolean(false),
+        )
+        .expect("write a boolean key");
+
+        let document = std::fs::read_to_string(&path)
+            .expect("read back")
+            .parse::<toml::Value>()
+            .expect("parse back");
+        assert_eq!(
+            document.get("daemon").and_then(|daemon| daemon.get("accept-remote-tasks")),
+            Some(&toml::Value::Boolean(false)),
+            "the key must read back as a boolean, not as the string \"false\"; \n{document}"
+        );
+        assert_eq!(
+            document.get("repo").and_then(|repo| repo.get("name")),
+            Some(&toml::Value::String("keep-me".to_owned())),
+            "every other key must survive; \n{document}"
+        );
+
+        // The string-typed entry point still writes strings, so the callers it
+        // has always backed are unchanged.
+        write_config_value(&path, "repo.task-runner", "just").expect("write a string key");
+        let document = std::fs::read_to_string(&path)
+            .expect("read back")
+            .parse::<toml::Value>()
+            .expect("parse back");
+        assert_eq!(
+            document.get("repo").and_then(|repo| repo.get("task-runner")),
+            Some(&toml::Value::String("just".to_owned())),
+            "the string-only path must keep writing strings; \n{document}"
+        );
+        assert_eq!(
+            document.get("daemon").and_then(|daemon| daemon.get("accept-remote-tasks")),
+            Some(&toml::Value::Boolean(false)),
+            "and must not retype the boolean written before it; \n{document}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "the atomic replacement must carry the original file's mode, got {mode:o}"
+            );
+        }
+
+        // No temp file is left behind on the success path.
+        let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|entry| entry.extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the atomic write must not leave a temp file: {leftovers:?}"
         );
     }
 }

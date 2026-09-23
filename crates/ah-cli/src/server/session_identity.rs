@@ -164,7 +164,7 @@ pub fn resolve_session_identity(
         return Err(SessionIdentityError::Unresolvable {
             reason: "the request is local but neither the transport nor the active console \
                      session identified a user, and no `agent-session-user` is configured. \
-                     Set `agent-session-user` (see specs/Public/Configuration.md \
+                     Set `agent-session-user` (see specs/Configuration.md \
                      §'Agent session identity')."
                 .to_string(),
         });
@@ -174,7 +174,7 @@ pub fn resolve_session_identity(
     let workspace = input.workspace.ok_or_else(|| SessionIdentityError::Unresolvable {
         reason: "the request is remote, so there is no local logon session to duplicate, and \
                  no workspace path was supplied to infer an owner from. Set \
-                 `agent-session-user` (see specs/Public/Configuration.md §'Agent session \
+                 `agent-session-user` (see specs/Configuration.md §'Agent session \
                  identity')."
             .to_string(),
     })?;
@@ -190,7 +190,7 @@ pub fn resolve_session_identity(
                 "the request is remote, so there is no local logon session to duplicate, and \
                  the owner of the workspace at '{}' could not be determined, so there is \
                  nothing to infer from. Set `agent-session-user` (see \
-                 specs/Public/Configuration.md §'Agent session identity').",
+                 specs/Configuration.md §'Agent session identity').",
                 workspace.display()
             ),
         }),

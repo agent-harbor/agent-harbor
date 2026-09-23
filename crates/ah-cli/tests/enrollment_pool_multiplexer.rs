@@ -5,7 +5,7 @@
 //! multiplexer in `ah server enrollment-agent`.
 //!
 //! The four tests below cover the verification block in
-//! `specs/Public/Executor-Enrollment.plan.org §M10`:
+//! `milestones/Executor-Enrollment.plan.org §M10`:
 //!
 //! 1. `pool_spins_up_one_connection_per_enrollment`
 //! 2. `pool_isolates_disconnect_to_one_enrollment`
@@ -424,6 +424,7 @@ fn entry(name: &str, remote: &str) -> EnrollmentEntry {
         // daemon-owned `auto` provenance (§2.4.4) is exercised in
         // `ah-enroll-config`'s registry round-trip test.
         source: ah_enroll_config::EnrollmentSource::Operator,
+        last_error: None,
     }
 }
 

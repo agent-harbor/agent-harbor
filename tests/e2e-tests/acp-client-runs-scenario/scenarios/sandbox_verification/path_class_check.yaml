@@ -10,7 +10,7 @@
 # this scenario pins the same contract when the sandbox is wrapped by
 # the agent's task-execution path.
 #
-# Spec: `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
+# Spec: `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2
 # (the path-class semantics generalise unchanged to Linux and macOS).
 #
 # What the agent does inside the sandbox:

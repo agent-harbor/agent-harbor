@@ -17,7 +17,7 @@
 //! `PtySource::Spawned` run is the parity oracle.
 //!
 //! @tag ah-remote-session-daemon ssh-remote-sessions m3
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(all(unix, not(target_os = "windows")))]
 
@@ -230,7 +230,7 @@ fn normalize(bytes: &[u8]) -> Vec<u8> {
 /// PtyEvent stream is recorded identically.
 ///
 /// @tag ah-remote-session-daemon ssh-remote-sessions m3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_command_pty_stream_parity() {
     let args = vec![
@@ -270,7 +270,7 @@ async fn remote_command_pty_stream_parity() {
 /// A remote command exiting non-zero reports the correct status locally.
 ///
 /// @tag ah-remote-session-daemon ssh-remote-sessions m3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_command_exit_code_propagated() {
     let (code, _out) = run_remote(
@@ -309,7 +309,7 @@ async fn remote_command_exit_code_propagated() {
 /// load bug, this focused test should catch it directly.
 ///
 /// @tag ah-remote-session-daemon ssh-remote-sessions m3 concurrency
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn real_daemon_serves_concurrent_command_exec_clients() {
     let daemon = start_real_daemon();
@@ -343,7 +343,7 @@ async fn real_daemon_serves_concurrent_command_exec_clients() {
 /// window size via `stty size` (proving resize forwarding).
 ///
 /// @tag ah-remote-session-daemon ssh-remote-sessions m3
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_command_stdin_and_resize_forwarded() {
     let tmp = tempfile::tempdir().expect("tempdir");

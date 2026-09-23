@@ -24,7 +24,6 @@ ah-client-api = { workspace = true }
 # launcher and llm-api-proxy so shim discovery cannot drift per platform.
 ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
-ah-daemon = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
@@ -33,13 +32,14 @@ ah-mux = { workspace = true }
 ah-mux-ah = { workspace = true }
 ah-mux-core = { workspace = true }
 # Experimental Plugin Framework: composite a plugin's ANSI terminal frame into a
-# host-allocated Rect (behind experimental.plugins). See specs/Public/Plugin-Framework.md.
+# host-allocated Rect (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-scenario-format = { workspace = true }
+ah-server = { workspace = true }
 ah-sudo-broker = { workspace = true }
 ah-test-scenarios = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
@@ -96,10 +96,10 @@ default = []
 acp-raw-log = []
 
 [dev-dependencies]
-ah-daemon = { workspace = true, features = ["test-support"] }
 ah-ipc = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
+ah-server = { workspace = true, features = ["test-support"] }
 ah-test-scenarios = { workspace = true }
 axum = "0.7"
 ci-skip-tracker = { workspace = true }

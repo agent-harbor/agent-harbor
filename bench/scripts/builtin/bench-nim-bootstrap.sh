@@ -21,7 +21,7 @@
 #                                 path.
 # Do not use "WinFSP" as shorthand for "the AgentHarborFS sandbox" -- that
 # habit is the documented origin of a wrong architectural conclusion. See
-# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
+# specs/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
 #
 # Phases:
 #   1. csources-clone   git clone -b master --depth 1 nim-lang/csources_v3
@@ -66,7 +66,7 @@ mkdir -p "$HOME"
 # the cache on POSIX and left Windows writing to `%USERPROFILE%\nimcache`
 # — outside the sandboxed workspace, where AgentHarborFS's
 # outside-workspace write-deny (spec
-# `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2:
+# `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2:
 # "Read-only passthrough … writes denied") correctly refuses it.
 # Every `koch` invocation below passes an explicit `--nimcache`, so the
 # gap only surfaced in the final stock-invocation sanity probe, which
@@ -313,7 +313,7 @@ ah_preseed_koch_tools_dependencies() {
 # of the bench process and already shim-loaded) avoids the bitness
 # mismatch entirely — every spawn from there inherits AgentHarborFS
 # coverage via Detours child-propagation.  See
-# `specs/Public/AgentHarborFS/Windows-Interpose-Parity.milestones.org` and
+# `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org` and
 # `crates/stackable-hooks/src/detours_windows.rs`'s fork-aware
 # ``ensure_attached`` for the underlying Cygwin-fork DLL-injection
 # fix that this `sh → bash` choice complements.  Tracked for proper

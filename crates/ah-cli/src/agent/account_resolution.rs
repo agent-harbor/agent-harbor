@@ -60,17 +60,53 @@ pub struct AccountResolutionConfig {
 /// # Returns
 /// * `ResolvedCredentials::Account(account)` - Use the specified stored account
 /// * `ResolvedCredentials::EnvironmentFallback` - No stored account; use env vars
+///
+/// # Errors
+/// An explicit `--account <name>` request fails closed: if the registry cannot
+/// be loaded, or the named account is not in it, this returns an error rather
+/// than falling back to environment credentials, so a pinned identity is never
+/// silently replaced by an ambient one. A registry that cannot be loaded still
+/// falls back to `EnvironmentFallback` when no account was explicitly requested
+/// (priority 6 above).
 pub async fn resolve_account(
     credentials_config: &CredentialsConfig,
     resolution_config: &AccountResolutionConfig,
 ) -> Result<ResolvedCredentials> {
     let registry = AccountRegistry::new(credentials_config.clone());
 
-    // Try to load the registry; if it fails or is empty, fall back to env vars
-    if let Err(e) = registry.load().await {
-        debug!(
-            "Failed to load account registry (falling back to env vars): {}",
-            e
+    // Try to load the registry; if it fails or is empty, fall back to env vars.
+    //
+    // An implicit launch may legitimately have no readable registry, and
+    // priority 6 below is exactly that documented fallback. An explicit
+    // `--account <name>` request is different: the user pinned one identity, so
+    // an unreadable registry must not silently launch the agent under whatever
+    // ambient `OPENAI_API_KEY`/`ANTHROPIC_API_KEY` happens to be exported. That
+    // case fails closed.
+    //
+    // Neither branch reports the load error itself, in an error or in a log.
+    // `ah_credentials::Error::Toml` renders the TOML decoder diagnostic, which
+    // quotes the offending line of `accounts.toml` verbatim — and that line can
+    // be a secret. `CredentialReferenceError` is this crate's existing
+    // secret-free classification for an unreadable credential store (see
+    // `ah_credentials::references`); reuse it rather than leaking the registry
+    // source to a user-facing error or a DEBUG sink.
+    if registry.load().await.is_err() {
+        if let Some(account_name) = &resolution_config.explicit_account {
+            debug!(
+                "Failed to load account registry while resolving explicit account '{}'",
+                account_name
+            );
+            return Err(ah_credentials::CredentialReferenceError::Unavailable).with_context(|| {
+                format!(
+                    "Account '{}' was explicitly requested, but the credential account registry could not be loaded. \
+                     Repair or restore the registry, or run 'ah credentials list' to inspect it.",
+                    account_name
+                )
+            });
+        }
+        warn!(
+            agent = ?resolution_config.agent,
+            "Could not load the credential account registry; continuing with environment credentials. Run 'ah health' to diagnose the account registry."
         );
         return Ok(ResolvedCredentials::EnvironmentFallback);
     }
@@ -497,6 +533,201 @@ mod tests {
                 panic!("Expected Account, got EnvironmentFallback");
             }
         }
+    }
+
+    /// Verifies an explicit `--account` request never degrades into ambient
+    /// environment credentials when the account registry cannot be loaded.
+    ///
+    /// A corrupt or unreadable `accounts.toml` must not silently launch the
+    /// agent under a different provider identity than the one the user pinned.
+    /// The implicit (no `--account`) path must keep falling back to the
+    /// environment, which is documented priority 6 of the resolution chain.
+    /// The implicit fallback must announce itself at WARN so the downgrade is
+    /// not invisible, and neither path may leak the registry source — which can
+    /// be a secret — into a returned error or into captured tracing.
+    #[tokio::test]
+    async fn test_explicit_account_registry_error_cannot_fall_back() {
+        use tracing::instrument::WithSubscriber as _;
+        struct FailureLog(std::path::PathBuf);
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let bytes = std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or_default();
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "test log: {} ({bytes} bytes)",
+                        self.0.display()
+                    );
+                }
+            }
+        }
+        // One combined sink: neither the explicit rejection nor the implicit
+        // fallback may record the registry source, so a single log covering
+        // both paths is the stronger assertion.
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-explicit-account-registry-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log_path, "starting explicit registry failure regression\n").unwrap();
+        let _failure_log = FailureLog(log_path.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(std::sync::Mutex::new(
+                std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
+            ))
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let registry = AccountRegistry::new(config.clone());
+        let account = make_account("selected", AgentSoftware::Codex, AccountStatus::Active);
+        registry.add_account(account.clone()).await.unwrap();
+        registry.save().await.unwrap();
+
+        let mut resolution = AccountResolutionConfig {
+            explicit_account: Some(account.name.clone()),
+            agent: account.agent,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+        assert!(
+            matches!(
+                resolve_account(&config, &resolution)
+                    .with_subscriber(dispatch.clone())
+                    .await
+                    .unwrap(),
+                ResolvedCredentials::Account(selected) if *selected == account
+            ),
+            "valid explicit account must resolve; log: {}",
+            log_path.display()
+        );
+
+        std::fs::write(
+            config.accounts_file().unwrap(),
+            "secret = source-line-secret-canary INVALID",
+        )
+        .unwrap();
+
+        for unreadable_directory in [false, true] {
+            if unreadable_directory {
+                std::fs::remove_file(config.accounts_file().unwrap()).unwrap();
+                std::fs::create_dir(config.accounts_file().unwrap()).unwrap();
+            }
+
+            resolution.explicit_account = Some(account.name.clone());
+            let error = resolve_account(&config, &resolution)
+                .with_subscriber(dispatch.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ah_credentials::CredentialReferenceError>(),
+                Some(&ah_credentials::CredentialReferenceError::Unavailable),
+                "registry failure must be typed and fail closed; log: {}",
+                log_path.display()
+            );
+            assert!(
+                format!("{error:#}").contains(&account.name),
+                "explicit rejection must name the requested account; log: {}",
+                log_path.display()
+            );
+            assert!(
+                !format!("{error:?} {error:#}").contains("canary"),
+                "registry source must not leak; log: {}",
+                log_path.display()
+            );
+
+            resolution.explicit_account = None;
+            assert!(
+                matches!(
+                    resolve_account(&config, &resolution)
+                        .with_subscriber(dispatch.clone())
+                        .await
+                        .unwrap(),
+                    ResolvedCredentials::EnvironmentFallback
+                ),
+                "implicit initial selection fallback must remain unchanged; log: {}",
+                log_path.display()
+            );
+        }
+
+        drop(dispatch);
+        let captured = std::fs::read_to_string(&log_path).unwrap();
+        assert!(captured.contains("Using explicitly specified account"));
+        // The implicit fallback silently substitutes ambient environment
+        // credentials for the user's stored identity, so it must stay visible
+        // at default verbosity. Pin both halves: the operator-facing text, and
+        // the level, so the event cannot regress to a DEBUG sink nobody reads.
+        const FALLBACK_MESSAGE: &str = "Could not load the credential account registry; continuing with environment credentials.";
+        let fallback_lines: Vec<&str> =
+            captured.lines().filter(|line| line.contains(FALLBACK_MESSAGE)).collect();
+        assert!(
+            !fallback_lines.is_empty(),
+            "implicit fallback must still report the documented env-var fallback; log: {}",
+            log_path.display()
+        );
+        for line in &fallback_lines {
+            assert!(
+                line.contains("WARN"),
+                "implicit fallback must be reported at WARN, not a lower level; got {line:?}; log: {}",
+                log_path.display()
+            );
+        }
+        // The message must stand on its own: `ah_credentials::Error::Toml`
+        // renders the offending `accounts.toml` line verbatim, so raising the
+        // level must not smuggle the registry source along with it.
+        //
+        // This assertion is deliberately over the WHOLE capture, not per matched
+        // line. `toml::de::Error` renders a multi-line diagnostic, and the
+        // offending source lands on a continuation line that does not contain
+        // the fallback message -- a per-line filter looks precise and detects
+        // nothing. A control that injected the load error as a field here
+        // passed every per-line check while writing
+        // `1 | secret = source-line-secret-canary INVALID` into the log.
+        assert!(
+            !captured.contains("canary"),
+            "neither explicit rejection nor implicit fallback may log malformed secret source; log: {}",
+            log_path.display()
+        );
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
+            "valid explicit account resolved; corrupt/unreadable registry failed closed without source leakage; implicit fallback preserved"
+        )
+        .unwrap();
+    }
+
+    /// Verifies a registry that fails to load still yields the documented
+    /// environment fallback when no account was explicitly requested.
+    ///
+    /// This is the regression guarding against over-correcting the explicit
+    /// fail-closed guard into a fail-closed path for users with no usable
+    /// registry at all.
+    #[tokio::test]
+    async fn test_registry_load_failure_without_explicit_account_falls_back_to_env() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+
+        let registry = AccountRegistry::new(config.clone());
+        let account = make_account("unused", AgentSoftware::Codex, AccountStatus::Active);
+        registry.add_account(account).await.unwrap();
+        registry.save().await.unwrap();
+        std::fs::write(
+            config.accounts_file().unwrap(),
+            "this is = not valid toml [",
+        )
+        .unwrap();
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: None,
+            agent: AgentSoftware::Codex,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+
+        let result = resolve_account(&config, &resolution_config).await.unwrap();
+        assert!(matches!(result, ResolvedCredentials::EnvironmentFallback));
     }
 
     /// Verifies fallback to environment when no accounts exist.

@@ -1,0 +1,42 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Executable inventories and formal-model tooling for Agent Session
+//! Supervision. Runtime persistence and reconciliation deliberately land in
+//! later milestones; this crate makes M0 coverage omissions fail closed.
+
+pub mod canonical_launch;
+pub mod inventory;
+pub mod launch;
+pub mod model_check;
+pub mod production_inventory;
+pub mod requirements;
+pub mod runtime;
+
+pub use canonical_launch::{CanonicalLaunchIntent, CanonicalLaunchPolicyInputs};
+pub use inventory::{
+    AGENT_RECOVERY_INVENTORY, AgentRecoveryInventoryEntry, COMMON_COORDINATOR_PATH,
+    CURRENT_BEHAVIOR_CHARACTERIZATIONS, CapabilityEvidence, CurrentBehaviorCharacterization,
+    CurrentBehaviorKind, CurrentBehaviorVerdict, IfBranch, ImplementationStatus, RustItemKind,
+    SESSION_SURFACE_INVENTORY, SessionSurface, SessionSurfaceInventoryEntry, SurfaceEvidence,
+    render_capability_report_markdown, validate_agent_inventory, validate_surface_inventory,
+};
+pub use launch::{
+    AttestedManagedLaunch, AuthorizedManagedSpawn, DelegatedManagedLaunch,
+    MANAGED_LAUNCH_DELEGATION_ENV, ManagedLaunchCapability, ManagedLaunchCoordinator,
+    PreparedLaunchAttestation,
+};
+pub use model_check::{
+    ExpectedModelOutcome, ModelCase, ModelCaseReport, ModelCheckReport, ModelSuite,
+    TLA2TOOLS_SHA256, TLA2TOOLS_VERSION, run_model_suite,
+};
+pub use production_inventory::{
+    PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification, ProductionLaunchInventoryEntry,
+    ProductionLaunchSurface, validate_production_launch_inventory,
+};
+pub use requirements::{
+    REQUIREMENT_TEST_MANIFEST, RequirementOwner, RequirementOwnerStatus, RequirementTestMapping,
+    RequirementValidationError, VerificationRegistryEntry, parse_milestone_verification_registry,
+    validate_requirement_manifest,
+};
+pub use runtime::{ResolvedManagedRuntime, resolve_current_managed_runtime};

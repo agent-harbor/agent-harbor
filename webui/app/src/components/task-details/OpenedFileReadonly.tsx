@@ -4,7 +4,7 @@
  *
  * OpenedFileReadonly -- the read-only file view shown in the Task Details files
  * sidebar when a click-to-open link resolves to an unmodified file
- * (see `specs/Public/Click-To-Open-File.md`, §WebUI).
+ * (see `specs/Click-To-Open-File.md`, §WebUI).
  */
 
 import { Show, type JSX } from 'solid-js';

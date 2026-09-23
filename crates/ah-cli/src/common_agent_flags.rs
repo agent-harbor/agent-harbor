@@ -235,7 +235,7 @@ pub struct CommonAgentFlags {
     /// Strategy for selecting an account when multiple are available and
     /// `--account` is not given. Overrides `accounts.toml` for this
     /// invocation. One of: `default` | `round-robin` | `highest-limit` |
-    /// `auto`. See `specs/Public/Credentials-Management.md` for the
+    /// `auto`. See `specs/Credentials-Management.md` for the
     /// policy description. Has no effect when `--account` pins a single
     /// account.
     #[arg(long = "accounts-strategy", value_name = "STRATEGY")]
@@ -313,7 +313,7 @@ pub struct CommonAgentFlags {
     /// Working copy mode for filesystem isolation.
     ///
     /// Defaults to `auto`, which per
-    /// `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration"
+    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Configuration"
     /// means "guarantee source isolation via CoW overlay when available, fall
     /// back to a worktree with a diagnostic otherwise" (i.e. never `in-place`).
     /// Accepted values: `auto|cow-overlay|worktree|in-place`. The legacy alias
@@ -325,7 +325,7 @@ pub struct CommonAgentFlags {
     /// Filesystem snapshot provider.
     ///
     /// Defaults to `auto`, which per
-    /// `specs/Public/FS-Snapshots/FS-Snapshots-Overview.md` §"Provider
+    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Provider
     /// Selection (Auto)" evaluates providers in the order ZFS → Btrfs →
     /// AgentHarborFS → Git and picks the highest-scoring one. When a CoW overlay is
     /// requested but only Git qualifies, the orchestrator falls back to a
@@ -377,7 +377,7 @@ pub struct CommonAgentFlags {
     /// [`crate::agent::extras_launch::resolve_launch_enablement`]): the effective
     /// session-affecting set = merged `extras.<name>.enabled` union + `--with` /
     /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
-    /// `specs/Public/Extras.md`.
+    /// `specs/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
 
@@ -389,7 +389,7 @@ pub struct CommonAgentFlags {
     /// **EX14** — attach a session-affecting Extra to a specific ROLE (a
     /// session-loop sub-agent or a review role) for this launch. Format
     /// `ROLE:EXTRA[:key=value]`; repeatable. Only `affects_sessions = true`
-    /// Extras are eligible per-role. See `specs/Public/Extras.md` §"Per-Role &
+    /// Extras are eligible per-role. See `specs/Extras.md` §"Per-Role &
     /// Sub-Agent Extras".
     #[arg(long = "role-with", value_name = "ROLE:EXTRA")]
     pub role_with_extras: Vec<String>,
@@ -416,7 +416,7 @@ pub struct CommonAgentFlags {
     /// One of `off | on | strict`. `strict` fails closed on outbound bodies it
     /// cannot fully scan and is rejected together with `--no-monitoring` because
     /// the proxy must be in path. See
-    /// `specs/Public/Outbound-Secret-Shielding.md`.
+    /// `specs/Outbound-Secret-Shielding.md`.
     #[arg(long = "secret-shield", value_name = "off|on|strict")]
     pub secret_shield: Option<ah_config_types::secret_shielding::SecretShieldMode>,
 
@@ -437,7 +437,7 @@ pub struct CommonAgentFlags {
 
     /// Comma-separated allowlist of privileged commands that may run with `sudo`
     /// without prompting (still audited). Supplying this ARMS the sudo broker.
-    /// See `specs/Public/Sandboxing/Sudo-Broker.md`.
+    /// See `specs/Sandboxing/Sudo-Broker.md`.
     #[arg(long = "allowed-sudo-commands", value_name = "PATTERNS")]
     pub allowed_sudo_commands: Option<String>,
 
@@ -457,7 +457,7 @@ pub struct CommonAgentFlags {
 
     /// Permit the agent to request runtime access to a network domain via
     /// `ah agent request-domain`. Arms the egress broker (EG0). Security-critical
-    /// (monotonic policy floor). See specs/Public/Sandboxing/Egress-Broker.md.
+    /// (monotonic policy floor). See specs/Sandboxing/Egress-Broker.md.
     #[arg(long = "allow-dynamic-domains")]
     pub allow_dynamic_domains: bool,
 

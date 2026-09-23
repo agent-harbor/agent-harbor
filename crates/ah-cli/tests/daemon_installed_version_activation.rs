@@ -8,7 +8,7 @@
 #![cfg(unix)]
 
 use ah_activation_store::{ActivationStore, LiveReference, LiveReferenceKind, VersionId};
-use ah_cli::daemon::{DaemonSubcommands, InstalledVersionStorageMode};
+use ah_cli::daemon::InstalledVersionStorageMode;
 use ah_cli::{Cli, Commands};
 use clap::Parser;
 use serde_json::Value;
@@ -27,7 +27,7 @@ fn daemon_activate_installed_version_cli_parses_contract_flags() {
     let log = TestLog::new("daemon_activate_installed_version_cli_parses_contract_flags");
     let cli = Cli::try_parse_from([
         "ah",
-        "daemon",
+        "server",
         "activate-installed-version",
         "--installed-version-dir",
         "/nix/store/hash-agent-harbor",
@@ -48,10 +48,10 @@ fn daemon_activate_installed_version_cli_parses_contract_flags() {
     ])
     .unwrap_or_else(|error| panic!("parse failed: {error}; {}", log.failure_hint()));
 
-    let Some(Commands::Daemon(args)) = cli.command else {
-        panic!("expected daemon command; {}", log.failure_hint());
+    let Some(Commands::Server(args)) = cli.command else {
+        panic!("expected server command; {}", log.failure_hint());
     };
-    let DaemonSubcommands::ActivateInstalledVersion(args) = args.command else {
+    let Some(ah_cli::server::ServerCommands::ActivateInstalledVersion(args)) = args.command else {
         panic!(
             "expected activate-installed-version subcommand; {}",
             log.failure_hint()
@@ -97,7 +97,7 @@ fn daemon_cleanup_installed_version_cli_parses_contract_flags() {
     let log = TestLog::new("daemon_cleanup_installed_version_cli_parses_contract_flags");
     let cli = Cli::try_parse_from([
         "ah",
-        "daemon",
+        "server",
         "cleanup-installed-version",
         "--activation-store",
         "/home/test/.local/state/agent-harbor/activation-store",
@@ -108,10 +108,10 @@ fn daemon_cleanup_installed_version_cli_parses_contract_flags() {
     ])
     .unwrap_or_else(|error| panic!("parse failed: {error}; {}", log.failure_hint()));
 
-    let Some(Commands::Daemon(args)) = cli.command else {
-        panic!("expected daemon command; {}", log.failure_hint());
+    let Some(Commands::Server(args)) = cli.command else {
+        panic!("expected server command; {}", log.failure_hint());
     };
-    let DaemonSubcommands::CleanupInstalledVersion(args) = args.command else {
+    let Some(ah_cli::server::ServerCommands::CleanupInstalledVersion(args)) = args.command else {
         panic!(
             "expected cleanup-installed-version subcommand; {}",
             log.failure_hint()
@@ -280,7 +280,7 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
     let ah = assert_cmd::cargo::cargo_bin!("ah");
     let old_output = Command::new(ah)
         .args([
-            "daemon",
+            "server",
             "activate-installed-version",
             "--installed-version-dir",
             old_version_dir.to_str().expect("old version dir utf8"),
@@ -296,7 +296,7 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
             pid_file.to_str().expect("pid file utf8"),
         ])
         .output()
-        .expect("run old managed ah daemon activate-installed-version");
+        .expect("run old managed ah server activate-installed-version");
     write_output(&mut log, "old_managed", &old_output);
     assert!(
         old_output.status.success(),
@@ -316,7 +316,7 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
 
     let new_output = Command::new(ah)
         .args([
-            "daemon",
+            "server",
             "activate-installed-version",
             "--installed-version-dir",
             new_version_dir.to_str().expect("new version dir utf8"),
@@ -332,7 +332,7 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
             pid_file.to_str().expect("pid file utf8"),
         ])
         .output()
-        .expect("run new managed ah daemon activate-installed-version");
+        .expect("run new managed ah server activate-installed-version");
     write_output(&mut log, "new_managed", &new_output);
     assert!(
         new_output.status.success(),
@@ -621,13 +621,13 @@ fn daemon_cleanup_external_immutable_reports_not_managed_without_deleting_files(
 fn daemon_activate_root_hidden_alias_remains_compatible() {
     let mut log = TestLog::new("daemon_activate_root_hidden_alias_remains_compatible");
     let help = Command::new(assert_cmd::cargo::cargo_bin!("ah"))
-        .args(["daemon", "--help"])
+        .args(["server", "--help"])
         .output()
-        .expect("run ah daemon --help");
+        .expect("run ah server --help");
     write_output(&mut log, "help", &help);
     assert!(
         help.status.success(),
-        "daemon help failed; {}",
+        "server help failed; {}",
         log.failure_hint()
     );
     let help_stdout = String::from_utf8_lossy(&help.stdout);
@@ -648,7 +648,7 @@ fn daemon_activate_root_hidden_alias_remains_compatible() {
 
     let alias_output = Command::new(assert_cmd::cargo::cargo_bin!("ah"))
         .args([
-            "daemon",
+            "server",
             "activate-root",
             "--runtime-root",
             version_dir.to_str().expect("version dir utf8"),
@@ -725,7 +725,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
         activation_script.contains(
             "/nix/store/hash-nix/bin/nix-store --add-root /tmp/ah-state/nix-gcroots/daemon-hash-agent-harbor --indirect --realise /nix/store/hash-agent-harbor"
         )
-            && activation_script.contains("/nix/store/hash-agent-harbor/bin/ah daemon activate-installed-version")
+            && activation_script.contains("/nix/store/hash-agent-harbor/bin/ah server activate-installed-version")
             && activation_script.contains("--installed-version-dir /nix/store/hash-agent-harbor")
             && activation_script.contains("--storage-mode external-immutable")
             && activation_script.contains("--runtime-channel nix")
@@ -754,7 +754,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     );
     assert_eq!(
         evaluated["service"]["Service"]["ExecStart"],
-        "/nix/store/hash-agent-harbor/bin/ah daemon serve",
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop",
         "service ExecStart should use package ah; {}",
         log.failure_hint()
     );
@@ -859,7 +859,7 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
             "--scope",
             "--collect",
             "--unit=\"agent-harbor-activate-installed-version-$$\"",
-            "/nix/store/hash-agent-harbor/bin/ah daemon activate-installed-version",
+            "/nix/store/hash-agent-harbor/bin/ah server activate-installed-version",
             "--installed-version-dir /nix/store/hash-agent-harbor",
             "--storage-mode external-immutable",
             "--runtime-channel nix",
@@ -885,7 +885,7 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
     );
     assert_eq!(
         service["serviceConfig"]["ExecStart"],
-        "/nix/store/hash-agent-harbor/bin/ah daemon serve",
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop",
         "NixOS user service ExecStart should use package ah; {}",
         log.failure_hint()
     );
@@ -982,14 +982,14 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
             "export AH_RUNTIME_GC_ROOT=\"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots/daemon-hash-agent-harbor\"",
             "export AH_NIX_GC_ROOTS_DIR=\"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots\"",
             "export AH_NIX_STORE_BIN=/nix/store/hash-nix/bin/nix-store",
-            "export AH_DAEMON_PID_FILE=\"/Users/test/Library/Application Support/Agent Harbor/daemon.pid\"",
-            "/nix/store/hash-agent-harbor/bin/ah daemon activate-installed-version",
+            "export AH_DAEMON_PID_FILE=\"/Users/test/Library/Application Support/Agent Harbor/server.pid\"",
+            "/nix/store/hash-agent-harbor/bin/ah server activate-installed-version",
             "--installed-version-dir /nix/store/hash-agent-harbor",
             "--storage-mode external-immutable",
             "--runtime-channel nix",
             "--activation-store \"/Users/test/Library/Application Support/Agent Harbor/activation-store\"",
             "--runtime-pin \"/Users/test/Library/Application Support/Agent Harbor/nix-gcroots/daemon-hash-agent-harbor\"",
-            "--pid-file \"/Users/test/Library/Application Support/Agent Harbor/daemon.pid\"",
+            "--pid-file \"/Users/test/Library/Application Support/Agent Harbor/server.pid\"",
         ],
         &log,
     );
@@ -1007,10 +1007,11 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         service_config["ProgramArguments"],
         serde_json::json!([
             "/run/current-system/sw/bin/ah",
-            "daemon",
-            "serve",
+            "server",
+            "start",
+            "--no-access-point-loop",
             "--pid-file",
-            "/Users/test/Library/Application Support/Agent Harbor/daemon.pid",
+            "/Users/test/Library/Application Support/Agent Harbor/server.pid",
         ]),
         "LaunchAgent should execute package ah directly; {}",
         log.failure_hint()
@@ -1057,7 +1058,7 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         ("AH_BIN", "/run/current-system/sw/bin/ah"),
         (
             "AH_DAEMON_PID_FILE",
-            "/Users/test/Library/Application Support/Agent Harbor/daemon.pid",
+            "/Users/test/Library/Application Support/Agent Harbor/server.pid",
         ),
     ] {
         assert_eq!(
@@ -1280,7 +1281,7 @@ fn nix_agent_harbor_package_includes_linux_vm_session_runtime_tools() {
         &log,
     );
 
-    let packaging = read_repo("specs/Public/Packaging.md");
+    let packaging = read_repo("specs/Packaging.md");
     assert_contains_all(
         "Packaging.md Linux VM session tool contract",
         &packaging,
@@ -1454,7 +1455,7 @@ fn nixpkgs_package_exports_same_activation_contract() {
 #[test]
 fn m2_milestone_and_package_docs_track_nix_activation_contract() {
     let log = TestLog::new("m2_milestone_and_package_docs_track_nix_activation_contract");
-    let milestones = read_repo("specs/Public/Installed-Version-Activation.milestones.org");
+    let milestones = read_repo("milestones/Installed-Version-Activation.milestones.org");
     let m2 = org_milestone_section(&milestones, "M2")
         .expect("Installed-Version-Activation.milestones.org must contain M2");
     assert_contains_all(
@@ -1506,7 +1507,7 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
         &log,
     );
 
-    let packaging = read_repo("specs/Public/Packaging.md");
+    let packaging = read_repo("specs/Packaging.md");
     assert_contains_all(
         "Packaging.md Nix contract",
         &packaging,
@@ -1521,7 +1522,7 @@ fn m2_milestone_and_package_docs_track_nix_activation_contract() {
         &log,
     );
 
-    let hot_upgrades = read_repo("specs/Public/Daemon-Hot-Upgrades.md");
+    let hot_upgrades = read_repo("specs/Daemon-Hot-Upgrades.md");
     assert_contains_all(
         "Daemon-Hot-Upgrades.md Nix contract",
         &hot_upgrades,
@@ -1670,7 +1671,7 @@ let
       applicationSupportDir = "/Users/test/Library/Application Support/Agent Harbor";
       activationStore = "/Users/test/Library/Application Support/Agent Harbor/activation-store";
       gcRootsDir = "/Users/test/Library/Application Support/Agent Harbor/nix-gcroots";
-      pidFile = "/Users/test/Library/Application Support/Agent Harbor/daemon.pid";
+      pidFile = "/Users/test/Library/Application Support/Agent Harbor/server.pid";
       logDir = "/Users/test/Library/Logs/Agent Harbor";
       nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
       launchAgentAh = "/run/current-system/sw/bin/ah";
@@ -1749,7 +1750,7 @@ fn run_external_immutable_activation(
 ) -> Output {
     let output = Command::new(ah)
         .args([
-            "daemon",
+            "server",
             "activate-installed-version",
             "--installed-version-dir",
             version_dir.to_str().expect("version dir utf8"),
@@ -1763,7 +1764,7 @@ fn run_external_immutable_activation(
             pid_file.to_str().expect("pid file utf8"),
         ])
         .output()
-        .expect("run ah daemon activate-installed-version");
+        .expect("run ah server activate-installed-version");
     write_output(log, label, &output);
     output
 }
@@ -1777,7 +1778,7 @@ fn run_cleanup_managed(
 ) -> Output {
     let output = Command::new(ah)
         .args([
-            "daemon",
+            "server",
             "cleanup-installed-version",
             "--storage-mode",
             "managed",
@@ -1787,7 +1788,7 @@ fn run_cleanup_managed(
             activation_store.to_str().expect("activation store utf8"),
         ])
         .output()
-        .expect("run ah daemon cleanup-installed-version --storage-mode managed");
+        .expect("run ah server cleanup-installed-version --storage-mode managed");
     write_output(log, label, &output);
     output
 }
@@ -1801,7 +1802,7 @@ fn run_cleanup_external_immutable(
 ) -> Output {
     let output = Command::new(ah)
         .args([
-            "daemon",
+            "server",
             "cleanup-installed-version",
             "--storage-mode",
             "external-immutable",
@@ -1811,7 +1812,7 @@ fn run_cleanup_external_immutable(
             activation_store.to_str().expect("activation store utf8"),
         ])
         .output()
-        .expect("run ah daemon cleanup-installed-version --storage-mode external-immutable");
+        .expect("run ah server cleanup-installed-version --storage-mode external-immutable");
     write_output(log, label, &output);
     output
 }
@@ -1927,8 +1928,18 @@ impl TestLog {
     fn new(test_name: &str) -> Self {
         let log_dir = repo_root().join("target/test-logs/ah-cli");
         fs::create_dir_all(&log_dir).expect("create log dir");
+        // The log name has to be unique per run, not just per process:
+        // `TEST_NONCE` restarts at 0 in every process and Windows recycles
+        // PIDs aggressively, so `<test>-<pid>-<nonce>` could name a log left
+        // behind by an earlier run, and `create_new` then aborted the test
+        // before its body ran. The wall-clock stamp separates runs that reuse
+        // a PID; the nonce keeps logs distinct inside one process.
+        let run_stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
         let path = log_dir.join(format!(
-            "{test_name}-{}-{}.log",
+            "{test_name}-{}-{run_stamp}-{}.log",
             std::process::id(),
             TEST_NONCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1936,7 +1947,7 @@ impl TestLog {
             .create_new(true)
             .write(true)
             .open(&path)
-            .expect("create test log");
+            .unwrap_or_else(|error| panic!("create test log {}: {error}", path.display()));
         writeln!(file, "test_name={test_name}").expect("write test log header");
         Self { path, file }
     }

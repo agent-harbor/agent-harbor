@@ -1027,7 +1027,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // Transparent capture needs two things from the host: a way to redirect the
     // agent's outbound connects at the MITM listener, and a PROCESS-SCOPED way to
     // make the agent trust the per-session MITM CA (the spec forbids installing a
-    // global root — see specs/Public/LLM-Request-Capture.md "Process-Scoped Trust
+    // global root — see specs/LLM-Request-Capture.md "Process-Scoped Trust
     // Injection").
     //
     // Both exist on macOS, Linux AND Windows for the environment-based redirect
@@ -1136,7 +1136,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // `--agent`, no tee. The slug is the proxy's canonical agent identifier; the
     // corpus dir is chosen by the operator at `from-log` time, so this stamp is
     // provenance metadata that keeps the live and mock stacks convergent.
-    // @spec specs/Public/Agent-Request-Fixtures.md
+    // @spec specs/Agent-Request-Fixtures.md
     wrapper_args.push("--agent".to_string());
     wrapper_args.push(agent.proxy_agent_type().to_string());
     if let Some(version) = agent_version.map(str::trim).filter(|v| !v.is_empty()) {
@@ -1153,7 +1153,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // connect-redirect). For the ACP two-hop chain (`--agent acp`) the guard must
     // SURVIVE to the acp-client and `spawn_and_initialize` strips it at the final
     // hop, so this is NOT emitted for Acp.
-    // @spec specs/Public/SSH-Remote-Sessions.md §4.5
+    // @spec specs/SSH-Remote-Sessions.md §4.5
     if !matches!(agent, AgentSoftware::Acp) {
         wrapper_args.push("--strip-cmdtrace-skip-guard".to_string());
     }
@@ -1192,7 +1192,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     //     only the declared tool command routes remote.
     // ACP agents own their own allowlist in the ACP client (populated from
     // `session/update` frames), so the native gate does not fire for `Acp`.
-    // @spec specs/Public/Proxy-Driven-Command-Routing.md
+    // @spec specs/Proxy-Driven-Command-Routing.md
     if matches!(
         agent,
         AgentSoftware::Gemini
@@ -1438,6 +1438,21 @@ fn recording_backend_for(
     RecordingBackend::FullRecorder
 }
 
+/// Preserve the current direct-launcher ownership boundary explicitly: the
+/// invoking `ah <agent>` process awaits the recorded child's lifetime and
+/// returns its result, so the launcher never returns while the recorded child
+/// is still running. M4 can replace this seam with a supervisor-owned runner
+/// without relying on an implicit control-flow property hidden in a macro.
+///
+/// @spec specs/Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery
+#[inline]
+pub(crate) async fn await_direct_launcher_owned_recorded_child<F, T>(future: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    future.await
+}
+
 /// Generate a direct-launcher Args struct for a specific agent.
 macro_rules! define_agent_launcher {
     ($struct_name:ident, $agent:expr, $doc:literal) => {
@@ -1643,7 +1658,7 @@ macro_rules! define_agent_launcher {
                     // client uses the 120 s daemon-discovery budget and would
                     // hang the whole recording session for the full launch
                     // timeout otherwise (see
-                    // `ah_daemon::recorder::DaemonSessionClient::close`).
+                    // `ah_server::recorder::DaemonSessionClient::close`).
                     if std::env::var("AH_TASK_MANAGER_SOCKET")
                         .ok()
                         .filter(|value| !value.is_empty())
@@ -1651,7 +1666,10 @@ macro_rules! define_agent_launcher {
                     {
                         record_args.task_manager_socket = None;
                     }
-                    ah_tui::record::execute_with_passthrough_api(record_args).await
+                    await_direct_launcher_owned_recorded_child(
+                        ah_tui::record::execute_with_passthrough_api(record_args),
+                    )
+                    .await
                 } else {
                     // Full recorder mode: need TuiDependencies.
                     // Use the headless recording dependencies to avoid the
@@ -1676,7 +1694,10 @@ macro_rules! define_agent_launcher {
                         Default::default(), // tui config
                     )
                     .await?;
-                    ah_tui::record::execute(deps, record_args).await
+                    await_direct_launcher_owned_recorded_child(
+                        ah_tui::record::execute(deps, record_args),
+                    )
+                    .await
                 }
             }
         }
@@ -1760,6 +1781,43 @@ mod tests {
     #[cfg(unix)]
     use std::time::{Duration, Instant};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Characterize — not approve — the current direct-launcher ownership
+    /// boundary: the invoking process stays pending for exactly as long as the
+    /// recorded child future does, and surfaces the child's own result.
+    ///
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery
+    #[tokio::test]
+    async fn test_session_supervision_current_direct_launcher_owns_recorded_child_lifetime() {
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let owner = tokio::spawn(async move {
+            await_direct_launcher_owned_recorded_child(async move {
+                polled_tx.send(()).expect("signal child future was polled");
+                release_rx.await.expect("release delayed child future");
+                Ok::<_, &'static str>("child-finished")
+            })
+            .await
+        });
+
+        polled_rx.await.expect("child future reached controlled barrier");
+        assert!(
+            !owner.is_finished(),
+            "the production ownership seam must remain pending with its child"
+        );
+        release_tx.send(()).expect("release owned child future");
+        assert_eq!(
+            owner.await.expect("join direct-launch owner"),
+            Ok("child-finished")
+        );
+
+        let log = write_test_log(
+            "test_session_supervision_current_direct_launcher_owns_recorded_child_lifetime",
+            "status=passed owner=invoking-direct-launcher delayed=true production_branches=2 awaited_result=child-finished\n",
+        );
+        assert!(log.is_file(), "{}", log_failure_hint(&log));
+    }
 
     struct EnvGuard {
         key: std::borrow::Cow<'static, str>,

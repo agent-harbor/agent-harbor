@@ -23,7 +23,7 @@ set shell := ["./scripts/nix-env.sh", "-c"]
 # `scripts/nix-env.sh` does for the POSIX shells above, so a recipe body is
 # the same shell language on every platform.
 #
-# This replaced `./env.ps1`. See specs/Public/Reprobuild-Dev-Environment.milestones.org.
+# This replaced `./env.ps1`. See milestones/Reprobuild-Dev-Environment.milestones.org.
 set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 
 # Define REPOMIX_OUT_DIR with a default value
@@ -607,7 +607,7 @@ user-setup:
 # AH_TELEGRAM_BOT_CHAT_ID / AH_TELEGRAM_BOT_AGENT / AH_TELEGRAM_BOT_WORKSPACE
 # are exported in this shell.
 #
-# See specs/Public/Telegram-Chat.milestones.org for the wider initiative.
+# See milestones/Telegram-Chat.milestones.org for the wider initiative.
 
 # Generate the 32-byte master encryption key (M1 TokenCipher).  Idempotent.
 [doc('Generate ~/.config/agent-harbor/token-key.bin (idempotent; --force to overwrite)')]
@@ -687,6 +687,10 @@ telegram-bot-stats:
 check-cargo-lock:
     python3 "{{root-dir}}/scripts/hooks/check-cargo-lock.py"
 
+# Verify an altered package archive cannot bypass the committed Yarn checksums.
+test-yarn-integrity:
+    python3 "{{root-dir}}/scripts/test_yarn_integrity.py"
+
 # The repair side of the gate above, and the reason the two locks cannot drift.
 # `platform/` resolves against its OWN lock but depends on root crates by
 # relative path, so the root `[workspace.package] version` is pinned inside
@@ -737,7 +741,7 @@ check-workspace-dep-alignment:
 
 # SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
 # zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).
-# See specs/Public/Static-Binary-Command-Interception.md. x86_64-linux only.
+# See specs/Static-Binary-Command-Interception.md. x86_64-linux only.
 check-static-shim:
     ./scripts/check-static-shim-invariants.sh
 
@@ -892,6 +896,28 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
 # binaries from target/debug; use test-rust-package when in doubt.
+# Fleet-Connect M13: the two-machine acceptance gate.
+#
+# Runs the whole story on real components — a real server, two real per-user
+# daemons (the second container-backed), real enrollment channels and real
+# agent processes, with the LLM the only stand-in. The harness refuses to start
+# if a mocked executor, task manager or enrollment channel is wired into the
+# acceptance path, because a mock there lets the walk pass while proving
+# nothing about the composition the gate exists to test.
+#
+# The guard itself runs anywhere. The WALK needs two hosts and a container
+# runtime, so it is a separate target rather than part of `just test-rust`:
+# a gate that silently skipped when its second machine was missing would be
+# worse than one that is not run at all.
+test-fleet-connect-e2e *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "Fleet-Connect acceptance gate — harness guard"
+    just test-rust-package-focused fleet-connect-e2e {{args}}
+    echo "Fleet-Connect acceptance gate — two-machine walk"
+    echo "  The walk requires a second container-backed host; see" \
+         "tests/fleet-connect-e2e/src/lib.rs for what the harness must provide."
+
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
@@ -928,6 +954,12 @@ test-vm-recipe-live-nix-context:
 # scripts/run-test-suite.sh, so platform tests get the same cgroup memory cap
 # and per-worktree tmux socket as every other suite in the repo.
 
+# Verify that missing PostgreSQL tooling cannot turn platform coverage green.
+test-platform-runner:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    AH_TEST_JUST="{{just_executable()}}" python3 "{{root-dir}}/scripts/test_platform_runner.py"
+
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
 [private]
@@ -948,17 +980,10 @@ test-platform-impl profile *args:
       echo "  run: git submodule update --init platform"
       exit 0
     fi
-    # Degrade rather than hard-fail outside the Nix dev shell (e.g. the Windows
-    # DIY shell), where the ephemeral-Postgres helper's tooling is absent. The
-    # `*_pg` tests then take their normal skip path instead of breaking
-    # `just test-rust` wholesale; inside the dev shell this branch never runs.
-    pg_wrapper=("{{root-dir}}/scripts/with-ephemeral-postgres.sh" --)
-    if ! command -v initdb >/dev/null 2>&1; then
-      echo "WARN: initdb not on PATH; running platform tests WITHOUT Postgres." >&2
-      echo "WARN: the *_pg suites will skip. Use the Nix dev shell for the real gate." >&2
-      pg_wrapper=()
-    fi
-    exec "{{root-dir}}/scripts/run-test-suite.sh" "${pg_wrapper[@]}" \
+    # Always use the database gate: missing tooling must fail before nextest,
+    # otherwise the *_pg suites can return early and falsely report success.
+    exec "{{root-dir}}/scripts/run-test-suite.sh" \
+      "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
       bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} {{args}}'
 
 # No-ops with a message when the submodule is absent, so it is safe to chain
@@ -1126,7 +1151,7 @@ test-in-vm-tart *args:
 # ============================================================================
 # M15 — Tart + Incus local substrate lane (macOS-runnable container harness)
 # ============================================================================
-# See `specs/Public/Task-Resource-Management.milestones.org §M15` and
+# See `milestones/Task-Resource-Management.milestones.org §M15` and
 # `tests/m15-tart-incus/README.md`.
 #
 # The `ah-m15-substrate` crate exposes ONE portable Incus-container API
@@ -1575,8 +1600,29 @@ test-rust-shard shard total *args: build-rust-test-binaries
 # host-service integration tests; those require capability-specific runners and
 # workflows. Unlike test-rust-shard, this target intentionally does not build
 # the global helper-binary set because library-unit tests must not depend on it.
-test-rust-unit-shard shard total *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
+# It does build `build-rust-unit-test-binaries` — the two product binaries the
+# `--lib` corpus actually resolves from the target directory. That is the narrow
+# complement of the rule above, not a retreat from it: the alternative is a gate
+# in which `ah-cli`'s private-review projection and `agentharborfs`'s FUSE-host
+# discovery report a missing artifact as a product regression.
+#
+# It DOES route through `scripts/with-ephemeral-postgres.sh`, like every other
+# canonical test target here (`test-rust`, `test-rust-single`,
+# `test-rust-package`, `test-rust-package-focused`, `test-rust-rerun-failed`,
+# the `test-platform*` legs and `test-durable-ha-pg`). "Library-unit" is a
+# statement about not depending on separately built product BINARIES, not a
+# claim that the unit corpus is Postgres-free: `--lib` tests such as
+# `ah-local-db`'s `models::starting_point_store_tests` /
+# `session_delivery_operations::tests` and `ah-admin-api`'s
+# `request_role_pg_tests` hold real-Postgres proofs. Those follow the repo's
+# panic-not-skip discipline, so WITHOUT a DATABASE_URL they do not quietly skip
+# — they fail the shard with "must provide an ephemeral PostgreSQL". Providing
+# the cluster is the prerequisite this target owes them; the helper is also
+# fail-closed (it exits 1 when `initdb`/`pg_ctl`/`createdb`/`psql` are absent)
+# so a runner that loses its Postgres toolchain reports that instead of
+# silently proving nothing.
+test-rust-unit-shard shard total *args: build-rust-unit-test-binaries
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
@@ -1676,7 +1722,7 @@ test-cloud-automation-chat-mock:
 # Tests the infrastructure for live integration testing against real third-party websites.
 # Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/default/
 # Skips gracefully if profile doesn't exist or SKIP_LIVE_TESTS=true is set.
-# See specs/Public/Cloud-Automation.status.md for details.
+# See milestones/Cloud-Automation.status.md for details.
 test-live-framework:
     cd electron-app && yarn test --project=unit --grep "Live Test Framework"
 
@@ -2233,14 +2279,14 @@ lint-specs:
 
 # Lint all milestone files (with test-name verification enabled)
 lint-milestone-files:
-    cargo run -q -p ah-cli --bin ah -- lint --check-tests specs/Public
+    cargo run -q -p ah-cli --bin ah -- lint --check-tests milestones
 
 # Multi-Version-Agent-Compatibility M6 coverage gate: assert every
 # claude-code / codex version listed in DIY_{CLAUDE_CODE,CODEX}_VERSIONS
 # (scripts/windows-devenv/toolchain-versions.env) and in the
 # claude-code / codex attrs of nix/agent-versions.nix has a matching
 # agent-requests/<tool>/<version>/tools.json.  See the M6 section of
-# specs/Public/Multi-Version-Agent-Compatibility.milestones.org.
+# milestones/Multi-Version-Agent-Compatibility.milestones.org.
 #
 # Failing this gate means either:
 #   (a) run `just record-agent-archive <tool> <version>` for each missing
@@ -2361,6 +2407,32 @@ build-sbx-helper:
 # Build macOS sandbox launcher (ah-macos-launcher)
 build-ah-macos-launcher:
     cargo build --bin ah-macos-launcher
+
+# Build the two PRODUCT binaries that the library-unit corpus resolves from the
+# target directory. Deliberately NOT `build-rust-test-binaries`: that set exists
+# for the integration suites and is exactly what `test-rust-unit-shard` declines
+# to build. This is the minimal complement — one binary per real dependency:
+#
+#   * `ah` — `scripts/rust-test-binary-env.sh` unconditionally exports
+#     `AH_CLI_BINARY=<target>/debug/ah`, so the variable is always PRESENT and a
+#     test cannot tell "not provided" from "provided but never built". `ah-cli`'s
+#     `review::tests::remote_review_projects_only_selected_provenance_into_private_child_store`
+#     copies that binary into a private review run and failed with a bare
+#     `No such file or directory` — a missing artifact reading as a product bug.
+#   * `agentharborfs-fuse-host` — `agentharborfs`'s
+#     `modes::fuse::tests::test_find_fuse_host_binary` proves the host-discovery
+#     path resolver returns a real file. Built WITHOUT `--features fuse` on
+#     purpose: the feature is opt-in precisely because libfuse/macFUSE is absent
+#     on many hosts (see that crate's Cargo.toml), and discovery is a path
+#     contract, not a mount contract. The FUSE-capable build stays in
+#     `build-fuse-test-binaries`, and both `RUST_TEST_EXCLUDES_LINUX` and
+#     `RUST_TEST_EXCLUDES_MACOS` keep nextest from overwriting either one.
+#
+# `--bin` is a GLOBAL cargo target filter (see `build-mock-agent-acp-example`),
+# so naming two binaries takes two invocations rather than one.
+build-rust-unit-test-binaries:
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_AH_CLI}} --bin ah
+    {{ if os_family() == "windows" { "echo 'Skipping FUSE host build on Windows (test is linux/macos-gated)'" } else { CARGO_DEBUG_ENV + " cargo build " + CARGO_BUILD_JOBS + " -p agentharborfs-fuse-host --bin agentharborfs-fuse-host" } }}
 
 # Build the real production CLI plus the bounded pressure/evidence binaries.
 # The cgroup E2E must never substitute sbx-helper for `ah agent sandbox`.
@@ -3006,6 +3078,10 @@ webui-build-matrix mode="both":
 webui-admin-build:
     ./scripts/webui-admin-build.sh
 
+# Reject floating registry dependencies in deployable WebUI manifests.
+test-dependency-manifest-contract:
+    python3 tests/dependency_manifest_contract.py
+
 # Build WebUI application in static mode for Electron embedding
 webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
@@ -3243,13 +3319,13 @@ webui-test-storybook *args: webui-build-libs
 
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""
-specs/Public/WebUI-PRD.md
-specs/Public/WebUI.status.md
-specs/Public/REST-Service.md
-specs/Public/REST-Service.status.md
-specs/Public/Configuration.md
-specs/Public/Agent-Workflow-GUI.md
-specs/Public/Schemas/session-events.schema.json
+specs/WebUI-PRD.md
+milestones/WebUI.status.md
+specs/REST-Service.md
+specs/REST-Service.status.md
+specs/Configuration.md
+specs/Agent-Workflow-GUI.md
+specs/Schemas/session-events.schema.json
 webui/**
 """, "\n", ",")
 
@@ -3273,7 +3349,7 @@ repomix-specs *args:
 repomix-agent-questions *args:
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \
-        specs/Public/3rd-Party-Agents/ \
+        specs/3rd-Party-Agents/ \
         --output {{REPOMIX_OUT_DIR}}/Agent-Questions.md \
         --style markdown \
         --header-text "Third-Party Agent Integration Questions and Research" \
@@ -3281,20 +3357,20 @@ repomix-agent-questions *args:
 
 # Create repomix bundle of Multi-OS fleet specs and related status/plans
 REPOMIX_MULTI_OS_FLEET_PATTERNS := replace("""
-specs/Public/Multi-OS-Testing.md
-specs/Public/Multi-OS-Testing.status.md
-specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
-specs/Public/Agent-Time-Travel.md
-specs/Public/Lima-VM-Images.md
-specs/Public/Lima-VM-Images.status.md
-specs/Public/Executor-Enrollment.md
-specs/Public/CLI.md
-specs/Public/Repository-Layout.md
-specs/Public/Logging-Guidelines.md
-specs/Public/Configuration.md
-specs/Research/How-to-persistent-SSH-connections.md
-specs/Research/Intro-to-Mutagen-Projects.md
-specs/Research/Can-SSH-work-over-HTTPS.md
+specs/Multi-OS-Testing.md
+milestones/Multi-OS-Testing.status.md
+specs/FS-Snapshots/FS-Snapshots-Overview.md
+specs/Agent-Time-Travel.md
+specs/Lima-VM-Images.md
+specs/Lima-VM-Images.status.md
+specs/Executor-Enrollment.md
+specs/CLI.md
+specs/Repository-Layout.md
+specs/Logging-Guidelines.md
+specs/Configuration.md
+docs/research/How-to-persistent-SSH-connections.md
+docs/research/Intro-to-Mutagen-Projects.md
+docs/research/Can-SSH-work-over-HTTPS.md
 """, "\n", ",")
 
 repomix-multi-os-fleets *args:
@@ -3516,7 +3592,23 @@ test-attic-workflow-contract:
 
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
-    @"{{root-dir}}/tests/devops-modules-ci-contract-test"
+    @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
+
+# Prove the stray-test-binary reaper cannot shoot a live test run.
+#
+# The property is asymmetric: a missed stray costs some disk until the next
+# sweep, a false positive destroys a suite that may have been running for over
+# an hour. The load-bearing case runs with the age gate fully open and asserts
+# that a supervised binary is still not a candidate.
+test-reap-orphan-test-binaries:
+    @bash "{{root-dir}}/tests/reap-orphan-test-binaries-test"
+
+# Cover the two reclamation blind spots in the cargo-target sweep: the 24h age
+# default that spares exactly what a just-finished run wrote, and the
+# `-working` session a killed rustc leaves behind to shield its crate dir
+# forever. Asserts in the same breath that a live build is never disturbed.
+test-sweep-cargo-target:
+    @bash "{{root-dir}}/tests/sweep-cargo-target-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -3543,6 +3635,14 @@ test-cargo-registry-contract:
 # Validate milestone hooks against relocated and default Cargo target directories.
 test-milestone-hook-target-contract:
     @"{{root-dir}}/tests/milestone-hook-target-contract-test"
+
+# Keep public-library Extras integration tests inside required Unix CI.
+test-extras-ci-coverage-contract:
+    @bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"
+
+# Exercise the real shared hook, including exact vendored-byte approval.
+test-large-file-hook:
+    @python3 "{{root-dir}}/tests/large_file_hook_tests.py"
 
 # Real hosted production-readiness browser gate: build the exact CSR bundle,
 # serve it from the production Server path over a fresh PostgreSQL database,
@@ -4170,16 +4270,16 @@ test-fskit-basic-mount:
 
 # TUI include patterns as a multiline string
 REPOMIX_TUI_PATTERNS := replace("""
-specs/Public/AGENTS.md
-specs/Public/TUI-PRD.md
-specs/Public/TUI.status.md
-specs/Public/TUI-Testing-Architecture.md
-specs/Public/REST-Service.md
-specs/Public/REST-Service.status.md
-specs/Public/Terminal-Multiplexers/TUI-Multiplexers-Overview.md
-specs/Public/Terminal-Multiplexers/tmux.md
-specs/Public/Terminal-Multiplexers/Kitty.md
-specs/Public/Terminal-Multiplexers/Multiplexer-Description-Template.md
+specs/AGENTS.md
+specs/TUI-PRD.md
+milestones/TUI.status.md
+specs/TUI-Testing-Architecture.md
+specs/REST-Service.md
+specs/REST-Service.status.md
+specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md
+specs/Terminal-Multiplexers/tmux.md
+specs/Terminal-Multiplexers/Kitty.md
+specs/Terminal-Multiplexers/Multiplexer-Description-Template.md
 crates/ah-rest-api-contract/**
 crates/ah-rest-client/**
 crates/ah-tui/**
@@ -4208,7 +4308,7 @@ repomix-tui *args:
 
 # AgentHarborFS include patterns as a multiline string
 REPOMIX_AGENTHARBORFS_PATTERNS := replace("""
-specs/Public/AgentHarborFS/**
+specs/AgentHarborFS/**
 resources/fskit/**
 crates/agentharborfs-*/**
 apps/macos/AgentHarbor/**
@@ -4220,8 +4320,8 @@ tests/tools/e2e_macos_fskit/**
 
 # FUSE adapter include patterns as a multiline string
 REPOMIX_AGENTHARBORFS_FUSE_PATTERNS := replace("""
-specs/Public/AgentHarborFS/**
-specs/Research/Compiling-and-Testing-FUSE-File-Systems.md
+specs/AgentHarborFS/**
+docs/research/Compiling-and-Testing-FUSE-File-Systems.md
 crates/agentharborfs-core/**
 crates/agentharborfs-proto/**
 crates/agentharborfs-fuse-host/**
@@ -4235,10 +4335,10 @@ flake.nix
 
 # AgentHarborFS interpose-specific include patterns as a multiline string
 REPOMIX_AGENTHARBORFS_INTERPOSE_PATTERNS := replace("""
-specs/Public/AgentHarborFS/AgentHarborFS.md
-specs/Public/AgentHarborFS/AgentHarborFS-Core.md
-specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
-specs/Public/AgentHarborFS/macOS-FS-Hooks.md
+specs/AgentHarborFS/AgentHarborFS.md
+specs/AgentHarborFS/AgentHarborFS-Core.md
+specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
+specs/AgentHarborFS/macOS-FS-Hooks.md
 crates/agentharborfs-core/**
 crates/agentharborfs-proto/**
 crates/agentharborfs-interpose-shim/**
@@ -4247,17 +4347,17 @@ crates/agentharborfs-e2e-tests/**
 
 # Cloud/Browser automation include patterns as a multiline string
 REPOMIX_CLOUD_AUTOMATION_PATTERNS := replace("""
-specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
-specs/Public/Browser-Automation/**
-specs/Public/Cloud-Automation.status.md
+specs/Agent-Browsers/Agent-Browser-Profiles.md
+specs/Browser-Automation/**
+milestones/Cloud-Automation.status.md
 """, "\n", ",")
 
 # AgentHarborFS specs-only include patterns as a multiline string
 REPOMIX_AGENTHARBORFS_SPECS_PATTERNS := replace("""
-specs/Public/AgentHarborFS/**
-specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
-specs/Public/Schemas/agentharborfs-control.request.schema.json
-specs/Public/Schemas/agentharborfs-control.response.schema.json
+specs/AgentHarborFS/**
+specs/FS-Snapshots/FS-Snapshots-Overview.md
+specs/Schemas/agentharborfs-control.request.schema.json
+specs/Schemas/agentharborfs-control.response.schema.json
 """, "\n", ",")
 
 # Create repomix bundle of AgentHarborFS-related specs only (no implementation code)
@@ -4309,13 +4409,13 @@ repomix-cloud-automation *args:
 
 # Computer Use & Browser Automation include patterns
 REPOMIX_COMPUTER_USE_PATTERNS := replace("""
-specs/Public/Computer-Use/**
-specs/Public/Browser-Automation/**
-specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
-specs/Public/Cloud-Automation.status.md
-specs/Public/Milestone-Files.md
-specs/Public/Executor-Enrollment.md
-specs/Public/Multi-OS-Testing.md
+specs/Computer-Use/**
+specs/Browser-Automation/**
+specs/Agent-Browsers/Agent-Browser-Profiles.md
+milestones/Cloud-Automation.status.md
+specs/Milestone-Files.md
+specs/Executor-Enrollment.md
+specs/Multi-OS-Testing.md
 """, "\n", ",")
 
 # Create repomix bundle of Computer Use and Browser Automation specs for expert review
@@ -4332,7 +4432,7 @@ repomix-computer-use *args:
 
 # Record/Replay include patterns as a multiline string
 REPOMIX_RECORD_REPLAY_PATTERNS := replace("""
-specs/Public/ah-agent-record.md
+specs/ah-agent-record.md
 crates/ah-recorder/**
 crates/ah-cli/src/agent/record.rs
 crates/ah-cli/src/agent/replay.rs
@@ -4359,7 +4459,7 @@ repomix-llm-api-proxy *args:
         --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-LLM-API-Proxy.md \
         --style markdown \
         --header-text "LLM API Proxy - Complete Implementation and Specification" \
-        --include "crates/llm-api-proxy/**,specs/Public/Scenario-Format.md" \
+        --include "crates/llm-api-proxy/**,specs/Scenario-Format.md" \
         {{args}}
 
 # Create repomix bundle of all FUSE adapter-related files (specs + implementation)
@@ -4660,8 +4760,8 @@ launch-browser-profile profile *args:
 
 # Command Tracing include patterns as a multiline string
 REPOMIX_COMMAND_TRACING_PATTERNS := replace("""
-specs/Public/R9.status.md
-specs/Public/R9.md
+milestones/R9.status.md
+specs/R9.md
 crates/ah-command-trace-shim/**
 crates/ah-command-trace-client/**
 crates/ah-command-trace-proto/**
@@ -4684,32 +4784,32 @@ repomix-command-tracing *args:
 REPOMIX_LONG_HORIZON_PATTERNS := replace("""
 README.md
 specs/AGENTS.md
-specs/Public/Long-Horizon-Task-Execution.md
-specs/Public/Status-Files.md
-specs/Public/Agent-Time-Travel.md
-specs/Public/ah-agent-record.md
-specs/Public/Command-Execution-Tracing.md
-specs/Public/Browser-Automation/README.md
-specs/Public/REST-Service/API.md
-specs/Public/Code-Review-Agents/**
-specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
-specs/Public/Multi-OS-Testing.md
-specs/Public/Prompt-Engineering.md
-specs/Public/Stuck-Commands-Diagnostics.status.md
-specs/Public/Manager-Agent.md
-specs/Public/Semantic-Index.md
-specs/Public/Agent-Memory.md
-specs/Public/Communication-Channels.md
-specs/Public/Voice-Channel.md
-specs/Public/Agent-Anti-Halting.md
-specs/Public/Implementation-Agent.md
-specs/Public/Spec-Writing.md
-specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
-specs/Public/Glossary.md
-specs/Public/Long-Horizon-Loop-Driver.milestones.org
-specs/Public/ACP.md
-specs/Public/Cloud-Setup-Mixins.md
-specs/Public/Local-Mode.md
+specs/Long-Horizon-Task-Execution.md
+specs/Status-Files.md
+specs/Agent-Time-Travel.md
+specs/ah-agent-record.md
+specs/Command-Execution-Tracing.md
+specs/Browser-Automation/README.md
+specs/REST-Service/API.md
+specs/Code-Review-Agents/**
+specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
+specs/Multi-OS-Testing.md
+specs/Prompt-Engineering.md
+specs/Stuck-Commands-Diagnostics.status.md
+specs/Manager-Agent.md
+specs/Semantic-Index.md
+specs/Agent-Memory.md
+specs/Communication-Channels.md
+specs/Voice-Channel.md
+specs/Agent-Anti-Halting.md
+specs/Implementation-Agent.md
+specs/Spec-Writing.md
+specs/Agent-Browsers/Agent-Browser-Profiles.md
+specs/Glossary.md
+specs/Long-Horizon-Loop-Driver.milestones.org
+specs/ACP.md
+specs/Cloud-Setup-Mixins.md
+specs/Local-Mode.md
 """, "\n", ",")
 
 # Create repomix bundle of long-horizon task execution specs
@@ -4726,13 +4826,13 @@ repomix-long-horizon *args:
 
 # Manager Agent include patterns
 REPOMIX_MANAGER_AGENT_PATTERNS := replace("""
-specs/Public/Manager-Agent.md
-specs/Public/Semantic-Index.md
-specs/Public/Agent-Memory.md
-specs/Public/Communication-Channels.md
-specs/Public/Voice-Channel.md
-specs/Public/Glossary.md
-specs/Public/Long-Horizon-Task-Execution.md
+specs/Manager-Agent.md
+specs/Semantic-Index.md
+specs/Agent-Memory.md
+specs/Communication-Channels.md
+specs/Voice-Channel.md
+specs/Glossary.md
+specs/Long-Horizon-Task-Execution.md
 """, "\n", ",")
 
 # Create repomix bundle of manager agent specs
@@ -4749,18 +4849,18 @@ repomix-manager-agent *args:
 
 # Sandbox specs include patterns (architecture docs for security review, no milestone files)
 REPOMIX_SANDBOX_PATTERNS := replace("""
-specs/Public/Sandbox-Profiles.md
-specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
-specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md
-specs/Public/Sandboxing/Local-Sandboxing-on-macOS.md
-specs/Public/Sandboxing/Privileged-Daemon.md
-specs/Public/AgentHarborFS/AgentHarborFS.md
-specs/Public/AgentHarborFS/AgentHarborFS-Core.md
-specs/Public/AgentHarborFS/AgentHarborFS-Permissions.md
-specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
-specs/Public/AgentHarborFS/macOS-FS-Hooks.md
-specs/Public/AgentHarborFS/Windows-FS-Hooks.md
-specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
+specs/Sandbox-Profiles.md
+specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
+specs/Sandboxing/Local-Sandboxing-on-Linux.md
+specs/Sandboxing/Local-Sandboxing-on-macOS.md
+specs/Sandboxing/Privileged-Daemon.md
+specs/AgentHarborFS/AgentHarborFS.md
+specs/AgentHarborFS/AgentHarborFS-Core.md
+specs/AgentHarborFS/AgentHarborFS-Permissions.md
+specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md
+specs/AgentHarborFS/macOS-FS-Hooks.md
+specs/AgentHarborFS/Windows-FS-Hooks.md
+specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
 """, "\n", ",")
 
 # Create repomix bundle of sandbox-related specs
@@ -5124,16 +5224,19 @@ test-durable-ha-pg *args:
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             {{args}}
 
-# OT8's branch-column mixed-version regression starts and tears down its own
-# real PostgreSQL cluster. Select the one mandatory test explicitly so hosted
-# boot failures cannot prevent CI from exercising this schema-only contract.
-# A renamed or accidentally excluded test must fail rather than pass vacuously.
-test-hosted-schema-only-agentharborfs-branch-pg:
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
+# Database migration policy gate (docs/Database-Migrations.md): the genesis
+# migration must reproduce the pinned schema of the retired migration chain on
+# both backends, every migration file must be pinned and forward-only, and a
+# legacy (pre-genesis) database must be recreated automatically while a current
+# one is never touched. The PostgreSQL cases panic-not-skip without a real
+# server, so this target always provisions one. Runs before the broader hosted
+# boot tests so those cannot mask a migration regression.
+test-migration-policy-pg:
+    "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
+        env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
-        cargo nextest run -p ah-local-db --profile single \
-            --test tenant_to_org_migration --no-tests fail \
-            -E 'test(/^postgres_schema_only_agentharborfs_branch_supports_old_and_current_sessions$/)'
+        cargo nextest run -p ah-local-db --profile single --no-tests fail \
+            --test migration_policy --test legacy_database_recreation
 
 # Product/platform migration-owner split gate. These tests are deliberately
 # panic-not-skip when PostgreSQL is absent, so this canonical target always
@@ -5149,15 +5252,20 @@ test-hosted-serving-split-pg:
           cargo nextest run -p ah-rest-server --profile single \
             --test hosted_boot_pg --test hosted_rls_boot'
 
-# AHPR-M01 exact legacy signed-context bridge gate. Run the complete ah-migrate
-# package so the three real-PostgreSQL cutover tests, the canonical two-document
-# parser/file-safety matrix, and every earlier migration phase stay regression-
-# free together. PostgreSQL absence is a failure, never a passing skip.
+# Complete ah-migrate package gate: the full-current one-shot against a fresh,
+# a current and a legacy (pre-genesis) database, the credential preflight
+# matrix, and the restricted-role policy convergence tests. PostgreSQL absence
+# is a failure, never a passing skip. (The recipe name predates the removal of
+# the legacy signed-context bridge phase; it is kept for CI compatibility.)
 test-ahpr-m01-bridge-phase-pg:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run -p ah-migrate --profile single
+
+# Run the complete source/shallow-Nix contract without building the migrator.
+test-ah-migrate-reproducibility-contract:
+    @bash "{{root-dir}}/tests/ah-migrate-reproducibility-contract-test"
 
 # Rebuild the exact Linux migrator derivation with Nix's independent
 # --rebuild comparison and require stable path/NAR metadata. The script keeps
@@ -5301,6 +5409,21 @@ test-sdk:
     cd js-libs/sdk && node ../../node_modules/vitest/vitest.mjs run
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
 
+# Run the @agent-harbor/embed-protocol suite (TPWI M11).
+#
+# This package is the SDK<->embed `postMessage` protocol: the inverted
+# handshake, peer pinning, the type allowlist, and the framed re-auth red-team
+# suite. Its three tests are M11's named verification entries
+# (`t_postmessage_binding_matrix`, `t_embed_never_reads_parent_origin`,
+# `t_framed_reauth_redteam_suite`).
+#
+# Two runners, for the same reason `test-sdk` has two: vitest for the runtime
+# behaviour, and `tsc -p tsconfig.tests.json` because the tests are outside the
+# build tsconfig's `rootDir` and would otherwise be type-checked by nothing.
+test-embed-protocol:
+    cd js-libs/embed-protocol && node ../../node_modules/vitest/vitest.mjs run
+    cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
+
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
 # the real agent CLI, with only the LLM provider mocked by `llm-api-proxy
 # test-server`. The agents do not share an argv contract — nor even an API
@@ -5324,7 +5447,7 @@ test-ah-lib:
 
 # Run the .milestones.org parser/writer tests.
 #
-# `tests/campaign-plans.test.ts` runs against every plan in `specs/Public/`
+# `tests/campaign-plans.test.ts` runs against every plan in `specs/`
 # rather than a fixture, which is the whole point: `ah implement` shipped unable
 # to read any plan past ~95 KB because every test of this parser used a fixture
 # a few kilobytes long. It is slow (about a minute) for the same reason — the
@@ -5368,6 +5491,7 @@ test-milestones-file:
 # sdk ~13s, loop-driver ~1min, ah-lib ~8min, milestones-file ~20min.
 test-typescript: build-loop-driver
     just test-workflow-sdk
+    just test-embed-protocol
     just test-sdk
     just test-loop-driver
     just test-ah-lib
@@ -5375,7 +5499,7 @@ test-typescript: build-loop-driver
 
 # Run loop driver CLI
 # Usage: just run-loop-driver --help
-#        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.milestones.org
+#        just run-loop-driver parse specs/Long-Horizon-Loop-Driver.milestones.org
 run-loop-driver *args:
     cd packages/loop-driver && node dist/cli.js {{args}}
 
@@ -6463,7 +6587,7 @@ build-cli-linux-arm64:
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 # The interpose DLL is required for sandbox sessions per
-# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
+# specs/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
 #
 # `ah.exe` is built with `--features voice` (ah-cli `voice` = local-whisper +
 # cloud-whisper + neural-vad-onnx) so the shipped CLI has offline + cloud STT
@@ -6472,7 +6596,16 @@ build-cli-linux-arm64:
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
 build-cli-windows-x64:
-    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+
+# Build CLI binaries for Windows arm64
+# Output: target/aarch64-pc-windows-msvc/release/
+#   - ah.exe                           (CLI with embedded webui + voice)
+#   - agentharborfs-winfsp-host.exe          (AgentHarborFS WinFsp adapter host)
+#   - llm-api-proxy.exe                (LLM API proxy)
+#   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
+build-cli-windows-arm64:
+    env CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # ============================================================================
 # Electron Windows Desktop Application
@@ -6486,7 +6619,7 @@ build-cli-windows-x64:
 #   - Voice runtime: Whisper GGML model + Piper TTS runtime/voice (see below)
 #
 # Prerequisites:
-#   - Build CLI binaries: just build-cli-windows-x64
+#   - Build CLI binaries: just build-cli-windows-x64 (or build-cli-windows-arm64)
 #   - Provision voice models: just provision-voice-models-windows
 
 # Download/validate the voice runtime assets bundled into the Windows package.
@@ -6505,6 +6638,13 @@ build-electron-windows-x64: electron-build-webui build-cli-windows-x64 provision
     cd electron-app && yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
+# Build Electron app for Windows arm64 (NSIS + MSI)
+build-electron-windows-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
+    @echo "Building Electron app for Windows arm64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --publish never --win --arm64
+    @echo "Windows arm64 packages built in electron-app/release/"
+
 # Build Electron NSIS installer only for Windows x64
 build-electron-windows-nsis: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron NSIS installer for Windows x64..."
@@ -6512,11 +6652,25 @@ build-electron-windows-nsis: electron-build-webui build-cli-windows-x64 provisio
     cd electron-app && yarn electron-builder --publish never --win nsis --x64
     @echo "NSIS installer built in electron-app/release/"
 
+# Build Electron NSIS installer only for Windows arm64
+build-electron-windows-nsis-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
+    @echo "Building Electron NSIS installer for Windows arm64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --publish never --win nsis --arm64
+    @echo "NSIS installer built in electron-app/release/"
+
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --publish never --win msi --x64
+    @echo "MSI installer built in electron-app/release/"
+
+# Build Electron MSI installer only for Windows arm64
+build-electron-windows-msi-arm64: electron-build-webui build-cli-windows-arm64 provision-voice-models-windows
+    @echo "Building Electron MSI installer for Windows arm64..."
+    cd electron-app && yarn build:dev
+    cd electron-app && yarn electron-builder --publish never --win msi --arm64
     @echo "MSI installer built in electron-app/release/"
 
 # Build portable sandbox-tools for macOS Electron bundle.
@@ -6545,7 +6699,7 @@ build-sandbox-tools-darwin:
 # a machine without Nix aborts at load. This stages a relocatable copy of that
 # whole closure (all install names @loader_path-relative) into nix-out/onnxruntime/lib,
 # which electron-builder embeds at Contents/Resources/cli/lib and afterPack.cjs
-# signs. See specs/Public/Packaging.md §Voice / §Binary Portability Requirements.
+# signs. See specs/Packaging.md §Voice / §Binary Portability Requirements.
 build-onnxruntime-portable-darwin:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-onnxruntime-portable-darwin requires macOS"; \
@@ -6668,7 +6822,7 @@ verify-electron-macos path="":
 # =============================================================================
 #
 # Commands for managing the Agent Harbor version across all components.
-# See specs/Public/Versioning-Strategy.md for the full versioning strategy.
+# See specs/Versioning-Strategy.md for the full versioning strategy.
 #
 # Version is maintained in:
 #   - Cargo.toml (workspace.package.version) - primary source of truth
@@ -6854,6 +7008,127 @@ computer-use-macos-skylight-session-probe:
 computer-use-macos-managed-executor-image:
     tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh
 
+# E2E (M0.d): the unattended driver behind the Computer-Use macOS executor
+# workflow. Builds a FRESH guest from the pinned base, reboots it exactly once
+# (console auto-login lands on the next boot; a second boot breaks the
+# accessibility tree), exports AH_MACOS_EXECUTOR_VM, runs the live macOS
+# computer-use suites against it, and deletes the guest even on failure or
+# cancellation. Every suite's pass count and skip allowance is checked, so a
+# suite that quietly falls back to its definition half fails instead of going
+# green. Needs an Apple-Silicon macOS host with tart — it CANNOT run on a
+# GitHub-hosted macOS runner (no nested virtualization). Pass --from-published
+# to select the published artifact instead of provisioning one.
+computer-use-macos-executor-ci *args:
+    nix/vm-recipes/macos-executor/ci-macos-executor-suites.sh {{ args }}
+
+# E2E (M0.c Stage B): the full session-viability matrix — gui/<uid>, a heartbeat
+# LaunchAgent, NSAccessibility reachability of the fixture app, screen capture,
+# and session persistence — measured against a provisioned macOS executor image
+# (AH_MACOS_EXECUTOR_VM=<tart vm>). The live half REBOOTS the guest and rewrites
+# its auto-login configuration, so point it only at a disposable image.
+computer-use-macos-stage-b-session-viability:
+    tests/computer-use/e2e_macos_stage_b_session_viability.sh
+
+# E2E (M3.c): macOS isolated-session routing — the CLI and the MCP server must
+# agree on the tree read from the managed image's long-lived `agent-harbor` Aqua
+# session, the operator's control session must be provably unperturbed, and the
+# RustDesk roundtrip's packaging blocker must still be the blocker it claims.
+# The source halves run everywhere, including Linux CI; the live halves run
+# against a provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>) and stage a
+# fixture app into the guest, so point them only at a disposable image.
+computer-use-macos-isolated-session: computer-use-macos-isolated-session-contract computer-use-macos-isolated-session-control computer-use-macos-isolated-session-rustdesk
+
+# E2E (M3.c): the CLI and the MCP server must return identical normalized trees
+# for the fixture running in the isolated session.
+computer-use-macos-isolated-session-contract:
+    tests/computer-use/e2e_macos_isolated_session_cli_and_mcp_contract_match.sh
+
+# E2E (M3.c): automation in the agent session must leave the operator's control
+# session — frontmost application and clipboard — untouched.
+computer-use-macos-isolated-session-control:
+    tests/computer-use/e2e_macos_primary_control_session_is_not_perturbed.sh
+
+# E2E (M3.c): the RustDesk click roundtrip's packaging blocker, asserted at the
+# source so it fails the day it stops being a blocker.
+computer-use-macos-isolated-session-rustdesk:
+    tests/computer-use/e2e_macos_managed_agent_session_rustdesk_click_roundtrip.sh
+
+# E2E (M3.c): `ah desktop windows` and `ah desktop list-apps` on the isolated
+# route, through *both* public entry points. The source half runs everywhere,
+# including Linux CI: each verb's route must dispatch into `gui/<uid>` rather
+# than read in the caller's context, the CLI verb and the MCP tool must go
+# through the same `provider` call, both verbs must be declared, mapped and
+# executed by the MCP server with every filter the CLI takes, the arm that
+# names the still-unexecuted verbs must still refuse rather than answer with an
+# empty success, the dispatched argv must ask for JSON and carry its filters,
+# and the boundary must re-parse through the macOS listing types — which, being
+# macOS-local, are strict about added fields in a way the shared M1.c manifest
+# cannot be. The live half runs against a provisioned image
+# (AH_MACOS_EXECUTOR_VM=<tart vm>) and runs *both routes for both verbs*: the
+# fixture must be visible on the isolated route and absent from the SSH-context
+# one. That control is what makes the result non-vacuous — `list-apps` in an
+# SSH child succeeds and returns a well-formed listing of the wrong session,
+# with no error anywhere. It then reads each listing through the MCP server too
+# and requires the payloads to be identical, bracketing each MCP read between
+# two CLI reads that must agree — a live desktop makes that equality true only
+# of a moment, and the bracket is what shows the moment held. It stages a
+# fixture app into the guest, so point it only at a disposable image.
+computer-use-macos-isolated-listings:
+    tests/computer-use/e2e_macos_isolated_window_and_app_listing.sh
+
+# E2E (M3.d): macOS isolated screenshot and recording — a screenshot and a
+# three-second recording captured inside the managed image's `agent-harbor` Aqua
+# session through `screencapture(1)`, described by the M1.c artifact manifest,
+# and re-decoded on the host to check the manifest was telling the truth. The
+# source half runs everywhere, including Linux CI, and also asserts the four
+# clauses of the RustDesk blocker so the day any of them lifts this test fails
+# rather than staying blocked by inertia. The live half runs against a
+# provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>), stages the AppKit fixture
+# into it and launches it with `--animate`, so point it only at a disposable
+# image — never at a workstation.
+computer-use-macos-isolated-screenshot-recording:
+    tests/computer-use/e2e_macos_isolated_screenshot_recording_and_remote_click.sh
+
+# E2E (M3.b1): the macOS custom speech synthesis provider — an
+# AVSpeechSynthesisProviderAudioUnit app extension built with the Command Line
+# Tools alone, registered under com.apple.AudioUnit-Speech, published as a
+# system voice, and driven by VoiceOver reading the AppKit accessibility
+# fixture. The source half runs everywhere, including Linux CI; the live half
+# runs against a provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>), installs
+# an app bundle into the guest's /Applications and turns VoiceOver on inside
+# it, so point it only at a disposable image — never at a workstation.
+computer-use-macos-speech-provider:
+    tests/computer-use/e2e_macos_speech_provider_captures_text_and_kind.sh
+
+# E2E (M3.b2): the macOS notification fallback — an AXObserver on
+# kAXAnnouncementRequestedNotification, which captures the announcements an
+# application posts on purpose but never VoiceOver's own readout. It exists
+# because the M3.b1 provider API is macos(13.0) while this one is macos(10.7);
+# the only image this repository pins is 26.5, so the live half records that
+# the fallback is NOT needed there and forces it anyway with
+# --backend notification. The source half runs everywhere, including Linux CI;
+# the live half runs against a provisioned image (AH_MACOS_EXECUTOR_VM=<tart
+# vm>) and stages a fixture app into it, so point it only at a disposable
+# image.
+computer-use-macos-notification-fallback:
+    tests/computer-use/e2e_macos_voiceover_notification_fallback_on_older_image.sh
+
+# E2E (M3.b3): the macOS desktop_sr_* verbs and the unified speech-event
+# schema. The source half runs everywhere, including Linux CI: it extracts the
+# emitted field set from all four places that define it — the Linux
+# speech-dispatcher module, the macOS provider, the macOS notification path and
+# the shared Rust SpeechEvent — and requires them to agree, with a mutated copy
+# of one tap as the comparator's own control. The live half drives a real
+# VoiceOver on a provisioned image (AH_MACOS_EXECUTOR_VM=<tart vm>): it starts
+# sr-assert-speech against an *empty* capture, confirms it is still blocked,
+# and only then submits the AppKit fixture form through the desktop automation
+# API — so the assertion can only pass on speech that arrived while it was
+# already waiting. It installs an app bundle into the guest's /Applications and
+# turns VoiceOver on inside it, so point it only at a disposable image — never
+# at a workstation.
+computer-use-macos-sr-tools:
+    tests/computer-use/e2e_macos_voiceover_alert_assertion_after_submit.sh
+
 # Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
 computer-use-linux-substrate:
     tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
@@ -7002,7 +7277,7 @@ bench-ah-self-host-all *args:
 # FsCore with no transport in the data path.  Its number is an input to
 # "is the WinFsp arm's overhead adapter or core?", not a recommendation.
 # It is also not a fallback for the other; see
-# specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
+# specs/Sandboxing/Local-Sandboxing-on-Windows.md section 1.1.
 # Caveat for Windows interpose cells specifically: with the default
 # per-process device map installed, everything the shim does not hook transits
 # the WinFsp host, so sandbox-agentharborfs-interpose prices FsCore PLUS the
@@ -7108,7 +7383,7 @@ bench-builtin: bench-nim bench-llvm-subset bench-chromium
 # Required once per Git Bash install (re-run after scoop/winget upgrades).
 # MUST be invoked from a fresh cmd.exe with no bash sessions alive;
 # the script will refuse otherwise. See
-# specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md for the why.
+# specs/AgentHarborFS/Cygwin-Binary-Rebasing.md for the why.
 [windows]
 winfsp-rebaseall:
     cmd /c scripts\winfsp-rebaseall.bat
@@ -7190,6 +7465,30 @@ sweep-cargo-target *args:
 [doc('Evict stale deps/ artifacts from the shared Cargo target root (see --help)')]
 sweep-cargo-deps *args:
     "{{root-dir}}/scripts/sweep-cargo-deps.sh" {{args}}
+
+# Report test binaries that have outlived the run that launched them.
+#
+# The third tool in the disk story, and the one that explains why a sweep can
+# reclaim less than it reported: a stray test binary pins the `deps/` artifact
+# it was exec'd from and can hold a `debug/incremental/*/s-*-working` session
+# open, which makes `sweep-cargo-target` skip that crate's cache entirely. The
+# target root is shared by every worktree, so one worktree's straggler is
+# every worktree's straggler. Observed here: two fixture processes still
+# running 1 day 22:58 after their run ended.
+#
+# Reports by default and never kills without `--kill`, because the cost of
+# being wrong is asymmetric: a missed stray costs some disk until the next
+# sweep, while a false positive destroys a test run that may have been going
+# for over an hour. The verdict comes from the PARENT CHAIN, not from elapsed
+# time — a binary supervised by a live `cargo-nextest` is never a candidate no
+# matter how long it has been running. See
+# docs/contributors/Cargo-Target-Disk-Policy.md and the script's own header.
+#
+# Exits 3 (not 1) when strays exist and were left alone, so a caller can tell
+# "there are strays" from "this failed".
+[doc('Report (or --kill) test binaries that outlived their run')]
+reap-orphan-test-binaries *args:
+    "{{root-dir}}/scripts/reap-orphan-test-binaries.sh" {{args}}
 
 # Print per-profile cookie status for every Agent Browser Profile.
 # Cross-reference the output against docs/contributors/Browser-Profile-Baseline.md

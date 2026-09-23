@@ -41,7 +41,7 @@
 //! [`AdapterManifest::parse_json_str`] does (see [`ParseWarning`]).
 //!
 //! See the in-tree spec at
-//! `specs/Public/Agent-Messaging-and-Presence-Adapters.md` for the
+//! `specs/Agent-Messaging-and-Presence-Adapters.md` for the
 //! authoritative schema.
 
 #![deny(missing_docs)]

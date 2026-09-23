@@ -45,7 +45,7 @@
 //!
 //! This ordering is *within* one merged configuration document. It composes
 //! with — and does not replace — the ordinary scope precedence described in
-//! `specs/Public/Configuration.md` (CLI > ENV > repo-user > repo > user >
+//! `specs/Configuration.md` (CLI > ENV > repo-user > repo > user >
 //! system): every layer is merged per key first, and the OS-specific-beats-
 //! generic rule is applied to the result. So a repo-scope
 //! `command-execution-shell-windows` beats a user-scope `command-execution-shell`

@@ -3,7 +3,7 @@
 
 //! The Extras Marketplace registry: signed, versioned, content-addressed
 //! publishing and the fetch→verify half of install
-//! (`specs/Public/Extras.md` §"Extras Marketplace").
+//! (`specs/Extras.md` §"Extras Marketplace").
 //!
 //! A *registry* is a filesystem root (an outward Marketplace mirror, or a
 //! workspace's org-internal `.ah/org/extras/` set) laid out as:
@@ -13,14 +13,17 @@
 //! ├── publishers.toml                 # trust anchor: publisher id → ed25519 key
 //! └── <name>/<version>/
 //!     ├── extra.toml                  # the manifest (copied verbatim)
-//!     ├── <payload…>                  # referenced skill files (copied verbatim)
-//!     ├── publisher.toml              # { publisher_id, name, version, content_hash }
-//!     └── extra.sig                   # hex ed25519 sig over (name, version, content_hash)
+//!     ├── <payload…>                  # complete declared bytes (copied verbatim)
+//!     ├── payload-metadata.toml       # v2 portable executable markers
+//!     ├── publisher.toml              # scheme + publisher id + version identity
+//!     └── extra.sig                   # hex ed25519 signature in the declared domain
 //! ```
 //!
-//! **Signing.** The publisher signs the Extra's [`VersionIdentity`] tuple
-//! `(name, version, content_hash)` with their Ed25519 key under the
-//! `AH/extra/publish/v1` domain (see [`ah_vault_crypto::sign`]). The content
+//! **Signing.** New publications sign `(publisher_id, name, version,
+//! content_hash)` under `AH/extra/publish/v2` (see [`ah_vault_crypto::sign`]).
+//! Genuine legacy v1 signatures remain readable, but authenticate only the
+//! version tuple, not the selected account label. Both use strict Ed25519
+//! verification; no selector causes a try-both fallback. The content
 //! hash is the blake3 address [`crate::load_extra`] already computes over the
 //! manifest + payload, so the signature binds to the exact bytes an installer
 //! will materialize.
@@ -37,16 +40,20 @@
 //! ([`crate::load_extra`]) EX4/EX5 integration-test. There is no separate
 //! download-and-apply path.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ah_vault_crypto::sign::{ProvenanceSigner, ProvenanceVerifier};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::Extra;
 use crate::manage::ExtraInfoData;
+use crate::payload::{
+    PayloadSnapshot, child_dir, open_root, read_file, validate_registry_component, write_new,
+};
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
-use crate::{Extra, load_extra};
 
 /// Basename of the trust-anchor file at a registry root.
 const PUBLISHERS_FILE: &str = "publishers.toml";
@@ -124,10 +131,22 @@ impl PublisherIdentity {
         }
     }
 
-    /// Sign an Extra version identity `(name, version, content_hash)`.
+    /// Sign a legacy Extra version tuple, without authenticating the account.
+    /// Retained for wire/API compatibility; new publications use
+    /// [`Self::sign_for_account`].
     pub fn sign(&self, identity: &VersionIdentity) -> [u8; 64] {
         self.signer
             .sign_extra(&identity.name, &identity.version, &identity.content_hash)
+    }
+
+    /// Sign an Extra version identity together with this publisher's account.
+    pub fn sign_for_account(&self, identity: &VersionIdentity) -> [u8; 64] {
+        self.signer.sign_extra_for_account(
+            &self.publisher_id,
+            &identity.name,
+            &identity.version,
+            &identity.content_hash,
+        )
     }
 }
 
@@ -158,7 +177,9 @@ impl PublisherDesignation {
             .map_err(|e| anyhow::anyhow!("publisher '{}' key invalid: {e}", self.publisher_id))
     }
 
-    /// Verify a signature over `identity` against this designation's key.
+    /// Strictly verify a legacy signature against this designation's key.
+    /// The account label itself is NOT signed; use [`Self::verify_for_account`]
+    /// when account-authenticated evidence is required.
     pub fn verify(&self, identity: &VersionIdentity, signature: &[u8; 64]) -> Result<()> {
         self.verifier()?
             .verify_extra(
@@ -171,6 +192,31 @@ impl PublisherDesignation {
                 anyhow::anyhow!(
                     "signature verification failed for '{}' against publisher '{}' \
                      (tampered artifact or wrong key)",
+                    identity,
+                    self.publisher_id
+                )
+            })
+    }
+
+    /// Strictly verify a v2 signature covering this designation's account and
+    /// the captured version tuple. A different account sharing the key fails.
+    pub fn verify_for_account(
+        &self,
+        identity: &VersionIdentity,
+        signature: &[u8; 64],
+    ) -> Result<()> {
+        self.verifier()?
+            .verify_extra_for_account(
+                &self.publisher_id,
+                &identity.name,
+                &identity.version,
+                &identity.content_hash,
+                signature,
+            )
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "signature verification failed for '{}' against publisher '{}' \
+                     (tampered artifact, account or wrong key)",
                     identity,
                     self.publisher_id
                 )
@@ -190,33 +236,201 @@ impl PublisherRegistry {
     fn get(&self, publisher_id: &str) -> Option<&PublisherDesignation> {
         self.publishers.iter().find(|p| p.publisher_id == publisher_id)
     }
+
+    fn validate_designation(&self, designation: &PublisherDesignation) -> Result<()> {
+        if self
+            .get(&designation.publisher_id)
+            .is_some_and(|existing| existing.ed25519_public != designation.ed25519_public)
+        {
+            bail!(
+                "publisher '{}' is already registered with a different key; refusing to re-key the trust anchor",
+                designation.publisher_id
+            );
+        }
+        Ok(())
+    }
 }
 
-/// The per-artifact publisher metadata sidecar. `content_hash` is advisory (for
-/// display/audit); verification always **recomputes** the hash from the fetched
-/// bytes rather than trusting this field.
+/// An absent selector means only the historical v1 format, not autodetection.
+/// Exact closed names prevent unsupported schemes from silently downgrading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum ArtifactSignatureScheme {
+    #[default]
+    #[serde(rename = "AH/extra/publish/v1")]
+    LegacyV1,
+    #[serde(rename = "AH/extra/publish/v2")]
+    AccountV2,
+}
+
+/// Sidecar identity fields are advisory, never the captured-byte authority.
+/// In v2 they must agree with that identity; v1 retains its historical lookup
+/// behavior. TOML rejects duplicate fields; unknown fields fail closed too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ArtifactSidecar {
+    #[serde(default)]
+    signature_scheme: ArtifactSignatureScheme,
     publisher_id: String,
     name: String,
     version: String,
     content_hash: String,
 }
 
-/// The result of a verified Marketplace fetch: the recomputed, signature-checked
-/// [`VersionIdentity`] plus the **trust-anchored publisher id** whose Ed25519 key
-/// verified the artifact. The install path records the publisher id in the
-/// on-disk store's provenance sidecar (D3) so the launch trust tier can
-/// distinguish a known-publisher install from an unsigned one.
+/// Immutable evidence of signature verification and revocation checking at a
+/// particular point in time, bound to the exact captured manifest and payload.
+/// It cannot be constructed or deserialized by callers. This is NOT capability
+/// approval, nor evidence of *current* authorization after trust-anchor changes.
+/// Installation/activation must revalidate current hard checks separately.
+/// Only [`Self::authenticated_publisher_id`] distinguishes account-signed v2
+/// evidence from a legacy registry-selected label. A shared key can legitimately
+/// appear under distinct accounts; v1 must not become account-bound consent.
 #[derive(Debug, Clone)]
-pub struct VerifiedFetch {
-    /// The version identity recomputed from the fetched bytes and verified
-    /// against the trust anchor.
-    pub identity: VersionIdentity,
-    /// The publisher id from the registry trust anchor whose key verified the
-    /// signature over `identity`.
-    pub publisher_id: String,
+pub struct VerifiedArtifact {
+    snapshot: PayloadSnapshot,
+    identity: VersionIdentity,
+    publisher: PublisherDesignation,
+    signature_scheme: ArtifactSignatureScheme,
 }
+
+impl VerifiedArtifact {
+    /// The recomputed identity covered by the verified signature.
+    pub fn identity(&self) -> &VersionIdentity {
+        &self.identity
+    }
+
+    /// The immutable typed manifest belonging to the captured signed bytes.
+    pub fn manifest(&self) -> &crate::ExtraManifest {
+        &self.snapshot.extra().manifest
+    }
+
+    /// Account selected through the trust-anchor designation that verified.
+    /// This accessor alone is NOT evidence that the account was signed. Use
+    /// [`Self::authenticated_publisher_id`] for that stronger requirement.
+    pub fn publisher_id(&self) -> &str {
+        &self.publisher.publisher_id
+    }
+
+    /// Account authenticated by the v2 signature, or `None` for legacy v1.
+    /// This point-in-time cryptographic fact is not an authenticated approver,
+    /// a capability grant, or evidence that current activation is authorized.
+    pub fn authenticated_publisher_id(&self) -> Option<&str> {
+        match self.signature_scheme {
+            ArtifactSignatureScheme::LegacyV1 => None,
+            ArtifactSignatureScheme::AccountV2 => Some(&self.publisher.publisher_id),
+        }
+    }
+
+    /// Exact Ed25519 public key (hex) used to verify, retained without rereading
+    /// a mutable registry or trusting the artifact's advisory metadata.
+    pub fn publisher_key(&self) -> &str {
+        &self.publisher.ed25519_public
+    }
+
+    /// Derive requests from immutable captured fields and authenticated v2
+    /// account/key evidence only. Legacy advisory accounts cannot seed grants.
+    /// This is a signed request, NOT owner approval or a runtime launch plan.
+    pub fn active_proxy_requests(&self) -> Result<Vec<crate::capability::CapabilityEnvelope>> {
+        let account = self.authenticated_publisher_id().ok_or_else(|| {
+            anyhow::anyhow!("account-authenticated v2 signature required for capability requests")
+        })?;
+        self.snapshot
+            .extra()
+            .active_proxy_inspection()
+            .iter()
+            .map(|part| {
+                let subject = crate::capability::CapabilitySubject::new(
+                    &self.identity.name,
+                    crate::capability::PartType::ActiveProxy,
+                    &part.id,
+                    account,
+                    self.publisher_key(),
+                )?;
+                Ok(crate::capability::CapabilityEnvelope::new(
+                    subject,
+                    part.requests.clone(),
+                )?)
+            })
+            .collect()
+    }
+
+    /// The *revision* these signed bytes constitute: the verified content hash.
+    ///
+    /// Persisted grants bind to this value, so consent given for one revision
+    /// can never be inherited by a later publication of the same Extra.
+    pub fn revision(&self) -> &str {
+        &self.identity.content_hash
+    }
+
+    /// Account-authenticated requested envelopes for EVERY capability-bearing
+    /// part, not just Active Proxy plugins.
+    ///
+    /// Like [`Self::active_proxy_requests`] this refuses legacy v1 evidence: an
+    /// advisory registry label must never become an account-bound grant subject
+    /// (EX18c). The result is a signed *request*, never an approval, a runtime
+    /// launch plan, or proof that the host can confine what is asked for.
+    pub fn part_envelopes(&self) -> Result<Vec<crate::capability::CapabilityEnvelope>> {
+        let account = self.authenticated_publisher_id().ok_or_else(|| {
+            anyhow::anyhow!("account-authenticated v2 signature required for capability requests")
+        })?;
+        crate::part_requests::derive_part_requests(self.snapshot.extra())?
+            .into_iter()
+            .map(|part| {
+                let subject = crate::capability::CapabilitySubject::new(
+                    &self.identity.name,
+                    part.part_type,
+                    &part.part_id,
+                    account,
+                    self.publisher_key(),
+                )?;
+                Ok(crate::capability::CapabilityEnvelope::new(
+                    subject,
+                    part.requests,
+                )?)
+            })
+            .collect()
+    }
+
+    /// The complete [`ExtraRevision`] snapshot these signed bytes constitute.
+    ///
+    /// This is the *candidate* side of every EX18 update decision: one package
+    /// subject, one subject per capability-bearing part, and a payload digest
+    /// over everything no part owns. Like [`Self::part_envelopes`] it refuses
+    /// legacy v1 evidence, because a snapshot names the publisher account the
+    /// decision's continuity check is made against.
+    ///
+    /// A snapshot is a description, never an authorization: comparing two of
+    /// them decides whether an update *may* be applied automatically, and the
+    /// install transaction still revalidates everything before it commits.
+    pub fn revision_snapshot(&self) -> Result<crate::update_policy::ExtraRevision> {
+        let account = self.authenticated_publisher_id().ok_or_else(|| {
+            anyhow::anyhow!("account-authenticated v2 signature required for a revision snapshot")
+        })?;
+        crate::revision::derive(
+            self.snapshot.extra(),
+            &self.identity,
+            account,
+            self.publisher_key(),
+            self.snapshot.files(),
+            self.snapshot.executables(),
+        )
+    }
+
+    /// Shared captured audit view; this does not imply an approved grant.
+    pub fn info(&self) -> ExtraInfoData {
+        ExtraInfoData::from_extra(self.snapshot.extra())
+    }
+
+    /// Materialize only captured bytes into a caller-owned empty staging
+    /// directory. Source and registry changes cannot substitute new bytes.
+    /// This does not install, run code, grant capabilities, or renew trust.
+    pub fn materialize(&self, destination: &Path) -> Result<()> {
+        std::fs::create_dir_all(destination)?;
+        self.snapshot.materialize(&open_root(destination)?)
+    }
+}
+
+/// Compatibility name for the immutable evidence returned by a verified fetch.
+pub type VerifiedFetch = VerifiedArtifact;
 
 /// A published Extra enumerated from a registry root for the Marketplace
 /// browse/catalog surface: its name, every available version, the publisher id
@@ -278,13 +492,34 @@ impl Registry {
     }
 
     fn load_publishers(&self) -> Result<PublisherRegistry> {
-        let path = self.publishers_path();
-        if !path.is_file() {
-            return Ok(PublisherRegistry::default());
+        let bytes =
+            open_root(&self.root).and_then(|root| read_file(&root, PUBLISHERS_FILE, 1024 * 1024));
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
+                return Ok(PublisherRegistry::default());
+            }
+            Err(error) => return Err(error).context("failed to read publisher trust anchor"),
+        };
+        let registry: PublisherRegistry = toml::from_str(std::str::from_utf8(&bytes)?)
+            .with_context(|| format!("failed to parse {}", self.publishers_path().display()))?;
+        // Never let duplicate account records turn trust into first-match
+        // selection. Distinct accounts may legitimately share a legacy key.
+        let mut ids = std::collections::BTreeSet::new();
+        for publisher in &registry.publishers {
+            ensure!(
+                ids.insert(&publisher.publisher_id),
+                "duplicate publisher id in trust anchor: {}",
+                publisher.publisher_id
+            );
         }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+        Ok(registry)
     }
 
     fn save_publishers(&self, registry: &PublisherRegistry) -> Result<()> {
@@ -292,23 +527,33 @@ impl Registry {
             .with_context(|| format!("failed to create registry root {}", self.root.display()))?;
         let text =
             toml::to_string_pretty(registry).context("failed to serialize publishers.toml")?;
-        std::fs::write(self.publishers_path(), text)
-            .with_context(|| format!("failed to write {}", self.publishers_path().display()))
+        // Registration holds the registry lock. Atomic replacement ensures a
+        // crash cannot expose a truncated trust anchor to concurrent readers.
+        let mut staged = tempfile::NamedTempFile::new_in(&self.root).with_context(|| {
+            format!(
+                "create staged publisher trust anchor in {}",
+                self.root.display()
+            )
+        })?;
+        staged
+            .write_all(text.as_bytes())
+            .context("write staged publisher trust anchor")?;
+        staged.as_file().sync_all().context("sync staged publisher trust anchor")?;
+        staged
+            .persist(self.publishers_path())
+            .map_err(|error| error.error)
+            .with_context(|| format!("failed to publish {}", self.publishers_path().display()))?;
+        Ok(())
     }
 
     /// Establish (trust-on-first-use) or confirm the publisher's key in the
     /// trust anchor. Rejects a later publish that presents a *different* key for
     /// an already-recorded id.
     fn register_publisher(&self, designation: &PublisherDesignation) -> Result<()> {
+        let _lock = crate::payload::publisher_lock(&open_root(&self.root)?)?;
         let mut registry = self.load_publishers()?;
+        registry.validate_designation(designation)?;
         match registry.get(&designation.publisher_id) {
-            Some(existing) if existing.ed25519_public != designation.ed25519_public => {
-                bail!(
-                    "publisher '{}' is already registered with a different key; refusing to \
-                     re-key the trust anchor",
-                    designation.publisher_id
-                );
-            }
             Some(_) => Ok(()),
             None => {
                 registry.publishers.push(designation.clone());
@@ -325,42 +570,72 @@ impl Registry {
         src_dir: &Path,
         publisher: &PublisherIdentity,
     ) -> Result<PublishedArtifact> {
-        let identity = extra.version_identity();
-        self.register_publisher(&publisher.designation())?;
-
-        let artifact_dir = self.artifact_dir(&identity.name, &identity.version);
-        if artifact_dir.exists() {
-            std::fs::remove_dir_all(&artifact_dir).with_context(|| {
-                format!(
-                    "failed to clear existing artifact {}",
-                    artifact_dir.display()
-                )
-            })?;
+        // A public Extra has mutable typed fields. Neither that object nor a
+        // previously loaded path is authority to sign a different byte tree.
+        let snapshot = PayloadSnapshot::capture(src_dir).map_err(|error| {
+            // Keep typed payload/policy diagnostics intact while distinguishing
+            // raw directory-enumeration errors from later publication I/O.
+            if error.is::<std::io::Error>() {
+                error.context(format!(
+                    "capture Extra publish source {}",
+                    src_dir.display()
+                ))
+            } else {
+                error
+            }
+        })?;
+        let captured = snapshot.extra();
+        if captured.version_identity() != extra.version_identity()
+            || captured.raw_manifest() != extra.raw_manifest()
+            || captured.manifest != extra.manifest
+        {
+            bail!("stale or modified Extra does not match captured publish source");
         }
-        // Copy the manifest + payload verbatim (the sidecar/signature files are
-        // ignored by load_extra, so they do not perturb the content address).
-        copy_tree(src_dir, &artifact_dir)?;
-
-        let signature = publisher.sign(&identity);
-        std::fs::write(artifact_dir.join(SIGNATURE_FILE), hex::encode(signature))
-            .with_context(|| format!("failed to write signature in {}", artifact_dir.display()))?;
-
+        let identity = captured.version_identity();
+        validate_registry_component(&identity.name)?;
+        validate_registry_component(&identity.version)?;
+        self.load_publishers()?.validate_designation(&publisher.designation())?;
+        std::fs::create_dir_all(&self.root)
+            .with_context(|| format!("create Extra registry root {}", self.root.display()))?;
+        let root = open_root(&self.root)?;
+        match root.create_dir(&identity.name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("create Extra name directory {}", identity.name));
+            }
+        }
+        let name_dir = child_dir(&root, &identity.name)?;
+        // mkdir is the atomic no-clobber reservation, NOT an exists check.
+        // Even identical re-publishes reject. A failed/crashed write leaves an
+        // unavailable reserved generation; it cannot overwrite an older one.
+        name_dir
+            .create_dir(&identity.version)
+            .context("immutable Extra version already exists or cannot be reserved")?;
+        let destination = child_dir(&name_dir, &identity.version)?;
+        self.register_publisher(&publisher.designation())?;
+        let artifact_dir = self.artifact_dir(&identity.name, &identity.version);
+        snapshot.materialize(&destination)?;
         let sidecar = ArtifactSidecar {
+            signature_scheme: ArtifactSignatureScheme::AccountV2,
             publisher_id: publisher.publisher_id().to_string(),
             name: identity.name.clone(),
             version: identity.version.clone(),
             content_hash: identity.content_hash.clone(),
         };
-        std::fs::write(
-            artifact_dir.join(PUBLISHER_SIDECAR),
-            toml::to_string_pretty(&sidecar).context("failed to serialize publisher sidecar")?,
-        )
-        .with_context(|| {
-            format!(
-                "failed to write publisher sidecar in {}",
-                artifact_dir.display()
-            )
-        })?;
+        write_new(
+            &destination,
+            PUBLISHER_SIDECAR,
+            toml::to_string_pretty(&sidecar)?.as_bytes(),
+        )?;
+        // Signature is the commit marker: readers never discover a partial
+        // reservation as an available version. They still verify it before use.
+        write_new(
+            &destination,
+            SIGNATURE_FILE,
+            hex::encode(publisher.sign_for_account(&identity)).as_bytes(),
+        )?;
 
         Ok(PublishedArtifact {
             identity,
@@ -372,12 +647,28 @@ impl Registry {
     /// The versions available for `name`, sorted ascending (lexical).
     pub fn versions(&self, name: &str) -> Vec<String> {
         let mut versions = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(self.root.join(name)) {
+        if validate_registry_component(name).is_err() {
+            return versions;
+        }
+        let Ok(directory) = open_root(&self.root).and_then(|root| child_dir(&root, name)) else {
+            return versions;
+        };
+        if let Ok(entries) = directory.entries() {
             for entry in entries.flatten() {
-                if entry.path().join("extra.toml").is_file() {
-                    if let Some(v) = entry.file_name().to_str() {
-                        versions.push(v.to_string());
-                    }
+                let Some(version) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if validate_registry_component(&version).is_err() {
+                    continue;
+                }
+                let complete = child_dir(&directory, &version).and_then(|artifact| {
+                    read_file(&artifact, "extra.toml", 1024 * 1024)?;
+                    let signature = read_file(&artifact, SIGNATURE_FILE, 1024)?;
+                    let hex = std::str::from_utf8(&signature)?;
+                    Ok(hex::decode(hex.trim())?.len() == 64)
+                });
+                if matches!(complete, Ok(true)) {
+                    versions.push(version);
                 }
             }
         }
@@ -397,16 +688,22 @@ impl Registry {
     /// error), so a browse of an unpopulated registry succeeds.
     pub fn list_published(&self) -> Result<Vec<PublishedExtra>> {
         let mut published = Vec::new();
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(published),
+        let root = match open_root(&self.root) {
+            Ok(root) => root,
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(published);
+            }
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!("failed to read registry root {}", self.root.display())
                 });
             }
         };
-        for entry in entries.flatten() {
+        for entry in root.entries()?.flatten() {
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
@@ -417,16 +714,16 @@ impl Registry {
             let Some(latest_version) = versions.last().cloned() else {
                 continue;
             };
-            let artifact_dir = self.artifact_dir(&name, &latest_version);
-            let extra = load_extra(&artifact_dir).with_context(|| {
+            let artifact = child_dir(&child_dir(&root, &name)?, &latest_version)?;
+            let snapshot = PayloadSnapshot::capture_dir(&artifact).with_context(|| {
                 format!("failed to load published Extra '{name}@{latest_version}'")
             })?;
             published.push(PublishedExtra {
                 name,
                 versions,
                 latest_version,
-                publisher_id: read_sidecar_publisher(&artifact_dir).unwrap_or_default(),
-                info: ExtraInfoData::from_extra(&extra),
+                publisher_id: read_sidecar_publisher(&artifact).unwrap_or_default(),
+                info: ExtraInfoData::from_extra(snapshot.extra()),
             });
         }
         published.sort_by(|a, b| a.name.cmp(&b.name));
@@ -435,9 +732,11 @@ impl Registry {
 
     /// Resolve `version` (or the highest available when `None`) for `name`.
     pub fn resolve_version(&self, name: &str, version: Option<&str>) -> Result<String> {
+        validate_registry_component(name)?;
         match version {
             Some(v) => {
-                if self.artifact_dir(name, v).join("extra.toml").is_file() {
+                validate_registry_component(v)?;
+                if self.versions(name).iter().any(|available| available == v) {
                     Ok(v.to_string())
                 } else {
                     bail!(
@@ -457,8 +756,8 @@ impl Registry {
 
     /// Fetch `name@version` into `dst_dir` **after** verifying its Ed25519
     /// signature against the registry's trust anchor. Recomputes the content
-    /// address from the artifact bytes (via [`load_extra`]) and verifies the
-    /// signature over `(name, version, recomputed_hash)`, so a tampered payload
+    /// address from the artifact bytes (via [`crate::load_extra`]) and verifies the
+    /// signature in its declared scheme, so a tampered payload
     /// or manifest, or a signature from a non-authorized key, fails. On success
     /// the manifest + payload are copied to `dst_dir` (a ready add-from-file
     /// source); the sidecar/signature metadata are not copied.
@@ -472,25 +771,31 @@ impl Registry {
         version: &str,
         dst_dir: &Path,
     ) -> Result<VerifiedFetch> {
-        let artifact_dir = self.artifact_dir(name, version);
-        if !artifact_dir.join("extra.toml").is_file() {
-            bail!(
-                "Extra '{name}@{version}' is not published in registry {}",
-                self.root.display()
-            );
-        }
+        let verified = self.verify(name, version)?;
+        verified.materialize(dst_dir)?;
+        Ok(verified)
+    }
+
+    /// Verify a complete captured artifact without materializing or executing
+    /// it. Evidence retains the exact designation used at this instant; later
+    /// activation must revalidate current trust and revocation policy.
+    pub fn verify(&self, name: &str, version: &str) -> Result<VerifiedArtifact> {
+        validate_registry_component(name)?;
+        validate_registry_component(version)?;
+        let root = open_root(&self.root)?;
+        let artifact = child_dir(&child_dir(&root, name)?, version)?;
 
         // Load the sidecar to learn the claimed publisher id (the *key* is taken
         // from the trust anchor, never from the artifact).
-        let sidecar_text = std::fs::read_to_string(artifact_dir.join(PUBLISHER_SIDECAR))
+        let sidecar_text = String::from_utf8(read_file(&artifact, PUBLISHER_SIDECAR, 64 * 1024)?)
             .with_context(|| {
-                format!("artifact '{name}@{version}' is missing its publisher sidecar")
-            })?;
+            format!("artifact '{name}@{version}' is missing its publisher sidecar")
+        })?;
         let sidecar: ArtifactSidecar = toml::from_str(&sidecar_text).with_context(|| {
             format!("artifact '{name}@{version}' has a malformed publisher sidecar")
         })?;
 
-        let sig_hex = std::fs::read_to_string(artifact_dir.join(SIGNATURE_FILE))
+        let sig_hex = String::from_utf8(read_file(&artifact, SIGNATURE_FILE, 1024)?)
             .with_context(|| format!("artifact '{name}@{version}' is missing its signature"))?;
         let sig_bytes = hex::decode(sig_hex.trim())
             .with_context(|| format!("artifact '{name}@{version}' has a non-hex signature"))?;
@@ -499,9 +804,9 @@ impl Registry {
         })?;
 
         // Recompute the identity from the artifact bytes we are about to trust.
-        let extra = load_extra(&artifact_dir)
+        let snapshot = PayloadSnapshot::capture_dir(&artifact)
             .with_context(|| format!("failed to load published artifact '{name}@{version}'"))?;
-        let identity = extra.version_identity();
+        let identity = snapshot.extra().version_identity();
         if identity.name != name || identity.version != version {
             bail!(
                 "artifact '{name}@{version}' manifest disagrees with its path ({}@{})",
@@ -520,7 +825,18 @@ impl Registry {
                 self.publishers_path().display()
             )
         })?;
-        designation.verify(&identity, &signature)?;
+        match sidecar.signature_scheme {
+            ArtifactSignatureScheme::LegacyV1 => designation.verify(&identity, &signature)?,
+            ArtifactSignatureScheme::AccountV2 => {
+                designation.verify_for_account(&identity, &signature)?;
+                ensure!(
+                    sidecar.name == identity.name
+                        && sidecar.version == identity.version
+                        && sidecar.content_hash == identity.content_hash,
+                    "account-signed artifact sidecar disagrees with captured identity"
+                );
+            }
+        }
 
         // Refuse a revoked artifact even when its signature verifies: a
         // compromised/withdrawn version must not install. Fail closed.
@@ -531,11 +847,11 @@ impl Registry {
             );
         }
 
-        // Verified: stage the manifest + payload (only) into dst_dir.
-        copy_extra_payload(&extra, &artifact_dir, dst_dir)?;
-        Ok(VerifiedFetch {
+        Ok(VerifiedArtifact {
+            snapshot,
             identity,
-            publisher_id: sidecar.publisher_id,
+            publisher: designation.clone(),
+            signature_scheme: sidecar.signature_scheme,
         })
     }
 
@@ -562,56 +878,16 @@ impl Registry {
 /// for display in the browse catalog. Returns `None` when the sidecar is
 /// missing or malformed — the catalog surfaces an empty publisher rather than
 /// failing the whole enumeration (trust is never derived from this value).
-fn read_sidecar_publisher(artifact_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(artifact_dir.join(PUBLISHER_SIDECAR)).ok()?;
+fn read_sidecar_publisher(artifact: &cap_std::fs::Dir) -> Option<String> {
+    let text = String::from_utf8(read_file(artifact, PUBLISHER_SIDECAR, 64 * 1024).ok()?).ok()?;
     let sidecar: ArtifactSidecar = toml::from_str(&text).ok()?;
     Some(sidecar.publisher_id)
-}
-
-/// Recursively copy a directory tree.
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst).with_context(|| format!("failed to create {}", dst.display()))?;
-    for entry in
-        std::fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))?
-    {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to).with_context(|| {
-                format!("failed to copy {} -> {}", from.display(), to.display())
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// Copy an Extra's manifest + declared payload files (only) from `src_dir` into
-/// `dst_dir`, preserving payload subdirectories. Registry metadata files
-/// (`publisher.toml`, `extra.sig`) are intentionally not copied.
-fn copy_extra_payload(extra: &Extra, src_dir: &Path, dst_dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst_dir)
-        .with_context(|| format!("failed to create {}", dst_dir.display()))?;
-    std::fs::copy(src_dir.join("extra.toml"), dst_dir.join("extra.toml"))
-        .with_context(|| format!("failed to copy extra.toml into {}", dst_dir.display()))?;
-    for skill in &extra.manifest.skills {
-        let from = src_dir.join(&skill.path);
-        let to = dst_dir.join(&skill.path);
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        std::fs::copy(&from, &to)
-            .with_context(|| format!("failed to copy payload {}", skill.path))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load_extra;
 
     fn write_fixture(dir: &Path, name: &str) {
         std::fs::create_dir_all(dir.join("skills")).unwrap();
@@ -642,8 +918,8 @@ mod tests {
         // Fetch verifies and stages the payload.
         let dst = tmp.path().join("dst");
         let fetched = registry.fetch_verified("demo", "1.0.0", &dst).unwrap();
-        assert_eq!(fetched.identity, artifact.identity);
-        assert_eq!(fetched.publisher_id, "acme");
+        assert_eq!(fetched.identity(), &artifact.identity);
+        assert_eq!(fetched.publisher_id(), "acme");
         assert!(dst.join("extra.toml").is_file());
         assert!(dst.join("skills/s.md").is_file());
         // Metadata is not staged into the add-from-file source.
@@ -685,7 +961,7 @@ mod tests {
         // the on-disk signature, but the trust anchor still maps "acme" → the
         // authorized key, so verification fails.
         let attacker = PublisherIdentity::generate("acme");
-        let forged = attacker.sign(&extra.version_identity());
+        let forged = attacker.sign_for_account(&extra.version_identity());
         std::fs::write(
             registry.artifact_dir("demo", "1.0.0").join(SIGNATURE_FILE),
             hex::encode(forged),

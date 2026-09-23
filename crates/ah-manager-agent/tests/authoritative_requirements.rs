@@ -13,7 +13,7 @@
 //!
 //! @tag manager
 //! @tag manager-decision
-//! @spec specs/Public/Manager-Decision-Making.milestones.org
+//! @spec milestones/Manager-Decision-Making.milestones.org
 
 use ah_lib_loader::AhLib;
 use ah_manager_agent::decision::{

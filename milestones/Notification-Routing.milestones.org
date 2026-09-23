@@ -1,0 +1,655 @@
+#+TITLE: Notification Routing Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
+  :campaign_update: 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
+  :last_updated: 2026-09-21
+  :current_milestone: A.8
+  :executive_summary: Implementation plan for [[file:../specs/Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
+  :related_specs: [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Stand up the Notification Routing subsystem — a DB+REST-managed configuration layer over the existing CommunicationChannel/ChannelRouter, adding a persistent inbox, typed response state machine, pluggable Sink trait, and presence-aware routing. The implementation campaign has nine independently testable milestones (A.1 to A.9): A.1–A.7 are completed, while A.8–A.9 are planned.
+  :related_specs: [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
+  :END:
+
+  All milestones use the in-process AH binary (no external services required for A.1-A.4); A.5 reuses the Email-Channel's Mailpit fixture; A.7 webhook tests use wiremock and SMS tests stub the provider. Tests run under cargo nextest. The crate uses sqlx with sqlite for storage.
+
+  No file in this initiative is allowed to use `--no-verify` when committing. All cspell / markdownlint / clippy / rustfmt issues must be resolved before a review agent commits.
+
+* Milestones
+
+** A.1: Schema + CRUD REST for notification_routes
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-08
+   :depends_on:
+   :END:
+
+   Ship the =ah-notification-routing= crate skeleton with the
+   =notification_routes= and =notifications= and
+   =notification_deliveries= SQL tables, the Rust types (NotificationRoute,
+   MatchFilter, FanoutMode, FailoverChain, Notification, Delivery,
+   NotificationKind, etc.), and CRUD REST endpoints for routes. No
+   sinks yet, no route evaluation engine, no inbox listing — just the
+   data model + REST shell.
+
+*** Deliverables
+    - [X] New crate =crates/ah-notification-routing/= with =Cargo.toml=
+      including =sqlx= (sqlite feature), =serde=, =serde_json=,
+      =uuid= (v7 feature), =chrono=, =axum=, =tokio=, =tracing=
+      (=postcard= dropped — see review note on the JSON BLOB
+      deviation)
+    - [X] =src/lib.rs= with public re-exports
+    - [X] =src/model.rs= — Rust types matching the spec's data model:
+      Notification, NotificationRecipient, NotificationKind, Urgency,
+      NotificationSource, NotificationPayload, ResponsePayload,
+      DraftDecision, NotificationRoute, OwnerScope, MatchFilter,
+      FanoutMode, FailoverChain, Delivery, DeliveryState — with serde
+      and where appropriate JsonSchema derives
+    - [X] =src/store.rs= — sqlx-based persistence: =NotificationStore=
+      struct with =create_route=, =get_route=, =list_routes=,
+      =update_route=, =delete_route=, =create_notification=,
+      =get_notification=, =list_notifications=, =create_delivery=,
+      =update_delivery= methods (the notification + delivery methods
+      are stubbed as not-implemented at A.1 and land in A.2)
+    - [X] =migrations/0001_notifications.sql= with the three tables
+      from the spec (notifications, notification_deliveries,
+      notification_routes) including all indexes
+    - [X] =src/handlers.rs= — axum routes:
+      =POST/GET/PATCH/DELETE /api/v1/notification-routes=,
+      =GET /api/v1/notification-routes/{id}=
+    - [X] Integration into =ah-rest-server=: register the routes,
+      pass the store as state, ensure the migrations run on startup
+    - [X] Unit tests for serde round-trip of every typed enum
+    - [X] Integration test in =crates/ah-rest-server/tests/notification_routes_crud.rs=:
+      POST a route, GET list, GET by id, PATCH, DELETE; assert
+      tenant-scoping (user from tenant A cannot see tenant B's
+      routes); use the fresh-db-path pattern (per-test sqlite file in
+      a tempdir) to avoid the shared-cache aliasing bug documented
+      in WhatsApp M2
+
+*** Verification
+    - test_name: notification_routes_crud_round_trip
+      description: POST a NotificationRoute with all field types populated; GET it back and assert byte-equality; PATCH a field and assert the change; DELETE and assert 404 on subsequent GET.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routes_crud.rs
+
+    - test_name: notification_routes_tenant_scoped
+      description: Two tenants each create routes; GET from tenant A's auth context returns only A's routes; PATCH/DELETE attempts on B's route returns 403.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routes_crud.rs
+
+    - test_name: notification_routes_serde_round_trip_all_kinds
+      description: Unit test serializes/deserializes a NotificationRoute with every NotificationKind variant in match_filter, every FanoutMode, FailoverChain present and absent; JSON round-trips through both the REST surface and the DB BLOB columns.  (Original spec called for postcard for BLOBs; deferred to JSON because postcard can't encode adjacently-tagged enums or `serde_json::Value` fields; see `crates/ah-notification-routing/src/store.rs`.)
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routes_crud.rs
+
+    - test_name: notification_routes_validation_errors
+      description: POST with invalid sink_kind value returns 400 with structured error; POST with missing required fields returns 400.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routes_crud.rs
+
+*** Key Source Files
+    - crates/ah-notification-routing/Cargo.toml (new)
+    - crates/ah-notification-routing/src/lib.rs (new)
+    - crates/ah-notification-routing/src/model.rs (new)
+    - crates/ah-notification-routing/src/store.rs (new)
+    - crates/ah-notification-routing/src/handlers.rs (new)
+    - crates/ah-notification-routing/migrations/0001_notifications.sql (new)
+    - crates/ah-rest-server/src/lib.rs (wire-up)
+    - crates/ah-rest-server/Cargo.toml (add dep)
+    - crates/ah-rest-server/tests/notification_routes_crud.rs (new)
+
+** A.2: WebUI inbox sink + list/ack REST
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-08
+   :depends_on: A.1
+   :END:
+
+   Implement the first Sink kind — =WebUiInboxSink= — and the
+   notification-publish + list-by-recipient + acknowledge REST endpoints.
+   Establishes the Sink trait and the SinkRegistry.
+
+*** Deliverables
+    - [X] =src/sink.rs= — Sink trait and SinkRegistry per the spec
+    - [X] =src/sinks/webui_inbox.rs= — WebUiInboxSink implementation:
+      writes the Notification + Delivery to the DB; the WebUI's
+      polling endpoint reads them out
+    - [X] =POST /api/v1/notifications= — internal-source publish
+      endpoint (auth via the existing tenant middleware; the
+      internal-source-token + SPIFFE story is deferred to a later
+      milestone, see deviation note below)
+    - [X] =GET /api/v1/notifications= — list-by-recipient with filters
+      ?since= ?until= ?state= ?kind= ?limit= (and an explicit
+      ?recipient_user= override because single-user mode doesn't yet
+      surface a per-request user id; see handlers.rs)
+    - [X] =GET /api/v1/notifications/{id}= (deliveries embedded)
+    - [X] =GET /api/v1/notifications/{id}/deliveries=
+    - [X] =POST /api/v1/notifications/{id}/acknowledge=
+    - [X] NotificationRouter trait with =publish()= and
+      =publish_and_await()= (publish_and_await stubbed — returns
+      RouterError::NotYetImplemented; full tokio-oneshot resolver
+      lands in A.6)
+    - [X] Default sink: when no route matches a notification, deliver
+      to WebUiInbox (full DelegatedAgent → User → Tenant →
+      BuiltInDefault precedence chain lands in A.3)
+    - [X] Integration test: publish a notification, list, acknowledge,
+      verify state transitions
+
+*** Verification
+    - test_name: webui_inbox_publish_and_list
+      description: POST a NotificationPayload via /api/v1/notifications; GET /api/v1/notifications?recipient_user=X returns it; state is delivered.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_inbox.rs
+
+    - test_name: webui_inbox_acknowledge_state_machine
+      description: POST acknowledge transitions notification to completed, delivery to acknowledged; subsequent GET shows updated states.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_inbox.rs
+
+    - test_name: webui_inbox_default_routing_when_no_routes
+      description: With zero routes configured for the user, publishing a notification still lands in their webui inbox (built-in default).
+      status: passing
+      file: crates/ah-rest-server/tests/notification_inbox.rs
+
+    - test_name: notification_listing_filters
+      description: Notifications created across multiple kinds + states; filtered queries return only the matching subset.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_inbox.rs
+
+*** Key Source Files
+    - crates/ah-notification-routing/src/sink.rs (new)
+    - crates/ah-notification-routing/src/sinks/mod.rs (new)
+    - crates/ah-notification-routing/src/sinks/webui_inbox.rs (new)
+    - crates/ah-notification-routing/src/router.rs (new — NotificationRouter trait + initial impl)
+    - crates/ah-notification-routing/src/handlers.rs (extended)
+    - crates/ah-rest-server/tests/notification_inbox.rs (new)
+
+** A.3: Route evaluation engine (matcher + priority + fanout)
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-08
+   :depends_on: A.2
+   :END:
+
+   Replace the default-to-WebUiInbox shortcut with the full route
+   evaluation algorithm: collect candidate routes from
+   DelegatedAgent → User → Tenant → BuiltInDefault scopes, evaluate
+   match_filter, apply priority and FanoutMode. Built-in defaults
+   from =builtin_routes()=.
+
+*** Deliverables
+    - [X] =src/resolver.rs= — route resolution + match filter
+      evaluation per the spec's §"Route resolution order"
+    - [X] =src/builtin.rs= — =builtin_routes()= shipping the
+      Critical→fan-out, AutomationTwoFactor/Captcha/LoginExpired
+      defaults, and the catch-all WebUiInbox default (PresenceAware
+      sink_kind substituted with WebUiInbox in A.3 — see deviation
+      note in =src/builtin.rs= top docs; the route shape is shipped
+      as-spec, only the sink_kind discriminator differs until the
+      PresenceAware sink lands)
+    - [X] Match filter evaluation: kind, urgency_min, source pattern,
+      time_of_day (UTC-only at A.3; non-UTC timezones treated as
+      UTC + tracing::debug! — chrono-tz isn't a workspace dep yet),
+      recipient.  =presence_state= is deferred (conservatively
+      no-matches so the resolver falls through to lower-precedence
+      routes).
+    - [X] FanoutMode::FirstAvailable, AllMatching (NofM deferred —
+      treated as FirstAvailable for A.3; A.6 lands the response
+      state machine that NofM needs)
+    - [X] Integration of resolver into the publish path
+    - [X] Integration test for each routing precedence level
+    - [X] Last-resort fallback to webui_inbox when no resolved
+      route's sink is registered/available (documented in
+      =BasicNotificationRouter::select_sinks=)
+
+*** Verification
+    - test_name: route_precedence_user_overrides_tenant
+      description: Tenant route says all DraftApproval → email; user route says all DraftApproval → webui_inbox; user's notifications deliver to webui_inbox only.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
+
+    - test_name: route_precedence_delegated_agent_overrides_user
+      description: DelegatedAgent-scoped route for kind=DraftApproval; user-scoped route for kind=DraftApproval; notifications from that delegated agent follow the DA route, not the user route.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
+
+    - test_name: builtin_critical_fans_out
+      description: With no user/tenant routes, an urgency=Critical notification fans out to webui_inbox + presence_aware (resolves to webui_inbox when no presence info).
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
+
+    - test_name: match_filter_urgency_min
+      description: Route with urgency_min=High matches High and Critical notifications; not Low or Medium.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
+
+    - test_name: fanout_all_matching
+      description: Multiple matching routes with AllMatching FanoutMode all fire; multiple Deliveries created.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
+
+    - test_name: route_time_of_day_filter
+      description: Route with time_of_day=08:00-22:00 only fires within window; outside window, falls through to lower-priority route.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_routing.rs
+
+*** Key Source Files
+    - crates/ah-notification-routing/src/resolver.rs (new)
+    - crates/ah-notification-routing/src/builtin.rs (new)
+    - crates/ah-notification-routing/src/router.rs (extended)
+    - crates/ah-rest-server/tests/notification_routing.rs (new)
+
+** A.4: chat_session sink (manager-agent chat injection)
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-08
+   :depends_on: A.3
+   :END:
+
+   Wire a sink that delivers Notifications into a user's active chat
+   session with the manager agent as an injected message. Reuses the
+   existing Manager Agent chat session infrastructure. This is the
+   most-used sink for draft approvals and human-attention requests.
+
+*** Deliverables
+    - [X] =src/sinks/chat_session.rs= — ChatSessionSink: locates the
+      user's active manager-agent chat session via the new
+      [`ChatSessionDispatch`] trait, then injects a structured
+      [`InjectedMessage`] with rendered markdown body, response
+      affordance hint, and stable [`MessageRef`] for later retraction.
+    - [X] =src/sinks/chat_session_dispatch.rs= — pluggable
+      [`ChatSessionDispatch`] trait + [`ProductionChatSessionDispatch`]
+      stub that always reports "no active session" until the
+      rest-server grows an `ActiveManagerSessionResolver` abstraction.
+      See the honesty note on `ProductionChatSessionDispatch` —
+      production wiring lands in a follow-up.
+    - [X] =src/sinks/chat_session_test_dispatch.rs= —
+      [`TestChatSessionDispatch`] test double recording every inject /
+      retract call for integration test assertions.
+    - [X] Format-aware rendering: TaskCompletion / ProgressUpdate /
+      General → plain markdown; DraftApproval → fenced code block for
+      the draft body + target reference + approve/reject/edit hint;
+      AutomationTwoFactor / Captcha / LoginExpired → title + body +
+      visual_handoff_url as a markdown link + kind-specific hint.
+    - [X] When user has no active session, sink returns
+      [`SinkError::Unavailable`] so the router moves to the next sink
+      in the chain (or the last-resort webui_inbox fallback).
+    - [X] New [`SinkKind::ChatSession`] variant + DB-string round-trip
+      coverage in `SinkKind::as_db_string` / `from_db_string`.
+    - [X] Wired into `ah-rest-server::dependencies::DefaultServerDependencies`
+      so routes referencing the kind parse correctly even before the
+      production dispatch resolver lands.
+    - [X] Integration test crate
+      `crates/ah-rest-server/tests/notification_chat_session_sink.rs`
+      using the `TestChatSessionDispatch` test double.
+
+*** Verification
+    - test_name: chat_session_sink_injects_message
+      description: Publish a notification routed to chat_session; the user's active manager-agent session receives an inbound message containing the notification payload.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_chat_session_sink.rs
+
+    - test_name: chat_session_sink_fallback_when_no_active_session
+      description: User has no active session; chat_session sink returns NotAvailable; router falls through to next sink in chain; delivery state reflects this.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_chat_session_sink.rs
+
+    - test_name: chat_session_sink_renders_draft_approval
+      description: A DraftApproval notification injected via chat_session includes the draft body, target context, and a hint to respond with approve/reject/edit.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_chat_session_sink.rs
+
+*** Key Source Files
+    - crates/ah-notification-routing/src/sinks/chat_session.rs (new)
+    - crates/ah-notification-routing/src/sinks/chat_session_dispatch.rs (new)
+    - crates/ah-notification-routing/src/sinks/chat_session_test_dispatch.rs (new)
+    - crates/ah-notification-routing/src/sinks/mod.rs (extended)
+    - crates/ah-notification-routing/src/lib.rs (extended re-exports)
+    - crates/ah-notification-routing/src/model.rs (added SinkKind::ChatSession)
+    - crates/ah-rest-server/src/dependencies.rs (registers ChatSessionSink at boot)
+    - crates/ah-rest-server/tests/notification_chat_session_sink.rs (new)
+
+** A.5: email sink (reuses email-channel adapter)
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-08
+   :depends_on: A.3
+   :END:
+
+   Implement an email sink that publishes notifications as outbound
+   emails through an existing Email-Channel install. Reuses the
+   Email-Channel's MailpitFixture for integration testing (real SMTP
+   round-trip).
+
+*** Deliverables
+    - [X] =src/sinks/email.rs= — [`EmailSink`]: formats notification as
+      MIME-ready outbound (subject from title with optional prefix,
+      text body from rendering, html alternative when body_format is
+      Markdown / Html), routes through the new [`EmailSendDispatch`]
+      trait which abstracts the in-tree Email-Channel adapter's send
+      path.  Per-kind rendering for DraftApproval (draft body + target
+      reference + approve/reject/edit action footer) and the
+      automation handoff kinds (visual_handoff_url + kind-specific
+      hint).
+    - [X] Threading: the sink calls
+      [`EmailSendDispatch::lookup_thread_root(tenant_id, correlation_id)`]
+      before sending; when a prior Message-ID is known the sink fills
+      both `in_reply_to` and `references`.  The dispatch maintains the
+      `correlation_id -> message_id` map and updates it on each send.
+    - [X] =src/sinks/email_dispatch.rs= —
+      [`EmailSendDispatch`] trait + [`ProductionEmailDispatch`] stub
+      that reports `Unavailable("no email install configured")` on
+      every send.  See the honesty note: the real production wiring
+      requires `ChatOrgInstallStore` (in `ah-bot-manager`) and an
+      `Arc<dyn EmailApiClient>` resolver (in `ah-rest-server`); pulling
+      those into `ah-notification-routing` would create a cross-crate
+      dep cycle.  The production impl will land in `ah-rest-server` in
+      a follow-up.
+    - [X] =src/sinks/email_test_dispatch.rs= —
+      [`TestEmailDispatch`] test double recording every `send_email`
+      call into a `Vec<OutboundEmailMessage>` for assertions; assigns
+      deterministic `test-email-msg-N@ah.test` Message-IDs so threading
+      assertions are stable.
+    - [X] Failure handling: the dispatch's errors (`Unavailable` /
+      `Rejected` / `Internal`) map 1:1 to [`SinkError`] so the router
+      records the failure on the delivery row and (for AllMatching
+      fanout) carries on to lower-priority sinks; the failed delivery
+      state + `last_error` are visible via the deliveries REST surface.
+    - [X] New [`SinkKind::Email`] variant + DB-string round-trip
+      coverage in `SinkKind::as_db_string` / `from_db_string`.
+    - [X] Wired into `ah-rest-server::dependencies::DefaultServerDependencies`
+      so routes referencing the kind parse correctly even before the
+      production dispatch resolver lands.
+    - [X] Integration test crate
+      `crates/ah-rest-server/tests/notification_email_sink.rs`
+      using the `TestEmailDispatch` test double.
+
+*** Verification
+    - test_name: email_sink_delivers_to_mailpit
+      description: Publish a notification routed to email_sink; assert the test dispatch records exactly one send with expected subject, recipient, body; the delivery row carries `email` as `sink_id`, state `delivered`, and `external_ref` set to the assigned Message-ID.  Mailpit was NOT available in the implementation environment; the test exercises the same render + dispatch path via TestEmailDispatch (the production dispatch impl that talks to Mailpit's SMTP listener lands as a follow-up; see the honesty note in `src/sinks/email_dispatch.rs`).
+      status: passing
+      file: crates/ah-rest-server/tests/notification_email_sink.rs
+
+    - test_name: email_sink_threading_via_correlation_id
+      description: Two notifications with the same correlation_id deliver as two emails; assert the second's `in_reply_to` and `references` headers point at the first's assigned Message-ID; both carry the same correlation_id + tenant.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_email_sink.rs
+
+    - test_name: email_sink_failure_triggers_next_sink
+      description: Configure the email dispatch to return `Rejected("unreachable smtp host: stub.invalid")` on send.  Under AllMatching fanout with a `webui_inbox` fallback route, the email delivery is recorded as `failed` with the error in `last_error`, the webui_inbox delivery succeeds, and the parent notification is `completed`.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_email_sink.rs
+
+*** Key Source Files
+    - crates/ah-notification-routing/src/sinks/email.rs (new)
+    - crates/ah-notification-routing/src/sinks/email_dispatch.rs (new)
+    - crates/ah-notification-routing/src/sinks/email_test_dispatch.rs (new)
+    - crates/ah-notification-routing/src/sinks/mod.rs (extended)
+    - crates/ah-notification-routing/src/lib.rs (extended re-exports)
+    - crates/ah-notification-routing/src/model.rs (added SinkKind::Email)
+    - crates/ah-rest-server/src/dependencies.rs (registers EmailSink at boot)
+    - crates/ah-rest-server/tests/notification_email_sink.rs (new)
+
+** A.6: Response/ack APIs + state machine + retraction
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-08
+   :depends_on: A.2
+   :END:
+
+   Implement the full notification state machine: pending → routing →
+   delivering → delivered → (acknowledged | responded | expired |
+   superseded). Adds typed response payload support, retraction of
+   sibling deliveries on first response (for expect_response=true
+   notifications), and =publish_and_await= via tokio oneshot.
+
+*** Deliverables
+    - [X] =src/state_machine.rs= — explicit state transitions for
+      Notification and Delivery; enforce invariants
+    - [X] =POST /api/v1/notifications/{id}/respond= — accepts a
+      ResponsePayload; validates against the notification's
+      response_schema; transitions delivery to Responded; retracts
+      siblings
+    - [X] =POST /api/v1/notifications/{id}/reassign= — moves
+      recipient; re-routes
+    - [X] =publish_and_await= proper implementation: tokio oneshot
+      registered by Notification.id; resolved by the response REST
+      handler; rejected on timeout (expires_at)
+    - [X] Sink::retract on superseded deliveries (best-effort; sinks
+      that don't support retraction return Ok and rely on TTL)
+    - [X] TTL reaper: background task that expires notifications past
+      expires_at; transitions to Expired; cancels outstanding awaits
+    - [X] Integration tests
+    - [X] Per-route =sink_config= plumbing through =Sink::deliver= —
+      previously deferred from A.4/A.5, landed in A.6 since the
+      response-state-machine refactor touched the deliver path
+      anyway.  =EmailSink= now consumes =recipient_address=,
+      =subject_prefix=, =from_address= overrides from the route's
+      =sink_config= (existing tests pin the prior behaviour when
+      =sink_config= is empty).
+
+*** Verification
+    - test_name: publish_and_await_resolves_on_respond
+      description: Source publishes with expect_response=true via publish_and_await; another caller POSTs /respond with the typed payload; the awaiter receives the response.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
+
+    - test_name: response_supersedes_sibling_deliveries
+      description: Notification fanned out to two sinks; first responds; sibling delivery transitions to Superseded; Sink::retract is called on the sibling.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
+
+    - test_name: ttl_expiry_cancels_await
+      description: Publish a notification with expires_in_secs=2; no response arrives; after 2s the await rejects with TimeoutError and notification state is Expired.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
+
+    - test_name: response_payload_schema_validation
+      description: A notification with response_schema requiring {code: string}; POST /respond with missing 'code' returns 400; valid payload accepted.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
+
+    - test_name: reassign_routes_to_new_recipient
+      description: Notification reassigned to a different user re-evaluates routes; new deliveries land per the new recipient's routes.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_response_state_machine.rs
+
+*** Key Source Files
+    - crates/ah-notification-routing/src/state_machine.rs (new)
+    - crates/ah-notification-routing/src/publish_await.rs (new)
+    - crates/ah-notification-routing/src/router.rs (extended)
+    - crates/ah-notification-routing/src/reaper.rs (new — TTL background)
+    - crates/ah-rest-server/tests/notification_response_state_machine.rs (new)
+
+** A.7: webhook + sms sinks
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-06-08
+   :depends_on: A.3
+   :END:
+
+   Add the two remaining built-in sinks: webhook (HMAC-SHA256-signed
+   POST to a configured URL) and SMS (Twilio provider, stubbed in
+   tests). Completes the built-in sink set.
+
+*** Deliverables
+    - [X] =src/sinks/webhook.rs= — WebhookSink: POSTs Notification as
+      JSON with =X-AH-Signature= HMAC-SHA256 header; retry policy
+      (max 3 attempts, exponential backoff); ack via 200 + JSON
+      ResponsePayload in response body OR follow-up
+      /api/v1/notifications/{id}/respond
+    - [X] =src/sinks/sms.rs= — SmsSink: provider-pluggable interface
+      with TwilioProvider as the reference impl; truncates body to
+      max_body_chars; appends URL pointing at WebUI notification
+      detail page
+    - [X] =SmsProvider= trait so other providers can plug in
+    - [X] Webhook integration test using wiremock
+    - [X] SMS integration test using a TestSmsProvider stub
+
+*** Verification
+    - test_name: webhook_sink_posts_with_hmac
+      description: Publish notification routed to webhook_sink configured against a wiremock server; received request includes JSON Notification body and valid X-AH-Signature header; verification of HMAC succeeds.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_webhook_sink.rs
+
+    - test_name: webhook_sink_retries_on_5xx
+      description: wiremock returns 503 twice then 200; webhook sink retries with exponential backoff and succeeds on third attempt.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_webhook_sink.rs
+
+    - test_name: webhook_sink_response_body_resolves_await
+      description: webhook sink's response body contains valid ResponsePayload JSON; expect_response=true publish_and_await resolves with that payload.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_webhook_sink.rs
+
+    - test_name: sms_sink_delivers_via_provider
+      description: Publish notification routed to sms_sink with TestSmsProvider; provider's send method is called with the truncated body and the URL.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_sms_sink.rs
+
+    - test_name: sms_sink_body_truncation
+      description: Notification with a 1000-char body delivered via sms_sink with max_body_chars=320 truncates to 320 chars + URL suffix.
+      status: passing
+      file: crates/ah-rest-server/tests/notification_sms_sink.rs
+
+*** Key Source Files
+    - crates/ah-notification-routing/src/sinks/webhook.rs (new)
+    - crates/ah-notification-routing/src/sinks/sms.rs (new)
+    - crates/ah-notification-routing/src/sinks/sms/twilio.rs (new — reference provider)
+    - crates/ah-notification-routing/Cargo.toml (add: hmac, sha2)
+    - crates/ah-rest-server/tests/notification_webhook_sink.rs (new)
+    - crates/ah-rest-server/tests/notification_sms_sink.rs (new)
+
+** A.8: Inbox Categories + Level-Triggered Generations and Suppression
+   :PROPERTIES:
+   :status: planned
+   :depends_on: A.2 A.6
+   :complexity: medium
+   :END:
+
+   Complete the generic condition-mirroring behavior already specified in
+   Notification-Routing.md and add the minimum category/generation/suppression
+   primitives required for a distinct Inbox Updates tab. Marketplace candidate
+   truth remains owned by Extras EX19; this milestone owns notification
+   persistence and per-viewer presentation state.
+
+*** Deliverables
+    - [ ] Add =InboxCategory=, explicit =NotificationLifecycle=, and
+      =generation_key= to the persisted model and REST filters. One-shot rows
+      migrate to =one_shot=; a source must explicitly select =level_triggered=
+      and supply a stable correlation. Same
+      =(source, correlation_id, generation_key)= republishes
+      update one row in place without re-alerting; a changed generation
+      supersedes the prior presentation and creates a fresh active alert.
+    - [ ] Implement source-initiated retraction for a cleared level and resume /
+      reconcile non-terminal level-triggered records after server restart.
+    - [ ] Add =notification_suppressions= keyed by tenant, viewer, source,
+      correlation, and exact generation. Suppress/unsuppress is idempotent,
+      authorized, restart-safe, and never mutates the source condition or another
+      viewer's deliveries.
+    - [ ] Exclude suppressed generations from active list/badge counts while
+      retaining them under =include_suppressed= for audit/undo. A stale client
+      cannot suppress a newer generation because the action must echo the live
+      generation key.
+    - [ ] Extend the WebUI-inbox sink/query projection with category filters and
+      per-category data without changing response-required notification
+      semantics or creating category-specific global badges.
+    - [ ] Every test creates a unique full-output log and prints only path/size on
+      failure.
+
+*** Verification
+    - test_name: level_triggered_generation_updates_and_resurfaces
+      file: crates/ah-rest-server/tests/notification_level_generations.rs
+      description: Repeated same-generation publishes produce one active record/delivery and no re-alert; a generation change supersedes the old presentation and contributes a fresh active item; source clear retracts it; all output is captured in a unique log.
+      status: pending
+    - test_name: exact_generation_suppression_is_per_viewer_and_restart_safe
+      file: crates/ah-rest-server/tests/notification_suppression.rs
+      description: Suppression survives server restart, removes only the caller's exact generation from active results/counts, leaves another eligible user unchanged, rejects a stale generation token, exposes the record with include_suppressed, and permits idempotent unsuppress.
+      status: pending
+    - test_name: notification_categories_preserve_input_required_semantics
+      file: crates/ah-rest-server/tests/notification_inbox_categories.rs
+      description: Input Required and Updates filters are independent; adding the Updates category does not complete, retract, auto-open, or otherwise alter a response-required Input Required delivery.
+      status: pending
+
+*** Implementation Details
+    Migrate existing rows to category =general= and lifecycle =one_shot= with a
+    nullable generation. Keep
+    suppression separate from acknowledgment/response state so reading an Inbox
+    item never clears a standing condition. EX19 publishes
+    =ExtraUpdateAvailable= through these generic primitives.
+
+** A.9: Aggregate Attention Projection and PluginHost Health
+   :PROPERTIES:
+   :status: planned
+   :depends_on: A.8
+   :external_prereqs: Plugin Framework X10 PluginHealthSink contract
+   :complexity: medium
+   :END:
+
+   Make the Inbox the one aggregate place for user-addressable conditions and
+   add the durable bridge from daemon/proxy plugin supervision into it. This
+   milestone owns the aggregate projection, wire API, and PluginHost health
+   notification source. Desktop consumers and tray ownership remain in
+   Auto-Daemonization M12j, with Agent Harbor GUI M9 tracking acceptance.
+
+*** Deliverables
+    - [ ] Add router-normalized =attention_required= to the persisted model and
+      built-in kind registry. Every response-required notification is counted;
+      =ExtraUpdateAvailable= and =PluginCrashLoop= are counted level-triggered
+      kinds. Untrusted sources cannot downgrade a required kind.
+    - [ ] Add =System= Inbox category, =PluginCrashLoop= kind, and a typed
+      =PluginHost= source carrying owner role/instance, plugin identity, and
+      optional workspace/session scope. Persist only bounded health diagnostics
+      and log references, never plugin payloads, prompt/provider contents, tool
+      arguments, secrets, or unbounded stderr.
+    - [ ] Implement the viewer-scoped aggregate projection: count each visible
+      live attention-required notification once; exclude completed, expired,
+      retracted, superseded, and exact-generation-suppressed records. Delivery
+      fan-out and read/ack state cannot double-count or clear a standing level.
+    - [ ] Serve =GET /api/v1/notifications/attention-summary= and its SSE stream
+      with revision-carrying ={ outstandingCount, byCategory, revision, computedAt }=
+      snapshots.
+      Replacement snapshots are ordered and authorization-safe. Consumers render
+      only =outstandingCount= globally; =byCategory= is Inbox navigation data.
+    - [ ] Accept health transitions from daemon- and LLM-proxy-owned
+      =ah-plugin-host= sinks. A single transient restart is telemetry; persistent
+      threshold/restart-budget exhaustion updates one correlated crash-loop row;
+      stable recovery, disablement, removal, successful update, or revocation
+      retracts it. The owner identity is stable rather than a PID; intentional
+      retirement of a session-scoped proxy also retracts its condition.
+    - [ ] Every test creates a unique full-output log and prints only path/size
+      on failure.
+
+*** Verification
+    - test_name: attention_summary_aggregates_kinds_once_per_viewer
+      file: crates/ah-rest-server/tests/notification_attention_summary.rs
+      description: Input request, Extra update, and plugin crash contribute three despite multiple sink deliveries; informational items do not; another user's items are invisible; REST and the initial SSE snapshot match.
+      status: pending
+    - test_name: attention_summary_level_state_ack_suppression_and_recovery
+      file: crates/ah-rest-server/tests/notification_attention_summary.rs
+      description: Reading/acknowledging a live update or crash does not decrement the count, exact-generation suppression affects only that viewer, and source recovery/retraction decrements once with a replacement event carrying a new revision.
+      status: pending
+    - test_name: plugin_crash_loop_notification_is_gated_and_level_triggered
+      file: crates/ah-rest-server/tests/plugin_host_notifications.rs
+      description: A transient daemon/proxy child crash creates no Inbox task; persistent crashes create one correlated System row updated in place, bounded diagnostics contain no sensitive payload, and stable recovery retracts it.
+      status: pending
+    - test_name: attention_summary_wire_contract_carries_revisions_in_camel_case
+      file: crates/ah-rest-server/tests/notification_attention_summary.rs
+      description: Snapshot and SSE replacements expose exactly outstandingCount, byCategory, revision, and computedAt; an older revision cannot replace newer source state and no snake_case or legacy attention aliases appear.
+      status: pending
+
+* References
+
+- [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — the spec these milestones implement
+- [[file:../specs/Communication-Channels.md][Communication-Channels.md]] — the underlying channel trait
+- [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] — PresenceTracker consumer
+- [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]] — MailpitFixture pattern reused by A.5
+- [[file:Extras.milestones.org][Extras.milestones.org]] — EX19/EX20 consume A.8 for Marketplace update conditions and the Updates tab
+- [[file:Plugin-Framework.milestones.org][Plugin-Framework.milestones.org]] — X10 owns the generic PluginHost and injected health-sink contract consumed by A.9
+- [[file:Auto-Daemonization.status.md][Auto-Daemonization.status.md]] — M12j owns Tier-1 attention consumption and the sole-tray runtime migration

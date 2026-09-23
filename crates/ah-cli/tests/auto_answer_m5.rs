@@ -8,11 +8,11 @@
 //! (`ah agent start`, `ah <agent>`) stay `native` (and therefore
 //! `--auto-answer none`) unless `--task-executor` is given.
 //!
-//! See `specs/Public/Agent-Question-Automation.md` §"Engine-derived default"
-//! and `specs/Public/Configuration.md` §"[manager] Section".
+//! See `specs/Agent-Question-Automation.md` §"Engine-derived default"
+//! and `specs/Configuration.md` §"[manager] Section".
 //!
 //! @tag cli
-//! @spec specs/Public/Agent-Question-Automation.milestones.org
+//! @spec milestones/Agent-Question-Automation.milestones.org
 
 use ah_cli::auto_answer::{
     AGENT_LAUNCHER_DEFAULT_ENGINE, TASK_COMMAND_DEFAULT_ENGINE, resolve_auto_answer,

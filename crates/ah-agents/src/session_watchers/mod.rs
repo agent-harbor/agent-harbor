@@ -600,7 +600,7 @@ pub fn infer_agent_type_from_path(path: &Path) -> AgentType {
     // Match on the `antigravity-cli/brain/` segment rather than the whole path
     // so relocated GEMINI homes and test fixtures still resolve. (`agy` stores
     // nothing under ~/.antigravity — see
-    // specs/Research/AntiGravity-Session-File-Format.md.)
+    // docs/research/AntiGravity-Session-File-Format.md.)
     if path_str.contains("antigravity-cli/brain/") && path_str.ends_with("transcript.jsonl") {
         return AgentType::AntiGravity;
     }

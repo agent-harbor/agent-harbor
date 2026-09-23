@@ -15,7 +15,7 @@
 //!   raises caps" fails this test.
 //!
 //! - `verify_resource_caps_documented_per_host_class` — byte-level
-//!   audit of `specs/Public/AH-Test-Resource-Profile.md` confirming
+//!   audit of `specs/AH-Test-Resource-Profile.md` confirming
 //!   the per-host-class cap table is present and references at least
 //!   the three required host classes (laptop, workstation, server).
 
@@ -71,7 +71,7 @@ fn write_capacity_log(test_name: &str, body: &str) -> PathBuf {
 }
 
 /// Per-host-class cap profiles, mirrored from
-/// `specs/Public/AH-Test-Resource-Profile.md`'s "Per-host-class cap
+/// `specs/AH-Test-Resource-Profile.md`'s "Per-host-class cap
 /// defaults" table. The library-level enforcement contract is that
 /// every profile sits at or below the M34 ceiling.
 fn host_class_profiles() -> Vec<(&'static str, ResourceCaps)> {
@@ -417,7 +417,7 @@ fn verify_resource_caps_documented_per_host_class() {
 /// Library-level companion check: the M37 host-class profiles
 /// hard-coded in this test file all sit at or below the M34 ceiling.
 /// A regression here means the profiles in
-/// `specs/Public/AH-Test-Resource-Profile.md` drifted out of step
+/// `specs/AH-Test-Resource-Profile.md` drifted out of step
 /// with the hard cap.
 #[test]
 fn host_class_profiles_sit_at_or_below_m34_ceiling() {

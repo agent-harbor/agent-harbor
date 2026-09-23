@@ -10,7 +10,7 @@
  * ## M0 Foundation: Canonical Terminology
  *
  * This timeline renders `ActivityCard` entries that can be classified using
- * the canonical terminology from specs/Public/Glossary.md:
+ * the canonical terminology from specs/Glossary.md:
  *
  * - **ToolInvocation**: LLM-initiated tool call (thought, edited, read, deleted cards)
  * - **ShellExecution**: Shell command via terminal/create (ran cards for bash/shell)
@@ -54,7 +54,7 @@
  * timeline.startSearch('test');
  * ```
  *
- * @see specs/Public/Glossary.md for canonical terminology
+ * @see specs/Glossary.md for canonical terminology
  * @see state/activity-rows.ts for ActivityRow (compact summary)
  * @see viewmodel/activity-card-vm.ts for ActivityCardVM (full card)
  */

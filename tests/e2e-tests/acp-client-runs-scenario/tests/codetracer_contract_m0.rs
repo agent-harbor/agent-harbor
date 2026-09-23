@@ -13,11 +13,11 @@
 //! - `docs/contributors/Designing-Automated-Tests.md`
 //! - `tests/unified-e2e/Unified-E2E-Test-Design.md`
 //! - `tests/unified-e2e/Complete-REST-Scenario-Contract.md`
-//! - `specs/Public/Scenario-Format.md`
-//! - `specs/Public/REST-Service/API.md`
-//! - `specs/Public/Session-Events.md`
-//! - `specs/Public/Workspaces.md`
-//! - `specs/Public/Composable-Branch-Agent-Workflow.md`
+//! - `specs/Scenario-Format.md`
+//! - `specs/REST-Service/API.md`
+//! - `specs/Session-Events.md`
+//! - `specs/Workspaces.md`
+//! - `specs/Composable-Branch-Agent-Workflow.md`
 //!
 //! This extends the existing REST E2E harness instead of adding a CodeTracer-only
 //! harness. The scenario runs a real REST server, real ACP mock-agent process,
@@ -348,8 +348,8 @@ fn decode_json_byte_array(items: &[Value]) -> Option<String> {
 /// @tag rest
 /// @tag git_worktree
 /// @tag scenario
-/// @spec specs/Public/Scenario-Format.md
-/// @spec specs/Public/Session-Events.md
+/// @spec specs/Scenario-Format.md
+/// @spec specs/Session-Events.md
 /// @spec docs/contributors/Designing-Automated-Tests.md
 #[tokio::test]
 async fn e2e_codetracer_m7_worktree_scenario_runs_ct_agent_evidence_command() -> Result<()> {
@@ -410,10 +410,10 @@ async fn e2e_codetracer_m7_worktree_scenario_runs_ct_agent_evidence_command() ->
 /// @tag integration
 /// @tag rest
 /// @tag git_worktree
-/// @spec specs/Public/REST-Service/API.md
-/// @spec specs/Public/Session-Events.md
-/// @spec specs/Public/Workspaces.md
-/// @spec specs/Public/Scenario-Format.md
+/// @spec specs/REST-Service/API.md
+/// @spec specs/Session-Events.md
+/// @spec specs/Workspaces.md
+/// @spec specs/Scenario-Format.md
 #[tokio::test]
 async fn e2e_codetracer_contract_worktree_changed_files_diff_and_ct_command() -> Result<()> {
     init_tracing();
@@ -587,7 +587,7 @@ async fn e2e_codetracer_contract_worktree_changed_files_diff_and_ct_command() ->
 /// @tag git_worktree
 /// @tag session_files
 /// @tag reconnect
-/// @spec specs/Public/REST-Service/API.md
+/// @spec specs/REST-Service/API.md
 /// @spec tests/unified-e2e/Complete-REST-Scenario-Contract.md
 #[tokio::test]
 async fn e2e_codetracer_contract_worktree_file_edges_reconnect_and_client_methods() -> Result<()> {

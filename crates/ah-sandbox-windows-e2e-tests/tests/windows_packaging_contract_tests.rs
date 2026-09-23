@@ -15,7 +15,7 @@
 //!
 //! 2. **installer.nsh** (NSIS) and **msiWinFsp.cjs** (MSI) both reference
 //!    WinFsp (sandbox/AgentHarborFS hard dependency per
-//!    specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3
+//!    specs/Sandboxing/Local-Sandboxing-on-Windows.md §3
 //!    "Windows prerequisites"). Both installer formats must detect WinFsp
 //!    and warn the user without hard-blocking the install.
 //!
@@ -53,9 +53,9 @@ fn read(p: &Path) -> String {
 
 /// Every Windows binary the spec requires the installer to ship.
 /// Sources:
-///   - specs/Public/Packaging.md §Package Components
-///   - specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §15
-///   - specs/Public/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
+///   - specs/Packaging.md §Package Components
+///   - specs/Sandboxing/Local-Sandboxing-on-Windows.md §15
+///   - specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
 const REQUIRED_WIN_BINARIES: &[&str] = &[
     "cli/ah.exe",
     "cli/llm-api-proxy.exe",
@@ -66,7 +66,7 @@ const REQUIRED_WIN_BINARIES: &[&str] = &[
 /// Voice runtime assets the installer must bundle so `ah`'s voice features
 /// work for a fresh install with no extra setup.
 /// Sources:
-///   - specs/Public/Packaging.md §Voice
+///   - specs/Packaging.md §Voice
 ///   - electron-app/electron-builder.yml win.extraResources
 ///   - crates/ah-voice/src/bundled.rs (runtime discovery, relative to ah.exe)
 ///
@@ -346,7 +346,7 @@ fn installer_nsh_checks_for_winfsp() {
         .join("installer.nsh");
     let content = read(&p);
 
-    // Per specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3,
+    // Per specs/Sandboxing/Local-Sandboxing-on-Windows.md §3,
     // WinFsp is a hard prerequisite — the installer must detect it.
     assert!(
         content.contains("WinFsp"),
@@ -369,7 +369,7 @@ fn installer_nsh_checks_for_winfsp() {
 #[test]
 fn msi_winfsp_hook_checks_for_winfsp() {
     // Parity with `installer_nsh_checks_for_winfsp`: the MSI installer is the
-    // MDM/Intune deployment format (specs/Public/Packaging.md §Distribution
+    // MDM/Intune deployment format (specs/Packaging.md §Distribution
     // Formats). An admin pushing the MSI onto a machine without WinFsp must
     // get the same warning the NSIS installer shows — otherwise AgentHarborFS
     // mounts silently fail. electron-builder's `msi` target compiles a fixed
@@ -387,7 +387,7 @@ fn msi_winfsp_hook_checks_for_winfsp() {
     );
     let content = read(&p);
 
-    // Per specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §3,
+    // Per specs/Sandboxing/Local-Sandboxing-on-Windows.md §3,
     // WinFsp is a hard prerequisite — the MSI must detect it.
     assert!(
         content.contains("WinFsp"),

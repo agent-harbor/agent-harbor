@@ -8,7 +8,7 @@
 //! Where M1's [`crate::session_delivery::RestSessionResumer`] performed a
 //! *minimal-but-real* resume (flip the persisted status, drain the durable
 //! inbox into canonical history), **M2 wires the real continuation recipe**
-//! (`specs/Public/Session-Lifecycle.md` §Resume / Continuation):
+//! (`specs/Session-Lifecycle.md` §Resume / Continuation):
 //!
 //! 1. **Reconstruct the canonical history** — an [`ObservedEventTimeline`] is
 //!    rebuilt from the session's durable AHR recording (its persisted

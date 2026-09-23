@@ -4,7 +4,7 @@
 #
 # Ad-hoc self-sign the ah-es-observer binary, embedding the EndpointSecurity
 # client entitlement. This is the SIP-off dev path from
-# specs/Public/Static-Binary-Command-Interception.macOS.md (Tier 3): SIP-off
+# specs/Static-Binary-Command-Interception.macOS.md (Tier 3): SIP-off
 # accepts a self-vouched entitlement claim, so no Apple provisioning profile is
 # needed — but the entitlement must still be embedded in the signature.
 #

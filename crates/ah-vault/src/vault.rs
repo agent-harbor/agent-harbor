@@ -29,8 +29,10 @@ use crate::team::{
 };
 use crate::umk::{UnlockedVault, WrappedVault};
 use crate::unlock::{
-    HostCapabilities, OsKeychainBackend, RootUnlockKey, UnlockConfig, UnlockMethod,
-    WrappedUnlockEntry, unwrap_umk_with_ruk, wrap_umk_under_ruk,
+    ClientRoot, HostCapabilities, OperatorPrivacyDefect, OsKeychainBackend, PasskeyPrfBackend,
+    PasskeyUnlockContext, PrfDerivation, PrfRequest, RootUnlockKey, UnlockConfig, UnlockMethod,
+    VAULT_RP_ID, WrappedUnlockEntry, generate_prf_salt, legacy_single_factor_root_unlock_key,
+    unwrap_umk_with_ruk, wrap_umk_under_ruk,
 };
 use ah_vault_crypto::SymmetricKey;
 use ah_vault_crypto::envelope::{unwrap_dek, wrap_dek};
@@ -68,6 +70,19 @@ pub struct Vault {
     /// the session is unlocked so UMK rotation (device revocation) can re-derive
     /// the Root Unlock Key for the passphrase-path re-wrap; zeroized on lock.
     session_passphrase: Option<String>,
+    /// The client root the **post-unlock** code runs in (TPWI M9, deliverable 5).
+    ///
+    /// `None` — the default — means the caller has made no claim, and every
+    /// unlock proceeds exactly as it did before M9. When it is `Some`, every
+    /// unlock path routes the recovered UMK through
+    /// [`crate::unlock::deliver_unlocked_key`] before it is cached, so code AH
+    /// can swap cannot receive the key even when the unlock itself succeeded.
+    ///
+    /// Default-`None` rather than default-deny on purpose: today's `ah` CLI is
+    /// not a measured artifact — that is **M23** — and a default-deny would lock
+    /// every existing user out rather than tell them the truth about their
+    /// posture. The cost is that the gate is opt-in, recorded as an M9 residual.
+    post_unlock_root: Option<ClientRoot>,
 }
 
 impl Vault {
@@ -80,6 +95,7 @@ impl Vault {
             paths: VaultPaths::new(credentials_dir),
             session: SessionCache::new(),
             session_passphrase: None,
+            post_unlock_root: None,
         }
     }
 
@@ -89,7 +105,47 @@ impl Vault {
             paths: VaultPaths::new(credentials_dir),
             session: SessionCache::with_ttl(ttl),
             session_passphrase: None,
+            post_unlock_root: None,
         }
+    }
+
+    /// Declare the client root the post-unlock code runs in (TPWI M9,
+    /// deliverable 5).
+    ///
+    /// Once declared, every unlock — passphrase, OS keystore, TPM and passkey
+    /// alike — routes the recovered UMK through
+    /// [`crate::unlock::deliver_unlocked_key`], which refuses any root AH can
+    /// replace. A caller that unlocks correctly and then hands the key to
+    /// server-delivered code has reintroduced the compromise one step later, so
+    /// the gate is on the way *out* as well as on the way in.
+    pub fn with_post_unlock_root(mut self, root: ClientRoot) -> Self {
+        self.post_unlock_root = Some(root);
+        self
+    }
+
+    /// The declared post-unlock client root, if any.
+    pub fn post_unlock_root(&self) -> Option<&ClientRoot> {
+        self.post_unlock_root.as_ref()
+    }
+
+    /// Cache a freshly unlocked session, applying the deliverable-5 gate first.
+    ///
+    /// **Every** path that produces an unlocked session goes through here —
+    /// passphrase, OS keystore, TPM, passkey, recovery key, first-device
+    /// creation and UMK rotation alike. A gate that only covered the passkey
+    /// path would be no gate at all: the point is that the *handler* is
+    /// non-replaceable, and the handler does not change with the unlock method.
+    ///
+    /// It shares [`crate::unlock::client_root::ClientRoot::require_non_replaceable`]
+    /// and the operation label with the public
+    /// [`crate::unlock::deliver_unlocked_key`], so the rule has one
+    /// implementation and the two entry points cannot drift.
+    fn store_unlocked(&mut self, unlocked: crate::umk::UnlockedVault) -> Result<()> {
+        if let Some(root) = &self.post_unlock_root {
+            root.require_non_replaceable(crate::unlock::POST_UNLOCK_OPERATION)?;
+        }
+        self.session.store(unlocked);
+        Ok(())
     }
 
     /// The resolved paths for this vault.
@@ -119,7 +175,7 @@ impl Vault {
         self.write_wrapped(&wrapped)?;
         // Initialize an empty sync-state ledger alongside the UMK.
         self.write_sync_state(&SyncState::default())?;
-        self.session.store(unlocked);
+        self.store_unlocked(unlocked)?;
         self.session_passphrase = Some(passphrase.to_string());
         Ok(())
     }
@@ -130,7 +186,7 @@ impl Vault {
     pub fn unlock(&mut self, passphrase: &str) -> Result<()> {
         let wrapped = self.read_wrapped()?;
         let unlocked = wrapped.unlock(passphrase)?;
-        self.session.store(unlocked);
+        self.store_unlocked(unlocked)?;
         self.session_passphrase = Some(passphrase.to_string());
         Ok(())
     }
@@ -209,49 +265,112 @@ impl Vault {
         let ruk = backend.provision_root_unlock_key()?;
         let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
 
-        config.upsert(WrappedUnlockEntry {
-            method: UnlockMethod::OsKeychain,
-            wrapped_umk,
-            vault_id,
-            prf_salt: Vec::new(),
-            tpm_sealed_public: Vec::new(),
-            tpm_sealed_private: Vec::new(),
-        });
+        config.upsert(
+            WrappedUnlockEntry::new(UnlockMethod::OsKeychain, wrapped_umk).with_vault_id(vault_id),
+        );
         // Policy: the resulting set must still satisfy co-enrollment.
         UnlockConfig::check_coenrollment(&config.all_methods())?;
         self.ensure_vault_dir()?;
         self.write_unlock_config(&config)
     }
 
-    /// Enroll the **passkey-PRF** backend: derive the RUK from the supplied PRF
-    /// evaluator (a per-vault PRF salt is generated and persisted), wrap the live
-    /// UMK under it, and persist the entry — but only if the resulting enrolled
-    /// set still satisfies the co-enrollment policy (passkey must keep a
-    /// non-hardware fallback, e.g. the passphrase path). Requires an unlocked
-    /// session.
-    pub fn enroll_passkey<E: crate::unlock::PrfEvaluator>(&mut self, evaluator: &E) -> Result<()> {
+    /// Enroll the **passkey-PRF** backend with the M9 two-factor derivation:
+    /// `RUK = HKDF(PRF_output ‖ local_device_secret, "AH/vault/passkey-prf/v2")`.
+    ///
+    /// A fresh per-vault PRF salt is generated and persisted alongside the vault
+    /// RP ID and the credential id, and the entry is marked
+    /// [`PrfDerivation::TwoFactorV2`]. Requires an unlocked session, a
+    /// vault-unlock credential under `vault.agent-harbor.com`, and a
+    /// `local_device_secret` source running in a non-replaceable client root —
+    /// enrollment from AH-served web code fails at
+    /// [`crate::unlock::release_local_device_secret`] before anything is
+    /// written.
+    ///
+    /// The resulting enrolled set must still satisfy the co-enrollment policy
+    /// (passkey keeps a non-hardware fallback, e.g. the passphrase path).
+    pub fn enroll_passkey(&mut self, context: &PasskeyUnlockContext<'_>) -> Result<()> {
         let umk = {
             let unlocked = self.unlocked()?;
             unlocked.umk.clone()
         };
         let mut config = self.read_unlock_config()?;
-        let salt = crate::unlock::generate_prf_salt();
-        let backend = crate::unlock::PasskeyPrfBackend::new(evaluator, salt);
+        let vault_id = self.passkey_vault_id(&config);
+        let salt = generate_prf_salt();
+        let backend = PasskeyPrfBackend::new(
+            context.evaluator,
+            context.device_secret,
+            vault_id.clone(),
+            context.credential.clone(),
+            salt,
+        )?;
         let ruk = backend.root_unlock_key()?;
         let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
 
-        config.upsert(WrappedUnlockEntry {
-            method: UnlockMethod::Passkey,
-            wrapped_umk,
-            vault_id: String::new(),
-            prf_salt: salt.to_vec(),
-            tpm_sealed_public: Vec::new(),
-            tpm_sealed_private: Vec::new(),
-        });
+        config.upsert(
+            WrappedUnlockEntry::new(UnlockMethod::Passkey, wrapped_umk)
+                .with_vault_id(vault_id)
+                .with_two_factor_passkey(&context.credential, &salt),
+        );
         // CRITICAL POLICY: reject if this would leave passkey as the only path.
         UnlockConfig::check_coenrollment(&config.all_methods())?;
         self.ensure_vault_dir()?;
         self.write_unlock_config(&config)
+    }
+
+    /// Re-enroll an existing **single-factor (M5)** passkey entry onto the M9
+    /// two-factor derivation (deliverable 6).
+    ///
+    /// Returns `Ok(true)` when a legacy entry was found and migrated,
+    /// `Ok(false)` when there was nothing to migrate (no passkey entry, or one
+    /// already on [`PrfDerivation::TwoFactorV2`]). Requires an unlocked session
+    /// — the caller unlocks by *any* enrolled path first, including the legacy
+    /// passkey path itself, and this re-wraps the live UMK under a fresh
+    /// two-factor RUK.
+    ///
+    /// The old entry is **replaced**, not kept: leaving it in place would leave
+    /// the vault unlockable by the PRF output alone, which is the whole defect.
+    pub fn migrate_passkey_to_two_factor(
+        &mut self,
+        context: &PasskeyUnlockContext<'_>,
+    ) -> Result<bool> {
+        let config = self.read_unlock_config()?;
+        let needs_migration = config.entry(UnlockMethod::Passkey).is_some_and(|e| {
+            e.prf_derivation != PrfDerivation::TwoFactorV2 || e.rp_id != VAULT_RP_ID
+        });
+        if !needs_migration {
+            return Ok(false);
+        }
+        // `enroll_passkey` upserts, so the legacy entry is overwritten in place
+        // by a two-factor one: there is no window in which both exist.
+        self.enroll_passkey(context)?;
+        Ok(true)
+    }
+
+    /// Every operator-privacy defect the persisted unlock configuration carries
+    /// (TPWI M9, deliverable 6).
+    ///
+    /// Empty means every enrolled path can support an operator-private claim.
+    /// A non-empty result is what `ah credentials unlock-method show` renders and
+    /// what forbids the `local_native_operator_private` consent copy.
+    pub fn operator_privacy_defects(&self) -> Result<Vec<OperatorPrivacyDefect>> {
+        Ok(self.read_unlock_config()?.operator_privacy_defects())
+    }
+
+    /// The stable per-vault id used for the passkey entry's
+    /// `local_device_secret` binding. Reuses the OS-keystore id when one exists
+    /// so a host has one vault identity, not one per backend.
+    fn passkey_vault_id(&self, config: &UnlockConfig) -> String {
+        config
+            .entry(UnlockMethod::Passkey)
+            .map(|e| e.vault_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                config
+                    .entry(UnlockMethod::OsKeychain)
+                    .map(|e| e.vault_id.clone())
+                    .filter(|id| !id.is_empty())
+            })
+            .unwrap_or_else(new_vault_id)
     }
 
     /// Enroll the **TPM** backend (feature `tpm`): seal a fresh RUK to this
@@ -268,14 +387,10 @@ impl Vault {
         let (_backend, sealed) = crate::unlock::TpmBackend::provision(&ruk)?;
         let wrapped_umk = wrap_umk_under_ruk(&ruk, &umk)?;
 
-        config.upsert(WrappedUnlockEntry {
-            method: UnlockMethod::Tpm,
-            wrapped_umk,
-            vault_id: String::new(),
-            prf_salt: Vec::new(),
-            tpm_sealed_public: sealed.public,
-            tpm_sealed_private: sealed.private,
-        });
+        config.upsert(
+            WrappedUnlockEntry::new(UnlockMethod::Tpm, wrapped_umk)
+                .with_tpm_blob(sealed.public, sealed.private),
+        );
         UnlockConfig::check_coenrollment(&config.all_methods())?;
         self.ensure_vault_dir()?;
         self.write_unlock_config(&config)
@@ -288,7 +403,7 @@ impl Vault {
     pub fn unlock_with_method(
         &mut self,
         method: UnlockMethod,
-        passkey: Option<&dyn crate::unlock::PrfEvaluator>,
+        passkey: Option<&PasskeyUnlockContext<'_>>,
     ) -> Result<()> {
         let wrapped = self.read_wrapped()?;
         let config = self.read_unlock_config()?;
@@ -301,14 +416,13 @@ impl Vault {
                 OsKeychainBackend::new(entry.vault_id.clone()).root_unlock_key()?
             }
             UnlockMethod::Passkey => {
-                let evaluator = passkey.ok_or(VaultError::BackendUnavailable(
-                    "passkey unlock requires a PRF evaluator (authenticator)",
+                let context = passkey.ok_or(VaultError::BackendUnavailable(
+                    "passkey unlock requires a PRF evaluator and a local_device_secret source",
                 ))?;
                 let salt: [u8; 32] = entry.prf_salt.as_slice().try_into().map_err(|_| {
                     VaultError::Malformed("stored passkey PRF salt has wrong length")
                 })?;
-                // Derive the RUK from the authenticator + persisted salt.
-                evaluator_to_ruk(evaluator, &salt)?
+                passkey_entry_root_unlock_key(entry, context, &salt)?
             }
             UnlockMethod::Tpm => crate::unlock::TpmBackend::new(
                 entry.tpm_sealed_public.clone(),
@@ -324,7 +438,7 @@ impl Vault {
 
         let umk = unwrap_umk_with_ruk(&ruk, &entry.wrapped_umk)?;
         let unlocked = wrapped.unlock_with_umk(umk)?;
-        self.session.store(unlocked);
+        self.store_unlocked(unlocked)?;
         Ok(())
     }
 
@@ -407,7 +521,7 @@ impl Vault {
         self.write_sync_state(&SyncState::default())?;
         self.write_devices(&roster)?;
         self.write_this_device(&this_device)?;
-        self.session.store(unlocked);
+        self.store_unlocked(unlocked)?;
         self.session_passphrase = Some(passphrase.to_string());
 
         Ok(EnrollmentUpload::from_record(&device_record, &wrapped))
@@ -528,7 +642,7 @@ impl Vault {
         // Persist the rotated material.
         self.write_wrapped(&new_wrapped)?;
         self.write_devices(&roster)?;
-        self.session.store(new_unlocked);
+        self.store_unlocked(new_unlocked)?;
         Ok(())
     }
 
@@ -979,7 +1093,7 @@ impl Vault {
         let config = self.read_recovery_config()?.ok_or(VaultError::NoVault)?;
         let umk = config.recover_umk(recovery_key)?;
         let unlocked = wrapped.unlock_with_umk(umk)?;
-        self.session.store(unlocked);
+        self.store_unlocked(unlocked)?;
         Ok(())
     }
 
@@ -1562,20 +1676,57 @@ fn new_vault_id() -> String {
     crate::hex::encode(&bytes)
 }
 
-/// Derive the passkey-PRF Root Unlock Key from a `&dyn` evaluator + the stored
-/// salt, mirroring [`crate::unlock::PasskeyPrfBackend`] (which is generic; this
-/// trait-object shim keeps the public unlock API object-safe).
-fn evaluator_to_ruk(
-    evaluator: &dyn crate::unlock::PrfEvaluator,
+/// Derive the passkey-PRF Root Unlock Key for a **persisted entry**, honouring
+/// the derivation the entry was enrolled under.
+///
+/// There is deliberately no second implementation of either derivation here:
+/// both are in [`crate::unlock::prf`], and this function only decides *which*
+/// one the entry needs and enforces the entry-to-context bindings the derivation
+/// cannot see (that the entry's RP ID is the vault RP ID, and that the context
+/// presents the credential the entry was enrolled with). The pre-M9 duplicate of
+/// the HKDF that used to live here is gone — a second copy of a key derivation
+/// is a second place for it to drift.
+fn passkey_entry_root_unlock_key(
+    entry: &WrappedUnlockEntry,
+    context: &PasskeyUnlockContext<'_>,
     salt: &[u8; 32],
 ) -> Result<RootUnlockKey> {
-    let ikm = evaluator.evaluate_prf(salt)?;
-    let okm: [u8; 32] = ah_vault_crypto::hkdf_util::hkdf_sha256(
-        salt,
-        ikm.as_slice(),
-        crate::unlock::INFO_PASSKEY_PRF,
-    )?;
-    Ok(SymmetricKey::from_bytes(okm))
+    match entry.prf_derivation {
+        PrfDerivation::TwoFactorV2 => {
+            if entry.rp_id != VAULT_RP_ID {
+                return Err(VaultError::RpIdSeparation(format!(
+                    "the enrolled two-factor passkey entry records RP ID `{}`, not `{VAULT_RP_ID}`",
+                    entry.rp_id
+                )));
+            }
+            if entry.credential_id != context.credential.credential_id {
+                return Err(VaultError::PrfProvenance(format!(
+                    "this vault is enrolled to vault-unlock credential `{}`; the ceremony \
+                     presented `{}`",
+                    entry.credential_id, context.credential.credential_id
+                )));
+            }
+            PasskeyPrfBackend::new(
+                context.evaluator,
+                context.device_secret,
+                entry.vault_id.clone(),
+                context.credential.clone(),
+                *salt,
+            )?
+            .root_unlock_key()
+        }
+        PrfDerivation::SingleFactorV1 => {
+            // The M5 path, kept alive **only** so an already-enrolled user can
+            // unlock in order to run `migrate_passkey_to_two_factor`. No RP-ID
+            // or device-secret binding is applied, because a pre-M9 entry
+            // records neither — which is precisely why
+            // `operator_privacy_defects()` reports this vault as not
+            // operator-private until it is re-enrolled.
+            let request = PrfRequest::vault_unlock(context.credential.credential_id.clone(), *salt);
+            let output = context.evaluator.evaluate_prf(&request)?;
+            legacy_single_factor_root_unlock_key(&output, salt)
+        }
+    }
 }
 
 /// Create a directory tree with owner-only (0700) permissions on Unix.
@@ -1600,13 +1751,42 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
         create_dir_private(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data).map_err(|e| VaultError::io(&tmp, e))?;
+    // Create the temp inode with `0600` already applied, and with
+    // `create_new` (`O_CREAT | O_EXCL`) so the sibling path can neither be a
+    // symlink we follow nor an existing file whose looser mode we inherit.
+    // Writing first and tightening afterwards would publish vault material at
+    // the process umask for the duration of the write. The temp name is
+    // deterministic, so a leftover *regular* file from a crashed run is
+    // reclaimed; anything else at that path is refused rather than removed.
+    match fs::symlink_metadata(&tmp) {
+        Ok(meta) if meta.file_type().is_file() => {
+            fs::remove_file(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
+        }
+        Ok(_) => {
+            return Err(VaultError::io(
+                &tmp,
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "temporary path exists and is not a regular file",
+                ),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(VaultError::io(&tmp, e)),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        let meta = fs::metadata(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
-        let mut perms = meta.permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp, perms).map_err(|e| VaultError::io(&tmp, e))?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write as _;
+
+        let mut file = options.open(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
+        file.write_all(data).map_err(|e| VaultError::io(&tmp, e))?;
+        file.sync_all().map_err(|e| VaultError::io(&tmp, e))?;
     }
     fs::rename(&tmp, path).map_err(|e| VaultError::io(path, e))?;
     Ok(())

@@ -6,13 +6,13 @@
 //! Several Agent Harbor features — most importantly the Manager Agent replying
 //! to an agent's question and the human Input-Required flow — depend on a
 //! third-party agent **asking the user a question**. The agent-agnostic
-//! [`agentQuestion`](../../../../specs/Public/Agent-Question-Automation.md) event
+//! [`agentQuestion`](../../../../specs/Agent-Question-Automation.md) event
 //! is translated to each supported agent's *concrete* question mechanism, and
 //! that translation table is only honest if we watch the underlying tool
 //! schemas for drift.
 //!
 //! This module names, per agent, the **question tool** whose schema the
-//! [Agent-Request-Fixtures](../../../../specs/Public/Agent-Request-Fixtures.md)
+//! [Agent-Request-Fixtures](../../../../specs/Agent-Request-Fixtures.md)
 //! corpus tracks, and provides the extraction used by the schema-change check:
 //! pull just that tool's canonicalized definition out of a fixture's tool set so
 //! a change to it surfaces as a fixture diff and prompts a revisit of the
@@ -47,7 +47,7 @@ pub struct QuestionTool {
 /// The canonical `{agent → question-tool name}` mapping.
 ///
 /// Grounded in the survey in
-/// [`Agent-Question-Automation.md`](../../../../specs/Public/Agent-Question-Automation.md):
+/// [`Agent-Question-Automation.md`](../../../../specs/Agent-Question-Automation.md):
 ///
 /// - Claude Code — `AskUserQuestion`
 /// - OpenAI Codex — `request_user_input`

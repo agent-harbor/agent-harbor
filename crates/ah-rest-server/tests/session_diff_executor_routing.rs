@@ -4,7 +4,7 @@
 //! M15 integration tests for the session-diff executor-routing path.
 //!
 //! Covers two entries from
-//! `specs/Public/Executor-Enrollment.plan.org §M15.Verification`:
+//! `milestones/Executor-Enrollment.plan.org §M15.Verification`:
 //!
 //! 1. `session_diff_routes_to_executor_when_executor_resident`
 //! 2. `session_diff_returns_503_when_executor_lost`

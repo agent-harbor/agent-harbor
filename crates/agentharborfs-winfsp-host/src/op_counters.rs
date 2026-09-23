@@ -5,7 +5,7 @@
 //!
 //! ## Why this exists
 //!
-//! `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 21 ("Logging
+//! `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 21 ("Logging
 //! & telemetry") requires the Windows sandbox to report
 //! "**forwarded-handle vs hidden-mount fallback rates**".  Until this
 //! module there was no counter of any kind in the WinFsp adapter, so the
@@ -14,7 +14,7 @@
 //! from wall-clock deltas.
 //!
 //! It also supplies the assertion surface for **T4 "Interpose
-//! zero-overhead"** (`specs/Public/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15):
+//! zero-overhead"** (`specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15):
 //! *"Under shim, open→write→read→mmap large file; assert no adapter
 //! read/write callbacks; contents correct."*  T4 is a statement about this
 //! adapter's `read`/`write` entry points, and it cannot be written without
@@ -52,7 +52,7 @@
 //! Note this split is about *where the traffic came from*, not about which
 //! transport is the product: WinFsp is the shipping Windows transport, and
 //! nothing here should be read as ranking it against interpose.  See
-//! `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1.
+//! `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.1.
 //!
 //! ## Cost when disabled
 //!

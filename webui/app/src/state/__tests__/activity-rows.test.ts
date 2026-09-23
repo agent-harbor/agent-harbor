@@ -859,7 +859,7 @@ describe('ToolKind mapping (deriveToolKind)', () => {
    * test_activity_row_tool_kind_mapping
    *
    * Verifies ToolKind is correctly assigned for different event types
-   * according to canonical terminology in specs/Public/Glossary.md:
+   * according to canonical terminology in specs/Glossary.md:
    *
    * - ToolInvocation: LLM tool calls (thinking, file_edit, file_read, plan, diff, non-shell tool_execution)
    * - ShellExecution: ACP terminal/create commands (bash, shell, terminal tool_execution)

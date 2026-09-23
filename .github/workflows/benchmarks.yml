@@ -34,7 +34,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  AH_TEST_MIN_FREE_DISK_GB: "5"
+  AH_TEST_MIN_FREE_DISK_GB: '5'
 
 jobs:
   bench:
@@ -69,6 +69,12 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+
+      - name: Reclaim disk space before benchmarks
+        run: |
+          nix-collect-garbage --delete-older-than 2d || true
+          just sweep-cargo-target --max-age-hours=0 --orphans || true
+          df -h
 
       - name: Build release binaries
         run: just ci-benchmark-build

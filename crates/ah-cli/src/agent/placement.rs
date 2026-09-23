@@ -4,8 +4,8 @@
 //! Durable-Execution-State-and-HA **M7**: AH session **placement policy**.
 //!
 //! This module is the AH-specific half of the autoscaling story
-//! (`specs/Public/Durable-Execution-State-and-HA.md` §7, and the M7 section of
-//! `specs/Public/Durable-Execution-State-and-HA.milestones.org`). It REPLACES
+//! (`specs/Durable-Execution-State-and-HA.md` §7, and the M7 section of
+//! `milestones/Durable-Execution-State-and-HA.milestones.org`). It REPLACES
 //! the retired custom CPU-threshold node autoscaler
 //! (`nixos-modules/ah-autoscaler.nix`): node/VM **count** is delegated to the
 //! cloud provider (the VM-per-session launcher *is* the scaler), Karpenter /

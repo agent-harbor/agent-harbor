@@ -283,7 +283,7 @@ class CacheModeTests(LoggedBenchTestCase):
 
     * `warm-overlay` must pass the host cache to `ah agent sandbox` as
       `--overlay <dir>` — the Overlay-backed cache class in
-      specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md §5.2 ("Read
+      specs/Sandboxing/Local-Sandboxing-on-Windows.md §5.2 ("Read
       existing host data at same path; writes copy-up into session upper;
       discarded at teardown"). Passing it any other way (e.g. `--mount-rw`)
       would let a sandboxed build mutate the operator's real cache.

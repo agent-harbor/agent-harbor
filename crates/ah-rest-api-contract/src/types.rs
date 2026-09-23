@@ -248,7 +248,7 @@ impl std::fmt::Display for SessionStatus {
 /// Authoritative liveness / restore state of a session, re-exported from
 /// `ah-domain-types` so the REST contract and the `Session` abstraction in
 /// `ah-running-agent` share one source of truth. See
-/// `specs/Public/Session-Lifecycle.md`.
+/// `specs/Session-Lifecycle.md`.
 pub use ah_domain_types::SessionLiveness;
 
 impl SessionStatus {
@@ -424,7 +424,7 @@ pub enum SessionToolStatus {
 /// Carried by [`SessionEvent::SessionResumed`] so downstream consumers can
 /// distinguish a human-resolved wait from a Manager-resolved or
 /// system-initiated one. The Prevented-Halts metric
-/// (`specs/Public/Prevented-Halts-Metric.md`) reads the `SessionResumed` event
+/// (`specs/Prevented-Halts-Metric.md`) reads the `SessionResumed` event
 /// with `deliverer = Manager` to count Manager-driven continuations.
 #[derive(
     Clone,
@@ -451,7 +451,7 @@ pub enum SessionDeliverer {
 
 // ---------------------------------------------------------------------------
 // Multi-Participant Sessions — the Participant Model
-// (`specs/Public/Multi-Participant-Sessions.md` §"The Participant Model";
+// (`specs/Multi-Participant-Sessions.md` §"The Participant Model";
 //  Session-Sharing milestone M0).
 //
 // A `Participant` is any identity that can deliver a message into a session.
@@ -1308,7 +1308,7 @@ impl SessionEndOutcome {
     /// outcome maps to a status whose [`SessionStatus::liveness`] is
     /// [`SessionLiveness::Dormant`], so persisting it on the process-exit / park
     /// transition keeps the in-memory runtime liveness and the REST projection
-    /// in agreement (see `specs/Public/Session-Lifecycle.md`).
+    /// in agreement (see `specs/Session-Lifecycle.md`).
     pub fn to_status(self) -> SessionStatus {
         match self {
             SessionEndOutcome::Completed => SessionStatus::Completed,
@@ -2174,9 +2174,9 @@ pub struct CreateTaskRequest {
     /// `rw-paths`, `overlay-paths`, and `blacklist-paths` correspond
     /// 1:1 to the CLI flags `--mount-rw`, `--overlay`, and
     /// `--blacklist` documented in
-    /// [`CLI.md`](specs/Public/CLI.md#filesystem-path-classes).  They
+    /// [`CLI.md`](specs/CLI.md#filesystem-path-classes).  They
     /// compile into a per-session AgentHarborFS `PathPolicyConfig` (per
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.2)
     /// classifying every filesystem access as one of:
     ///
     /// | Field            | Class                  | Read | Write | Persists past teardown |
@@ -2216,7 +2216,7 @@ pub struct CreateTaskRequest {
     /// at session start and are never returned to the caller; this block carries
     /// only the manifest (`mode`, `patterns`, and known-value source declarations).
     ///
-    /// See `specs/Public/Outbound-Secret-Shielding.md`.
+    /// See `specs/Outbound-Secret-Shielding.md`.
     #[serde(rename = "secretShielding", skip_serializing_if = "Option::is_none")]
     pub secret_shielding: Option<SecretShieldingConfig>,
     /// Configurable sudo broker settings for the task's session(s).
@@ -2233,7 +2233,7 @@ pub struct CreateTaskRequest {
     /// field preserves the current behavior. When both this top-level `sudo`
     /// field and `sandbox.sudo` are supplied, this top-level value wins.
     ///
-    /// See `specs/Public/Sandboxing/Sudo-Broker.md` "REST integration".
+    /// See `specs/Sandboxing/Sudo-Broker.md` "REST integration".
     ///
     /// Example:
     /// ```json
@@ -2339,7 +2339,7 @@ pub struct CreateTaskRequest {
     /// `without` reference lists, resolved on the executor after the layered
     /// `[extras] default` merges under the monotonic policy floor. Omitting it
     /// (serde default) falls through to the layered defaults. See
-    /// `specs/Public/Extras.md`.
+    /// `specs/Extras.md`.
     ///
     /// Example:
     /// ```json
@@ -2725,7 +2725,7 @@ pub struct Session {
     /// Wall-clock time the session record was created.
     ///
     /// Part of the standard session object per the "Session Object Structure"
-    /// section of `specs/Public/REST-Service/API.md`, which lists `createdAt`
+    /// section of `specs/REST-Service/API.md`, which lists `createdAt`
     /// alongside `id`/`status`/`prompt`. Always present - distinct from
     /// [`Session::started_at`], which only becomes `Some` once the agent
     /// actually begins executing.
@@ -2734,7 +2734,7 @@ pub struct Session {
     /// Wall-clock time the session record was last mutated.
     ///
     /// Part of the standard session object per the "Session Object Structure"
-    /// section of `specs/Public/REST-Service/API.md`. Equals `created_at` at
+    /// section of `specs/REST-Service/API.md`. Equals `created_at` at
     /// construction and is advanced by every server-side mutation choke point
     /// (status transitions, event/log appends, liveness refreshes) via
     /// `InternalSession::touch`.
@@ -2817,7 +2817,7 @@ pub struct Session {
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
 /// REST surface.
 ///
-/// Per `specs/Public/Session-Lifecycle.md`, the daemon records whether a live
+/// Per `specs/Session-Lifecycle.md`, the daemon records whether a live
 /// agent process backs a session (`Live`), whether none does and it is
 /// resumable (`Dormant`), or whether one is being materialized (`Resuming`).
 /// This wrapper exposes that authoritative state alongside every field of the
@@ -3689,6 +3689,140 @@ impl Default for TokenUsage {
     }
 }
 
+impl From<&ah_domain_types::TokenUsageSource> for TokenUsageSource {
+    fn from(source: &ah_domain_types::TokenUsageSource) -> Self {
+        match source {
+            ah_domain_types::TokenUsageSource::Unknown => Self::Unknown,
+            ah_domain_types::TokenUsageSource::ProviderReported => Self::ProviderReported,
+            ah_domain_types::TokenUsageSource::SessionFile => Self::SessionFile,
+            ah_domain_types::TokenUsageSource::ProxyResponse => Self::ProxyResponse,
+            ah_domain_types::TokenUsageSource::TokenizerEstimate => Self::TokenizerEstimate,
+        }
+    }
+}
+
+impl From<&TokenUsageSource> for ah_domain_types::TokenUsageSource {
+    fn from(source: &TokenUsageSource) -> Self {
+        match source {
+            TokenUsageSource::Unknown => Self::Unknown,
+            TokenUsageSource::ProviderReported => Self::ProviderReported,
+            TokenUsageSource::SessionFile => Self::SessionFile,
+            TokenUsageSource::ProxyResponse => Self::ProxyResponse,
+            TokenUsageSource::TokenizerEstimate => Self::TokenizerEstimate,
+        }
+    }
+}
+
+impl From<&ah_domain_types::TokenUsagePhase> for TokenUsagePhase {
+    fn from(phase: &ah_domain_types::TokenUsagePhase) -> Self {
+        match phase {
+            ah_domain_types::TokenUsagePhase::Input => Self::Input,
+            ah_domain_types::TokenUsagePhase::Cache => Self::Cache,
+            ah_domain_types::TokenUsagePhase::Output => Self::Output,
+            ah_domain_types::TokenUsagePhase::ToolInput => Self::ToolInput,
+        }
+    }
+}
+
+impl From<&TokenUsagePhase> for ah_domain_types::TokenUsagePhase {
+    fn from(phase: &TokenUsagePhase) -> Self {
+        match phase {
+            TokenUsagePhase::Input => Self::Input,
+            TokenUsagePhase::Cache => Self::Cache,
+            TokenUsagePhase::Output => Self::Output,
+            TokenUsagePhase::ToolInput => Self::ToolInput,
+        }
+    }
+}
+
+impl From<&ah_domain_types::ModalityTokenUsage> for ModalityTokenUsage {
+    fn from(detail: &ah_domain_types::ModalityTokenUsage) -> Self {
+        Self {
+            phase: TokenUsagePhase::from(&detail.phase),
+            modality: detail.modality.as_bytes().to_vec(),
+            tokens: detail.tokens,
+        }
+    }
+}
+
+impl From<&ModalityTokenUsage> for ah_domain_types::ModalityTokenUsage {
+    fn from(detail: &ModalityTokenUsage) -> Self {
+        Self {
+            phase: ah_domain_types::TokenUsagePhase::from(&detail.phase),
+            modality: String::from_utf8_lossy(&detail.modality).to_string(),
+            tokens: detail.tokens,
+        }
+    }
+}
+
+impl From<&ah_domain_types::TokenUsage> for TokenUsage {
+    fn from(usage: &ah_domain_types::TokenUsage) -> Self {
+        Self {
+            source: TokenUsageSource::from(&usage.source),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            input_cached_tokens: usage.input_cached_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_creation_ephemeral_5m_input_tokens: usage
+                .cache_creation_ephemeral_5m_input_tokens,
+            cache_creation_ephemeral_1h_input_tokens: usage
+                .cache_creation_ephemeral_1h_input_tokens,
+            cached_content_tokens: usage.cached_content_tokens,
+            input_audio_tokens: usage.input_audio_tokens,
+            output_audio_tokens: usage.output_audio_tokens,
+            output_reasoning_tokens: usage.output_reasoning_tokens,
+            output_thoughts_tokens: usage.output_thoughts_tokens,
+            accepted_prediction_tokens: usage.accepted_prediction_tokens,
+            rejected_prediction_tokens: usage.rejected_prediction_tokens,
+            tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
+            server_web_search_requests: usage.server_web_search_requests,
+            modality_details: usage.modality_details.iter().map(ModalityTokenUsage::from).collect(),
+            raw_provider_usage_json: usage
+                .raw_provider_usage_json
+                .as_ref()
+                .map(|json| json.as_bytes().to_vec()),
+        }
+    }
+}
+
+impl From<&TokenUsage> for ah_domain_types::TokenUsage {
+    fn from(usage: &TokenUsage) -> Self {
+        Self {
+            source: ah_domain_types::TokenUsageSource::from(&usage.source),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            input_cached_tokens: usage.input_cached_tokens,
+            cache_read_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            cache_creation_ephemeral_5m_input_tokens: usage
+                .cache_creation_ephemeral_5m_input_tokens,
+            cache_creation_ephemeral_1h_input_tokens: usage
+                .cache_creation_ephemeral_1h_input_tokens,
+            cached_content_tokens: usage.cached_content_tokens,
+            input_audio_tokens: usage.input_audio_tokens,
+            output_audio_tokens: usage.output_audio_tokens,
+            output_reasoning_tokens: usage.output_reasoning_tokens,
+            output_thoughts_tokens: usage.output_thoughts_tokens,
+            accepted_prediction_tokens: usage.accepted_prediction_tokens,
+            rejected_prediction_tokens: usage.rejected_prediction_tokens,
+            tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
+            server_web_search_requests: usage.server_web_search_requests,
+            modality_details: usage
+                .modality_details
+                .iter()
+                .map(ah_domain_types::ModalityTokenUsage::from)
+                .collect(),
+            raw_provider_usage_json: usage
+                .raw_provider_usage_json
+                .as_ref()
+                .map(|json| String::from_utf8_lossy(json).to_string()),
+        }
+    }
+}
+
 /// LLM API request event — captured when request tracking is enabled
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -3926,7 +4060,7 @@ pub struct SessionFleetHostEvent {
 /// Session-lifecycle event: the session's first live process started.
 ///
 /// Part of the canonical lifecycle transition events defined in
-/// `specs/Public/Session-Lifecycle.md`. Emitted by the `Session` abstraction
+/// `specs/Session-Lifecycle.md`. Emitted by the `Session` abstraction
 /// when its first backing agent process starts.
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -4159,7 +4293,7 @@ pub struct SessionEndedEvent {
 /// the fault/429 to the agent.
 ///
 /// Recorded by the proxy for its own audit/credential analytics; the
-/// Prevented-Halts metric (see `specs/Public/Prevented-Halts-Metric.md`) counts
+/// Prevented-Halts metric (see `specs/Prevented-Halts-Metric.md`) counts
 /// it as a "credential rotation succeeded" prevented halt, deduped by
 /// `(session_id, upstream_request_id, account_rotated_to)`. It is **not** a
 /// bespoke halting event — it is the proxy's own `CredentialSwitchEvent` promoted
@@ -4229,7 +4363,7 @@ pub struct SessionProxyRateLimitAbsorbedEvent {
 
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
-/// restart loop", see `specs/Public/Long-Horizon-Task-Execution.md`).
+/// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
 ///
 /// The metric counts it as a "dispatcher restarted" prevented halt, deduped by
 /// `(session_id, campaign_id, restart_seq)`. A controlled `# Stop` halt is
@@ -4298,7 +4432,7 @@ pub struct SessionAntiHaltingResumeConfirmedEvent {
 ///
 /// Emitted by the server after it has provisioned the target-OS executor and
 /// retired the source lease (see
-/// `specs/Public/Session-Leadership-Migration.md` step 7). It records the
+/// `specs/Session-Leadership-Migration.md` step 7). It records the
 /// source/target executors, the target OS, and the flushed-sequence
 /// high-water-mark the server held when it confirmed the switch — so the UI and
 /// analytics can show the handoff and the session graph stays coherent across
@@ -4351,60 +4485,10 @@ pub struct SessionLeadershipMigratedEvent {
 /// - `multi_choice` — pick one or more of `options`;
 /// - `confirmation` — a yes/no approval.
 ///
-/// See `specs/Public/Agent-Question-Automation.md` §"Synchronous Blocking
+/// See `specs/Agent-Question-Automation.md` §"Synchronous Blocking
 /// Questions vs. Async Feedback Requests".
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    ssz_derive::Encode,
-    ssz_derive::Decode,
-)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-#[ssz(enum_behaviour = "tag")]
-pub enum SessionAgentQuestionKind {
-    /// A bare free-form text prompt.
-    FreeForm,
-    /// Pick exactly one option.
-    SingleChoice,
-    /// Pick one or more options.
-    MultiChoice,
-    /// A yes/no approval.
-    Confirmation,
-}
-
-/// A single selectable option carried by a [`SessionAgentQuestionEvent`] for a
-/// choice-kind question, mirroring `QuestionOption` in
-/// `crates/ah-scenario-format/src/model.rs` (same field names / camelCase serde)
-/// so the contract event and the scenario-format event stay consistent.
-///
-/// This is the value-level shape the [`crate::SessionEvent::agent_question`]
-/// constructor takes; it is JSON-encoded into
-/// [`SessionAgentQuestionEvent::options_json`] for the SSZ wire.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct SessionAgentQuestionOption {
-    /// Optional stable id (used by Codex/ACP; else keyed by label).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// Human-readable label (required).
-    pub label: String,
-    /// Optional longer description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Optional example/artifact preview.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<String>,
-    /// Optional recommendation hint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recommended: Option<bool>,
-}
+// Re-exported canonically from `ah-domain-types`
+pub use ah_domain_types::session_event::{SessionAgentQuestionKind, SessionAgentQuestionOption};
 
 /// Session-lifecycle event: the native/third-party agent is **blocked on a
 /// question** and the session has parked awaiting an answer.
@@ -4416,7 +4500,7 @@ pub struct SessionAgentQuestionOption {
 /// released **only** by delivering an answer through `Session::deliver` (which
 /// emits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)
 /// and the analytics key off this event; see
-/// `specs/Public/Agent-Question-Automation.md`.
+/// `specs/Agent-Question-Automation.md`.
 ///
 /// The [`options`](Self::options) are stored as a JSON-encoded byte string (an
 /// array of `{ id?, label, description?, preview?, recommended? }` objects,
@@ -4473,7 +4557,7 @@ pub struct SessionAgentQuestionEvent {
 /// surface. It is a placeholder in M1 (the request-owned surface registry is
 /// M2); when absent it round-trips as an empty byte string.
 ///
-/// See `specs/Public/Interactive-Login-Requests.md` §"Park / resume substrate".
+/// See `specs/Interactive-Login-Requests.md` §"Park / resume substrate".
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -4578,27 +4662,27 @@ pub enum SessionEvent {
     /// Session-lifecycle: the native/third-party agent parked on a **blocking
     /// question** of a given kind, awaiting an answer delivered via
     /// `Session::deliver`. Emitted alongside `SessionAwaitingInput`. See
-    /// `specs/Public/Agent-Question-Automation.md`.
+    /// `specs/Agent-Question-Automation.md`.
     AgentQuestion(SessionAgentQuestionEvent),
     /// Session-lifecycle: a **participant roster transition** (join / active /
     /// idle / leave). The durable roster is reconstructable by folding these.
-    /// See `specs/Public/Multi-Participant-Sessions.md`.
+    /// See `specs/Multi-Participant-Sessions.md`.
     Participant(SessionParticipantEvent),
     /// Session-lifecycle: the host **injected multi-participant framing**
     /// (preamble / join-leave announcement / per-message attribution) into the
     /// agent's context. Recorded for auditability. See
-    /// `specs/Public/Multi-Participant-Sessions.md` §"Prompt-Engineering
+    /// `specs/Multi-Participant-Sessions.md` §"Prompt-Engineering
     /// Conventions".
     ContextInjection(SessionContextInjectionEvent),
     /// Session-lifecycle: the session parked because it needs an **interactive
     /// provider login** to continue, awaiting a synthetic "authenticated"
     /// delivery via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,
     /// mirroring `AgentQuestion`. See
-    /// `specs/Public/Interactive-Login-Requests.md`.
+    /// `specs/Interactive-Login-Requests.md`.
     LoginRequired(SessionLoginRequiredEvent),
     /// Click-to-open-file source map: a batch of resolved link spans produced
     /// eagerly by the executor's path resolver (see
-    /// `specs/Public/Click-To-Open-File.md`). Carried as an ordinary session
+    /// `specs/Click-To-Open-File.md`). Carried as an ordinary session
     /// event and persisted as an AHR `RecAgentEvent` (event-kind tag
     /// `EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content.
     LinkSpans(crate::link_map::SessionLinkSpansEvent),
@@ -5056,7 +5140,7 @@ impl SessionEvent {
     }
 
     /// Create a `SessionStarted` lifecycle event (the session's first live
-    /// process started). See `specs/Public/Session-Lifecycle.md`.
+    /// process started). See `specs/Session-Lifecycle.md`.
     pub fn session_started(timestamp: u64) -> Self {
         Self::SessionStarted(SessionStartedEvent { timestamp })
     }
@@ -5145,7 +5229,7 @@ impl SessionEvent {
 
     /// Create a `ProxyCredentialRotated` objective event (a transparent
     /// credential rotation whose retried upstream call succeeded). See
-    /// `specs/Public/Prevented-Halts-Metric.md`.
+    /// `specs/Prevented-Halts-Metric.md`.
     pub fn proxy_credential_rotated(
         upstream_request_id: impl Into<String>,
         provider: impl Into<String>,
@@ -5208,7 +5292,7 @@ impl SessionEvent {
 
     /// Create a `SessionLeadershipMigrated` event recording a `switch-os`
     /// handoff (source/target executors, target OS, flushed high-water-mark).
-    /// See `specs/Public/Session-Leadership-Migration.md`.
+    /// See `specs/Session-Leadership-Migration.md`.
     pub fn session_leadership_migrated(
         source_executor: impl Into<String>,
         target_executor: impl Into<String>,
@@ -5230,7 +5314,7 @@ impl SessionEvent {
     /// correlated with the `request` that opened the wait (the same id carried by
     /// the `SessionAwaitingInput` emitted for the same park). The `options` are
     /// JSON-encoded into the event; pass an empty slice for `free_form` /
-    /// `confirmation` kinds. See `specs/Public/Agent-Question-Automation.md`.
+    /// `confirmation` kinds. See `specs/Agent-Question-Automation.md`.
     pub fn agent_question(
         request: impl Into<String>,
         kind: SessionAgentQuestionKind,
@@ -5259,7 +5343,7 @@ impl SessionEvent {
     /// emitted for the same park). `surface` is an opaque viewer-reachable handle
     /// for the login surface (a placeholder in M1; pass an empty string when no
     /// handle is attached yet). Mirrors [`Self::agent_question`]. See
-    /// `specs/Public/Interactive-Login-Requests.md`.
+    /// `specs/Interactive-Login-Requests.md`.
     pub fn login_required(
         request: impl Into<String>,
         provider: impl Into<String>,
@@ -5387,6 +5471,21 @@ pub struct Executor {
     /// - The value is derived from the enrollment token's org_id claim
     #[serde(rename = "tenantId", skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
+
+    /// Provenance of the enrollment that put this executor in the fleet:
+    /// `"operator"` for a row a human installed with `ah enroll install`
+    /// (Executor-Enrollment.md §2.3), `"auto"` for one the signed-in user's
+    /// per-user daemon enrolled on their behalf (§2.4).
+    ///
+    /// §2.4.4 makes the distinction load-bearing for display: an `auto`
+    /// executor going offline is the expected outcome of closing a laptop,
+    /// while an `operator` executor's disappearance is an operator alert. A
+    /// fleet view that cannot tell them apart cannot present either honestly.
+    ///
+    /// Absent when the server has no durable evidence either way (the
+    /// in-memory host-registry rows, which predate enrollment provenance).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Overlay information for executors
@@ -5481,7 +5580,7 @@ pub struct RepositoryFilesResponse {
 // =============================================================================
 // These types support unified autocomplete for all TUI/WebUI contexts:
 // files, workflows, workspace terms, absolute paths, and shell commands.
-// See: specs/Public/REST-Service/API.md - Repository Autocomplete
+// See: specs/REST-Service/API.md - Repository Autocomplete
 
 /// Query parameters for the unified repository autocomplete endpoint.
 ///
@@ -5743,7 +5842,7 @@ pub struct IdempotencyKey(pub String);
 // =============================================================================
 // These types support the --task-executor integration for selecting between
 // native (direct agent execution) and agent-harbor (orchestrated) execution.
-// See: specs/Public/Task-Executor-Integration.status.org M1
+// See: specs/Task-Executor-Integration.status.org M1
 
 /// Task executor engine selection for API requests.
 ///
@@ -5963,7 +6062,7 @@ pub struct ManagerRequest {
 }
 
 /// Per-task Extra overrides — the REST surface of the `--with` / `--without`
-/// launch flags (`specs/Public/Extras.md` §"Layering, Defaults & Per-Task
+/// launch flags (`specs/Extras.md` §"Layering, Defaults & Per-Task
 /// Overrides").
 ///
 /// Carried on `CreateTaskRequest.extras`. Resolved on the executor **after** the
@@ -6173,7 +6272,7 @@ impl<'de> Deserialize<'de> for ExtrasWithEntry {
 // Extras management REST surface (EX5) — `/api/v1/extras`
 // =============================================================================
 // The list/info/add/remove/install management endpoints used by the CLI, GUI,
-// and Marketplace. See `specs/Public/Extras.md` §"REST surface". The scope of an
+// and Marketplace. See `specs/Extras.md` §"REST surface". The scope of an
 // `add`/`remove` is the config scope its `[extras] default` edit lands in
 // (`user` | `repo` | `repo-user`); the workspace scopes are untrusted and
 // surface the EX3 monotonic policy floor.
@@ -6226,7 +6325,7 @@ pub struct ExtraInfo {
     pub version: String,
     /// One-line human-readable description.
     pub description: String,
-    /// Whether the Extra is security-critical (grants secret/MCP/plugin access →
+    /// Whether the Extra requests security-sensitive access (warning, not authority →
     /// obeys the monotonic policy floor).
     pub privileged: bool,
     /// The Extra's content address (blake3 over the manifest + payload).
@@ -6243,6 +6342,15 @@ pub struct ExtraInfo {
     /// Plugin names the Extra installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
+    /// Code-bearing UI parts (requests, not grants).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_plugins: Vec<String>,
+    /// Dedicated Active Proxy captured request/identity audit, always inert.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_proxy_plugins: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Session-affecting classification, not response-correction enablement.
+    #[serde(default)]
+    pub affects_sessions: bool,
 }
 
 /// Response for `GET /api/v1/extras`: the effective default set + installed store.
@@ -6340,7 +6448,7 @@ pub struct ExtrasMutationResponse {
 // enumerates the Extras PUBLISHED in a signed Marketplace registry (an outward
 // mirror or a workspace's `.ah/org/extras` set) so a reviewer can inspect each
 // Extra's declared capabilities + credential scopes BEFORE installing. See
-// `specs/Public/Extras.md` §"Extras Marketplace".
+// `specs/Extras.md` §"Extras Marketplace".
 
 /// A single published Extra in a Marketplace registry, summarized for the
 /// browse/catalog surface: its name, available versions, the publisher id that
@@ -6363,7 +6471,7 @@ pub struct MarketplaceExtraSummary {
     pub publisher_id: String,
     /// One-line human-readable description (from the latest manifest).
     pub description: String,
-    /// Whether the Extra is security-critical (grants secret/MCP/plugin access →
+    /// Whether the Extra requests security-sensitive access (warning, not authority →
     /// obeys the monotonic policy floor).
     pub privileged: bool,
     /// The latest version's content address (blake3 over the manifest + payload).
@@ -6381,6 +6489,15 @@ pub struct MarketplaceExtraSummary {
     /// Plugin names the Extra installs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
+    /// Code-bearing UI parts (requests, not grants).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_plugins: Vec<String>,
+    /// Structurally validated captured requests; not publisher/owner approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_proxy_plugins: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Session-affecting classification, not response-correction enablement.
+    #[serde(default)]
+    pub affects_sessions: bool,
 }
 
 /// Response for `GET /api/v1/marketplace/extras`: the registry that was browsed
@@ -6557,8 +6674,8 @@ pub struct SetExtraDefaultsRequest {
 // signed filesystem registry (`--marketplace` / `AH_EXTRAS_MARKETPLACE`) plus
 // the admin-managed offered set and returning the new catalog with an
 // added/removed diff. A `removed` entry drives the EX16 removal → disabled
-// transition. See `specs/Public/Extras.md` §"Catalog management via the general
-// config reload" and `specs/Public/REST-Service/API.md` §"Config Reload".
+// transition. See `specs/Extras.md` §"Catalog management via the general
+// config reload" and `specs/REST-Service/API.md` §"Config Reload".
 
 /// Request body for `POST /api/v1/config/reload`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -6672,14 +6789,14 @@ pub struct ConfigReloadResponse {
 // =============================================================================
 // These types support the long-horizon loop driver's Task management endpoints.
 // A Task is a user request that may involve multiple sessions.
-// See: specs/Public/Long-Horizon-Loop-Driver.status.org M10
+// See: specs/Long-Horizon-Loop-Driver.status.org M10
 
 /// Loop execution type that determines the execution strategy.
 ///
 /// The Start-Up Agent analyzes the task and selects one of these strategies
 /// based on task complexity, repository state, and user prompt.
 ///
-/// See: specs/Public/Long-Horizon-Task-Execution.md for detailed strategy descriptions.
+/// See: specs/Long-Horizon-Task-Execution.md for detailed strategy descriptions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -7238,7 +7355,7 @@ pub struct CreateSessionRequest {
     /// provider traffic. Server-provided values merge over the executor's
     /// user/project/org config. Secret **values** are resolved on the executor
     /// and never returned to the caller. See `CreateTaskRequest.secret_shielding`
-    /// and `specs/Public/Outbound-Secret-Shielding.md`.
+    /// and `specs/Outbound-Secret-Shielding.md`.
     #[serde(rename = "secretShielding", skip_serializing_if = "Option::is_none")]
     pub secret_shielding: Option<SecretShieldingConfig>,
 
@@ -7337,7 +7454,7 @@ pub struct CreateSessionResponse {
 // =============================================================================
 // These types support asynchronous human feedback during task execution.
 // Feedback uses HTML for rich content (images, videos, diagrams, live previews).
-// See: specs/Public/Long-Horizon-Loop-Driver.status.org M11
+// See: specs/Long-Horizon-Loop-Driver.status.org M11
 
 /// Type of feedback request.
 ///
@@ -7880,7 +7997,7 @@ pub struct FeedbackContentPutResponse {
 // A LoginRequest is a first-class durable resource — a login-specific sibling of
 // the feedback request. It turns a missing/expired provider session into a
 // user-visible, resumable Inbox task. See:
-//   specs/Public/Interactive-Login-Requests.md (M0: record + REST + lifecycle)
+//   specs/Interactive-Login-Requests.md (M0: record + REST + lifecycle)
 // Its status enum mirrors `FeedbackStatus` (`Pending → Completed | Expired |
 // Withdrawn`) and its create/response shapes mirror `CreateFeedbackRequest` /
 // `FeedbackResponse`.
@@ -8201,7 +8318,7 @@ pub struct LoginSurfaceResponse {
 // =============================================================================
 // These types support fleet availability endpoints for checking executor
 // availability and validating fleet shapes before task creation.
-// See: specs/Public/Multi-OS-Testing.md
+// See: specs/Multi-OS-Testing.md
 
 /// Availability information for a single operating system.
 ///
@@ -10642,7 +10759,7 @@ mod participant_tests {
     //!
     //! @tag session-sharing
     //! @tag multi-participant
-    //! @spec specs/Public/Multi-Participant-Sessions.md
+    //! @spec specs/Multi-Participant-Sessions.md
     use super::*;
     use ssz::{Decode, Encode};
 

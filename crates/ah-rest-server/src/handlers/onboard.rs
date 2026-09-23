@@ -18,6 +18,18 @@ use utoipa::ToSchema;
 /// Returns comprehensive system state needed to initialize the onboarding wizard.
 #[derive(Serialize, ToSchema)]
 pub struct OnboardStatusResponse {
+    /// Whether this machine is signed in, and what fleet it connects to
+    /// (Fleet-Connect M6). Absent when this server has no onboarding backend.
+    ///
+    /// Spelled camelCase, unlike its snake_case neighbours: the fields around
+    /// it predate this surface, and the M6 contract the GUI reads — including
+    /// every field inside these two blocks — is camelCase throughout. Renaming
+    /// the older keys would break existing callers for tidiness alone.
+    #[serde(rename = "platformConnection", skip_serializing_if = "Option::is_none")]
+    pub platform_connection: Option<PlatformConnectionBody>,
+    /// Every resident mode's resolved state (Fleet-Connect M6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modes: Option<ResidentModesBody>,
     /// Whether onboarding has been completed
     pub onboarding_completed: bool,
     /// Platform (darwin, linux, windows)
@@ -291,6 +303,133 @@ fn canonicalize_profile_path(path: &Path) -> std::io::Result<PathBuf> {
     path.canonicalize()
 }
 
+// ---------------------------------------------------------------------------
+// Fleet-Connect M6: the two onboarding decisions, over REST
+// ---------------------------------------------------------------------------
+
+/// The wire form of [`ah_core::onboard::connection::PlatformConnectionStatus`].
+///
+/// A deliberate re-declaration rather than a re-export: this is the GUI's
+/// contract, and the anti-requirement that no executor id, bootstrap token or
+/// QUIC URL reaches the wizard is enforced by what this struct does NOT carry.
+/// Widening it is then a visible change to a type whose doc says why.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformConnectionBody {
+    pub signed_in: bool,
+    pub server: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub device_name: String,
+    /// `connected | connecting | offline | denied | none`.
+    pub enrollment_state: String,
+    /// Machines in the user's fleet, when the server reported it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet_size: Option<u32>,
+    /// Why the enrollment is `denied` or `offline`, in the user's terms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The one sentence the success panel shows, or absent when there is
+    /// nothing truthful to say yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl From<&ah_core::onboard::connection::PlatformConnectionStatus> for PlatformConnectionBody {
+    fn from(status: &ah_core::onboard::connection::PlatformConnectionStatus) -> Self {
+        Self {
+            signed_in: status.signed_in,
+            server: status.server.clone(),
+            account: status.account.clone(),
+            device_name: status.device_name.clone(),
+            enrollment_state: serde_json::to_value(status.enrollment.state)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "none".to_owned()),
+            fleet_size: status.enrollment.fleet_size,
+            reason: status.enrollment.error.clone(),
+            summary: status.fleet_summary(),
+        }
+    }
+}
+
+/// One mode's resolved state, as the GUI renders it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeStatusBody {
+    pub enabled: bool,
+    /// False when the toggle must render disabled.
+    pub available: bool,
+    /// Why it is disabled, already phrased for a human.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl From<&ah_core::resident::ModeStatus> for ModeStatusBody {
+    fn from(status: &ah_core::resident::ModeStatus) -> Self {
+        Self {
+            enabled: status.enabled,
+            available: status.available(),
+            reason: status.unavailable_reason.as_ref().map(|r| r.message()),
+        }
+    }
+}
+
+/// Every mode's resolved state.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResidentModesBody {
+    pub autostart: ModeStatusBody,
+    pub accept_remote_tasks: ModeStatusBody,
+    pub quick_launch_shortcuts: ModeStatusBody,
+    pub always_on_voice: ModeStatusBody,
+}
+
+impl From<&ah_core::resident::ResidentModes> for ResidentModesBody {
+    fn from(modes: &ah_core::resident::ResidentModes) -> Self {
+        Self {
+            autostart: (&modes.autostart).into(),
+            accept_remote_tasks: (&modes.accept_remote_tasks).into(),
+            quick_launch_shortcuts: (&modes.quick_launch_shortcuts).into(),
+            always_on_voice: (&modes.always_on_voice).into(),
+        }
+    }
+}
+
+/// `POST /api/onboard/sign-in` — optionally naming a different server.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInRequest {
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// What the wizard shows while a sign-in is pending.
+///
+/// The call returns as soon as there is something to display; it never waits
+/// for the human to finish, because onboarding must not block on someone
+/// walking to another device. The caller polls
+/// `GET /api/onboard/sign-in/status` for the outcome.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInPromptBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+}
+
+/// `POST /api/onboard/modes` — switch one mode.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetModeRequest {
+    /// `autostart` or `accept-remote-tasks`.
+    pub mode: String,
+    pub enabled: bool,
+}
+
 /// GET /api/onboard/status - Get comprehensive onboarding status
 ///
 /// Returns all information needed to initialize the onboarding wizard, including
@@ -303,8 +442,22 @@ fn canonicalize_profile_path(path: &Path) -> std::io::Result<PathBuf> {
     ),
     tag = "onboarding"
 )]
-pub async fn get_status() -> ServerResult<Json<OnboardStatusResponse>> {
+pub async fn get_status(
+    axum::extract::State(app): axum::extract::State<crate::state::AppState>,
+) -> ServerResult<Json<OnboardStatusResponse>> {
     let state = OnboardingState::detect().await?;
+
+    // Fleet-Connect M6. Both blocks are absent rather than defaulted when this
+    // server has no onboarding backend: a wizard that read `signedIn: false`
+    // from a server that cannot tell would show a sign-in step for a machine
+    // that may already be signed in.
+    let (platform_connection, modes) = match app.onboarding.as_ref() {
+        Some(backend) => (
+            backend.detect_platform_connection().await.ok().as_ref().map(Into::into),
+            backend.detect_modes().await.ok().as_ref().map(Into::into),
+        ),
+        None => (None, None),
+    };
 
     // Determine platform
     let platform = if cfg!(target_os = "macos") {
@@ -380,6 +533,8 @@ pub async fn get_status() -> ServerResult<Json<OnboardStatusResponse>> {
         && current_config.as_ref().map(|c| !c.agents.is_empty()).unwrap_or(false);
 
     Ok(Json(OnboardStatusResponse {
+        platform_connection,
+        modes,
         onboarding_completed,
         platform,
         daemon,
@@ -389,6 +544,105 @@ pub async fn get_status() -> ServerResult<Json<OnboardStatusResponse>> {
         agents,
         current_config,
     }))
+}
+
+/// POST /api/onboard/sign-in — start the device grant for this machine.
+///
+/// Returns as soon as the grant is issued, carrying the code the GUI must
+/// show. Onboarding never blocks on the human finishing: the wizard polls
+/// `GET /api/onboard/sign-in/status` and is free to move on while it is
+/// `connecting`.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/sign-in",
+    responses((status = 200, description = "What to show while signing in", body = SignInPromptBody)),
+    tag = "onboarding"
+)]
+pub async fn sign_in(
+    axum::extract::State(app): axum::extract::State<crate::state::AppState>,
+    body: Option<Json<SignInRequest>>,
+) -> ServerResult<Json<SignInPromptBody>> {
+    let backend = onboarding_backend(&app)?;
+    let server = body.and_then(|Json(req)| req.server);
+    let prompt = backend
+        .start_sign_in(server.as_deref())
+        .await
+        .map_err(|e| crate::ServerError::Internal(format!("start signing in: {e}")))?;
+    Ok(Json(SignInPromptBody {
+        verification_uri: prompt.verification_uri,
+        verification_uri_complete: prompt.verification_uri_complete,
+        user_code: prompt.user_code,
+    }))
+}
+
+/// GET /api/onboard/sign-in/status — what the daemon's reconciliation produced.
+#[utoipa::path(
+    get,
+    path = "/api/onboard/sign-in/status",
+    responses((status = 200, description = "Sign-in status", body = PlatformConnectionBody)),
+    tag = "onboarding"
+)]
+pub async fn sign_in_status(
+    axum::extract::State(app): axum::extract::State<crate::state::AppState>,
+) -> ServerResult<Json<PlatformConnectionBody>> {
+    let backend = onboarding_backend(&app)?;
+    let status = backend.detect_platform_connection().await.map_err(|e| {
+        crate::ServerError::Internal(format!("resolve the platform connection: {e}"))
+    })?;
+    Ok(Json((&status).into()))
+}
+
+/// POST /api/onboard/modes — switch one resident mode.
+///
+/// Answers with the resolved state of EVERY mode rather than echoing the
+/// request, so a change that could not be applied is visible as still-disabled
+/// with a reason instead of being assumed to have worked.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/modes",
+    request_body = SetModeRequest,
+    responses((status = 200, description = "Every mode's resolved state", body = ResidentModesBody)),
+    tag = "onboarding"
+)]
+pub async fn set_mode(
+    axum::extract::State(app): axum::extract::State<crate::state::AppState>,
+    Json(req): Json<SetModeRequest>,
+) -> ServerResult<Json<ResidentModesBody>> {
+    use ah_core::resident::ResidentMode;
+
+    let backend = onboarding_backend(&app)?;
+    let mode = match req.mode.as_str() {
+        "autostart" => ResidentMode::Autostart,
+        "accept-remote-tasks" | "acceptRemoteTasks" => ResidentMode::AcceptRemoteTasks,
+        other => {
+            return Err(crate::ServerError::BadRequest(format!(
+                "unknown resident mode '{other}'"
+            )));
+        }
+    };
+
+    // A mode the platform refuses is not a server error: the answer is the
+    // resolved state, which will show it still disabled with the reason.
+    match backend.set_mode(mode, req.enabled).await {
+        Ok(modes) => Ok(Json((&modes).into())),
+        Err(_) => {
+            let modes = backend.detect_modes().await.map_err(|e| {
+                crate::ServerError::Internal(format!("resolve the resident modes: {e}"))
+            })?;
+            Ok(Json((&modes).into()))
+        }
+    }
+}
+
+/// The injected backend, or a plain refusal when this server has none.
+fn onboarding_backend(
+    app: &crate::state::AppState,
+) -> ServerResult<&std::sync::Arc<dyn ah_core::onboard::connection::OnboardingBackend>> {
+    app.onboarding.as_ref().ok_or_else(|| {
+        crate::ServerError::NotImplemented(
+            "this server was built without an onboarding backend".to_string(),
+        )
+    })
 }
 
 /// POST /api/onboard/system-setup - Install daemon and/or create CLI symlink

@@ -8,9 +8,22 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use tracing::warn;
 
 const STATE_SUBPATH: &str = "agent-harbor/enrollment-daemon";
 const RUNTIME_SUBPATH: &str = "agent-harbor/enrollment-daemon.ctl.sock";
+
+/// Merged-configuration pointer for the enrollment-daemon state directory
+/// (`[enrollment] state-dir`, Configuration.md §Keys).
+///
+/// Fleet Connect M2 put the `auto` connection loops in the per-user daemon and
+/// left the `operator` loops in `ah server enrollment-agent` (§2.4.4). The two
+/// processes own disjoint rows of **one** registry — that is the whole point of
+/// the provenance split — so they must agree on which directory holds it. The
+/// `--state-dir` flag is per-invocation and leaves no record an unrelated
+/// process can read, so an operator who relocates the state directory declares
+/// it here and every AH process on the host resolves the same file.
+pub const STATE_DIR_POINTER: &str = "/enrollment/state-dir";
 
 #[derive(Debug, Clone)]
 pub struct EnrollmentPaths {
@@ -35,6 +48,31 @@ impl EnrollmentPaths {
         })
     }
 
+    /// Resolve the paths **every** process on this host must agree on.
+    ///
+    /// Precedence: an explicit per-invocation override (`--state-dir` /
+    /// `--control-socket`), then the host's merged configuration
+    /// ([`STATE_DIR_POINTER`]), then the XDG default.
+    ///
+    /// This is the resolver the per-user daemon's fleet reconciler, the
+    /// `ah enroll` command tree, and `ah server enrollment-agent` all go
+    /// through, so an operator who relocated the enrollment state directory
+    /// cannot end up with the daemon writing `auto` rows into one
+    /// `enrollments.toml` while the enrollment-agent reads `operator` rows out
+    /// of another.
+    ///
+    /// `resolved_json` is the already-merged configuration document
+    /// (`ConfigResult::resolved_json`) rather than a typed config struct, so
+    /// the resolution can be exercised without staging a config tree on disk.
+    pub fn resolve_for_host(
+        resolved_json: &serde_json::Value,
+        state_override: Option<&Path>,
+        control_override: Option<&Path>,
+    ) -> Result<Self> {
+        let configured = configured_state_dir(resolved_json);
+        Self::resolve(state_override.or(configured.as_deref()), control_override)
+    }
+
     pub fn registry_path(&self) -> PathBuf {
         self.state_dir.join("enrollments.toml")
     }
@@ -48,6 +86,45 @@ impl EnrollmentPaths {
 
     pub fn per_enrollment_dir(&self, name: &str) -> PathBuf {
         self.state_dir.join(name)
+    }
+}
+
+/// Read `[enrollment] state-dir` out of a merged configuration document.
+///
+/// A non-string, empty, or **relative** value is a configuration mistake, not a
+/// licence to pick a directory: it is logged and the caller falls back to the
+/// XDG default, which is also what an absent key means. Relative is rejected
+/// for the same reason the key exists at all — it would resolve against each
+/// process's working directory, which is precisely the silent divergence
+/// between the two owners that this key is here to prevent.
+pub fn configured_state_dir(resolved_json: &serde_json::Value) -> Option<PathBuf> {
+    match resolved_json.pointer(STATE_DIR_POINTER) {
+        None => None,
+        Some(serde_json::Value::String(value)) if !value.trim().is_empty() => {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                Some(path)
+            } else {
+                warn!(
+                    component = "ah-enroll-paths",
+                    key = "enrollment.state-dir",
+                    value = %value,
+                    "enrollment.state-dir must be an absolute path — a relative one would \
+                     resolve differently in each process that reads it; using the default \
+                     state dir"
+                );
+                None
+            }
+        }
+        Some(other) => {
+            warn!(
+                component = "ah-enroll-paths",
+                key = "enrollment.state-dir",
+                value = %other,
+                "enrollment.state-dir is not a non-empty string; using the default state dir"
+            );
+            None
+        }
     }
 }
 
@@ -139,5 +216,67 @@ mod tests {
         );
 
         std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+    }
+
+    /// The precedence and the guards of the shared host resolver.
+    ///
+    /// Fleet Connect M2 splits one `enrollments.toml` between two owners, so a
+    /// resolver that answers differently in the two processes reintroduces the
+    /// split-registry defect. The relative-path case is the subtle one: it
+    /// parses, it looks like a path, and it resolves against whatever working
+    /// directory each process happens to have — a silent divergence with a
+    /// perfectly valid-looking config file behind it.
+    #[test]
+    fn resolve_for_host_honours_the_configured_state_dir_and_rejects_ambiguous_values() {
+        use std::path::{Path, PathBuf};
+
+        let configured = if cfg!(windows) {
+            PathBuf::from(r"C:\var\lib\ah\enrollment-daemon")
+        } else {
+            PathBuf::from("/var/lib/ah/enrollment-daemon")
+        };
+        let control = PathBuf::from(if cfg!(windows) {
+            r"C:\run\ah.sock"
+        } else {
+            "/run/ah.sock"
+        });
+        let doc = serde_json::json!({
+            "enrollment": { "state-dir": configured.to_string_lossy() }
+        });
+
+        let resolved = super::EnrollmentPaths::resolve_for_host(&doc, None, Some(&control))
+            .expect("resolve with a configured state dir");
+        assert_eq!(resolved.state_dir, configured);
+        assert_eq!(
+            resolved.registry_path(),
+            configured.join("enrollments.toml")
+        );
+
+        // An explicit per-invocation flag still wins.
+        let flag = configured.join("override");
+        let resolved = super::EnrollmentPaths::resolve_for_host(&doc, Some(&flag), Some(&control))
+            .expect("resolve with an explicit override");
+        assert_eq!(
+            resolved.state_dir, flag,
+            "--state-dir must beat the config key"
+        );
+
+        // Values that cannot mean the same thing in two processes are ignored.
+        for bad in [
+            serde_json::json!({ "enrollment": { "state-dir": "relative/path" } }),
+            serde_json::json!({ "enrollment": { "state-dir": "   " } }),
+            serde_json::json!({ "enrollment": { "state-dir": 7 } }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                super::configured_state_dir(&bad),
+                None,
+                "an ambiguous or absent enrollment.state-dir must not be honoured: {bad}"
+            );
+        }
+
+        // Sanity: the fixture's absolute value really is absolute on this
+        // platform, so the loop above is testing the guard and not a typo.
+        assert!(Path::new(&configured).is_absolute());
     }
 }

@@ -14,7 +14,7 @@
 //! hook, which then `CreateProcess`es the real (64-bit) program — so the
 //! whole agent tree escapes enforcement. Since `scoop install` is a
 //! documented way to install the agents this project drives (see
-//! `specs/Public/3rd-Party-Agents/`, and the Scoop entry in
+//! `specs/3rd-Party-Agents/`, and the Scoop entry in
 //! `ah_sandbox_windows::cache_paths`), refusing to sandbox them is not
 //! acceptable either.
 //!

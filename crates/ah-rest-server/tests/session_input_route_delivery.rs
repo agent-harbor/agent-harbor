@@ -13,12 +13,12 @@
 //! recorder-socket `TaskController`) is a recording test double, so the test
 //! can observe that a live message actually reaches the agent path.
 //!
-//! Validates `specs/Public/Session-Lifecycle.md` (§Unified Delivery) and the M1
-//! milestone in `specs/Public/Session-Lifecycle.milestones.org`.
+//! Validates `specs/Session-Lifecycle.md` (§Unified Delivery) and the M1
+//! milestone in `milestones/Session-Lifecycle.milestones.org`.
 //!
 //! @tag session-lifecycle
 //! @tag integration
-//! @spec specs/Public/Session-Lifecycle.md
+//! @spec specs/Session-Lifecycle.md
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

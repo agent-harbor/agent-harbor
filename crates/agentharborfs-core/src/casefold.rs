@@ -3,9 +3,9 @@
 
 //! Name comparison under [`CaseSensitivity`].
 //!
-//! `specs/Public/AgentHarborFS/AgentHarborFS-Core.md` defines
+//! `specs/AgentHarborFS/AgentHarborFS-Core.md` defines
 //! `FsConfig::case_sensitivity` with two modes, and
-//! `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 lists
+//! `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.6 lists
 //! *"case-preserving but case-insensitive lookup"* among the Windows path
 //! forms the shim and the AgentHarborFS server must canonicalize consistently.
 //! This module is the single place that decides whether two directory

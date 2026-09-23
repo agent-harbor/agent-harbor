@@ -10,7 +10,7 @@
 //! - Business logic validation (min > max rejection, empty shape in multi-os mode)
 //!
 //! These types are used by the REST API for fleet task control in multi-OS testing
-//! scenarios as specified in `specs/Public/Multi-OS-Testing.md`.
+//! scenarios as specified in `specs/Multi-OS-Testing.md`.
 //!
 //! @tag ah-rest-api-contract
 

@@ -93,7 +93,7 @@ describe('single-file generation', () => {
 
     await executeLoop(deps, ['--directory=specs/Public', 'Add per-tenant sharding']);
 
-    const target = path.join(tmp, 'specs/Public/per-tenant-sharding.milestones.org');
+    const target = path.join(tmp, 'specs/per-tenant-sharding.milestones.org');
     expect(fs.existsSync(target)).toBe(true);
     expect(fs.readFileSync(target, 'utf8')).toContain('** M0: M0 work');
 
@@ -201,30 +201,30 @@ describe('single-file generation', () => {
 describe('output path resolution', () => {
   it('side-steps an existing plan rather than overwriting it', async () => {
     fs.mkdirSync(path.join(tmp, 'specs/Public'), { recursive: true });
-    fs.writeFileSync(path.join(tmp, 'specs/Public/sharding.milestones.org'), 'ORIGINAL');
+    fs.writeFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'ORIGINAL');
 
     const { deps } = scripted(milestoneFile('Second', ['M0']));
     await executeLoop(deps, ['--directory=specs/Public', 'Add sharding']);
 
-    expect(fs.readFileSync(path.join(tmp, 'specs/Public/sharding.milestones.org'), 'utf8')).toBe(
+    expect(fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'utf8')).toBe(
       'ORIGINAL',
     );
-    expect(fs.existsSync(path.join(tmp, 'specs/Public/sharding-2.milestones.org'))).toBe(true);
+    expect(fs.existsSync(path.join(tmp, 'specs/sharding-2.milestones.org'))).toBe(true);
   });
 
   it('backs the old plan up under --force', async () => {
     fs.mkdirSync(path.join(tmp, 'specs/Public'), { recursive: true });
-    fs.writeFileSync(path.join(tmp, 'specs/Public/sharding.milestones.org'), 'ORIGINAL');
+    fs.writeFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'ORIGINAL');
 
     const { deps } = scripted(milestoneFile('Replacement', ['M0']));
     await executeLoop(deps, ['--directory=specs/Public', '--force', 'Add sharding']);
 
-    expect(
-      fs.readFileSync(path.join(tmp, 'specs/Public/sharding.milestones.org.bak'), 'utf8'),
-    ).toBe('ORIGINAL');
-    expect(
-      fs.readFileSync(path.join(tmp, 'specs/Public/sharding.milestones.org'), 'utf8'),
-    ).toContain('#+TITLE: Replacement');
+    expect(fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org.bak'), 'utf8')).toBe(
+      'ORIGINAL',
+    );
+    expect(fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'utf8')).toContain(
+      '#+TITLE: Replacement',
+    );
   });
 });
 

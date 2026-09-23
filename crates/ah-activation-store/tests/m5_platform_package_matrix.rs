@@ -600,7 +600,7 @@ fn e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers() {
 #[test]
 fn e2e_docker_upgrade_strategy_requires_rolling_replacement() {
     let log = TestLog::new("e2e_docker_upgrade_strategy_requires_rolling_replacement");
-    let packaging = read_repo("specs/Public/Packaging.md", &log);
+    let packaging = read_repo("specs/Packaging.md", &log);
     assert!(
         packaging.contains("Not an in-place hot upgrade")
             && packaging.contains("Use rolling replacement")
@@ -714,7 +714,7 @@ fn e2e_portable_and_appimage_side_by_side_upgrade() {
         "same-path overwrite was not detected; {}",
         log.failure_hint()
     );
-    let packaging = read_repo("specs/Public/Packaging.md", &log);
+    let packaging = read_repo("specs/Packaging.md", &log);
     assert!(
         packaging
             .contains("Hot upgrade requires user-managed side-by-side extraction/current pointer")
@@ -1321,8 +1321,18 @@ impl TestLog {
     fn new(test_name: &str) -> Self {
         let log_dir = repo_root().join("target/test-logs/ah-activation-store");
         fs::create_dir_all(&log_dir).expect("create log dir");
+        // The log name has to be unique per run, not just per process:
+        // `TEST_NONCE` restarts at 0 in every process and Windows recycles
+        // PIDs aggressively, so `<test>-<pid>-<nonce>` could name a log left
+        // behind by an earlier run, and `create_new` then aborted the test
+        // before its body ran. The wall-clock stamp separates runs that reuse
+        // a PID; the nonce keeps logs distinct inside one process.
+        let run_stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_nanos();
         let path = log_dir.join(format!(
-            "{test_name}-{}-{}.log",
+            "{test_name}-{}-{run_stamp}-{}.log",
             std::process::id(),
             TEST_NONCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1330,7 +1340,7 @@ impl TestLog {
             .create_new(true)
             .write(true)
             .open(&path)
-            .expect("create test log");
+            .unwrap_or_else(|error| panic!("create test log {}: {error}", path.display()));
         writeln!(file, "test_name={test_name}").expect("write test log header");
         Self { path, file }
     }

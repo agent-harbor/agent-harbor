@@ -138,7 +138,7 @@ pub fn render_unit(spec: &ServiceSpec) -> String {
     out.push_str("# packaging/ for hardened production deployments.\n");
     out.push_str("[Unit]\n");
     out.push_str(&format!("Description={}\n", spec.display_name));
-    out.push_str("Documentation=https://github.com/blocksense-network/agent-harbor\n");
+    out.push_str("Documentation=https://github.com/agent-harbor/agent-harbor\n");
     out.push_str("After=network.target\n");
     out.push_str("Wants=network-online.target\n\n");
     out.push_str("[Service]\n");

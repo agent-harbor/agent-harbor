@@ -3,8 +3,8 @@
 
 //! Cloud-VM enrollment REST endpoints (Milestone M13).
 //!
-//! See `specs/Public/Executor-Enrollment.md §3.7` and
-//! `specs/Public/Cloud-VM-Bootstrap-Wire.md §§2,5` for the wire
+//! See `specs/Executor-Enrollment.md §3.7` and
+//! `specs/Cloud-VM-Bootstrap-Wire.md §§2,5` for the wire
 //! contracts; see [`crate::enrollment`] for the in-process signing
 //! identity (token issuer + SVID CA) the handlers reach into.
 //!
@@ -95,14 +95,37 @@ pub struct EnrollResponse {
 pub struct EnrollErrorBody {
     pub error: String,
     pub detail: String,
+    /// The organization policy the refusal was decided under, present on every
+    /// refusal that went through [`deny`]/[`deny_as`] (§2.4.5: the daemon "fails
+    /// closed with a diagnostic naming the policy").
+    ///
+    /// It is a field rather than a phrase inside `detail` because a daemon has
+    /// to put the name in front of a human — on the enrollment row and in
+    /// `ah enroll status` — and scraping it back out of an English sentence
+    /// would make that diagnostic depend on the sentence's wording.
+    /// `skip_serializing_if` keeps every body that has no policy behind it
+    /// byte-identical to what this route returned before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_name: Option<String>,
 }
 
 fn err(status: StatusCode, code: &str, detail: impl Into<String>) -> axum::response::Response {
+    err_under_policy(status, code, None, detail)
+}
+
+/// [`err`] for a refusal that a named organization policy decided.
+fn err_under_policy(
+    status: StatusCode,
+    code: &str,
+    policy_name: Option<String>,
+    detail: impl Into<String>,
+) -> axum::response::Response {
     (
         status,
         Json(EnrollErrorBody {
             error: code.to_string(),
             detail: detail.into(),
+            policy_name,
         }),
     )
         .into_response()
@@ -424,6 +447,36 @@ const SELF_ENROLL_RATE_WINDOW_SECS: i64 = 60;
 /// their machine in exactly the way a hosted member owns theirs.
 const SINGLE_USER_PRINCIPAL_ID: &str = "single-user";
 
+/// The principal an owner-scoped decision is made for.
+///
+/// This is deliberately **one** function rather than a rule restated per call
+/// site, because §2.4.5's owner scoping only works if the two sides agree: the
+/// id written onto `issued_svids.owner_user_id` when a machine self-enrolls, and
+/// the id placement later compares it against. If the mint anchored a
+/// single-user deployment's laptop to `single-user` and placement asked for
+/// `None`, every self-enrolled machine would silently stop receiving its own
+/// owner's work.
+///
+/// A blank id is treated as absent — an empty string is not a principal — and a
+/// multi-tenant caller with no principal stays `None`, which is the fail-closed
+/// answer on both sides.
+pub(crate) fn owner_principal(
+    deployment_mode: crate::DeploymentMode,
+    user_id: Option<&str>,
+) -> Option<String> {
+    match user_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Some(id.to_string()),
+        // A single-user deployment is the one case where the absence of a user
+        // id is not ambiguity: there is exactly one principal and the tenant
+        // names it, so the binding is anchored to a stable per-deployment id
+        // rather than carving out a mode in which executors have no owner.
+        None if matches!(deployment_mode, crate::DeploymentMode::SingleUser) => {
+            Some(SINGLE_USER_PRINCIPAL_ID.to_string())
+        }
+        None => None,
+    }
+}
+
 /// The decision context assembled once per self-enroll request and threaded
 /// through both the allow and the deny paths, so every exit records the same
 /// actor pseudonym, policy version and epoch.
@@ -432,6 +485,10 @@ struct DecisionContext {
     actor_id_hash: String,
     request_id: String,
     trace_id: String,
+    /// The policy the decision is made under, carried so every refusal can name
+    /// it (§2.4.5). The version below pins WHICH revision decided; this names
+    /// the thing an administrator would go and look up.
+    policy_name: String,
     policy_version: String,
     access_epoch: i64,
 }
@@ -515,7 +572,9 @@ async fn record_decision(
     Ok(())
 }
 
-/// Record a denial and return the wire response for it.
+/// Record a denial and return the wire response for it. The decision's
+/// `reason_code` is the wire error code, which is what a caller who needs to
+/// explain the refusal will quote back.
 async fn deny(
     state: &AppState,
     ctx: &DecisionContext,
@@ -523,6 +582,27 @@ async fn deny(
     executor_id: Option<&str>,
     status: StatusCode,
     code: &str,
+    detail: impl Into<String>,
+) -> axum::response::Response {
+    deny_as(state, ctx, verb, executor_id, status, code, code, detail).await
+}
+
+/// [`deny`] for the case where the recorded `reason_code` must be **more
+/// specific** than the wire error code.
+///
+/// The wire code is a contract (API.md documents `self_enroll_forbidden`, and a
+/// daemon branches on it), while the decision record is evidence and should be
+/// as precise as the handler can be. Where the two disagree, neither should be
+/// bent to match the other.
+#[allow(clippy::too_many_arguments)] // Each argument is one column of the record.
+async fn deny_as(
+    state: &AppState,
+    ctx: &DecisionContext,
+    verb: &str,
+    executor_id: Option<&str>,
+    status: StatusCode,
+    code: &str,
+    reason_code: &str,
     detail: impl Into<String>,
 ) -> axum::response::Response {
     // A deny row is best-effort: the request is being refused either way, and
@@ -533,11 +613,16 @@ async fn deny(
             verb,
             executor_id,
             ah_local_db::PolicyDecisionOutcome::Deny,
-            code,
+            reason_code,
         ),
     )
     .await;
-    err(status, code, detail)
+    // Every refusal that reaches here was decided under exactly one policy, so
+    // the body names it. §2.4.5 needs this on the `self_enroll` path in
+    // particular — the daemon must fail closed "with a diagnostic naming the
+    // policy" — and there is no denial on these routes for which naming it
+    // would be wrong.
+    err_under_policy(status, code, Some(ctx.policy_name.clone()), detail)
 }
 
 /// `POST /api/v1/executors/self-enroll`
@@ -656,34 +741,54 @@ pub async fn self_enroll(
     // not ambiguity — there is exactly one principal and the tenant names it —
     // so the owner binding is anchored to a stable per-deployment id rather
     // than carving out a mode in which executors have no owner at all.
-    let owner_user_id: String = match principal.user_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(id) => id.to_string(),
-        None if matches!(
-            state.config.deployment_mode,
-            crate::DeploymentMode::SingleUser
-        ) =>
-        {
-            SINGLE_USER_PRINCIPAL_ID.to_string()
-        }
-        None => {
-            return err(
-                StatusCode::FORBIDDEN,
-                "self_enroll_forbidden",
-                "self-enrollment requires an authenticated user; there is no principal to own \
-                 the resulting executor",
-            );
-        }
-    };
-    let user_id = owner_user_id.as_str();
+    //
+    // The refusal is resolved but NOT returned here, because §3.4.1 wants a row
+    // for it too and the context below is what writes rows. See
+    // `hash_unauthenticated_actor` for why the absent principal gets a marker of
+    // its own rather than a fabricated pseudonym.
+    let owner_user_id: Option<String> =
+        owner_principal(state.config.deployment_mode, principal.user_id.as_deref());
+    // The tenant is always resolved by the time a request reaches this handler
+    // — `TenantContext` is a required extractor and every middleware path that
+    // reaches here inserts one — so an anonymous denial still has exactly one
+    // organization's chain to link into, which is the organization whose fleet
+    // the caller tried to join.
     let ctx = DecisionContext {
         org_id: org_id.clone(),
-        actor_id_hash: ah_local_db::hash_actor(&org_id, user_id),
+        actor_id_hash: match owner_user_id.as_deref() {
+            Some(user_id) => ah_local_db::hash_actor(&org_id, user_id),
+            None => ah_local_db::hash_unauthenticated_actor(&org_id),
+        },
         request_id: request_id_from(&headers),
         trace_id: trace_id_from(&headers),
+        policy_name: policy.policy_name.clone(),
         policy_version: policy.policy_version.clone(),
         access_epoch: policy.access_epoch,
     };
     let executor_id = device_scoped_executor_id(&org_id, &device_id);
+
+    // ---- Authentication. Recorded like any other decision on this verb: an
+    // unauthenticated attempt on somebody's fleet is exactly the kind of event
+    // the evidence trail exists for, and it is the one decision the M1 handler
+    // originally reached without writing a row. The wire code stays
+    // `self_enroll_forbidden` (API.md's contract, and the 403 must not
+    // distinguish itself from the authorization denials below), while the
+    // record says precisely what happened.
+    let Some(owner_user_id) = owner_user_id else {
+        return deny_as(
+            &state,
+            &ctx,
+            VERB_SELF_ENROLL,
+            Some(&executor_id),
+            StatusCode::FORBIDDEN,
+            "self_enroll_forbidden",
+            "self_enroll_unauthenticated",
+            "self-enrollment requires an authenticated user; there is no principal to own \
+             the resulting executor",
+        )
+        .await;
+    };
+    let user_id = owner_user_id.as_str();
 
     // ---- Authorization. Two independent gates: does the role grant the verb,
     // and does the tenant still offer it?
@@ -942,13 +1047,12 @@ pub async fn share_executor(
             "team_id must be a non-empty team identifier",
         );
     }
-    let Some(user_id) = principal.user_id.as_deref().filter(|id| !id.is_empty()) else {
-        return err(
-            StatusCode::FORBIDDEN,
-            "share_forbidden",
-            "sharing an enrollment requires an authenticated user",
-        );
-    };
+    // Resolved but NOT yet refused: `executor.share` is a §3.4.1 privileged
+    // verb, so an anonymous refusal is a decision the log has to carry like any
+    // other. Denying here — before the policy read below yields the
+    // `policy_version`/`access_epoch` a row must pin — would drop it, which is
+    // the same gap `self_enroll` closed above.
+    let user_id = principal.user_id.as_deref().filter(|id| !id.is_empty());
 
     let policy = match ah_local_db::OrgExecutorPolicyStore::new(state.db.pool())
         .get_or_default(&org_id)
@@ -966,11 +1070,32 @@ pub async fn share_executor(
     };
     let ctx = DecisionContext {
         org_id: org_id.clone(),
-        actor_id_hash: ah_local_db::hash_actor(&org_id, user_id),
+        actor_id_hash: match user_id {
+            Some(user_id) => ah_local_db::hash_actor(&org_id, user_id),
+            None => ah_local_db::hash_unauthenticated_actor(&org_id),
+        },
         request_id: request_id_from(&headers),
         trace_id: trace_id_from(&headers),
+        policy_name: policy.policy_name.clone(),
         policy_version: policy.policy_version,
         access_epoch: policy.access_epoch,
+    };
+
+    // Now the refusal can be recorded. The wire code stays `share_forbidden` so
+    // an anonymous caller cannot distinguish itself from an unauthorized one;
+    // only the log separates them, via `reason_code` and the actor marker.
+    let Some(user_id) = user_id else {
+        return deny_as(
+            &state,
+            &ctx,
+            VERB_SHARE,
+            Some(&executor_id),
+            StatusCode::FORBIDDEN,
+            "share_forbidden",
+            "share_unauthenticated",
+            "sharing an enrollment requires an authenticated user",
+        )
+        .await;
     };
 
     // The lookup is tenant-qualified, so a guessed executor id from another

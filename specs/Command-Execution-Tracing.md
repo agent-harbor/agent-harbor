@@ -1,0 +1,150 @@
+---
+title: Command Execution Tracing Design Rationale
+status: Draft
+last_updated: 2025-11-19
+---
+
+<!-- cspell:ignore libah conhost -->
+
+# Command Execution Tracing Design Rationale
+
+## Overview
+
+The command-execution tracing subsystem provides end-to-end visibility into every process launched within an Agent Harbor session. It consists of a pre-loadable shim (`ah-command-trace-shim`), a lightweight IPC protocol (`ah-command-trace-proto`), and a recorder service (`ah-command-trace-server`). The shim is injected via `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`, instruments process creation, streams stdout/stderr in real time, and reports lifecycle events back to the recorder.
+
+This document captures the design motivations and key implementation decisions that emerged while stabilizing milestone **R9 / M2**. It explains why the shim is structured the way it is, the trade-offs we accepted, and the operational constraints that shaped the final behaviour.
+
+## Passthrough Recorder Mode (New)
+
+Harbor will now capture **direct** agent-launched tools by rewriting every process start so the tool runs under `ah agent record --passthrough --cmd "<command…>"`. The shim performs the rewrite transparently and the started passthrough recorder enforces the following rules:
+
+1. Detect the current TTY size (rows/cols) before delegation.
+2. Spawn a new PTY with matching size and launch the target program there.
+3. Forward every byte of PTY **output** to the parent TTY immediately (no buffering/formatting).
+4. Forward every byte of parent **input** to the PTY unmodified so the wrapped program behaves exactly as if it were running directly in the user’s terminal.
+5. Timestamp all input/output bytes and send them to the recorder via an `--parent-recorder-socket` connection; the parent recorder writes them into the session’s `.ahr` file. The parent recorder is the recorder started by the task manager (the one recording the output of the third-party coding agent and writing the session AHR file).
+6. Expose a `--session-socket` endpoint so additional clients can attach to the live stream at any time.
+7. When a follower attaches it receives the entire backlog of output and then live bytes; this powers remote IDEs and local SessionViewer replays. The session socket preserves backlog for late followers (including after command completion) with a configurable retention window (default 5 seconds), allowing followers to join after a command finishes and still retrieve its complete output and exit code.
+8. The follower CLI is `ah show-sandbox-execution "<command…>" --id <execution-id>` (described in `ah-agent-record.md`). It connects to the session socket, prints output verbatim, and stays synchronized with the recorder.
+9. Any bytes typed inside the follower are forwarded through the session socket to the recorder, which relays them to the original PTY as if the user typed directly in the agent terminal.
+10. Because the follower and recorder operate on the same PTY, the experience is effectively identical to attaching to a tmux pane: output and input remain in lockstep, multiple observers can attach, and everything is captured for deterministic replay.
+
+This passthrough mode gives us byte-perfect recordings for the exact processes the agent launches, without depending on shell heuristics or post-processing.
+
+### Platform Backends (PTY vs piped)
+
+Steps 2–4 above describe the canonical PTY path used on **Linux and macOS**: the recorder allocates a PTY via `portable-pty` (FUSE/POSIX `openpty`), the child runs with the pseudo-terminal as its controlling tty, and stdout/stderr arrive merged through the master with full ANSI/CSI fidelity (cursor moves, alternate screen, mouse tracking, etc).
+
+On **Windows**, the recorder uses a piped-stdio fallback (`std::process::Command` with `Stdio::piped()` on stdin/stdout/stderr; two dedicated reader threads feed bytes into the same `PtyEvent` channel the PTY path uses; a waiter thread emits `PtyEvent::Exit` after both readers see EOF and the child reports its status). This is necessary because `portable-pty`'s `ConPtySystem` does not reliably execute headless children on Windows: `CreatePseudoConsole` + `CreateProcessW` via `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` succeeds, but the child never executes a single instruction (no panic, no entry-point log) — the implicit conhost mediator appears to wedge silently on at least Windows 11 26200. The full diagnostic is in commit `37fee4f6a` and in `crates/ah-command-trace-e2e-tests/tests/passthrough_recorder.rs`.
+
+The piped backend preserves functional parity with the Unix path for everything the recorder's downstream consumers (.ahr writer, session socket, follower broadcaster, exit reporting) depend on:
+
+- Byte-perfect capture of stdout and stderr is delivered into the same `PtyEvent::Data` stream the Unix path produces. Concatenated PtyData payloads in `.ahr` and on the session socket match the raw child output verbatim. This parity is asserted by `crates/ah-recorder/tests/passthrough_recorder_windows_piped.rs`.
+- The `--session-socket` follower wire format is identical (length-prefixed `TaskManagerMessage` frames); IDEs and `ah show-sandbox-execution` work without Windows-specific code.
+- The child's exit code is propagated through `RecordingResult::exit_status` and the `SessionEvent::status` emitted by the launcher, so `ah session list` and the daemon timeline report truthful terminal status.
+
+The piped backend has the following inherent gaps relative to a real PTY (these are not bugs but consequences of the OS):
+
+- **No terminal resize** — there is no PTY to resize. Follower-initiated `Resize` frames are accepted at the protocol level but have no effect on the child; the recorder logs them and does not forward to the child. Applications that draw based on terminal size will use whatever they detect at launch.
+- **stdout and stderr remain distinct streams** — unlike a PTY (where the child sees both merged on its tty), the piped backend captures them as separate file descriptors. The recorder forwards both into the same `PtyEvent::Data` channel in arrival order, so consumers see an ordering that mirrors what a tee'd terminal would show; strict per-stream interleaving identical to a PTY's atomic write ordering is not guaranteed.
+- **No stdin / no input forwarding** — the child's stdin is `Stdio::null()` (immediate EOF on read), matching the pre-existing `--non-interactive` contract that headless agents rely on. `Stdio::piped()` here would leave an open anonymous pipe with no data, and any child that probes stdin during startup (interactive-mode detection, TTY probing, prompt loops) would block forever. As a consequence, input injection from session-socket followers (the `inject_rx` channel) is a no-op on Windows. Re-enabling input forwarding requires opening stdin only while a follower is actively attached and closing it otherwise; tracked as a follow-up in `specs/Windows-E2E-Test-Remaining-Work.md`.
+
+Replacing the piped backend with a working ConPTY path is tracked in `specs/Windows-E2E-Test-Remaining-Work.md` (§3 "NativeTui Harness — ConPTY"). When ConPTY becomes usable on the affected Windows versions the piped backend can be removed without changing any downstream contract — both backends emit the same `PtyEvent` stream.
+
+### ACP server mode (standard terminal/create)
+
+When Harbor is acting as the ACP **Agent** toward an IDE client, we use only the standard ACP terminal methods—no custom notifications. On each shim-detected command start we issue `terminal/create` with the command:
+
+```
+ah show-sandbox-execution "<command…>" --id <execution-id> --session <session-id> --session-socket <path>
+```
+
+The client runs that command locally, which attaches to the recorder’s session socket. Live PTY + piped output continues to flow via the socket; `terminal/output` / `terminal/wait_for_exit` reflect the execution status; and any keystrokes typed in the client’s terminal are forwarded through the session socket back to the running process. This flow relies entirely on ACP’s existing terminal/create lifecycle—the only Harbor-specific element is the follower command string itself.
+
+### Indirect Child Processes
+
+Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) are still intercepted by the existing interpose shims described below. Their stdout/stderr streams are attributed and forwarded to the same recorder so observers see a complete picture, regardless of whether the bytes originated in the top-level command or a nested child.
+
+### Runtime Modes (single shim)
+
+- **Passthrough/root-agent mode** is activated when `AH_CMDTRACE_PASSTHROUGH=1` is present. The shim rewrites `exec/posix_spawn*` to run under `ah agent record --passthrough ...` and self-reports the agent process. On initialization it immediately removes `AH_CMDTRACE_PASSTHROUGH` from the environment to avoid leaking passthrough mode into indirect children; descendants therefore run in capture-only mode.
+- **Capture-only mode** is used when the flag is absent (or sockets are missing/invalid): the shim still self-reports and streams CommandStart/Chunk events. It does **not** rewrite commands, but it **does** auto-propagate itself to indirect children via `stackable-hooks` so grandchildren continue emitting CommandStart/Chunk events. Fail-open semantics (missing sockets/env) remain unchanged.
+- A guard `AH_CMDTRACE_SKIP_REWRITE=1` prevents recursion if a process is already wrapped. Secure binaries (`AT_SECURE`) and setuid paths are skipped automatically.
+
+## Goals
+
+- Capture every process that participates in a traced session, including shell pipelines, interpreters, and short-lived binaries.
+- Attribute stdout/stderr bytes to the correct logical command in chronological order.
+- Fail open: when tracing infrastructure is unavailable, the developer workload must continue uninterrupted.
+- Stay portable between Linux, macOS, and Windows while sharing as much POSIX code as possible. The recorder's downstream contract (`PtyEvent` stream, `.ahr` write path, session-socket wire format) is platform-independent; only the backend that produces the `PtyEvent` stream differs (PTY on Unix, piped-stdio on Windows — see "Platform Backends" above).
+- Keep the recorder simple: a single-threaded Tokio service that accepts multiple shim connections, validates handshakes, and stores streamed events for higher-level consumers.
+
+## Key Challenges
+
+1. **Async-signal-safety**: POSIX forbids most operations between `fork()` and `exec()`. Attempting to acquire `Mutex`es, allocate memory, or open sockets in that window can deadlock the child. Early prototypes instrumented `exec*`, `clone`, and `vfork` directly and immediately tried to connect back to the recorder. Under load, this wedged Python subprocesses in `D` state and caused the `shim_shell_and_interpreter_coverage` test to time out.
+
+2. **Shim availability**: The `LD_PRELOAD`ed cdylib must always exist at a predictable path. Tests run under `cargo nextest` in parallel, so copying `target/debug/deps/libah_command_trace_shim.so` into `target/debug` at runtime was racy and sometimes produced zero-byte files.
+
+3. **Test determinism**: The e2e suites rely on a deterministic handshake between the shim and the recorder. Because we inject the shim into shells and interpreters launched via `posix_spawn` and `fork+exec`, we need a consistent way to report processes regardless of how they were spawned.
+
+## Design Decisions
+
+### 1. Self-Reporting Shim Initialization
+
+- The shim now **self-reports** immediately after `CommandTraceClient::connect` succeeds. We gather PID, PPID, argv, environment, current working directory, and executable path from the already-exec’d process image and send a `CommandStart` message straight away.
+- This approach eliminates the need for instrumenting `exec*`/`clone`/`vfork`, keeping the code asynchronous-signal-safe. The only hooks left are the portable POSIX family (`posix_spawn`, `posix_spawnp`, `dup*`, `write*`, etc.) where glibc guarantees a safe calling context.
+- Self-reporting is idempotent; the recorder deduplicates `CommandStart` messages with identical PID/executable pairs. We kept parent-side `posix_spawn*` hooks so crashes that occur before the child shim loads are still recorded.
+
+### 2. Fail-Open Connection Strategy
+
+- The shim lazily connects the first time it needs to emit data (`initialize_client()` is called from both `send_command_start` and `send_command_chunk`). We attempt a single handshake; if it fails, we log (when logging is enabled) and downgrade the shim state to `ShimState::Error`.
+- We removed the previous “retry 5 times” loop, because queued `UnixStream::connect` calls inside `#[ctor]` caused a thundering-herd stall across shells and interpreters.
+- Once in the `Error` state, all hooks become no-ops, ensuring the developer’s workload continues even if the recorder socket never comes up. This aligns with the “fail open” objective.
+
+### 3. Deterministic Artifact Placement
+
+- `find_shim_path()` now builds the cdylib on demand (via `cargo build -p ah-command-trace-shim`) and locates it directly inside `target/<profile>/deps`. We removed the `build.rs` copy step inside `ah-command-trace-e2e-tests` to avoid zero-byte artifacts.
+- The e2e harness runs tests serially, ensuring the freshly built shared library is reused across all scenarios without re-copying or symlinking.
+
+### 4. Stream Attribution
+
+- The shim maintains an in-process FD table (stdout/stderr `dup` propagation) so the recorder can attribute every `write`, `writev`, or `sendmsg` payload to the correct logical command stream (`StreamType::Stdout`/`StreamType::Stderr`).
+- To avoid recursive loops when the client itself writes to traced FDs, we guard all send paths with a thread-local `IN_TRACE` flag.
+
+### 5. macOS Interpose Reliability
+
+- macOS builds now emit explicit `__DATA,__interpose` records for every hook and mark them `#[used]` so the linker cannot dead-strip them when `-dead_strip` is in effect. Without this change, hooks compiled successfully but never ran on macOS because the interpose section was empty.
+- To keep the hook definitions portable, we vendored `redhook` into `crates/stackable-hooks` and updated every call site to use that crate. Its macOS implementation now emits deterministic interpose records with `#[used]`, while the Linux path keeps the familiar `LD_PRELOAD` trampoline behavior. This preserved the Linux workflow while guaranteeing macOS chunk capture parity.
+- The macOS build still avoids interposing variadic libc symbols (e.g., `fcntl`) until we can model their call signatures safely; those cases are tracked in the R9 status file as follow-up work.
+
+## Verification Strategy
+
+- **Unit tests**: `ah-command-trace-client` exercises handshake and SSZ serialization. `ah-command-trace-proto` covers message encoding/decoding.
+- **E2E tests (`ah-command-trace-e2e-tests`)**:
+  - `shim_injection_smoke_with_socket`: ensures the shim can preload, connect, and register a simple helper binary end-to-end.
+  - `shim_shell_and_interpreter_coverage`: launches nested shells and Python interpreters, asserting that at least one shell and one interpreter emit `CommandStart`. This test caught the deadlock/regression described above and now serves as the guardrail for the new self-reporting logic.
+  - `shim_output_capture`: validates stdout/stderr interleaving across multiple streams.
+
+We run these scenarios via `cargo test -p ah-command-trace-e2e-tests <test_name> -- --nocapture` to preserve the custom log output and to avoid nextest’s parallelization, which doesn’t respect the shim’s serialized requirements yet.
+
+## Operational Considerations
+
+- **Logging**: Controlled by `AH_CMDTRACE_LOG`. When enabled, the shim logs connection events and self-report failures to stderr, but all instrumentation remains silent by default.
+- **Environment overrides**: Tests may set `AH_SHELL_TEST_LOG=/tmp/...` to append breadcrumbs from the helper binary, aiding debugging without touching the main code path.
+- **Security**: The shim doesn’t attempt to trace setuid binaries. `LD_PRELOAD` is skipped when `AT_SECURE` is set.
+
+## Future Work
+
+- **MacOS parity**: The self-reporting + chunk-capture stack now runs on macOS via `__interpose` hooks, so Linux/macOS have feature parity through M2. Remaining mac gaps (e.g., safe `fcntl` interception for variadic commands) are tracked in `milestones/R9.status.md`.
+- **Command deduplication**: The server currently treats every `CommandStart` as authoritative. Long term we should merge parent- and child-reported metadata (e.g., keep parent-supplied argv when the child fails before self-reporting).
+- **Backpressure-aware streaming**: The shim sends `CommandChunk` messages synchronously. Introducing bounded buffers or batching could reduce syscall overhead without sacrificing attribution fidelity.
+
+## References
+
+- `crates/ah-command-trace-shim/src/posix.rs`
+- `crates/ah-command-trace-shim/src/platform/linux.rs`
+- `crates/ah-command-trace-client/src/lib.rs`
+- `crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs`
+- `milestones/R9.status.md`
+- [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the milestone that wires the shim into the in-VM `PassthroughRecorder`; SC17 ships the image bake (`/usr/local/lib/ah-trace-shim.{so,dylib}`) + `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` env injection
+- [AHR-Event-Fusion.md](AHR-Event-Fusion.md) — the fusion layer that consumes the shim's `CommandStart`/`CommandExecuted` events as the primary snapshot trigger

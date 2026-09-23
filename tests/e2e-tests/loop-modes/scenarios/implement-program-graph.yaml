@@ -7,7 +7,7 @@
 # What is under test is NOT that the Manager reasons well — the scenario supplies
 # its cognition, so asserting on the transcript would only prove this file
 # contains what this file contains
-# (`specs/Public/E2E-Orchestration-SDK-Testing-Design.md` §"The assertion
+# (`specs/E2E-Orchestration-SDK-Testing-Design.md` §"The assertion
 # surface"). What is under test is that the SYSTEM carries the decision through:
 # the authored program imports the typed SDK from the workspace the loop prepared
 # for it, the graph it builds reaches the server, and the plan the server

@@ -31,7 +31,7 @@
 //! `temp/` is read or written, so the `ah-credentials` registry behaves exactly
 //! as before. Construction alone never creates the `vault/` directory.
 //!
-//! See `specs/Public/Platform-Login-and-Credential-Sync.md` ("Cryptographic
+//! See `specs/Platform-Login-and-Credential-Sync.md` ("Cryptographic
 //! Architecture", "Storage Layout and Configuration").
 
 #![forbid(unsafe_code)]
@@ -80,9 +80,14 @@ pub use team::{
 };
 pub use umk::{UnlockedVault, WrappedVault};
 pub use unlock::{
-    CapabilityProbe, HostCapabilities, OsKeychainBackend, PasskeyPrfBackend, PrfEvaluator,
-    RealCapabilityProbe, TpmBackend, UnlockConfig, UnlockMethod, WrappedUnlockEntry,
-    install_native_keystore, os_keychain_available, tpm_available,
+    AUTHORIZATION_RP_ID, AppBoundPrfGuarantee, CapabilityProbe, CeremonyPurpose, ClientRoot,
+    CredentialRegistry, CredentialRole, DeviceSecretRequest, HostCapabilities,
+    LOCAL_DEVICE_SECRET_LEN, LocalDeviceSecretSource, OperatorPrivacyDefect, OsKeychainBackend,
+    PasskeyPrfBackend, PasskeyUnlockContext, PrfDerivation, PrfEvaluator, PrfOutput, PrfRequest,
+    PrfUnlockDisposition, REENROLL_REMEDY, RealCapabilityProbe, RegisteredCredential, RpId,
+    TpmBackend, UnlockConfig, UnlockMethod, VAULT_RP_ID, WEB_APPLICATION_HOSTS,
+    WebOriginDeviceSecretSource, WrappedUnlockEntry, deliver_unlocked_key, install_native_keystore,
+    os_keychain_available, passkey_prf_disposition, release_local_device_secret, tpm_available,
 };
 pub use vault::{LocalObject, Vault};
 

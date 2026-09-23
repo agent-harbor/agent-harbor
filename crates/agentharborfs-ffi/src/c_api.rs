@@ -601,7 +601,7 @@ const PASSTHROUGH_IDENTITY_TAG: u64 = 1u64 << 63;
 ///
 /// Entropy comes from the canonical generator shared with the FUSE adapter
 /// (`agentharborfs_core::path_classify::generate_inode`, see
-/// `specs/Public/AgentHarborFS/Branch-Directory-Architecture.md` §"Inode Number
+/// `specs/AgentHarborFS/Branch-Directory-Architecture.md` §"Inode Number
 /// Uniqueness"): mixing `branch_id` keeps the same lower file distinct across
 /// branches, and mixing the path keeps distinct files distinct within a branch.
 /// `node_id` is 0 by construction — there is no upper node yet.
@@ -3368,7 +3368,7 @@ mod tests {
     /// `bench-nim` agentharborfs-fskit cell. The same aliasing let the adapter's
     /// per-item handle table return a handle belonging to a different file.
     ///
-    /// Spec: `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` — each
+    /// Spec: `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md` — each
     /// branch "provides a complete overlaid view of the baseline filesystem".
     #[test]
     fn resolve_id_gives_overlay_passthrough_paths_distinct_identities() {

@@ -74,7 +74,7 @@ When a user requests building a new project (e.g., "Build me a clone of product 
 
 1. **Research Phase**: The Manager Agent recognizes this as a new project and launches the SPEC_WRITING strategy. Research agents use `ah research` commands to discover all features that a project of the requested type might need. Even novel projects exist within established industries where certain "table stakes" functionalities are expected.
 
-2. **Feature Catalog Construction**: Research results are organized into a **Feature Catalog** — a wiki-like collection of small org-mode files, one per feature, stored in `specs/Public/<Project>/features/`. Each feature file captures the feature's description, dependencies on other features, acceptance criteria, and complexity estimate. The dependency graph between features emerges naturally from the `depends_on` links in each file.
+2. **Feature Catalog Construction**: Research results are organized into a **Feature Catalog** — a wiki-like collection of small org-mode files, one per feature, stored in `specs/<Project>/features/`. Each feature file captures the feature's description, dependencies on other features, acceptance criteria, and complexity estimate. The dependency graph between features emerges naturally from the `depends_on` links in each file.
 
 3. **Coherence Refinement**: The research phase is inherently messy — agents working independently produce potentially contradictory documents. To address this:
    - Bundle all feature files and research outputs into repomix packages (using targets like `just repomix-specs`)
@@ -114,5 +114,5 @@ When a user requests building a new project (e.g., "Build me a clone of product 
 - Create milestones that can be completed in 1-2 days of agent time
 
 See [Feature-Catalog.md](../ah-lib/specs/Feature-Catalog.md) for the complete feature catalog format specification.
-See [Long-Horizon-Task-Execution.md](../specs/Public/Long-Horizon-Task-Execution.md) for the execution loop details.
-See [Spec-Writing.md](../specs/Public/Spec-Writing.md) for the automated specification writing process.
+See [Long-Horizon-Task-Execution.md](../specs/Long-Horizon-Task-Execution.md) for the execution loop details.
+See [Spec-Writing.md](../specs/Spec-Writing.md) for the automated specification writing process.

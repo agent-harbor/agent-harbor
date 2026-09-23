@@ -39,7 +39,7 @@ const ENV_AH_PATH: &str = "AH_CMDTRACE_AH_PATH";
 /// launched command must be forwarded to the remote daemon's command-exec
 /// service (the selection hook in `crates/ah-tui/src/record.rs`). That hook
 /// only runs on the headless passthrough-recorder path, so under remote routing
-/// the rewrite emits `--headless`. @spec specs/Public/SSH-Remote-Sessions.md §4.5
+/// the rewrite emits `--headless`. @spec specs/SSH-Remote-Sessions.md §4.5
 const ENV_REMOTE_COMMAND_EXEC_SOCKET: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
 
 /// SSH-Remote-Sessions per-command allowlist SERVICE socket (M20). When set to a
@@ -53,7 +53,7 @@ const ENV_REMOTE_COMMAND_EXEC_SOCKET: &str = "AH_REMOTE_COMMAND_EXEC_SOCKET";
 /// `AH_CMDTRACE_ALLOWLIST_FILE` was retired in M20). Writers — the ACP client and
 /// the LLM API proxy — `AllowlistInsert` each declared tool command into the same
 /// service BEFORE the agent self-execs it. @spec
-/// specs/Public/Proxy-Driven-Command-Routing.md
+/// specs/Proxy-Driven-Command-Routing.md
 const ENV_ALLOWLIST_SOCKET: &str = "AH_CMDTRACE_ALLOWLIST_SOCKET";
 const ENV_CONNECT_REDIRECT_DEBUG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG";
 const ENV_CONNECT_REDIRECT_LOG: &str = "AH_CMDTRACE_CONNECT_REDIRECT_LOG";

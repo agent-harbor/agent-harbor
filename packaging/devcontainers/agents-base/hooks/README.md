@@ -20,7 +20,7 @@ Each script is a thin shell wrapper around
    curl, socat, python3, nc.
 2. Mirrors the same JSON line to `$AH_SESSION_MOMENT_LOG` (defaults
    to `/tmp/ah-session-moments.jsonl`) — the SessionFileEvent
-   watcher source per `specs/Public/AHR-Event-Fusion.md §Design`
+   watcher source per `specs/AHR-Event-Fusion.md §Design`
    step 4.
 3. Exits 0 unconditionally so a misconfigured hook never breaks the
    agent's command pipeline.

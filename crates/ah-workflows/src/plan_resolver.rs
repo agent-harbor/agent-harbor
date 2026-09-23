@@ -4,7 +4,7 @@
 //! `/plan` workflow command resolver.
 //!
 //! Implements the iterative-planning workflow directive documented in
-//! `specs/Public/Iterative-Planning.md` ("Workflow-command integration").
+//! `specs/Iterative-Planning.md` ("Workflow-command integration").
 //! Unlike the generic single-line `/<cmd>` directives handled by
 //! [`crate::WorkflowProcessor`], `/plan` captures a multi-line goal block:
 //! the directive line carries optional `key=value` options, and the lines
@@ -31,7 +31,7 @@ pub const MILESTONES_SPEC_PATH: &str = "ah-lib/specs/Milestones-Files.md";
 /// request body are repository-relative POSIX paths that get substituted
 /// into the outer-agent prompt template and compared byte-for-byte across
 /// platforms (see `ip_m11_plan_action_tests::e2e_tui_plan_action_creates_task`
-/// and `specs/Public/Iterative-Planning.md` "Output path"). On Windows,
+/// and `specs/Iterative-Planning.md` "Output path"). On Windows,
 /// `Path::join` introduces native `\` separators that would otherwise
 /// leak into the JSON body. This helper normalises them to `/` so the
 /// TUI and CLI emit identical bodies on every host.
@@ -41,7 +41,7 @@ pub fn path_to_posix_string(path: &Path) -> String {
 
 /// Default directory under which inferred output paths live, mirroring
 /// the CLI default for `ah plan --directory`.
-pub const DEFAULT_OUTPUT_DIRECTORY: &str = "specs/Public";
+pub const DEFAULT_OUTPUT_DIRECTORY: &str = "milestones";
 
 /// Errors produced while resolving a `/plan` directive.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub enum PlanResolverError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanBlock {
     /// `key=value` options parsed from the directive line (e.g.
-    /// `iterations=auto`, `output=specs/Public/X.milestones.org`).
+    /// `iterations=auto`, `output=milestones/X.milestones.org`).
     pub options: BTreeMap<String, String>,
     /// Goal text captured from the lines following the directive line,
     /// up to (but not including) the next workflow command line or end
@@ -294,17 +294,17 @@ mod tests {
         assert!(block.options.is_empty());
     }
 
-    /// `/plan iterations=3 output=specs/Public/X.milestones.org`
+    /// `/plan iterations=3 output=milestones/X.milestones.org`
     /// produces an options map with both keys.
     #[test]
     fn test_workflow_resolver_parses_options() {
-        let input = "/plan iterations=3 output=specs/Public/X.milestones.org\n\
+        let input = "/plan iterations=3 output=milestones/X.milestones.org\n\
                      Some goal text.";
         let block = capture_plan_block(input).expect("captures block");
         assert_eq!(block.options.get("iterations"), Some(&"3".to_string()));
         assert_eq!(
             block.options.get("output"),
-            Some(&"specs/Public/X.milestones.org".to_string())
+            Some(&"milestones/X.milestones.org".to_string())
         );
         assert_eq!(block.options.len(), 2);
         assert_eq!(block.goal, "Some goal text.");
@@ -315,7 +315,7 @@ mod tests {
     /// placeholders.
     #[test]
     fn test_workflow_resolver_substitutes_placeholders() {
-        let input = "/plan iterations=auto output=specs/Public/X.milestones.org\n\
+        let input = "/plan iterations=auto output=milestones/X.milestones.org\n\
                      Add per-tenant Postgres sharding.";
         let block = capture_plan_block(input).expect("captures block");
         let resolved = resolve_plan(&block, MINIMAL_TEMPLATE, "/repo");
@@ -325,7 +325,7 @@ mod tests {
             resolved.prompt
         );
         assert!(
-            resolved.prompt.contains("OUTPUT_PATH=specs/Public/X.milestones.org"),
+            resolved.prompt.contains("OUTPUT_PATH=milestones/X.milestones.org"),
             "prompt missing output path: {}",
             resolved.prompt
         );
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(resolved.iterations, "auto");
         assert_eq!(
             resolved.output_path,
-            PathBuf::from("specs/Public/X.milestones.org")
+            PathBuf::from("milestones/X.milestones.org")
         );
     }
 
@@ -358,7 +358,7 @@ mod tests {
     /// bundle. The agent itself orchestrates the planning workflow.
     #[test]
     fn test_workflow_resolver_emits_no_bundle() {
-        let input = "/plan iterations=auto output=specs/Public/X.milestones.org\n\
+        let input = "/plan iterations=auto output=milestones/X.milestones.org\n\
                      A goal.";
         let block = capture_plan_block(input).expect("captures block");
         let resolved = resolve_plan(&block, MINIMAL_TEMPLATE, "/repo");

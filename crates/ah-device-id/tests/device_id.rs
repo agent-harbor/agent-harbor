@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Verification tests for Fleet Connect **M0** — device identity
-//! (`specs/Public/Executor-Enrollment.md` §2.4.3,
-//! `specs/Public/Fleet-Connect.milestones.org` M0).
+//! (`specs/Executor-Enrollment.md` §2.4.3,
+//! `milestones/Fleet-Connect.milestones.org` M0).
 //!
 //! @tag fleet-connect
-//! @spec specs/Public/Executor-Enrollment.md#243-device-identity
+//! @spec specs/Executor-Enrollment.md#243-device-identity
 //!
 //! These live in `tests/` rather than in a `#[cfg(test)] mod tests` because
 //! `test_device_id_is_stable_across_processes` must spawn the

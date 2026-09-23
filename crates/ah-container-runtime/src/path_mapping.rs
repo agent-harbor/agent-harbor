@@ -47,7 +47,7 @@
 //! # References
 //!
 //! - Mutagen sync paths: `crates/ah-mutagen-sync/src/config.rs`
-//! - Sandbox profiles spec: `specs/Public/Sandbox-Profiles.md`
+//! - Sandbox profiles spec: `specs/Sandbox-Profiles.md`
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

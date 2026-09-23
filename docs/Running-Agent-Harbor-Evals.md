@@ -347,7 +347,7 @@ just evals-install-<benchmark>
 
 ## Further Reading
 
-Detailed benchmark documentation is available in `specs/Research/Evals/`:
+Detailed benchmark documentation is available in `docs/research/Evals/`:
 
 - `SWE-bench.md` - SWE-bench details and dependencies
 - `SWE-bench-Pro.md` - SWE-bench Pro specifics

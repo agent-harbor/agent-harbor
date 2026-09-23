@@ -4,7 +4,7 @@
 //! Cache-key composition + local cache index.
 //!
 //! Implements the algorithm in
-//! [`specs/Public/Project-VM-Recipes.md §"Cache key composition"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/Project-VM-Recipes.md).
+//! [`specs/Project-VM-Recipes.md §"Cache key composition"`](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Project-VM-Recipes.md).
 //! In source order, the cache key is the sha256 of a deterministic byte
 //! stream built from:
 //!

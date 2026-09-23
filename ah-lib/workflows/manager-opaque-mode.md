@@ -126,7 +126,7 @@ done
 
 The loop driver's CUSTOM strategy supports this natively via
 `shouldContinue` and `getPrompt` callbacks — see
-`specs/Public/Long-Horizon-Task-Execution.md` for the TypeScript API.
+`specs/Long-Horizon-Task-Execution.md` for the TypeScript API.
 
 **Key principle:** Each iteration is stateless. The agent reads the
 current state (lint output, test results, file listing) at the start,

@@ -12,7 +12,7 @@
 //! `StreamLocalForward::open`/`close` code paths with no network.
 //!
 //! @tag ah-remote-exec ssh-remote-sessions m1 streamlocal layer1
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
@@ -37,7 +37,7 @@ fn key_host() -> RemoteHost {
 /// flags, and the destination last — with no real SSH.
 ///
 /// @tag ah-remote-exec ssh-remote-sessions m1 streamlocal layer1
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[test]
 fn remote_streamlocal_forward_argv_unit() {
     let host = key_host().with_port(2022);
@@ -87,7 +87,7 @@ fn remote_streamlocal_forward_argv_unit() {
 /// `close` tears down the child + removes the local socket — no real SSH.
 ///
 /// @tag ah-remote-exec ssh-remote-sessions m1 streamlocal layer1
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test]
 async fn remote_streamlocal_forward_lifecycle_unit() {
     let dir = tempfile::tempdir().unwrap();

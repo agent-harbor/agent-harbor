@@ -10,7 +10,7 @@
 //! POSIX-only privileged snapshot daemon lives in that closure, not here.
 //!
 //! Keeping the orchestration portable is what makes R1 hold uniformly:
-//! [`specs/Public/Task-Resource-Management.md`] §3 states that R1–R3
+//! [`specs/Task-Resource-Management.md`] §3 states that R1–R3
 //! "generalise invariants I1–I3 ... to **every** substrate", and that a crash
 //! during creation must "always leave a durable trace to reconcile from". A
 //! platform-specific stub that bailed *before* committing the intent would

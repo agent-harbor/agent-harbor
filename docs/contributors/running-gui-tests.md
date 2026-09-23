@@ -518,7 +518,7 @@ Failure diagnostics:
 
 ## See Also
 
-- [Headless GUI Testing Status](../../specs/Public/Headless-GUI-Testing-Linux.status.org) - Implementation status and technical details
+- [Headless GUI Testing Status](../../specs/Headless-GUI-Testing-Linux.status.org) - Implementation status and technical details
 - [xvfb-run-test.sh](../../scripts/xvfb-run-test.sh) - X11 wrapper script
 - [wayland-run-test.sh](../../scripts/wayland-run-test.sh) - Wayland wrapper script
 - [live-test-compositor.sh](../../scripts/live-test-compositor.sh) - Persistent compositor for live tests

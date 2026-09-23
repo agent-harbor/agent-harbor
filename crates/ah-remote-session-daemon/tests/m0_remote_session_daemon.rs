@@ -4,7 +4,7 @@
 //! M0 verification tests for the remote-session daemon skeleton.
 //!
 //! @tag ah-remote-session-daemon ssh-remote-sessions m0
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 //!
 //! These tests cover the M0 milestone deliverables: the daemon binds both the
 //! FS and command-exec sockets, prints a parseable ready line, advertises the
@@ -128,7 +128,7 @@ fn wait_until_gone(path: &Path, timeout: Duration) -> bool {
 /// paths, and removes them on shutdown.
 ///
 /// @tag ah-remote-session-daemon ssh-remote-sessions m0
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[test]
 fn remote_session_daemon_starts_and_reports_ready() {
     let daemon = start_daemon(None);
@@ -181,7 +181,7 @@ fn remote_session_daemon_starts_and_reports_ready() {
 /// capability flag; a non-remote shim handshake is rejected with a typed error.
 ///
 /// @tag ah-remote-session-daemon ssh-remote-sessions m0
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[test]
 fn remote_handshake_advertises_remote_capability() {
     let daemon = start_daemon(None);
@@ -280,7 +280,7 @@ fn build_non_remote_handshake() -> Vec<u8> {
 /// other-uid rejection is asserted against the real authorization predicate.
 ///
 /// @tag ah-remote-session-daemon ssh-remote-sessions m0
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[test]
 fn remote_daemon_peercred_rejects_other_uid() {
     let daemon_uid = unsafe { libc::geteuid() };

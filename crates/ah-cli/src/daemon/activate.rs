@@ -498,6 +498,7 @@ fn live_reference_kind_name(kind: &ah_activation_store::LiveReferenceKind) -> &'
         ah_activation_store::LiveReferenceKind::Mount => "mount",
         ah_activation_store::LiveReferenceKind::MappedShim => "mapped_shim",
         ah_activation_store::LiveReferenceKind::VoiceSession => "voice_session",
+        ah_activation_store::LiveReferenceKind::SessionObligation => "session_obligation",
         ah_activation_store::LiveReferenceKind::External => "external",
     }
 }

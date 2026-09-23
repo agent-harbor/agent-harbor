@@ -42,7 +42,7 @@
 //! still receives a deterministic error code rather than a
 //! silently-dropped outbound.
 //!
-//! See `specs/Public/Delegated-Agent-Layer.md`
+//! See `specs/Delegated-Agent-Layer.md`
 //! §"Outbound policy and draft approval workflow",
 //! §"Identity scope", and verification points 22-28 + the
 //! identity-boundary safety layer.

@@ -712,7 +712,7 @@ impl TaskExecutorEngine {
 /// (via the Manager) instead of asking a human.
 ///
 /// This is the value type of the single `--auto-answer` knob
-/// (`specs/Public/Agent-Question-Automation.md` §"Answering Policy: the
+/// (`specs/Agent-Question-Automation.md` §"Answering Policy: the
 /// `--auto-answer` Knob"). The resolved set of categories is compiled into the
 /// Manager's `ConsentBoundary` and fed into `DecisionFramework::decide`. The
 /// two shortcuts `All` / `None` expand to the full / empty gated set.

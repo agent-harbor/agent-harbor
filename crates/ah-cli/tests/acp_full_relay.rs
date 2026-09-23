@@ -113,9 +113,9 @@
 //!
 //! # References
 //!
-//! - ACP spec: specs/Public/ACP.md (Command Execution & Terminals section)
-//! - Passthrough recorder: specs/Public/Command-Execution-Tracing.md
-//! - Session socket protocol: specs/Public/ah-agent-record.md
+//! - ACP spec: specs/ACP.md (Command Execution & Terminals section)
+//! - Passthrough recorder: specs/Command-Execution-Tracing.md
+//! - Session socket protocol: specs/ah-agent-record.md
 
 #![cfg(unix)]
 

@@ -33,12 +33,12 @@ Delegate screenshot viewing to a disposable sub-agent:
 
 Use the dedicated product and visual review docs as the source of truth:
 
-- `specs/Public/Slint-Tier1-Launcher-PRD.md`
-- `specs/Public/Design-System/Slint-Tier1-Launcher-Design-Brief.md`
-- `specs/Public/Design-System/Design-System.md`
-- `specs/Public/Design-System/WebUI-Design-Brief.md`
+- `specs/Slint-Tier1-Launcher-PRD.md`
+- `specs/Design-System/Slint-Tier1-Launcher-Design-Brief.md`
+- `specs/Design-System/Design-System.md`
+- `specs/Design-System/WebUI-Design-Brief.md`
 
-M12 in `specs/Public/Auto-Daemonization.status.md` remains the implementation
+M12 in `milestones/Auto-Daemonization.status.md` remains the implementation
 tracker. It must not be treated as the complete UX/product spec.
 
 ## Automated Screenshot Capture

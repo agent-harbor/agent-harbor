@@ -92,7 +92,7 @@ in
         export AH_NIX_GC_ROOTS_DIR=${lib.escapeShellArg gcRootsDir}
         export AH_NIX_STORE_BIN=${lib.escapeShellArg nixStoreBin}
         export AH_BIN=${lib.escapeShellArg "${cfg.package}/bin/ah"}
-        ${lib.escapeShellArg "${cfg.package}/bin/ah"} daemon activate-installed-version \
+        ${lib.escapeShellArg "${cfg.package}/bin/ah"} server activate-installed-version \
           --installed-version-dir ${lib.escapeShellArg "${cfg.package}"} \
           --storage-mode external-immutable \
           --runtime-channel nix \
@@ -110,7 +110,7 @@ in
 
       Service = {
         Type = "simple";
-        ExecStart = "${cfg.package}/bin/ah daemon serve";
+        ExecStart = "${cfg.package}/bin/ah server start --no-access-point-loop";
         Restart = "on-failure";
         RestartSec = 2;
         Environment = [

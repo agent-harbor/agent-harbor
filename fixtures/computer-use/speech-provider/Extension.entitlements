@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  Entitlements for the Agent Harbor speech-synthesis-provider tap (M3.b1).
+
+  These are not decoration. Measured on macOS 26.5 / arm64 in the managed
+  executor guest: an ad-hoc-signed .appex with NO entitlements is refused by
+  pkd, which logs
+
+    [com.apple.PlugInKit:discovery] rejecting; Ignoring mis-configured plugin
+    at [...AHSpeechTap.appex]: plug-ins must be sandboxed
+
+  and `pluginkit -m -p com.apple.AudioUnit-Speech` never lists it. The App
+  Sandbox is therefore mandatory for any PlugInKit extension, Apple's own
+  MacinTalkAUSP.appex included.
+
+  The sandbox then denies the very thing the tap exists to do (writing the
+  NDJSON capture stream to a path a separate process reads), because a
+  sandboxed process may only write inside its own container. The temporary
+  exception below reopens exactly that path and nothing else. It is a
+  "temporary exception" in Apple's App Store sense (it would need
+  justification in review); for a locally signed test artifact on a
+  disposable managed image it is simply the documented way to give a
+  sandboxed extension one shared write path.
+
+  /tmp is a symlink to /private/tmp, and the sandbox matches on the resolved
+  path, so both are listed.
+
+  Note for editors: AMFI parses this file with its own strict XML reader, not
+  CFPropertyList. A double hyphen anywhere inside this comment (illegal in
+  XML comments, but tolerated by most readers) makes codesign fail with
+  "Failed to parse entitlements: AMFIUnserializeXML: syntax error".
+-->
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.app-sandbox</key>
+  <true/>
+  <key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+  <array>
+    <string>/tmp/</string>
+    <string>/private/tmp/</string>
+  </array>
+</dict>
+</plist>

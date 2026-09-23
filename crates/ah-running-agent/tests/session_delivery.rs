@@ -4,8 +4,8 @@
 //! Lowest-layer verification for Session-Lifecycle M1: unified delivery
 //! routing through [`Session::deliver`].
 //!
-//! Validates `specs/Public/Session-Lifecycle.md` (§Unified Delivery) and the M1
-//! milestone in `specs/Public/Session-Lifecycle.milestones.org`.
+//! Validates `specs/Session-Lifecycle.md` (§Unified Delivery) and the M1
+//! milestone in `milestones/Session-Lifecycle.milestones.org`.
 //!
 //! These tests mock only the persistence boundary (the durable inbox) and the
 //! resume recipe (which materializes a process). The `Session` state machine
@@ -15,7 +15,7 @@
 //!
 //! @tag session-lifecycle
 //! @tag integration
-//! @spec specs/Public/Session-Lifecycle.md
+//! @spec specs/Session-Lifecycle.md
 
 use std::sync::{Arc, Mutex};
 

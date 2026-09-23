@@ -7,7 +7,7 @@ REM AgentHarborFS WinFsp overlay sandbox.  Rebases every msys-*.dll in the
 REM developer's Git-Bash / MSYS2 install so the runtime's preferred
 REM load addresses no longer collide with WinFsp's kernel-side
 REM per-IRP allocations.  See:
-REM   specs/Public/AgentHarborFS/Cygwin-Binary-Rebasing.md
+REM   specs/AgentHarborFS/Cygwin-Binary-Rebasing.md
 REM for the spec, the why, and the rebase-check companion script.
 REM
 REM This script MUST run from a fresh cmd.exe with NO Cygwin / MSYS2

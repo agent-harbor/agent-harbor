@@ -17,8 +17,8 @@
  * - Direct implementation with optional review pass
  * - Estimated completion: < 1 hour
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M15 milestone
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M15 milestone
  */
 
 import type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';

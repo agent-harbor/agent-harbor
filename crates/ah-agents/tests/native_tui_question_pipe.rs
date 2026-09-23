@@ -14,7 +14,7 @@
 //! only mocked boundary is the raw PTY byte stream.
 //!
 //! @tag agent-question
-//! @spec specs/Public/Agent-Question-Automation.md
+//! @spec specs/Agent-Question-Automation.md
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

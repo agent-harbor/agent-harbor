@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Recorded-changes management modal viewmodel
-//! (`specs/Public/Agent-Activity-TUI-PRD.md` §Snapshot Management Modal).
+//! (`specs/Agent-Activity-TUI-PRD.md` §Snapshot Management Modal).
 //!
 //! The modal lists a session's recorded changes (filesystem snapshots), lets the
 //! user multi-select non-pinned rows, and reports the reclaimable vs total disk

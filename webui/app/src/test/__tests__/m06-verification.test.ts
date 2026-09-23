@@ -8,7 +8,7 @@
  * 1. storybook_all_card_variants - Verifies Storybook stories exist for all card variants
  * 2. verify_canonical_terms_in_docstrings - Verifies canonical terminology in docstrings
  *
- * **Canonical Terminology** (from specs/Public/Glossary.md):
+ * **Canonical Terminology** (from specs/Glossary.md):
  * - **Tool Invocation**: LLM-initiated tool call (thought, edited, read, deleted cards)
  * - **Shell Execution**: Shell command via ACP terminal/create (ran cards)
  * - **Process Execution**: Command-trace shim process (augments parent Shell Execution)
@@ -315,7 +315,7 @@ describe('M0.6: storybook_all_card_variants', () => {
 describe('M0.6: verify_canonical_terms_in_docstrings', () => {
   /**
    * Canonical terms that should appear in ViewModel docstrings.
-   * Based on specs/Public/Glossary.md
+   * Based on specs/Glossary.md
    */
   const CANONICAL_TERMS = {
     // Required canonical terms (must appear)

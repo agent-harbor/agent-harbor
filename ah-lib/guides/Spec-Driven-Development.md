@@ -88,6 +88,7 @@ New features often start in cross-cutting design documents (`Planned-Features/`)
 Milestone execution files (`.milestones.org`) track progress and coordinate execution:
 
 - **Namespace Milestone IDs**: Use unique, greppable IDs (e.g. `AUTH-M1`, `FS-M2`, `CLI-M0`, `SC13`, `BI2`) to prevent collisions across campaigns.
+- **Dedicated Milestone Directory**: Maintain all milestone files in a dedicated `milestones/` directory at the repository root. Keeping execution ledgers consolidated in one directory separates ephemeral tracking state from permanent specification documents, prevents clutter in specification trees, and makes milestone discovery trivial for automation.
 - **Status Claims Ground Truth**: A milestone is marked complete only when deliverables exist in the tree and verification tests actively pass in CI.
 - **High-Assurance Verification**: Pair critical tests with mutation proofs (`falsifying_mutation`), anti-vacuity guards (`vacuity_guard`), and negative controls (`negative_control`).
 - **Nudge Towards Real Boundaries**: Prefer execution against real compilers and filesystems; declare `allowed_mocks` with clear rationale when strategic mocks are necessary.
@@ -103,8 +104,8 @@ Every non-trivial specification suite must maintain an authoritative, alphabetic
 - **Why Agents Need It (Greppable Grounding)**: LLM agents frequently grep the repository when encountering unfamiliar domain concepts, acronyms, or protocol terms. A centralized glossary provides an unambiguous grounding anchor. Without it, agents guess meanings from partial context, leading to subtle semantic drift and hallucinated invariants.
 - **Content Rules**:
   - **Single Term Per Heading**: `### Term Name` formatted for easy grep matching.
-  - **Precise Invariant Definition**: Explain what the term is, what it is *not*, and link to the canonical specification governing it.
-  - **Synonyms & Anti-Patterns**: Explicitly call out deprecated synonyms or prohibited terms (e.g. "*Do not confuse with Task Session*").
+  - **Precise Invariant Definition**: Explain what the term is, what it is _not_, and link to the canonical specification governing it.
+  - **Synonyms & Anti-Patterns**: Explicitly call out deprecated synonyms or prohibited terms (e.g. "_Do not confuse with Task Session_").
 - **Workflow Integration**: Subsystem review bundles (`ah bundle <subsystem>`) routinely include `Glossary.md` as part of the review primer so independent reviewers grade against consistent terminology.
 
 ### 2. Repository Layout & Component Architecture Docs (`Repository-Layout.md` / `Architecture.md`)
@@ -131,4 +132,3 @@ Milestones must be assigned globally unique, greppable identifiers rather than g
   - Prefix with the subsystem, initiative, or campaign acronym.
   - Keep IDs short, hyphenated, and alphanumeric.
   - Never reuse milestone IDs across different milestone files.
-

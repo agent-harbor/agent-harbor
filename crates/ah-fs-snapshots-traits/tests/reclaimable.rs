@@ -16,12 +16,12 @@
 //! - AgentHarborFS interpose snapshots do not capture content
 //!   (`captures_content == false`), so they are always `NotReportable`.
 //!
-//! Validates specs/Public/Session-Analytics.md §"Snapshot Disk Accounting
+//! Validates specs/Session-Analytics.md §"Snapshot Disk Accounting
 //! & Reclamation".
 //!
 //! @tag agentharborfs
 //! @tag analytics
-//! @spec specs/Public/Session-Analytics.md
+//! @spec specs/Session-Analytics.md
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

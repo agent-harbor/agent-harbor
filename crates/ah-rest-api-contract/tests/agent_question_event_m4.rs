@@ -10,7 +10,7 @@
 //! losslessly; and that it reports its timestamp exactly like the other
 //! `SessionEvent` variants.
 //!
-//! Spec: `specs/Public/Agent-Question-Automation.md` §"Synchronous Blocking
+//! Spec: `specs/Agent-Question-Automation.md` §"Synchronous Blocking
 //! Questions vs. Async Feedback Requests".
 
 use ah_rest_api_contract::{SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent};

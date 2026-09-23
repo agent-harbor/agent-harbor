@@ -852,6 +852,11 @@ pub struct RecordingSession {
     pub pty_writer: Arc<std::sync::Mutex<Option<Box<dyn std::io::Write + Send>>>>,
     /// PTY recorder thread handle
     recorder_thread: Option<thread::JoinHandle<Result<()>>>,
+    /// A joined capture failure cannot become success on a subsequent retry.
+    retirement_capture_error: Option<String>,
+    /// Windows piped readers remain owned even if their coordinator panics.
+    #[cfg(windows)]
+    auxiliary_capture_threads: Option<Arc<Mutex<Vec<thread::JoinHandle<()>>>>>,
     /// Child killer for terminating the process
     child_killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     /// Identity-pinned members captured while the PTY leader proves ownership.
@@ -909,6 +914,9 @@ impl RecordingSession {
         let session = Self {
             pty_writer: Arc::new(std::sync::Mutex::new(pty_writer)),
             recorder_thread: Some(recorder_handle),
+            retirement_capture_error: None,
+            #[cfg(windows)]
+            auxiliary_capture_threads: None,
             child_killer: Some(child_killer),
             #[cfg(unix)]
             residual_process_group: None,
@@ -1130,6 +1138,30 @@ impl RecordingSession {
         }
     }
 
+    /// Component-test access to the same owned capability, so a failed
+    /// readiness assertion cannot strand the real fixture command.
+    #[cfg(test)]
+    pub(crate) fn test_child_killer(&self) -> Option<Box<dyn ChildKiller + Send + Sync>> {
+        self.child_killer.as_ref().map(|killer| killer.clone_killer())
+    }
+
+    /// Inject failures at the kill boundary while retaining the actual command
+    /// capability inside the wrapper. Not available to production callers.
+    #[cfg(test)]
+    pub(crate) fn test_wrap_child_killer(
+        &mut self,
+        wrap: impl FnOnce(Box<dyn ChildKiller + Send + Sync>) -> Box<dyn ChildKiller + Send + Sync>,
+    ) {
+        self.child_killer = self.child_killer.take().map(wrap);
+    }
+
+    /// Hold an extra real writer reference to exercise finalization failure.
+    /// Tests must drop it after observing the error; it is not command evidence.
+    #[cfg(test)]
+    pub(crate) fn test_writer_reference(&self) -> Option<Arc<Mutex<AhrWriter>>> {
+        self.writer.clone()
+    }
+
     /// Write bytes directly to the PTY writer (used by vt100 callbacks)
     pub fn write_bytes(&self, bytes: &[u8]) {
         if let Ok(mut writer_opt) = self.pty_writer.lock() {
@@ -1325,7 +1357,79 @@ impl RecordingSession {
     }
 
     /// Finalize the recording session
-    pub async fn finalize(mut self) -> Result<()> {
+    pub async fn finalize(self) -> Result<()> {
+        self.finalize_inner().await
+    }
+
+    /// Finalize an owned terminal without detaching capture threads. The owner
+    /// bounds its wait without cancelling this future, retaining the process
+    /// and capture capabilities until they genuinely finish.
+    pub(crate) async fn retire_capture(&mut self) -> Result<Option<String>> {
+        // Keep the actual handle here across awaits and errors. In particular,
+        // cancellation must not detach a blocking join task that owns the handle.
+        while self.recorder_thread.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.capture_failure_observed();
+        if self.retirement_capture_error.is_some() {
+            // The capture coordinator can fail before root exit. Its retained
+            // killer remains authoritative (strict Windows: exact Job + waits;
+            // Unix: qualified identity-pinned known members, never a PID sweep).
+            self.kill_child().context("Failed to retire command after capture failure")?;
+        }
+        #[cfg(windows)]
+        if let Some(readers) = &self.auxiliary_capture_threads {
+            if let Err(error) = join_capture_readers(readers) {
+                self.retirement_capture_error.get_or_insert_with(|| format!("{error:#}"));
+            }
+        }
+        // Do not take/drop the identity-pinned tracker on a failed attempt.
+        // This is a qualified snapshot of known members, not escape-proof
+        // containment. Its absence is surfaced separately by the caller.
+        #[cfg(unix)]
+        if let Some(process_group) = &self.residual_process_group {
+            process_group.terminate().context("Failed to retire tracked PTY members")?;
+        }
+        #[cfg(unix)]
+        {
+            self.residual_process_group = None;
+        }
+        Ok(self.retirement_capture_error.clone())
+    }
+
+    /// Observe an actually joined capture failure even when a surviving child's
+    /// pipe writers keep the event channel open. Never infer failure from EOF.
+    pub(crate) fn capture_failure_observed(&mut self) -> bool {
+        if self.recorder_thread.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+            if let Some(handle) = self.recorder_thread.take() {
+                let joined = handle
+                    .join()
+                    .map_err(|error| anyhow::anyhow!("Owned recorder thread panicked: {error:?}"))
+                    .and_then(|result| result);
+                if let Err(error) = joined {
+                    self.retirement_capture_error = Some(format!("{error:#}"));
+                }
+            }
+        }
+        self.retirement_capture_error.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_auxiliary_capture_threads(
+        &mut self,
+        readers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    ) {
+        self.auxiliary_capture_threads = Some(readers);
+    }
+
+    /// Whether the Unix backend acquired any identity-pinned descendant tracker.
+    /// A present tracker only covers discovered members, not arbitrary escapes.
+    #[cfg(unix)]
+    pub(crate) fn has_residual_tracker(&self) -> bool {
+        self.residual_process_group.is_some()
+    }
+
+    async fn finalize_inner(mut self) -> Result<()> {
         // Wait for the recorder (PTY capture) thread to finish.
         //
         // The capture thread normally exits on its own once the child closes
@@ -1381,6 +1485,28 @@ impl RecordingSession {
         }
 
         Ok(())
+    }
+}
+
+/// Join every retained piped reader, reporting panics only after all owned
+/// handles have been consumed. The shared owner survives coordinator unwinding.
+#[cfg(windows)]
+pub(crate) fn join_capture_readers(
+    readers: &Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+) -> Result<()> {
+    let mut failure = None;
+    loop {
+        let handle = readers.lock().unwrap_or_else(|error| error.into_inner()).pop();
+        let Some(handle) = handle else {
+            break;
+        };
+        if let Err(error) = handle.join() {
+            failure.get_or_insert_with(|| anyhow::anyhow!("Piped reader panicked: {error:?}"));
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 

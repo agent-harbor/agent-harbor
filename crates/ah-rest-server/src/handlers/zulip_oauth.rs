@@ -229,8 +229,10 @@ pub async fn install(
 /// worker to shut down; M2 just touches the DB.
 pub async fn revoke(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ServerError> {
+    super::chat_install_access::require_install(&state, &tenant, "zulip", id).await?;
     state
         .chat_org_installs
         .revoke(id)

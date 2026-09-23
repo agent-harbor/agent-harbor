@@ -9,7 +9,7 @@
  * The host is where a plugin is actually loaded, so this is where the tier gate
  * has teeth: on an OSS deployment a commercial plugin is dropped from the loaded
  * set BEFORE any worker is spawned — it is never loaded, fetched, or rendered
- * (`specs/Public/Plugin-Framework.md` §"Targeting is explicit"). This mirrors the
+ * (`specs/Plugin-Framework.md` §"Targeting is explicit"). This mirrors the
  * WebUI's `capabilities().promptFeed === true` gate, where the commercial payload
  * is never fetched when the capability is off.
  */

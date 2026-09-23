@@ -193,8 +193,8 @@ Performance baselines will be established after initial test run. See `PERFORMAN
 - **Performance Testing Guide**: `PERFORMANCE-TESTING.md`
 - **Test Implementation**: `tests/performance-tests.spec.ts`
 - **Playwright Config**: `playwright.config.ts`
-- **M15 Plan**: `specs/Public/WebUI-E2E-Testing.status.org`
-- **PRD Performance Targets**: `specs/Public/WebUI-PRD.md`
+- **M15 Plan**: `specs/WebUI-E2E-Testing.status.org`
+- **PRD Performance Targets**: `specs/WebUI-PRD.md`
 
 ## Architectural Decisions
 

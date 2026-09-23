@@ -31,7 +31,7 @@
 //!   session.
 //!
 //! The MITM LLM proxy and the command-trace shim are deferred to a
-//! follow-up milestone (see `specs/Public/SC8-In-VM-Recording.md` for
+//! follow-up milestone (see `specs/SC8-In-VM-Recording.md` for
 //! the gap list). When neither observer is present, the AHR contains
 //! the raw PTY byte stream plus whatever the agent's own session-file
 //! watcher emits (e.g. codex rollout JSONL).
@@ -73,7 +73,6 @@ use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
 
-use ah_daemon::uploader::{AhrUploader, EncodedFrame};
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware};
 use ah_executor_control_proto::{
     AgentCredentialEnv, AgentCredentialFile, AgentExitPayload, AgentOutputFile, BranchDiffPayload,
@@ -93,6 +92,7 @@ use ah_recorder::passthrough_recorder::{
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::now_ns;
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
+use ah_server::uploader::{AhrUploader, EncodedFrame};
 use base64::Engine as _;
 
 // SC21 A2: command-trace shim socket plumbing + sidecar AHR writer.
@@ -903,7 +903,7 @@ fn drop_privs_target_account(configured: Option<&str>) -> &str {
                     "M13: ignoring `agent-session-user` = '{name}' for the privilege-drop \
                      wrapper: that is {}. Using the built-in '{BUILT_IN}' account instead. \
                      The agent session itself is refused outright — see \
-                     specs/Public/Configuration.md 'Agent session identity'.",
+                     specs/Configuration.md 'Agent session identity'.",
                     principal.explanation()
                 );
                 BUILT_IN

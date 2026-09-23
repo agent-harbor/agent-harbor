@@ -1,0 +1,433 @@
+{
+  "schema_version": 1,
+  "platform": {
+    "os": "linux",
+    "architecture": "x86_64",
+    "family": "unix",
+    "pointer_width_bits": 64,
+    "executable_suffix": ""
+  },
+  "plan": {
+    "samples": 20,
+    "item_sizes_bytes": [
+      1024,
+      4096,
+      16384,
+      65536,
+      1048576
+    ],
+    "ordered_chain_depths": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "concurrent_session_counts": [
+      1,
+      4,
+      16
+    ],
+    "fixture_rpc_timeout_millis": 10000,
+    "fixture_process_timeout_millis": 10000,
+    "timeout_millis": 50
+  },
+  "release_budget": {
+    "item_bytes": 65536,
+    "warm_noop_p95_micros": 5000,
+    "warm_noop_p99_micros": 20000,
+    "cold_start_on_response_path": false
+  },
+  "includes_network_latency": false,
+  "measurements": [
+    {
+      "kind": "cold_spawn_and_handshake",
+      "item_bytes": null,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 2345640,
+        "p50_nanos": 2553889,
+        "p95_nanos": 2691200,
+        "p99_nanos": 2700575,
+        "max_nanos": 2700575
+      },
+      "outcome": "spawned_and_initialized"
+    },
+    {
+      "kind": "json_encode",
+      "item_bytes": 1024,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 302,
+        "p50_nanos": 332,
+        "p95_nanos": 616,
+        "p99_nanos": 1183,
+        "max_nanos": 1183
+      },
+      "outcome": "encoded"
+    },
+    {
+      "kind": "json_decode",
+      "item_bytes": 1024,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 227,
+        "p50_nanos": 237,
+        "p95_nanos": 521,
+        "p99_nanos": 1713,
+        "max_nanos": 1713
+      },
+      "outcome": "decoded"
+    },
+    {
+      "kind": "json_encode",
+      "item_bytes": 4096,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 861,
+        "p50_nanos": 909,
+        "p95_nanos": 3313,
+        "p99_nanos": 4961,
+        "max_nanos": 4961
+      },
+      "outcome": "encoded"
+    },
+    {
+      "kind": "json_decode",
+      "item_bytes": 4096,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 577,
+        "p50_nanos": 587,
+        "p95_nanos": 691,
+        "p99_nanos": 1013,
+        "max_nanos": 1013
+      },
+      "outcome": "decoded"
+    },
+    {
+      "kind": "json_encode",
+      "item_bytes": 16384,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 3181,
+        "p50_nanos": 3218,
+        "p95_nanos": 8538,
+        "p99_nanos": 16358,
+        "max_nanos": 16358
+      },
+      "outcome": "encoded"
+    },
+    {
+      "kind": "json_decode",
+      "item_bytes": 16384,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 1817,
+        "p50_nanos": 1827,
+        "p95_nanos": 1874,
+        "p99_nanos": 2120,
+        "max_nanos": 2120
+      },
+      "outcome": "decoded"
+    },
+    {
+      "kind": "json_encode",
+      "item_bytes": 65536,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 12656,
+        "p50_nanos": 12911,
+        "p95_nanos": 34144,
+        "p99_nanos": 65979,
+        "max_nanos": 65979
+      },
+      "outcome": "encoded"
+    },
+    {
+      "kind": "json_decode",
+      "item_bytes": 65536,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 7033,
+        "p50_nanos": 7090,
+        "p95_nanos": 7222,
+        "p99_nanos": 7270,
+        "max_nanos": 7270
+      },
+      "outcome": "decoded"
+    },
+    {
+      "kind": "json_encode",
+      "item_bytes": 1048576,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 205348,
+        "p50_nanos": 207222,
+        "p95_nanos": 556190,
+        "p99_nanos": 568904,
+        "max_nanos": 568904
+      },
+      "outcome": "encoded"
+    },
+    {
+      "kind": "json_decode",
+      "item_bytes": 1048576,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 115421,
+        "p50_nanos": 115855,
+        "p95_nanos": 117663,
+        "p99_nanos": 128058,
+        "max_nanos": 128058
+      },
+      "outcome": "decoded"
+    },
+    {
+      "kind": "warm_noop_rpc",
+      "item_bytes": 1024,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 55850,
+        "p50_nanos": 56755,
+        "p95_nanos": 80093,
+        "p99_nanos": 105698,
+        "max_nanos": 105698
+      },
+      "outcome": "unchanged"
+    },
+    {
+      "kind": "warm_noop_rpc",
+      "item_bytes": 4096,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 56976,
+        "p50_nanos": 58264,
+        "p95_nanos": 69667,
+        "p99_nanos": 70967,
+        "max_nanos": 70967
+      },
+      "outcome": "unchanged"
+    },
+    {
+      "kind": "warm_noop_rpc",
+      "item_bytes": 16384,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 67077,
+        "p50_nanos": 73599,
+        "p95_nanos": 108277,
+        "p99_nanos": 178195,
+        "max_nanos": 178195
+      },
+      "outcome": "unchanged"
+    },
+    {
+      "kind": "warm_noop_rpc",
+      "item_bytes": 65536,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 143658,
+        "p50_nanos": 158582,
+        "p95_nanos": 221327,
+        "p99_nanos": 260508,
+        "max_nanos": 260508
+      },
+      "outcome": "unchanged"
+    },
+    {
+      "kind": "warm_noop_rpc",
+      "item_bytes": 1048576,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 2370724,
+        "p50_nanos": 2719091,
+        "p95_nanos": 3129313,
+        "p99_nanos": 3547688,
+        "max_nanos": 3547688
+      },
+      "outcome": "unchanged"
+    },
+    {
+      "kind": "ordered_plugin_chain",
+      "item_bytes": 65536,
+      "chain_depth": 1,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 110564,
+        "p50_nanos": 150880,
+        "p95_nanos": 258576,
+        "p99_nanos": 264071,
+        "max_nanos": 264071
+      },
+      "outcome": "all_stages_unchanged_in_order"
+    },
+    {
+      "kind": "ordered_plugin_chain",
+      "item_bytes": 65536,
+      "chain_depth": 2,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 253029,
+        "p50_nanos": 316778,
+        "p95_nanos": 413219,
+        "p99_nanos": 443619,
+        "max_nanos": 443619
+      },
+      "outcome": "all_stages_unchanged_in_order"
+    },
+    {
+      "kind": "ordered_plugin_chain",
+      "item_bytes": 65536,
+      "chain_depth": 4,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 581279,
+        "p50_nanos": 663106,
+        "p95_nanos": 912347,
+        "p99_nanos": 924176,
+        "max_nanos": 924176
+      },
+      "outcome": "all_stages_unchanged_in_order"
+    },
+    {
+      "kind": "ordered_plugin_chain",
+      "item_bytes": 65536,
+      "chain_depth": 8,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 1132114,
+        "p50_nanos": 1361529,
+        "p95_nanos": 2472026,
+        "p99_nanos": 2665485,
+        "max_nanos": 2665485
+      },
+      "outcome": "all_stages_unchanged_in_order"
+    },
+    {
+      "kind": "concurrent_sessions",
+      "item_bytes": 65536,
+      "chain_depth": null,
+      "concurrent_sessions": 1,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 113763,
+        "p50_nanos": 125567,
+        "p95_nanos": 162164,
+        "p99_nanos": 198902,
+        "max_nanos": 198902
+      },
+      "outcome": "isolated_sessions_completed"
+    },
+    {
+      "kind": "concurrent_sessions",
+      "item_bytes": 65536,
+      "chain_depth": null,
+      "concurrent_sessions": 4,
+      "distribution": {
+        "samples": 80,
+        "min_nanos": 149971,
+        "p50_nanos": 203625,
+        "p95_nanos": 315686,
+        "p99_nanos": 349337,
+        "max_nanos": 349337
+      },
+      "outcome": "isolated_sessions_completed"
+    },
+    {
+      "kind": "concurrent_sessions",
+      "item_bytes": 65536,
+      "chain_depth": null,
+      "concurrent_sessions": 16,
+      "distribution": {
+        "samples": 320,
+        "min_nanos": 345381,
+        "p50_nanos": 627423,
+        "p95_nanos": 953994,
+        "p99_nanos": 1148655,
+        "max_nanos": 1272576
+      },
+      "outcome": "isolated_sessions_completed"
+    },
+    {
+      "kind": "timeout_enforcement",
+      "item_bytes": null,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 50410874,
+        "p50_nanos": 51464364,
+        "p95_nanos": 51560994,
+        "p99_nanos": 51594603,
+        "max_nanos": 51594603
+      },
+      "outcome": "deadline_expired_and_child_terminated"
+    },
+    {
+      "kind": "cancellation",
+      "item_bytes": null,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 46370,
+        "p50_nanos": 63421,
+        "p95_nanos": 78517,
+        "p99_nanos": 79163,
+        "max_nanos": 79163
+      },
+      "outcome": "pending_request_cancelled"
+    },
+    {
+      "kind": "crash_and_restart",
+      "item_bytes": null,
+      "chain_depth": null,
+      "concurrent_sessions": null,
+      "distribution": {
+        "samples": 20,
+        "min_nanos": 2835726,
+        "p50_nanos": 3030664,
+        "p95_nanos": 3906098,
+        "p99_nanos": 4112998,
+        "max_nanos": 4112998
+      },
+      "outcome": "crash_observed_and_replacement_initialized"
+    }
+  ]
+}

@@ -1,0 +1,148 @@
+---
+title: Prevented Halts Metric
+status: Draft
+last_updated: 2026-06-30
+---
+
+# Prevented Halts Metric
+
+## Summary
+
+Agent Harbor exists to keep agent sessions making progress without a human having to
+"kick them off again". A large amount of machinery — process-level anti-halting diagnostics,
+the LLM API proxy, the long-horizon loop driver, and (under long-horizon execution) the
+Manager Agent — works continuously to prevent a session from stalling or being interrupted.
+The **prevented halts** metric counts how many times that machinery kept a session alive.
+
+This spec defines the metric as a **derivation over objectively-recorded events**, not as a
+new event type. The subsystems above already record (or, where noted, will record for their
+own reasons) the _objective_ thing that happened — a credential was rotated and the retry
+succeeded, a throttle was absorbed, a dispatcher was restarted, a Manager reply resumed a
+session, an anti-halting intervention resumed progress. The prevented-halts metric is a
+**processor** that selects which of those events qualify and counts them, with dedup. There is
+deliberately **no** `HaltingPreventionEvent`: the count is a _projection_ of the real event
+stream.
+
+The count is the primary session-health indicator surfaced in the session viewer status bar
+and the WebUI Task Details page (see [`ah-agent-record.md`](ah-agent-record.md),
+[`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md), and [`WebUI-PRD.md`](WebUI-PRD.md)),
+and it is one of the metrics rolled up by [`Session-Analytics.md`](Session-Analytics.md).
+
+## Goals
+
+- Define, precisely, **which objectively-recorded events count** toward "prevented halts", so
+  the number means the same thing everywhere it is displayed.
+- Define the **counting processor**: selection, dedup (episode-not-retry), and attribution —
+  computed over the existing event stream.
+- Keep the metric a thin projection: do not introduce a parallel event type or stream.
+
+## Non-Goals
+
+- This spec does not define the source subsystems or their events — those live in their own
+  specs ([`Agent-Anti-Halting.md`](Agent-Anti-Halting.md),
+  [`LLM-API-Proxy-MITM.status.md`](../milestones/LLM-API-Proxy-MITM.status.md),
+  [`Credentials-Management.md`](Credentials-Management.md),
+  [`Long-Horizon-Task-Execution.md`](Long-Horizon-Task-Execution.md),
+  [`Manager-Agent.md`](Manager-Agent.md), [`Session-Lifecycle.md`](Session-Lifecycle.md)). It
+  only defines which of their events the metric counts.
+- It does not define analytics storage, rollup, or UI layout beyond the counting rule; see
+  [`Session-Analytics.md`](Session-Analytics.md) and the PRDs.
+
+## Definition
+
+A **prevented halt** is an occurrence in which Agent Harbor's machinery kept a session
+progressing that would otherwise have stalled, blocked, or been interrupted, **without**
+surfacing the underlying fault to the agent or requiring human intervention. Two properties
+define it:
+
+1. **Counterfactual stall.** The session would have stopped making progress (hung, errored
+   out, blocked on input, or been throttled to a halt) absent the intervention.
+2. **Transparent recovery.** The recovery is handled by Agent Harbor; the agent either never
+   observes the fault or observes only the recovered (successful) outcome.
+
+The metric counts the distinct objective events (below) that satisfy this definition. It never
+changes behavior — counting a prevented halt does not deliver an error to the agent or pause
+the loop.
+
+## Counted Events
+
+The processor counts the following **objectively-recorded events**. Each row is a real event
+recorded by the named subsystem for its own purposes; the metric simply selects it. The
+"qualifying condition" is what makes a given occurrence a prevented halt; the "dedup key" is
+the natural identity over which repeated/retried records fold into one count.
+
+| Source event                               | Recorded by                                               | Qualifying condition                                                                                                                                                                                                                                                                                                | Dedup key (one count per…)                                                     |
+| ------------------------------------------ | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Credential rotation succeeded              | LLM API proxy (`CredentialSwitchEvent`)                   | the proxy rotated/refreshed credentials and the retried upstream call succeeded **without** forwarding the fault/429 to the agent                                                                                                                                                                                   | `(session_id, upstream_request_id, account_rotated_to)`                        |
+| Rate-limit absorbed                        | LLM API proxy                                             | the proxy held a 429/529 and retried transparently until success, never delivering the throttle to the agent                                                                                                                                                                                                        | `(session_id, upstream_request_id)` — all retries of one request fold into one |
+| Dispatcher restarted                       | Long-horizon loop driver (outer restart)                  | a fresh dispatcher was respawned to continue a campaign that would otherwise have ended; **excludes** a controlled `# Stop` halt                                                                                                                                                                                    | `(session_id, campaign_id, restart_seq)`                                       |
+| Session continued by the Manager           | Session lifecycle (`SessionResumed`, deliverer = Manager) | the Manager kept the session progressing when it would otherwise have **required user action** to proceed — either by answering a question it was blocked on, **or by continuing/steering it after it ended its turn awaiting direction** (it would otherwise just sit there until the user acted, which is a halt) | `(session_id, resume_seq)` — one per Manager-driven continuation               |
+| Anti-halting intervention resumed progress | Anti-halting subsystem (resume-confirmed)                 | a stall was detected and the intervention (diagnostic feedback, interactive-prompt unblock, deadlock/network/busy-loop recovery, progress-aware timeout) **resumed forward progress**                                                                                                                               | `(session_id, intervention_id)` — one count per stall incident, not per retry  |
+
+Notably, the "Session continued by the Manager" row is **not a new event** — it is the
+existing `SessionResumed` lifecycle event from [`Session-Lifecycle.md`](Session-Lifecycle.md)
+with its `deliverer` field set to the Manager. The metric reads the deliverer; it does not
+need a separate signal. Both forms of Manager continuation count: answering a blocked question
+**and** a turn-end "continue"/steer — because in both cases the session would otherwise have
+sat awaiting user action, which is a halt. (A continuation the loop driver would have made
+automatically without any user action is not a Manager-driven continuation and is not counted
+here — it is the `dispatcher_restart` row when applicable.)
+
+## Counting Methodology
+
+- **Per-session count.** A session's prevented-halts count is the number of distinct counted
+  events attributed to that `session_id`, deduped by the keys above. This is the value shown
+  in the status-bar / Task-Details indicator.
+- **Episode, not retry.** The unit is the _episode_ of prevented halt, not the internal
+  retries inside it (the dedup keys enforce this), so the count stays meaningful to a human:
+  "Agent Harbor kept this session going N times."
+- **Attribution.** Events emitted by the orchestration layer (dispatcher restart, Manager
+  resume) are attributed to the session that was kept alive (the continued dispatcher session,
+  or the agent that was unblocked), so the per-session indicator reflects help that session
+  received. A per-`kind` breakdown is available for the Analytics views.
+- **Tiers.** Project and global rollups are sums of the per-session counts, computed by the
+  analytics rollup layer ([`Session-Analytics.md`](Session-Analytics.md)). This spec defines
+  only the selection + dedup rule; the store and rollups are part of the analytics substrate.
+
+## Implementation Status
+
+A codebase review (2026-06-30) confirmed there is **no** `HaltingPreventionEvent` today — and
+under this design there should not be one. The metric is built by (a) making each source
+record its objective event, and (b) a small processor that selects + dedups them. Per source:
+
+- **Credential rotation** — _closest to ready._ The proxy already constructs a
+  `CredentialSwitchEvent { provider, from_account, to_account, trigger_status, … }` at the
+  moment of a successful silent rotation, but only `warn!`-logs it. Work: emit it as a typed,
+  recorded event the processor can read.
+- **Rate-limit absorbed** — _plumbing._ The proxy holds a 429/529 and retries transparently,
+  tracking attempts/cumulative wait, but only logs it. Work: record a typed event per absorbed
+  episode.
+- **Dispatcher restart** — _plumbing._ Observable today as a `phase_change` whose reason names
+  the restart; needs a recorded event with a `campaign_id` and `restart_seq`.
+- **Anti-halting** — _new instrumentation._ The subsystem emits _detections_ (`StallDetected`,
+  `TimeoutExtended`, …) with only `pid` + timestamp. The metric needs an **incident identity**
+  (`intervention_id` + `session_id`) opened at stall-detection and a **resume-confirmed** event
+  closing it; the metric counts the resume-confirmed event, not the detection.
+- **Manager resume** — _new behavior, scoped._ Built by the Manager Decision-Making initiative (see
+  [`Manager-Agent.md`](Manager-Agent.md) §Manager Decision-Making and Autonomy); the metric
+  reads the existing `SessionResumed` event with `deliverer = Manager`.
+
+These source events are also useful on their own (audit, the agent-wait-time and credential
+analytics), which is the point: the prevented-halts number is a _view_ over events that earn
+their keep independently. Storage/rollup is the (greenfield) analytics substrate — see
+[`Session-Analytics.md`](Session-Analytics.md) §Current Reality and Feasibility.
+
+## Cross-References
+
+- [`Agent-Anti-Halting.md`](Agent-Anti-Halting.md) — the detection/mitigation mechanisms whose
+  resume-confirmed interventions are counted.
+- [`LLM-API-Proxy-MITM.status.md`](../milestones/LLM-API-Proxy-MITM.status.md) and
+  [`Credentials-Management.md`](Credentials-Management.md) — the proxy/credential events
+  (rotation, rate-limit absorb).
+- [`Long-Horizon-Task-Execution.md`](Long-Horizon-Task-Execution.md) — the dispatcher restart.
+- [`Manager-Agent.md`](Manager-Agent.md) and [`Session-Lifecycle.md`](Session-Lifecycle.md) —
+  the Manager reply and the `SessionResumed` event (deliverer = Manager) the metric reads.
+- [`Session-Analytics.md`](Session-Analytics.md) — the rollup store and Analytics screen that
+  aggregate prevented-halts counts across sessions, projects, and globally.
+- [`ah-agent-record.md`](ah-agent-record.md), [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md),
+  [`WebUI-PRD.md`](WebUI-PRD.md) — where the per-session count is displayed.

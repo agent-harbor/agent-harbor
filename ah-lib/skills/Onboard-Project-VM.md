@@ -9,7 +9,7 @@ description: Author project-specific scripts that prepare a sandboxed VM for dev
 
 This skill helps you produce project-specific scripts that bring a sandboxed VM (Tart on macOS hosts, libvirt/QEMU on Linux, Hyper-V on Windows) from the Agent-Harbor base image to a state where the project's `just test` (or equivalent) succeeds — and structures that work as **cacheable layers** so re-running is cheap.
 
-It is the operator-facing companion to `specs/Public/Session-Starting-Points.md` (which defines the runtime starting-point model) and `specs/Public/VM-Recipes-for-Multi-OS-Testing.md` (which defines the base-image pipelines).
+It is the operator-facing companion to `specs/Session-Starting-Points.md` (which defines the runtime starting-point model) and `specs/VM-Recipes-for-Multi-OS-Testing.md` (which defines the base-image pipelines).
 
 ### When to use this skill
 
@@ -261,8 +261,8 @@ Quick smoke test: `just prepare-dev-vm --stage starting-point && tart_ssh "$VM_N
 
 ### Reading further
 
-- `specs/Public/Session-Starting-Points.md` — runtime model for selecting starting points per-task
-- `specs/Public/VM-Recipes-for-Multi-OS-Testing.md` — base-image build pipelines (Stage 0)
+- `specs/Session-Starting-Points.md` — runtime model for selecting starting points per-task
+- `specs/VM-Recipes-for-Multi-OS-Testing.md` — base-image build pipelines (Stage 0)
 - `specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md` — three-audience framing + Tart adoption notes
 - `metacraft/ah-vm-image-templates/` — the actual Tart Packer templates for `ah-macos-tahoe`, `ah-ubuntu-arm`, etc.
 - `docs/contributors/how-to-set-up-code-signing-for-fskit-development.md` — concrete macOS signing setup the operator runs once on their host before invoking the dev-VM scripts

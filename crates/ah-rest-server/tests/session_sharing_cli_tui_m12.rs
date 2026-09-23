@@ -22,8 +22,8 @@
 //! `Database`, so the `share_grants` row is genuinely persisted).
 //!
 //! References:
-//! - specs/Public/Session-Sharing.md §"Sharing from the CLI and TUI"
-//! - specs/Public/Session-Sharing.milestones.org M12
+//! - specs/Session-Sharing.md §"Sharing from the CLI and TUI"
+//! - milestones/Session-Sharing.milestones.org M12
 //!
 //! @tag session-sharing cli tui permalink
 

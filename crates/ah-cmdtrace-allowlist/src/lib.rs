@@ -15,7 +15,7 @@
 //!
 //! Because both sides link the same module, the write format and the match
 //! logic can never drift. See
-//! `specs/Public/Proxy-Driven-Command-Routing.md` (§Design → "Shared module:
+//! `specs/Proxy-Driven-Command-Routing.md` (§Design → "Shared module:
 //! cmdtrace-allowlist").
 //!
 //! The crate is intentionally dependency-free (plain `std`): the shim is an
@@ -169,7 +169,7 @@ impl Allowlist {
     /// direction. Non-matching helper execs never consume anything, so a session
     /// with many helpers plus N tool calls performs N inserts and N consumes.
     ///
-    /// See `specs/Public/Proxy-Driven-Command-Routing.md` (§Transport:
+    /// See `specs/Proxy-Driven-Command-Routing.md` (§Transport:
     /// server-owned allowlist with atomic match-and-consume).
     pub fn take_match(&mut self, cmd_string: &str) -> bool {
         match self.position_of_match(cmd_string) {

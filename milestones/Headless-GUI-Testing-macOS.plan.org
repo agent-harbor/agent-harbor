@@ -1,0 +1,356 @@
+#+TITLE: Headless GUI Testing (macOS) Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Research and validate macOS background session approach; prototype LaunchAgent + HTTP server
+  :last_updated: 2026-01-16
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Enable GUI tests (terminal multiplexers, WebUI E2E) to run in isolated macOS sessions without disrupting developer workflow
+  :related_specs: [[file:../specs/Repository-Layout.md][Repository-Layout.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:Headless-GUI-Testing-Linux.plan.org][Headless-GUI-Testing-Linux.plan.org]]
+  :END:
+
+  This initiative addresses the problem of GUI tests creating windows that pop up and steal
+  focus from the developer's active session on macOS.
+
+  The test suites affected include:
+
+  1. *Terminal Multiplexer Tests* (~crates/ah-mux/tests/integration_tests.rs~): Tests for
+     iTerm2 and macOS-specific terminal emulators. Currently marked with ~#[ignore]~.
+
+  2. *TUI Testing Framework* (~crates/tui-testing/~): Framework for testing terminal user
+     interfaces using IPC-based screenshot capture via ZeroMQ.
+
+  3. *WebUI E2E Tests* (~webui/e2e-tests/~): Playwright-based E2E tests (already run headless
+     via Chromium, but may need visible browser for debugging).
+
+  See [[file:Headless-GUI-Testing-Linux.plan.org][Headless-GUI-Testing-Linux.plan.org]] for the parallel Linux implementation.
+
+* Platform Architecture
+
+  macOS has *no Xvfb equivalent* for Cocoa/native apps. The robust solution uses:
+
+  1. *Separate user account* (~gui-tests~) with its own GUI session
+  2. *LaunchAgent* running in the test user's Aqua session
+  3. *HTTP server* accepting test commands from the main account
+  4. *AVFoundation/ffmpeg* for video recording within the test session
+
+  Key architectural insight from research:
+
+  #+begin_quote
+  ~launchctl asuser~ is *legacy* and unreliable for GUI session targeting. Apple's
+  recommended pattern is: LaunchAgent with ~LimitLoadToSessionType = Aqua~ running
+  inside the GUI session, with external coordination via IPC.
+  #+end_quote
+
+  *Critical limitation*: macOS does not allow programmatic creation of GUI sessions.
+  Options are:
+  - Auto-login test user at boot, then Fast User Switch to main account
+  - Manual login via Screen Sharing/VNC to create background session
+  - One user = one GUI session (cannot have multiple sessions for same user)
+
+* Milestones
+
+** M0: Test User Creation Script
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Automate creation of macOS test user account and its configuration.
+
+*** Deliverables
+    - [ ] ~scripts/macos-setup-test-user.sh~ - creates ~gui-tests~ user via ~sysadminctl~
+    - [ ] LaunchAgent plist installation for test harness server
+    - [ ] HTTP server script installation
+    - [ ] Screen Recording permission reminder/documentation
+    - [ ] Documentation for manual steps (auto-login, permission grants)
+
+*** Verification
+    - test_name: verify_test_user_creation
+      description: Script creates gui-tests user with correct home directory
+      status: pending
+
+*** Implementation Details
+    User creation via sysadminctl:
+    #+begin_src bash
+    USERNAME="gui-tests"
+    FULLNAME="GUI Test Runner"
+    PASSWORD="<secure-password>"
+
+    sudo sysadminctl \
+      -addUser "$USERNAME" \
+      -fullName "$FULLNAME" \
+      -password "$PASSWORD"
+    #+end_src
+
+    LaunchAgent plist (~LimitLoadToSessionType = Aqua~ is critical):
+    #+begin_src xml
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+      "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key>
+      <string>com.agentharbor.gui-test-server</string>
+      <key>ProgramArguments</key>
+      <array>
+        <string>/Users/gui-tests/bin/gui_test_server</string>
+      </array>
+      <key>RunAtLoad</key>
+      <true/>
+      <key>KeepAlive</key>
+      <true/>
+      <key>LimitLoadToSessionType</key>
+      <array>
+        <string>Aqua</string>
+      </array>
+    </dict>
+    </plist>
+    #+end_src
+
+*** Key Source Files
+    (To be populated during implementation)
+
+*** Outstanding Tasks
+    - [ ] Security review of test user permissions
+    - [ ] Determine password storage approach (keychain, env var, prompt)
+    - [ ] FileVault compatibility testing
+
+** M1: Test Harness Server
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement HTTP server that runs in test user's GUI session and executes tests.
+   Video recording/streaming is opt-in.
+
+*** Deliverables
+    - [ ] ~crates/ah-gui-test-harness/~ - Rust HTTP server binary
+    - [ ] REST API for test execution and video capture
+    - [ ] AVFoundation/ffmpeg integration for screen recording
+    - [ ] Video streaming support via mpv/VLC
+    - [ ] Process lifecycle management for test execution
+    - [ ] Client library for test runner communication
+
+*** Implementation Details
+    *Video Recording/Streaming (Opt-in)*
+
+    Video capture disabled by default. API supports same modes as Linux:
+
+    | Endpoint | Effect |
+    |----------+--------|
+    | ~POST /execute~ | Execute command, no video |
+    | ~POST /execute?record=1~ | Execute with recording |
+    | ~POST /execute?stream=1~ | Execute with streaming to player |
+    | ~POST /execute?record=1&stream=1~ | Both recording and streaming |
+
+    Dedicated endpoints for manual control:
+    | Endpoint | Effect |
+    |----------+--------|
+    | ~POST /start-recording~ | Start recording (returns recording ID) |
+    | ~POST /stop-recording~ | Stop recording (returns video path) |
+    | ~POST /start-streaming~ | Start streaming to player |
+    | ~POST /stop-streaming~ | Stop streaming |
+
+*** Verification
+    - test_name: test_harness_execute_no_video
+      description: Harness executes command without video capture overhead
+      status: pending
+
+    - test_name: test_harness_video_recording
+      description: Harness records video when record=1 flag set
+      status: pending
+
+    - test_name: test_harness_video_streaming
+      description: Harness streams to mpv when stream=1 flag set
+      status: pending
+
+    - test_name: test_harness_record_and_stream
+      description: Harness can record and stream simultaneously
+      status: pending
+
+    - test_name: test_harness_background_session
+      description: Recording works when test session is in background via Fast User Switching
+      status: pending
+
+*** Implementation Details
+    Server architecture:
+    #+begin_src
+    HTTP Server (port 8765, localhost only)
+    ├── GET /health → returns "ok" if server is running in GUI session
+    ├── POST /execute {"cmd": "...", "record": bool, "stream": bool}
+    │   → runs command, optionally records/streams, returns exit status
+    ├── POST /start-recording → starts ffmpeg capture, returns recording_id
+    ├── POST /stop-recording → stops capture, returns {"path": "/path/to/video.mp4"}
+    ├── POST /start-streaming → starts ffmpeg | mpv pipeline
+    └── POST /stop-streaming → kills streaming pipeline
+    #+end_src
+
+    ffmpeg avfoundation capture:
+    #+begin_src bash
+    # Recording only
+    ffmpeg -y -f avfoundation -framerate 30 -i "1:none" \
+           -c:v libx264 -preset ultrafast -pix_fmt yuv420p output.mp4
+
+    # Streaming only (to mpv)
+    ffmpeg -f avfoundation -framerate 30 -i "1:none" \
+           -c:v libx264 -preset ultrafast -f mpegts pipe:1 | mpv --no-terminal -
+
+    # Both (using tee muxer)
+    ffmpeg -f avfoundation -framerate 30 -i "1:none" \
+           -c:v libx264 -preset ultrafast \
+           -f tee "[f=mp4]output.mp4|[f=mpegts]pipe:1" | mpv --no-terminal -
+    #+end_src
+
+    *Important*: First run ~ffmpeg -f avfoundation -list_devices true -i ""~ to identify
+    correct screen device index. Must grant Screen Recording permission to Terminal/server.
+
+*** Key Source Files
+    (To be populated during implementation)
+
+*** Outstanding Tasks
+    - [ ] Verify AVFoundation recording works in background session (Fast User Switching)
+    - [ ] Implement graceful shutdown handling
+    - [ ] Add authentication/authorization for localhost-only access
+    - [ ] Support player selection (mpv, vlc, QuickTime Player)
+    - [ ] Add ScreenCaptureKit support for macOS 12.3+
+
+** M2: Local End-to-End Validation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Validate the complete local workflow: user creation, session setup, test execution.
+
+*** Deliverables
+    - [ ] End-to-end test script that validates full workflow
+    - [ ] Justfile targets: ~just test-mux-macos~, ~just test-mux-macos --record~
+    - [ ] Integration with existing ah-mux test infrastructure
+    - [ ] Remove ~#[ignore]~ from macOS multiplexer tests (iTerm2)
+
+*** Verification
+    - test_name: test_iterm2_comprehensive
+      description: iTerm2 multiplexer test passes in background session
+      status: pending
+
+    - test_name: e2e_macos_full_workflow
+      description: Complete workflow from curl to test execution works
+      status: pending
+
+*** Implementation Details
+    Local workflow:
+    1. Ensure gui-tests user exists (or create via script)
+    2. Ensure gui-tests session is logged in (manual or auto-login)
+    3. Verify harness server is running: ~curl http://localhost:8765/health~
+    4. Execute tests: ~curl -X POST http://localhost:8765/execute -d '{"cmd":"..."}'~
+
+*** Key Source Files
+    (To be populated during implementation)
+
+** M3: Session Management Documentation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Document the macOS session setup workflow and limitations.
+
+*** Deliverables
+    - [ ] ~docs/macOS-GUI-Testing-Setup.md~ - complete setup guide
+    - [ ] Fast User Switching configuration instructions
+    - [ ] Screen Sharing / Remote Management setup for remote session creation
+    - [ ] Auto-login configuration for test user
+    - [ ] Troubleshooting guide
+
+*** Verification
+    - test_name: verify_docs_produce_working_setup
+      description: Following documentation produces working test environment
+      status: pending
+
+*** Implementation Details
+    Key workflows to document:
+
+    *Option A: Auto-login test user (recommended for CI/dedicated machines)*
+    1. Create gui-tests user via sysadminctl
+    2. Enable auto-login for gui-tests in System Settings
+    3. Boot → gui-tests session starts automatically with LaunchAgent
+    4. Fast User Switch to main account
+    5. gui-tests session persists in background
+
+    *Option B: Screen Sharing remote login (for existing machines)*
+    1. Enable Screen Sharing in System Settings → General → Sharing
+    2. Connect from another Mac: ~open "vnc://gui-tests@hostname"~
+    3. Choose "Log in as yourself" (not "share current session")
+    4. Disconnect (don't log out) → session persists
+    5. Test harness server accessible via HTTP
+
+    *Limitation*: Cannot programmatically create GUI sessions. Manual login required
+    at least once per boot (unless using auto-login).
+
+*** Key Source Files
+    (To be populated during implementation)
+
+** M4: CI Integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Integrate macOS headless GUI testing into CI pipeline.
+
+*** Deliverables
+    - [ ] GitHub Actions workflow for macOS GUI tests
+    - [ ] Self-hosted runner configuration (if needed)
+    - [ ] Artifact upload for test recordings on failure (CI always records)
+    - [ ] CI-specific setup documentation
+
+*** Verification
+    - test_name: just ci-test-mux-macos
+      file: Justfile
+      description: CI target runs all macOS multiplexer tests
+      status: pending
+
+*** Implementation Details
+    CI considerations:
+    - GitHub-hosted macOS runners may have limited GUI session capabilities
+    - Self-hosted runner with auto-login test user may be required
+    - Alternative: macOS VM providers (MacStadium, AWS EC2 Mac, Tart)
+
+*** Key Source Files
+    (To be populated during implementation)
+
+*** Outstanding Tasks
+    - [ ] Test GitHub Actions macOS runner GUI capabilities
+    - [ ] Evaluate self-hosted runner requirements
+    - [ ] Research Tart/Anka for local macOS VM testing
+
+* References
+  - macOS sysadminctl: https://ss64.com/osx/sysadminctl.html
+  - macOS LaunchAgents: https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html
+  - AVFoundation screen capture: https://developer.apple.com/documentation/avfoundation/avcaptureinput
+  - ScreenCaptureKit (macOS 12.3+): https://developer.apple.com/documentation/screencapturekit
+  - ffmpeg avfoundation: https://ffmpeg.org/ffmpeg-devices.html#avfoundation
+  - Parsec (low-latency remote desktop, viewer only): https://parsec.app/
+  - crates/ah-mux/tests/integration_tests.rs - Current multiplexer test infrastructure
+  - crates/ah-mux/src/iterm2.rs - iTerm2 multiplexer implementation
+
+* Key Findings from Expert Consultation
+
+  1. *launchctl asuser is legacy*: Apple explicitly calls it "unlikely to be helpful" for
+     modern GUI session handling. The recommended pattern is LaunchAgent + IPC.
+
+  2. *Cannot programmatically create GUI sessions*: No supported API exists to spawn a new
+     macOS GUI login session. Options are auto-login or manual login (local/remote).
+
+  3. *One user = one GUI session*: macOS enforces one desktop per user. For multiple
+     isolated sessions, need multiple user accounts.
+
+  4. *AVFoundation recording in background*: Not explicitly documented, but should work
+     because the WindowServer for the switched-out session remains active. Needs testing.
+
+  5. *Screen Sharing creates real sessions*: Logging in as a different user via Screen
+     Sharing creates a separate GUI session, not just viewing the current one.
+
+  6. *Parsec doesn't create sessions*: It's a low-latency viewer/input layer, but relies
+     on the OS for actual session management.

@@ -3,7 +3,7 @@
 
 //! Matrix-Channel M3 integration tests.
 //!
-//! Three verification entries from `specs/Public/Matrix-Channel.milestones.org`:
+//! Three verification entries from `milestones/Matrix-Channel.milestones.org`:
 //!
 //! 1. `matrix_sync_reconnect_with_backoff` — boot AH against a real
 //!    `dendrite` subprocess; the supervisor's worker /syncs OK; kill

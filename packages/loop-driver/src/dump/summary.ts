@@ -11,7 +11,7 @@
  * - Session outcomes
  * - Errors and warnings
  *
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org
+ * @see specs/Long-Horizon-Loop-Driver.status.org
  */
 
 import * as fs from 'node:fs/promises';

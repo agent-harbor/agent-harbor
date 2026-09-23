@@ -91,12 +91,27 @@ EOF
 # -----------------------------------------------------------------------------
 
 SKIP_BUILD=false
-BUILD_TARGET="x64" # default: both NSIS + MSI
+BUILD_TARGET="all" # default: both NSIS + MSI
+
+# Auto-detect host architecture as default
+ARCH="x64"
+case "$(uname -m 2>/dev/null || echo '')" in
+aarch64 | arm64) ARCH="arm64" ;;
+*) ARCH="x64" ;;
+esac
 
 while [[ $# -gt 0 ]]; do
   case $1 in
   --skip-build)
     SKIP_BUILD=true
+    shift
+    ;;
+  --arm64)
+    ARCH="arm64"
+    shift
+    ;;
+  --x64)
+    ARCH="x64"
     shift
     ;;
   --nsis-only)
@@ -154,13 +169,17 @@ preflight() {
       exit 1
     fi
 
-    # Locate the Azure.CodeSigning.Dlib.dll
+    # Locate the Azure.CodeSigning.Dlib.dll (checking arm64 and x64)
     DLIB_PATH=""
-    local winget_dlib
-    winget_dlib="$(cygpath "${LOCALAPPDATA:-}/Microsoft/MicrosoftTrustedSigningClientTools/x64/Azure.CodeSigning.Dlib.dll" 2>/dev/null)"
-    if [[ -f "$winget_dlib" ]]; then
-      DLIB_PATH="$winget_dlib"
-    elif [[ -n "${AZURE_DLIB_PATH:-}" ]] && [[ -f "$(cygpath "${AZURE_DLIB_PATH}")" ]]; then
+    for arch_sub in arm64 x64; do
+      local winget_dlib
+      winget_dlib="$(cygpath "${LOCALAPPDATA:-}/Microsoft/MicrosoftTrustedSigningClientTools/${arch_sub}/Azure.CodeSigning.Dlib.dll" 2>/dev/null)"
+      if [[ -f "$winget_dlib" ]]; then
+        DLIB_PATH="$winget_dlib"
+        break
+      fi
+    done
+    if [[ -z "$DLIB_PATH" ]] && [[ -n "${AZURE_DLIB_PATH:-}" ]] && [[ -f "$(cygpath "${AZURE_DLIB_PATH}")" ]]; then
       DLIB_PATH="$(cygpath "${AZURE_DLIB_PATH}")"
     fi
     if [[ -z "$DLIB_PATH" ]]; then
@@ -226,13 +245,25 @@ step_build() {
   cd "$PROJECT_ROOT"
   case "$BUILD_TARGET" in
   nsis)
-    just build-electron-windows-nsis
+    if [[ "$ARCH" == "arm64" ]]; then
+      just build-electron-windows-nsis-arm64
+    else
+      just build-electron-windows-nsis
+    fi
     ;;
   msi)
-    just build-electron-windows-msi
+    if [[ "$ARCH" == "arm64" ]]; then
+      just build-electron-windows-msi-arm64
+    else
+      just build-electron-windows-msi
+    fi
     ;;
-  x64)
-    just build-electron-windows-x64
+  *)
+    if [[ "$ARCH" == "arm64" ]]; then
+      just build-electron-windows-arm64
+    else
+      just build-electron-windows-x64
+    fi
     ;;
   esac
 

@@ -4,7 +4,7 @@
 //! Generic event-stream metric processor.
 //!
 //! Implements the M0 FOUNDATION (processor) deliverable of
-//! `specs/Public/Session-Analytics.milestones.org`: a generic processor that
+//! `milestones/Session-Analytics.milestones.org`: a generic processor that
 //! derives counters/series from recorded [`ah_rest_api_contract::SessionEvent`]s.
 //! It is deliberately *not* a bespoke pipeline per metric — it is a registry of
 //! [`Derivation`]s, each of which inspects one event and emits store writes.

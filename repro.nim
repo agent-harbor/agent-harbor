@@ -1,7 +1,7 @@
 ## Agent Harbor project file — the Reprobuild dev environment.
 ##
 ## This file is the first landing of
-## ``specs/Public/Reprobuild-Dev-Environment.milestones.org`` M0. Its job is
+## ``milestones/Reprobuild-Dev-Environment.milestones.org`` M0. Its job is
 ## to replace two hand-maintained provisioning systems with one declaration:
 ##
 ##   * ``env.ps1`` + ``scripts/windows-devenv/toolchain-versions.env`` on
@@ -55,7 +55,7 @@
 ## once would make the provisioning change impossible to review. M0 provides
 ## the environment; the Justfile keeps driving the work inside it.
 
-import std/[os, strutils]
+import std/[os, osproc, strutils]
 import repro_project_dsl
 
 # Every package this recipe names in ``uses:`` is imported here, one module
@@ -98,9 +98,15 @@ import repro_dsl_stdlib/packages/mailpit
 import repro_dsl_stdlib/packages/ergo
 import repro_dsl_stdlib/packages/postgresql
 import repro_dsl_stdlib/packages/piper
+import repro_dsl_stdlib/packages/whisper_ggml_base
+import repro_dsl_stdlib/packages/piper_voice_lessac_medium
+import repro_dsl_stdlib/packages/piper_voice_lessac_medium_config
 import repro_dsl_stdlib/packages/taplo
 import repro_dsl_stdlib/packages/cargo_sort
 import repro_dsl_stdlib/packages/wix
+import repro_dsl_stdlib/packages/electron_builder_nsis
+import repro_dsl_stdlib/packages/electron_builder_nsis_resources
+import repro_dsl_stdlib/packages/electron_builder_win_code_sign
 import repro_dsl_stdlib/packages/tmux
 import repro_dsl_stdlib/packages/msys2_libevent
 import repro_dsl_stdlib/packages/msys2_ncurses
@@ -212,6 +218,22 @@ package agentHarbor:
     "windows-terminal"
     "piper"
 
+    ## The weights the Windows installer BUNDLES, so that building it
+    ## needs no network. `provision-voice-models-windows` used to download
+    ## these as a build step, which is a fetch that succeeds on any machine
+    ## with a network and therefore fails at PACKAGING time — not at
+    ## dependency-resolution time — on one without. Declared, they are
+    ## resolved before the build starts and substituted from the shared
+    ## cache on a second machine.
+    ##
+    ## The two Piper entries are one voice: an ONNX graph and the JSON
+    ## config describing its sample rate and phoneme inventory. The runtime
+    ## needs both, so both are declared; `piper` above is the engine that
+    ## reads them.
+    "whisper-ggml-base"
+    "piper-voice-lessac-medium"
+    "piper-voice-lessac-medium-config"
+
     ## The remaining two contributor-gate hooks. ``nixpkgs-fmt-rnix`` is
     ## deliberately NOT here: the retired env.ps1 cargo-installed it, but
     ## nothing in the
@@ -222,9 +244,23 @@ package agentHarbor:
     "taplo >=0.10"
     "cargo-sort >=2"
 
-    ## The WiX toolset electron-builder's MSI target expects, pinned to the
-    ## byte-identical artifact it would otherwise download at build time.
+    ## The four archives electron-builder's MSI and NSIS targets resolve
+    ## from their OWN cache rather than from PATH, pinned to the
+    ## byte-identical artifacts it would otherwise download at build time.
+    ##
+    ## Measured: with `ELECTRON_BUILDER_CACHE` empty, a Windows MSI build
+    ## downloads all four -- 9.8 MB -- and with it populated it downloads
+    ## nothing. `scripts/materialize-electron-builder-cache.sh` links the
+    ## realized prefixes into the layout it reads, and `devEnv:` below points
+    ## the variable at a directory under `.repro/`.
+    ##
+    ## `electron-builder-nsis` is NOT the `nsis` package: that one pins
+    ## upstream's 3.12 from SourceForge, while electron-builder wants its
+    ## own repackaged 3.0.4.1 with its plugin set.
     "wix"
+    "electron-builder-nsis"
+    "electron-builder-nsis-resources"
+    "electron-builder-win-code-sign"
 
     ## tmux, and the two MSYS2 runtime packages it links. Windows has no
     ## native tmux, so all three come from MSYS2 and all three have to be on
@@ -312,6 +348,33 @@ package agentHarbor:
     ## version-coupled to the Playwright package, and cheap to re-fetch.
     setEnv "PLAYWRIGHT_BROWSERS_PATH",
       projectRoot / ".repro" / "playwright-browsers"
+
+    ## ---------------------------------------------------------------
+    ## electron-builder's binary cache.
+    ## ---------------------------------------------------------------
+    ##
+    ## Unlike Playwright, this one IS worth provisioning: the four archives
+    ## are small, pinned by digest, and version-coupled to electron-builder
+    ## itself rather than to anything that moves. The reason it needs a
+    ## variable at all is that electron-builder does not look at PATH -- its
+    ## MSI and NSIS targets read `<cache>/<name>/<name>-<version>/` and
+    ## download when the directory is absent, so having `candle.exe` and
+    ## `makensis.exe` on PATH buys nothing.
+    ##
+    ## Pointed under `.repro/` rather than at the user-global default so a
+    ## `repro clean` takes it, and so the contents are the store's
+    ## realizations rather than whatever a previous ad-hoc build downloaded.
+    ##
+    ## Populated by a task rather than at activation, for the same reason
+    ## the Python and agent tool trees are: a dev env must not do work every
+    ## time a shell opens. The task is cheap and idempotent -- it links four
+    ## junctions and skips any that exist.
+    setEnv "ELECTRON_BUILDER_CACHE",
+      projectRoot / ".repro" / "electron-builder-cache"
+
+    task("setup-electron-builder-cache",
+      "bash scripts/materialize-electron-builder-cache.sh",
+      "Link the realized electron-builder archives into its cache layout")
 
     ## ---------------------------------------------------------------
     ## The locked Python tool environment.
@@ -515,6 +578,21 @@ package agentHarbor:
     ## the single place it belongs.
     setEnv "AH_DEV_MODE", "1"
 
+    ## Disable Claude Code's self-updater inside the dev environment. The
+    ## agents are provisioned at PINNED versions (their store realizations,
+    ## and `.repro/agent-tools` for the npm ones); an agent that reaches out
+    ## to upgrade itself out from under that pin defeats the reproducibility
+    ## the pin exists for — upgrades belong to a catalog/lockfile refresh, not
+    ## to the agent at run time. A store-realized `claude` prefix is read-only
+    ## so the binary cannot overwrite itself anyway, but this stops the
+    ## ATTEMPT (the network check and the writes into a user dir) rather than
+    ## letting it fail quietly. `scripts/probe_agent_credential_reload.py`
+    ## already sets this per-invocation; the dev env is where it belongs once.
+    ## (Codex, Goose, OpenCode and Copilot each disable via their own
+    ## mechanism or not at all; this variable is Claude Code's and is a no-op
+    ## for an agent that does not read it.)
+    setEnv "DISABLE_AUTOUPDATER", "1"
+
     ## ---------------------------------------------------------------
     ## The MSVC link half.
     ## ---------------------------------------------------------------
@@ -594,38 +672,126 @@ package agentHarbor:
         # discriminates it, so probing the documented locations answers the
         # same question without running anything.
         var vcRoot = ""
-        for programFiles in ["C:/Program Files", "C:/Program Files (x86)"]:
-          for edition in ["Enterprise", "Professional", "Community",
-                          "BuildTools", "Preview"]:
-            let candidate = programFiles / "Microsoft Visual Studio" /
-              "2022" / edition / "VC" / "Tools" / "MSVC" / vcToolsVersion
-            if dirExists(candidate / "bin" / ("Host" & TargetArch) /
-                TargetArch):
-              vcRoot = candidate
-              break
+        for programFiles in ["C:/Program Files", "C:/Program Files (x86)",
+                            "D:/Program Files", "D:/Program Files (x86)"]:
+          let vsBase = programFiles / "Microsoft Visual Studio"
+          if dirExists(vsBase):
+            for kindYear, yearPath in walkDir(vsBase):
+              if kindYear == pcDir:
+                for kindEdition, editionPath in walkDir(yearPath):
+                  if kindEdition == pcDir:
+                    let candidate = editionPath / "VC" / "Tools" / "MSVC" / vcToolsVersion
+                    if dirExists(candidate / "bin" / ("Host" & TargetArch) / TargetArch):
+                      vcRoot = candidate
+                      break
+                if vcRoot.len > 0:
+                  break
           if vcRoot.len > 0:
             break
 
-        let sdkRoot = "C:/Program Files (x86)" / "Windows Kits" / "10"
-        let sdkInclude = sdkRoot / "Include" / sdkVersion
-        let sdkLib = sdkRoot / "Lib" / sdkVersion
+        if vcRoot.len == 0:
+          # If the exact pinned version is not found (e.g. runner image has an
+          # updated patch version of MSVC Tools, or VS 2026 / other VS release),
+          # probe for the newest MSVC toolset installed under any Visual Studio.
+          var bestCandidate = ""
+          for programFiles in ["C:/Program Files", "C:/Program Files (x86)",
+                              "D:/Program Files", "D:/Program Files (x86)"]:
+            let vsBase = programFiles / "Microsoft Visual Studio"
+            if dirExists(vsBase):
+              for kindYear, yearPath in walkDir(vsBase):
+                if kindYear == pcDir:
+                  for kindEdition, editionPath in walkDir(yearPath):
+                    if kindEdition == pcDir:
+                      let msvcBase = editionPath / "VC" / "Tools" / "MSVC"
+                      if dirExists(msvcBase):
+                        for kindTool, toolsetPath in walkDir(msvcBase):
+                          if kindTool == pcDir and dirExists(toolsetPath / "bin" / ("Host" & TargetArch) / TargetArch):
+                            let candidateVer = splitPath(toolsetPath).tail
+                            if bestCandidate.len == 0 or cmp(candidateVer, splitPath(bestCandidate).tail) > 0:
+                              bestCandidate = toolsetPath
+          if bestCandidate.len > 0:
+            vcRoot = bestCandidate
+
+        if vcRoot.len == 0:
+          # As an ultimate fallback, query vswhere if present to find any non-standard install root.
+          for vswhereExe in [
+            "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe",
+            "C:/Program Files/Microsoft Visual Studio/Installer/vswhere.exe",
+            "D:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe",
+            "D:/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"
+          ]:
+            if fileExists(vswhereExe):
+              try:
+                let (output, exitCode) = execCmdEx(quoteShell(vswhereExe) &
+                  " -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath")
+                if exitCode == 0 and output.strip.len > 0:
+                  let vsInstall = output.strip
+                  let msvcBase = vsInstall / "VC" / "Tools" / "MSVC"
+                  if dirExists(msvcBase):
+                    var bestCandidate = ""
+                    for kindTool, toolsetPath in walkDir(msvcBase):
+                      if kindTool == pcDir and dirExists(toolsetPath / "bin" / ("Host" & TargetArch) / TargetArch):
+                        let candidateVer = splitPath(toolsetPath).tail
+                        if bestCandidate.len == 0 or cmp(candidateVer, splitPath(bestCandidate).tail) > 0:
+                          bestCandidate = toolsetPath
+                    if bestCandidate.len > 0:
+                      vcRoot = bestCandidate
+                      break
+              except CatchableError:
+                discard
+
+        var sdkRoot = "C:/Program Files (x86)" / "Windows Kits" / "10"
+        if not dirExists(sdkRoot):
+          for pf in ["C:/Program Files (x86)", "C:/Program Files", "D:/Program Files (x86)", "D:/Program Files"]:
+            for kitVer in ["10", "11"]:
+              if dirExists(pf / "Windows Kits" / kitVer):
+                sdkRoot = pf / "Windows Kits" / kitVer
+                break
+            if dirExists(sdkRoot):
+              break
+
+        var sdkInclude = sdkRoot / "Include" / sdkVersion
+        var sdkLib = sdkRoot / "Lib" / sdkVersion
+
+        if not dirExists(sdkInclude) or not dirExists(sdkLib):
+          # If the exact pinned SDK version is not installed, probe for the
+          # highest installed Windows 10/11 SDK version.
+          let includeBase = sdkRoot / "Include"
+          if dirExists(includeBase):
+            var bestVer = ""
+            for kind, path in walkDir(includeBase):
+              let ver = splitPath(path).tail
+              if kind == pcDir and dirExists(sdkRoot / "Lib" / ver / "ucrt" / TargetArch):
+                if bestVer.len == 0 or cmp(ver, bestVer) > 0:
+                  bestVer = ver
+            if bestVer.len > 0:
+              sdkInclude = sdkRoot / "Include" / bestVer
+              sdkLib = sdkRoot / "Lib" / bestVer
 
         if vcRoot.len == 0:
           diagnostic(
-            "no Visual Studio 2022 installation carries MSVC tools " &
-            vcToolsVersion & ", so `cargo build` will fail at the link " &
+            "no Visual Studio installation carries MSVC tools (looked for " &
+            vcToolsVersion & " or any valid MSVC toolset), so `cargo build` will fail at the link " &
             "step. Install the \"Desktop development with C++\" workload " &
-            "(or the standalone Build Tools) with that toolset version. " &
+            "(or the standalone Build Tools). " &
             "This is the one component the dev env locates instead of " &
             "fetching: Microsoft does not permit redistributing it.",
             dedsWarning)
         elif not dirExists(sdkInclude) or not dirExists(sdkLib):
           diagnostic(
-            "Windows SDK " & sdkVersion & " is not installed under " &
+            "Windows SDK (looked for " & sdkVersion & " or any valid SDK) is not installed under " &
             sdkRoot & ", so `cargo build` will fail at the link step even " &
-            "though MSVC " & vcToolsVersion & " was found. Add the SDK " &
+            "though MSVC was found. Add the SDK " &
             "component to the Visual Studio installation.", dedsWarning)
         else:
+          if splitPath(vcRoot).tail != vcToolsVersion:
+            diagnostic(
+              "exact MSVC tools version " & vcToolsVersion & " not found; using installed toolset " &
+              splitPath(vcRoot).tail, dedsInfo)
+          if splitPath(sdkInclude).tail != sdkVersion:
+            diagnostic(
+              "exact Windows SDK version " & sdkVersion & " not found; using installed SDK " &
+              splitPath(sdkInclude).tail, dedsInfo)
           # PATH: the host/target toolset bin dir carries cl.exe, link.exe
           # and the toolset DLLs they load. Prepended, so it wins over the
           # msys `link` described above.

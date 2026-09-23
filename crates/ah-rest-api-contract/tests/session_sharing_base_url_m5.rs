@@ -9,9 +9,9 @@
 //! link that resolves to `localhost`.
 //!
 //! References:
-//! - specs/Public/Session-Sharing.md §"Custom Domains and Permalink Base URL"
-//! - specs/Public/Session-Sharing.md §"Permalink and Token Model"
-//! - specs/Public/Session-Sharing.milestones.org M5
+//! - specs/Session-Sharing.md §"Custom Domains and Permalink Base URL"
+//! - specs/Session-Sharing.md §"Permalink and Token Model"
+//! - milestones/Session-Sharing.milestones.org M5
 //!
 //! @tag session-sharing base-url
 

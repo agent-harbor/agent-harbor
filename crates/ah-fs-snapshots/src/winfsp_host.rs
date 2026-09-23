@@ -145,7 +145,7 @@ impl WinFspHost {
     /// `FsConfig::for_workspace`-derived defaults (HostFs backstore at
     /// `agentharborfs_core::config::default_backstore_root(<ws>)` — a per-user
     /// directory OUTSIDE the workspace — overlay enabled,
-    /// materialization=Lazy; see `specs/Public/Configuration.md`
+    /// materialization=Lazy; see `specs/Configuration.md`
     /// § "[agentharborfs]") line up with the AH-side workspace.  When
     /// workspace detection fails (no VCS in scope), the host falls back
     /// to its own CWD-based detection.
@@ -181,7 +181,7 @@ impl WinFspHost {
     /// stripped by `resolve_winfsp_path` down to `/koch.nim`, so the lower
     /// root MUST equal the workspace itself for read-through to land on the
     /// real file.  See
-    /// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+    /// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
     /// § "Drive-Shaped Branch Layout".
     pub fn start_at_default_for_workspace(workspace_root: &Path) -> Result<Self> {
         Self::start_at_default_with_workspace(Some(workspace_root))
@@ -539,7 +539,7 @@ pub(crate) fn probe_control_file(control_path: &Path) -> Result<bool> {
 /// in-branch read misses.  Honoring the explicit `repo` keeps the lower
 /// root equal to the workspace, which is what the branch's stripped
 /// `workspace_prefix` requires for read-through.  See
-/// `specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
+/// `specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`.
 fn resolve_host_workspace_root(workspace_override: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     match workspace_override {
         Some(ws) => Some(ws.to_path_buf()),

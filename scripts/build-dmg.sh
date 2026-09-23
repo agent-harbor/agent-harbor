@@ -34,7 +34,7 @@
 #   - Code signing identity (optional, for signing the DMG itself)
 #
 # See also:
-#   - specs/Public/Packaging.status.org (M7: macOS DMG Assembly)
+#   - specs/Packaging.status.org (M7: macOS DMG Assembly)
 #   - docs/macOS-Build-Pipeline.md
 # =============================================================================
 

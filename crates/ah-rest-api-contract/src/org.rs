@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The **request-category vocabulary** shared between org policy and the
-//! consent machinery ([`specs/Public/Organizational-Context.md`] §"Request
+//! consent machinery ([`specs/Organizational-Context.md`] §"Request
 //! categories").
 //!
 //! Categories are the single vocabulary that the org-context resolver

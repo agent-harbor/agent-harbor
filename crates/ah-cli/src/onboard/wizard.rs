@@ -13,14 +13,65 @@
 use super::config_writer::OnboardSelections;
 use super::detection::{
     BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
-    detect_browser_profiles, migrate_browser_cookies,
+    migrate_browser_cookies,
 };
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::login::device_flow as ah_cli_device_flow;
+use ah_core::onboard::connection::PlatformConnectionStatus;
+use ah_core::resident::{ModeStatus, ModeUnavailable, ResidentMode, ResidentModes};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::io;
 use tracing::{debug, info};
+
+/// Everything a wizard run needs, resolved before it takes over the terminal.
+///
+/// Grouped rather than passed as eight positional arguments: the detection
+/// results and the two fleet answers all have to be gathered up front anyway
+/// (the probes touch the filesystem and may talk to a daemon), and a call site
+/// with eight positions is one where two `Vec`s of the same shape can be
+/// swapped without the compiler noticing.
+pub struct WizardInputs {
+    pub multiplexers: Vec<DetectedMultiplexer>,
+    pub agents: Vec<DetectedAgent>,
+    pub browser_profiles: Vec<DetectedBrowserProfile>,
+    /// Whether this machine is signed in, and to what.
+    pub connection: PlatformConnectionStatus,
+    /// The resident modes and their availability.
+    pub modes: ResidentModes,
+    /// Where the session the connect step writes lives.
+    pub credentials_dir: PathBuf,
+    /// Whether a previous run already asked about signing in and was skipped.
+    ///
+    /// User-Onboarding.md §Step 4: the wizard records the skip so it does not
+    /// nag on the next run, and the option stays reachable via `ah login`.
+    /// Asking again IS the nag.
+    pub sign_in_previously_skipped: bool,
+}
+
+/// What a completed wizard run decided.
+///
+/// The mode answers are `None` when the step did not run — "not asked" and
+/// "asked and declined" must stay distinguishable, because only the second is a
+/// decision to act on. Applying `Some(false)` turns a mode off; applying a
+/// `None` would switch off something the user was never shown.
+#[derive(Debug, Clone)]
+pub struct WizardOutcome {
+    pub selections: OnboardSelections,
+    /// The user's answer for each of [`ONBOARDING_MODES`], in that order.
+    pub mode_answers: [Option<bool>; 2],
+    /// Whether the user skipped signing in during this run.
+    pub sign_in_skipped: bool,
+    /// The server the user signed in to during this run, if they did.
+    ///
+    /// `None` when they were already signed in or chose to skip — in both
+    /// cases this run has no new server to record.
+    pub signed_in_to: Option<String>,
+}
 
 // ---------------------------------------------------------------------------
 // Wizard state
@@ -35,8 +86,81 @@ enum WizardPhase {
     Agents,
     /// Step 3: Migrate browser credentials (optional).
     BrowserMigration,
+    /// Connect this computer to Agent Harbor (Fleet-Connect M5).
+    ///
+    /// Skipped when a platform session already exists: there is nothing to ask
+    /// someone who is already signed in.
+    Connect,
+    /// How Agent Harbor should run on this computer (Fleet-Connect M5).
+    ///
+    /// Skipped only when BOTH of its checkboxes would be unavailable; one
+    /// unavailable mode still renders, disabled, with the reason.
+    RunModes,
     /// All steps complete — show success message.
     Complete,
+}
+
+/// The steps this run will actually show, in order.
+///
+/// Computed once, up front, from what detection found. Before this existed the
+/// step count was a hardcoded `2` or `3` and each transition re-derived its own
+/// skip condition, so adding a conditional step meant editing every hop and the
+/// title arm. The plan is the single list both the numbering and the
+/// forward/back transitions read, which is what makes "Step 3/4" mean the same
+/// thing as the step that actually comes next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StepPlan {
+    steps: Vec<WizardPhase>,
+}
+
+impl StepPlan {
+    /// Decide which steps run.
+    ///
+    /// `Complete` is not a step: it is what follows the last one, and counting
+    /// it would make every wizard claim one more step than it asks about.
+    fn compute(
+        has_browser_profiles: bool,
+        connection: &PlatformConnectionStatus,
+        modes: &ResidentModes,
+        sign_in_previously_skipped: bool,
+    ) -> Self {
+        let mut steps = vec![WizardPhase::Multiplexer, WizardPhase::Agents];
+        if has_browser_profiles {
+            steps.push(WizardPhase::BrowserMigration);
+        }
+        // Asked once. A machine still signed out because the user said no is
+        // not a machine that needs asking again.
+        if !connection.signed_in && !sign_in_previously_skipped {
+            steps.push(WizardPhase::Connect);
+        }
+        if modes.onboarding_step_has_a_question() {
+            steps.push(WizardPhase::RunModes);
+        }
+        Self { steps }
+    }
+
+    fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// The 1-based number shown to the user, or `None` for `Complete`.
+    fn number_of(&self, phase: WizardPhase) -> Option<usize> {
+        self.steps.iter().position(|p| *p == phase).map(|index| index + 1)
+    }
+
+    /// The step after `phase`, or `Complete` when it was the last one.
+    fn next_after(&self, phase: WizardPhase) -> WizardPhase {
+        match self.steps.iter().position(|p| *p == phase) {
+            Some(index) => self.steps.get(index + 1).copied().unwrap_or(WizardPhase::Complete),
+            None => WizardPhase::Complete,
+        }
+    }
+
+    /// The step before `phase`, or `None` when it was the first.
+    fn before(&self, phase: WizardPhase) -> Option<WizardPhase> {
+        let index = self.steps.iter().position(|p| *p == phase)?;
+        index.checked_sub(1).and_then(|prev| self.steps.get(prev).copied())
+    }
 }
 
 /// Top-level wizard state holding detection results and user selections.
@@ -59,6 +183,25 @@ pub struct WizardState {
     browser_selected: Vec<bool>,
     migration_results: Vec<BrowserMigrationResult>,
 
+    // Fleet-Connect M5: the two remaining questions.
+    plan: StepPlan,
+    /// Which of [`CONNECT_CHOICES`] the cursor is on.
+    connect_cursor: usize,
+    /// Progress of an in-flight sign-in, shared with the task running it.
+    connect: Arc<Mutex<ConnectProgress>>,
+    /// `Some` while the user is typing a different server address.
+    server_input: Option<String>,
+    /// Set when the user chose to skip signing in, so a re-run does not nag.
+    sign_in_skipped: bool,
+    /// Where the session this step writes lives.
+    credentials_dir: PathBuf,
+    connection: PlatformConnectionStatus,
+    modes: ResidentModes,
+    /// Which run-modes checkbox the cursor is on.
+    modes_cursor: usize,
+    /// The user's answer to each checkbox, defaulted on per the spec.
+    modes_checked: [bool; 2],
+
     // Error message to show (e.g. "select at least one agent").
     error_message: Option<String>,
 
@@ -67,17 +210,36 @@ pub struct WizardState {
 }
 
 impl WizardState {
+    /// Move to the next step the plan says runs, or to `Complete`.
+    ///
+    /// Callers no longer decide what comes next: before this, each step
+    /// re-derived its own successor and its own skip condition, which is how
+    /// the browser step's "is it empty" test came to be written twice.
+    fn advance(&mut self) {
+        self.phase = self.plan.next_after(self.phase);
+    }
+
+    /// Move to the previous step, staying put on the first one.
+    fn go_back(&mut self) {
+        if let Some(previous) = self.plan.before(self.phase) {
+            self.phase = previous;
+        }
+    }
+
     /// Create a new wizard state from detection results and optional defaults.
     ///
     /// `default_mux` and `default_agents` come from a previous `ah onboard` run
     /// and are used to pre-select values when re-running.
-    pub fn new(
-        multiplexers: Vec<DetectedMultiplexer>,
-        agents: Vec<DetectedAgent>,
-        browser_profiles: Vec<DetectedBrowserProfile>,
-        default_mux: Option<&str>,
-        default_agents: &[String],
-    ) -> Self {
+    pub fn new(inputs: WizardInputs, default_mux: Option<&str>, default_agents: &[String]) -> Self {
+        let WizardInputs {
+            multiplexers,
+            agents,
+            browser_profiles,
+            connection,
+            modes,
+            credentials_dir,
+            sign_in_previously_skipped,
+        } = inputs;
         // Pre-select the default multiplexer if it exists and is available.
         let mux_selected =
             default_mux.and_then(|dm| multiplexers.iter().position(|m| m.id == dm && m.available));
@@ -94,8 +256,36 @@ impl WizardState {
 
         let browser_selected = vec![false; browser_profiles.len()];
 
+        let plan = StepPlan::compute(
+            !browser_profiles.is_empty(),
+            &connection,
+            &modes,
+            sign_in_previously_skipped,
+        );
+
+        // Both checkboxes are on by default (User-Onboarding.md): the
+        // recommended answer is preselected, and an unavailable mode is never
+        // preselected because it cannot be acted on.
+        let modes_checked = [
+            modes.autostart.available() && ResidentMode::Autostart.default_enabled(),
+            modes.accept_remote_tasks.available()
+                && ResidentMode::AcceptRemoteTasks.default_enabled(),
+        ];
+        // Start on a checkbox the user can actually toggle.
+        let modes_cursor = usize::from(!modes.autostart.available());
+
         Self {
             phase: WizardPhase::Multiplexer,
+            plan,
+            connect_cursor: 0,
+            connect: Arc::new(Mutex::new(ConnectProgress::Idle)),
+            server_input: None,
+            sign_in_skipped: false,
+            credentials_dir,
+            connection,
+            modes,
+            modes_cursor,
+            modes_checked,
             multiplexers,
             mux_cursor,
             mux_selected,
@@ -132,21 +322,13 @@ fn is_agent_selectable(agent: &DetectedAgent) -> bool {
 /// Returns `Ok(None)` if the user cancelled the wizard. Returns `Err` on
 /// terminal I/O failures.
 pub fn run_wizard(
-    multiplexers: Vec<DetectedMultiplexer>,
-    agents: Vec<DetectedAgent>,
+    inputs: WizardInputs,
     default_mux: Option<&str>,
     default_agents: &[String],
-) -> io::Result<Option<OnboardSelections>> {
+) -> io::Result<Option<WizardOutcome>> {
     info!("Starting onboarding wizard");
 
-    let browser_profiles = detect_browser_profiles();
-    let mut state = WizardState::new(
-        multiplexers,
-        agents,
-        browser_profiles,
-        default_mux,
-        default_agents,
-    );
+    let mut state = WizardState::new(inputs, default_mux, default_agents);
 
     // Enter raw mode and set up the terminal.
     enable_raw_mode()?;
@@ -178,9 +360,22 @@ pub fn run_wizard(
 fn run_event_loop(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
     state: &mut WizardState,
-) -> io::Result<Option<OnboardSelections>> {
+) -> io::Result<Option<WizardOutcome>> {
+    // Repaint only when something changed.
+    //
+    // The loop polls so a sign-in in flight can notice the server's answer,
+    // and an unconditional draw on every poll would repaint eight times a
+    // second forever. That burns CPU for nothing, and it makes the pty output
+    // never go idle, which hangs any test tooling that drains to idle — the
+    // e2e runs for this wizard deadlocked on exactly that.
+    let mut needs_redraw = true;
+    let mut last_progress = state.connect.lock().expect("connect progress").clone();
+
     loop {
-        terminal.draw(|frame| render(frame, state))?;
+        if needs_redraw {
+            terminal.draw(|frame| render(frame, state))?;
+            needs_redraw = false;
+        }
 
         if state.cancelled {
             return Ok(None);
@@ -198,16 +393,67 @@ fn run_event_loop(
                     .filter(|(i, _)| state.agent_selected[*i])
                     .map(|(_, a)| a.id.clone())
                     .collect();
-                return Ok(Some(OnboardSelections {
-                    multiplexer: mux_id,
-                    agents: agent_ids,
+                // A step that never ran contributes no answer; see
+                // [`WizardOutcome::mode_answers`].
+                //
+                // A checkbox the user could not act on contributes no answer
+                // either. It rendered disabled precisely because the machine
+                // cannot honour it, so reporting `Some(false)` for it would
+                // send onboarding off to switch OFF a mode that was never
+                // available — work that cannot succeed and that the user never
+                // asked for.
+                let asked = state.plan.number_of(WizardPhase::RunModes).is_some();
+                let answer = |index: usize, mode: ResidentMode| {
+                    (asked && state.modes.get(mode).available())
+                        .then_some(state.modes_checked[index])
+                };
+                let mode_answers = [
+                    answer(0, ResidentMode::Autostart),
+                    answer(1, ResidentMode::AcceptRemoteTasks),
+                ];
+                // Only a sign-in that happened during THIS run names a server
+                // to record; a skip and an already-signed-in machine both name
+                // nothing.
+                let signed_in_to = (state.connection.signed_in
+                    && !state.sign_in_skipped
+                    && state.plan.number_of(WizardPhase::Connect).is_some())
+                .then(|| state.connection.server.clone());
+
+                return Ok(Some(WizardOutcome {
+                    selections: OnboardSelections {
+                        multiplexer: mux_id,
+                        agents: agent_ids,
+                    },
+                    mode_answers,
+                    sign_in_skipped: state.sign_in_skipped,
+                    signed_in_to,
                 }));
             }
             continue;
         }
 
-        if let Event::Key(key) = event::read()? {
-            handle_key(state, key);
+        // Poll rather than block: a sign-in in flight has to keep its code on
+        // screen and notice when the server answers. A blocking read would
+        // freeze the last frame until the user pressed something.
+        if event::poll(std::time::Duration::from_millis(120))? {
+            if let Event::Key(key) = event::read()? {
+                handle_key(state, key);
+                needs_redraw = true;
+            }
+        }
+        if state.phase == WizardPhase::Connect {
+            // A grant that moved on — a code to show, an approval, a failure —
+            // is the other thing worth a repaint.
+            let progress = state.connect.lock().expect("connect progress").clone();
+            if progress != last_progress {
+                last_progress = progress;
+                needs_redraw = true;
+            }
+            let before = state.phase;
+            settle_connect(state);
+            if state.phase != before {
+                needs_redraw = true;
+            }
         }
     }
 }
@@ -230,6 +476,8 @@ fn handle_key(state: &mut WizardState, key: KeyEvent) {
         WizardPhase::Multiplexer => handle_mux_key(state, key),
         WizardPhase::Agents => handle_agent_key(state, key),
         WizardPhase::BrowserMigration => handle_browser_key(state, key),
+        WizardPhase::Connect => handle_connect_key(state, key),
+        WizardPhase::RunModes => handle_run_modes_key(state, key),
         WizardPhase::Complete => {} // handled in event loop
     }
 }
@@ -270,8 +518,7 @@ fn handle_mux_key(state: &mut WizardState, key: KeyEvent) {
                     selected = %state.multiplexers[state.mux_cursor].id,
                     "Multiplexer selected"
                 );
-                // Advance to agent step.
-                state.phase = WizardPhase::Agents;
+                state.advance();
             }
         }
         _ => {}
@@ -327,17 +574,11 @@ fn handle_agent_key(state: &mut WizardState, key: KeyEvent) {
                     Some("Please select at least one agent (use Space to toggle)".to_string());
             } else {
                 debug!(count = selected_count, "Agents confirmed");
-                // Advance to browser migration if profiles found, else complete
-                if state.browser_profiles.is_empty() {
-                    state.phase = WizardPhase::Complete;
-                } else {
-                    state.phase = WizardPhase::BrowserMigration;
-                }
+                state.advance();
             }
         }
         KeyCode::Backspace => {
-            // Allow going back to multiplexer step.
-            state.phase = WizardPhase::Multiplexer;
+            state.go_back();
         }
         _ => {}
     }
@@ -406,10 +647,10 @@ fn handle_browser_key(state: &mut WizardState, key: KeyEvent) {
                     }
                 }
             }
-            state.phase = WizardPhase::Complete;
+            state.advance();
         }
         KeyCode::Backspace => {
-            state.phase = WizardPhase::Agents;
+            state.go_back();
         }
         _ => {}
     }
@@ -418,6 +659,28 @@ fn handle_browser_key(state: &mut WizardState, key: KeyEvent) {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
+
+/// The modal's title: this step's own number out of the steps that will run.
+///
+/// Both halves come from [`StepPlan`], so a skipped step cannot leave a gap in
+/// the numbering or inflate the total.
+fn step_title(state: &WizardState) -> String {
+    let total = state.plan.len();
+    let label = |phase: WizardPhase, kind: &str| match state.plan.number_of(phase) {
+        Some(number) => format!(" Onboarding — Step {number}/{total} ({kind}) "),
+        // A phase absent from the plan is never rendered. If one ever is, say
+        // so plainly rather than inventing a number for it.
+        None => " Onboarding ".to_string(),
+    };
+    match state.phase {
+        WizardPhase::Multiplexer => label(WizardPhase::Multiplexer, "required"),
+        WizardPhase::Agents => label(WizardPhase::Agents, "required"),
+        WizardPhase::BrowserMigration => label(WizardPhase::BrowserMigration, "optional"),
+        WizardPhase::Connect => label(WizardPhase::Connect, "optional"),
+        WizardPhase::RunModes => label(WizardPhase::RunModes, "optional"),
+        WizardPhase::Complete => " Onboarding — Complete ".to_string(),
+    }
+}
 
 /// Root render function that draws the outer modal border and delegates to
 /// the current phase renderer.
@@ -431,19 +694,7 @@ fn render(frame: &mut Frame<'_>, state: &WizardState) {
     frame.render_widget(Clear, modal_area);
 
     // Outer block with rounded corners (charm-style).
-    let total_steps = if state.browser_profiles.is_empty() {
-        2
-    } else {
-        3
-    };
-    let title = match state.phase {
-        WizardPhase::Multiplexer => format!(" Onboarding — Step 1/{total_steps} (required) "),
-        WizardPhase::Agents => format!(" Onboarding — Step 2/{total_steps} (required) "),
-        WizardPhase::BrowserMigration => {
-            format!(" Onboarding — Step 3/{total_steps} (optional) ")
-        }
-        WizardPhase::Complete => " Onboarding — Complete ".to_string(),
-    };
+    let title = step_title(state);
     let outer_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -471,6 +722,8 @@ fn render(frame: &mut Frame<'_>, state: &WizardState) {
         WizardPhase::Multiplexer => render_mux_step(frame, chunks[1], state),
         WizardPhase::Agents => render_agent_step(frame, chunks[1], state),
         WizardPhase::BrowserMigration => render_browser_step(frame, chunks[1], state),
+        WizardPhase::Connect => render_connect_step(frame, chunks[1], state),
+        WizardPhase::RunModes => render_run_modes_step(frame, chunks[1], state),
         WizardPhase::Complete => render_complete(frame, chunks[1], state),
     }
 }
@@ -782,6 +1035,483 @@ fn render_agent_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
     frame.render_widget(Paragraph::new(help), chunks[4]);
 }
 
+// ---- Step: connect this computer to Agent Harbor ---------------------------
+//
+// Fleet-Connect M5. Sign in, use a different server, or skip — and skipping is
+// a first-class answer that leaves a fully working local install.
+
+/// How far an in-flight sign-in has got.
+///
+/// Shared with the task driving the flow, because the device grant has to
+/// display a code and then wait: the wizard owns the screen, so the flow
+/// reports progress here instead of printing over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectProgress {
+    /// Nothing started yet.
+    Idle,
+    /// The grant has been requested but the server has not answered.
+    Starting,
+    /// The human has to visit a URL and type a code.
+    AwaitingApproval {
+        verification_uri: String,
+        /// The pre-filled link, when the server offered one.
+        verification_uri_complete: Option<String>,
+        user_code: String,
+    },
+    /// Signed in; `account` is whatever the token could be read for.
+    Succeeded { account: Option<String> },
+    /// The flow failed. Not fatal: the step can be retried or skipped.
+    Failed(String),
+}
+
+/// The choices on the connect step, in the order they are shown.
+const CONNECT_CHOICES: [&str; 3] = ["Sign in", "Use a different server", "Skip for now"];
+
+/// Reports the device-grant prompt into the wizard's shared progress.
+struct WizardReporter {
+    progress: Arc<Mutex<ConnectProgress>>,
+}
+
+impl ah_cli_device_flow::DeviceFlowReporter for WizardReporter {
+    fn prompt(&self, resp: &ah_cli_device_flow::DeviceCodeResponse) {
+        if let Ok(mut progress) = self.progress.lock() {
+            *progress = ConnectProgress::AwaitingApproval {
+                verification_uri: resp.verification_uri.clone(),
+                verification_uri_complete: resp.verification_uri_complete.clone(),
+                user_code: resp.user_code.clone(),
+            };
+        }
+    }
+}
+
+/// Start a sign-in against `server` on the runtime, reporting into `progress`.
+///
+/// Spawned rather than awaited because the wizard's loop is synchronous: it
+/// keeps drawing (and keeps the code on screen) while the grant is pending.
+fn spawn_sign_in(progress: Arc<Mutex<ConnectProgress>>, server: String, credentials_dir: PathBuf) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if let Ok(mut slot) = progress.lock() {
+            *slot = ConnectProgress::Failed("no async runtime available".to_owned());
+        }
+        return;
+    };
+
+    if let Ok(mut slot) = progress.lock() {
+        *slot = ConnectProgress::Starting;
+    }
+
+    let shared = Arc::clone(&progress);
+    handle.spawn(async move {
+        let reporter = WizardReporter {
+            progress: Arc::clone(&shared),
+        };
+        let device_name = ah_device_id::resolve_device_name(None);
+        // The browser flow is not offered from inside the wizard: it owns the
+        // terminal, and a PKCE redirect would land behind the alternate screen
+        // with nothing telling the user where it went. The device grant shows
+        // the user exactly what to do, on screen, which is what this step needs.
+        let outcome =
+            crate::login::sign_in(&server, device_name, &credentials_dir, false, &reporter).await;
+        if let Ok(mut slot) = shared.lock() {
+            *slot = match outcome {
+                Ok(_) => {
+                    let account = crate::login::session::SessionStore::load(
+                        &crate::login::session::SessionStore::path_in(&credentials_dir),
+                    )
+                    .ok()
+                    .and_then(|store| store.get(&server).map(|e| e.access_token.clone()))
+                    .as_deref()
+                    .and_then(crate::onboard::backend::account_from_access_token);
+                    ConnectProgress::Succeeded { account }
+                }
+                Err(error) => ConnectProgress::Failed(format!("{error:#}")),
+            };
+        }
+    });
+}
+
+/// Handle keys on the connect step.
+fn handle_connect_key(state: &mut WizardState, key: KeyEvent) {
+    state.error_message = None;
+
+    // Editing a server address swallows the keys it needs, including Esc,
+    // which cancels the edit rather than the whole wizard.
+    if let Some(buffer) = state.server_input.as_mut() {
+        match key.code {
+            KeyCode::Char(c) => buffer.push(c),
+            KeyCode::Backspace => {
+                buffer.pop();
+            }
+            KeyCode::Enter => {
+                let server = buffer.trim().to_owned();
+                if server.is_empty() {
+                    state.error_message = Some("Enter a server address, or press Esc".to_owned());
+                    return;
+                }
+                state.server_input = None;
+                state.connection.server = server.clone();
+                spawn_sign_in(
+                    Arc::clone(&state.connect),
+                    server,
+                    state.credentials_dir.clone(),
+                );
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // A sign-in in flight owns the step until it resolves; the only way out is
+    // the global cancel, which the dispatcher handles before this runs.
+    let in_flight = matches!(
+        &*state.connect.lock().expect("connect progress"),
+        ConnectProgress::Starting | ConnectProgress::AwaitingApproval { .. }
+    );
+    if in_flight {
+        return;
+    }
+
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            state.connect_cursor = if state.connect_cursor == 0 {
+                CONNECT_CHOICES.len() - 1
+            } else {
+                state.connect_cursor - 1
+            };
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            state.connect_cursor = (state.connect_cursor + 1) % CONNECT_CHOICES.len();
+        }
+        KeyCode::Enter => match state.connect_cursor {
+            0 => spawn_sign_in(
+                Arc::clone(&state.connect),
+                state.connection.server.clone(),
+                state.credentials_dir.clone(),
+            ),
+            1 => state.server_input = Some(state.connection.server.clone()),
+            _ => {
+                // Skipping is recorded, not penalized: a re-run should not nag,
+                // and every local feature keeps working.
+                state.sign_in_skipped = true;
+                state.advance();
+            }
+        },
+        KeyCode::Backspace => state.go_back(),
+        _ => {}
+    }
+}
+
+/// Fold a finished sign-in into the wizard's own state.
+///
+/// Called from the event loop rather than the spawned task so that all state
+/// mutation stays on one thread; the task only ever writes its progress.
+fn settle_connect(state: &mut WizardState) {
+    let finished = {
+        let progress = state.connect.lock().expect("connect progress");
+        match &*progress {
+            ConnectProgress::Succeeded { account } => Some(account.clone()),
+            _ => None,
+        }
+    };
+    if let Some(account) = finished {
+        state.connection.signed_in = true;
+        state.connection.account = account;
+
+        // The modes were probed before the wizard started, when this machine
+        // was signed out — so remote-tasks came back `not-signed-in`. The user
+        // has just fixed that, in this very run, and a step that still told
+        // them to "sign in to enable" would be asking for something they had
+        // already done. `NotSignedIn` is the one reason a sign-in can clear,
+        // so it is the only one cleared here.
+        if state.modes.accept_remote_tasks.unavailable_reason == Some(ModeUnavailable::NotSignedIn)
+        {
+            let enabled = ResidentMode::AcceptRemoteTasks.default_enabled();
+            state.modes.accept_remote_tasks = ModeStatus::enabled(false);
+            state.modes_checked[1] = enabled;
+        }
+
+        state.advance();
+    }
+}
+
+/// Render the connect step.
+fn render_connect_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Connect this computer to Agent Harbor",
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    if let Some(buffer) = &state.server_input {
+        lines.push(Line::from(Span::styled(
+            "Server address:",
+            Style::default().fg(Color::White),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("  {buffer}_"),
+            Style::default().fg(Color::Cyan),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Enter to sign in there   Esc to go back",
+            Style::default().fg(Color::DarkGray),
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+
+    let progress = state.connect.lock().expect("connect progress").clone();
+    match progress {
+        ConnectProgress::AwaitingApproval {
+            verification_uri,
+            verification_uri_complete,
+            user_code,
+        } => {
+            lines.push(Line::from(Span::styled(
+                "Open this address on any device:",
+                Style::default().fg(Color::White),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  {verification_uri}"),
+                Style::default().fg(Color::Cyan),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "and enter this code:",
+                Style::default().fg(Color::White),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  {user_code}"),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            if let Some(complete) = verification_uri_complete {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("  (or open the pre-filled link: {complete})"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Waiting for approval...",
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        ConnectProgress::Starting => {
+            lines.push(Line::from(Span::styled(
+                "Contacting the server...",
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        other => {
+            if let ConnectProgress::Failed(error) = &other {
+                lines.push(Line::from(Span::styled(
+                    format!("Sign-in did not complete: {error}"),
+                    Style::default().fg(Color::Red),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "You can try again, or skip — skipping costs you nothing local.",
+                    Style::default().fg(Color::Gray),
+                )));
+                lines.push(Line::from(""));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("Server: {}", state.connection.server),
+                    Style::default().fg(Color::Gray),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "Signing in lets you reach this machine from anywhere.                      Skipping keeps everything local and working.",
+                    Style::default().fg(Color::Gray),
+                )));
+                lines.push(Line::from(""));
+            }
+
+            for (index, choice) in CONNECT_CHOICES.iter().enumerate() {
+                let selected = index == state.connect_cursor;
+                let style = if selected {
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{} {choice}", if selected { ">" } else { " " }),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "↑/↓ move   Enter choose   Backspace back",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+// ---- Step: how Agent Harbor should run on this computer --------------------
+//
+// Fleet-Connect M5. Two checkboxes on one screen, both checked by default. An
+// unavailable mode renders DISABLED with its reason rather than being hidden:
+// a control that vanishes teaches the user nothing, while a greyed one with
+// "Sign in to enable" tells them exactly what would make it work.
+
+/// The two modes onboarding asks about, in the order they are shown.
+const ONBOARDING_MODES: [ResidentMode; 2] =
+    [ResidentMode::Autostart, ResidentMode::AcceptRemoteTasks];
+
+/// The checkbox label for each mode — the user's words, not the mechanism's.
+///
+/// User-Onboarding.md makes this normative for the second one: the user is the
+/// actor, the owner-only scope is named in the same breath, and the mechanism
+/// (enrollment, QUIC, executors) is never surfaced.
+fn mode_label(mode: ResidentMode) -> &'static str {
+    match mode {
+        ResidentMode::Autostart => "Start Agent Harbor automatically when this computer starts",
+        ResidentMode::AcceptRemoteTasks => "Let me start tasks on this computer from anywhere",
+        ResidentMode::QuickLaunchShortcuts => "Quick-launch shortcuts",
+        ResidentMode::AlwaysOnVoice => "Always-on voice",
+    }
+}
+
+/// The sentence under each checkbox.
+fn mode_help(mode: ResidentMode) -> &'static str {
+    match mode {
+        ResidentMode::Autostart => "With this off, every `ah` command still starts it on demand.",
+        ResidentMode::AcceptRemoteTasks => {
+            "Only you can start tasks here. Turning this off keeps everything else working."
+        }
+        _ => "",
+    }
+}
+
+/// Handle keys on the run-modes step.
+fn handle_run_modes_key(state: &mut WizardState, key: KeyEvent) {
+    state.error_message = None;
+
+    // Navigation only lands on checkboxes the user can act on; an unavailable
+    // one is shown, but stepping onto it would let Space appear to do nothing.
+    let available: Vec<usize> = ONBOARDING_MODES
+        .iter()
+        .enumerate()
+        .filter(|(_, mode)| state.modes.get(**mode).available())
+        .map(|(index, _)| index)
+        .collect();
+
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(position) = available.iter().position(|i| *i == state.modes_cursor) {
+                let previous = if position == 0 {
+                    available.len() - 1
+                } else {
+                    position - 1
+                };
+                state.modes_cursor = available[previous];
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(position) = available.iter().position(|i| *i == state.modes_cursor) {
+                state.modes_cursor = available[(position + 1) % available.len()];
+            }
+        }
+        KeyCode::Char(' ') => {
+            if available.contains(&state.modes_cursor) {
+                state.modes_checked[state.modes_cursor] = !state.modes_checked[state.modes_cursor];
+            }
+        }
+        KeyCode::Enter => state.advance(),
+        KeyCode::Backspace => state.go_back(),
+        _ => {}
+    }
+}
+
+/// Render the run-modes step.
+fn render_run_modes_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "How should Agent Harbor run on this computer?",
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    for (index, mode) in ONBOARDING_MODES.iter().enumerate() {
+        let status = state.modes.get(*mode);
+        let available = status.available();
+        let checked = state.modes_checked[index];
+        let on_cursor = state.modes_cursor == index && available;
+
+        // A disabled checkbox is drawn as an empty box in a dim style, never
+        // as a checked one: it must not look like something is switched on.
+        let box_glyph = if !available {
+            "[ ]"
+        } else if checked {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let style = if !available {
+            Style::default().fg(Color::DarkGray)
+        } else if on_cursor {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let marker = if on_cursor { "> " } else { "  " };
+
+        lines.push(Line::from(vec![
+            Span::styled(marker, style),
+            Span::styled(format!("{box_glyph} {}", mode_label(*mode)), style),
+        ]));
+
+        // The reason replaces the help text when the mode cannot be used: it is
+        // the more useful sentence, and showing both would bury it.
+        let detail = match &status.unavailable_reason {
+            Some(reason) => unavailable_hint(reason),
+            None => mode_help(*mode).to_string(),
+        };
+        if !detail.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("      {detail}"),
+                Style::default().fg(if available {
+                    Color::Gray
+                } else {
+                    Color::DarkGray
+                }),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "Both are optional. Skipping costs you nothing you cannot switch on later.",
+        Style::default().fg(Color::Gray),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑/↓ move   Space toggle   Enter confirm   Backspace back",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+/// The short reason shown under a disabled checkbox.
+///
+/// Deliberately not [`ModeUnavailable::message`]: that is the CLI's fuller
+/// sentence, and the checkbox needs the few words that fit under it. Both come
+/// from the same enum, so they cannot disagree about *why*.
+fn unavailable_hint(reason: &ModeUnavailable) -> String {
+    match reason {
+        ModeUnavailable::NotSignedIn => "Sign in to enable".to_string(),
+        ModeUnavailable::UnsupportedPlatform => "Not available on this system".to_string(),
+        ModeUnavailable::Unmanaged => "Not available in this installation".to_string(),
+        ModeUnavailable::PolicyDenied { .. } => "Not allowed by your organization".to_string(),
+    }
+}
+
 // ---- Step 3: Browser credential migration ---------------------------------
 
 fn render_browser_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
@@ -900,7 +1630,12 @@ fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
         .direction(Direction::Vertical)
         .margin(1)
         .constraints([
-            Constraint::Length(3),                                 // Success message
+            // The fleet line is one wrapped sentence when there is one to show.
+            Constraint::Length(if state.connection.fleet_summary().is_some() {
+                5
+            } else {
+                3
+            }),
             Constraint::Length(1),                                 // Blank
             Constraint::Length(3),                                 // Summary: multiplexer
             Constraint::Length(1),                                 // Blank
@@ -914,14 +1649,26 @@ fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
         ])
         .split(area);
 
-    // Success message
-    let success = Paragraph::new(vec![
+    // Success message.
+    //
+    // The fleet line reports the enrollment outcome the DAEMON produced — it
+    // never asks the user to enroll, because enrollment is not something they
+    // perform. A machine with nothing truthful to say about the fleet says
+    // nothing rather than guessing.
+    let mut success_lines = vec![
         Line::from(""),
         Line::from(Span::styled(
             "You are all set! ✅",
             Style::default().fg(Color::Green).bold(),
         )),
-    ]);
+    ];
+    if let Some(fleet) = state.connection.fleet_summary() {
+        success_lines.push(Line::from(Span::styled(
+            format!("   {fleet}"),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    let success = Paragraph::new(success_lines).wrap(Wrap { trim: false });
     frame.render_widget(success, chunks[0]);
 
     // Selected multiplexer
@@ -1024,6 +1771,96 @@ fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
 #[cfg(test)]
 mod tests {
+    /// Inputs for a test wizard.
+    ///
+    /// The multiplexers and agents are passed in rather than defaulted: several
+    /// tests build a *specific* fixture (an unauthenticated agent, a second
+    /// multiplexer to pre-select), and defaulting them here would quietly
+    /// change what those tests exercise.
+    fn inputs(
+        multiplexers: Vec<DetectedMultiplexer>,
+        agents: Vec<DetectedAgent>,
+        connection: PlatformConnectionStatus,
+        modes: ResidentModes,
+        browser_profiles: Vec<DetectedBrowserProfile>,
+    ) -> WizardInputs {
+        WizardInputs {
+            multiplexers,
+            agents,
+            browser_profiles,
+            connection,
+            modes,
+            credentials_dir: test_credentials_dir(),
+            sign_in_previously_skipped: false,
+        }
+    }
+
+    /// Where a test wizard would write a session. No test signs in, so this
+    /// path is never created — it exists to satisfy the constructor.
+    fn test_credentials_dir() -> PathBuf {
+        PathBuf::from("/nonexistent/ah-onboard-test")
+    }
+
+    fn sample_muxes() -> Vec<DetectedMultiplexer> {
+        vec![DetectedMultiplexer {
+            id: "tmux".into(),
+            display_name: "tmux".into(),
+            version: None,
+            available: true,
+        }]
+    }
+
+    fn sample_agents() -> Vec<DetectedAgent> {
+        vec![DetectedAgent {
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            version: None,
+            available: true,
+            authenticated: true,
+        }]
+    }
+
+    fn sample_browser_profiles() -> Vec<DetectedBrowserProfile> {
+        vec![DetectedBrowserProfile {
+            browser_name: "chrome".into(),
+            profile_name: "Default".into(),
+            profile_path: std::path::PathBuf::from("/tmp/profile"),
+            services: vec![],
+        }]
+    }
+
+    use ah_core::resident::ModeStatus;
+
+    /// A machine that asks neither fleet question: signed in, no mode available.
+    ///
+    /// The steps that existed before Fleet-Connect M5 are unchanged by it, so
+    /// their tests describe that machine rather than restating both answers.
+    fn quiet_fleet() -> (PlatformConnectionStatus, ResidentModes) {
+        let mut connection =
+            PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+        connection.signed_in = true;
+        (connection, no_modes_on_offer())
+    }
+
+    fn no_modes_on_offer() -> ResidentModes {
+        let off = || ModeStatus::unavailable(ModeUnavailable::UnsupportedPlatform);
+        ResidentModes {
+            autostart: off(),
+            accept_remote_tasks: off(),
+            quick_launch_shortcuts: off(),
+            always_on_voice: off(),
+        }
+    }
+
+    /// Both checkboxes offered and switchable.
+    fn both_modes_on_offer() -> ResidentModes {
+        ResidentModes {
+            autostart: ModeStatus::enabled(false),
+            accept_remote_tasks: ModeStatus::enabled(false),
+            quick_launch_shortcuts: ModeStatus::unavailable(ModeUnavailable::Unmanaged),
+            always_on_voice: ModeStatus::unavailable(ModeUnavailable::Unmanaged),
+        }
+    }
     use super::super::detection::ServiceCookieStatus;
     use super::*;
 
@@ -1072,7 +1909,11 @@ mod tests {
                 authenticated: false,
             },
         ];
-        WizardState::new(muxes, agents, vec![], None, &[])
+        WizardState::new(
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
+            None,
+            &[],
+        )
     }
 
     #[test]
@@ -1197,9 +2038,7 @@ mod tests {
         ];
 
         let state = WizardState::new(
-            muxes,
-            agents,
-            vec![],
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
             Some("zellij"),
             &["codex".to_string()],
         );
@@ -1238,7 +2077,11 @@ mod tests {
             },
         ];
 
-        let state = WizardState::new(muxes, agents, vec![], None, &["codex".to_string()]);
+        let state = WizardState::new(
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
+            None,
+            &["codex".to_string()],
+        );
 
         // Codex should NOT be pre-selected because it's not authenticated.
         assert!(!state.agent_selected[0]);
@@ -1278,7 +2121,11 @@ mod tests {
             },
         ];
 
-        let mut state = WizardState::new(muxes, agents, vec![], None, &[]);
+        let mut state = WizardState::new(
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
+            None,
+            &[],
+        );
         state.phase = WizardPhase::Agents;
 
         // Cursor starts at claude-code (index 0).
@@ -1309,7 +2156,11 @@ mod tests {
             authenticated: false,
         }];
 
-        let mut state = WizardState::new(muxes, agents, vec![], None, &[]);
+        let mut state = WizardState::new(
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
+            None,
+            &[],
+        );
         state.phase = WizardPhase::Agents;
         // Force cursor onto the unauthenticated agent.
         state.agent_cursor = 0;
@@ -1367,7 +2218,11 @@ mod tests {
                 }],
             },
         ];
-        WizardState::new(muxes, agents, browsers, None, &[])
+        WizardState::new(
+            inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, browsers),
+            None,
+            &[],
+        )
     }
 
     // ---- Browser migration step tests ----------------------------------------
@@ -1583,5 +2438,515 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(80, 40);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &state)).unwrap();
+    }
+
+    // ---- Fleet-Connect M5: the run-modes step ------------------------------
+
+    fn modes_state(modes: ResidentModes) -> WizardState {
+        let (muxes, agents) = (sample_muxes(), sample_agents());
+        let mut connection =
+            PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+        connection.signed_in = true;
+        let mut state =
+            WizardState::new(inputs(muxes, agents, connection, modes, vec![]), None, &[]);
+        state.phase = WizardPhase::RunModes;
+        state
+    }
+
+    #[test]
+    fn test_onboard_renders_unavailable_modes_as_disabled() {
+        // Sign-in skipped: remote-tasks is shown, disabled, with the reason
+        // that tells the user what would make it work — never hidden.
+        let mut modes = both_modes_on_offer();
+        modes.accept_remote_tasks = ModeStatus::unavailable(ModeUnavailable::NotSignedIn);
+        let state = modes_state(modes);
+        assert!(
+            state.plan.number_of(WizardPhase::RunModes).is_some(),
+            "one unavailable mode must not skip the step"
+        );
+        assert!(
+            !state.modes_checked[1],
+            "an unavailable mode is never preselected — it cannot be acted on"
+        );
+        assert!(
+            state.modes_checked[0],
+            "the available one keeps its recommended default"
+        );
+        assert_eq!(
+            unavailable_hint(&ModeUnavailable::NotSignedIn),
+            "Sign in to enable"
+        );
+
+        // Autostart unsupported: the other checkbox renders disabled instead.
+        let mut modes = both_modes_on_offer();
+        modes.autostart = ModeStatus::unavailable(ModeUnavailable::UnsupportedPlatform);
+        let state = modes_state(modes);
+        assert!(state.plan.number_of(WizardPhase::RunModes).is_some());
+        assert!(!state.modes_checked[0]);
+        assert_eq!(
+            state.modes_cursor, 1,
+            "the cursor must start on a checkbox that can actually be toggled"
+        );
+        assert_eq!(
+            unavailable_hint(&ModeUnavailable::UnsupportedPlatform),
+            "Not available on this system"
+        );
+
+        // Only when BOTH are unavailable does the step disappear.
+        let state = modes_state(no_modes_on_offer());
+        assert!(
+            state.plan.number_of(WizardPhase::RunModes).is_none(),
+            "the step is skipped only when neither checkbox can be acted on"
+        );
+    }
+
+    #[test]
+    fn test_onboard_step_count_adapts_to_skipped_steps() {
+        // Already signed in, no modes on offer, no browser profiles: the two
+        // required steps and nothing else.
+        let state = {
+            let (muxes, agents) = (sample_muxes(), sample_agents());
+            WizardState::new(
+                inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
+                None,
+                &[],
+            )
+        };
+        assert_eq!(state.plan.len(), 2);
+        assert_eq!(state.plan.number_of(WizardPhase::Multiplexer), Some(1));
+        assert_eq!(state.plan.number_of(WizardPhase::Agents), Some(2));
+
+        // Add the run-modes question: it becomes step 3 of 3.
+        let state = modes_state(both_modes_on_offer());
+        assert_eq!(state.plan.len(), 3);
+        assert_eq!(state.plan.number_of(WizardPhase::RunModes), Some(3));
+
+        // Add browser profiles too: run-modes moves to 4 of 4 without anyone
+        // renumbering it by hand.
+        let state = {
+            let (muxes, agents) = (sample_muxes(), sample_agents());
+            let mut connection =
+                PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+            connection.signed_in = true;
+            WizardState::new(
+                inputs(
+                    muxes,
+                    agents,
+                    connection,
+                    both_modes_on_offer(),
+                    sample_browser_profiles(),
+                ),
+                None,
+                &[],
+            )
+        };
+        assert_eq!(state.plan.len(), 4);
+        assert_eq!(state.plan.number_of(WizardPhase::BrowserMigration), Some(3));
+        assert_eq!(state.plan.number_of(WizardPhase::RunModes), Some(4));
+    }
+
+    #[test]
+    fn the_title_reports_the_step_out_of_the_steps_that_run() {
+        // Three plan shapes, because a title test that only ever sees one
+        // total cannot tell a computed total from a hardcoded one — the first
+        // version of this test passed with `let total = 3`.
+        let two = {
+            let (muxes, agents) = (sample_muxes(), sample_agents());
+            WizardState::new(
+                inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
+                None,
+                &[],
+            )
+        };
+        let three = modes_state(both_modes_on_offer());
+        let four = {
+            let (muxes, agents) = (sample_muxes(), sample_agents());
+            let mut connection =
+                PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+            connection.signed_in = true;
+            WizardState::new(
+                inputs(
+                    muxes,
+                    agents,
+                    connection,
+                    both_modes_on_offer(),
+                    sample_browser_profiles(),
+                ),
+                None,
+                &[],
+            )
+        };
+
+        for (mut state, total) in [(two, 2), (three, 3), (four, 4)] {
+            state.phase = WizardPhase::Multiplexer;
+            let title = step_title(&state);
+            assert!(title.contains(&format!("Step 1/{total}")), "got {title:?}");
+
+            state.phase = *state.plan.steps.last().unwrap();
+            let title = step_title(&state);
+            assert!(
+                title.contains(&format!("Step {total}/{total}")),
+                "the last step must be numbered last; got {title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn advancing_past_the_last_step_completes_rather_than_wrapping() {
+        let mut state = modes_state(both_modes_on_offer());
+        state.advance();
+        assert_eq!(state.phase, WizardPhase::Complete);
+
+        // And going back from the first step stays put rather than escaping
+        // the wizard through the front.
+        state.phase = WizardPhase::Multiplexer;
+        state.go_back();
+        assert_eq!(state.phase, WizardPhase::Multiplexer);
+    }
+
+    #[test]
+    fn both_checkboxes_are_on_by_default_and_space_toggles_them() {
+        let mut state = modes_state(both_modes_on_offer());
+        assert_eq!(
+            state.modes_checked,
+            [true, true],
+            "the recommended answer is preselected"
+        );
+
+        handle_run_modes_key(&mut state, KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(state.modes_checked, [false, true]);
+
+        handle_run_modes_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_run_modes_key(&mut state, KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(
+            state.modes_checked,
+            [false, false],
+            "declining both is a supported answer, not an error"
+        );
+
+        // Confirming with both off still moves on: skipping is never penalized.
+        handle_run_modes_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(state.phase, WizardPhase::Complete);
+        assert!(state.error_message.is_none());
+    }
+
+    #[test]
+    fn the_cursor_never_lands_on_a_checkbox_that_cannot_be_toggled() {
+        let mut modes = both_modes_on_offer();
+        modes.accept_remote_tasks = ModeStatus::unavailable(ModeUnavailable::NotSignedIn);
+        let mut state = modes_state(modes);
+        assert_eq!(state.modes_cursor, 0);
+
+        // Down from the only available checkbox stays on it rather than moving
+        // onto a disabled one where Space would appear to do nothing.
+        handle_run_modes_key(&mut state, KeyEvent::from(KeyCode::Down));
+        assert_eq!(state.modes_cursor, 0);
+        handle_run_modes_key(&mut state, KeyEvent::from(KeyCode::Char(' ')));
+        assert!(!state.modes_checked[0]);
+        assert!(
+            !state.modes_checked[1],
+            "the disabled mode stays off whatever the cursor does"
+        );
+    }
+
+    #[test]
+    fn test_onboard_reports_denied_enrollment_without_failing() {
+        use ah_core::onboard::connection::EnrollmentSummary;
+
+        let (muxes, agents) = (sample_muxes(), sample_agents());
+        let mut connection =
+            PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+        connection.signed_in = true;
+        connection.enrollment = EnrollmentSummary::denied("executor.self_enroll withheld");
+
+        let mut state = WizardState::new(
+            inputs(muxes, agents, connection, both_modes_on_offer(), vec![]),
+            None,
+            &[],
+        );
+
+        // The wizard completes: a refusal is an outcome to report, not a step
+        // that failed.
+        state.phase = WizardPhase::RunModes;
+        handle_run_modes_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(state.phase, WizardPhase::Complete);
+        assert!(
+            state.error_message.is_none(),
+            "a denied enrollment is not an error state"
+        );
+        assert!(!state.cancelled);
+
+        // And the panel says so plainly, while still recording the sign-in.
+        let line = state.connection.fleet_summary().expect("a denied machine still reports");
+        assert!(line.contains("cannot join the fleet"), "got {line:?}");
+        assert!(state.connection.signed_in, "the sign-in itself succeeded");
+
+        // Rendering it must not panic on the taller success panel.
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_complete(f, f.area(), &state)).unwrap();
+    }
+
+    #[test]
+    fn a_machine_with_nothing_to_say_about_the_fleet_says_nothing() {
+        // Signed out: no fleet line at all, rather than a reassuring guess.
+        let state = {
+            let (muxes, agents) = (sample_muxes(), sample_agents());
+            let connection =
+                PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+            WizardState::new(
+                inputs(muxes, agents, connection, no_modes_on_offer(), vec![]),
+                None,
+                &[],
+            )
+        };
+        assert!(state.connection.fleet_summary().is_none());
+
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_complete(f, f.area(), &state)).unwrap();
+    }
+
+    #[test]
+    fn a_skipped_run_modes_step_reports_no_answer_rather_than_a_decline() {
+        // "Not asked" and "asked and declined" must stay distinguishable:
+        // applying a decline the user never made would switch off a mode they
+        // were never shown.
+        let mut skipped = {
+            let (muxes, agents) = (sample_muxes(), sample_agents());
+            WizardState::new(
+                inputs(muxes, agents, quiet_fleet().0, quiet_fleet().1, vec![]),
+                None,
+                &[],
+            )
+        };
+        assert!(skipped.plan.number_of(WizardPhase::RunModes).is_none());
+        let asked = skipped.plan.number_of(WizardPhase::RunModes).is_some();
+        assert_eq!(
+            [
+                asked.then_some(skipped.modes_checked[0]),
+                asked.then_some(skipped.modes_checked[1])
+            ],
+            [None, None],
+            "a step that never ran contributes no answer"
+        );
+        skipped.phase = WizardPhase::Complete;
+
+        // Whereas a run step that the user declined reports Some(false).
+        let mut declined = modes_state(both_modes_on_offer());
+        handle_run_modes_key(&mut declined, KeyEvent::from(KeyCode::Char(' ')));
+        handle_run_modes_key(&mut declined, KeyEvent::from(KeyCode::Down));
+        handle_run_modes_key(&mut declined, KeyEvent::from(KeyCode::Char(' ')));
+        let asked = declined.plan.number_of(WizardPhase::RunModes).is_some();
+        assert_eq!(
+            [
+                asked.then_some(declined.modes_checked[0]),
+                asked.then_some(declined.modes_checked[1])
+            ],
+            [Some(false), Some(false)],
+            "declining both is an answer, and a different one from not being asked"
+        );
+    }
+
+    // ---- Fleet-Connect M5: the connect step --------------------------------
+
+    fn signed_out_state() -> WizardState {
+        let (muxes, agents) = (sample_muxes(), sample_agents());
+        let connection = PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+        let mut state = WizardState::new(
+            inputs(muxes, agents, connection, both_modes_on_offer(), vec![]),
+            None,
+            &[],
+        );
+        state.phase = WizardPhase::Connect;
+        state
+    }
+
+    #[test]
+    fn a_signed_out_machine_is_asked_to_connect_and_a_signed_in_one_is_not() {
+        let state = signed_out_state();
+        assert_eq!(
+            state.plan.number_of(WizardPhase::Connect),
+            Some(3),
+            "a signed-out machine gets the connect step"
+        );
+
+        // Already signed in: nothing to ask, so the step is not in the plan and
+        // does not inflate the count.
+        let signed_in = modes_state(both_modes_on_offer());
+        assert_eq!(signed_in.plan.number_of(WizardPhase::Connect), None);
+        assert_eq!(signed_in.plan.len(), 3);
+    }
+
+    #[test]
+    fn skipping_sign_in_is_recorded_and_moves_on() {
+        let mut state = signed_out_state();
+        // Third choice is "Skip for now".
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        assert_eq!(CONNECT_CHOICES[state.connect_cursor], "Skip for now");
+
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert!(
+            state.sign_in_skipped,
+            "the skip is recorded so a re-run does not nag"
+        );
+        assert_eq!(
+            state.phase,
+            WizardPhase::RunModes,
+            "and the wizard moves on"
+        );
+        assert!(state.error_message.is_none(), "skipping is not an error");
+        assert!(
+            !state.cancelled,
+            "skipping sign-in is not cancelling onboarding"
+        );
+        assert!(!state.connection.signed_in);
+    }
+
+    #[test]
+    fn choosing_a_different_server_edits_it_without_leaving_the_step() {
+        let mut state = signed_out_state();
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        assert_eq!(
+            CONNECT_CHOICES[state.connect_cursor],
+            "Use a different server"
+        );
+
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            state.server_input.as_deref(),
+            Some("agent-harbor.com"),
+            "the field starts from the current server rather than empty"
+        );
+
+        // Typing edits the buffer; the step does not advance underneath it.
+        for c in ".test".chars() {
+            handle_connect_key(&mut state, KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert_eq!(state.server_input.as_deref(), Some("agent-harbor.com.test"));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Backspace));
+        assert_eq!(state.server_input.as_deref(), Some("agent-harbor.com.tes"));
+        assert_eq!(state.phase, WizardPhase::Connect);
+
+        // An empty address is refused rather than silently signing in nowhere.
+        state.server_input = Some(String::new());
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert!(state.error_message.is_some());
+        assert!(
+            state.server_input.is_some(),
+            "the field stays open to be corrected"
+        );
+    }
+
+    #[test]
+    fn a_sign_in_in_flight_owns_the_step() {
+        let mut state = signed_out_state();
+        *state.connect.lock().unwrap() = ConnectProgress::AwaitingApproval {
+            verification_uri: "https://example.test/device".into(),
+            verification_uri_complete: None,
+            user_code: "ABCD-EFGH".into(),
+        };
+
+        // Navigation and choosing are inert while the grant is pending; only
+        // the global cancel gets out, and that is handled before this runs.
+        let before = state.connect_cursor;
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert_eq!(state.connect_cursor, before);
+        assert_eq!(state.phase, WizardPhase::Connect);
+        assert!(!state.sign_in_skipped);
+
+        // The code is on screen rather than printed past the alternate screen.
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_connect_step(f, f.area(), &state)).unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("ABCD-EFGH"),
+            "the user code must be visible"
+        );
+        assert!(
+            rendered.contains("example.test"),
+            "so must the verification URL"
+        );
+    }
+
+    #[test]
+    fn a_completed_sign_in_advances_and_records_the_account() {
+        let mut state = signed_out_state();
+        *state.connect.lock().unwrap() = ConnectProgress::Succeeded {
+            account: Some("user@example.com".into()),
+        };
+
+        settle_connect(&mut state);
+        assert!(state.connection.signed_in);
+        assert_eq!(
+            state.connection.account.as_deref(),
+            Some("user@example.com")
+        );
+        assert_eq!(state.phase, WizardPhase::RunModes);
+    }
+
+    #[test]
+    fn a_failed_sign_in_offers_the_choices_again_rather_than_ending_onboarding() {
+        let mut state = signed_out_state();
+        *state.connect.lock().unwrap() = ConnectProgress::Failed("network unreachable".into());
+
+        // Not fatal, not advanced, and still skippable.
+        settle_connect(&mut state);
+        assert_eq!(state.phase, WizardPhase::Connect);
+        assert!(!state.cancelled);
+
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_connect_step(f, f.area(), &state)).unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(
+            rendered.contains("did not complete"),
+            "the failure is reported plainly"
+        );
+        assert!(rendered.contains("Skip"), "and skipping is still offered");
+
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
+        handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert!(state.sign_in_skipped);
+        assert_eq!(state.phase, WizardPhase::RunModes);
+    }
+
+    #[test]
+    fn a_recorded_skip_stops_the_next_run_asking_again() {
+        let connection = PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+        let mut base = inputs(
+            sample_muxes(),
+            sample_agents(),
+            connection,
+            both_modes_on_offer(),
+            vec![],
+        );
+
+        // First run: still signed out and never asked, so the step runs.
+        let first = WizardState::new(base, None, &[]);
+        assert_eq!(first.plan.number_of(WizardPhase::Connect), Some(3));
+
+        // Next run, having skipped: still signed out, but asking again is the
+        // nag the recorded skip exists to prevent.
+        base = inputs(
+            sample_muxes(),
+            sample_agents(),
+            PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine"),
+            both_modes_on_offer(),
+            vec![],
+        );
+        base.sign_in_previously_skipped = true;
+        let second = WizardState::new(base, None, &[]);
+        assert_eq!(
+            second.plan.number_of(WizardPhase::Connect),
+            None,
+            "a recorded skip must not be asked about again"
+        );
+        assert_eq!(second.plan.len(), 3, "and the step count shrinks with it");
+        assert_eq!(second.plan.number_of(WizardPhase::RunModes), Some(3));
     }
 }

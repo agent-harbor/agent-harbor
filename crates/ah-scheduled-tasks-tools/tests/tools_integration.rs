@@ -40,7 +40,7 @@ async fn fresh_db() -> (Database, TempDir) {
 fn hourly_marketing_input() -> CreateInput {
     // Modelled on the spec's "Marketing agent monitoring hashtags
     // every hour" worked example
-    // (specs/Public/Scheduled-Tasks.md §"Worked examples").
+    // (specs/Scheduled-Tasks.md §"Worked examples").
     CreateInput {
         name: "marketing-hashtag-hourly".to_string(),
         description: Some(

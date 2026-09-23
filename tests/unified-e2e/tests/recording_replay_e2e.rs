@@ -1416,7 +1416,7 @@ fn write_extended_pipeline_workspace(workspace_dir: &Path) {
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement auth, database, and API modules with tests
-  :related_specs: [[file:specs/Public/Feature-Spec.md][Feature-Spec.md]]
+  :related_specs: [[file:specs/Feature-Spec.md][Feature-Spec.md]]
   :END:
 
   Implement the auth, database, and API endpoint modules as described in the spec.

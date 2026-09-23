@@ -14,7 +14,7 @@
 //! SSZ wire format compatible with ssz_derive, while the REST JSON contract
 //! emits those fields as UTF-8 strings for UI and SSE consumers.
 //!
-//! Spec: `specs/Public/Multi-OS-Testing.md` §"REST API fleet specification"
+//! Spec: `specs/Multi-OS-Testing.md` §"REST API fleet specification"
 //! / "Control-plane events".
 
 use ah_rest_api_contract::SessionEvent;

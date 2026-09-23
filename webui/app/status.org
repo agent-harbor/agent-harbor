@@ -486,6 +486,6 @@ Refactor the WebUI to follow the TUI's proven MVVM architecture pattern:
 - E2E only for critical user journeys
 
 ** Reference Documents
-- Architecture Clarification: specs/Public/WebUI-MVVM-Architecture-Clarification.md
+- Architecture Clarification: specs/WebUI-MVVM-Architecture-Clarification.md
 - Implementation Plan v2: ~/.claude/plans/webui-mvvm-testing-architecture-v2.md
 - TUI Reference: crates/tui/src/view_model/

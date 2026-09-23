@@ -4,7 +4,7 @@
 //! tmux multiplexer implementation
 //!
 //! Implements the Multiplexer trait for tmux using its command-line interface.
-//! Based on the tmux integration guide in specs/Public/Terminal-Multiplexers/tmux.md
+//! Based on the tmux integration guide in specs/Terminal-Multiplexers/tmux.md
 
 #[cfg(not(windows))]
 use crate::utils::{TimedCommandError, command_output_with_timeout};

@@ -14,6 +14,12 @@ repository.workspace = true
 ah-core-integration = []
 
 [dependencies]
+ah-activation-store = { workspace = true }
+# The schema-migration runner (normalized-SQL checksums, forward-only planning,
+# legacy-database recreation) is shared with the billing database in the
+# platform repository; this crate only contributes its embedded migration sets
+# and its `MigrationConfig` (see `src/migrations.rs`).
+ah-db-migrations = { workspace = true }
 ah-domain-types = { workspace = true }
 # M8c: envelope-encrypted + key-committing-AEAD-checksummed executor spool
 # segments reuse the vault's AEAD/seal/open layer rather than rolling new crypto.

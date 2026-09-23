@@ -36,7 +36,7 @@ enum ComponentClassification {
 #[test]
 fn verify_hot_upgrade_component_stance_is_complete() {
     let root = repo_root();
-    let packaging = read(&root.join("specs/Public/Packaging.md"));
+    let packaging = read(&root.join("specs/Packaging.md"));
     let stance_rows = parse_stance_rows(&packaging);
     assert!(
         !stance_rows.is_empty(),
@@ -266,21 +266,21 @@ fn verify_hot_upgrade_test_design_links_architecture() {
     let root = repo_root();
     let docs = [
         (
-            "specs/Public/Daemon-Hot-Upgrades.md",
+            "specs/Daemon-Hot-Upgrades.md",
             &[
                 "Packaging.md",
                 "Daemon-Hot-Upgrade-Integration-Test-Design.md",
             ][..],
         ),
         (
-            "specs/Public/Packaging.md",
+            "specs/Packaging.md",
             &[
                 "Daemon-Hot-Upgrades.md",
                 "Daemon-Hot-Upgrade-Integration-Test-Design.md",
             ][..],
         ),
         (
-            "specs/Public/Daemon-Hot-Upgrade-Integration-Test-Design.md",
+            "specs/Daemon-Hot-Upgrade-Integration-Test-Design.md",
             &["Daemon-Hot-Upgrades.md", "Packaging.md"][..],
         ),
     ];

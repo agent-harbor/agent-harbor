@@ -1,8 +1,0 @@
--- Down migration for M19 usage tracking columns.
---
--- SQLite 3.35.0+ supports ALTER TABLE ... DROP COLUMN, but older versions
--- and the sqlx "any" driver abstraction may not handle it reliably. Since
--- both columns have safe defaults (NULL for last_used_at, 0 for use_count),
--- leaving them in place is backward-compatible — older code that does not
--- read these columns is unaffected. This down migration is therefore
--- intentionally empty.

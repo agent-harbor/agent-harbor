@@ -50,7 +50,7 @@ export default function PortalLayout(props: RouteSectionProps) {
           <aside class="relative hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-card md:block">
             {/* Logo/Header.
                 The mark keeps the portal's teal accent — "Portal sidebar: teal
-                accent" in specs/Public/Design-System/Platform-Design-Brief.md,
+                accent" in specs/Design-System/Platform-Design-Brief.md,
                 and the reason this layout's header comment says the scheme
                 distinguishes the tenant portal from the admin plane. A sweep to
                 the shared `text-brand` token had erased that distinction, which

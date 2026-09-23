@@ -64,7 +64,13 @@ function Invoke-ProcessChecked {
   )
 
   Write-Host "[assert-webui-installed] $Description"
-  $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru -WindowStyle Hidden
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $FilePath
+  $psi.Arguments = ($ArgumentList -join " ")
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  $proc.WaitForExit()
   if ($proc.ExitCode -ne 0) {
     throw "[assert-webui-installed] $Description failed with exit code $($proc.ExitCode)"
   }

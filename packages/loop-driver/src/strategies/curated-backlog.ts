@@ -27,7 +27,7 @@
  *   instance against the same backlog file. The backlog file IS the handoff
  *   — fresh strategy reads it and resumes from current state.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md (CUSTOM LOOP Strategy)
+ * @see specs/Long-Horizon-Task-Execution.md (CUSTOM LOOP Strategy)
  */
 
 import * as fs from 'node:fs/promises';

@@ -22,7 +22,7 @@
 //! ah-cli`); this file is the higher-layer loopback proof.
 //!
 //! @tag ah-cli ssh-remote-sessions m4 loopback layer2
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
@@ -149,7 +149,7 @@ async fn run_command_over_forward(
 /// and the final remote filesystem state reflects the edit.
 ///
 /// @tag ah-cli ssh-remote-sessions m4 loopback layer2
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ah_task_remote_end_to_end_linux() {
     use_short_socket_tmpdir();
@@ -245,7 +245,7 @@ async fn ah_task_remote_end_to_end_linux() {
 /// (the loopback sshd only accepts the ephemeral key), keeping the test honest.
 ///
 /// @tag ah-cli ssh-remote-sessions m4 loopback layer2
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ah_task_remote_auth_methods() {
     use_short_socket_tmpdir();
@@ -312,7 +312,7 @@ async fn ah_task_remote_auth_methods() {
 /// resolver that gates the remote wiring in `ah task`.
 ///
 /// @tag ah-cli ssh-remote-sessions m4
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[test]
 fn ah_task_without_remote_unchanged() {
     let args = RemoteTaskArgs::default();

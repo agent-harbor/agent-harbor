@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copyright 2026 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  Bundle metadata for the Agent Harbor macOS speech-synthesis-provider tap
+  (M3.b1).
+
+  Every value here that is not boilerplate was read off Apple's own system
+  provider, /System/iOSSupport/System/Library/ExtensionKit/Extensions/
+  MacinTalkAUSP.appex, rather than guessed:
+
+    * NSExtensionPointIdentifier is `com.apple.AudioUnit-Speech`.  It is NOT
+      documented under that name anywhere in the SDK headers; the AVFAudio
+      header describes the class but never names the extension point.
+    * The audio component `type` is `ausp` and the `tags` array is
+      ["Synthesizer"].  audiocomponentd indexes on both.
+    * CFBundlePackageType is `XPC!` -- an app extension is an XPC service
+      bundle, which is also why the executable's entry point is
+      _NSExtensionMain (see build-speech-provider.sh).
+
+  `manufacturer` and `subtype` are four-character codes and must be unique
+  within the set of installed audio components.  All-lowercase manufacturer
+  codes are reserved by Apple, so this one is mixed case.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>AHSpeechTap</string>
+  <key>CFBundleDisplayName</key>
+  <string>Agent Harbor Speech Tap</string>
+  <key>CFBundleExecutable</key>
+  <string>AHSpeechTap</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.agentharbor.computer-use.speech-provider.tap</string>
+  <key>CFBundlePackageType</key>
+  <string>XPC!</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionAttributes</key>
+    <dict>
+      <key>AudioComponents</key>
+      <array>
+        <dict>
+          <key>description</key>
+          <string>Agent Harbor Speech Tap</string>
+          <key>manufacturer</key>
+          <string>AgHb</string>
+          <key>name</key>
+          <string>Agent Harbor: Speech Tap</string>
+          <key>sandboxSafe</key>
+          <true/>
+          <key>subtype</key>
+          <string>ahtp</string>
+          <key>tags</key>
+          <array>
+            <string>Synthesizer</string>
+          </array>
+          <key>type</key>
+          <string>ausp</string>
+          <key>version</key>
+          <integer>65536</integer>
+        </dict>
+      </array>
+    </dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.AudioUnit-Speech</string>
+    <key>NSExtensionPrincipalClass</key>
+    <string>AHAudioUnitFactory</string>
+  </dict>
+</dict>
+</plist>

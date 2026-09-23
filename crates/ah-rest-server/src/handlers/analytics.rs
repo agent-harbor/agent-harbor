@@ -5,7 +5,7 @@
 //!
 //! Serves the rolled-up metric records the Analytics screen renders, at the
 //! `session` / `project` / `global` aggregation tiers defined by
-//! `specs/Public/Session-Analytics.md`. The recorded per-session event streams
+//! `specs/Session-Analytics.md`. The recorded per-session event streams
 //! are replayed through the `ah_analytics` metric processor + activity model
 //! (the M0/M1 foundation), rolled up via `ah_analytics::rollup`, then filtered
 //! to the requested scope. The TUI and WebUI Analytics view-models derive the

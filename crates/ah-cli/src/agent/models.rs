@@ -325,7 +325,7 @@ impl AgentModelsArgs {
         Self::print_entitlement_note();
     }
 
-    /// Per `specs/Public/CLI.md` "ah agent models": this listing comes from the
+    /// Per `specs/CLI.md` "ah agent models": this listing comes from the
     /// built-in catalog or an ACP probe, neither of which queries the vendor
     /// backend for the credential in use. It is a discovery aid, not an
     /// allow-list -- `--model` is passed through verbatim, so an unlisted model

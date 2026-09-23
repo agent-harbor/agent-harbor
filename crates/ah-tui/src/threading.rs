@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Reusable TUI threading harness (single UI thread + LocalSet).
-//! Matches specs/Public/TUI-Threading.md.
+//! Matches specs/TUI-Threading.md.
 
 use std::thread;
 use tokio::runtime::Builder;

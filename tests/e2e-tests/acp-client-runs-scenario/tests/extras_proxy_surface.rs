@@ -5,7 +5,7 @@
 //! layer.
 //!
 //! This is the load-bearing e2e for milestone EX2 of the Extras initiative
-//! (`specs/Public/Extras.md` §"Testing Strategy"): a **real** agent, launched
+//! (`specs/Extras.md` §"Testing Strategy"): a **real** agent, launched
 //! with a hermetic Extra materialized into its native surfaces by the EX2a
 //! translator, must **surface that Extra to the model**. Concretely, the
 //! proxy-captured LLM request must:

@@ -59,7 +59,7 @@ struct Args {
     no_default_scenarios: bool,
 }
 
-/// Stack for the thread that drives the server future.
+/// Drive the server future from a thread whose stack we size ourselves.
 ///
 /// `#[tokio::main]` expands to `block_on` on the MAIN thread, so the whole
 /// server future's state machine lives on the main thread's stack. Windows
@@ -73,19 +73,13 @@ struct Args {
 /// run with "mock server did not announce its port" -- a message that points at
 /// the harness rather than at the crash.
 ///
-/// Driving the runtime from an explicitly-sized thread fixes it at the cause and
-/// is portable: on platforms whose default already suffices, this only makes the
-/// requirement explicit instead of implicit.
-const SERVER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
-
+/// The production `ah` binary hit the same wall from the other direction (an
+/// 8 MiB main thread on macOS, not 1 MiB on Windows), so the thread and its
+/// size now come from one place: `ah_core::async_entrypoint`, which also
+/// carries the measurement the size is derived from.
 fn main() -> anyhow::Result<()> {
-    std::thread::Builder::new()
-        .name("mock-server-main".to_string())
-        .stack_size(SERVER_THREAD_STACK_BYTES)
-        .spawn(run_server)
+    ah_core::async_entrypoint::run_on_entrypoint_stack("mock-server-main", run_server)
         .map_err(|error| anyhow::anyhow!("spawn mock server thread: {error}"))?
-        .join()
-        .map_err(|_| anyhow::anyhow!("mock server thread panicked"))?
 }
 
 fn run_server() -> anyhow::Result<()> {

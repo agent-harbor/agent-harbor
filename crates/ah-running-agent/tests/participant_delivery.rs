@@ -14,7 +14,7 @@
 //! @tag session-sharing
 //! @tag multi-participant
 //! @tag integration
-//! @spec specs/Public/Multi-Participant-Sessions.md
+//! @spec specs/Multi-Participant-Sessions.md
 
 use std::sync::{Arc, Mutex};
 

@@ -1,0 +1,1807 @@
+## WebUI — Product Requirements and UI Specification
+
+### Product Summary
+
+The WebUI provides a browser-based experience for creating, monitoring, and managing agent coding sessions backed by the agent-harbor REST Service. It targets:
+
+- Engineering teams running on-prem/private cloud clusters.
+- Individual developers preferring a graphical dashboard over CLI.
+
+### Goals
+
+- Zero-friction task creation with sensible defaults and policy-aware templates.
+- Real-time visibility into active sessions: status, logs, and artifacts.
+- One-click launch into preferred IDEs (VS Code, Cursor, Windsurf) pointing at the per-task workspace.
+- Governance: tenancy, RBAC, audit trail.
+
+### Non-Goals
+
+- Full web IDE. The WebUI integrates with external IDEs.
+- Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
+
+### Related Documents
+
+- **Design system**: [Design-System.md](Design-System/Design-System.md) — semantic tokens, typography, spacing, component patterns
+- **Design brief**: [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) — visual review criteria for this product
+- **Implementation guide**: [How to Add WebUI Features](../../docs/contributors/how-to-add-webui-features.md) — 7-layer development process
+- **Visual design iteration**: [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md) — screenshot-driven design review workflow
+- **Commercial platform**: [Platform-Commercial.md](Platform-Commercial.md) — auth, billing, team management features built on top of this dashboard
+
+### User Roles
+
+- Admin: Enterprise administration (identity, members, access policies, audit, quotas) via the Enterprise Admin Console. In Platform Mode, tenant lifecycle and fleet/host management are operator-only (Operator Console), not customer-WebUI functions.
+- Operator: Create/monitor sessions, manage queues, pause/resume.
+- Viewer: Read-only access to sessions and logs.
+
+### Key Use Cases
+
+1. Create a new task with repo, runtime, and agent settings.
+2. Watch live logs and events, inspect workspace details.
+3. Stop/pause/resume a running session.
+4. Launch IDE connected to the workspace.
+5. Browse history, filter by status/agent/project, and inspect outcomes (PR/branch/patch).
+6. Receive non-intrusive error notifications for failed operations without workflow interruption.
+7. Get visual feedback on draft auto-save status for confidence in work persistence.
+
+### Dashboard Layout
+
+The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
+a simple, task-focused design with two main areas:
+
+- **Header**: Navigation controls, centered search/breadcrumbs, input required indicator, and account menu.
+  - **Input Required Indicator** (header bar, visible on all screens): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
+    - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
+    - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
+    - Clicking the indicator opens the **Input Required Modal** (see below).
+  - **Auto-show Inbox Toggle** (dashboard filter bar only, docked right): A toggle button with bell icon and "Auto-show Inbox" label. When active:
+    - Any new task that requires input immediately displays the Input Required Modal
+    - The toggle glows amber to show auto-show inbox is active
+    - After the user addresses all pending input, the modal closes but auto-show inbox stays on --- it re-opens automatically for the next request
+    - The user can turn auto-show inbox off at any time via the toggle
+    - This is a dashboard-only feature --- it does not appear on the task details page
+
+  #### Input Required Modal
+
+  A focused, full-screen modal for addressing all tasks that need user input. Designed like a mail inbox with next/prev navigation.
+  - **Trigger**: Clicking the Input Required Indicator, clicking a task card that's in waiting state, or automatically via auto-show inbox
+  - **Content**:
+    - The modal shows one task at a time, starting with the task that was clicked (or the most urgent)
+    - **Context panel**: Recent agent activity for the task (last ~10 activity events) so the user can understand what the agent was doing before requesting input
+    - **Input form**: The feedback request (question, options, confirmation) with media attachments
+    - **Navigation**: "← Prev" and "Next →" buttons to cycle through all tasks requiring input, sorted by urgency (blocked first, then feedback requests, each group sorted by creation time)
+    - **Quick nav to full details**: A "View full task details" link that navigates to the TaskDetails page for deeper investigation
+    - **Progress indicator**: "2 of 5 tasks need input" with dots showing position
+  - **Dismissal**:
+    - After answering the current task's input, the modal automatically advances to the next task requiring input
+    - When all tasks are addressed, the modal closes. If auto-show inbox is on, it enters the watching state (no modal, but ready to re-open)
+    - The user can close the modal at any time without answering (the tasks remain in the requiring-input state)
+  - **Voice input**: The modal supports voice input with three user-selectable modes (configured in settings, remembered per session):
+    - **Click to talk**: Press a microphone button to start recording, press again to stop and send
+    - **Hold to talk**: Press and hold the microphone button to record, release to stop and send
+    - **Always on**: Microphone continuously listens while the modal is open; silence detection auto-segments utterances
+    - The voice mode selector is shown in the modal header. Spoken input is transcribed and sent to the active task as text. The audio goes through the domain error correction pipeline described in [Voice-Channel.md](Voice-Channel.md) — which uses the Semantic Index and the currently visible screen context to improve speech-to-text accuracy.
+  - **Level-triggered**: Feedback requests persist until answered or dismissed. They are not transient notifications — they remain visible across page loads and browser sessions.
+
+  ##### Task Card Input States
+
+  Task cards (on the dashboard and in the task sidebar on the TaskDetails page) display input-required state prominently:
+  - **Blocked (agent stopped)**: Card has a strong visual highlight — amber/red pulsing border, "Needs your input" label, and the card is sorted to the top of the list. Clicking opens the Input Required Modal focused on this task.
+  - **Feedback requested (agent still working)**: Card shows a subtle feedback badge (existing "Needs Follow-up" badge) with the question preview. Clicking opens the Input Required Modal.
+  - **No input needed**: Standard card appearance.
+  - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
+    Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
+    - **Specs and milestones**: Specification documents and milestone progress
+    - **Task titles**: All task/session titles (current and historical)
+    - **Session contents**: Full coding session content (when indexing is enabled)
+    - **Semantic search toggle**: Enables AI-powered conceptual search for specs
+      and task titles (uses vector embeddings). Session content search always uses
+      keyword/full-text search regardless of this toggle.
+  - **Analytics** (top-bar navigation menu): An **Analytics** entry in the top-bar navigation
+    menu opens the [Session Analytics](Session-Analytics.md) screen, which presents the
+    per-session, per-project, and global metric views (prevented halts, agent wait time,
+    CPU/IO ratio, context-size heatmaps per project and per agent role, models used per
+    project, tokens per workspace, and snapshot storage). On the commercial platform the
+    global view also hosts per-user token totals and the equivalent API-rate cost per
+    subscription/credentials account (see
+    [Platform-Analytics.md](../../platform/specs/Platform-Analytics.md)). The view scope
+    follows the current context (a selected session/project, or global). On the commercial
+    platform, scoping the screen to a user **may** open that user's **Prompt Feed** — a review
+    surface that prominently displays only that employee's messages (with agent responses and
+    activity as secondary, explorable context) so a reviewer can judge their prompting; it
+    applies no automated quality scoring. The per-user Prompt Feed is **off by default for every
+    enterprise tenant** — the default `tenant_policy.privacy_mode` is `aggregate_only`, which
+    exposes only aggregate, k-anonymized metrics and **no** per-user prompt content. It appears
+    only when the tenant has explicitly opted in to a prompt-review privacy tier (recorded policy
+    acknowledgement + audit, per
+    [`Enterprise-Control-Plane.md` §5.1](../../platform/specs/Enterprise-Control-Plane.md)) and
+    the viewer holds the authorized role (see
+    [Platform-Analytics.md](../../platform/specs/Platform-Analytics.md) §Per-User Prompt
+    Feed).
+  - **Account Menu** (upper-right corner):
+    - **Platform version**: User avatar/name dropdown with team and executor info
+    - **Local version**: Hamburger/settings icon (single user, no teams)
+    - See [Account Menu](#account-menu) section below for full specification.
+  - **Footer**: Keyboard shortcuts on left, "Agent Harbor v{version}" on right.
+
+- **Tasks**: Chronological list of recent tasks (completed, active, merged) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
+  - **Adaptive Grid Layout**: Task cards use an auto-fill responsive grid with `auto-fill grid with 320px minimum column width`. Cards adapt their size tier based on how many active tasks exist:
+    - **1 task (Hero)**: Full-width card with rich detail --- phase badge, elapsed time, phase-specific panels (research threads, feature catalog, milestone timeline), expanded activity log (up to 8 lines), larger typography (18px title, 12px metadata)
+    - **2--3 tasks (Expanded)**: Medium cards with phase badges, phase-specific panels, 5 activity lines, 15px titles
+    - **4+ tasks (Compact)**: Dense cards with inline phase badge, 3 activity lines, 13px titles
+    - Draft cards always span full width (not gridded)
+
+#### Task States
+
+Tasks display in different states with optimized heights:
+
+- **Completed**: Compact card (dimmed surface, checkmark icon) — no activity area needed
+- **Failed**: Compact card with red left-border accent
+- **Active**: Adaptive-height card driven by card size tier and execution phase
+- **Draft**: Variable height card with text area and controls (keyboard navigable, Enter to submit)
+
+#### Adaptive Card Sizing
+
+Cards intelligently scale based on task count. The parent container computes the `cardSize` prop:
+
+| Active Tasks | Card Size | Title | Activity Lines | Phase Panels      |
+| ------------ | --------- | ----- | -------------- | ----------------- |
+| 1            | hero      | 18px  | 8              | Full panels       |
+| 2-3          | expanded  | 15px  | 5              | Phase panels      |
+| 4+           | compact   | 13px  | 3              | Inline badge only |
+
+#### Phase-Specific Content
+
+Cards display different content sections depending on the current execution phase:
+
+- **Research phase**: Research Threads panel showing active/completed `ah research` and `ah ask` queries with status dots. Active threads pulse. Clicking a thread jumps to its session.
+- **Planning phase**: Feature Catalog panel showing status breakdown bar (proposed/approved/in-progress/completed) and top features by priority. Provides at-a-glance view of the feature catalog as it builds up.
+- **Implementation phase**: Milestone Timeline panel listing all milestones with status dots (completed with line-through styling, in-progress pulsing, pending dimmed). Current milestone highlighted.
+- **Review phase**: Standard activity with prominent feedback banner. Review status visible in executive summary.
+
+#### Task Feed Cards
+
+Each active task displays as a card with the following content:
+
+- **Phase badge**: Colored pill showing current execution phase (Research/Planning/Implementation/Review). Displayed prominently in hero/expanded, inline with progress bar in compact.
+- **Elapsed time**: Time since task started (hero/expanded only)
+- **Title**: Human-readable task description (truncated in compact, full in hero)
+- **Progress bar**: Clickable milestone progress indicator (opens TaskProgressViewer). Blue fill (not cyan — cyan reserved for feedback state).
+- **Current milestone**: Name of the milestone currently being worked on
+- **Executive summary**: One-line high-level status from the `:executive_summary:` property (max 120 chars). Updated by the Manager Agent. 11px in compact, 13px in hero.
+- **Phase-specific panels**: Research threads, feature catalog, or milestone timeline (see above). Only shown in hero/expanded size.
+- **Activity preview**: Last N lines of agent activity with elapsed time indicators (N depends on card size tier)
+- **Input state color coding**:
+  - **Blocked (needs input)**: Amber/warm accent border — agent has stopped and awaits response
+  - **Feedback requested**: Subtle cyan accent — agent is still working but has a question
+  - **Normal**: Standard card border
+- **Quick actions**: Stop, Cancel (contextual)
+- **Keyboard navigation**: Arrow keys (↑↓) navigate between cards
+  - **Keyboard-only selection**: Cards display blue border **ONLY when selected via keyboard**
+  - **Click behavior**: Click title to navigate to task details; click progress bar for TaskProgressViewer
+  - **Draft card keyboard behavior**: When a draft card is keyboard-selected:
+    - The task textarea automatically receives focus
+    - User can immediately start typing
+    - Pressing Enter submits the task (equivalent to clicking "Go" button)
+    - Arrow keys still navigate between cards (when textarea is not focused)
+- **Focus management**: Selecting a different card removes focus from any previously focused textarea
+  - **Textarea blur on navigation**: When navigating away from a draft card via keyboard, the textarea loses focus immediately
+  - **Viewport scrolling**: When keyboard navigation selects a card outside the current viewport, the UI automatically scrolls to make the card visible
+- **Dynamic shortcuts**: Footer shortcuts change based on current focus:
+  - **Draft textarea focused**: "Enter" displays as "Launch Agent(s)" (plural if multiple agents selected)
+  - **Session card selected**: "Enter" displays as "Review Session Details"
+  - **No selection**: Default shortcuts displayed
+- **Enter to open**: Pressing Enter while a session card is selected navigates to the task details page
+
+**Completed/Merged Card Layout (Compact - 2 lines):**
+
+Line 1: Status icon • Task title (clickable) • Action buttons
+Line 2: Repository • Branch • Agent • Timestamp • Change summary (N files +A -D)
+
+**Change Summary**: Completed/merged cards show the total impact:
+
+- Format: `{N} file(s) changed (+{added} -{removed})`
+- Example: `3 files changed (+42 -18)`
+- Matches the TUI card display format
+
+**Active Task Card Layout (Full - 5 lines):**
+
+Line 1: Status icon • Task title (clickable) • Action buttons
+Line 2: Repository • Branch • Agent • Timestamp (all on one compact line)
+Lines 3-5: **ALWAYS 3 fixed-height activity rows** (never empty, never more, never less)
+
+**Activity Row Requirements (Active Tasks Only):**
+
+- **Pre-populated from SSR**: Server fetches last 3 events for each active session during page generation
+- **Never shows "Waiting for agent activity"**: Always displays the 3 most recent events
+- **Fixed height rows**: Each of the 3 rows has fixed height (prevents UI "dancing")
+- **SSE updates scroll existing rows**: New events scroll up, oldest disappears, newest appears at bottom
+- **Height never changes**: Card height remains constant as events scroll
+
+**"Needs Follow-up" Indicator**: Tasks awaiting user input display a distinctive visual cue:
+
+- **Visual**: Accent-colored border and/or bell icon on the task card
+- **Trigger**: Agent has requested feedback or is paused waiting for user input
+- **Behavior**: Draws attention to tasks requiring user action
+
+#### Human Feedback System
+
+When an agent requests human feedback during a long-running task, the WebUI provides
+a structured interaction flow:
+
+**Feedback Request Activity Card** (in the timeline):
+
+- Appears as a distinct activity card with type label "FEEDBACK REQUEST"
+- Shows the agent's question prominently in a bordered container with `border-brand-primary` accent
+- If predefined choices are provided, renders radio-style option buttons for selection
+- Includes a textarea for free-text responses (always available, even when choices exist)
+- "Submit Response" button triggers response submission to the server
+- Status badge indicates the request state: pending (pulsing accent), responded (green check), expired (muted)
+- Timestamp of when the request was created
+
+**Feedback Response in Timeline** (after submission):
+
+- Displayed as a UserCard-like entry showing "YOU RESPONDED" title
+- Contains the user's selected choice (if applicable) and/or free-text response
+- Timestamp of when the response was submitted
+
+**Blocking Question Activity Card** (in the timeline — the agent is STOPPED):
+
+A synchronous, blocking `agentQuestion` (the third-party agent asked the user a question through
+its own mechanism and **blocked its own turn** until answered — see
+[Agent-Question-Automation.md](Agent-Question-Automation.md)) is distinct from an async feedback
+request: the agent is **not** still working, it is **stopped** waiting for this exact answer.
+When the question's category is **not** in the task's `--auto-answer` set (so the Manager will
+not answer it automatically), the WebUI surfaces it as an **inline, answerable card in the
+activity timeline**:
+
+- Type label **"AGENT QUESTION"** (distinct from "FEEDBACK REQUEST"), rendered with the
+  **blocked** visual treatment (amber/red pulsing accent, "Agent stopped — needs your answer"),
+  not the cyan "still working" accent used by feedback cards.
+- Renders the question prompt, and — per the question kind — radio options (single-choice),
+  checkboxes (multi-choice), a free-text field (free-form), or approve/reject buttons
+  (confirmation). Keyed off the proposed `SessionEvent::AgentQuestion` timeline event.
+- The human answers **inline**; on **Submit**, the answer is delivered through
+  `Session::deliver` and the agent **unblocks and continues** — the response then renders as the
+  "YOU RESPONDED" entry described above.
+
+**Inbox-on-stop.** If the session **stops / goes dormant** while a blocking question is
+unanswered, it is routed to the **Input-Required inbox** (see §Header Input Required Indicator /
+Input Required Modal) exactly like a session whose agent **ended its turn** awaiting user
+action. It lands in the **Blocked (agent stopped)** bucket — sorted ahead of async feedback
+requests — with the same amber/red pulsing highlight and "Needs your input" label used for
+ended-turn sessions. Answering from the inbox delivers through the same `Session::deliver` path
+(resuming the session if it went dormant). This reuses the `SessionAwaitingInput` →
+blocked-bucket / `WebUiInbox` routing in [Notification-Routing.md](Notification-Routing.md).
+
+**"Needs Follow-up" Badge** (on session cards in the task feed):
+
+- Small badge rendered next to the status indicator on SessionCardView
+- Text: "Needs Follow-up" (single pending) or "N pending" (multiple pending)
+- Uses `bg-brand-light` background with `text-brand-primary` text
+- Subtle CSS pulse animation draws attention to pending requests
+- Hidden when no feedback requests are pending
+
+**SSE Event**: The server emits a `feedback_request` event with payload:
+
+```json
+{
+  "id": "fb-uuid",
+  "question": "The agent's question text",
+  "choices": ["Option A", "Option B"],
+  "context": "Additional context for the user"
+}
+```
+
+Active tasks show live streaming of agent activity (3 fixed-height lines):
+
+- Thoughts: Single line with description
+- File edits: Single line with filename and diff stats
+- Tool usage: Single line showing tool name and status, or two lines (tool + indented last_line output)
+- **Live updates via SSE**: Active session cards continuously update by scrolling events upward as new events arrive
+
+**Draft Card Layout (Variable height):**
+
+- Text area for task description (expandable)
+- Single row of compact controls (repository, branch, model selectors + Go button)
+- Keyboard navigable: Arrow keys select, automatic focus on textarea
+- Enter key submits task when textarea is focused
+
+#### Task Entry Card (InstructionsCard)
+
+A single unified task entry component is used across all contexts — task feed,
+new task page, session activity chat, and fork points. This ensures a consistent
+user experience everywhere. The component is identical in all contexts, with
+only the "Fork Point" label and yellow accent added at fork points.
+
+Repository and branch selection is delegated to the manager agent and the
+Advanced Options Modal — not shown in the main action bar. This keeps the
+card clean and focused on the task description and model selection.
+
+An empty task card is always visible at the top of the task feed for immediate task creation:
+
+- **Always-visible text area** for task description with markdown support
+- **Single line of compact controls** below the text area:
+  - Left side: Agent Selector (displays agent software + model pairs, with arena modes)
+  - Right side: Save status indicator, context usage %, "Options" button (≡), "Go" button
+  - All controls fit on one row for a clean, horizontal layout
+- **Agent Selector** (ModelsDropdown component):
+  - Displays agent/model pairs (e.g., "Claude Opus 4.6", "Codex", "GPT-4o")
+  - Arena modes at the top of the dropdown, separated by a divider (see [ArenaMode.md](ArenaMode.md))
+  - Arena mode is mutually exclusive with individual agent selection — arena modes have a minimum count of 2 (a pair of agents to compare)
+  - Multi-select with per-agent instance counters (+/-)
+  - Selected agents appear as badges with inline −/+/× controls
+  - Consistent height whether empty or populated (no visual jumping)
+  - Width grows naturally as badges are added (w-fit), starts compact
+  - **Keyboard Navigation** (matches TUI agent selector in [TUI-PRD.md](TUI-PRD.md)):
+    - Clicking the control area or pressing any key opens the dropdown with focused filter input
+    - Typing filters the dropdown list in real time (fuzzy matching)
+    - Up/Down arrows navigate through filtered options, highlighting the current item
+    - Enter adds the highlighted option as selected (or toggles arena mode)
+    - Left/Right arrows adjust instance count for the highlighted item
+    - Escape closes the dropdown without changes
+  - **Dynamic Dropdown Positioning**: Dropdown opens above the control when the InstructionsCard is near the bottom of the viewport (task details), and below when near the top (fork points). Position is calculated dynamically based on available space.
+  - **Save Status**: A small, unobtrusive indicator (not a button-sized badge) — shown only when unsaved/saving/error, hidden when saved
+  - **Persistent Selection**: Last-used agent selection is persisted via `GET/PUT /api/v1/user/preferences/agent-selection` so choices made in the TUI are reflected in the WebUI and vice versa. On first load, the selector pre-populates from this endpoint.
+- **TAB navigation** between controls
+- **Multiple draft tasks** supported - users can have several draft tasks in progress, new ones inserted at the top. The delete/remove button on each draft card is only shown when there are 2 or more drafts on screen. When there is exactly 1 draft, the delete button is hidden since the user always needs at least one draft card.
+- **Auto-save drafts** to server and restore across sessions and devices (debounced, 500ms delay)
+- **Default values** from last used selections
+- **Context-sensitive keyboard shortcuts**:
+  - While focus is inside the new task text area, footer shows: "Enter Launch Agent(s) • Shift+Enter New Line"
+  - "Agent(s)" is plural if multiple agents are selected
+  - Enter key launches the task (calls Go button action)
+  - Shift+Enter creates a new line in the text area
+
+##### Task Description Text Area
+
+- **Multi-line editor** with auto-expand up to a maximum height
+- **Placeholder**: "Describe what you want the agent to do..."
+- **Auto-save indicator**: Visual indicator in bottom-right corner
+  - Unsaved (gray) → Saving... (yellow) → Saved (green) → Error (red)
+- **AI assistance indicator**: Shows when AI suggestions are available
+
+##### Repository Selector Details
+
+- **Dropdown with fuzzy search** using TOM Select
+- **Enterprise mode**: Curated list from workspace configuration
+- **Local mode**: Auto-populated from previously used repositories
+- **Validation state**: Shows reachability check status
+  - idle → validating (spinner) → valid (green check) → invalid (red X with error message)
+- **Recent repositories**: Quick access to recently used repos
+- **Repository-free option**: The selector always offers an explicit
+  "No repository" entry (`repo.mode = "none"`), which launches a
+  local-runtime task against an enrolled executor without a Git checkout.
+- **Default selection**: A newly created draft starts **repository-free**
+  (`repo.mode = "none"`). See the decision note under
+  [Branch Selector Details](#branch-selector-details).
+
+##### Branch Selector Details
+
+- **Shown only for drafts that have a repository.** When the selected
+  repository is the repository-free entry (`repo.mode = "none"`) the branch
+  selector is **not rendered at all** — a task with no checkout has no branch
+  to pick.
+- **Dropdown with fuzzy search** using TOM Select (when rendered)
+- **Live autocomplete** from git repository
+- **Branch caching**: Per-repository branch cache with debounce refresh
+- **Validation state**: Branch existence check
+- **Default**: Current branch or main/master — applies once a repository is
+  selected, not to the repository-free default.
+
+> **Decision note (repository-free default).** This behaviour was decided
+> deliberately; it is not drift. Commit `0d3a9a45f`
+> ("feat(drafts): persist repository-free task drafts") changed the new-draft
+> default from `repo: { mode: 'git', url: '', branch: 'main' }` to
+> `repo: { mode: 'none' }`. The previous default was **unpersistable**: an
+> empty `url` fails `url::Url::parse` in the drafts handler, so a draft
+> carrying it could never round-trip through `POST/PUT /api/v1/drafts`. It
+> only ever "worked" because the dashboard never sent it to the server.
+>
+> An earlier revision of this section required the branch selector to render
+> unconditionally with a `"Branch"` placeholder, and
+> [WebUI-Test-Scenarios.md](WebUI-Test-Scenarios.md) asserted the same. Those
+> requirements predate the repository-free default and were **stale**, not
+> violated: the implementation in
+> `webui/shared/src/components/task-feed/draft/DraftTaskCardView.tsx`
+> (`<Show when={props.selectedRepository?.mode !== 'none'}>`) is correct, and
+> this spec has been corrected to match it rather than the reverse.
+
+##### Agent Multi-Selector Details
+
+- **Multi-select interface** with instance counts
+- **Display format**:
+  - Single model: "Claude 3.5 Sonnet"
+  - Multiple models: "Claude 3.5 Sonnet, GPT-4o"
+  - With counts: "Claude 3.5 Sonnet ×2, GPT-4o"
+- **Instance controls**: +/- buttons to adjust instance count per model
+- **Model status**: Real-time availability indicators
+- **Model capabilities**: Hover tooltip with context window, pricing
+
+##### Arena Mode (Blind Model Comparison)
+
+Arena mode enables blind, head-to-head comparison of AI models with ELO-based
+pairing. See [ArenaMode.md](ArenaMode.md) for the full specification.
+
+- **Activation**: Arena options appear at the top of the model picker dropdown
+  (not as a separate toggle button). Options: Arena High Effort, Arena Balanced,
+  Arena Low Cost, Arena Random.
+- **Display**: When selected, model badge shows "Arena: Balanced" (or selected mode)
+  instead of specific model names. Models are revealed only after the user votes.
+- **Pairing**: Server-side, ELO-based pairing ensures comparable-strength models
+  compete. "Arena Random" disables ELO matching for truly random pairings.
+- **Active Card Display**: When running, card splits into side-by-side panes showing:
+  - Left pane: Primary agent (name, status, elapsed time, token count, output)
+  - Right pane: Opponent agent (same layout)
+  - Each pane has independent scrolling for output
+- **Resolution**: Winner/Loser determined by completion; user can "Keep" either result
+- **Card Title**: Prefixed with ⚔ when arena mode
+
+##### Advanced Options Modal
+
+Accessed via an Options button, the Advanced Options Modal provides:
+
+- **Execution strategy**: Auto (default), One-off, Planning, Research, Custom
+- **Max iterations**: For iterative strategies
+- **Review mode**: Enabled/disabled, parallel/sequential
+- **Timeout settings**: Session duration limits
+- **Delivery options**: Target branch, PR creation settings
+- **Context attachments**: Files to include in initial context
+- **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section-s8-deferred) below.
+
+##### Scheduling sub-section (S.8 DEFERRED)
+
+**Status**: backend REST surface (`POST
+/api/v1/scheduled-tasks/validate-schedule`) ships in S.3 with
+coverage in
+`crates/ah-rest-server/tests/scheduled_tasks_validate_rest.rs`.
+The WebUI component + debounced wiring + Playwright spec
+(`webui_options_dialog_previews_next_fires`) are deferred to a
+follow-up milestone; the implementing sub-agent did not have a
+browser session. See `milestones/Scheduled-Tasks.milestones.org`
+§S.8 \*\*\* Deferred work for the integration plan.
+
+When the operator expands the Scheduling sub-section of the Advanced
+Options Modal, the task entry card becomes a **Scheduled Task** editor:
+on submit, the WebUI POSTs to `/api/v1/scheduled-tasks` instead of
+`/api/v1/tasks`. Every other Advanced Options field carries over to
+the stored `task_spec`. See [Scheduled-Tasks.md](Scheduled-Tasks.md)
+for the full data model.
+
+- **Enable Scheduling**: Toggle switch. When off (default), the
+  remaining fields are hidden and the launch button stays as "Go".
+- **Schedule Spec**: Single-line text input accepting:
+  - 5-field POSIX cron (`"0 * * * *"`, `"@daily"`)
+  - ISO 8601 duration (`"PT2H"`, `"P1D"`)
+  - RRULE subset (`"FREQ=WEEKLY;BYDAY=MO"`)
+  - Natural-language hint (`"every hour"`, `"every weekday at 9am"`)
+- **Live preview**: As the operator types, a debounced (500ms) call to
+  `POST /api/v1/scheduled-tasks/validate-schedule` returns the
+  parsed canonical spec + the next 5 wall-clock fires in the
+  configured timezone. The preview panel renders:
+  - The canonical echo (`"Cron 0 9 * * 1-5 Europe/Berlin"`)
+  - A bulleted list of the next 5 fires (relative + absolute)
+  - Any parse errors inline (red, with the column index of the
+    offending token).
+- **Timezone**: Searchable IANA timezone picker (default `UTC`).
+  Includes a "Use my browser timezone" affordance that pre-fills the
+  detected `Intl.DateTimeFormat().resolvedOptions().timeZone`.
+- **Concurrency Policy**: Radio buttons — `Allow` (default), `Forbid`,
+  `Replace`. Hover tooltips explain each.
+- **Misfire Policy**: Radio buttons — `RunOnce` (default), `RunAll`.
+  Selecting `RunAll` reveals a numeric field for
+  `catch_up_window_secs` (default 21600).
+- **Jitter (secs)**: Numeric input 0..`scheduled_tasks.jitter_cap_secs`
+  (default 0). Inline help: "Adds a random delay up to N seconds to
+  each fire — useful when many scheduled tasks fire at the same
+  cron boundary."
+- **History Retention**: Two numeric inputs (`Max Completed Runs`,
+  `Max Failed Runs`; defaults 100 / 100).
+- **Natural-language Hint**: Optional free-text description stored
+  verbatim on the row (used by the dashboard view and the manager
+  agent).
+- **Name**: Human-friendly name (used in dashboards). Defaults to a
+  slug derived from the prompt's first sentence.
+
+When the operator submits, the launch button label changes to
+**"Schedule"**, the WebUI POSTs to `/api/v1/scheduled-tasks`, and
+the response is used to navigate to the **Scheduled Task Detail**
+page (see below).
+
+##### Autocomplete System
+
+The task description supports context-aware autocomplete following the TUI specification:
+
+**Triggers:**
+
+- **Files (`@`)**: Fuzzy search of repository files
+- **Workflows (`/`)**: Available workflows from `.agents/workflows/`
+- **Workspace terms**: Automatic suggestions from repository tokens
+
+**Visual Presentation:**
+
+- **Popup menu**: Vertical list of ranked suggestions below cursor
+- **Ghost text**: Inline suggestions displayed ahead of cursor (dimmed)
+- **Immediate opening**: Opens on trigger character with cached results
+- **Live updates**: Refreshes when background indexing completes
+
+**Interaction:**
+
+- **Tab**: Accept shared continuation or shortest completion
+- **Arrow Down/Up**: Navigate suggestions
+- **Enter**: Accept selected suggestion
+- **Escape**: Dismiss menu
+
+##### Task Launch Keyboard Shortcuts
+
+| Action         | Shortcut                   |
+| -------------- | -------------------------- |
+| Launch task    | Enter (in text area)       |
+| New line       | Shift+Enter                |
+| Open options   | Ctrl+Shift+O / Cmd+Shift+O |
+| Next field     | Tab                        |
+| Previous field | Shift+Tab                  |
+| Dismiss        | Escape                     |
+
+#### Task Details Page
+
+Clicking on any task card navigates to a task-specific details page (route-linked), preserving browser history for back/forward navigation:
+
+- **Header**: Task ID, status, repository, agent, timestamps, duration
+- **Layout**: Header plus a three-column design with collapsible sidebars
+  - **Header**: Contains sidebar toggle buttons and session breadcrumbs
+    - **Left Toggle**: VS Code-style sidebar icon (left edge of header bar), toggles task list panel
+    - **Right Toggle**: VS Code-style sidebar icon (right side), toggles files/diff panel
+    - **Session Breadcrumbs**: Displayed in the header alongside the Agent Harbor logo
+      - **Session Graph Model**: Sessions within a task form a directed acyclic graph (DAG), not a simple tree:
+        - **Branching**: A session can spawn child sessions (e.g., implementation → reviewers)
+        - **Merging**: A session can have multiple parents (e.g., supervisor merges implementation + review outputs)
+        - **Compaction continuations**: When an agent's context is compacted, the continuation session is the same logical session in a new context window. Compaction is visually indicated (not hidden) so users can inspect the starting prompt after compaction and understand where context boundaries fell.
+        - **Parallel roots**: Multiple agents starting independently on the same task create multiple root sessions
+      - **Breadcrumb Bar**: Three-segment format: "workspace → task description → fork name [progress bar]"
+        - **Workspace**: Clickable, navigates to dashboard
+        - **Task description**: Human-readable task title (generous width, truncates with ellipsis). Copy button next to it copies the VCS branch name.
+        - **Fork name**: The currently viewed execution fork. Default name matches the selected agent name (e.g., "Claude Opus 4.6"). When the user explicitly forks the timeline, Agent Harbor assigns a descriptive fork name. No dropdown chevron — the fork name is plain text.
+        - **Progress bar**: Compact progress indicator (h-1, matches sidebar style) with "N/M" count. Clicking opens the **Task Progress Viewer** popup which contains both Milestones and Sessions views with a toggle switch.
+      - **Compaction Inspection**: When viewing a compaction continuation session:
+        - The activity timeline shows a **compaction boundary card** at the top: "Context compacted — continued from [session]" with a clickable link to the prior segment
+        - An expandable section shows the **starting prompt after compaction** — the summary/context that was injected to bootstrap the continuation session
+        - The breadcrumb shows the segment number: "Implementation (2/3)" indicating part 2 of 3 compaction segments
+      - **Session Navigator Dropdown**: Clicking the dropdown chevron opens a grouped navigator showing all sessions for the current task:
+        - **Grouped by role**: Manager, Implementation, Reviews, Coordination, Research
+        - **Status indicators**: Colored dots (green=completed, cyan-pulse=active, red=failed, gray=queued)
+        - **Compaction display**: Continuations shown as a chain within the session entry. Each compaction segment is individually clickable. A compaction icon (⟳ or chain-link) visually distinguishes compaction transitions from true forks. Clicking a segment navigates to that session and shows the compaction boundary card with starting prompt. Segment count displayed, e.g., "Implementation (part 2 of 3)".
+        - **Merge indicators**: Sessions with multiple parents show a merge icon; hover reveals parent names
+        - **Indentation**: Child sessions indented under parents within the same role group
+        - **Current session**: Highlighted with brand accent
+      - **Auto-generated Names**: Session names generated by summarizing the branching prompt or defaulting to the role name
+
+      ##### User Interactions
+
+      | Action                                                                  | Behavior                                                                        |
+      | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+      | Click workspace link in breadcrumb bar                                  | Navigate to the task list / dashboard view                                      |
+      | Click a parent session name in the breadcrumb bar                       | Navigate to that session's activity timeline                                    |
+      | Click the dropdown chevron on the current session                       | Open/close the Session Navigator dropdown                                       |
+      | Click a session entry in the dropdown                                   | Navigate to that session's activity timeline; dropdown closes                   |
+      | Click a compaction segment pill in the dropdown                         | Navigate to that specific compaction segment; show its compaction boundary card |
+      | Hover over a merge node icon in the dropdown                            | Tooltip shows "Merges: [parent session names]"                                  |
+      | Click outside the dropdown                                              | Close the dropdown                                                              |
+      | Press Escape while dropdown is open                                     | Close the dropdown                                                              |
+      | Click the "continued from [session]" link in a compaction boundary card | Navigate to the prior compaction segment                                        |
+      | Click the expand toggle on a compaction boundary card                   | Expand/collapse the starting prompt after compaction                            |
+      | Hover over a status dot in the dropdown                                 | Tooltip shows status text (e.g., "Running", "Completed")                        |
+      | Click a role group header in the dropdown                               | Collapse/expand that role group (optional, for large session counts)            |
+      | Click a leaf agent avatar in the live-agents row                        | Retarget the bottom Instructions Card and activity panel to that session        |
+      | Click the chevron next to the Manager avatar                            | Open/close the Manager-message popup                                            |
+      | Press Ctrl+M / ⌘M anywhere on the task details page                     | Open the Manager-message popup and focus its textarea (no-op while typing)      |
+      | Click outside the Manager popup                                         | Close the Manager popup                                                         |
+      | Press Escape while the Manager popup is open                            | Close the Manager popup                                                         |
+
+      ##### Active Agents Row & Manager Popup
+
+      Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** appended at the tail of the path:
+      - **Live count**: an `{N} live` label at the leading edge of the pill (e.g., `4 live`).
+      - **Leaf avatars**: one small circular chip per non-Manager active session. Each chip uses the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning) and shows a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`). A small pulsing status dot in the lower-right corner indicates `running`. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator dropdown, but one click away.
+      - **Manager chip + chevron**: the Manager session is rendered last and wrapped in a purple bordered group containing the avatar (purple `MG` glyph) plus a small chevron-down. The chevron toggles a popup dedicated to sending follow-up instructions to the Manager.
+
+      The popup is anchored to the chevron and:
+      - Has a purple-tinted strap with the Manager avatar, the label `Manager — {session label}`, and a right-aligned hint `⇧ Appends to .ah/instructions.md`. A close button (×) dismisses it.
+      - Contains an Instructions Card with the full feature set (model selector, context-window indicator, advanced options, attachments, autocomplete) — the same component used for leaf-session follow-ups, just re-pointed at the Manager.
+      - Submits a message by appending it to the task's `instructions` Context File (`POST /api/v1/tasks/{taskId}/context-files/instructions/append`). The next Manager heartbeat reads the inbox and routes accordingly. See [Long-Horizon Task Execution §Context Files API](Long-Horizon-Task-Execution.md#context-files-api).
+      - Stays open on submission error so the user can fix the message and retry. Closes on successful append, click-outside, the strap close button, or Escape.
+
+      The **task title** in the breadcrumb is the only `flex-1 min-w-0` element in the top bar: when the page is narrow (deep DAGs, many live agents, or a small viewport) the title is the first thing to truncate so the live-agents pill, Manager chevron, search box, and other top-bar controls remain visible at their natural width.
+
+      Backing data: the live-agents projection is derived from `GET /api/v1/tasks/{id}/sessions` by keeping the Manager (always shown when present) plus any leaf session whose status is actionable (`running`, `paused`, `queued`). The same endpoint feeds the Session Navigator dropdown.
+
+      ##### Session Graph as History Navigator
+
+      The Session Graph is not just a status display — it is the primary tool for examining development history and forking from any point. The currently viewed session determines what the activity timeline and file diff panel show.
+      - **Current session highlight**: The session whose activity and file state are currently displayed has a strong visual highlight — left cyan accent border, cyan-tinted background, and a "viewing" label. This makes it immediately obvious which point in the execution history the user is examining.
+      - **Click to navigate**: Clicking any session in the graph switches the activity timeline and diff panel to show that session's agent activity and corresponding file state (filesystem snapshot at that point in time).
+      - **Fork from any point**: After navigating to a historical session, the user can fork — creating a new session branch from that point with a new prompt. This enables trying alternative approaches without losing the original execution history.
+      - **Parallel implementations side by side**: When multiple agents run the full execution loop independently (e.g., arena mode), their histories are displayed in side-by-side columns sharing the Manager root. The user can click sessions in either column to compare their approaches, file states, and review outcomes.
+
+      ##### Session Data Model (for Navigation)
+
+      Each session exposed via `GET /api/v1/tasks/{id}/sessions` includes:
+
+      | Field                | Type     | Description                                                                        |
+      | -------------------- | -------- | ---------------------------------------------------------------------------------- |
+      | `id`                 | string   | Session UUID                                                                       |
+      | `name`               | string   | Display name (auto-generated from prompt or role)                                  |
+      | `parent_session_ids` | string[] | All parent sessions (empty for roots, multiple for merge nodes)                    |
+      | `continues_from`     | string?  | If compaction continuation, the session it continues                               |
+      | `compaction_prompt`  | string?  | The starting prompt injected after compaction (for inspection)                     |
+      | `role`               | string?  | Session role: manager, implementation, coordinator, reviewer, supervisor, research |
+      | `status`             | string   | Session status: queued, running, completed, failed, cancelled                      |
+      | `iteration`          | number?  | Loop iteration number                                                              |
+      | `created_at`         | string   | ISO timestamp                                                                      |
+
+  - **Left Column** (collapsible, ~280px): Task list sidebar
+    - **New Task Button**: At top of sidebar, clicking opens a fresh center column with InstructionsCard for creating a new task
+    - **Task List**: Compact single-line task entries with status dot (color-coded), truncated prompt, and optional progress bar
+    - **Selected State**: Active task highlighted with brand accent
+  - **Center Column** (always visible): Agent activity timeline with chat interface
+    - **View switch (Activity ⇄ Terminal)**: The center panel has two switchable modes — the structured **Activity timeline** (default) and a **live Terminal** panel showing the session's raw native TUI. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
+    - **Live Terminal panel (xterm.js)**: A browser terminal (xterm.js) attached to the session's raw PTY stream.
+      - **Output**: Renders the raw terminal bytes — backlog then live — from the session's PTY stream, reusing the mechanisms that already exist. The read-only stream is the existing `GET /api/v1/sessions/{id}/pty` (SSE emitting base64 `PtyData` / `PtyResize` frames); the terminal decodes and writes them to xterm.js. For finished/recorded sessions there is nothing new to build: the **AHR file already precisely recreates the native TUI** (its `RecData`/`RecResize` records replayed through the vt100 model), so the panel replays the recording read-only via the same path as `ah agent replay`.
+      - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel fit-scales the font down (or offers horizontal scroll), and letterboxes/centers when the column is larger than the grid. Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
+      - **Interaction**: For live sessions the panel is interactive like attaching to a tmux pane — keystrokes are sent back to the running agent's TTY. Because SSE is output-only, interaction uses a **bidirectional WebSocket** `WS /api/v1/sessions/{id}/terminal` (contract in [REST-Service/API.md](REST-Service/API.md)) that carries `PtyData`/`PtyResize` out and keystrokes in, bridging the server's session PTY fan-out (`TaskSocketHub`) outbound and the input-injection path (`InjectInput`) inbound — the same session-socket follower mechanism the terminal SessionViewer and `ah show-sandbox-execution` use (see [`Command-Execution-Tracing.md`](Command-Execution-Tracing.md), [`ACP.md`](ACP.md) §Command Execution & Terminals). Resize is **not** sent by default (see Terminal size & column layout); an interactive session MAY offer an explicit opt-in "resize agent to fit" action that sends a `PtyResize`, but it affects the agent and every attached viewer, so it is never automatic.
+      - **Multiple viewers**: Multiple browser terminals (and native followers) may attach to the same session simultaneously; each receives backlog + live output and any of them can type — consistent with the multi-follower model.
+      - **Security**: Interactive input to a live agent's TTY is privileged; the WebSocket is gated by session ownership/authorization, and read-only viewers (no input capability) are supported for shared/observer access.
+      - **Click-to-open in the terminal**: File paths in the xterm.js buffer are linkified from the executor's source map, which arrives as ordinary session events on the existing `GET /api/v1/sessions/{id}/events` stream (`RecAgentEvent` link-span records) and is overlaid on the terminal grid by `anchor_byte` — the same correlation snapshot indicators use, no new PTY frame. Clicking opens in the files/diff sidebar via the same map-driven logic as activity-text links (see [`Click-To-Open-File.md`](Click-To-Open-File.md)).
+    - **Event Timeline**: Scrollable, time-travel-enabled activity stream
+      - **Event Types**: Thinking events, tool usage, file edits, status updates
+      - **Live Updates**: SSE-powered real-time streaming of agent activity
+      - **Auto-scroll**: Automatically scrolls to show latest activity (can be paused for time-travel)
+      - **Event Details**: Expandable details for complex events (tool outputs, file changes)
+      - **Hover Indicators**: Mouse hover between cards shows a horizontal line with "Branch here" label and branch icon
+      - **Click-to-Branch**: Clicking the branch indicator moves the InstructionsCard inline into the timeline at that position (with fork mode styling — yellow accent border and "Fork Point" label). The bottom InstructionsCard is hidden. Entering a new prompt starts a sub-session from that moment.
+      - **Edit-to-Branch**: Previously sent instructions/prompts feature an edit button turning them into the standard chat box, allowing the prompt to be edited and resent. This is another way to start a sub-session.
+      - **Scroll Shadows**: Gradient overlays at top/bottom of the scrollable timeline area, fading in/out based on scroll position to indicate more content above/below
+      - **Activity Card Types**: Cards use a chat-style layout with sender avatar and name (e.g., "Opus 4.7", "You", "Alice"). No visible borders between cards — alternating subtle background tints provide visual rhythm. Controls (copy, expand, timestamp) appear on hover.
+        - **THOUGHT Card**: Agent thinking, markdown-rendered, neutral style
+        - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
+          - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
+          - **Command Name Coloring**: Each command name in the command line is colored by its exit status: green (`--status-success`) for exit 0, red (`--status-error`) for non-zero, gray (`--text-muted`) for skipped/not executed, cyan pulsing for currently running
+          - **Pipeline Byte Indicators**: For pipelines (`cmd1 |1.2K| cmd2`), byte count labels are rendered inline between doubled pipe characters (e.g., `|1.2K|`), showing how much data flowed through each pipe. This inline placement works correctly with multi-line pipelines since it doesn't require vertical space between lines.
+          - **No Redundancy**: The command is displayed exactly once — the syntax-highlighted command line with status-colored command names replaces the separate pipeline visualization and exit code display
+          - **Stderr Differentiation**: Show stderr output with distinct styling (e.g., red prefix or separate section)
+          - **Output Display**: Truncated/expandable output with line numbers, inspect button showing total bytes and line count
+        - **EDITED Card (File Modifications)**: List of modified files with file icon, path, and git-style `+A -D` stats per file. Subtle separators between entries. No total summary row. Click file to scroll to diff in right panel.
+          - **File-path links (all activity text)**: Beyond the structured file lists in EDITED/READ/DELETED cards, file paths anywhere in activity text — thought content, tool output, and native-output blocks — arrive **already resolved to links**: because agents cite relative and partial paths and the browser has no workspace file list, the **executor** driving the session (co-located with the workspace) eagerly resolves paths (filename-index match at the viewed snapshot) and ships a **sidecar source map** with the content — relayed to the browser by the Agent Harbor server/daemon, which brokers but does not resolve (see [`Click-To-Open-File.md`](Click-To-Open-File.md)). The WebUI consumes the map to render links before display. Clicking a link opens it in the right files/diff sidebar: the diff for a modified file (the existing `handleFileClick` → session-diff path), or read-only content (`GET /api/v1/sessions/{id}/files/content/*path`) for an unmodified file. Links with multiple candidate targets open a small popover; text with no target is not a link.
+        - **READ Card**: List of read files with file icon, path, and line ranges (e.g., "lines 50-100"). Same row layout and separator style as EDITED card for visual consistency.
+        - **DELETED Card**: "DELETED" label header, deleted filenames with removal summary, red accent
+        - **TASK COMPLETED Card**: "TASK COMPLETED" label, summary of accomplishments with markdown and code blocks, prominent success accent
+        - **User Instructions Card (YOU WROTE)**: "YOU WROTE" or user name in collaborative mode, user's input message, primary accent color, optimistic state spinner while awaiting server confirmation
+          - **Optimistic Display**: Card appears immediately when user submits, with spinner until server confirmation
+          - **Confirmed State**: Spinner replaced with checkmark once server acknowledges the message
+        - **PLAN Card (Todo List)**: "PLAN" label header, displays agent's current task plan
+          - **Entry List**: Numbered or bulleted list of planned tasks
+          - **Status Indicators**: Pending (○), In Progress (●), Completed (✓) for each entry
+          - **Priority Display**: High priority items may have visual emphasis
+          - **Update Mode**: When `is_update=true`, shows as incremental update rather than full replacement
+      - **Hero Card (Active State)**: The currently executing action, always docked below the scroll area
+        - **Position**: Always docked above the Instructions Card, outside the scrollable timeline. Not rendered inline in the timeline.
+        - **Style**: Minimal left accent border (`border-l-2 border-l-cyan-400`), bottom gradient line. No status bar or badge.
+        - **Time display**: Elapsed duration (e.g., "00:45") shown on hover in the card's control area alongside copy button and timestamp. No always-visible timer.
+        - **Stop button**: Shown on hover in the card's control area
+      - **Card Control Box**: Each activity card has a control box in the header, visible on hover
+        - **Copy button** (❐): Copy card content to clipboard
+        - **Expand button** (▼): Toggle expanded/collapsed view
+        - **Timestamp**: HH:MM format, dimmed
+        - **Elapsed time** (hero card only): MM:SS format, shown alongside timestamp on hover
+      - **Forking Behavior**: Users can branch the session by repositioning the Instructions Card
+        - **Fork tooltip**: "Click here to fork" appears on hover between cards
+        - **Dimmed events**: Events after fork point are rendered dimmed
+        - **Branch creation**: Submitting instructions from a fork point creates a new session branch
+      - **Timeline Search Mode**: Incremental search within the activity timeline
+        - **Trigger**: Ctrl+F or `/` shortcut
+        - **UI**: Search input replaces footer temporarily
+        - **Navigation**: Ctrl+G next, Ctrl+Shift+G previous
+        - **Highlighting**: Matching cards/text highlighted
+      - **Footer Shortcuts**: Context-sensitive shortcuts displayed at bottom
+        - **Timeline focused**: "↑↓ Navigate • Enter Expand • Ctrl+↑↓ Move Fork • Ctrl+F Search • Ctrl+M Message manager"
+        - **Input focused**: "Enter Send • Shift+Enter New Line • Esc Cancel"
+        - **Search active**: "Enter Next • Shift+Enter Prev • Esc Cancel"
+        - The Ctrl+M / ⌘M hint is shown only on task-details routes; it uses the same kbd styling as every other footer shortcut (no special color).
+      - **Instructions Card (User Input)**: A persistent input area for providing instructions to the active agent
+        - **Position**: Below the Hero Card, or movable for forking
+        - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
+        - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
+        - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
+          - **Visual Progress**: Circular progress indicator showing percentage used
+          - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
+          - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
+          - **Hover Detail**: Tooltip with full breakdown and cost estimates
+      - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
+        - **Context Window Indicator** (upper right corner): Advanced token usage tracking
+          - **Visual Indicator**: Circular progress indicator with percentage display
+          - **Color Coding**: Green (0-60%), Yellow (60-80%), Red (80-100%)
+          - **Detailed Tooltip**: Hover shows breakdown (input/output tokens, remaining capacity, cost estimates)
+            - **Model Performance**: The hover tooltip shows real-time metrics display
+              - **Response Time**: Average response time for current model
+              - **Tokens per second**: Running average of the observed TPS
+              - **Success Rate**: Track successful vs failed responses
+              - **Cost Tracking**: Real-time cost accumulation with budget warnings
+          - **Model Comparison**: Side-by-side model performance metrics
+          - **Real-time Updates**: Updates as messages are sent/received
+        - **Context Management Panel** (upper left corner): Comprehensive context controls
+          - **File Context Selector**: Advanced file picker with search, showing as a small popup window when triggered
+            - **Fuzzy Search**: Type-ahead search across workspace files
+            - **File Preview**: Hover preview of file content before adding to context
+            - **Inclusion Modes**: Full file, markdown sections (heading and nested sub-headings), or line range selection
+            - **Batch Operations**: Select entire directories
+            - **Context Impact**: Shows token count for each file before adding
+          - **Tool Configuration**: Granular tool enablement (popup window when activated)
+            - **Tool Toggle Grid**: Visual grid of available tools with on/off switches
+            - **Tool Categories**: Grouped by function (file ops, search, terminal, web)
+            - **Tool Dependencies**: Visual indicators for tool dependencies
+            - **Custom Tool Sets**: Save/load tool configurations for different tasks
+          - **Attachment Manager**: Multi-modal content attachment
+            - **File Attachments**: Drag-and-drop files with preview and size warnings
+            - **Image Attachments**: Screenshot and image paste support with thumbnails
+            - **Content Preview**: Expandable previews for attached files
+            - **Attachment Limits**: Clear indicators for size/token limits
+            - **Batch Attachments**: Select multiple files for bulk attachment
+        - **Model Management** (lower left corner): Advanced AI model controls
+          - **Model Selector**: Dropdown with model capabilities and status
+            - **Model Cards**: Rich model information on hover (context window, capabilities, pricing)
+            - **Model Status**: Real-time availability and performance indicators
+            - **Model Switching**: Seamless switching between models mid-conversation
+            - **Instance Management**: Control number of parallel model instances
+        - **Message Composer** (lower right corner): Advanced message input with rich features
+          - **Multi-line Editor**: Auto-expanding text area with syntax highlighting
+            - **Code Blocks**: Syntax highlighting for code snippets
+            - **Auto-complete**: Intelligent suggestions for file paths, function names, APIs
+              - Escape hides the menu until another character is entered in the composer
+              - Popover uses rounded borders consistent with task cards
+              - Popover background inherits the application theme and supports user customization
+              - Caret movement re-evaluates completions using only the text from the trigger character (`@` or `/`) to the caret on the same line. If no trigger is found, no fuzzy matches exist, or the only match equals the typed token, the menu stays hidden
+          - **File Integration**: Seamless file referencing and inclusion
+            - **File Path Completion**: Type `@` to trigger file path autocomplete
+            - **File Preview Popup**: Hover over file references to see content
+            - **Quick File Insert**: Click file references to insert full content
+          - **Rich Attachments**: Support for multiple attachment types
+            - **Drag & Drop Zone**: Visual drop zone for files and images
+            - **Paste Support**: Paste images and formatted content directly
+            - **Screenshot Tool**: Built-in screenshot capture for visual context
+          - **Send Controls**: Advanced message submission options
+            - **Send Button**: Primary send action with loading states
+            - **Keyboard Shortcuts**: Enter (send), Shift+Enter (new line), Ctrl+Enter (send without formatting)
+            - **Draft Mode**: Anything typed in the chat box is auto-saved for later completion
+        - **Real-time Features**: Streaming and interactive response handling
+          - **Streaming Responses**: Real-time token-by-token response display
+          - **Interactive Responses**: Click on code blocks, file references, tool calls
+          - **Response Interruption**: Cancel long-running responses
+          - **Response Branching**: Create alternative responses from any point
+        - **Search & Navigation**: Advanced chat exploration tools
+          - **Message Search**: Full-text search across chat history
+          - **Thread Navigation**: Jump between conversation threads
+          - **Export Options**: Export conversations as markdown/PDF
+        - **Accessibility & UX**: Comprehensive accessibility and user experience
+          - **Keyboard Navigation**: Full keyboard control of chat interface
+          - **Screen Reader Support**: Proper ARIA labels and announcements
+          - **High Contrast Mode**: Support for accessibility color schemes
+          - **Mobile Responsiveness**: Touch-friendly interface for mobile devices
+  - **Right Column** (collapsible, flexible width): Interactive diff code viewer
+    - **Diff Header**: Clickable "N files changed" summary with file list popup
+      - **File List Popup**: Shows changed files with status dots, click to scroll to that file's diff
+      - **Pin Toggle**: Pin the file list to keep it visible while scrolling
+    - **Unified Diff View**: All modified files displayed sequentially in single scrollable view
+    - **File Headers**: Each file section starts with a compact header showing:
+      - **File Path**: Full repository path to the file
+      - **Change Summary**: Lines added/removed, file size changes
+      - **Expand Button**: "Load Full File" button to show entire file content
+      - **Collapse Button**: Can undo expansions done through the expand button and reduce the file view to just the header
+      - **Navigation Links**: Previous/Next file navigation buttons
+    - **Diff Display**:
+      - **Compact Mode** (default): Shows only changed sections with context lines
+      - **Context Lines**: 3 lines before/after each change by default
+      - **Line Numbers**: GitHub-style line numbers with additions/deletions
+      - **Syntax Highlighting**: Code syntax highlighting for all file types
+      - **Word Diff**: Highlighted intra-line changes (additions/deletions within lines)
+    - **Interactive Controls**:
+      - **Expand Sections**: Click "+ N more lines" to load additional context
+      - **Collapse Sections**: Click "- N lines" to return to compact view
+      - **File Navigation**: Click on any file in the left panel to scroll to that file's diff
+      - **Scroll Synchronization**: Left panel file selection highlights corresponding diff section
+      - **Download Options**: Download individual file diffs or complete patch
+    - **Performance Features**:
+      - **Virtual Scrolling**: Only renders visible portions of large diffs
+      - **Lazy Loading**: Diff sections load as they come into view
+      - **Memory Management**: Large file diffs are loaded on-demand
+
+- **Actions**: Pause/Resume, Archive (Delete available through a dropdown menu triggered from the Archive button), Open IDE (positioned in top-right corner)
+
+#### Task/Session Model & Feedback UI
+
+Supporting long-horizon task execution with multi-session management and human feedback integration.
+
+##### Task/Session Hierarchy
+
+A **Task** is the user's unit of work that may spawn multiple **Sessions**:
+
+```
+Task: "Implement user authentication with JWT"
+├── Session 1: Planning (completed)
+├── Session 2: Implementation (completed)
+├── Session 3: Review + Fixes (in progress)
+└── [Pending feedback: 1]
+```
+
+##### Task Details Header
+
+Enhanced task header showing session information:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Task: Implement user authentication with JWT              [▸] [⏸] [×]   │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Status: Running • Session 3 of 3 • 2h 15m elapsed • 🔔 1 pending        │
+│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB                     │
+│ Sessions: [Session 1 ✓] [Session 2 ✓] [Session 3 ▸ active]              │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+The status line carries two session-health chips:
+
+- **⛨ N halts prevented** — the running count of prevented halts for the session: every
+  time Agent Harbor kept the session progressing via anti-halting, the LLM proxy's silent
+  recovery, a loop-driver restart, or a Manager reply. Definition and counting in
+  [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md); this chip replaces the former raw snapshot
+  count. Clicking it opens the [Session Analytics](Session-Analytics.md) session view.
+- **◳ N changes recorded · S MB** — the session's recorded-change count (filesystem
+  snapshots, one per top-level tool execution) and the disk space they consume (see
+  [Session-Analytics.md](Session-Analytics.md) §Snapshots & disk footprint). Clicking it
+  opens the recorded-changes management surface (the [AgentHarborFS Snapshot Browser](#agentharborfs-snapshot-browser),
+  which supports deleting recorded changes to reclaim disk space).
+
+##### Session Tabs/Pills
+
+Visual indicators for sessions under a task:
+
+- **Completed** (✓): Green checkmark
+- **Active** (▸): Blue animated indicator
+- **Failed** (✗): Red X
+- **Queued** (○): Gray outline
+
+Clicking a session tab switches the activity timeline to that session's history.
+
+##### Feedback Request UI
+
+When an agent requests feedback, a notification badge appears and a feedback panel slides in.
+
+**Feedback Types:**
+
+| Type           | UI Element             | Response              |
+| -------------- | ---------------------- | --------------------- |
+| `question`     | Text input             | Free-form text        |
+| `options`      | Radio/checkbox buttons | Selected option ID(s) |
+| `confirmation` | Yes/No buttons         | Boolean               |
+| `information`  | Acknowledge button     | Acknowledgment        |
+
+**Feedback Panel Layout:**
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ 🔔 Agent Feedback Request                                      [×]   │
+├──────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│  Which authentication method should we use?                          │
+│                                                                      │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ [View Detailed Comparison →]                                   │  │
+│  │                                                                │  │
+│  │ The agent has prepared a detailed comparison of the options    │  │
+│  │ with screenshots, architecture diagrams, and benchmark data.   │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                                                      │
+│  ○ JWT Tokens                                                        │
+│    Stateless, good for APIs and mobile apps                          │
+│                                                                      │
+│  ○ Session Cookies                                                   │
+│    Traditional approach, simpler server-side                         │
+│                                                                      │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │ Additional comments (optional)                                 │  │
+│  │                                                                │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+│                                                                      │
+│  Expires in: 23h 45m                          [Cancel] [Submit]      │
+│                                                                      │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+**Rich Content View:**
+
+Clicking "View Detailed Comparison" opens the agent's prepared HTML content in:
+
+- **Embedded iframe**: Within the WebUI for simple content
+- **New tab/window**: For complex content with live previews
+
+Content is served from: `GET /api/v1/tasks/{id}/feedback/{fid}/`
+
+**Feedback Queue:**
+
+When multiple feedback requests are pending:
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ 🔔 Pending Feedback (3)                                              │
+├──────────────────────────────────────────────────────────────────────┤
+│ 1. Authentication method choice              [Expires: 23h] [Open →] │
+│ 2. Database schema approval                  [Expires: 47h] [Open →] │
+│ 3. UI layout preference                      [Expires: 71h] [Open →] │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+##### Feedback Indicators
+
+**Task Feed Badge:**
+
+- **Badge**: Orange bell icon with count
+- **Tooltip**: "N feedback requests pending"
+
+**Global Notification:**
+
+- **Badge**: Bell icon in top navigation
+- **Dropdown**: Quick access to all pending requests
+
+##### Feedback Submission Flow
+
+1. User opens feedback request
+2. Views rich content (if provided)
+3. Selects option(s) or enters response
+4. Optionally adds comment
+5. Submits response
+6. UI shows confirmation
+7. Agent receives response via SSE/ACP
+
+#### Workspace Navigation
+
+The WebUI exposes workspace awareness through a lightweight switcher in the navbar,
+allowing users to see and change the active workspace context.
+
+**Workspace Switcher** (navbar dropdown):
+
+- Positioned in the navbar between the logo/title area and the navigation links
+- Displays the current workspace name as a clickable dropdown trigger
+- Click opens a dropdown listing all registered workspaces:
+  - Each entry shows workspace initials (two-letter avatar), name, and repository count
+  - The default workspace is sorted first, remaining sorted alphabetically
+  - A "Create Workspace" option appears at the bottom of the list
+- Selecting a workspace switches the active context (task feed, sessions, etc.)
+- Single-workspace deployments show the workspace name without dropdown behavior
+
+**Workspace Detail Panel**:
+
+- Accessible from the Settings page or by clicking a workspace name in the switcher
+- Shows workspace name, slug, creation date, default status
+- Lists all repositories within the workspace with name, path, and default branch
+- Provides workspace settings (rename, set as default)
+
+**Workspace Creation Flow**:
+
+1. User clicks "Create Workspace" from the switcher dropdown
+2. Modal appears with workspace name input
+3. Validation: name must be 2-50 characters, no leading/trailing whitespace
+4. On submit, workspace is created and becomes the active workspace
+5. User is redirected to configure repositories for the new workspace
+
+#### Global Controls
+
+#### Filter Bar
+
+A compact filter bar sits between draft cards and existing task cards:
+
+- **Layout**: Single horizontal line with integrated controls
+- **Controls**: Repository filter, Status filter, Creator filter (for multi-user mode)
+- **Display**: `Existing tasks  Repo [all]  Status [all]  Creator [all]`
+- **Behavior**: Clicking a filter opens an inline dropdown
+- **Keyboard**: Tab navigates between filters, Enter/Space toggles selection
+- **Styling**: Subtle separator line, filters highlighted when active
+
+- **Search/Filter bar**: Global search across tasks with filters for status, agent, repository
+- **Settings panel**: Theme selection (light/dark), IDE preferences, repository management
+- **Enterprise administration**: In Platform Mode (the hosted, multi-tenant commercial plane)
+  there is **no** generic customer WebUI "Admin panel" for tenants/fleet/hosts. Responsibilities
+  split three ways:
+  - **Customer settings (stay in the WebUI):** theme/IDE preferences, repository management, and
+    per-user agent/model selection.
+  - **Enterprise Admin Console (`/settings/enterprise`):** the customer-facing enterprise
+    controls — SSO, SCIM, members & roles, access policies, audit/SIEM, Customer Lockbox,
+    residency/privacy, quota policy, SLA/DR — specified in
+    [`Enterprise-Admin-Console.md`](../../platform/specs/Enterprise-Admin-Console.md).
+  - **Operator-only (absent from the customer WebUI entirely):** tenant lifecycle
+    (create/suspend/offboard/erase), fleet/capacity, and host/runtime-pool management live in the
+    back-office [`Operator-Console-PRD.md`](../../platform/specs/Operator-Console-PRD.md) on the
+    separate operator origin; a self-hosted deployment's own operators use that operator surface,
+    not a customer panel.
+
+  Route-level tests assert that tenant-lifecycle, fleet, and host-management routes/controls are
+  absent from the customer WebUI and that their APIs reject customer tokens.
+
+#### Scheduled Tasks View (PLANNED)
+
+The Scheduled Tasks view is a sibling of the regular task feed,
+reachable via the dashboard sidebar (icon: clock) or the
+`/scheduled-tasks` route. See
+[Scheduled-Tasks.md](Scheduled-Tasks.md) for the underlying data
+model. The view has three components:
+
+**1. List page** (`/scheduled-tasks`): a tabular layout listing the
+tenant's `ScheduledTask` rows.
+
+| Column             | Description                                                                       |
+| ------------------ | --------------------------------------------------------------------------------- |
+| Status badge       | `●` Enabled (green) / `⏸` Paused (gray) / `✕` Disabled (red).                    |
+| Name               | The scheduled task's name; clickable, navigates to the detail page.               |
+| Schedule echo      | Canonical echo of the schedule (`Cron 0 * * * * UTC`, `Interval PT2H UTC`, etc.). |
+| Timezone           | IANA timezone string.                                                             |
+| Next fire          | Relative + absolute (`in 12m  ·  09:00 UTC`).                                     |
+| Last run           | State badge + relative time + duration (`✓ 3m ago · 2m14s`).                      |
+| Concurrency policy | `Allow` / `Forbid` / `Replace` pill.                                              |
+| Actions            | Pause / Resume / Trigger / Edit / Delete buttons (icons with tooltips).           |
+
+Filter bar above the table: status (`enabled | paused | disabled`),
+workspace, creator. Search box for name + natural-language hint.
+
+A "Create Scheduled Task" button opens the task entry card pre-set
+with the Scheduling sub-section enabled.
+
+**2. Detail page** (`/scheduled-tasks/{id}`): shows the full
+configuration, the next 5 fires preview, and the run history.
+
+- Header: name, status badge, schedule echo, action buttons (Pause /
+  Resume / Trigger / Edit / Delete).
+- **Configuration card**: schedule spec + timezone + concurrency
+  policy + misfire policy + jitter + history retention. Inline
+  edit links open the Advanced Options Modal pre-populated.
+- **Task Spec card**: the stored `task_spec` rendered like the
+  regular task-card preview (prompt, agent, sandbox profile,
+  workspace, delivery). If `delegated_agent_id` is set, the card
+  links to the Delegated Agent detail page.
+- **Next 5 Fires panel**: live-updating via the SSE stream when the
+  scheduler advances `next_fire_at`.
+- **Recent Runs panel**: paginated list of `scheduled_task_runs`
+  rows. Each row has a state badge (Pending / Provisioning /
+  Running / Succeeded / Failed / Cancelled / Skipped / Replaced), a
+  fire-time / started-at / finished-at triple, and a link to the
+  underlying regular-task detail page. In-flight rows expose a
+  "Cancel" button.
+
+**3. Run history page** (`/scheduled-tasks/{id}/runs`): a full
+filterable history backed by `GET /api/v1/scheduled-tasks/{id}/runs`.
+Filters: `state`, `since`, `limit`. Each row links to the
+underlying task's detail page (where the regular timeline / file
+diff / activity surfaces work unchanged).
+
+**Pause / Resume / Trigger semantics**:
+
+- **Pause**: instantly halts subsequent fires; in-flight runs
+  continue. The status badge flips to `⏸ Paused`. A toast confirms.
+- **Resume**: clears the paused flag; the scheduler recomputes
+  `next_fire_at` from `now()`. Fires missed during the pause window
+  are NOT replayed.
+- **Trigger**: fires immediately, subject to the configured
+  `concurrency_policy`. If `Forbid` would block (a previous run is
+  still in flight), the WebUI surfaces a confirm dialog offering
+  "Cancel previous and trigger" (which switches to a Replace-style
+  one-off) or "Cancel". The trigger button also supports a
+  ⌘-modifier opening a small popover for `override_prompt` (a
+  one-off prompt that does NOT edit the stored `task_spec`).
+
+**Real-time updates**: the Scheduled Tasks view subscribes to the
+existing SSE event stream and updates on
+`scheduled_task.next_fire_at_changed`, `scheduled_task_run.created`,
+and `scheduled_task_run.state_changed` events.
+
+#### Repository Management
+
+Repository selection integrated into the New Task popup combo-box:
+
+- **Enterprise mode**: Curated list from workspace configuration
+- **Local mode**: Auto-populated from previously used repositories with add/remove controls
+- **Branch suggestions**: Live autocomplete from git repository
+- **Validation**: Repository reachability and branch existence checks
+
+Filters and branch suggestion endpoints (restored technical details):
+
+- **Filters**: status (queued/provisioning/running/paused/completed/failed), agent type, projectId/repo, label key/values, date range; bulk actions (Stop, Cancel; role-gated).
+- **Branch suggestions**:
+  - Local mode: Use `git for-each-ref` against the local repo, cached in-memory per repo with debounce refresh.
+  - Server mode: Query `/api/v1/repos/{id}/branches?query=<prefix>&limit=<n>` backed by the server's in-memory branch cache populated via standard git protocol.
+
+### Account Menu
+
+The account menu appears in the upper-right corner of the header. Its structure
+adapts based on whether the app runs in local mode or platform mode.
+
+#### Local Mode (Single User)
+
+A hamburger/settings icon (≡) opens a dropdown menu with:
+
+- **Executors Section**:
+  - Grouped by OS (macOS, Linux, Windows) with count per OS
+  - Example: `macOS (3)`, `Linux (5)`, `Windows (1)`
+  - Clicking an OS expands a sub-menu listing individual executors
+  - Each executor entry shows its name/hostname and a "Copy ID" action
+  - Executor IDs can be pasted in the chat to tell the manager agent which executors to use for a task
+
+- **Manager Agent Section**:
+  - Status indicator (● online / ○ offline) for the manager agent itself
+  - Sub-menu showing **per-user private-chat presence** on each chat
+    network (Telegram first; Slack and Discord follow the same pattern;
+    see [External-Conversation-Routing.md](External-Conversation-Routing.md) for the
+    cross-network model):
+    - Each row: network name + state badge:
+      - **Online** (green) — the current user has an active
+        `chat_user_bindings` row for this network. Clicking opens
+        the existing chat with the bot — `https://t.me/<BotUsername>`
+        for Telegram, the analogous URL for other networks.
+      - **Pending connect** (amber) — a deep-link token has been
+        minted in this session but not yet consumed. Clicking re-opens
+        the deep link.
+      - **Not connected** (grey) — no binding. Clicking calls
+        `ah manager join`'s REST equivalent (mint a start-token,
+        receive the deep link, open the link in a new tab).
+      - **Errored** (red) — last bot worker iteration reported a
+        token/network error. Click opens a tooltip with the error and
+        a "Reconnect" button that revokes the binding and re-mints.
+    - Each row has a kebab menu with: "Copy bot handle", "Disconnect
+      <network>", and (for admins) "Manage bot…" (links to the channel
+      CRUD form).
+  - "Onboard to new channel" option at the bottom — launches the
+    channel onboarding wizard (uses `POST /api/v1/manager/channels`
+    with channel-type-specific config; see
+    [REST-Service/API.md](REST-Service/API.md) Manager Agent section
+    for request/response shapes and per-type config requirements).
+    This is the _operator-level_ surface for registering a new branded
+    bot for the tenant; it is distinct from the _per-user_ "Connect"
+    button described above.
+
+- **Settings** link
+- **About Agent Harbor** link
+
+##### Per-user binding semantics
+
+The presence state shown in this menu is **per-user**, not per-tenant.
+Two members of the same tenant see different states: each connects
+their own AH identity to the platform bot via their own deep link.
+
+For users who belong to **multiple tenants**, each tenant has its own
+row in the binding list. The menu shows one entry per
+`(channel_type, tenant_id)` the user has access to. Clicking "Connect"
+on a tenant whose binding is missing mints a token scoped to that
+tenant.
+
+##### Group chat onboarding (workspace settings page)
+
+Connecting a _group_ room is per-workspace, not per-user. The flow
+lives on the workspace settings page (not the account menu), because:
+
+- The binding scope is `(channel_type, platform_chat_id) → (tenant,
+workspace)`, so the workspace context must be explicit.
+- A workspace admin (not every user) is the appropriate authorizer.
+
+On a workspace's settings page, a "Chat rooms" section shows:
+
+- A table of currently-bound rooms (`channel_type`, room title /
+  platform_chat_id, bound-by user, bound-at timestamp, "Revoke" action).
+- A "Connect a chat room" button per supported network. Clicking it:
+  1. Mints a single-use room-bind token via
+     `POST /api/v1/manager/rooms/invite` for this workspace.
+  2. Shows a modal with the token + per-network instructions:
+     "Add `@AgentHarborBot` to your Telegram group, then send
+     `/connect <token>` in the group within the next hour."
+  3. Optionally polls for the binding to appear and dismisses the modal
+     on success (or surfaces a toast notification).
+
+Group binding can also be initiated _from within the room_ (Flow B in
+[External-Conversation-Routing.md](External-Conversation-Routing.md)): a privately-bound
+user runs `/connect` with no token, the bot replies with a list of
+_that user's_ workspaces, and the user picks one. No WebUI step is
+needed for Flow B — the user's existing private binding proves their
+workspace access. The "Chat rooms" table in WebUI reflects bindings
+created by either flow identically.
+
+##### Group attention model (clarification)
+
+Bots stay in groups with Telegram-style "privacy mode" **off**, so they
+receive every message and the workspace's chat history accumulates full
+context. The agent only **acts** (invokes the LLM, replies, opens a
+task) when explicitly addressed: bot username mention, reply to one of
+the bot's previous messages, or a slash command. Background traffic is
+buffered without burning model tokens — see the
+[External-Conversation-Routing.md](External-Conversation-Routing.md) "Group attention
+model" section.
+
+#### Platform Mode (Multi-User, Multi-Team)
+
+A user avatar/name button opens a dropdown menu with:
+
+- **User Info**: Name, email, avatar
+- **Team Sections** (one per team the user belongs to):
+  - Team name as section header with role badge (Admin / Operator / Viewer)
+  - **Executors** sub-section (same as local mode, scoped to team):
+    - Grouped by OS with counts
+    - Click OS to see individual executors with Copy ID
+  - **Manager Agent** sub-section (same as local mode, scoped to team):
+    - Status indicator + chat-network presence list per the four-state
+      model documented above. Bindings are scoped to _this team_; if
+      the user is in three teams, they see the chat-network presence
+      separately under each team section (one private chat per
+      tenant — see "Per-user binding semantics" above).
+    - "Onboard to new channel" option (same API as local mode:
+      `POST /api/v1/manager/channels`) — registers a new branded bot
+      for this team.
+- **Account Settings** link
+- **Sign Out** link
+
+#### Executor Identifiers
+
+Executor IDs are short, human-readable identifiers (e.g., `mac-build-01`,
+`linux-gpu-runner-2`) that users can reference in chat messages to direct
+the manager agent to use specific executors:
+
+> "Run the tests on `linux-gpu-runner-2` and build the release on `mac-build-01`"
+
+The Copy ID action copies the identifier to the clipboard with a brief
+"Copied!" tooltip confirmation.
+
+#### API Endpoints
+
+**Standard REST API** (available in local mode — see [REST-Service/API.md](REST-Service/API.md)):
+
+| Method | Path                                    | Description                                                                         |
+| ------ | --------------------------------------- | ----------------------------------------------------------------------------------- |
+| GET    | `/api/v1/executors/summary`             | Executor counts by OS                                                               |
+| GET    | `/api/v1/executors`                     | List individual executors with IDs                                                  |
+| GET    | `/api/v1/manager/status`                | Manager agent online status                                                         |
+| POST   | `/api/v1/manager/channels`              | Register a new channel (bot)                                                        |
+| GET    | `/api/v1/manager/channels`              | List registered channels                                                            |
+| GET    | `/api/v1/manager/channels/:id`          | Get channel details                                                                 |
+| PATCH  | `/api/v1/manager/channels/:id`          | Update channel config                                                               |
+| DELETE | `/api/v1/manager/channels/:id`          | Unregister a channel                                                                |
+| POST   | `/api/v1/manager/channels/:id/test`     | Send test message                                                                   |
+| POST   | `/api/v1/chat/start-tokens`             | Mint per-user private-chat deep-link token (body: `{network, tenant_id}`)           |
+| GET    | `/api/v1/chat/bindings`                 | List current user's private-chat bindings (optional `?network=` filter)             |
+| GET    | `/api/v1/chat/bindings/:id`             | Get one private-chat binding                                                        |
+| DELETE | `/api/v1/chat/bindings/:id`             | Revoke a private-chat binding                                                       |
+| POST   | `/api/v1/chat/room-tokens`              | Mint a group-room bind token (body: `{network, tenant_id, workspace_id}`)           |
+| GET    | `/api/v1/chat/rooms`                    | List group-chat bindings (optional `?network=&workspace_id=` filters)               |
+| GET    | `/api/v1/chat/rooms/:id`                | Get one group-chat binding                                                          |
+| DELETE | `/api/v1/chat/rooms/:id`                | Revoke a group-chat binding                                                         |
+| POST   | `/api/v1/chat/:network/webhook/:secret` | Network → AH inbound delivery (network in path because it's the network's contract) |
+
+The `/chat/*` routes are designed once and shared by every chat
+network. Network selection happens via the **request body** for
+AH-side operations (start-tokens, bindings, rooms) so the schema is
+uniform across Telegram/Slack/Discord; the webhook receiver is the
+only route where the network appears in the **path**, because the URL
+is the contract handed to that network's servers. See the "REST
+surface" section of [External-Conversation-Routing.md](External-Conversation-Routing.md)
+for the rationale and the Telegram-Chat M2 → generic migration table.
+
+**Platform API** (multi-user/team features — see [Platform-Commercial.md](Platform-Commercial.md)):
+
+| Method | Path                 | Description                       |
+| ------ | -------------------- | --------------------------------- |
+| GET    | `/api/v1/user/teams` | Teams the current user belongs to |
+| GET    | `/api/v1/user/me`    | Current user info (name, email)   |
+
+### Visual Design & Theming
+
+#### Modern Web Aesthetics
+
+The WebUI follows a clean, modern design with light/dark theming only:
+
+- **Light Theme**: Subtle shadows and modern card design
+- **Dark Theme**: Catppuccin Mocha-inspired colors
+- **Rounded borders**: Modern card design with generous padding and breathing room
+- **Subtle shadows**: Layered depth without overwhelming the interface
+- **Responsive design**: Adapts gracefully from desktop to mobile
+
+#### Component Styling
+
+- **Cards**: Clean rounded borders, subtle shadows, proper padding
+- **Buttons**: Modern button styles with hover/focus states
+- **Popups**: Lightweight combo-box popups with backdrop and smooth animations
+- **Status indicators**: Color-coded badges and icons matching task states
+- **Form controls**: Clean inputs with validation states and helper text
+
+#### Task Card Design
+
+- **Compact layout**: Information-dense but not cramped
+- **Progressive disclosure**: Expandable sections for additional details
+- **Live indicators**: Animated elements for active tasks
+- **Action buttons**: Contextual actions based on task state
+
+#### Keyboard Shortcuts Footer
+
+Single-line footer (like Lazygit) showing keyboard shortcuts as hints:
+
+- Left side: Context-sensitive keyboard shortcut hints that change dynamically based on application state:
+  - **Task feed focused**: "↑↓ Navigate • Enter Select Task"
+  - **New task text area focused**: "Enter Launch Agent(s) • Shift+Enter New Line • Tab Next Field"
+  - **Task details route (in addition to context-specific hints)**: "Ctrl+M Message manager" — opens the Manager popup anchored to the Manager avatar's chevron in the breadcrumb. Suppressed while focus is inside an `<input>`, `<textarea>`, or contentEditable region so it never hijacks ordinary typing. Rendered with the same kbd styling as every other shortcut.
+  - **Modal/dialog open**: "Esc Cancel • Tab Next • Shift+Tab Previous"
+- Right side: Clickable "New Task" button styled prominently with integrated keyboard shortcut display (Ctrl+N on Windows/Linux, Cmd+N on macOS)
+  - Button has hover cursor (pointer) to indicate it's clickable
+  - Keyboard shortcut Ctrl+N / Cmd+N works globally to create new drafts
+  - "New Task" appears ONLY once (in the button), not duplicated in the left-side shortcuts
+- Footer shortcuts must be modeled as part of application state. The logic that changes this state must be testable in vitest unit tests
+- Shortcuts can change even within a single page based on focus state, modal dialogs, or component interactions
+- "Agent(s)" in "Launch Agent(s)" adjusts to singular/plural based on number of selected agents
+
+**Footer Token Display**: The keyboard shortcuts footer also shows aggregate token usage:
+
+- **Format**: `↓ {count} total out` (right-aligned in footer)
+- **Visibility**: Only shown when total output tokens > 0
+- **Color**: Uses muted color to avoid distraction
+
+### Real-Time Behavior
+
+#### SSE Event Stream
+
+- Use SSE to subscribe to `/api/v1/sessions/{id}/events` for status/log updates.
+- Reconnect with exponential backoff; buffer events during network blips.
+- Server sends **one event at a time** to allow smooth UI updates
+
+#### Task Card Live Activity Display
+
+Active task cards display the **most recent 3 activity rows** in a fixed-height section:
+
+**Row Display Rules:**
+
+- **Fixed height rows**: Each row has a fixed height to prevent UI "dancing" as content updates
+- **Scrolling effect**: New events cause rows to scroll upward visually (newest at bottom)
+- **Always 3 rows visible**: Shows the 3 most recent activity items at all times
+
+**Event Types:**
+
+1. **Thinking Event** (`thought` property):
+   - Format: `"Thoughts: {thought text}"`
+   - Behavior: Scrolls existing rows up, appears as new bottom row
+   - Example: `{sessionId: "...", thought: "Analyzing the codebase structure", ts: "..."}`
+
+2. **Tool Use Start** (`tool_name` property):
+   - Format: `"Tool usage: {tool_name}"`
+   - Behavior: Scrolls existing rows up, appears as new bottom row
+   - Example: `{sessionId: "...", tool_name: "search_codebase", tool_args: {...}, ts: "..."}`
+
+3. **Tool Last Line** (`tool_name` + `last_line` properties):
+   - Format: `"  {last_line}"` (indented, showing command output)
+   - **Special behavior**: Updates the existing tool row IN PLACE without scrolling
+   - Does NOT create a new row - modifies the current tool execution row
+   - Example: `{sessionId: "...", tool_name: "search_codebase", last_line: "Found 42 matches in 12 files", ts: "..."}`
+
+4. **Tool Complete** (`tool_name` + `tool_output` + `tool_status` properties):
+   - Format: `"Tool usage: {tool_name}: {tool_output}"` (single line with status indicator)
+   - Behavior: Sent immediately after last `last_line` event
+   - The last_line row is removed and replaced by this completion row
+   - May scroll up if followed by a new event
+   - Example: `{sessionId: "...", tool_name: "search_codebase", tool_output: "Found 3 matches", tool_status: "success", ts: "..."}`
+
+5. **File Edit Event** (`file_path` property):
+   - Format: `"File edits: {file_path} (+{lines_added} -{lines_removed})"`
+   - Behavior: Scrolls existing rows up, appears as new bottom row
+   - Example: `{sessionId: "...", file_path: "src/main.rs", lines_added: 5, lines_removed: 2, ts: "..."}`
+
+6. **File Read Event** (`file_path` + optional `start_line`/`end_line` properties):
+   - Format: `"Read: {file_path}"` or `"Read: {file_path} (lines {start}-{end})"`
+   - Behavior: Scrolls existing rows up, appears as new bottom row
+   - Example: `{sessionId: "...", file_path: "src/main.rs", start_line: 50, end_line: 100, ts: "..."}`
+
+7. **Status Update** (`status` property):
+   - Updates card header status (not shown in activity rows)
+   - Example: `{sessionId: "...", status: "running", ts: "..."}`
+
+8. **User Input Event** (`content` + `input_type` properties):
+   - Format: `"YOU: {content}"` or `"{user_name}: {content}"`
+   - Behavior: Scrolls existing rows up, appears as new bottom row with primary accent
+   - Example: `{sessionId: "...", content: "Please add error handling", input_type: "text", user_name: "Alice", ts: "..."}`
+
+9. **Plan Update Event** (`entries` + `is_update` properties):
+   - Format: `"Plan: {n} items"` or compact list of entries
+   - Behavior: Scrolls existing rows up, shows plan status with entry count
+   - Example: `{sessionId: "...", entries: [{content: "Implement login", status: "in_progress"}, ...], is_update: true, ts: "..."}`
+
+10. **Turn Complete Event** (`stop_reason` + `input_tokens` + `output_tokens` properties):
+    - Emitted when the LLM finishes responding to a prompt
+    - `stop_reason`: Why the LLM stopped generating (e.g., "end_turn", "tool_use", "max_tokens")
+    - `input_tokens`, `output_tokens`: Token counts from the LLM API response for this turn
+    - Format: `"Turn complete: {stop_reason} ({input_tokens}/{output_tokens} tokens)"`
+    - Behavior: Updates turn metrics tracking, optionally shows as status indicator
+    - Example: `{sessionId: "...", stop_reason: "end_turn", input_tokens: 1200, output_tokens: 450, ts: "..."}`
+
+11. **Tool Result with Pipeline Details** (`exit_code` + `output_metrics` + `pipeline_stages` properties):
+    - Enhanced tool result event with detailed execution metrics
+    - `exit_code`: Primary exit code (0 for success, non-zero for failure)
+    - `output_metrics`: `{bytes, lines, tokens, stderr_bytes}` - detailed output size tracking
+    - `pipeline_stages`: Array of `{command, exit_code, output_bytes, skipped}` for multi-stage pipelines
+    - Example: `{sessionId: "...", tool_name: "Bash", exit_code: 0, output_metrics: {bytes: 1024, lines: 50, tokens: 200, stderr_bytes: 0}, pipeline_stages: [{command: "cat file.txt", exit_code: 0, output_bytes: 500, skipped: false}, {command: "grep pattern", exit_code: 0, output_bytes: 1024, skipped: false}], ts: "..."}`
+
+**Visual Behavior Example:**
+
+```
+Initial state (empty):
+  [Waiting for agent activity...]
+
+After "thought" event:
+  Thoughts: Analyzing codebase structure
+
+After "tool_name" event (scrolls up):
+  Thoughts: Analyzing codebase structure
+  Tool usage: search_codebase
+
+After "last_line" event (updates in place - NO scroll):
+  Thoughts: Analyzing codebase structure
+  Tool usage: search_codebase
+    Found 42 matches in 12 files
+
+After "tool_output" event (replaces last_line row):
+  Thoughts: Analyzing codebase structure
+  Tool usage: search_codebase: Found 3 matches
+
+After new "thought" event (scrolls up, oldest row disappears):
+  Tool usage: search_codebase: Found 3 matches
+  Thoughts: Now examining the authentication flow
+```
+
+**Implementation Requirements:**
+
+- Maximum 3 rows displayed at all times
+- Fixed row height (no dynamic height based on content)
+- Smooth scroll-up animation when new events arrive (except last_line)
+- Text truncation with ellipsis if content exceeds row width
+- Visual distinction between different event types (icons, indentation)
+
+#### Mock Server Simulation
+
+- Development mock server generates realistic SSE streams for active sessions (minimum 2 active sessions with continuous event streams)
+- Events sent one at a time with appropriate delays to simulate real agent activity
+- Mix of thinking, tool execution (with last_line updates), and file edit events
+
+### IDE Launch Integration
+
+- Call `POST /api/v1/sessions/{id}/open/ide` and display returned commands.
+- Provide copy-to-clipboard and "Try locally" hints.
+
+TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)? How does it work with a [Remote Server](Remote-Mode.md)? VS Code and Cursor have remote mode, accessible over the web, but we need to create a secure tunnel for this.
+
+### Empty States and Errors
+
+- Helpful guidance for no sessions, no hosts, or missing permissions.
+- Problem+JSON errors rendered with field-level highlights.
+
+### Accessibility and i18n
+
+- WCAG AA color contrast; keyboard navigation; ARIA landmarks.
+- Strings externalized for localization; LTR/RTL aware layouts.
+- **Keyboard navigation**: Full keyboard control of timeline and dialogs
+- **Screen reader support**: ARIA labels for activity cards and controls
+- **Focus management**: Logical focus order through components
+- **High contrast**: Activity card types distinguishable without color alone
+- **Reduced motion**: Option to disable timeline animations
+
+### Telemetry and Audit
+
+- Client events (navigation/actions) batched and sent to server metrics endpoint.
+- Audit trail ties UI actions to user identity and session ids.
+
+### User Experience Enhancements
+
+#### Toast Notifications for Errors
+
+- **Global Error Handling**: Non-critical API errors (e.g., failed session operations) display as temporary toast notifications instead of console logs or modal dialogs
+- **Non-Intrusive Design**: Toasts appear in top-right corner, auto-dismiss after 5 seconds, don't interrupt user workflow
+- **Contextual Messages**: Error messages are user-friendly and actionable (e.g., "Failed to stop session, please try again")
+- **Accessibility**: Toasts are announced to screen readers via ARIA live regions
+- **Consistent Styling**: Error toasts use red background, success toasts use green, info toasts use blue
+
+#### Optimistic UI for Draft Auto-Save
+
+- **Visual Save Indicators**: Draft textareas show real-time save status in the lower right corner
+- **Status States**: "Unsaved" (gray), "Saving..." (orange), "Saved" (green), "Error" (red)
+- **Request Tracking**: Each save attempt is assigned a unique request ID to track validity
+- **Request Invalidation**: When user types while a save request is pending, that request becomes "invalidated"
+- **Status Algorithm**:
+  - **Unsaved**: User has typed but no save request is in flight OR current in-flight request is invalidated
+  - **Saving...**: There is a valid (non-invalidated) save request currently in flight
+  - **Saved**: No pending changes AND most recent save request completed successfully
+  - **Error**: Most recent save request failed and no new typing has occurred
+- **Save Timing**: Save requests are sent only after 500ms of continuous inactivity
+- **Concurrent Typing Protection**: Ongoing typing invalidates previous save requests, preventing text truncation
+- **Server Response Handling**: Save confirmations for invalidated requests are ignored if newer changes exist
+- **Integrated Positioning**: Indicators overlay the textarea corner without affecting layout
+
+### Performance Targets
+
+- TTI < 2s on 3G Fast; live log latency < 300ms; lists virtualized beyond 200 rows.
+
+### API Integration
+
+#### New Endpoints Required
+
+| Endpoint                                    | Method | Purpose                     |
+| ------------------------------------------- | ------ | --------------------------- |
+| `/api/v1/tasks/{id}/sessions`               | GET    | List sessions for a task    |
+| `/api/v1/tasks/{id}/feedback`               | GET    | List pending feedback       |
+| `/api/v1/tasks/{id}/feedback`               | POST   | Create feedback request     |
+| `/api/v1/tasks/{id}/feedback/{fid}`         | GET    | Get feedback details        |
+| `/api/v1/tasks/{id}/feedback/{fid}/respond` | POST   | Submit response             |
+| `/api/v1/tasks/{id}/feedback/{fid}/`        | GET    | Serve feedback HTML content |
+| `/api/v1/repos/{id}/branches`               | GET    | Branch autocomplete         |
+
+#### SSE Events
+
+| Event                | Payload          | Trigger               |
+| -------------------- | ---------------- | --------------------- |
+| `session_created`    | Session details  | New session spawned   |
+| `session_completed`  | Final status     | Session finished      |
+| `feedback_requested` | Feedback details | Agent requests input  |
+| `feedback_responded` | Response summary | User submits response |
+| `llm_request`        | LLM call details | LLM API call captured |
+
+#### LLM Request Viewer
+
+When request capturing is enabled (`--capture-all-llm-requests`), the Task
+Details activity feed shows LLM API requests made by the agent. Requests are
+classified as:
+
+- **Session-tied**: Part of the conversation flow (contains tool results,
+  matches the main system prompt, high message count). These are the requests
+  that directly produce session file entries.
+- **Auxiliary**: One-off requests the agent makes for internal purposes
+  (summarization, context compression, title generation, deciding how to
+  process a message). These do NOT produce session file entries.
+
+**Display rules**:
+
+- Session-tied requests render as normal activity cards with model, token
+  counts, response summary, and tool-call indicators.
+- Auxiliary requests render as a **single compact inline row** (not a full
+  card) showing only the model name and token count. This minimizes visual
+  noise in the activity feed.
+- Clicking an auxiliary request opens a **detail modal** showing the full
+  request: model, message count, token breakdown (input/output), whether
+  tool calls were present, and the complete response summary.
+- The user can toggle auxiliary request visibility with a filter control.
+
+**SSE event**: `llm_request` with fields `model`, `messageCount`,
+`responseSummary`, `hasToolCalls`, `inputTokens`, `outputTokens`,
+`isSessionTied`, `timestamp`.
+
+#### Sub-Agent Activity Navigation
+
+The Task Details activity feed supports drilling into sub-agent activity:
+
+- By default, the timeline shows the **top-level agent's** activity. Events
+  from sub-agents appear as summary cards (SubAgentActivityCard) showing
+  the sub-agent ID and a brief description.
+- Each SubAgentActivityCard has a **"View sub-agent activity"** button.
+  Clicking it switches the timeline to show that sub-agent's events.
+- A **breadcrumb bar** at the top of the timeline shows the navigation
+  path: `Top-level Agent > Sub-Agent-1 > Sub-Agent-1a`. Clicking any
+  breadcrumb navigates back to that level.
+- Sub-agents can run **in parallel**. The parent timeline shows all active
+  sub-agent cards in chronological order. Each can be drilled into
+  independently.
+- The SSE event model supports this via the recursive `SubAgent` event
+  wrapper: sub-agent events are nested inside a `SubAgent` envelope that
+  carries `subAgentId` and `parentSessionId`.
+
+### Tech Notes (non-binding)
+
+- SPA built with SolidJS + SolidStart + TypeScript + Tailwind CSS, SSE for events, OpenAPI client for REST.
+- **TOM Select Integration**: Use [TOM Select](https://tom-select.js.org/) JavaScript library for repository, branch, and model selector widgets with fuzzy search
+- **Proxy-Based Architecture**: The SSR server acts as the single entry point for all requests (HTML, CSS, JS, and API calls). The SSR server proxies all `/api/v1/*` requests to the API server (server). This architecture enables the SSR server to implement user access policies and security controls before forwarding requests to the underlying API.
+- **API Server Integration**: The API server (same code path as `ah server`) runs either as a subprocess or sidecar process, communicating with the SSR server via HTTP or stdin/stdout for subprocess mode. The `ah webui` command starts both the SSR server and the server in-process.
+
+#### Progressive Enhancement and Server-Side Rendering
+
+**CRITICAL REQUIREMENT: The WebUI MUST function completely without JavaScript enabled.**
+
+- **Server-Side Rendering (SSR)**: The SSR server fetches ALL data from the API server during initial page generation and renders a fully-populated HTML page. This includes:
+  - Complete session list (all task cards with full details)
+  - All draft tasks
+  - Agent lists, runtime options, and all configuration data
+  - **Zero reliance on client-side hydration for content** - the HTML must be complete and functional before any JavaScript executes
+
+- **Progressive Enhancement Philosophy**:
+  - **Base experience (no JavaScript)**: Users can view all sessions, drafts, and task details. All content is visible in the initial HTML.
+  - **Enhanced experience (JavaScript enabled)**: SolidJS hydration adds interactivity:
+    - SPA-like navigation with instant page transitions (fetch JSON, update DOM)
+    - Live SSE streaming for active session updates
+    - TOM Select fuzzy-search widgets for repository/branch/model selection
+    - Keyboard shortcuts and arrow key navigation
+    - Optimistic UI updates for pause/stop/resume actions
+    - Auto-save for draft tasks
+  - **JavaScript is for UX enhancement, NOT for content rendering**
+
+- **Implementation Requirements**:
+  - Components receive initial data as props from SSR route loaders (using `createAsync` in route definitions)
+  - Components render synchronously from props during SSR - no async data fetching in component lifecycle
+  - Client-side `createResource` is used ONLY for post-hydration interactions (filtering, refreshing, polling)
+  - SSR server uses the same proxy mechanism for data fetching as the client uses for API calls
+  - Test suite MUST verify that SSR HTML contains all expected content before any JavaScript executes
+
+- State normalized by session id; optimistic UI for pause/stop/resume.
+- **Development Data**: Mock server returns 5 sessions (3 completed, 2 active) with continuous SSE event streams for active sessions
+
+### Browser Profile Manager
+
+> **Superseded / expanded by** the unified **Credentials & Sessions** page in
+> [Credential-Automation.md](Credential-Automation.md) §"Credentials & Sessions page",
+> which absorbs this manager as its "Browser Sessions & Profiles" tab and adds credential
+> expiry/health/urgency, automated refresh, and 2FA-factor management. The layout below
+> remains the baseline for the profiles tab.
+
+Provides a management interface for browser automation profiles used by AI agent web integrations (ChatGPT, Claude, Gemini, Grok). Each profile stores a persistent browser session with authentication state, enabling automated interactions with web-based AI services.
+
+**Layout:**
+
+- **Header**: Title "Browser Profiles" with description and "Add Profile" button
+- **Profile Table**: Grouped by agent type with section headers
+  - Columns: Agent icon + name, Profile name, Status badge, Username, Last used, Actions
+  - Actions per row: "Check Status" button, "Launch Login" button (opens browser for re-auth), "Delete" with confirmation
+- **Status Badges**: green "Authenticated", yellow "Expired", red "Unauthenticated", gray "Unknown"
+- **Add Profile Form**: Agent selector dropdown, profile name input, custom login URL (optional for non-standard endpoints)
+- **Empty State**: "No browser profiles configured. Add a profile to enable AI agent integrations."
+
+**API Endpoints:**
+
+- `GET /api/v1/browser-profiles` — list all profiles
+- `POST /api/v1/browser-profiles` — create a new profile
+- `DELETE /api/v1/browser-profiles/:id` — delete a profile
+- `POST /api/v1/browser-profiles/:id/status` — check authentication status
+- `POST /api/v1/browser-profiles/:id/login` — launch login flow in browser
+
+### AgentHarborFS Snapshot Browser
+
+Provides a visual timeline and branch viewer for AgentHarborFS filesystem snapshots within a session. Enables users to inspect the snapshot history, understand branching points, create new branches from any snapshot, and **delete snapshots to reclaim disk space**. This is the surface opened by the **◳ N changes recorded · S MB** chip on the [Task Details Header](#task-details-header).
+
+**Layout:**
+
+- **Provider Status Bar** (top): Provider icon + name, availability indicator dot, storage usage progress bar (used/total with percentage), total snapshot count, and the **total reclaimable** disk space for the session.
+- **Snapshot Timeline** (vertical, main area): Chronological list of snapshots connected by vertical lines
+  - Each snapshot node: selection checkbox, label, relative timestamp ("2m ago"), size, **reclaimable bytes** (what is actually freed if deleted — less than nominal size when the provider shares CoW blocks), branch point indicator icon
+  - Current/active snapshot highlighted with brand accent border
+  - "Create Branch" action button visible on branch-point snapshots
+- **Reclaim Disk Space**: Multi-select via row checkboxes; a footer shows the selected count and the bytes that will be freed, with a **Delete Selected** action.
+  - **Pinned snapshots**: the current/active snapshot and branch points with live descendants are non-deletable (rendered dimmed, checkbox disabled) to protect time-travel and branch flows.
+  - Deletion requires confirmation and is irreversible; after a delete the storage bar, total count, and the Task Details **◳** chip update live.
+  - The per-snapshot disk-usage and reclaimable computation follows [Session-Analytics.md](Session-Analytics.md) §Snapshot Disk Accounting & Reclamation. The same data and operation back the TUI [Snapshot Management Modal](Agent-Activity-TUI-PRD.md#snapshot-management-modal).
+- **Branches Panel** (collapsible side panel): Lists all branches with head snapshot reference, snapshot count, and creation date
+- **Empty State**: "No snapshots available for this session."
+
+**API Endpoints:**
+
+- `GET /api/v1/sessions/:id/snapshots` — get snapshot browser data (snapshots, branches, provider status, per-snapshot size + reclaimable bytes)
+- `POST /api/v1/snapshots/:id/branch` — create a new branch from a snapshot
+- `DELETE /api/v1/snapshots/:id` — delete a snapshot and reclaim its disk space (rejected for pinned snapshots)
+- `GET /api/v1/sessions/:id/branches` — list branches for a session
+
+### Arena & Leaderboard System
+
+> **Full specification**: [ArenaMode.md](ArenaMode.md)
+
+A competitive evaluation framework that lets users compare LLM outputs head-to-head and track model performance over time. The system has four pillars: a Chat/Research Arena for ad-hoc queries, unified arena integration in the model picker for coding tasks, an ELO rating engine, and leaderboard views.
+
+#### Chat/Research Arena Page (`/arena/chat`)
+
+Presents a single-question input that fans out to two anonymized models, streaming responses side-by-side for blind comparison.
+
+**Layout:**
+
+- **Header**: Page title "Arena", category tabs — Chat / Research / Deep Thinking
+- **Input Area**: Question textarea (multi-line), thinking level selector (Instant / Think / XThink / Deep Think as four pill buttons), arena mode dropdown (High Effort / Balanced / Low Cost / Random), "Battle!" submit button
+- **Response Area** (two side-by-side panes):
+  - Left pane: "Model A" header, streaming response with loading skeleton, thinking indicator
+  - Right pane: "Model B" header, streaming response with loading skeleton, thinking indicator
+- **Vote Row** (appears after both responses complete): Four buttons — "A is better" / "B is better" / "Tie" / "Both bad"
+- **Reveal Panel** (appears after voting): Shows actual model names, providers, and ELO change (e.g., "+12" / "-12") with trend arrows
+- **Battle History** (below, collapsible): Chronological list of past arena battles with prompt preview, result, and models
+
+**Thinking Levels:**
+
+- Instant — standard speed, no extended reasoning
+- Think — moderate chain-of-thought (e.g., Claude with thinking, o1-mini)
+- XThink — extended reasoning budget (e.g., Claude with extended thinking, o1)
+- Deep Think — maximum reasoning depth (e.g., ChatGPT Pro o3, Gemini DeepThink, Grok Heavy)
+
+**API Endpoints:**
+
+- `POST /api/v1/arena/battles` — start a new arena battle (returns battle ID + SSE stream URLs)
+- `POST /api/v1/arena/battles/:id/vote` — submit vote, returns model reveals and ELO changes
+- `GET /api/v1/arena/battles` — list battle history with optional category filter
+
+#### Arena Mode in Model Picker (Unified Approach)
+
+Instead of a separate toggle button, arena options appear directly in the model picker dropdown as a top section.
+
+**Arena Modes Section** (at top of model picker dropdown, separated by a divider):
+
+- **Arena High Effort** — pairs two top-tier models (highest ELO in the relevant category)
+- **Arena Balanced** — pairs models with similar ELO ratings (closest match)
+- **Arena Low Cost** — pairs budget-friendly models (lowest cost per token)
+- **Arena Random** — truly random pairing from all available models
+
+**Behavior:**
+
+- When an arena mode is selected, the model selector badge shows "Arena: Balanced" (or whichever mode) instead of specific model names
+- The actual model pairing is determined server-side at task launch time
+- Models are revealed only AFTER the user picks a winner
+- This applies to both the coding task draft card and the chat/research arena
+- Deselecting the arena mode returns to normal multi-model selection
+
+#### ELO Rating System
+
+Standard ELO calculation tracks model performance across categories.
+
+- **Initial rating**: 1500 for all models
+- **K-factor**: 32 (standard chess ELO)
+- **Categories**: coding, chat, research, deep-thinking (independent ratings per category)
+- **Per-language breakdown**: For coding category, separate ratings per language (Rust, TypeScript, Python, Go, Java, C/C++, Ruby)
+- **Result scoring**: Winner gets score 1, loser gets 0, tie gives 0.5 each, "both bad" gives 0.5 each
+- **Storage**: localStorage for personal ratings; server-side aggregation for platform-wide leaderboards
+- **History**: Rating snapshots over time for trend visualization
+
+#### Leaderboard Pages
+
+##### Coding Leaderboard (`/leaderboard/coding`)
+
+- **Table columns**: Rank (medal for top 3), Model, Provider, ELO, Battles, Win Rate, Trend (7-day ELO change)
+- **Filters**: Programming language (All / Rust / TypeScript / Python / Go / Java / C/C++ / Ruby), task type (All / Bug Fix / Feature / Refactor / Test Writing), time range (All Time / Last 30 Days / Last 7 Days)
+- **Sorting**: By ELO descending (default), clickable column headers
+
+##### Chat Leaderboard (`/leaderboard/chat`)
+
+- Same table structure as coding
+- **Filters**: Question complexity (All / Simple Q&A / Analysis / Creative), time range
+
+##### Deep Thinking Leaderboard (`/leaderboard/deep-thinking`)
+
+- Separate from chat — deep thinking models have fundamentally different use cases
+- **Models**: ChatGPT Pro (o3), Grok Heavy, Gemini DeepThink, Claude with extended thinking
+- Same table and filter structure
+
+##### Research Leaderboard (`/leaderboard/research`)
+
+- Models evaluated on research depth, citation quality, and completeness
+- Same table and filter structure
+- **Filters**: Research type (All / Literature Review / Technical Analysis / Competitive Analysis), time range
+
+**Common Leaderboard Features:**
+
+- Footer showing total battle count and last updated timestamp
+- Trend column: green up-arrow for positive, red down-arrow for negative, dash for zero
+- Provider column: colored badge per provider (Anthropic, OpenAI, Google, xAI, DeepSeek, Alibaba)
+- Responsive layout: table scrolls horizontally on narrow viewports
+
+### Implementation Plan
+
+Planning and status tracking for this WebUI implementation live in [WebUI.status.md](../milestones/WebUI.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
+
+### Local Mode (--local)
+
+- Purpose: Provide a zero-setup, single-developer experience. The WebUI binds to `127.0.0.1` only and automatically starts a local server.
+- Invocation: `ah webui [--port <port>]`. In this mode:
+  - Network binding: SSR server listens on localhost only (e.g., `http://127.0.0.1:3002`).
+  - Server: Started in-process (same code path as `ah server`) and bound to a separate port (e.g., `http://127.0.0.1:3001`). The SSR server proxies all `/api/v1/*` requests to this server.
+  - Auth and tenancy: No RBAC/tenants; implicit single user. Admin panels are hidden (Agents/Runtimes/Hosts/Settings for multi-tenant ops).
+  - Config discovery: When `--remote-server` is provided, the SSR server proxies to that external server instead of starting a local one.
+  - Intention: By default, `ah webui` provides a fully self-contained experience. The `--remote-server` option enables connecting to a shared server for team workflows.
+  - IDE integration: Unchanged; IDE launch helpers assume local filesystem access to the workspace mount.
+  - Persistence: Uses browser local storage for UI preferences. No external DB required.
+  - Security: No TLS in local mode; not intended for remote access.
+- Service reachability:
+  - If the local REST service is unreachable, show a blocking banner with retry and guidance (e.g., “Start the service, then retry”).
+  - Optionally offer a copyable command to start the local service.
+- Feature differences vs full mode:
+  - Hidden panels: Agents, Runtimes, Hosts, multi-tenant Settings.
+  - Task feed, Create Task, and basic Settings remain.
+  - Delivery flows (PR/branch/patch) are available; features gated by what the local service advertises via `/api/v1/*` capability endpoints.

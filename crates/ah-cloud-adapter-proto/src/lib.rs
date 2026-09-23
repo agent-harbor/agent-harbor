@@ -4,7 +4,7 @@
 //! AH cloud-VM adapter protocol — wire types and contract-test battery.
 //!
 //! This crate is the Rust implementation of the
-//! `specs/Public/Cloud-VM-Adapter-Protocol.md` design (CV13). Every
+//! `specs/Cloud-VM-Adapter-Protocol.md` design (CV13). Every
 //! request and response struct is `#[derive(Serialize, Deserialize)]`
 //! so adapter binaries can read a `Request` from stdin and write a
 //! `Response` to stdout. The `Request` enum is tagged on the JSON

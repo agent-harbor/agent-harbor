@@ -32,7 +32,7 @@
 //!
 //! # References
 //!
-//! - M1 specification: specs/Public/3rd-Party-Agent-Snapshots-Support.status.org
+//! - M1 specification: specs/3rd-Party-Agent-Snapshots-Support.status.org
 //! - Expected events types: crates/ah-core/src/expected_events.rs
 //! - Expected events client: crates/ah-core/src/expected_events_client.rs
 //! - Notification socket: crates/llm-api-proxy/src/notification_socket.rs

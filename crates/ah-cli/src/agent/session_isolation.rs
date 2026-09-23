@@ -5,7 +5,7 @@
 //! posture (advisory + conservative defaults).
 //!
 //! Per product direction
-//! (`specs/Public/Durable-Execution-State-and-HA.md` §4, "Multi-tenant
+//! (`specs/Durable-Execution-State-and-HA.md` §4, "Multi-tenant
 //! executors: isolation is a deployment choice"), the OPEN software does
 //! **not** force a hard boundary between tenants on a shared executor. It
 //! instead:
@@ -83,7 +83,7 @@ pub const DEFAULT_EGRESS_POLICY: &str = "deny-by-default";
 /// operator has opted into cross-tenant bare-executor sharing AND a session is
 /// actually placed so that mutually-untrusted tenants share a bare executor
 /// OS. Mirrors the prose in
-/// `specs/Public/Durable-Execution-State-and-HA.md` §4.
+/// `specs/Durable-Execution-State-and-HA.md` §4.
 pub const CO_TENANCY_WARNING: &str = "co-tenancy risk: cross-tenant bare-executor sharing is \
     enabled — sharing a bare executor across mutually-untrusted tenants exposes caches, home \
     dirs, leftover credentials, process/IPC namespaces, local disk/snapshots, and network egress \

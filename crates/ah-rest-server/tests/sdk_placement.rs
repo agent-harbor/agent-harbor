@@ -43,6 +43,9 @@ use tokio::task::JoinHandle;
 struct RunningServer {
     base_url: String,
     sdk_issuer: Arc<SdkTokenIssuer>,
+    /// The server's own database, kept so a test can seed the enrollment and
+    /// attribution rows that only the hosted platform writes in production.
+    db: Arc<ah_local_db::Database>,
     handle: JoinHandle<()>,
 }
 
@@ -99,6 +102,7 @@ async fn start_server(
     }
 
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
+    let db = Arc::clone(&state.db);
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let base_url = format!("http://{}", bound.local_addr());
@@ -125,6 +129,7 @@ async fn start_server(
     Ok(RunningServer {
         base_url,
         sdk_issuer,
+        db,
         handle,
     })
 }
@@ -789,6 +794,207 @@ async fn the_sdk_advertises_that_it_honours_placement_requirements() {
     assert!(
         names.contains(&"placement.requirements"),
         "a client must be able to detect that this server honours `requires`: {names:?}"
+    );
+
+    stop(server).await;
+}
+
+// ---------------------------------------------------------------------------
+// Fleet Connect M1 §2.4.5: a self-enrolled machine is placed for its OWNER
+// ---------------------------------------------------------------------------
+
+/// Record a live (non-revoked) enrollment for `executor_id` in the deployment's
+/// org, optionally bound to an owner.
+///
+/// `owner` is the whole difference between the two kinds of executor §2.4.5
+/// distinguishes: `Some(user)` is what the self-enroll mint writes when a member
+/// enrolls their own laptop, `None` is what every operator and cloud-VM
+/// enrollment carries.
+async fn record_enrollment(pool: &sqlx::AnyPool, executor_id: &str, owner: Option<&str>) {
+    ah_local_db::IssuedSvidStore::new(pool)
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: format!("serial-{executor_id}"),
+            tenant: ah_local_db::TenantId::default().as_ref().to_string(),
+            team_id: None,
+            owner_user_id: owner.map(str::to_string),
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: format!("spiffe://ah.local/ah/executor/{executor_id}"),
+            issued_at: 100,
+            expires_at: 10_000_000_000,
+            revoked_at: None,
+        })
+        .await
+        .expect("record the enrollment");
+}
+
+/// Attribute a task to a user, which is what the hosted platform's task-creation
+/// path does for a signed-in member (`tasks.created_by_user_id`). Writing it
+/// here is how one deployment's single database can hold two members' tasks.
+async fn attribute_task(pool: &sqlx::AnyPool, task_id: &str, user_id: &str) {
+    let sql = ah_local_db::dialect::portable(
+        pool,
+        "UPDATE tasks SET created_by_user_id = ? WHERE id = ?",
+    )
+    .await
+    .expect("portable sql");
+    let affected = sqlx::query(&sql)
+        .bind(user_id)
+        .bind(task_id)
+        .execute(pool)
+        .await
+        .expect("attribute the task")
+        .rows_affected();
+    assert_eq!(affected, 1, "the task row must exist to be attributed");
+}
+
+/// A session requested by user B is never placed on user A's self-enrolled
+/// machine, and user A's own session still is.
+///
+/// Executor-Enrollment.md §2.4.5: "the resulting executor is created
+/// owner-scoped: placement only considers it for sessions whose requesting
+/// principal is its enrolling user". Before Fleet Connect closed this, the
+/// owner predicate existed in the matcher and no launch path ever asked for it,
+/// so a self-enrolled laptop could receive a colleague's work.
+///
+/// Nothing here constructs a `PlacementScope`. The scope is derived inside
+/// `create_sub_session` from the task's own owner, which is the only thing that
+/// makes the guarantee true of the running server rather than of a struct: a
+/// test that built the scope itself would keep passing with the production
+/// wiring deleted.
+///
+/// The fleet is built so the two halves cannot pass by accident. `gpu.metal` is
+/// advertised ONLY by Alice's laptop, so Bob's identical request has nowhere
+/// else to go — it either lands on her machine (the bug) or is refused (the
+/// rule). And `os.macos` is advertised by both, so the control below shows Bob
+/// can still be placed at all; without it the refusal could come from placement
+/// being broken outright.
+#[tokio::test]
+async fn test_choose_executor_applies_owner_scope_from_the_requesting_principal() {
+    const ALICE: &str = "user-alice";
+    const BOB: &str = "user-bob";
+    const LAPTOP: &str = "alice-laptop";
+    const SHARED: &str = "shared-build-box";
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let server = start_server(
+        temp.path(),
+        &[
+            (
+                LAPTOP,
+                vec![feature("os.macos", &[]), feature("gpu.metal", &[])],
+            ),
+            (SHARED, vec![feature("os.macos", &[])]),
+        ],
+    )
+    .await
+    .expect("server");
+
+    record_enrollment(server.db.pool(), LAPTOP, Some(ALICE)).await;
+    record_enrollment(server.db.pool(), SHARED, None).await;
+
+    let alice_task = create_task(
+        &server,
+        &temp.path().join("ws-alice"),
+        vec![agent(AgentSoftware::Claude, "sonnet", None)],
+        json!([]),
+    )
+    .await
+    .expect("alice's task");
+    let bob_task = create_task(
+        &server,
+        &temp.path().join("ws-bob"),
+        vec![agent(AgentSoftware::Claude, "sonnet", None)],
+        json!([]),
+    )
+    .await
+    .expect("bob's task");
+    attribute_task(server.db.pool(), &alice_task, ALICE).await;
+    attribute_task(server.db.pool(), &bob_task, BOB).await;
+
+    let http = Client::new();
+    let metal = json!({
+        "role": "reviewer",
+        "prompt": "run the Metal shader tests",
+        "requires": [{ "feature": "gpu.metal" }],
+    });
+
+    // The owner's own session lands on her machine.
+    let alice_token = server.manager_token(&alice_task);
+    let (status, body) = spawn(&http, &server, &alice_token, &alice_task, metal.clone())
+        .await
+        .expect("alice spawns");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the owner must still be able to place onto her own self-enrolled machine: {body}"
+    );
+    let alice_records = placements(&http, &server, &alice_task).await.expect("placements");
+    assert_eq!(
+        alice_records.len(),
+        1,
+        "alice's spawn should have produced exactly one placement: {alice_records:#?}"
+    );
+    assert_eq!(
+        alice_records[0]["executorId"],
+        json!(LAPTOP),
+        "the owner's session must be placed on the machine she enrolled: {alice_records:#?}"
+    );
+
+    // …and the identical request from another member of the same org is refused
+    // rather than borrowing her laptop.
+    let bob_token = server.manager_token(&bob_task);
+    let (bob_status, bob_body) =
+        spawn(&http, &server, &bob_token, &bob_task, metal).await.expect("bob spawns");
+    assert_eq!(
+        bob_status,
+        StatusCode::CONFLICT,
+        "a teammate's session must NOT be placed on another user's self-enrolled \
+         machine (§2.4.5); got {bob_status}: {bob_body}"
+    );
+    assert!(
+        bob_body.to_string().contains("gpu.metal"),
+        "the refusal must name the capability that is out of this principal's \
+         reach: {bob_body}"
+    );
+    let bob_records = placements(&http, &server, &bob_task).await.expect("placements");
+    assert!(
+        bob_records.is_empty(),
+        "a refused placement must not have produced a session: {bob_records:#?}"
+    );
+
+    // CONTROL: Bob is not simply unable to place anything. The operator-enrolled
+    // box carries no owner, so it stays available to everyone — which is what
+    // makes the refusal above about ownership rather than about a scope filter
+    // that excludes the whole fleet.
+    let (control_status, control_body) = spawn(
+        &http,
+        &server,
+        &bob_token,
+        &bob_task,
+        json!({
+            "role": "reviewer",
+            "prompt": "build it anywhere",
+            "requires": [{ "feature": "os.macos" }],
+        }),
+    )
+    .await
+    .expect("bob spawns on the shared box");
+    assert_eq!(
+        control_status,
+        StatusCode::CREATED,
+        "an executor with no owner must stay available to every member: {control_body}"
+    );
+    let bob_records = placements(&http, &server, &bob_task).await.expect("placements");
+    assert_eq!(
+        bob_records.len(),
+        1,
+        "bob should now have exactly one placement: {bob_records:#?}"
+    );
+    assert_eq!(
+        bob_records[0]["executorId"],
+        json!(SHARED),
+        "bob's work belongs on the shared box, never on alice's laptop: {bob_records:#?}"
     );
 
     stop(server).await;

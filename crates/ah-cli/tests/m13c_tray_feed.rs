@@ -22,7 +22,6 @@ use ah_cli::daemon::{DaemonPidFile, ServeArgs};
 use ah_core::TaskManager;
 use ah_core::task_manager::{StartingPoint, TaskLaunchParams};
 use ah_core::task_manager_wire::{RegisterSessionPayload, TaskManagerMessage};
-use ah_daemon::rpc::client::RpcTaskManager;
 use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild, SplitMode,
 };
@@ -30,6 +29,7 @@ use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
 };
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
+use ah_server::rpc::client::RpcTaskManager;
 use ah_tui_multiplexer::SessionLauncher;
 use serde::Deserialize;
 use tokio::time::Instant;

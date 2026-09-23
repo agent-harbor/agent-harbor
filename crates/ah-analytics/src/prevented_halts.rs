@@ -4,8 +4,8 @@
 //! The prevented-halts metric — a derivation on the M0 generic processor.
 //!
 //! Implements the M1 deliverable of
-//! `specs/Public/Session-Analytics.milestones.org` and the counting rule of
-//! `specs/Public/Prevented-Halts-Metric.md`. It is deliberately **not** a new
+//! `milestones/Session-Analytics.milestones.org` and the counting rule of
+//! `specs/Prevented-Halts-Metric.md`. It is deliberately **not** a new
 //! event type: it is a [`crate::processor::Derivation`] that
 //!
 //! 1. **selects** the qualifying objective events already recorded by the source
@@ -144,7 +144,7 @@ impl Derivation for PreventedHaltsDerivation {
             }
             // Session continued by the Manager — the existing lifecycle event
             // with `deliverer = Manager`. This covers BOTH forms the metric
-            // counts (`specs/Public/Prevented-Halts-Metric.md`): answering a
+            // counts (`specs/Prevented-Halts-Metric.md`): answering a
             // blocked question AND a turn-end continue/steer of a session that
             // ended its turn awaiting direction (MDM M4). The turn-end steer is
             // recorded as a `SessionResumed{deliverer=Manager}` even when the

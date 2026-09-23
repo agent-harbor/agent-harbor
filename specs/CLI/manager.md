@@ -1,0 +1,155 @@
+# AH CLI: Manager Channels and Agent
+
+[← Back to CLI Overview](README.md)
+
+---
+
+## ah manager
+
+```text
+ah manager status [--remote-server <URL>]
+ah manager channels [--remote-server <URL>] list
+ah manager channels [--remote-server <URL>] create --type <TYPE> [--config KEY=VALUE ...]
+ah manager channels [--remote-server <URL>] show <CHANNEL_ID>
+ah manager channels [--remote-server <URL>] update <CHANNEL_ID> [--type <TYPE>] [--config KEY=VALUE ...]
+ah manager channels [--remote-server <URL>] delete <CHANNEL_ID>
+ah manager channels [--remote-server <URL>] test <CHANNEL_ID>
+```
+
+Only the manager status and channel endpoints listed above are implemented for
+REST in M18. SDK-scoped manager APIs planned for M19 are not exposed here.
+
+### Joining a chat network (Telegram / Slack / Discord)
+
+The chat-network commands below let an authenticated user bind their AH
+identity to a personal chat with the platform bot, or bind a group room
+to a workspace. Telegram is shipped first; Slack and Discord land later
+as additional `--network` values with identical CLI shape. The
+underlying routing model is described in
+[External-Conversation-Routing.md](../External-Conversation-Routing.md).
+
+```text
+ah manager join <NETWORK> [--remote-server <URL>] [--tenant <TENANT_ID>] [--print-url]
+ah manager bindings list   [--network <NETWORK>] [--remote-server <URL>]
+ah manager bindings revoke <BINDING_ID> [--remote-server <URL>]
+ah manager rooms list      [--network <NETWORK>] [--remote-server <URL>]
+ah manager rooms show      <ROOM_BINDING_ID> [--remote-server <URL>]
+ah manager rooms invite    <NETWORK> --workspace <WORKSPACE_ID> [--remote-server <URL>]
+ah manager rooms revoke    <ROOM_BINDING_ID> [--remote-server <URL>]
+```
+
+`<NETWORK>` is one of `telegram`, `slack`, `discord` (forward-looking;
+only `telegram` is shipped today).
+
+**`ah manager join <network>`** — request a connect URL for a private
+chat between the running user and the platform bot.
+
+- Mints (or re-mints if expired) a short-lived signed start-token.
+- Prints the network-specific deep link to stdout. For Telegram this
+  is `https://t.me/<BotUsername>?start=<jwt>`; for Slack/Discord the
+  shape comes from the relevant `ConversationalChannel` impl.
+- **Idempotent** — re-running `ah manager join <network>` while an
+  unconsumed token already exists prints the same URL. After the user
+  follows the link and the bot consumes the token, subsequent runs
+  detect the existing `chat_user_bindings` row and print an
+  "already connected" message that links to
+  `ah manager status --network <network>` for binding info. Use
+  `--print-url` to force re-printing the network's "open existing
+  chat" URL (Telegram: `https://t.me/<BotUsername>`) instead.
+- If the user belongs to more than one tenant and `--tenant` is not
+  given, the CLI lists their tenants and prompts for a choice;
+  scriptable use cases should pass `--tenant`.
+
+**`ah manager bindings list/revoke`** — manage _per-user private-chat_
+bindings (the `chat_user_bindings` table). `revoke` cleanly disconnects
+a user from a chat network for one tenant; subsequent `join` re-mints a
+fresh token.
+
+**`ah manager rooms invite <network> --workspace <ws>`** — mints a
+room-bind token for a specific workspace and prints the network's
+"add the bot then run `/connect <token>`" instructions. Used by
+Flow A in [External-Conversation-Routing.md](../External-Conversation-Routing.md). Flow B
+(bot-driven `/connect` selection from inside the room) needs no CLI
+companion — it's a chat-side operation.
+
+**`ah manager rooms list/show/revoke`** — manage _per-workspace
+group-chat_ bindings (the `chat_room_bindings` table). Workspace admins
+use `revoke` to disconnect a room.
+
+#### Examples
+
+```text
+# Set up Telegram for myself (private chat).
+$ ah manager join telegram
+Open this link to start chatting with the agent:
+https://t.me/AgentHarborBot?start=eyJhbGc...
+
+$ ah manager join telegram          # idempotent re-run
+You are already connected on Telegram (tenant=acme).
+Open your existing chat: https://t.me/AgentHarborBot
+
+# Connect a group room to a workspace (admin operation).
+$ ah manager rooms invite telegram --workspace acme/web
+Token: eyJhbGc... (valid for 1h, single-use)
+Next steps:
+  1. Add @AgentHarborBot to your Telegram group.
+  2. In the group, send: /connect eyJhbGc...
+
+# Audit
+$ ah manager rooms list
+ID    NETWORK   WORKSPACE   PLATFORM_CHAT_ID   BOUND_AT             BOUND_BY
+r-21  telegram  acme/web    -1001234567890     2026-06-02 14:11 UTC alice@acme
+
+$ ah manager rooms revoke r-21
+Revoked binding r-21.  The bot will leave the room on next inbound.
+```
+
+#### Operator overrides (channel CRUD vs. user-facing onboarding)
+
+The `ah manager channels` commands earlier in this section operate on
+the _bot itself_ (token, transport mode, public URL) and are used by
+the tenant owner / operator. The `ah manager join` / `bindings` /
+`rooms` commands operate on _identity bindings_ and are used by every
+team member. The two surfaces don't overlap: a tenant admin uses
+`channels` to set up a branded bot once, then each user uses `join` to
+connect themselves to it.
+
+## 17) Manager Agent (`ah manager`)
+
+Commands for managing the workspace's [Manager Agent](../Manager-Agent.md) and its communication channels. See [Communication-Channels.md](../Communication-Channels.md). The Manager Agent supports two execution modes — **transparent workspace** and **opaque API** — described in [Long-Horizon-Task-Execution.md § Manager Agent Execution Modes](../Long-Horizon-Task-Execution.md#manager-agent-execution-modes).
+
+### ah manager join
+
+```text
+ah manager join <CHANNEL_TYPE> [OPTIONS]
+
+DESCRIPTION
+  Register a communication channel with the current workspace's Manager Agent.
+
+CHANNEL TYPES
+  slack        --webhook-url <URL> --bot-token <TOKEN>
+  telegram     --bot-token <TOKEN>
+  email        --smtp-host <HOST> --from <ADDR> --to <ADDR>
+```
+
+### ah manager channels
+
+```text
+ah manager channels
+
+DESCRIPTION
+  List registered communication channels and their status.
+```
+
+### ah manager leave
+
+```text
+ah manager leave <CHANNEL_TYPE>
+
+DESCRIPTION
+  Unregister a communication channel.
+```
+
+---
+
+[← Back to CLI Overview](README.md)

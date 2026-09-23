@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Test code may use eprintln! for skip messages per Logging Guidelines
-// (see specs/Public/Logging-Guidelines.md "Test Code" section)
+// (see specs/Logging-Guidelines.md "Test Code" section)
 #![allow(clippy::disallowed_methods)]
 
 //! Shared filesystem integration tests that run against Interpose, FUSE, and FSKit backends.
@@ -1426,7 +1426,7 @@ async fn run_overlay_fs_test(
 /// being widened, and none was reachable from the Interpose case.
 ///
 /// The four defects it caught, all now fixed (M5 in
-/// specs/Public/AgentHarborFS/Adapter-Thinning.milestones.org):
+/// milestones/AgentHarborFS/Adapter-Thinning.milestones.org):
 ///   * FSKit mounts never wrote the InMemory backstore marker, so copy-up set
 ///     a stream size for blocks that were never written — a lower-only file
 ///     read back at the right size and ALL ZEROS.

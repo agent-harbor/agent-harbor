@@ -22,8 +22,8 @@
 use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
 use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
-use ah_daemon::pidfile::is_pid_alive;
 use ah_scenario_format::Scenario;
+use ah_server::pidfile::is_pid_alive;
 use anyhow::{Context, Result};
 use serial_test::serial;
 use std::fs::{self, OpenOptions};

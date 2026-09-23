@@ -4,7 +4,7 @@
 //! Task-scoped credentials for the manager-facing TaskOrchestrationSDK.
 //!
 //! SDK credentials use the raw HTTP scheme specified in
-//! `specs/Public/Task-Orchestration-SDK.md`: `Authorization:
+//! `specs/Task-Orchestration-SDK.md`: `Authorization:
 //! AhSdkToken <token>`. The token is intentionally accepted only by the
 //! narrow SDK allowlist below. Normal REST callers keep using the existing
 //! local/JWT/API-key paths; holding an SDK token never grants full REST access.

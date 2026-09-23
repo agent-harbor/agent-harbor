@@ -17,7 +17,7 @@
 
 ## Latest (Nov 20 2025)
 
-- Working branch is now `feat/agentharborfs-fuse-f7` (F8 delivered); pjdfstest compliance remains stable. Only the upstream `chown/00.t` TODOs and the kernel-imposed `chmod/12.t` failures appear in the comparison to `specs/Public/AgentHarborFS/pjdfstest.baseline.json`.
+- Working branch is now `feat/agentharborfs-fuse-f7` (F8 delivered); pjdfstest compliance remains stable. Only the upstream `chown/00.t` TODOs and the kernel-imposed `chmod/12.t` failures appear in the comparison to `specs/AgentHarborFS/pjdfstest.baseline.json`.
 - Harness workflow: fix regressions individually via `prove` with the filesystem mounted (`AGENTHARBORFS_FUSE_ALLOW_OTHER=1 just mount-fuse /tmp/agentharborfs`), then rerun `just test-pjdfstest-full` to regenerate `logs/pjdfstest-full-<ts>/summary.json` before updating the baseline. CI now runs the full suite automatically in the `fuse-harness` job, so keep new `summary.json` files small and deterministic.
 - `scripts/test-pjdfstest-full.sh` handles two passes:
   1. Main suite under sudo (236 files, `HARNESS_OPTIONS=j32`).

@@ -22,7 +22,7 @@
 //!
 //! # References
 //!
-//! - `specs/Public/Agent-Anti-Halting.md` — Platform capability tiers
+//! - `specs/Agent-Anti-Halting.md` — Platform capability tiers
 //! - `crates/ah-proc-contain/` — Process containment implementation
 //! - `crates/ah-hang-diag/src/stack/linux/` — Stack sampling implementation
 

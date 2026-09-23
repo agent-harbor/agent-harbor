@@ -11,8 +11,8 @@
  * 3. Launch Review Agents - in parallel (with branching) or sequential
  * 4. Launch Supervisor Agent - merges fixes and decides next action
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org
+ * @see specs/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Loop-Driver.status.org
  */
 
 import { z } from 'zod';
@@ -369,7 +369,7 @@ export const LoopConfigSchema = z.object({
    * When set, sub-session spawns send `tier` INSTEAD of `agent`: the two are
    * two answers to one question and the server refuses both together.
    *
-   * @see specs/Public/Task-Orchestration-SDK.md §"Requirements, not resources"
+   * @see specs/Task-Orchestration-SDK.md §"Requirements, not resources"
    */
   milestoneTier: z.string().optional(),
 
@@ -392,7 +392,7 @@ export const LoopConfigSchema = z.object({
    * reads the implementer's state, and delivers a continue/steer via
    * `ah session prompt` or answers a parked question via `ah feedback respond`.
    *
-   * @see specs/Public/Adaptive-Execution-Loops.milestones.org M4
+   * @see milestones/Adaptive-Execution-Loops.milestones.org M4
    * @see ah-lib/agents/manager/Heartbeat-Decision.md
    */
   managerHeartbeatEnabled: z.boolean().default(false),
@@ -669,7 +669,7 @@ export interface SpecWritingConfig {
  * to select the optimal execution strategy. This decision includes
  * strategy-specific hints that guide subsequent phases.
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md - Execution strategies section
+ * @see specs/Long-Horizon-Task-Execution.md - Execution strategies section
  */
 export interface StartupDecision {
   /** Selected execution strategy */
@@ -851,7 +851,7 @@ export interface ProgressEvent {
  * - CUSTOM: User-defined loop modifications
  * - SPEC_WRITING: Specification writing before implementation
  *
- * @see specs/Public/Long-Horizon-Task-Execution.md
+ * @see specs/Long-Horizon-Task-Execution.md
  */
 export interface ExecutionStrategy {
   /** Strategy name for logging and identification */

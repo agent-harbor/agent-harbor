@@ -5,7 +5,7 @@
 """
 Rolling multi-version compatibility for claude-code and codex — WRITE half.
 
-M8 in ``specs/Public/Multi-Version-Agent-Compatibility.milestones.org``
+M8 in ``milestones/Multi-Version-Agent-Compatibility.milestones.org``
 wires the daily "keep the version lists current" CI workflow.  This
 script is the write half that companion workflow drives:
 

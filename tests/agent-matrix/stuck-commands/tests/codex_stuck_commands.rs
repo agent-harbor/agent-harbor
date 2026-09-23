@@ -81,7 +81,7 @@
 //!
 //! - `tests/scenarios/stuck-commands/` - M33 scenario files
 //! - `tests/e2e-tests/acp-client-runs-scenario/agent-requests/codex/` - Codex API format
-//! - `specs/Public/Agent-Anti-Halting.md` - Anti-halting specification
+//! - `specs/Agent-Anti-Halting.md` - Anti-halting specification
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use agent_matrix_stuck_commands::{

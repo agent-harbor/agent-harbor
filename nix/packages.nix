@@ -74,7 +74,7 @@
         "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
         "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=";
         "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
-        "sqlx-core-0.8.0" = "sha256-GmLTMuzyKi4WZprNoF/ma/UE63IMUsCELYCEb6A6ujk=";
+        "sqlx-core-0.8.0" = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";
       };
 
       # Keep all workspace Rust packages on the same registry and git-source
@@ -256,7 +256,7 @@
       # a fully portable directory that can be embedded in the .app bundle at
       # Contents/Resources/sandbox-tools/.
       #
-      # See: specs/Public/Packaging.md §Binary Portability Requirements
+      # See: specs/Packaging.md §Binary Portability Requirements
       sandbox-tools-portable =
         pkgs.runCommand "sandbox-tools-portable"
           {
@@ -376,7 +376,7 @@
       # walks the closure to a fixpoint — abseil dylibs reference each other several
       # levels deep, so a fixed depth would miss transitive nodes.
       #
-      # See: specs/Public/Packaging.md §Binary Portability Requirements
+      # See: specs/Packaging.md §Binary Portability Requirements
       onnxruntime-portable =
         pkgs.runCommand "onnxruntime-portable"
           {
@@ -869,10 +869,19 @@
           # Linux VM session runtime tools. The QEMU backend shells out to these
           # programs when importing images, creating NoCloud seeds, and moving
           # files in/out of guests.
+          #
+          # `vm-harness` (gosti) is the binary the Rust `GostiOrchestrator`
+          # drives. Linking it here puts it in `$out/bin`, which the `ah`
+          # wrapper prepends to PATH, so the bare `vm-harness` name that
+          # `ah_vm::backends::gosti::DEFAULT_GOSTI_BINARY` resolves is satisfied
+          # from the pinned store path — no manual host install. This is purely
+          # additive: gosti remains opt-in (`--orchestrator gosti` /
+          # `AH_VM_ORCHESTRATOR=gosti`), and `AH_VM_HARNESS_BIN` still overrides.
           vmSessionHardDeps = pkgs.lib.optionals isLinux [
             pkgs.qemu # qemu-system-*, qemu-img
             pkgs.cloud-utils # cloud-localds
             pkgs.openssh # ssh, scp, ssh-keygen
+            inputs'.vm-harness.packages.default # gosti `vm-harness` CLI
           ];
         in
         pkgs.runCommand "agent-harbor"

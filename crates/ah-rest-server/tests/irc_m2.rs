@@ -3,7 +3,7 @@
 
 //! IRC-Channel M2 integration tests.
 //!
-//! Five verification entries from `specs/Public/IRC-Channel.milestones.org`:
+//! Five verification entries from `milestones/IRC-Channel.milestones.org`:
 //!
 //! 1. `irc_install_validates_sasl` — POST `/api/v1/chat/irc/install`
 //!    opens a real TCP connection + runs SASL PLAIN against the

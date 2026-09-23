@@ -348,7 +348,7 @@ async fn unreachable_remote_server_fails_instead_of_running_locally() {
 }
 
 /// M29: the environment form of naming a server (`AH_REMOTE_SERVER`) routes
-/// too — `specs/Public/Configuration.md` defines flag / TOML / env as one
+/// too — `specs/Configuration.md` defines flag / TOML / env as one
 /// setting.
 ///
 /// FAILS BEFORE THE FIX: the env var was read only inside the heuristic-gated

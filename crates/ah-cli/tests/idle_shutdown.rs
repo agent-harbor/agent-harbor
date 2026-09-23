@@ -11,7 +11,7 @@
 //! trigger.
 //!
 //! Covers two entries from
-//! `specs/Public/Legacy-Retirement-Integration.plan.org §LR1.Verification`:
+//! `milestones/Legacy-Retirement-Integration.plan.org §LR1.Verification`:
 //!
 //! - `idle_executor_self_terminates_after_window` — when started with
 //!   `--idle-shutdown=500ms`, the daemon detects no activity past the

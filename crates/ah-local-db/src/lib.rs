@@ -32,7 +32,6 @@ pub mod migrations;
 pub mod models;
 pub mod operations;
 pub mod org_cell_directory;
-mod org_schema_compatibility;
 pub mod pending_drafts;
 pub mod placement;
 pub mod policy_decision_log;
@@ -41,10 +40,10 @@ pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
-mod session_branch_compatibility;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
+pub mod session_obligations;
 pub mod session_suggestions;
 pub mod shard_coordinator;
 pub mod shards;
@@ -54,11 +53,6 @@ pub mod team_members;
 pub mod team_membership;
 pub mod tenant;
 pub mod vm_lifecycle;
-
-pub use org_schema_compatibility::{
-    LegacySharedCatalogNames, authenticate_legacy_postgres_shared_catalog_in_transaction,
-    expand_postgres_org_schema,
-};
 
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -204,7 +198,21 @@ pub use safety_action_store::{
 
 /// Database-time helpers (Durable-Execution-State-and-HA M4 §4): lease
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
-pub use db_time::{db_now, db_now_plus};
+pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
+
+/// Agent Session Supervision M1 durable obligation, launch, claim, recovery,
+/// continuation, and executor-assignment persistence.
+pub use session_obligations::{
+    ActivationPayloadIdentity, ActivationPayloadSource, AllocatedStart, AllocationFence,
+    AllocationFenceAbsenceProof, ContinuationAdmission, ContinuationAdmissionResult,
+    ContinuationApproval, ContinuationEffectIds, ExecutionIdentity, ForkAdmission, LaunchFence,
+    LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
+    NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
+    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
+    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
+    StartEffects, StartPhase, StoredContinuationOperation,
+};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue
@@ -379,7 +387,7 @@ pub use executor_policy::{
 /// `policy_decision_log` (Executor-Enrollment.md §3.4.1).
 pub use policy_decision_log::{
     ChainBreak, PolicyDecision, PolicyDecisionLogStore, PolicyDecisionOutcome, PolicyDecisionRow,
-    hash_actor,
+    hash_actor, hash_unauthenticated_actor,
 };
 
 /// Database models and operations.

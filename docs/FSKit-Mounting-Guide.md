@@ -147,7 +147,7 @@ When you make code changes to the FSKit extension:
    # Should show "activated enabled"
    ```
 
-**Note**: Developer mode skips the version check, so you can deploy multiple builds with the same version string during development. This is documented in `specs/Research/AgentHarborFS/Testing-an-FSKit-System-Extension-in-CI.md`.
+**Note**: Developer mode skips the version check, so you can deploy multiple builds with the same version string during development. This is documented in `docs/research/AgentHarborFS/Testing-an-FSKit-System-Extension-in-CI.md`.
 
 ### Manual Mounting
 

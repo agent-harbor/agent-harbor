@@ -6,7 +6,7 @@
 //!
 //! This module holds the **pure**, terminal-agnostic pieces of the terminal
 //! SessionViewer's click-to-open feature (see
-//! `specs/Public/Click-To-Open-File.md` §"Editor launching and placement"):
+//! `specs/Click-To-Open-File.md` §"Editor launching and placement"):
 //!
 //! - [`EditorPlacement`] — the `editor.placement` config value.
 //! - [`default_open_command`] / [`build_open_command`] — assemble the editor

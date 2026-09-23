@@ -1,0 +1,314 @@
+This document specifies the filesystem snapshot abstraction used by Agent Harbor (Rust rewrite) and the provider matrix that implements it across platforms. It supersedes the legacy Ruby‑era overview while preserving the original objectives and context.
+
+## Objectives & Context
+
+- Isolated per‑agent workspaces: each agent runs against an independent working copy to avoid cross‑contamination and enable parallelism.
+- Time‑Travel snapshots: capture point‑in‑time filesystem state aligned to SessionMoments so users can seek, inspect, and branch.
+- Performance via CoW: prefer native CoW snapshots (ZFS, Btrfs) and lightweight user‑space snapshots (AgentHarborFS). Git‑based snapshots provide a ubiquitous fallback with excellent metadata ergonomics.
+- Path preservation: when feasible, mount the agent’s isolated view under the same repo path so incremental builds remain fast and absolute paths remain valid.
+- Cross‑platform delivery: unify Linux, macOS, and Windows by selecting the best provider automatically while allowing explicit control.
+- Local and remote parity: the same abstractions apply to local machines, devcontainers/VMs, and remote hosts accessed over SSH.
+
+Adaptations vs the legacy plan:
+
+- We drop OverlayFS and direct file‑copy strategies in favor of Git‑based snapshots on platforms/filesystems without CoW support. This simplifies the matrix and keeps behavior consistent.
+- AgentHarborFS provides per‑process branch isolation and path‑preserving mounts on macOS/Windows; on Linux we use ZFS/Btrfs for CoW and namespaces/binds for path preservation.
+
+## Abstractions
+
+### Rust Trait: FsSnapshotProvider
+
+The CLI/core selects one concrete provider per session based on config and capability detection. Providers implement the following Rust trait (signatures shown for specification purposes):
+
+```rust
+use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SnapshotProviderKind { Auto, Zfs, Btrfs, AgentHarborFs, Git }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkingCopyMode { Auto, CowOverlay, Worktree, InPlace }
+
+#[derive(Clone, Debug)]
+pub struct ProviderCapabilities {
+    pub kind: SnapshotProviderKind,
+    pub score: u8,                // higher is better (0..=100)
+    pub supports_cow_overlay: bool, // supports path‑stable CoW view under original repo path
+    pub notes: Vec<String>,       // detection notes shown in diagnostics
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedWorkspace {
+    pub exec_path: PathBuf,       // path where agent processes should run
+    pub working_copy: WorkingCopyMode,
+    pub provider: SnapshotProviderKind,
+    pub cleanup_token: String,    // opaque handle for idempotent teardown across crashes/process boundaries (see rationale below)
+}
+
+#[derive(Clone, Debug)]
+pub struct SnapshotRef {
+    pub id: String,               // provider‑opaque snapshot id/ref
+    pub label: Option<String>,
+    pub provider: SnapshotProviderKind,
+    pub meta: HashMap<String, String>,
+}
+
+pub trait FsSnapshotProvider: Send + Sync {
+    fn kind(&self) -> SnapshotProviderKind;
+
+    // Capability detection for current host/repo
+    fn detect_capabilities(&self, repo: &Path) -> ProviderCapabilities;
+
+    // Create a session workspace (independent or in‑place) for the selected working‑copy mode
+    fn prepare_writable_workspace(
+        &self,
+        repo: &Path,
+        mode: WorkingCopyMode,
+    ) -> anyhow::Result<PreparedWorkspace>;
+
+    // Snapshot current workspace state; label is optional UI hint
+    fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> anyhow::Result<SnapshotRef>;
+
+    // Read‑only inspection mount for a snapshot (optional)
+    fn mount_readonly(&self, snap: &SnapshotRef) -> anyhow::Result<PathBuf>;
+
+    // Create a new writable workspace (branch) from a snapshot
+    fn branch_from_snapshot(
+        &self,
+        snap: &SnapshotRef,
+        mode: WorkingCopyMode,
+    ) -> anyhow::Result<PreparedWorkspace>;
+
+    // Cleanup/destroy any resources created by this provider (workspaces, mounts)
+    fn cleanup(&self, token: &str) -> anyhow::Result<()>;
+}
+```
+
+Notes:
+
+- Cow‑overlay mode allows executing the agent under the original repo path while keeping isolation (copy‑on‑write semantics). On Linux this is implemented via mount namespaces and bind mounts to a CoW clone; on macOS/Windows via AgentHarborFS adapters (FSKit/WinFsp). When not feasible, `Worktree` runs from a separate directory. `InPlace` executes directly in the user’s working copy with no isolation.
+- The trait abstracts both “creating an independently writable working copy” and “recording snapshots/branches,” covering AgentHarborFS’s responsibilities as well as native CoW filesystems and Git‑based snapshots.
+
+Why `cleanup_token`?
+
+- Providers often create multiple ephemeral resources (e.g., ZFS clones, Btrfs subvolumes, AgentHarborFS branches, temporary worktrees, temp directories, per‑process namespace bindings). A single opaque `cleanup_token` lets the orchestrator record one stable handle in the session state and later perform idempotent teardown even if the original process crashed or the workspace path moved.
+- The token may encode multiple resource identifiers or reference a provider‑managed lease record. It avoids relying solely on filesystem paths or PIDs and supports remote/VM scenarios where control must be delegated to a helper.
+- Recording this token alongside the session in the state DB enables robust leak detection and background garbage collection.
+
+### Provider Matrix
+
+- ZFS snapshots/clones
+- Btrfs subvolume snapshots
+- AgentHarborFS (user‑space CoW FS with branches; see `specs/AgentHarborFS/*.md`)
+- Git‑based snapshots (see Git‑based Snapshots doc)
+
+Providers expose the same operations via the trait; the Workspace Manager and Agent Time‑Travel are provider‑agnostic.
+
+## Configuration
+
+Two top‑level options select snapshotting and working‑copy strategies. Both default to `auto`.
+
+- fs-snapshots: `auto|zfs|btrfs|agentharborfs|git|disable`
+- working-copy: `auto|cow-overlay|worktree|in-place`
+
+Mapping:
+
+- CLI flags: `--fs-snapshots` and `--working-copy`
+- Env: `AH_FS_SNAPSHOTS`, `AH_WORKING_COPY`
+- TOML: under `[fs]` in [Configuration.md](../Configuration.md) and JSON Schema
+
+Rationale: Users may prefer a Git worktree–based flow even when a more efficient CoW setup is available, or enforce `worktree` mounting to avoid per‑process mounts.
+
+## Provider Selection (Auto)
+
+Auto detection evaluates all available providers and picks the highest‑scoring capability for the host repo and requested working‑copy mode:
+
+0. Disabled (explicit): bypass snapshotting entirely; Time‑Travel FsSnapshots disabled
+1. ZFS (dataset or ancestor dataset writable): cow‑overlay supported on Linux via clone + bind
+2. Btrfs subvolume: cow‑overlay supported on Linux via subvolume snapshot + bind
+3. AgentHarborFS (macOS/Windows best‑effort; Linux optional): cow‑overlay supported via FSKit/WinFsp/FUSE
+4. Git‑based snapshots: supports Worktree and In‑Place; does not support Cow‑Overlay. When Cow‑Overlay is requested and only Git is available, the orchestrator SHALL either select AgentHarborFS (if available) or fall back to Worktree with a diagnostic.
+
+Working‑copy compatibility:
+
+- When `workingCopy = InPlace`, select providers that support in‑place capture (e.g., Git commit‑tree with a temp index; ZFS/Btrfs native snapshots). Do not select providers that require a separate user‑space mount for isolation.
+
+Diagnostics surface detection notes and the final decision in `ah doctor` and verbose logs.
+
+## Workflow Overview
+
+1. Prepare workspace (independent writable copy or in‑place):
+   - ZFS/Btrfs: create snapshot + clone/subvolume snapshot
+   - AgentHarborFS: create branch from base snapshot and bind process
+   - Git: create a dedicated worktree/branch at a snapshot commit
+   - In‑Place: no workspace preparation; run on the original working copy; provider may still capture snapshots in place (Git, ZFS/Btrfs)
+
+2. Working copy mode:
+   - Cow‑overlay: mount/bind so the agent sees the workspace at the original repo path with CoW isolation
+   - Worktree: run agent in the provider’s workspace directory (isolated)
+   - In‑Place: run directly in the original working copy (no isolation), while still allowing snapshots when supported
+
+## Rationale: Typed options vs. “stringly” options
+
+The trait intentionally omits loosely‑typed `opts` maps. Common behavior is captured by strongly‑typed parameters (`WorkingCopyMode`) and provider selection occurs before invoking the trait. Any provider‑specific knobs MUST be configured when constructing the concrete provider (e.g., a `GitProvider::new(GitConfig { include_untracked: bool, worktrees_dir: PathBuf })`). This keeps the cross‑provider trait stable, strongly typed, and testable, while still allowing rich provider‑specific configuration via constructors/builders.
+
+## State Persistence Integration
+
+Before launching a local agent session, AH writes session workspace information to the local state DB (see State Persistence):
+
+- Selected `provider` (zfs|btrfs|agentharborfs|git|disable) and `workingCopy` mode
+- `workspace_path` (when applicable)
+- `cleanup_token` (for robust teardown)
+- Provider details in metadata JSON; for Git this includes the shadow repo/worktree base directory
+
+This record is created before the agent process starts and updated as snapshots/branches are created (rows in `fs_snapshots`).
+
+3. Snapshot during session: `snapshot_now(label)` records points for Agent Time‑Travel
+
+4. Branch from snapshot (intervene): create a new writable workspace using `branch_from_snapshot`
+
+### ZFS Resource Reconciliation
+
+ZFS workspaces create real datasets and snapshots that can consume disk until
+they are destroyed. The `cleanup_token` is the normal teardown handle, but it is
+not sufficient by itself when the AH process, the agent process, or the
+filesystem-snapshots daemon crashes before cleanup runs. ZFS resources therefore
+follow the same durable-resource safety principles as cloud/local VM leases in
+[Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md):
+
+- intent before action: the orchestrator records the intended snapshot/clone
+  names before creating them;
+- confirm before terminal: cleanup is complete only after the clone/snapshot is
+  no longer listed by ZFS;
+- reconciliation: AH can inventory resources named with provider-owned
+  temporary-resource patterns (`ah_snapshot_*` snapshots and `-ah_clone_`
+  clone datasets by default, plus explicitly opted-in `-ah_branch_` clone
+  datasets and `ah_session_*` snapshots) and compare them with live
+  session/snapshot metadata.
+
+The operator/debugging CLI surface for local reconciliation is
+`ah gc zfs-snapshots`. It performs a dry run by default, destroys eligible
+clone datasets before eligible backing snapshots when `--apply` is passed,
+supports `--dataset-prefix` scoping, and applies a conservative minimum-age
+guard (`--min-age-hours`, default 24) before destructive cleanup. Resources
+with missing or unparseable ZFS creation times remain protected unless the
+operator explicitly passes `--min-age-hours 0`. The default temporary-resource
+sweep excludes `ah_session_*` snapshots unless `--include-session-snapshots` is
+set and excludes persistent `-ah_branch_` clone datasets unless
+`--include-branch-clones` is set. Session snapshots and branch clone datasets
+may be legitimate persistent/reused anchors, so automated reapers must consult
+the session/snapshot metadata store before deleting them.
+
+## Git‑Based Snapshots (Summary)
+
+Git provider captures the working state as a commit without mutating the user’s branch, then uses `git worktree` for writable workspaces. Details are in "[Git-Based-Snapshots.md](Git-Based-Snapshots.md)". Key properties:
+
+- Zero changes to the primary index and branch; uses a separate temporary index (`GIT_INDEX_FILE`) and `git stash create`/`commit‑tree` to capture staged + unstaged changes. Untracked files can be included via an opt‑in mode that enumerates untracked paths into the temporary index.
+- Snapshot refs are stored under `refs/ah/sessions/<session>/snapshots/<n>`; writable branches under `refs/ah/branches/<session>/<name>`.
+- Path‑preserving requires an AgentHarborFS bind mount or Linux mount namespace tricks; otherwise runs as a worktree.
+
+## Integration with Agent Time‑Travel
+
+Time‑Travel associates `SessionMoment`s with `SnapshotRef { id, provider }`. Seeking mounts the snapshot read‑only; branching calls `branch_from_snapshot`. The provider choice is opaque to the UI. See [specs/Agent-Time-Travel.md](../Agent-Time-Travel.md).
+
+## Platform Strategies (Updated)
+
+- Linux: prefer ZFS/Btrfs; AgentHarborFS optional for unified behavior when CoW is unavailable; Git is the portable fallback.
+- macOS/Windows: prefer AgentHarborFS for cow‑overlay; Git provider is always available as a fallback (worktree).
+- Remote/VM: the same provider selection runs remotely; persistent sync (Mutagen) recommended for host↔VM file transfer.
+
+## Provider Directory Layout
+
+Each provider stores ephemeral workspaces and metadata under user-owned cache directories to persist across boots and avoid `/tmp` cleanup issues.
+
+| Provider      | Directory                    | Purpose                                      |
+| ------------- | ---------------------------- | -------------------------------------------- |
+| ZFS           | `~/.cache/ah/zfs/`           | Clone mountpoints and session metadata       |
+| Btrfs         | `~/.cache/ah/btrfs/`         | Subvolume snapshots                          |
+| Git           | `~/.cache/ah/git-shadows/`   | Shadow bare repositories with shared objects |
+| Git           | `~/.cache/ah/git-worktrees/` | Worktree materializations                    |
+| AgentHarborFS | `~/.cache/ah/agentharborfs/` | Branch metadata and socket paths             |
+
+Rationale: Using `~/.cache/ah/` rather than `/tmp` ensures:
+
+- Persistence across reboots for session recovery
+- User-owned permissions without privilege escalation
+- Isolation from system tmpfs cleanup policies
+- Consistent location across all providers
+
+On systems where `~/.cache` is unavailable, providers fall back to platform-appropriate alternatives (e.g., `~/Library/Caches/ah/` on macOS).
+
+### Daemon Architecture and Runtime Paths
+
+The `ah-fs-snapshots-daemon` is a privileged helper process that manages filesystem operations requiring elevated permissions (ZFS/Btrfs snapshots, FUSE mounts). The daemon is **required on Linux and macOS** but **not needed on Windows**.
+
+| Platform | Daemon Required                | Communication         | Purpose                                                                                                                                                                                                                                                                                                                                                                              |
+| -------- | ------------------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Linux    | Yes                            | Unix socket           | ZFS/Btrfs operations (sudo), AgentHarborFS FUSE mount                                                                                                                                                                                                                                                                                                                                |
+| macOS    | Yes                            | Unix socket           | AgentHarborFS interpose transport, sandbox launch helper                                                                                                                                                                                                                                                                                                                             |
+| Windows  | Not for the shipping transport | Direct ioctl (WinFSP) | The WinFSP adapter — the Windows transport intended for end users — handles the filesystem directly via ioctl and needs no `ah-fs-snapshots-daemon`. A `--fs-snapshots agentharborfs-interpose` session is the exception: it spawns a per-session `agentharborfs-daemon` over a named pipe. See [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1 |
+
+#### Platform-Specific Socket and Mount Paths
+
+The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a workspace identifier is inserted into paths for isolation (see Development Mode below).
+
+**Linux:**
+
+- Daemon socket: `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
+  - Or: `$XDG_RUNTIME_DIR/agentharborfsd/ah-fs-snapshots-daemon`
+- FUSE mount: `/run/user/{uid}/agentharborfs`
+  - Or: `$XDG_RUNTIME_DIR/agentharborfs`
+
+**macOS:**
+
+- Daemon socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
+- Interpose socket: `$XDG_RUNTIME_DIR/agentharborfs-interpose/agentharborfs.sock` (or temp dir)
+- FUSE mount: `/tmp/agentharborfs-fuse`
+
+**Windows:**
+
+- No `ah-fs-snapshots-daemon` socket for the WinFSP transport (uses WinFSP ioctl directly). A `--fs-snapshots agentharborfs-interpose` session does run a per-session `agentharborfs-daemon` on a named pipe whose name begins with `agentharborfs-interpose-`
+- WinFSP mount: `\\.\AgentHarborFS\branches\{branch-id}`
+- Control path: `\\.\AgentHarborFS\.agentharborfs\control`
+
+#### Development Mode (Worktree Isolation)
+
+In production, a single daemon instance handles all workspaces on the machine.
+
+During development, different git worktrees may contain incompatible modifications to the daemon. To avoid cross-contamination between test runs, dev mode (`AH_DEV_MODE=1`, automatically enabled in the nix dev shell) isolates each worktree's daemon instance by inserting a workspace identifier into socket and mount paths:
+
+- Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
+- Linux socket: `/run/user/{uid}/agentharborfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- Linux mount: `/run/user/{uid}/agentharborfs-{workspace-id}`
+- macOS socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
+- macOS mount: `/tmp/agentharborfs-fuse-{workspace-id}`
+
+This ensures tests and CLI commands only interact with their worktree's daemon.
+
+#### Environment Variable Overrides
+
+- `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override daemon socket path
+- `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override FUSE mount point
+- `AGENTHARBORFS_INTERPOSE_SOCKET`: Override interpose socket path (macOS)
+
+### ZFS Legacy Mountpoint Support
+
+ZFS datasets may be configured with `mountpoint=legacy`, meaning the mountpoint is managed externally (e.g., by systemd or NixOS). The ZFS provider handles this by:
+
+1. Querying `/proc/mounts` (Linux) or `mount` output to discover actual mount locations
+2. Matching dataset names to their runtime mountpoints
+3. Using the discovered mountpoint for clone operations
+
+This enables Agent Harbor to work correctly on NixOS and other systems that use legacy ZFS mount management.
+
+## Operational Notes
+
+- Cleanup is explicit via `cleanup(token)`; the CLI ensures cleanup on normal exit and on SIGINT via shutdown hooks.
+- Providers must be concurrency‑safe; multiple sessions for the same repo are allowed.
+- Providers should emit human‑actionable errors (missing tools, insufficient privileges) and hints.
+
+## Security
+
+- Cow‑overlay mounts isolate processes using mount namespaces (Linux) or AgentHarborFS per‑process binding (macOS/Windows). When unavailable, default to `worktree`.
+- Providers must not mutate the original working copy in `CowOverlay` or `Worktree` modes. In `InPlace` mode mutation is explicit and expected; the UI warns and Time‑Travel capabilities depend on the selected provider.

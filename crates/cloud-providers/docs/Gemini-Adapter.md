@@ -404,5 +404,5 @@ M-Gemini-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [Gemini.status.md](../../../specs/Public/Cloud-Providers/Gemini.status.md) - Status tracking
+- [Gemini.status.md](../../../specs/Cloud-Providers/Gemini.status.md) - Status tracking
 - [Gemini Deep Research](https://ai.google.dev/gemini-api/docs/deep-research) - Deep Research API docs

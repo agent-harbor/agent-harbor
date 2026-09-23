@@ -10,6 +10,7 @@
 //! These types represent the business domain entities and should be
 //! UI-agnostic, reusable across different contexts.
 
+pub mod active_proxy;
 pub mod agent;
 pub mod browser_profile;
 pub mod cli;
@@ -23,6 +24,7 @@ pub mod desktop_requests;
 pub mod desktop_session;
 pub mod executor_features;
 pub mod experimental_features;
+pub mod extra_capability;
 pub mod fs_snapshots;
 pub mod login_surface;
 pub mod mcp;
@@ -31,7 +33,9 @@ pub mod remote_view;
 pub mod repository;
 pub mod scheduled_task;
 pub mod session;
+pub mod session_event;
 pub mod session_spec;
+pub mod session_supervision;
 pub mod speech_events;
 pub mod starting_point;
 pub mod task;
@@ -40,8 +44,8 @@ pub mod workspace;
 // Re-export commonly used types
 pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
-    AgentSoftware, AgentSoftwareBuild, AgentSoftwareParseError, ExtraPieceSupport,
-    ExtraTranslationCapability, ModelInfo,
+    AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
+    AgentSoftwareParseError, ExtraPieceSupport, ExtraTranslationCapability, ModelInfo,
 };
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
@@ -59,7 +63,23 @@ pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransp
 pub use multi_os::*;
 pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionLiveness, SessionState};
+pub use session_event::{
+    DelegationKind, ModalityTokenUsage, OrchestrationKind, OutputStats, PipelineSegmentStatus,
+    PlanEntry, PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
+    TokenUsage, TokenUsagePhase, TokenUsageSource,
+};
 pub use session_spec::SessionSpec;
+pub use session_supervision::{
+    ActivationPayloadIdentity, ActivationPayloadSource, AhrContinuationCheckpoint, AhrImportMode,
+    AuthorizedTerminalAcceptance, BlockedRecovery, BlockedRecoveryKind, CompletionAcceptance,
+    CompletionProof, ContinuationOperationEvidence, ContinuationOperationKind,
+    ContinuationOperationState, DesiredProgress, ExecutorAssignmentState, ExecutorSelector,
+    ExecutorSessionAssignment, ForkParentPreservationEvidence, Initiator, InitiatorKind,
+    ObservedExecution, RecoveryCause, SessionContinuationOperation, SessionObligationState,
+    SupervisionStateError, TargetExecutionProfile, TerminalAction, TerminalActionKind,
+    TerminalEvidence, TerminalTransitionEvidence, WakeBehavior,
+    session_obligation_payload_reference_id, session_obligation_release_authority_digest,
+};
 pub use starting_point::{
     BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StartingPointMode, StorageStats,
 };

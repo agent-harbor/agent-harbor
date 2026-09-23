@@ -19,7 +19,7 @@
  * 5. Response is delivered to session as system message
  * 6. Feedback is recorded in status file for audit trail
  *
- * @see specs/Public/Long-Horizon-Loop-Driver.status.org - M11, M16 milestones
+ * @see specs/Long-Horizon-Loop-Driver.status.org - M11, M16 milestones
  */
 
 import * as crypto from 'node:crypto';

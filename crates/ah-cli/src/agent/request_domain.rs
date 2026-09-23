@@ -6,7 +6,7 @@
 
 //! `ah agent request-domain` — the agent-facing dynamic network-domain request.
 //!
-//! Per `specs/Public/Sandboxing/Egress-Broker.md`, this GRANTS egress to a
+//! Per `specs/Sandboxing/Egress-Broker.md`, this GRANTS egress to a
 //! network domain rather than performing the connection: it resolves the ONE
 //! request broker socket from `AH_SUDO_SOCKET` (set in the agent env when the
 //! broker is armed for sudo and/or domains — EG2a consolidated the egress

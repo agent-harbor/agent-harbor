@@ -21,8 +21,8 @@
 #   3. Installs a long-lived systemd unit that runs the daemon as root
 #      and listens on `/var/lib/agentharborfs-daemon/agentharborfs.sock`.
 #
-# See `specs/Public/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md` for the Linux
-# adapter spec and `specs/Public/SC8-In-VM-Recording.md` for the in-VM
+# See `specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md` for the Linux
+# adapter spec and `specs/SC8-In-VM-Recording.md` for the in-VM
 # recording stack this slots into.
 
 {
@@ -129,7 +129,7 @@ in
     systemd.services."agentharborfs-daemon" = {
       description = "AgentHarborFS control-plane daemon (SC31, in-VM)";
       documentation = [
-        "https://github.com/blocksense-network/agent-harbor"
+        "https://github.com/agent-harbor/agent-harbor"
       ];
 
       wantedBy = [ "multi-user.target" ];

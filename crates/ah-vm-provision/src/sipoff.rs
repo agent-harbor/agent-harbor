@@ -3,7 +3,7 @@
 
 //! Tart SIP-off guest orchestration (milestone **M2** of the SIP-Off VM
 //! Automation initiative,
-//! `specs/Public/macOS-SIP-Off-VM-Automation.milestones.org`).
+//! `milestones/macOS-SIP-Off-VM-Automation.milestones.org`).
 //!
 //! This module turns a **pre-baked SIP-off base image** into a ready-to-use
 //! ephemeral guest and reports its readiness through the M1 doctor

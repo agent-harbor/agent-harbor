@@ -34,7 +34,7 @@
 //! attempted on Linux.
 //!
 //! @tag ah-remote-session-daemon ssh-remote-sessions m7 security audit
-//! @spec specs/Public/SSH-Remote-Sessions.md
+//! @spec specs/SSH-Remote-Sessions.md
 
 #![cfg(unix)]
 
@@ -113,7 +113,7 @@ fn mode_of(path: &std::path::Path) -> u32 {
 /// connection from a different uid is refused.
 ///
 /// @tag ah-remote-session-daemon ssh-remote-sessions m7 security audit
-/// @spec specs/Public/SSH-Remote-Sessions.md
+/// @spec specs/SSH-Remote-Sessions.md
 #[test]
 fn remote_daemon_socket_mode_and_peercred_audit() {
     let daemon = start_daemon();

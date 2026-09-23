@@ -82,9 +82,7 @@ describe('Activity Row Formatting', () => {
       const event: SessionEvent = {
         type: 'context_files',
         kind: utf8Bytes('snapshot'),
-        files: utf8Bytes(
-          '[{"path":"specs/Public/Packaging.md","contentHash":"abc","reason":"selected"}]',
-        ),
+        files: utf8Bytes('[{"path":"specs/Packaging.md","contentHash":"abc","reason":"selected"}]'),
         totalCount: 1,
         timestamp: 1781906545,
       } as any;

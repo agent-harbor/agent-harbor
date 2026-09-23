@@ -1,7 +1,7 @@
 # Manager — Answer Implementer Question
 
 > Overridable prompt template (textual function). Specified by
-> `specs/Public/Manager-Agent-Invocations.md` §Answer implementer question. Static instruction
+> `specs/Manager-Agent-Invocations.md` §Answer implementer question. Static instruction
 > body first (cache-stable); injected context last.
 
 ---

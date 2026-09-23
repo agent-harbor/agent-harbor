@@ -35,7 +35,7 @@
 //! the token and therefore reaches every process using that token. Creating a
 //! fresh logon session needs credentials or `SeTcbPrivilege`, which an
 //! unelevated sandbox does not have (see
-//! `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §10), and mutating
+//! `specs/Sandboxing/Local-Sandboxing-on-Windows.md` §10), and mutating
 //! the *operator's own* session directory would change their machine's drive
 //! letters. Neither is acceptable.
 //!
@@ -543,7 +543,7 @@ pub fn dos_device_directory_prefix() -> Result<String, NtError> {
 /// unbound, if nothing else. The per-process device map is explicitly not a
 /// boundary against the sandboxed user's own code: in interpose mode it is
 /// belt-and-suspenders behind the shim's hook coverage
-/// (`specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md` §5.8) and in
+/// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` §5.8) and in
 /// WinFsp mode the enforcement is the kernel mount. What this function
 /// protects is *correctness of the shared name*, not confidentiality of it.
 ///
@@ -649,7 +649,7 @@ mod tests {
 
     /// The information class and access mask are an ABI contract with ntdll;
     /// they are also duplicated in prose in
-    /// `specs/Public/Sandboxing/Local-Sandboxing-on-Windows.md`. Pin them so a
+    /// `specs/Sandboxing/Local-Sandboxing-on-Windows.md`. Pin them so a
     /// refactor cannot quietly change which class gets set.
     #[test]
     fn nt_contract_constants_are_pinned() {

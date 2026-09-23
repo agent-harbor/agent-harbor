@@ -1,0 +1,401 @@
+# Gemini CLI — Integration Notes
+
+> Usually this information can be obtained by checking out command-line help screens or man pages for the agent software.
+
+## Overview
+
+Gemini CLI is Google's official command-line interface for interacting with Gemini AI models, providing an AI-powered coding assistant with MCP support and experimental features.
+
+- **Website**: <https://ai.google.dev/gemini-api>
+- **GitHub**: <https://github.com/google-gemini//gemini-cli>
+- **Documentation**: <https://github.com/google-gemini/gemini-cli/tree/main/docs>
+- **Version**: 0.8.1 (as of this writing)
+
+### Task start-up command
+
+Gemini CLI can be started with a specific task prompt in several ways:
+
+1. **Direct prompt (positional)**:
+
+   ```bash
+   gemini "Implement a user authentication system"
+   ```
+
+2. **Interactive session with initial prompt**:
+
+   ```bash
+   gemini --prompt-interactive "Start building a REST API"
+   ```
+
+3. **Non-interactive mode (deprecated -p flag)**:
+
+   ```bash
+   gemini -p "Generate unit tests for this function"
+   ```
+
+   Note: The `-p, --prompt` flag is deprecated and will be removed in a future version. Use positional prompts instead.
+
+4. **With specific model**:
+
+   ```bash
+   gemini --model gemini-2.5-pro "Refactor this legacy code"
+   ```
+
+5. **With checkpointing enabled**:
+
+   ```bash
+   gemini --checkpointing "Implement feature X"
+   ```
+
+   Note: The `--checkpointing` flag is deprecated. Use the "general.checkpointing.enabled" setting in settings.json instead.
+
+### Checkpointing (point-in-time restore of chat + filesystem)
+
+Gemini CLI documents an official checkpointing feature to snapshot and restore state around tool execution. Enable with `--checkpointing` (or configure in settings); an experimental ACP mode (`--experimental-acp`) is also referenced in some materials.
+
+- Scope: Filesystem snapshots (via a shadow history area) and conversation context associated with the checkpoint event; used to re‑propose the same tool call on restore.
+- Enable: `--checkpointing` flag or settings. Some docs reference ACP for advanced behavior.
+- Restore: Use `/restore <checkpoint>` to revert project files to the snapshot and restore the associated conversation context for that point. Intended for point‑in‑time recovery before an operation proceeds.
+- Storage: Shadow git/history under `~/.gemini/` directory. Exact paths may vary by platform/build; consult current `gemini-cli` docs.
+- Notes: Behavior and flags are evolving; verify against the installed version’s `--help` and official docs.
+
+### Session continuation (conversation resume)
+
+Separate from checkpoints, Gemini CLI materials describe saving and resuming chat state (e.g., via `/chat save` and `/chat resume`). This does not restore filesystem state by itself.
+
+- Save/resume: `/chat save <tag>` then `/chat resume <tag>`
+- Scope: Conversation history only; does not rewind files
+- Storage paths: `~/.gemini/` directory
+
+### How is the use of MCP servers configured?
+
+Gemini CLI provides MCP server configuration through command-line options and management commands:
+
+**Command-line options:**
+
+- `--allowed-mcp-server-names <names>`: Comma or space-separated list of allowed MCP server names
+
+**MCP management commands:**
+
+- `gemini mcp add <name> <commandOrUrl> [args...]`: Add a server (stdio or URL-based)
+- `gemini mcp remove <name>`: Remove a server
+- `gemini mcp list`: List all configured MCP servers
+
+**Configuration files:**
+
+- MCP server configurations stored in `~/.gemini/settings.json`
+- Configuration can be modified via `gemini mcp` commands or by editing settings.json directly
+- See the [MCP Server Integration guide](https://github.com/google-gemini/gemini-cli/blob/HEAD/docs/tools/mcp-server.md) for setup instructions
+
+**Environment variables:**
+
+- No specific MCP-related environment variables documented in help screens
+
+**Agent Harbor Implementation:**
+
+Agent Harbor configures MCP servers programmatically through the `AgentLaunchConfig.mcp_servers` field. The implementation in `crates/ah-agents/src/gemini.rs` follows this approach:
+
+1. **MCP Server Configuration Structure**: Each MCP server is defined with:
+   - `name`: Server identifier
+   - `transport_type`: One of `stdio`, `http`, or `sse`
+   - `command`: Executable command (for stdio transport)
+   - `args`: Command arguments (for stdio transport)
+   - `url`: Server URL (for http/sse transports)
+   - `env`: Environment variables for the server process
+   - `headers`: HTTP headers (for http/sse transports)
+   - `timeout`: Request timeout in milliseconds (default: 600,000ms = 10 minutes)
+
+2. **Configuration File Integration**: When MCP servers are configured:
+   - Server definitions are appended to `~/.gemini/settings.json` under the `mcpServers` key
+   - Existing MCP servers in settings.json are preserved
+   - New servers are added or update existing servers with the same name
+   - A `trust` field is automatically set: `true` for non-interactive mode (bypasses tool confirmations), `false` for interactive mode
+
+3. **Gemini-Specific Field Mappings**:
+   - **HTTP servers**: Use `httpUrl` field (Gemini-specific, not standard `url`)
+   - **SSE servers**: Use `url` field
+   - **Stdio servers**: Use `command`, `args`, `cwd` (working directory), and `env` fields
+
+4. **Command-Line Integration**: Server activation is controlled via:
+
+   ```bash
+   gemini --allowed-mcp-server-names server1,server2,server3 [other args...]
+   ```
+
+   Only newly added/updated servers are included in the `--allowed-mcp-server-names` list, ensuring that pre-existing servers in settings.json are not automatically activated.
+
+5. **Supported Transport Types**:
+   - **stdio**: Local process communication via stdin/stdout
+     - Requires: `command`, `args` (optional), `env` (optional)
+     - Automatically includes: `cwd` (set to working directory), `trust`
+     - Example: Node.js MCP servers, Python servers
+
+   - **http**: HTTP-based communication
+     - Requires: `url` (stored as `httpUrl` in settings.json)
+     - Optional: `headers`, `timeout`, `trust`
+     - Example: Remote REST API servers
+
+   - **sse**: Server-Sent Events streaming
+     - Requires: `url`
+     - Optional: `headers`, `timeout`, `trust`
+     - Example: Real-time event streaming servers
+
+6. **Multiple Server Support**: The configuration supports multiple MCP servers simultaneously, each with different transport types and settings. All servers are merged into the same settings.json file.
+
+This generates updated `~/.gemini/settings.json` with the new servers and launches Gemini with `--allowed-mcp-server-names filesystem,weather` to activate only these servers.
+
+### Additional Command-Line Options
+
+The following additional options are available (as of version 0.8.1):
+
+**Sandbox options:**
+
+- `-s, --sandbox`: Run in sandbox mode
+- `--sandbox-image`: Sandbox image URI (deprecated, use settings.json)
+
+**Tool control:**
+
+- `--allowed-tools`: Array of tools that are allowed to run without confirmation
+
+**UI options:**
+
+- `--show-memory-usage`: Show memory usage in status bar (deprecated, use settings.json)
+- `--screen-reader`: Enable screen reader mode for accessibility
+- `-o, --output-format`: Set output format (choices: "text", "json")
+
+**Development options:**
+
+- `-d, --debug`: Run in debug mode
+
+**Telemetry options** (all deprecated, use settings.json):
+
+- `--telemetry`: Enable telemetry
+- `--telemetry-target`: Set telemetry target (local or gcp)
+- `--telemetry-otlp-endpoint`: Set OTLP endpoint for telemetry
+- `--telemetry-otlp-protocol`: Set OTLP protocol (grpc or http)
+- `--telemetry-log-prompts`: Enable/disable logging of user prompts
+- `--telemetry-outfile`: Redirect telemetry output to file
+
+**Proxy:**
+
+- `--proxy`: Proxy for gemini client (deprecated, use settings.json)
+
+**Legacy file inclusion:**
+
+- `-a, --all-files`: Include ALL files in context (deprecated, use @ includes instead)
+
+### Support for custom hooks
+
+For Agent Time Travel feature (commands executed after every agent step), Gemini CLI does not appear to have built-in support for custom step-level hooks. However, it does support MCP-based extensibility and a rich extension system:
+
+1. **MCP Server Management**:
+   - **Add servers**: `gemini mcp add <name> <commandOrUrl>` to add stdio or URL-based servers
+   - **Remove servers**: `gemini mcp remove <name>` to remove configured servers
+   - **List servers**: `gemini mcp list` to view all configured MCP servers
+   - **Allowed servers**: `--allowed-mcp-server-names` to restrict which MCP servers can be used
+
+2. **Extensions**:
+   - **Extension loading**: `-e, --extensions` to specify which extensions to use
+   - **List extensions**: `-l, --list-extensions` to see all available extensions
+   - **Automatic extension discovery**: If no extensions specified, all available extensions are used
+   - **Extension management commands**:
+     - `gemini extensions install <source>`: Install from git repository URL or local path
+     - `gemini extensions uninstall <name>`: Uninstall an extension
+     - `gemini extensions list`: List installed extensions
+     - `gemini extensions update [<name>] [--all]`: Update extensions to latest version
+     - `gemini extensions disable [--scope] <name>`: Disable an extension
+     - `gemini extensions enable [--scope] <name>`: Enable an extension
+     - `gemini extensions link <path>`: Link an extension from a local path
+     - `gemini extensions new <path> [template]`: Create a new extension from boilerplate
+
+3. **Additional directories**: `--include-directories` to add extra directories to the workspace context
+
+4. **Approval modes**: `--approval-mode` with options:
+   - `default`: Prompt for approval (default behavior)
+   - `auto_edit`: Auto-approve edit tools only
+   - `yolo`: Auto-approve all tools (equivalent to the deprecated `--yolo` flag)
+
+Note: While MCP servers and extensions exist, there is no documented support for automatic execution of custom commands after every agent step as required for the Agent Time Travel feature.
+
+### Credentials
+
+Gemini CLI supports multiple authentication methods (as of version 0.8.1):
+
+**Authentication methods:**
+
+1. **USE_GEMINI** (Direct Gemini API):
+   - Requires: `GEMINI_API_KEY` environment variable
+   - Get your API key from: <https://aistudio.google.com/apikey>
+   - Simplest method for direct Gemini API access
+
+2. **USE_VERTEX_AI** (Vertex AI):
+   - Option A: Project-based authentication
+     - Requires: `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` environment variables
+     - Uses Application Default Credentials (ADC) from gcloud
+   - Option B: Express mode
+     - Requires: `GOOGLE_API_KEY` environment variable
+
+3. **LOGIN_WITH_GOOGLE**:
+   - Interactive OAuth flow
+   - Authenticates via Google account login
+
+4. **CLOUD_SHELL**:
+   - Automatically used when running in Google Cloud Shell environment
+   - No additional configuration required
+
+**Environment variables:**
+
+- `GEMINI_API_KEY`: Gemini API key (for direct Gemini API access)
+- `GOOGLE_API_KEY`: Google API key (for Vertex AI express mode)
+- `GOOGLE_CLOUD_PROJECT`: GCP project ID (for Vertex AI)
+- `GOOGLE_CLOUD_LOCATION`: GCP region (for Vertex AI, e.g., "us-central1")
+
+**Configuration storage:**
+
+- **Settings directory**: `~/.gemini/` (all platforms: Linux, macOS, Windows)
+  - Main config file: `~/.gemini/settings.json`
+  - MCP server configurations also stored here
+- **OAuth tokens**: Stored in `~/.gemini/` directory when using LOGIN_WITH_GOOGLE
+- **.env files**: Supported for environment variable configuration (no reload needed)
+
+**Subscription-backed headless credential (AH).** Google/Gemini offers **no portable subscription
+token**: the consumer terminal agent (Antigravity) reuses **cached OAuth on the enrolled device**,
+and Google binds sessions with **DBSC** (device-bound). AH therefore treats Gemini as
+**escalation-first** — a headed, human-assisted login on the automation host, then reuse there; no
+session migration. (`GEMINI_API_KEY` / Vertex are the static-key exceptions.) Cross-agent comparison:
+[Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
+### Agent Harbor Output Options Mapping
+
+Gemini CLI has partial support for different output modes with known issues.
+
+| AH Option                     | Values      | Gemini CLI Option                  | Notes                                      |
+| ----------------------------- | ----------- | ---------------------------------- | ------------------------------------------ |
+| `--output-format=text`        | text        | (default)                          | Full TUI with live updates                 |
+| `--output-format=basic-text`  | basic-text  | Not supported                      | Fallback to text                           |
+| `--output-format=json`        | json        | `-o json` / `--output-format json` | JSON at completion (buggy)                 |
+| `--output-format=stream-json` | stream-json | Not yet implemented                | Issue #8203 open                           |
+| `--non-interactive`           | -           | `-p` / `--prompt` (deprecated)     | Non-interactive mode, exits after response |
+
+**Non-Interactive Mode:**
+
+Gemini CLI supports non-interactive execution via the `-p` / `--prompt` flag (deprecated):
+
+```bash
+gemini -p "Generate unit tests for this function"
+gemini "Your prompt here"  # Positional argument (recommended)
+```
+
+In this mode, Gemini CLI:
+
+- Executes the prompt and prints the response to stdout
+- Exits after completing the response (no follow-up prompts)
+- Suitable for scripting, CI/CD pipelines, and automation
+
+**Note:** The `-p` / `--prompt` flag is deprecated. Use positional prompts instead:
+
+```bash
+gemini "Your prompt here"
+```
+
+**Supported Combinations:**
+
+| Agent TUI Style | Output Format | Output Flavor | Supported | Gemini CLI Args         | Fallback        |
+| --------------- | ------------- | ------------- | --------- | ----------------------- | --------------- |
+| animated        | text          | native        | ✓         | (default)               | -               |
+| basic           | text          | native        | ✗         | -                       | animated        |
+| non-interactive | text          | native        | ✓         | `"prompt"` (positional) | -               |
+| animated        | json          | native        | ~         | `-o json`               | text (if buggy) |
+| basic           | json          | native        | ✗         | -                       | animated + json |
+| non-interactive | json          | native        | ~         | `"prompt" -o json`      | text (if buggy) |
+| animated        | stream-json   | native        | ✗         | -                       | json or text    |
+| basic           | stream-json   | native        | ✗         | -                       | json or text    |
+| non-interactive | stream-json   | native        | ✗         | -                       | json or text    |
+| \*              | \*            | ah            | ~         | Normalized by AH        | text parsing    |
+
+Notes:
+
+- Gemini CLI has limited TUI style support (no basic mode without non-interactive)
+- Non-interactive mode via positional prompt argument (deprecated `-p` flag)
+- JSON output (`-o json`) has reported bugs where response contains markdown-wrapped JSON (Issue #9009, #11184)
+- Stream-JSON support requested in Issue #8203 but not yet implemented
+- Output flavor `ah` requires Agent Harbor to parse potentially buggy JSON or text output
+- Use `--strict-output-spec` to fail instead of falling back
+
+### Model Selection
+
+Gemini CLI currently supports a limited set of models:
+
+**Available Models:**
+
+- `gemini-2.5-pro` (default, requires API key or may downgrade to Flash)
+- `gemini-2.5-flash` (used when quota limits apply)
+
+**Selection Methods:**
+
+1. **Interactive `/model` command**: Type `/model` during a session (added Nov 5, 2025)
+2. **CLI `--model` flag**: Specify model at launch (e.g., `gemini --model gemini-2.5-flash`)
+3. **Environment variable**: Set `GEMINI_MODEL` in your environment
+4. **Settings file**: Configure in `~/.gemini/settings.json`
+
+**Important Notes:**
+
+- Free tier users may be automatically downgraded to `gemini-2.5-flash` due to quota limits
+- The `/model` command does NOT override models used by sub-agents
+- Using `--model auto` (default) lets Gemini select based on task complexity
+
+**Programmatic Model Discovery:**
+
+Gemini CLI doesn't provide a model listing API. Agent Harbor uses:
+
+- Known model list from Google documentation
+- Query Vertex AI model catalog (for enterprise users)
+
+**Agent Harbor Integration:**
+
+```bash
+# List available models for Gemini
+ah agent models --agent gemini
+
+# Start with specific model
+ah agent start --agent gemini --model gemini-2.5-pro
+```
+
+### Skill Files
+
+Gemini CLI does not support discrete skill files. It uses hierarchical `GEMINI.md` context files instead. Agent Harbor's `supports_skills()` returns `false` for Gemini — desktop automation is available via MCP tools only.
+
+### Known Issues
+
+- **Experimental status**: Many features are marked as experimental (ACP mode, some extensions)
+- **Authentication required**: Requires either Gemini API key (`GEMINI_API_KEY`) or Vertex AI credentials
+- **Network dependency**: Requires internet access for Gemini API communication
+- **Rate limiting**: Subject to Google's API rate limits and quotas
+- **Checkpoint stability**: Checkpointing feature may have stability issues in complex scenarios
+- **MCP compatibility**: MCP server compatibility may vary
+- **JSON output bugs**: `--output-format json` may return JSON wrapped in markdown code blocks
+- **Deprecated flags**: Several command-line flags are deprecated in favor of settings.json configuration:
+  - `--prompt` (use positional arguments)
+  - `--checkpointing` (use settings.json)
+  - `--yolo` (use `--approval-mode yolo`)
+  - `--telemetry` flags (use settings.json)
+  - `--proxy` (use settings.json)
+  - `--sandbox-image` (use settings.json)
+  - `--all-files` (use @ includes in the application)
+  - `--show-memory-usage` (use settings.json)
+
+## Findings — Session File Experiments (2025-10-28)
+
+**Note**: This section has been updated to reflect current version 0.8.1 findings.
+
+- Tooling: `docs/research/Tools/SessionFileExperiments/gemini.py` runs a minimal session (pexpect‑only) and attempts `--checkpointing`.
+- Storage (observed on this machine): No new files were created under `~/.gemini/` during a short run. It is possible the installed version only persists checkpoints when edits occur or when a restore point is explicitly created.
+- Recommendation: Run with `--checkpointing` in a repo and approve an edit tool so a file actually changes; then inspect recent files under `~/.gemini/` directory, including shadow history. Use `list_recent.py` to surface recent writes.
+
+How to produce session/checkpoint files (recommended procedure):
+
+- Start in a writable project directory.
+- Run: `gemini --checkpointing --approval-mode yolo`
+- Prompt: "Create a file named `experiment.tmp` with one line, then append another line and print the file."
+- Wait for edits to complete; then run `/stop`.
+- Inspect recent files under `~/.config/gemini-cli` and `~/.local/share/gemini` and in the project’s VCS metadata for shadow history. Use `docs/research/Tools/SessionFileExperiments/list_recent.py`.

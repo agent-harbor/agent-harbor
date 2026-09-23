@@ -39,7 +39,7 @@ export const TaskFeedDraftsSection = (props: TaskFeedDraftsSectionProps) => {
   /**
    * The repository options every card offers.
    *
-   * `specs/Public/WebUI-PRD.md` §"Repository Selector Details" requires both
+   * `specs/WebUI-PRD.md` §"Repository Selector Details" requires both
    * halves of this list: "Local mode: Auto-populated from previously used
    * repositories" (the catalog, ordered most-recently-used first) and
    * "Repository-free option: The selector always offers an explicit 'No

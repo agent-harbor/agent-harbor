@@ -10,7 +10,7 @@
  *
  * ## Canonical Terminology (M0 Foundation)
  *
- * This ViewModel uses canonical terminology from specs/Public/Glossary.md:
+ * This ViewModel uses canonical terminology from specs/Glossary.md:
  *
  * - **ActivityCardVM**: Full ViewModel for timeline cards, manages expansion, hero, dimmed state
  * - **ActivityRow** (in state/activity-rows.ts): Compact 3-line summary for task cards
@@ -73,7 +73,7 @@
  * const text = card.copyContent();
  * ```
  *
- * @see specs/Public/Glossary.md for canonical terminology definitions
+ * @see specs/Glossary.md for canonical terminology definitions
  * @see state/activity-rows.ts for the compact ActivityRow implementation
  */
 
@@ -84,7 +84,7 @@
 /**
  * Distinguishes between different types of tool/command executions.
  *
- * This type aligns with the canonical terminology defined in specs/Public/Glossary.md:
+ * This type aligns with the canonical terminology defined in specs/Glossary.md:
  *
  * - **ToolInvocation**: An LLM-initiated tool call (e.g., `fs/read`, `fs/write`, `web.run`).
  *   Code: `SessionEvent::ToolUse` / `SessionEvent::ToolResult` (core).
@@ -101,7 +101,7 @@
  * This mirrors `ToolKind` in `state/activity-rows.ts` for consistent terminology
  * across the compact ActivityRow and full ActivityCardVM representations.
  *
- * @see specs/Public/Glossary.md for canonical definitions
+ * @see specs/Glossary.md for canonical definitions
  * @see state/activity-rows.ts for the ToolKind type
  */
 export type ExecutionKind = 'ToolInvocation' | 'ShellExecution' | 'ProcessExecution';
@@ -382,7 +382,7 @@ export type CardContent =
  * Configuration for creating an ActivityCardVM.
  *
  * @see ExecutionKind for the executionKind classification
- * @see specs/Public/Glossary.md for canonical terminology
+ * @see specs/Glossary.md for canonical terminology
  */
 export interface ActivityCardConfig {
   /** Unique card identifier */
@@ -694,7 +694,7 @@ export function calculateOutputSize(output: string): OutputSize {
  * all visual mapping.
  *
  * @see ExecutionKind for canonical execution classification
- * @see specs/Public/Glossary.md for terminology definitions
+ * @see specs/Glossary.md for terminology definitions
  */
 export class ActivityCardVM {
   private readonly _id: string;
@@ -776,7 +776,7 @@ export class ActivityCardVM {
    * Returns undefined if not explicitly set (e.g., for user or completed cards).
    *
    * @see ExecutionKind
-   * @see specs/Public/Glossary.md for canonical definitions
+   * @see specs/Glossary.md for canonical definitions
    */
   get executionKind(): ExecutionKind | undefined {
     return this._executionKind;

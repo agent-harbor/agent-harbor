@@ -4137,7 +4137,7 @@ mod tests {
     // ===== SSH-Remote-Sessions M2 — FD-less FS forwarding (Layer 2) =====
     //
     // @tag fd-less-fs @tag remote-sessions @tag layer2
-    // @spec specs/Public/SSH-Remote-Sessions.md
+    // @spec specs/SSH-Remote-Sessions.md
     //
     // These tests pin the FD-less remote interpose path (the shim with
     // AGENTHARBORFS_INTERPOSE_REMOTE=1, which never uses SCM_RIGHTS) against a real
