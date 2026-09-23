@@ -15,6 +15,10 @@
 //! `AttachSessionTerminal` stream, and the REST server routing the WebSocket
 //! onto that stream because its routing table says the session lives there.
 
+// Unix-only: these drive a recorded `sh` session over its Unix session socket,
+// which the recorder binds as a named pipe (no filesystem entry) on Windows.
+#![cfg(unix)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

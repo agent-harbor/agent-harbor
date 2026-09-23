@@ -15,6 +15,10 @@
 //! transport: whether the answer is read correctly off a stream that can
 //! fragment, and whether PTY bytes and keystrokes cross it intact.
 
+// Unix-only: these drive a recorded `sh` session over its Unix session socket,
+// which the recorder binds as a named pipe (no filesystem entry) on Windows.
+#![cfg(unix)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;

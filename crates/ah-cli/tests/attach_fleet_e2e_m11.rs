@@ -14,6 +14,10 @@
 //! protocol, the framing, the reconnect and the detach key all behave the same
 //! — while making the session's output directly readable.
 
+// Unix-only: these drive a recorded `sh` session over its Unix session socket,
+// which the recorder binds as a named pipe (no filesystem entry) on Windows.
+#![cfg(unix)]
+
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::Arc;

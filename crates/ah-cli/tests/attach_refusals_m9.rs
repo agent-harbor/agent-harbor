@@ -9,6 +9,10 @@
 //! code that makes it here — a stand-in that always said yes would leave this
 //! entirely untested, which is what it was.
 
+// Unix-only: these drive a recorded `sh` session over its Unix session socket,
+// which the recorder binds as a named pipe (no filesystem entry) on Windows.
+#![cfg(unix)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 

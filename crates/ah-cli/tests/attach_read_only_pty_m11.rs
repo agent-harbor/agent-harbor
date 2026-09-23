@@ -11,6 +11,10 @@
 //! So this runs a REAL recorded session with a REAL PTY, attaches through the
 //! executor's own bridge, and asks the PTY itself what it saw.
 
+// Unix-only: these drive a recorded `sh` session over its Unix session socket,
+// which the recorder binds as a named pipe (no filesystem entry) on Windows.
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;

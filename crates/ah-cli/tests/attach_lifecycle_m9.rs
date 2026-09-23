@@ -8,6 +8,10 @@
 //! paints the current screen, dropping a stream costs the session nothing, and
 //! several attachments share one PTY.
 
+// Unix-only: these drive a recorded `sh` session over its Unix session socket,
+// which the recorder binds as a named pipe (no filesystem entry) on Windows.
+#![cfg(unix)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 

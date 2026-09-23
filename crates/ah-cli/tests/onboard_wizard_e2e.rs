@@ -15,6 +15,10 @@
 //! "stays local" assertions: a test that accidentally read the real `HOME`
 //! could pass while talking to a real platform session.
 
+// Unix-only, like the fleet_connect_m2/m3/m4 suites that share this harness:
+// `fleet_connect_harness` stops the daemon with `libc::kill(SIGTERM)`.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
