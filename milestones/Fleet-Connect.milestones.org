@@ -1715,7 +1715,7 @@
 
 ** M5: Onboarding backend and TUI sign-in / run-modes steps
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2 M4
    :complexity: medium
    :END:
@@ -1751,6 +1751,16 @@
     - [ ] Skips recorded so a re-run does not nag, while `ah login`,
       `ah server autostart`, and `ah server remote-tasks` remain the paths in
 
+*** Deviations
+    Every deliverable above is implemented and unit-covered; what is left is the
+    four `e2e_*` tests below. They drive the real TUI wizard against a real
+    server and daemon, and no harness for that exists yet: the repo's TUI tests
+    use `ratatui::TestBackend` (in-process, no pty) and the tmux-based helpers
+    under `crates/ah-cli/tests/` drive `ah` subcommands rather than an
+    interactive wizard. Building that harness is the next piece of work, and it
+    is what the four remaining tests are blocked on rather than on any missing
+    behavior in the wizard itself.
+
 *** Verification
     - test_name: e2e_onboard_sign_in_enrolls_machine
       description: Driving the real TUI wizard against a real server and daemon through the device flow makes the machine appear in the fleet, with no `ah enroll` invoked anywhere in the test
@@ -1766,7 +1776,7 @@
 
     - test_name: test_onboard_renders_unavailable_modes_as_disabled
       description: With sign-in skipped the remote-tasks checkbox renders disabled with "Sign in to enable" rather than hidden; with autostart unsupported the other renders disabled; the step is skipped only when both are unavailable
-      status: pending
+      status: passing
 
     - test_name: e2e_onboard_both_modes_off_still_works
       description: Declining both checkboxes leaves every local feature working through on-demand spawn, and no later surface reports an error or degraded state
@@ -1774,15 +1784,15 @@
 
     - test_name: test_onboard_step_count_adapts_to_skipped_steps
       description: Step numbering matches the steps that actually run for already-signed-in, both-modes-unavailable, and no-browser-profile combinations
-      status: pending
+      status: passing
 
     - test_name: test_onboard_reports_denied_enrollment_without_failing
       description: With executor.self_enroll withheld, the wizard completes, reports that this machine cannot join the fleet, and still records a successful sign-in
-      status: pending
+      status: passing
 
     - test_name: test_onboard_does_not_overwrite_existing_remote_server
       description: A config with remote-server already set keeps its value through a wizard run that signs in to that same server
-      status: pending
+      status: passing
 
 ** M6: Onboarding REST surface and Electron wizard steps
    :PROPERTIES:
