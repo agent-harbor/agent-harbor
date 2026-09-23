@@ -1296,6 +1296,26 @@ const PROPAGATED_ENV_VARS: &[&str] = &[
     // itself.
     super::kbp_fallback::ENV_KBP_DRIVE,
     super::kbp_fallback::ENV_KBP_DEVICE,
+    // § 5.8 safety net (`Local-Sandboxing-on-Windows.md`): the private DOS
+    // device map is bound per process, by the shim's DLL entry point, from
+    // the directory this variable names (`super::bind_private_device_map`),
+    // because `NtSetInformationProcess(ProcessDeviceMap)` is not inherited.
+    // Same MSYS2 env-strip issue as the entries above, and it was measured,
+    // not inferred: with this line absent, an MSYS2 program run by a forked
+    // `bash` (`sleep.exe`, `true.exe`, and in a Nim bootstrap every `sh`,
+    // `sed`, `cp`, …) logged `device-map status … status=not-configured`
+    // while the native `gcc.exe` beside it logged `bound` — i.e. the safety
+    // net silently did not cover that whole class of process, and an
+    // unhooked syscall there resolved the workspace drive to the HOST
+    // volume.  See the 2026-09-23 entry in
+    // `docs/AgentHarborFS-Overhead-Research-Log.md` and
+    // `e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified`.
+    //
+    // Propagating it grants nothing a process could not already name: the
+    // bind opens the directory with `DIRECTORY_TRAVERSE` only and the
+    // launcher owns every object in it, so a child can use the map it was
+    // meant to have and cannot alter it.
+    ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY,
 ];
 
 /// Build a UTF-16 environment block (`KEY=VALUE\0KEY=VALUE\0\0`) that
@@ -2035,6 +2055,44 @@ pub fn init_child_propagation() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The § 5.8 device-map directory must survive a child whose caller
+    /// built the environment block itself and left it out — the MSYS2
+    /// spawn path, which is how `true.exe`/`sed.exe` run by a forked `bash`
+    /// lost the safety net.  Unit-level half of the regression; the
+    /// end-to-end half is
+    /// `e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified`,
+    /// which asserts every shimmed process in a real sandbox reports
+    /// `device-map status … status=bound`.
+    #[test]
+    fn the_device_map_directory_is_reinjected_into_a_stripped_child_environment() {
+        let name = ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY;
+        let value = r"\Sessions\1\BaseNamedObjects\ah-sandbox-propagation-test";
+        let prior = std::env::var_os(name);
+        // SAFETY: single-threaded mutation of this test process's own
+        // environment, restored below; nextest runs each test in its own
+        // process.
+        unsafe { std::env::set_var(name, value) };
+
+        // A caller-built block that carries only PATH, as MSYS2 hands
+        // CreateProcessW a block of its own construction.
+        let stripped: Vec<u16> = "PATH=C:\\Windows\0\0".encode_utf16().collect();
+        let block = unsafe { build_propagated_env_block(stripped.as_ptr().cast(), true, &[]) }
+            .expect("a unicode environment block is always rebuilt");
+
+        match prior {
+            Some(v) => unsafe { std::env::set_var(name, v) },
+            None => unsafe { std::env::remove_var(name) },
+        }
+
+        let text = String::from_utf16_lossy(&block);
+        let entries: Vec<&str> = text.split('\0').filter(|e| !e.is_empty()).collect();
+        assert!(
+            entries.contains(&format!("{name}={value}").as_str()),
+            "{name} was not re-injected into the child's environment: {entries:?}"
+        );
+        assert!(entries.contains(&"PATH=C:\\Windows"), "{entries:?}");
+    }
 
     #[test]
     fn payload_guid_is_stable() {

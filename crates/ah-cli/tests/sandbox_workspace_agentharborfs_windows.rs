@@ -5243,21 +5243,23 @@ fn e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount(
     // Not a stylistic choice. The KBP fallback is gated on the §5.8
     // device map being live in the *calling* process, and writing this
     // test discovered (see `docs/AgentHarborFS-Overhead-Research-Log.md`)
-    // that a grandchild spawned through MSYS2 bash does **not** have it:
-    // `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` is absent from the shim's
-    // `PROPAGATED_ENV_VARS`, MSYS2 strips it, and the shim's DllMain
-    // self-bind then has no directory to bind. Such a process sees its
+    // that a grandchild spawned through MSYS2 bash did **not** have it:
+    // `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` was absent from the shim's
+    // `PROPAGATED_ENV_VARS`, MSYS2 dropped it, and the shim's DllMain
+    // self-bind then had no directory to bind. Such a process saw its
     // workspace drive resolve to `\Device\HarddiskVolumeN` — the HOST
-    // volume — so the shim correctly **refuses** the fallback rather than
-    // escaping the sandbox. An `od`/`wc` pipeline therefore cannot
-    // satisfy T8 on this host, and a test written that way would be
-    // asserting against a separate, unfixed defect instead of against T8.
+    // volume — so the shim correctly **refused** the fallback rather than
+    // escaping the sandbox. That propagation hole is now closed, and pinned
+    // by `e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified`
+    // (every shimmed process must report `status=bound`). This test still
+    // keeps the whole T8 sequence in one process, so that it tests T8 and
+    // nothing about propagation: a regression there must fail the census
+    // test, not masquerade as a T8 failure here.
     //
     // `exec 3< file` applies the redirection to the current shell (no
     // fork) and `read` is a builtin, so the open, the decline, the
     // fallback and the read all happen in the one process the launcher
-    // installed the map on. Command substitution would fork a subshell
-    // and reintroduce the problem.
+    // installed the map on.
     let bash_cmd = format!(
         "set -e; \
          exec 3< {p}; \
@@ -5723,4 +5725,1035 @@ fn e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks() {
     drop(host);
     let _ = std::fs::remove_dir_all(&diag_root);
     let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// The escape census — what reaches the adapter without the shim having
+// classified it
+// ─────────────────────────────────────────────────────────────────────────
+
+/// One parsed row of the adapter's escape census
+/// (`crates/agentharborfs-winfsp-host/src/op_counters.rs`, `census`).
+#[derive(Clone, Debug)]
+struct CensusRow {
+    total: u64,
+    passthrough: u64,
+    overlay: u64,
+    /// Originating process id, or 0 for handle-scoped callbacks (`read`,
+    /// `write`, `get_file_info`, `read_directory`) for which WinFsp
+    /// exposes none.
+    pid: u32,
+    /// `<op>=<count>` pairs, zero-valued ops omitted.
+    per_op: std::collections::BTreeMap<String, u64>,
+    /// The adapter's virtual path, lower-cased.
+    path: String,
+}
+
+/// A whole census snapshot: the header scalars plus the rows.
+#[derive(Clone)]
+struct Census {
+    seq: u64,
+    dropped_ops: u64,
+    dropped_paths: u64,
+    /// `census_total_<op>` header values, keyed by op name.
+    totals: std::collections::BTreeMap<String, u64>,
+    /// `census_pid_image=<pid>\t<ppid>\t<image>`: every originating
+    /// process's parent (when known) and image, as the host resolved them
+    /// on first sight.
+    processes: std::collections::BTreeMap<u32, (Option<u32>, String)>,
+    rows: Vec<CensusRow>,
+    raw: String,
+}
+
+fn parse_census(path: &std::path::Path) -> Option<Census> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut seq = None;
+    let mut dropped_ops = 0u64;
+    let mut dropped_paths = 0u64;
+    let mut totals = std::collections::BTreeMap::new();
+    let mut processes = std::collections::BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut in_rows = false;
+    for line in raw.lines() {
+        if line == "# rows" {
+            in_rows = true;
+            continue;
+        }
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if !in_rows {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "census_seq" => seq = value.parse().ok(),
+                "census_dropped_ops" => dropped_ops = value.parse().unwrap_or(0),
+                "census_dropped_paths" => dropped_paths = value.parse().unwrap_or(0),
+                "census_pid_image" => {
+                    let mut fields = value.splitn(3, '\t');
+                    if let (Some(pid), Some(ppid), Some(image)) =
+                        (fields.next(), fields.next(), fields.next())
+                    {
+                        if let Ok(pid) = pid.parse::<u32>() {
+                            processes.insert(pid, (ppid.parse::<u32>().ok(), image.to_string()));
+                        }
+                    }
+                }
+                other => {
+                    if let Some(op) = other.strip_prefix("census_total_") {
+                        totals.insert(op.to_string(), value.parse().unwrap_or(0));
+                    }
+                }
+            }
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 6 {
+            continue;
+        }
+        let per_op = f[4]
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.parse::<u64>().unwrap_or(0)))
+            .collect();
+        rows.push(CensusRow {
+            total: f[0].parse().unwrap_or(0),
+            passthrough: f[1].parse().unwrap_or(0),
+            overlay: f[2].parse().unwrap_or(0),
+            pid: f[3].parse().unwrap_or(0),
+            per_op,
+            path: f[5].to_string(),
+        });
+    }
+    Some(Census {
+        seq: seq?,
+        dropped_ops,
+        dropped_paths,
+        totals,
+        processes,
+        rows,
+        raw,
+    })
+}
+
+/// Read the census once the mount has gone quiet, using the same
+/// two-snapshots-with-different-`seq`-and-identical-content proof the
+/// aggregate counters use.
+///
+/// The census publisher ticks once a second (its file is O(rows), not
+/// O(1)), so this needs a longer deadline than
+/// [`read_op_counters_quiesced`] to clear two ticks.
+fn read_census_quiesced(path: &std::path::Path, test_name: &str) -> Census {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut previous: Option<Census> = None;
+    loop {
+        if let Some(current) = parse_census(path) {
+            if let Some(prev) = &previous {
+                // Compare the rendered body, not the header: `seq`
+                // changes every tick by construction.
+                let strip = |c: &Census| {
+                    c.raw
+                        .lines()
+                        .filter(|l| !l.starts_with("census_seq="))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                if current.seq != prev.seq && strip(&current) == strip(prev) {
+                    return current;
+                }
+            }
+            previous = Some(current);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{test_name}: the escape census at {} never quiesced within 60 s after the \
+             sandbox child exited.",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Reduce a path to a **drive-relative, lower-cased, backslash** spelling
+/// so the adapter's virtual paths and the shim's Win32 paths become
+/// comparable.
+///
+/// The two sides name the same object completely differently:
+///
+/// * the adapter sees `\branches\<id>\blocksense-dev-deps\…\gcc.exe` —
+///   the § 5.8 device map points the workspace's drive letter at the
+///   branch root, and the branch presents the drive-shaped layout
+///   (`specs/Public/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`,
+///   "Drive-Shaped Branch Layout");
+/// * the shim logs whatever the application passed —
+///   `D:\blocksense-dev-deps\…\gcc.exe`, `\??\D:\…`, `\\?\D:\…`, or a
+///   forward-slash spelling from an MSYS2 caller.
+///
+/// Stripping to the drive-relative tail is what makes the join possible
+/// at all.  Returns `None` for a spelling that carries no drive-relative
+/// tail (a relative path, a pipe name, a bare `-`), because such a name
+/// cannot be matched against the adapter's side and must not be silently
+/// treated as a match.
+fn drive_relative_key(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s == "-" {
+        return None;
+    }
+    for prefix in [r"\??\", r"\\?\", r"\\.\"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    // `\branches\<id>\<tail>` — the adapter's spelling.
+    if let Some(rest) = s
+        .strip_prefix('\\')
+        .and_then(|r| r.strip_prefix("branches\\").or_else(|| r.strip_prefix("branches/")))
+    {
+        let tail = rest.split_once(['\\', '/']).map(|(_, t)| t);
+        return Some(match tail {
+            Some(t) => format!("\\{}", t.replace('/', "\\").to_ascii_lowercase()),
+            // The branch root itself.
+            None => "\\".to_string(),
+        });
+    }
+    // `X:\<tail>` / `X:/<tail>` — a Win32 absolute path.
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let tail = s[2..].replace('/', "\\");
+        if tail.is_empty() {
+            return Some("\\".to_string());
+        }
+        if !tail.starts_with('\\') {
+            // `X:foo` is drive-RELATIVE (per-drive current directory) and
+            // cannot be resolved from here; refusing is the honest answer.
+            return None;
+        }
+        return Some(tail.to_ascii_lowercase());
+    }
+    None
+}
+
+/// Join key for a process IMAGE path, from either record.
+///
+/// The census host resolves images with `QueryFullProcessImageNameW` in its
+/// *own* namespace, where an image opened through the redirected drive letter
+/// is a path into the mount (`\Device\Volume{…}\branches\<id>\x\y.exe`); the
+/// shim's `dll-loaded` line reports the sandbox-side spelling (`D:\x\y.exe`).
+/// Both must fold to `\x\y.exe`.
+fn image_key(image: &str) -> Option<String> {
+    let lowered = image.replace('/', "\\");
+    match lowered.to_ascii_lowercase().find(r"\branches\") {
+        Some(idx) => drive_relative_key(&lowered[idx..]),
+        None => drive_relative_key(&lowered),
+    }
+}
+
+/// `\a\b\c` → `\`, `\a`, `\a\b`: the directories `GetLongPathNameW` may open
+/// and enumerate while resolving `\a\b\c`.
+fn proper_ancestors(key: &str) -> Vec<String> {
+    let parts: Vec<&str> = key.split('\\').filter(|p| !p.is_empty()).collect();
+    (0..parts.len()).map(|i| format!("\\{}", parts[..i].join("\\"))).collect()
+}
+
+/// Hooks that name an executable without routing a file open.  An object
+/// named only by these was *seen* by the shim but its I/O was not routed.
+const PROCESS_HOOKS: &[&str] = &[
+    "CreateProcessW",
+    "CreateProcessA",
+    "CreateProcessAsUserW",
+    "CreateProcessAsUserA",
+    "CreateProcess",
+    "SearchPathW",
+    "SearchPathA",
+    "GetBinaryTypeW",
+    "GetBinaryTypeA",
+    "GetModuleFileNameW",
+    "GetModuleFileNameA",
+];
+
+/// The shim's log name for its own classifier's `GetLongPathNameW` call
+/// (`canonicalize_for_daemon` in `agentharborfs-interpose-shim`'s
+/// `windows/mod.rs`).  That call does file-system I/O of its own — it opens
+/// and enumerates the parent of every component that could be an 8.3 name —
+/// and the nested opens pass the hooks' re-entrancy guard unlogged.
+const SHIM_CANONICALIZE_HOOK: &str = "shim:GetLongPathNameW";
+
+/// What the interpose shim's per-process logs say about one sandbox run.
+#[derive(Default)]
+struct ShimInventory {
+    /// `(pid, key)` named by a *file* hook in that process.
+    file_named: std::collections::HashSet<(u32, String)>,
+    /// Every key any process named through a file hook: the lenient join
+    /// used for handle-scoped rows, which carry no originating pid.
+    file_named_anywhere: std::collections::HashSet<String>,
+    /// `(pid, key)` named only through a process hook.
+    process_named: std::collections::HashSet<(u32, String)>,
+    /// pid → proper ancestors of every path its classifier canonicalized.
+    canon_ancestors: std::collections::HashMap<u32, std::collections::HashSet<String>>,
+    canon_ancestors_anywhere: std::collections::HashSet<String>,
+    /// creator pid → image keys of the processes it created (from the
+    /// shim's `dll-loaded ppid= exe=` lines and the census process table).
+    /// The kernel opens a new process's image inside `NtCreateUserProcess`
+    /// in the CREATOR's context, so that is where the census attributes it.
+    spawned: std::collections::HashMap<u32, std::collections::HashSet<String>>,
+    /// pid → image basename, for every shimmed process.
+    images: std::collections::BTreeMap<u32, String>,
+    /// pid → `device-map status` token (`bound` / `failed` /
+    /// `not-configured`), `None` when the log carries no such line.
+    device_map: std::collections::BTreeMap<u32, Option<String>>,
+    /// Workspace roots from the shims' `init … workdir=` lines.
+    workdirs: std::collections::HashSet<String>,
+    lines: usize,
+}
+
+/// Extract `key=<value>` from a shim log line whose value may contain
+/// spaces, ending at ` <next>=` (or at end of line when `next` is `None`).
+fn shim_log_field<'a>(line: &'a str, key: &str, next: Option<&str>) -> Option<&'a str> {
+    let marker = format!(" {key}=");
+    let start = line.find(&marker)? + marker.len();
+    match next {
+        None => Some(&line[start..]),
+        Some(next) => {
+            let end = line[start..].find(&format!(" {next}="))? + start;
+            Some(&line[start..end])
+        }
+    }
+}
+
+fn harvest_shim_logs(log_dir: &std::path::Path) -> ShimInventory {
+    let mut inv = ShimInventory::default();
+    let Ok(entries) = std::fs::read_dir(log_dir) else {
+        return inv;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // `agentharborfs-shim-<image>-<pid>.log` — see the shim's
+        // `windows::log` module docs ("Sinks").
+        let Some(stem) =
+            name.strip_prefix("agentharborfs-shim-").and_then(|s| s.strip_suffix(".log"))
+        else {
+            continue;
+        };
+        let Some((image, pid_text)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        let Ok(file_pid) = pid_text.parse::<u32>() else {
+            continue;
+        };
+        inv.images.insert(file_pid, image.to_ascii_lowercase());
+        inv.device_map.entry(file_pid).or_insert(None);
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for line in text.lines() {
+            inv.lines += 1;
+            // Per-line pid: an MSYS2 fork child can append to its parent's
+            // file before the sink re-opens under its own name.
+            let pid = shim_log_field(line, "pid", Some("tid"))
+                .and_then(|p| p.parse::<u32>().ok())
+                .unwrap_or(file_pid);
+            let Some(hook) = shim_log_field(line, "hook", Some("raw")) else {
+                if let Some(rest) = line.split_once(" dll-loaded ").map(|(_, r)| r) {
+                    let ppid = shim_log_field(&format!(" {rest}"), "ppid", Some("exe"))
+                        .and_then(|p| p.parse::<u32>().ok());
+                    let exe = shim_log_field(&format!(" {rest}"), "exe", Some("cmdline"))
+                        .and_then(image_key);
+                    if let (Some(ppid), Some(exe)) = (ppid, exe) {
+                        inv.spawned.entry(ppid).or_default().insert(exe);
+                    }
+                } else if line.contains(" device-map status ") {
+                    let status = shim_log_field(line, "status", None)
+                        .map(|s| s.split_whitespace().next().unwrap_or("").to_string());
+                    inv.device_map.insert(pid, status);
+                } else if line.contains(" init pid=") {
+                    if let Some(wd) =
+                        shim_log_field(line, "workdir", None).and_then(drive_relative_key)
+                    {
+                        inv.workdirs.insert(wd);
+                    }
+                }
+                continue;
+            };
+            let raw = shim_log_field(line, "raw", Some("resolved")).unwrap_or("");
+            let resolved = shim_log_field(line, "resolved", Some("req")).unwrap_or("");
+            let req = shim_log_field(line, "req", None)
+                .and_then(|r| r.split_whitespace().next())
+                .unwrap_or("");
+            // The shim's own I/O: the classifier's `GetLongPathNameW` walk
+            // over the ancestors of what it canonicalized, and the staging
+            // directories of a materialised workspace executable.  Both run
+            // inside a hook, so their nested opens are not logged.
+            let internal = if hook == SHIM_CANONICALIZE_HOOK {
+                Some(raw)
+            } else if req == "ExecMaterialize" {
+                Some(resolved)
+            } else {
+                None
+            };
+            if let Some(key) = internal.and_then(drive_relative_key) {
+                for ancestor in proper_ancestors(&key) {
+                    inv.canon_ancestors.entry(pid).or_default().insert(ancestor.clone());
+                    inv.canon_ancestors_anywhere.insert(ancestor);
+                }
+            }
+            if hook == SHIM_CANONICALIZE_HOOK {
+                continue;
+            }
+            for candidate in [raw, resolved] {
+                if let Some(key) = drive_relative_key(candidate) {
+                    if PROCESS_HOOKS.contains(&hook) {
+                        inv.process_named.insert((pid, key));
+                    } else {
+                        inv.file_named_anywhere.insert(key.clone());
+                        inv.file_named.insert((pid, key));
+                    }
+                }
+            }
+        }
+    }
+    inv
+}
+
+/// Does this path name an object the loader maps as an image?
+///
+/// The loader's inputs are the executable and the DLLs in its import
+/// closure; `.mui` is its resource-satellite lookup and `.local` /
+/// `.manifest` are its side-by-side probes, so they belong to the same
+/// mechanism and are listed explicitly rather than folded in silently.
+fn is_image_load_shaped(path: &str) -> bool {
+    const IMAGE_SUFFIXES: &[&str] = &[".exe", ".dll", ".mui", ".manifest", ".local"];
+    IMAGE_SUFFIXES.iter().any(|s| path.ends_with(s))
+}
+
+/// Why one adapter operation reached the adapter.  Mirrors the cause
+/// taxonomy of `bench/escape_census.py`, which is the tool used on whole
+/// builds; this test pins it on a small, exactly-joinable workload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EscapeCause {
+    /// A hook classified the object and handed it back to the real API,
+    /// which resolved through the § 5.8 map (the § 5.10 consequence).
+    Hooked,
+    /// The shim generated it itself: its classifier's `GetLongPathNameW`
+    /// walk, or the staging directories of a materialised executable.
+    ShimSelf,
+    /// The kernel's image open / page-in of a spawned process, inside
+    /// `NtCreateUserProcess` in the creator's context — unhookable.
+    SpawnImage,
+    /// A DLL or other image-shaped object mapped by the loader without a
+    /// hook naming it — e.g. the injected shim DLL itself, which is loaded
+    /// before any hook exists.
+    LoaderImage,
+    /// An open of a workspace directory, with no data or enumeration, that
+    /// no hook named: the process's current-directory handle, which ntdll
+    /// opens while initialising the process — before the shim is loaded.
+    StartupDirectory,
+    /// Traffic from a process outside the sandbox tree (antivirus, the
+    /// launcher) or adapter plumbing (the control file, the volume root).
+    Outside,
+    /// None of the above: an object a sandboxed process reached through
+    /// the adapter without any hook classifying it.  The coverage gap.
+    Unhooked,
+}
+
+/// Is `pid` a descendant of a shimmed process, per the parent pids the
+/// census host recorded?  Bounded against pid-reuse cycles.
+fn in_sandbox_tree(pid: u32, census: &Census, inv: &ShimInventory) -> bool {
+    let mut current = census.processes.get(&pid).and_then(|(ppid, _)| *ppid);
+    for _ in 0..64 {
+        match current {
+            Some(p) if p != 0 => {
+                if inv.images.contains_key(&p) {
+                    return true;
+                }
+                current = census.processes.get(&p).and_then(|(ppid, _)| *ppid);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Attribute every census row to one [`EscapeCause`].
+fn classify_census(census: &Census, inv: &ShimInventory) -> Vec<(EscapeCause, CensusRow)> {
+    // Parent/child pairs from both records: the shim knows its shimmed
+    // children, the census host knows every originating process.
+    let mut spawned = inv.spawned.clone();
+    for (ppid, image) in census.processes.values() {
+        if let (Some(ppid), Some(key)) = (ppid, image_key(image)) {
+            spawned.entry(*ppid).or_default().insert(key);
+        }
+    }
+    let spawned_anywhere: std::collections::HashSet<&String> = spawned.values().flatten().collect();
+    let under_workdir =
+        |key: &str| inv.workdirs.iter().any(|wd| key == wd || key.starts_with(&format!("{wd}\\")));
+    let only_opens =
+        |row: &CensusRow| row.per_op.keys().all(|op| op == "open" || op == "get_security_by_name");
+
+    // First pass: pid-attributed rows.  Their startup-directory verdicts
+    // feed the handle-scoped pass (a cwd handle is also queried by handle).
+    let mut out = Vec::with_capacity(census.rows.len());
+    let mut startup_dirs = std::collections::HashSet::new();
+    for row in census.rows.iter().filter(|r| r.pid != 0) {
+        let cause = match drive_relative_key(&row.path) {
+            None => EscapeCause::Outside,
+            Some(key) => {
+                let spawned_here = spawned.get(&row.pid).is_some_and(|s| s.contains(&key));
+                if spawned_here || inv.process_named.contains(&(row.pid, key.clone())) {
+                    EscapeCause::SpawnImage
+                } else if inv.file_named.contains(&(row.pid, key.clone())) {
+                    EscapeCause::Hooked
+                } else if inv.canon_ancestors.get(&row.pid).is_some_and(|a| a.contains(&key)) {
+                    EscapeCause::ShimSelf
+                } else if !inv.images.contains_key(&row.pid)
+                    && !in_sandbox_tree(row.pid, census, inv)
+                {
+                    EscapeCause::Outside
+                } else if is_image_load_shaped(&key) {
+                    EscapeCause::LoaderImage
+                } else if under_workdir(&key) && only_opens(row) {
+                    startup_dirs.insert(key);
+                    EscapeCause::StartupDirectory
+                } else {
+                    EscapeCause::Unhooked
+                }
+            }
+        };
+        out.push((cause, row.clone()));
+    }
+    for row in census.rows.iter().filter(|r| r.pid == 0) {
+        let cause = match drive_relative_key(&row.path) {
+            None => EscapeCause::Outside,
+            Some(key) => {
+                if spawned_anywhere.contains(&key) {
+                    EscapeCause::SpawnImage
+                } else if inv.file_named_anywhere.contains(&key) {
+                    EscapeCause::Hooked
+                } else if inv.canon_ancestors_anywhere.contains(&key) {
+                    EscapeCause::ShimSelf
+                } else if is_image_load_shaped(&key) {
+                    EscapeCause::LoaderImage
+                } else if startup_dirs.contains(&key) {
+                    EscapeCause::StartupDirectory
+                } else {
+                    EscapeCause::Unhooked
+                }
+            }
+        };
+        out.push((cause, row.clone()));
+    }
+    out
+}
+
+/// The MinGW `gcc.exe` this host builds with, and its `bin` directory.
+///
+/// Deliberately not "whatever `gcc` is first on PATH": on this project's
+/// Windows hosts the machine PATH can carry an unrelated, ancient `gcc`
+/// (FPC's i386 2.95) that cannot compile a modern C file, and a failed
+/// compile makes the census vacuous.  The DIY-toolchain layout is the one
+/// `bench/scripts/builtin/bench-nim-bootstrap.sh` builds with, which is what
+/// makes this test's shape the bench workload's shape.
+fn mingw_gcc() -> Option<PathBuf> {
+    let diy_root = std::env::var_os("AGENT_HARBOR_WINDOWS_DIY_INSTALL_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"D:\blocksense-dev-deps"));
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(diy_root.join("mingw-gcc"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join("mingw64").join("bin").join("gcc.exe"))
+        .filter(|p| p.is_file())
+        .collect();
+    versions.sort();
+    versions.pop()
+}
+
+/// **The escape census.** In `agentharborfs-interpose` mode with the § 5.8
+/// safety net ON, why does each adapter operation reach the adapter?
+///
+/// ## Why the question matters more than the overhead it explains
+///
+/// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.8 states the design
+/// premise: "subst is NOT the primary isolation mechanism in
+/// `agentharborfs-interpose` mode — the shim's hook coverage is."  The device
+/// map is defence-in-depth.  But it points at the branch root — a working
+/// overlay — so an operation that bypasses every hook silently *succeeds*
+/// through it, and a hole in hook coverage is invisible.
+/// `docs/AgentHarborFS-Overhead-Research-Log.md` attributes ~85 % of the
+/// shipping posture's whole-build penalty on the Nim bootstrap to this
+/// redirect; nothing before this test could say how much of that traffic
+/// the hooks had classified and how much had never met a hook.
+///
+/// ## What this test asserts
+///
+///  1. **The census is an inventory, not a sample** — nothing dropped by the
+///     bounded map, and the per-path rows sum *exactly* to the aggregate
+///     counters of the same name.  That identity is also the observer-effect
+///     argument: the census aggregates in the host process and publishes to
+///     a path off the redirected drive, so it cannot itself generate adapter
+///     traffic, and if it somehow did — or missed some — the sums disagree.
+///  2. **Non-vacuity** — the workload really compiled and linked, the shim
+///     really logged, and the adapter really served pass-through traffic.
+///  3. **Every shimmed process bound the device map.** A process that did
+///     not is outside the safety net entirely.  The workload includes an
+///     MSYS2 program run by a forked `bash` — the class that loses
+///     `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` when the shim does not re-inject
+///     it — so this is the regression test for that propagation hole, and
+///     for the shim reporting its bind status at all.
+///  4. **Nothing reaches the adapter unclassified.** Every operation from the
+///     sandbox tree is hook-classified, generated by the shim's own
+///     classifier, an image load (the kernel's inside `NtCreateUserProcess`,
+///     or the loader's before any hook exists), or a process's startup
+///     directory open.  Anything else is a hook-coverage gap, and the test
+///     fails with the offending objects enumerated rather than a threshold.
+///
+/// ## Why a small real compile rather than a bench cell
+///
+/// The census has to be joined against the shim's **per-hook** log.  One
+/// `gcc` compile-and-link is the bench workload's *shape* — a MinGW driver
+/// on the redirected drive spawning `cc1` / `as` / `collect2` / `ld` — at a
+/// scale where the join is exact and the test runs in seconds; the whole-
+/// build census is produced with `bench/escape_census.py` (see the research
+/// log).
+#[test]
+fn e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified() {
+    const TEST: &str = "interpose_escape_census_leaves_nothing_unclassified";
+
+    let Some(_shared) = resolve_agentharborfs_control_path() else {
+        skip(
+            TEST,
+            "AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
+             or start `agentharborfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    // A real C toolchain is the subject, not an implementation detail: the
+    // census is about image loads and header/library traffic on the
+    // redirected drive, and a shell-builtin workload has none.
+    let Some(gcc) = mingw_gcc() else {
+        skip(
+            TEST,
+            "no MinGW gcc under $AGENT_HARBOR_WINDOWS_DIY_INSTALL_ROOT\\mingw-gcc (default \
+             D:\\blocksense-dev-deps) — the escape census needs a real compiler whose driver \
+             spawns cc1/as/ld.",
+        );
+        return;
+    };
+    let gcc_bin = gcc.parent().expect("gcc.exe has a parent directory").to_path_buf();
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    let unique = rand_u64();
+    diag(&format!(
+        "[{TEST}] workspace drive {:?}, gcc {} (drive {:?}). The image-load class is only \
+         exercised when the two share a drive letter.",
+        drive_letter_of(ws_path),
+        gcc.display(),
+        drive_letter_of(&gcc)
+    ));
+
+    // All diagnostics live off the workspace's drive.  With the net ON
+    // that drive is redirected into the branch, so a counters/census file
+    // there would be served through the very adapter under measurement —
+    // and the shim's own log would be unwritable (§ 5.2 row 3 makes
+    // non-workspace paths on that drive read-only).
+    let diag_root =
+        shim_log_root(ws_path).join(format!("ah-census-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&diag_root)
+        .unwrap_or_else(|err| panic!("create diagnostics dir {}: {err}", diag_root.display()));
+    let counters_path = diag_root.join("winfsp-op-counters.txt");
+    let census_path = diag_root.join("winfsp-escape-census.tsv");
+    let log_dir = diag_root.join("shim-logs");
+    std::fs::create_dir_all(&log_dir)
+        .unwrap_or_else(|err| panic!("create shim log dir {}: {err}", log_dir.display()));
+
+    let Some(mount_letter) = find_unused_drive_letter() else {
+        skip(
+            TEST,
+            "no unused DOS drive letter available for a dedicated WinFsp mount",
+        );
+        return;
+    };
+    let mount_point = format!("{mount_letter}:");
+
+    // A DEDICATED host, for the reason research-log hazard 18 records: the
+    // shared per-user mount may be owned by an unrelated project's host
+    // pinned to an unrelated `--workspace-root`, and the counters/census are
+    // enabled by environment read at host startup, which a pre-existing host
+    // will not have.  It also stays alive until this test drops it, so the
+    // final snapshots are published — a host the sandbox spawns itself is
+    // terminated without a flush.
+    let host = {
+        let _counters_env = EnvGuard::set(
+            "AGENTHARBORFS_WINFSP_OP_COUNTERS",
+            &counters_path.to_string_lossy(),
+        );
+        let _census_env = EnvGuard::set(
+            "AGENTHARBORFS_WINFSP_OP_CENSUS",
+            &census_path.to_string_lossy(),
+        );
+        let extra_args = vec![
+            std::ffi::OsString::from("--workspace-root"),
+            ws_path.as_os_str().to_os_string(),
+        ];
+        ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
+            std::path::Path::new(&mount_point),
+            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
+            &extra_args,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "{TEST}: failed to start a dedicated agentharborfs-winfsp-host at \
+                 {mount_point}: {err:#}"
+            )
+        })
+    };
+    let control_path = host.control_path();
+
+    assert!(
+        parse_census(&census_path).is_some(),
+        "{TEST}: the dedicated WinFsp host published no census snapshot to {}. Either \
+         AGENTHARBORFS_WINFSP_OP_CENSUS did not reach the host or it could not write \
+         there.",
+        census_path.display()
+    );
+
+    // The workload: write a C file into the workspace, compile it, link it,
+    // run it — then run an MSYS2 program from a forked shell, the process
+    // class whose device-map coverage assertion 3 pins.
+    let src = format!("census-probe-{unique}.c");
+    let obj = format!("census-probe-{unique}.o");
+    let exe = format!("census-probe-{unique}.exe");
+    let bash_cmd = format!(
+        "set -e; \
+         gcc_dir=\"$(cygpath -u {gcc_bin})\"; \
+         export PATH=\"$gcc_dir:$PATH\"; \
+         case \"$(command -v gcc)\" in \"$gcc_dir\"/*) ;; \
+           *) echo \"CENSUS_WRONG_GCC $(command -v gcc)\" >&2; exit 97;; esac; \
+         printf '%s\\n' '#include <stdio.h>' '#include <string.h>' \
+           'int main(void) {{ char b[32]; snprintf(b, sizeof b, \"%d\", 42); \
+             return strlen(b) == 2 ? 0 : 1; }}' > {src}; \
+         gcc -O1 -c {src} -o {obj}; \
+         gcc {obj} -o {exe}; \
+         ./{exe}; \
+         /usr/bin/true; \
+         echo CENSUS_WORKLOAD_DONE",
+        // Native spelling on purpose: `cygpath -u` inside the sandbox turns
+        // it into MSYS2's `/d/...` form.  A `D:/...` entry would be split at
+        // its colon by MSYS2's `:`-separated PATH and silently let a
+        // different `gcc` win — which the `case` above now refuses.
+        gcc_bin = bash_single_quote(&gcc_bin.to_string_lossy()),
+        src = bash_single_quote(&src),
+        obj = bash_single_quote(&obj),
+        exe = bash_single_quote(&exe),
+    );
+
+    let (rc, stdout, stderr) = run_sandbox_with_env(
+        &ah,
+        ws_path,
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+        &[("AGENTHARBORFS_INTERPOSE_LOG_DIR", log_dir.as_os_str())],
+        SandboxNetwork::Isolated,
+    );
+    let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
+
+    let counters = read_op_counters_quiesced(&counters_path, TEST);
+    let census = read_census_quiesced(&census_path, TEST);
+    let shim = harvest_shim_logs(&log_dir);
+
+    // ── Assertion group 2: non-vacuity, before anything is concluded ───
+    assert_eq!(
+        rc,
+        0,
+        "{TEST}: the compile workload exited {rc}; a failed workload cannot support any \
+         census conclusion.  gcc was {}.  Capture: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        gcc.display(),
+        capture.display()
+    );
+    assert!(
+        stdout.contains("CENSUS_WORKLOAD_DONE"),
+        "{TEST}: the workload did not reach its completion marker.  Capture: {}",
+        capture.display()
+    );
+    assert!(
+        shim.lines > 0 && shim.images.len() > 1,
+        "{TEST}: harvested {} lines across {} shimmed process(es) from {}. The census join \
+         needs the shim's per-process log; with none, every adapter operation would look \
+         unclassified.  Check that AGENTHARBORFS_INTERPOSE_LOG_DIR reached the child and \
+         that the directory is not on the redirected drive.",
+        shim.lines,
+        shim.images.len(),
+        log_dir.display()
+    );
+
+    // ── Assertion group 1: the census is an inventory, not a sample ────
+    assert_eq!(
+        (census.dropped_ops, census.dropped_paths),
+        (0, 0),
+        "{TEST}: the census dropped {} operation(s) across {} path(s) against its bounded \
+         map, so it is a SAMPLE and no \"and nothing else\" conclusion can be drawn from it.",
+        census.dropped_ops,
+        census.dropped_paths
+    );
+    // The identity, and with it the observer-effect argument.  Absolute
+    // values on both sides: the census starts empty at host launch and
+    // `op_counters::init` runs immediately before it, with no callback in
+    // between (both are before the mount).
+    for (op, censused) in &census.totals {
+        let aggregate = counters.get(op);
+        assert_eq!(
+            *censused, aggregate,
+            "{TEST}: the per-path census totals {censused} `{op}` operations while the \
+             aggregate counter says {aggregate}.  They are incremented side by side in the \
+             same callback, so a disagreement means the census missed operations (its \
+             inventory is incomplete) or induced some (the observer effect this design \
+             exists to rule out).\nCounters:\n{}",
+            counters.raw
+        );
+    }
+
+    let classified = classify_census(&census, &shim);
+    let mut by_cause: std::collections::BTreeMap<EscapeCause, (u64, u64)> = Default::default();
+    for (cause, row) in &classified {
+        let entry = by_cause.entry(*cause).or_default();
+        entry.0 += row.total;
+        entry.1 += row.passthrough;
+    }
+    let report_path = write_census_report(TEST, &census, &shim, &classified);
+    diag(&format!(
+        "[{TEST}] census: {} rows, {} shimmed processes, {} shim log lines. Operations by \
+         cause (total, passthrough): {by_cause:?}. Full census: {}",
+        census.rows.len(),
+        shim.images.len(),
+        shim.lines,
+        report_path.display()
+    ));
+
+    // Non-vacuity for the census itself: with the net ON a `gcc` compile
+    // must drive pass-through traffic through the adapter, or there is
+    // nothing to attribute.
+    let passthrough: u64 = census.rows.iter().map(|r| r.passthrough).sum();
+    assert!(
+        passthrough > 0,
+        "{TEST}: the census recorded no pass-through adapter operations at all. With the \
+         § 5.8 safety net ON (the default) a `gcc` compile must produce some, so either the \
+         net was not installed or the census is not recording.  Report: {}",
+        report_path.display()
+    );
+
+    // ── Assertion group 3: the safety net covers every shimmed process ──
+    let uncovered: Vec<String> = shim
+        .device_map
+        .iter()
+        .filter(|(_, status)| status.as_deref() != Some("bound"))
+        .map(|(pid, status)| {
+            format!(
+                "  pid={pid} image={} device-map status={}",
+                shim.images.get(pid).map(String::as_str).unwrap_or("?"),
+                status.as_deref().unwrap_or("<no status line>")
+            )
+        })
+        .collect();
+    assert!(
+        uncovered.is_empty(),
+        "{TEST}: {} shimmed process(es) did not bind the sandbox's private device map, so \
+         the § 5.8 safety net does not cover them at all — an unhooked syscall there reaches \
+         the HOST drive.  `<no status line>` means the shim did not report its bind outcome; \
+         `not-configured` means AGENTHARBORFS_DEVICE_MAP_DIRECTORY did not reach the process \
+         (MSYS2 builds a child's environment itself, which is why the shim re-injects \
+         `process_hooks::PROPAGATED_ENV_VARS`).\n{}\nShim logs: {}\nReport: {}",
+        uncovered.len(),
+        uncovered.join("\n"),
+        log_dir.display(),
+        report_path.display()
+    );
+
+    // ── Assertion group 4: nothing reaches the adapter unclassified ─────
+    let unhooked: Vec<String> = classified
+        .iter()
+        .filter(|(cause, _)| *cause == EscapeCause::Unhooked)
+        .map(|(_, r)| {
+            format!(
+                "  {:>7} ops (pt={}, ov={}) pid={} {:?} {}",
+                r.total, r.passthrough, r.overlay, r.pid, r.per_op, r.path
+            )
+        })
+        .collect();
+    assert!(
+        unhooked.is_empty(),
+        "{TEST}: {} object(s) reached the adapter without any hook classifying them and are \
+         not image loads, the classifier's own I/O or a process's startup directory.\n\n\
+         Per `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.8 the shim's hook coverage \
+         — not the device map — is this mode's isolation mechanism, so each object below is \
+         isolated only because the map happens to be installed and happens to point at a \
+         working overlay.  With AGENTHARBORFS_INTERPOSE_SAFETY_NET=0 the same syscall would \
+         reach the HOST.\n\n{}\n\nFull census and attribution: {}\nCapture: {}",
+        unhooked.len(),
+        unhooked.join("\n"),
+        report_path.display(),
+        capture.display()
+    );
+
+    // Tear the mount down before removing the directory its publishers
+    // write into, so neither thread can recreate it.
+    drop(host);
+    let _ = std::fs::remove_dir_all(&diag_root);
+}
+
+/// Dump the attribution, the shim-log inventory and the raw census to a
+/// file, and return its path.
+///
+/// The enumeration is the deliverable — "what reaches the adapter, and
+/// why" — and an assertion message cannot carry hundreds of rows. Written
+/// unconditionally (pass or fail) because the passing run's attribution is
+/// the artifact the research log cites.
+fn write_census_report(
+    test_name: &str,
+    census: &Census,
+    shim: &ShimInventory,
+    classified: &[(EscapeCause, CensusRow)],
+) -> PathBuf {
+    use std::io::Write as _;
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "ah-cli-agentharborfs-{test_name}-census-{}-{unique}.txt",
+        std::process::id()
+    ));
+    let mut f = match std::fs::File::create(&path) {
+        Ok(f) => f,
+        // A diagnostics dump that cannot be written must not fail the
+        // test it is diagnosing; the assertion messages still name the
+        // path so the failure is visible.
+        Err(_) => return path,
+    };
+    let _ = writeln!(f, "=== escape census: {test_name} ===");
+    let _ = writeln!(f, "shimmed processes ({}):", shim.images.len());
+    for (pid, image) in &shim.images {
+        let _ = writeln!(
+            f,
+            "  pid={pid} image={image} device-map={}",
+            shim.device_map.get(pid).cloned().flatten().unwrap_or_else(|| "?".into())
+        );
+    }
+    let mut rows: Vec<&(EscapeCause, CensusRow)> = classified.iter().collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total.cmp(&a.1.total)));
+    let _ = writeln!(f, "\ncause\ttotal\tpasst\toverlay\tpid\tper-op\tpath");
+    for (cause, r) in rows {
+        let _ = writeln!(
+            f,
+            "{cause:?}\t{}\t{}\t{}\t{}\t{:?}\t{}",
+            r.total, r.passthrough, r.overlay, r.pid, r.per_op, r.path
+        );
+    }
+    let _ = writeln!(f, "\n=== raw census snapshot ===");
+    let _ = f.write_all(census.raw.as_bytes());
+    path
+}
+
+#[cfg(test)]
+mod escape_census_helper_tests {
+    use super::{drive_relative_key, image_key, is_image_load_shaped, proper_ancestors};
+
+    /// The join key is the whole census: if the adapter's spelling and
+    /// the shim's spelling of one object do not fold to the same string,
+    /// every classified path looks like an escape and the verdict inverts.
+    #[test]
+    fn the_adapter_and_shim_spellings_of_one_object_fold_together() {
+        let expected = r"\blocksense-dev-deps\mingw-gcc\bin\gcc.exe";
+        for spelling in [
+            // The adapter's virtual path, branch-prefixed.
+            r"\branches\ac01f66500000000\blocksense-dev-deps\mingw-gcc\bin\gcc.exe",
+            // What the shim logs, in each spelling a caller can produce.
+            r"D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe",
+            r"d:\Blocksense-Dev-Deps\MinGW-gcc\bin\GCC.EXE",
+            r"\??\D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe",
+            r"\\?\D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe",
+            "D:/blocksense-dev-deps/mingw-gcc/bin/gcc.exe",
+        ] {
+            assert_eq!(
+                drive_relative_key(spelling).as_deref(),
+                Some(expected),
+                "spelling {spelling:?} did not fold to the shared key"
+            );
+        }
+    }
+
+    /// The census host names a spawned image in ITS namespace — a path
+    /// into the mount — and it must fold to the sandbox-side key.
+    #[test]
+    fn host_side_image_paths_fold_like_the_sandbox_side() {
+        assert_eq!(
+            image_key(r"\Device\Volume{49cf8d93}\branches\cfecdcca00000000\Tools\GCC.exe"),
+            drive_relative_key(r"D:\tools\gcc.exe")
+        );
+    }
+
+    /// A spelling with no drive-relative tail must be refused, not
+    /// coerced. Treating `-` (the log's "field absent" marker) or a
+    /// relative path as a key would silently credit unrelated objects as
+    /// classified and hide real escapes.
+    #[test]
+    fn spellings_without_a_drive_relative_tail_are_refused() {
+        for spelling in [
+            "-",
+            "",
+            "   ",
+            "foo.c",
+            r"subdir\foo.c",
+            // Drive-RELATIVE: `X:foo` means "foo under drive X's own
+            // current directory", which cannot be resolved from a log.
+            r"D:foo.c",
+            r"\\server\share\foo.c",
+        ] {
+            assert_eq!(
+                drive_relative_key(spelling),
+                None,
+                "spelling {spelling:?} must not produce a join key"
+            );
+        }
+    }
+
+    /// The branch root and a drive root both fold to `\`, so a row for
+    /// the root itself joins rather than looking like an escape.
+    #[test]
+    fn roots_fold_to_a_single_key() {
+        assert_eq!(drive_relative_key(r"\branches\abc").as_deref(), Some("\\"));
+        assert_eq!(drive_relative_key(r"D:\").as_deref(), Some("\\"));
+        assert_eq!(drive_relative_key(r"D:").as_deref(), Some("\\"));
+    }
+
+    /// The directories `GetLongPathNameW` may walk are exactly the proper
+    /// ancestors — never the object itself, which a hook names anyway.
+    #[test]
+    fn proper_ancestors_exclude_the_object_itself() {
+        assert_eq!(proper_ancestors(r"\a\b\c"), vec![r"\", r"\a", r"\a\b"]);
+        assert!(proper_ancestors(r"\").is_empty());
+    }
+
+    #[test]
+    fn image_shaped_classification_covers_the_loader_inputs_only() {
+        for yes in [
+            r"\branches\ab\x\gcc.exe",
+            r"\branches\ab\x\libwinpthread-1.dll",
+            r"\branches\ab\x\en-us\foo.exe.mui",
+            r"\branches\ab\x\foo.exe.manifest",
+            r"\branches\ab\x\foo.exe.local",
+        ] {
+            assert!(is_image_load_shaped(yes), "{yes} should be image-shaped");
+        }
+        for no in [
+            r"\branches\ab\x\specs",
+            r"\branches\ab\x\stdio.h",
+            r"\branches\ab\x\foo.o",
+            r"\branches\ab\x\libgcc.a",
+            r"\branches\ab\x",
+        ] {
+            assert!(!is_image_load_shaped(no), "{no} should NOT be image-shaped");
+        }
+    }
 }

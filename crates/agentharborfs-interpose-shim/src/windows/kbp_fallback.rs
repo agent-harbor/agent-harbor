@@ -143,11 +143,14 @@ fn evaluate_kbp_fallback_availability() -> bool {
     // The two outcomes, as observed on this project's host:
     //   live:     `\Device\Volume{…}\branches\ac01f66500000000`
     //   mismatch: `\Device\HarddiskVolume7` — the HOST volume, seen by a
-    //             grandchild spawned through MSYS2 bash, which does not
-    //             have the §5.8 device map because
-    //             `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` is not in
-    //             `process_hooks::PROPAGATED_ENV_VARS`. That case is
-    //             exactly what this gate exists to refuse.
+    //             grandchild spawned through MSYS2 bash before
+    //             `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` was added to
+    //             `process_hooks::PROPAGATED_ENV_VARS` (MSYS2 builds a
+    //             child's environment itself and dropped it, so the
+    //             child never bound the §5.8 device map). That class is
+    //             now covered, but any process that fails to bind — a
+    //             bind error, a shim-less process — lands here, and this
+    //             gate exists to refuse exactly that case.
     let matches = actual.eq_ignore_ascii_case(&expected);
     // Log the decision either way. A refusal is the fail-closed branch,
     // and diagnosing it from the outside is otherwise impossible: the
