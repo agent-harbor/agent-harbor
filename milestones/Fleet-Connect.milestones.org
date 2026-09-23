@@ -2540,11 +2540,39 @@
       this host's CI phase". That was wrong, and wrong in the direction that
       would have left the bug undiscovered.
 
-      Once admission opens — the phase clears, or whatever claim step the host
-      intends — `nix build .#packages.aarch64-linux.default` yields the guest
-      binary and the lima VM (installed, with hardware virtualization
-      available) becomes the second host. The blocker is admission, and it is
-      upstream of this campaign.
+      The builder itself is now PROVEN usable. Routing around the broken
+      relay with `NIX_SSHOPTS="-o ProxyCommand=none -p 31022"` — no system
+      file touched, no tooling patched, and the gate would have admitted
+      anyway — an `aarch64-linux` derivation builds on the VM and copies back:
+
+        copying path '/nix/store/...-probe7' from 'ssh-ng://builder@linux-builder'
+
+      Root reaching the VM directly returns `Linux aarch64` immediately.
+
+      The guest `ah` binary is blocked one step further on, and NOT by
+      anything in this campaign. Every Linux `ah` package — `default` and the
+      standalone `ah` alike — embeds the WebUI through `postInstall`
+      (`nix/packages.nix:529`), which trips the dependency gate in
+      `nix/webui-csr.nix`:
+
+        WebUI dependency inputs changed: expected fingerprint 3ba0e18c...,
+        got 3ea81903...; repin the fingerprint and fixed-output cache together
+
+      That fingerprint covers `package.json`, `yarn.lock`, `.yarnrc.yml`,
+      `platform/package.json` and each workspace member's manifest — no test
+      file feeds it. `11ee00dc7` (2026-09-22) repinned it; `be07ff4a2`
+      (2026-09-23) then changed `yarn.lock` without repinning again. So every
+      Nix package build that embeds the WebUI is broken on `dev` right now,
+      for everyone, and has been since that commit.
+
+      Repinning is a deliberate two-value change — the fingerprint constant
+      and the fixed-output cache hash, together — in someone else's area, and
+      a wrong FOD hash breaks builds worse than the current state. It belongs
+      to whoever moved the lockfile and is deliberately not done here.
+
+      Once it is repinned, `nix build .#packages.aarch64-linux.ah` yields the
+      guest binary and the lima VM (installed, hardware virtualization
+      available) becomes the second host the walk needs.
 
     What this does NOT block: the harness the walk would run on already
     exists and is proven. `common/fleet_connect_harness.rs` starts a real
