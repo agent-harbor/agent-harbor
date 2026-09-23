@@ -152,6 +152,17 @@ impl AttachRegistry {
         self.modes.get(&id).copied()
     }
 
+    /// Every attachment that should receive PTY output.
+    ///
+    /// Output fans out to ALL of them, read-only included — a viewer that
+    /// stopped receiving when someone else attached would be a strange kind of
+    /// viewer. Input interleaving is deliberately not arbitrated here: tmux
+    /// shares a window the same way, and this is a collaboration feature
+    /// rather than a race to be prevented.
+    pub fn output_targets(&self) -> Vec<AttachmentId> {
+        self.viewports.keys().copied().collect()
+    }
+
     /// Whether a frame from `id` may reach the PTY.
     ///
     /// This is the read-only enforcement, and it lives on the executor for a
@@ -172,4 +183,57 @@ impl AttachRegistry {
             _ => true,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Backlog replay
+// ---------------------------------------------------------------------------
+
+/// The ANSI sequences that clear the screen.
+///
+/// `ESC[2J` erases the display and `ESC[3J` also drops the scrollback; both
+/// mean everything before them is no longer on screen. `ESC[H` alone is a
+/// cursor home, NOT a clear — a program that homes the cursor and overwrites
+/// is common, and treating it as a clear would replay too little.
+const CLEAR_SEQUENCES: [&[u8]; 2] = [b"\x1b[2J", b"\x1b[3J"];
+
+/// How much of `buffered` to replay so an attaching terminal paints the
+/// current screen rather than starting blank.
+///
+/// Returns a slice of the caller's buffer rather than a copy: the backlog can
+/// be megabytes, and an attach is not a reason to duplicate it.
+pub fn backlog_slice(buffered: &[u8], request: BacklogRequest) -> &[u8] {
+    match request {
+        BacklogRequest::None => &[],
+        BacklogRequest::Bytes(n) => {
+            let start = buffered.len().saturating_sub(n);
+            &buffered[start..]
+        }
+        BacklogRequest::FromLastClear => match last_clear_index(buffered) {
+            // Everything since the screen was last cleared — which is exactly
+            // what is on screen now, and no more.
+            Some(index) => &buffered[index..],
+            // Never cleared: the whole buffer is the screen's history. Replay
+            // it all rather than guessing at a window, since guessing wrong
+            // leaves the terminal painted with a fragment.
+            None => buffered,
+        },
+    }
+}
+
+/// Where the last screen-clear starts, if there is one.
+fn last_clear_index(buffered: &[u8]) -> Option<usize> {
+    let mut found = None;
+    for sequence in CLEAR_SEQUENCES {
+        if sequence.len() > buffered.len() {
+            continue;
+        }
+        for start in (0..=buffered.len() - sequence.len()).rev() {
+            if &buffered[start..start + sequence.len()] == sequence {
+                found = Some(found.map_or(start, |f: usize| f.max(start)));
+                break;
+            }
+        }
+    }
+    found
 }

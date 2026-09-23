@@ -2043,10 +2043,18 @@
     dropped wholesale on a read-only attachment. `connection_epoch` is echoed
     so a superseded transport's frames can be fenced.
 
-    The four `e2e_*` runs remain pending: they need a live enrollment channel
-    and a real agent session driving a real PTY, which this machine cannot
-    stand up. What is asserted here instead is the wire contract between the
-    two halves and the executor-side decision logic.
+    Backlog replay and output fan-out are implemented and tested too:
+    `FromLastClear` / `Bytes(n)` / `None` each deliver their documented extent,
+    a cursor-home is not mistaken for a clear, the latest clear wins across
+    both clear sequences, and output fans out to every attachment including
+    read-only viewers. The bridge is driven over a real pipe in
+    `crates/ah-cli/tests/attach_bridge_m9.rs`.
+
+    The four `e2e_*` runs remain pending on a live enrollment channel with a
+    real agent driving a real PTY. Note that the behaviours they name —
+    backlog-then-live, detach leaving the session alone, fan-out with
+    interleaved input — are asserted above against the components that decide
+    them; what the e2e runs would add is the composition.
 
 *** Verification
     - test_name: e2e_attach_terminal_streams_real_pty_across_quic
