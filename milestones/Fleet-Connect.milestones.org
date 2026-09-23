@@ -1832,10 +1832,16 @@
     `e2e_gui_onboarding_sign_in_joins_fleet` is written
     (`electron-app/tests/e2e/onboarding-fleet-connect.spec.ts`) and could not be
     executed on this machine. The blocker is Electron's own startup, not the
-    test and not the window: a minimal app prints from the top of its script
-    and then never receives `ready`, under the default flags, under
-    `--no-sandbox`, and under `--headless` alike. The main process starts; the
-    app lifecycle never completes, so there is nothing for Playwright's
+    test and not the window. With `ELECTRON_ENABLE_LOGGING=1`, a minimal app
+    prints from the top of its script, the GPU/viz child starts, and then:
+
+      +[NSXPCSharedListener endpointForReply:withListenerName:replyErrorCode:]:
+      an error occurred while attempting to obtain endpoint for listener
+      'ClientCallsAuxiliary': Connection interrupted
+
+    after which `ready` never fires. An XPC connection to a macOS system
+    service is interrupted and the app lifecycle never completes, so no
+    `BrowserWindow` is ever created and there is nothing for Playwright's
     `firstWindow()` to wait for — which is why the pre-existing
     `onboarding-wizard.spec.ts` fails identically with `firstWindow: Timeout
     30000ms exceeded`.
@@ -2490,19 +2496,37 @@
       and consequently even a trivial `aarch64-linux` derivation fails with
       `required system or feature not available`.
 
-      The permission it objects to is macOS's factory default:
-      `/private/var/run` ships as `drwxrwxr-x root:daemon`. So this is not a
-      local misconfiguration to tidy up — the admission check refuses stock
-      macOS, and changing that directory away from Apple's default to satisfy
-      it could break any daemon that relies on group-write there. It is
-      deliberately not done here.
+      That first reading was wrong, and the corrected one is narrower. The
+      builder VM is UP: `localhost:31022` answers SSH and rejects only on the
+      root-owned key, which is correct. Nix sees the machine and its
+      capabilities match exactly — required `aarch64-linux` with features `{}`
+      against `[aarch64-linux]` supporting `[benchmark, big-parallel, kvm]`.
 
-      What that leaves: once some host CAN build `aarch64-linux` — a working
-      linux-builder, a Linux machine, or CI —
-      `nix build .#packages.aarch64-linux.default` yields the guest binary and
-      the lima VM (already installed, with hardware virtualization available)
-      becomes the second host the walk needs. The blocker is the builder, and
-      it is upstream of this campaign.
+      Access runs through `m3-linux-builder-proxy` → `m3-builder-admission`.
+      Traced as root, that tool passes every safety check it makes — validates
+      `mutex.lock` as owner 0 mode 600, takes its flock, writes a session
+      marker — and then declines to forward, silently, removing the marker and
+      returning 0 without ever exec'ing `nc`. A deliberate "not now" rather
+      than a fault. The earlier group/world-writable complaint about
+      `/private/var/run` was a first-use artifact: the tool creates
+      `/private/var/run/m3-phase/builder-admission` itself when first run as
+      root, and the complaint is gone once it exists.
+
+      Everything points at reservation rather than breakage:
+      `/private/var/run/m3-phase/phase` contains `ci`, the gate is named
+      `ci-admission-closed`, and the refusal is errorless. The builder is held
+      for this host's CI phase.
+
+      Not done here, deliberately: creating the gate file or overriding
+      `M3_PHASE_BUILDER_ADMISSION_STATE` / `M3_BUILDER_ADMISSION_EXPECTED_UID`
+      would forge a "CI has released the builder" signal while CI may be using
+      the machine.
+
+      Once admission opens — the phase clears, or whatever claim step the host
+      intends — `nix build .#packages.aarch64-linux.default` yields the guest
+      binary and the lima VM (installed, with hardware virtualization
+      available) becomes the second host. The blocker is admission, and it is
+      upstream of this campaign.
 
     What this does NOT block: the harness the walk would run on already
     exists and is proven. `common/fleet_connect_harness.rs` starts a real
