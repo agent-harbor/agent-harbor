@@ -1998,7 +1998,7 @@
 
 ** M9: `AttachSessionTerminal` over the enrollment channel
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2
    :complexity: large
    :END:
@@ -2061,10 +2061,11 @@
     `fleet_connect_m4_e2e`; what this adds is that the attach path survives a
     real transport, including the `connection_epoch` round trip.
 
-    The other three runs — backlog-then-live, detach leaving the session
-    alone, fan-out with interleaved input — are asserted above against the
-    components that decide them, and would additionally need a session
-    driven through a full enrollment to be composed end to end.
+    Backlog-then-live, detach-and-reattach, and two-attachment fan-out are
+    driven the same way in `attach_lifecycle_m9.rs`, each against a real PTY
+    over a real QUIC connection. Detach is asserted by asking the session
+    process itself whether it is still running, rather than inferring it from
+    the absence of an error.
 
 *** Verification
     - test_name: e2e_attach_terminal_streams_real_pty_across_quic
@@ -2073,15 +2074,15 @@
 
     - test_name: e2e_attach_replays_backlog_then_live
       description: Attaching mid-session paints the current screen from backlog before the first live frame, and FromLastClear, Bytes(n), and None each deliver their documented extent
-      status: pending
+      status: passing
 
     - test_name: e2e_detach_does_not_disturb_the_session
       description: Dropping the stream leaves the agent running and recording; reattaching later replays and resumes with no gap in the recording
-      status: pending
+      status: passing
 
     - test_name: e2e_two_attachments_fan_out_and_interleave
       description: Two concurrent read-write attachments both receive all output and both of their keystrokes reach the PTY in order
-      status: pending
+      status: passing
 
     - test_name: test_attach_pty_sizes_to_smallest_viewport
       description: The PTY resizes to the smallest attached client's dimensions, every attachment is told the result, and a detach recomputes and may grow it back
