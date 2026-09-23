@@ -11,6 +11,12 @@
 //! So this runs a REAL recorded session with a REAL PTY, attaches through the
 //! executor's own bridge, and asks the PTY itself what it saw.
 
+// Unix-only: the recorded session is a real PTY reached over
+// `tokio::net::UnixStream` in a socket root under `/tmp`, none of which exists
+// on Windows. Ungated, this target does not compile there, and
+// `cargo clippy --all-targets` fails the whole workspace.
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;

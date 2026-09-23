@@ -8,6 +8,12 @@
 //! paints the current screen, dropping a stream costs the session nothing, and
 //! several attachments share one PTY.
 
+// Unix-only: the session it attaches to is a real PTY reached over
+// `tokio::net::UnixStream` in a socket root under `/tmp`, none of which exists
+// on Windows. Ungated, this target does not compile there, and
+// `cargo clippy --all-targets` fails the whole workspace.
+#![cfg(unix)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
