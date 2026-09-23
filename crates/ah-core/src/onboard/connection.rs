@@ -165,8 +165,35 @@ impl PlatformConnectionStatus {
 /// front-ends get one implementation (the CLI's, over the real machinery) and
 /// the tests get another, and neither the shapes above nor the policy below
 /// have to be duplicated to make that work.
+/// What a started sign-in tells the user to do.
+///
+/// The device grant is the only flow a headless caller can drive, and it works
+/// by showing the human a URL and a code. A browser flow completes in its own
+/// window and reports neither, which is why both fields are optional rather
+/// than a second variant: the caller renders what it is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInPrompt {
+    /// Where the human must go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri: Option<String>,
+    /// The pre-filled link, when the server offered one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    /// The code the human types there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait OnboardingBackend: Send + Sync {
+    /// Begin signing this machine in, returning as soon as there is something
+    /// to show the user.
+    ///
+    /// Deliberately does NOT wait for the human to finish. Onboarding must not
+    /// block on a person walking to another device, so the caller renders the
+    /// prompt and polls [`Self::detect_platform_connection`] for the outcome.
+    async fn start_sign_in(&self, server: Option<&str>) -> anyhow::Result<SignInPrompt>;
+
     /// Report whether a platform session exists and what fleet it connects to.
     async fn detect_platform_connection(&self) -> anyhow::Result<PlatformConnectionStatus>;
 

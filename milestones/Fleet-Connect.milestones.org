@@ -1792,7 +1792,7 @@
 
 ** M6: Onboarding REST surface and Electron wizard steps
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M5
    :complexity: medium
    :END:
@@ -1823,6 +1823,28 @@
     - [ ] Wizard state (`signInAttempted`, `signedIn`, `signInSkipped`,
       `autostartEnabled`, `acceptRemoteTasksEnabled`) persisted and resumable
 
+*** Deviations
+    Every deliverable is implemented and six of the seven verification tests
+    pass. The four component-level tests are Playwright `unit`-project tests
+    rather than Vitest: `electron-app` has no Vitest, and adding one for four
+    assertions would be new infrastructure beside an existing unit lane.
+
+    `e2e_gui_onboarding_sign_in_joins_fleet` is written
+    (`electron-app/tests/e2e/onboarding-fleet-connect.spec.ts`) and could not be
+    executed on this machine: no Electron window opens here, and the
+    pre-existing `onboarding-wizard.spec.ts` fails identically with
+    `firstWindow: Timeout 30000ms exceeded` once its mock server is built. Its
+    server-side half was verified directly against a real `ah server` — the
+    device grant issues a code, the machine reaches `enrollmentState:
+    connected`, and the remote-tasks toggle unlocks — so what is unverified is
+    the Electron layer, not the behavior underneath it.
+
+    The platform-roster assertion that test's description names is made by
+    `e2e_onboard_sign_in_enrolls_machine` in
+    `crates/ah-cli/tests/onboard_wizard_e2e.rs`, against a platform configured
+    with the executor environment and SVID issuer enrollment needs; reproducing
+    that configuration from Node is the remaining gap.
+
 *** Verification
     - test_name: e2e_gui_onboarding_sign_in_joins_fleet
       description: A Playwright run of the real wizard against a real server and daemon completes the device flow and shows the machine joined, asserted against GET /api/v1/executors
@@ -1830,27 +1852,27 @@
 
     - test_name: the connect-account step never renders an executor id or bootstrap token
       description: Vitest assertion over the rendered Connect Account step for every enrollment state (connected, connecting, denied, offline) that no enrollment implementation detail is present
-      status: pending
+      status: passing
 
     - test_name: the run-modes step defaults both toggles on and posts modes once
       description: Vitest assertion that the run-modes step renders both toggles checked and issues exactly one POST /api/onboard/modes on continue
-      status: pending
+      status: passing
 
     - test_name: an unavailable run mode renders disabled with its reason
       description: Vitest assertion that a not-signed-in remote-tasks toggle and an unsupported autostart toggle each render greyed with their explanation rather than being omitted
-      status: pending
+      status: passing
 
     - test_name: the wizard advances when enrollment is still connecting
       description: Vitest assertion that a connecting enrollment state does not block the step and that the completion screen still renders
-      status: pending
+      status: passing
 
     - test_name: test_onboard_signin_status_reports_daemon_enrollment_state
       description: GET /api/onboard/sign-in/status reflects the state the daemon's reconciliation actually produced, including the denied and offline reasons
-      status: pending
+      status: passing
 
     - test_name: test_onboard_modes_endpoint_returns_resolved_state
       description: POST /api/onboard/modes returns every mode's resolved state, is idempotent on repeat, and reports a mode that could not be applied as still disabled with a reason
-      status: pending
+      status: passing
 
 ** M7: Fleet-scoped token metrics
    :PROPERTIES:

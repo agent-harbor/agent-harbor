@@ -396,6 +396,31 @@ impl From<&ah_core::resident::ResidentModes> for ResidentModesBody {
     }
 }
 
+/// `POST /api/onboard/sign-in` — optionally naming a different server.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInRequest {
+    #[serde(default)]
+    pub server: Option<String>,
+}
+
+/// What the wizard shows while a sign-in is pending.
+///
+/// The call returns as soon as there is something to display; it never waits
+/// for the human to finish, because onboarding must not block on someone
+/// walking to another device. The caller polls
+/// `GET /api/onboard/sign-in/status` for the outcome.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInPromptBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+}
+
 /// `POST /api/onboard/modes` — switch one mode.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -530,17 +555,24 @@ pub async fn get_status(
 #[utoipa::path(
     post,
     path = "/api/onboard/sign-in",
-    responses((status = 200, description = "Sign-in status", body = PlatformConnectionBody)),
+    responses((status = 200, description = "What to show while signing in", body = SignInPromptBody)),
     tag = "onboarding"
 )]
 pub async fn sign_in(
     axum::extract::State(app): axum::extract::State<crate::state::AppState>,
-) -> ServerResult<Json<PlatformConnectionBody>> {
+    body: Option<Json<SignInRequest>>,
+) -> ServerResult<Json<SignInPromptBody>> {
     let backend = onboarding_backend(&app)?;
-    let status = backend.detect_platform_connection().await.map_err(|e| {
-        crate::ServerError::Internal(format!("resolve the platform connection: {e}"))
-    })?;
-    Ok(Json((&status).into()))
+    let server = body.and_then(|Json(req)| req.server);
+    let prompt = backend
+        .start_sign_in(server.as_deref())
+        .await
+        .map_err(|e| crate::ServerError::Internal(format!("start signing in: {e}")))?;
+    Ok(Json(SignInPromptBody {
+        verification_uri: prompt.verification_uri,
+        verification_uri_complete: prompt.verification_uri_complete,
+        user_code: prompt.user_code,
+    }))
 }
 
 /// GET /api/onboard/sign-in/status — what the daemon's reconciliation produced.

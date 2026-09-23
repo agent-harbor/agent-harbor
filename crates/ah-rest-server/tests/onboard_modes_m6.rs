@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ah_core::onboard::connection::{
-    EnrollmentState, EnrollmentSummary, OnboardingBackend, PlatformConnectionStatus,
+    EnrollmentState, EnrollmentSummary, OnboardingBackend, PlatformConnectionStatus, SignInPrompt,
 };
 use ah_core::resident::{ModeStatus, ModeUnavailable, ResidentMode, ResidentModes};
 use anyhow::Result;
@@ -78,6 +78,16 @@ impl FakeBackend {
 
 #[async_trait::async_trait]
 impl OnboardingBackend for FakeBackend {
+    async fn start_sign_in(&self, _server: Option<&str>) -> Result<SignInPrompt> {
+        // A fake grant that is immediately displayable, which is all the
+        // endpoint's contract promises: something to show, not an approval.
+        Ok(SignInPrompt {
+            verification_uri: Some("https://example.test/device".into()),
+            verification_uri_complete: None,
+            user_code: Some("FAKE-CODE".into()),
+        })
+    }
+
     async fn detect_platform_connection(&self) -> Result<PlatformConnectionStatus> {
         Ok(self
             .connection

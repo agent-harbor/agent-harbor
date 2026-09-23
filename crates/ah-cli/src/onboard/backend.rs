@@ -14,7 +14,7 @@
 //! to have one implementation rather than two that look alike.
 
 use ah_core::onboard::connection::{
-    EnrollmentState, EnrollmentSummary, OnboardingBackend, PlatformConnectionStatus,
+    EnrollmentState, EnrollmentSummary, OnboardingBackend, PlatformConnectionStatus, SignInPrompt,
 };
 use ah_core::resident::{ModeStatus, ModeUnavailable, ResidentMode, ResidentModes};
 use anyhow::{Context, Result};
@@ -198,8 +198,72 @@ pub(crate) fn summarize_enrollments(
     }
 }
 
+/// Reports the device grant's prompt into a slot the caller reads.
+///
+/// The flow itself keeps running after the prompt is published — that is the
+/// point: the HTTP call returns something to show the user while the grant is
+/// still pending.
+struct PromptSlot {
+    prompt: std::sync::Arc<std::sync::Mutex<Option<SignInPrompt>>>,
+}
+
+impl crate::login::device_flow::DeviceFlowReporter for PromptSlot {
+    fn prompt(&self, resp: &crate::login::device_flow::DeviceCodeResponse) {
+        if let Ok(mut slot) = self.prompt.lock() {
+            *slot = Some(SignInPrompt {
+                verification_uri: Some(resp.verification_uri.clone()),
+                verification_uri_complete: resp.verification_uri_complete.clone(),
+                user_code: Some(resp.user_code.clone()),
+            });
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl OnboardingBackend for CliOnboardingBackend<'_> {
+    async fn start_sign_in(&self, server: Option<&str>) -> Result<SignInPrompt> {
+        let config = self.config()?;
+        let server = server.map(str::to_owned).unwrap_or_else(|| self.resolved_server(&config));
+        let credentials_dir = crate::login::credentials_dir(&config)
+            .context("resolve the credentials directory for sign-in")?;
+
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let reporter = PromptSlot {
+            prompt: std::sync::Arc::clone(&slot),
+        };
+
+        // The grant runs on its own task so this call can answer as soon as
+        // there is a code to show. Signing in is one human walking to another
+        // device; an HTTP request must not be held open for it.
+        let flow_server = server.clone();
+        let flow_slot = std::sync::Arc::clone(&slot);
+        tokio::spawn(async move {
+            let device_name = ah_device_id::resolve_device_name(None);
+            let reporter = PromptSlot { prompt: flow_slot };
+            // The browser flow is not offered here: this backend answers a
+            // REST call, and a PKCE redirect has no window to land in.
+            let _ = crate::login::sign_in(
+                &flow_server,
+                device_name,
+                &credentials_dir,
+                false,
+                &reporter,
+            )
+            .await;
+        });
+        drop(reporter);
+
+        // Wait only for the prompt, never for the approval.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if let Some(prompt) = slot.lock().ok().and_then(|slot| slot.clone()) {
+                return Ok(prompt);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("the server did not issue a device code within 30s")
+    }
+
     async fn detect_platform_connection(&self) -> Result<PlatformConnectionStatus> {
         let config = self.config()?;
         let server = self.resolved_server(&config);
