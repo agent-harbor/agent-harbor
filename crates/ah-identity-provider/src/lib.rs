@@ -1097,7 +1097,7 @@ pub(crate) mod test_utils {
     ///
     /// Writes an initial entry to the log file. On test failure, the path
     /// is printed so developers (or AI agents) can open the log directly.
-    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for test log file warnings per CLAUDE.md
+    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for test log file warnings per AGENTS.md
     pub fn setup_test_logging(test_name: &str) -> PathBuf {
         let log_path = test_log_path(test_name);
         if let Err(e) = std::fs::write(&log_path, format!("Starting test: {test_name}\n")) {
@@ -1127,7 +1127,7 @@ pub(crate) mod test_utils {
     }
 
     impl Drop for TestLogGuard {
-        #[allow(clippy::disallowed_methods)] // eprintln! is intentional: print log path on panic per CLAUDE.md test guidelines
+        #[allow(clippy::disallowed_methods)] // eprintln! is intentional: print log path on panic per AGENTS.md test guidelines
         fn drop(&mut self) {
             if std::thread::panicking() {
                 let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);

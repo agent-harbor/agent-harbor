@@ -4,7 +4,7 @@
 # nextest configuration for the COMMERCIAL PLATFORM workspace (`platform/`).
 #
 # The platform submodule borrows this repository's Nix toolchain (see
-# platform/CLAUDE.md). Parent `just` recipes pass this file explicitly so their
+# platform/AGENTS.md). Parent `just` recipes pass this file explicitly so their
 # dedicated profiles, resource guard, and JUnit paths remain parent-controlled;
 # direct platform runs use `platform/.config/nextest.toml`. Keep the shared
 # cluster-global resource-group inventory in both files exactly synchronized.

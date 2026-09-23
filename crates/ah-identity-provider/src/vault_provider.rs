@@ -1165,7 +1165,7 @@ mod tests {
     ///
     /// Requires: AH_VAULT_TESTS=1 and a `vault` binary in PATH.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per CLAUDE.md test guidelines
+    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per AGENTS.md test guidelines
     async fn test_vault_provider_issues_cert() {
         if !vault_tests_enabled() {
             eprintln!("Skipping test_vault_provider_issues_cert: set AH_VAULT_TESTS=1 to enable");
@@ -1223,7 +1223,7 @@ mod tests {
     ///
     /// Requires: AH_VAULT_TESTS=1 and a `vault` binary in PATH.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per CLAUDE.md test guidelines
+    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per AGENTS.md test guidelines
     async fn test_vault_provider_approle_auth() {
         if !vault_tests_enabled() {
             eprintln!("Skipping test_vault_provider_approle_auth: set AH_VAULT_TESTS=1 to enable");
@@ -1275,7 +1275,7 @@ mod tests {
     ///
     /// Requires: AH_VAULT_TESTS=1 and a `vault` binary in PATH.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per CLAUDE.md test guidelines
+    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per AGENTS.md test guidelines
     async fn test_vault_provider_jwt_auth() {
         if !vault_tests_enabled() {
             eprintln!("Skipping test_vault_provider_jwt_auth: set AH_VAULT_TESTS=1 to enable");
@@ -1335,7 +1335,7 @@ mod tests {
     ///
     /// Requires: AH_VAULT_TESTS=1 and a `vault` binary in PATH.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per CLAUDE.md test guidelines
+    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per AGENTS.md test guidelines
     async fn test_vault_provider_ttl_renewal() {
         if !vault_tests_enabled() {
             eprintln!("Skipping test_vault_provider_ttl_renewal: set AH_VAULT_TESTS=1 to enable");
@@ -1409,7 +1409,7 @@ mod tests {
     ///
     /// Requires: AH_VAULT_TESTS=1 and a `vault` binary in PATH.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per CLAUDE.md test guidelines
+    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per AGENTS.md test guidelines
     async fn test_vault_provider_auth_failure_error() {
         if !vault_tests_enabled() {
             eprintln!(
@@ -1475,7 +1475,7 @@ mod tests {
     ///
     /// Requires: AH_VAULT_TESTS=1 and a `vault` binary in PATH.
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per CLAUDE.md test guidelines
+    #[allow(clippy::disallowed_methods)] // eprintln! is intentional for skip messages per AGENTS.md test guidelines
     async fn e2e_vault_enrollment_with_dev_vault() {
         if !vault_tests_enabled() {
             eprintln!(

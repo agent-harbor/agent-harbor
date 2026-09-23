@@ -28,7 +28,7 @@ use ah_device_id::{
     resolve_device_name,
 };
 
-/// Per-test log file (CLAUDE.md test-output convention): the full narrative
+/// Per-test log file (AGENTS.md test-output convention): the full narrative
 /// goes to disk, the console stays quiet on success, and a failure prints the
 /// log's path and size so it can be opened directly.
 struct TestLog {

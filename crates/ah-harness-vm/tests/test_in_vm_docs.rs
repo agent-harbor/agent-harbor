@@ -5,7 +5,7 @@
 //!
 //! This test implements the M36 verification entry
 //! `verify_documentation_warns_against_host_test_invocation`: it
-//! audits the AH README, AGENTS, and CLAUDE files to make sure the
+//! audits the AH README and AGENTS files to make sure the
 //! "do not run just test-all on the host" warning is present and that
 //! `just test-in-vm` is documented as the recommended path.
 //!
@@ -49,8 +49,7 @@ fn assert_contains(haystack: &str, needle: &str, label: &str) {
 
 /// M36 verification: `verify_documentation_warns_against_host_test_invocation`.
 ///
-/// Audits README.md + AGENTS.md + CLAUDE.md (symlink → AGENTS.md) +
-/// the Justfile to make sure every place a contributor or agent would
+/// Audits README.md + AGENTS.md + the Justfile to make sure every place a contributor or agent would
 /// look for test-running guidance explicitly warns against
 /// `just test-all` on the host and points to `just test-in-vm`.
 #[test]
@@ -116,67 +115,7 @@ fn verify_documentation_warns_against_host_test_invocation() {
          the host-side invocation"
     );
 
-    // 3. CLAUDE.md — by repo convention this is a symlink to
-    //    AGENTS.md. We check via symlink metadata (the symlink itself
-    //    may be present even if its target lookup fails on a given
-    //    host configuration). The semantic contract is "agents reading
-    //    either file get the same guidance"; that holds iff CLAUDE.md
-    //    is a symlink pointing at AGENTS.md *or* its content matches
-    //    AGENTS.md byte-for-byte *or* (on Windows checkouts with
-    //    `core.symlinks=false`, which is the default) it is a regular
-    //    file whose content is literally the symlink target path.
-    let claude_path = root.join("CLAUDE.md");
-    let claude_meta = std::fs::symlink_metadata(&claude_path)
-        .unwrap_or_else(|e| panic!("CLAUDE.md must exist: {e}"));
-    if claude_meta.file_type().is_symlink() {
-        // Symlink shape — the target must mention AGENTS so the
-        // resolution is unambiguous to any contributor inspecting the
-        // file.
-        let target = std::fs::read_link(&claude_path).expect("read_link CLAUDE.md");
-        let target_str = target.to_string_lossy();
-        assert!(
-            target_str.trim().ends_with("AGENTS.md"),
-            "CLAUDE.md symlink target must point at AGENTS.md, got {:?}",
-            target_str
-        );
-    } else {
-        // Regular file. Two valid shapes:
-        //
-        //   (a) byte-for-byte copy of AGENTS.md — the original
-        //       "regular file" case the test was written for.
-        //   (b) on Windows, `git` clones with `core.symlinks=false`
-        //       by default (creating real symlinks requires either
-        //       admin rights or Developer Mode), so a git-tracked
-        //       symlink is checked out as a regular file containing
-        //       the link target name (the same blob bytes that
-        //       `read-tree` would write for mode 120000). The
-        //       semantic contract still holds: a contributor opening
-        //       CLAUDE.md is unambiguously redirected to AGENTS.md
-        //       by name, and any tooling that follows links via
-        //       `git cat-file -p HEAD:CLAUDE.md` resolves correctly.
-        //
-        // Reject any other regular-file content because it would
-        // mean Claude-vs-other-agents guidance has been forked.
-        let claude_content = read(&claude_path);
-        if claude_content == agents {
-            // (a) byte-for-byte copy.
-        } else {
-            // (b) git symlink fallback: file content is the literal
-            // target path. Accept if the trimmed content ends with
-            // "AGENTS.md" and the whole file is small enough to be a
-            // pathname rather than a forked document.
-            assert!(
-                claude_content.trim().ends_with("AGENTS.md") && claude_content.len() <= 32,
-                "CLAUDE.md (regular file) must either match AGENTS.md byte-for-byte \
-                 or be a git symlink fallback whose content is the literal target \
-                 path \"AGENTS.md\"; got {claude_content:?} ({} bytes). Otherwise \
-                 Claude-vs-other-agents guidance can diverge.",
-                claude_content.len(),
-            );
-        }
-    }
-
-    // 4. Justfile — the `test-all` recipe itself must print the
+    // 3. Justfile — the `test-all` recipe itself must print the
     //    warning so even a contributor who skips the docs sees it.
     let justfile = read(&root.join("Justfile"));
     assert_contains(
@@ -191,4 +130,42 @@ fn verify_documentation_warns_against_host_test_invocation() {
         "Justfile's `test-all` recipe must reference `just test-in-vm` \
          in its warning text"
     );
+}
+
+/// Agent instructions live in `AGENTS.md` only; a `CLAUDE.md` must not exist.
+///
+/// Claude Code reads `AGENTS.md` itself when no `CLAUDE.md` exists, and when
+/// both exist it loads **only** `CLAUDE.md`, so a `CLAUDE.md` shadows the
+/// guidance audited above. The `CLAUDE.md -> AGENTS.md` symlink this repo used
+/// to carry made that worse on Windows: with `core.symlinks=false` (git's
+/// default there) it was checked out as a file holding the single word
+/// `AGENTS.md`, which is all a Claude Code session then received. See
+/// metacraft-dev-guidelines `policies/repo-requirements.md` §7.
+///
+/// `platform/` is a separate repository checked out as a submodule; it is
+/// audited when present (it is absent from the public mirror).
+#[test]
+fn agent_instructions_are_not_shadowed_by_claude_md() {
+    let root = workspace_root();
+    let mut dirs = vec![root.clone()];
+    let platform = root.join("platform");
+    if platform.join("AGENTS.md").is_file() {
+        dirs.push(platform);
+    }
+    for dir in dirs {
+        assert!(
+            dir.join("AGENTS.md").is_file(),
+            "{} must carry AGENTS.md",
+            dir.display()
+        );
+        // `symlink_metadata` rather than `exists()`: a dangling symlink still
+        // shadows AGENTS.md for Claude Code, but `exists()` reports it absent.
+        let claude = dir.join("CLAUDE.md");
+        assert!(
+            std::fs::symlink_metadata(&claude).is_err(),
+            "{} must not exist: Claude Code reads AGENTS.md directly, and a \
+             CLAUDE.md next to it is loaded instead of AGENTS.md",
+            claude.display()
+        );
+    }
 }

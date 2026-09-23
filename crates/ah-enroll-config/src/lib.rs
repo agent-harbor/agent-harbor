@@ -500,7 +500,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    /// Per-test log file (CLAUDE.md test-output convention): the narrative
+    /// Per-test log file (AGENTS.md test-output convention): the narrative
     /// goes to disk, the console stays quiet on success, and a failure prints
     /// the log's path and size.
     struct TestLog {

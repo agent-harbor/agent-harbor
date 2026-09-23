@@ -1917,7 +1917,7 @@ insta-check:
 # The commercial platform workspace gets its own clippy pass: this workspace
 # COMPILES its crates as path dependencies but `cargo clippy --workspace` only
 # lints workspace members, so platform code was previously never linted from
-# here (and platform/CLAUDE.md tells contributors to run clippy from the parent).
+# here (and platform/AGENTS.md tells contributors to run clippy from the parent).
 
 # Lint Rust code (both workspaces)
 lint-rust:

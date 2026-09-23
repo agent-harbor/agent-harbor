@@ -10,7 +10,7 @@
 //! 4. Stop the VM cleanly
 //! 5. Verify no orphan QEMU processes remain
 //!
-//! The test follows the CLAUDE.md guidelines:
+//! The test follows the AGENTS.md guidelines:
 //! - Creates a unique log file for full output capture
 //! - Prints minimal output on success (just log file path)
 //! - On failure, test framework will print the log path
@@ -25,7 +25,7 @@
 //! # References
 //!
 //! - VM-Recipes-for-Multi-OS-Testing.status.md: M4 milestone specification
-//! - CLAUDE.md: Test writing guidelines and log management
+//! - AGENTS.md: Test writing guidelines and log management
 
 use ah_harness_vm::VMConfig;
 #[cfg(target_os = "linux")]
@@ -152,7 +152,7 @@ async fn has_qemu_processes(vm_result_path: &Path) -> bool {
 /// On failure: Test framework prints log file path and error details
 #[tokio::test]
 #[cfg(target_os = "linux")] // VM tests require KVM which is only available on Linux
-#[allow(clippy::disallowed_methods)] // Need minimal print output per CLAUDE.md
+#[allow(clippy::disallowed_methods)] // Need minimal print output per AGENTS.md
 async fn ubuntu_lifecycle() {
     // Create unique log file for this test run.
     let log_file = create_test_log("ubuntu_lifecycle");
@@ -246,7 +246,7 @@ async fn ubuntu_lifecycle() {
     info!("ubuntu_lifecycle test PASSED");
     info!("========================================");
 
-    // Print minimal output on success (as per CLAUDE.md guidelines).
+    // Print minimal output on success (as per AGENTS.md guidelines).
     // The log file contains the full detailed output for debugging if needed.
     let log_size = fs::metadata(&log_file).map(|metadata| metadata.len()).unwrap_or(0);
     let mut stderr = stderr().lock();

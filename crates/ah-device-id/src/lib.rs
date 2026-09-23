@@ -550,7 +550,7 @@ mod tests {
     use super::*;
 
     /// Every test in this module writes its full narrative here; on success
-    /// nothing is echoed to the console (CLAUDE.md test-output convention),
+    /// nothing is echoed to the console (AGENTS.md test-output convention),
     /// and on panic the path + size are printed so the log can be opened
     /// directly.
     struct TestLog {

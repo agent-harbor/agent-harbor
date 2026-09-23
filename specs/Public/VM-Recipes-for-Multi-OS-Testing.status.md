@@ -99,7 +99,7 @@ nix build .#ubuntu-cloud-image-2404
 
 - All automated tests passing (no regressions introduced)
 - Clippy linter passing (no new violations)
-- Code follows CLAUDE.md guidelines:
+- Code follows AGENTS.md guidelines:
   - Comprehensive documentation and comments
   - References to official Ubuntu Cloud Images and Nix FOD docs
   - No TODO/FIXME comments
@@ -157,7 +157,7 @@ ssh -p 2224 -o StrictHostKeyChecking=no agent@localhost echo ready
 - All automated tests passing (4 pre-existing kitty test failures unrelated to VM code)
 - Clippy linter passing (no new violations)
 - Pre-commit hooks passing (nixfmt reformatting applied)
-- Code follows CLAUDE.md guidelines:
+- Code follows AGENTS.md guidelines:
   - Comprehensive documentation with intention comments
   - References to QEMU, cloud-init, Ubuntu Cloud Images, and VirtIO docs
   - Security best practices (SSH key-only auth, disabled root login, test key warnings)
@@ -221,7 +221,7 @@ ssh -p 2224 agent@localhost 'ls -ld /nix/store'
 
 - All automated tests passing (same 4 pre-existing kitty test failures as M1, unrelated to VM code)
 - Clippy linter passing (no new violations)
-- Code follows CLAUDE.md guidelines:
+- Code follows AGENTS.md guidelines:
   - Extensive documentation with intention comments (98 lines of comments for Nix installation)
   - References to official Nix multi-user installation docs and installer source
   - Security best practices (official installer, multi-user mode, sandboxed builds)
@@ -286,7 +286,7 @@ ssh -p 2224 -o StrictHostKeyChecking=no -i ./result/ssh-key/id_ed25519 agent@loc
 
 - All automated tests passing (same 4 pre-existing kitty test failures as M1 and M2, unrelated to VM code)
 - Clippy linter passing (no new violations)
-- Code follows CLAUDE.md guidelines:
+- Code follows AGENTS.md guidelines:
   - Extensive documentation with intention comments
   - References to cloud-init write_files module documentation
   - Security best practices (binary deployed as root:root with proper permissions)
@@ -353,7 +353,7 @@ cargo test -p ah-harness-vm ubuntu_lifecycle
 
 - All automated tests passing (same 4 pre-existing kitty test failures as M1-M3, unrelated to VM code)
 - Clippy linter passing (no new violations)
-- Code follows CLAUDE.md guidelines:
+- Code follows AGENTS.md guidelines:
   - Comprehensive documentation: 762 lines with ~40% comments
   - All public APIs documented with examples
   - References to QEMU, cloud-init, SSH, Nix, and Linux signals documentation
@@ -364,7 +364,7 @@ cargo test -p ah-harness-vm ubuntu_lifecycle
   - Two-phase SSH verification (TCP + command execution)
   - Process management with PID tracking and orphan detection
   - Unique log files per test run (minimal output on success)
-- Test follows test writing guidelines from CLAUDE.md
+- Test follows test writing guidelines from AGENTS.md
 - Highly reusable API design (clean separation of concerns)
 
 ---
@@ -420,7 +420,7 @@ cargo test -p ah-harness-vm ubuntu_exec
 - All automated tests passing
 - Clippy linter passing (no new violations)
 - Pre-commit hooks passing
-- Code follows CLAUDE.md guidelines:
+- Code follows AGENTS.md guidelines:
   - Comprehensive documentation with examples in rustdoc
   - Defensive error handling (checks VM is running, proper timeout handling)
   - Consistent SSH options with `test_ssh_connection()` method
@@ -486,7 +486,7 @@ cargo test -p ah-harness-vm ubuntu_enrollment
 - All automated tests passing
 - Clippy linter passing (no new violations)
 - Pre-commit hooks passing (rustfmt and cargo-sort applied)
-- Code follows CLAUDE.md guidelines:
+- Code follows AGENTS.md guidelines:
   - Comprehensive documentation with rustdoc examples
   - Defensive error handling (checks for JSON line in output)
   - Security best practices (shell escaping for command arguments)

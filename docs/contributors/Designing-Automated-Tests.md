@@ -500,7 +500,7 @@ just test-rust-single <test_name>   # Single test (faster iteration)
 
 ### Test Output Convention
 
-From CLAUDE.md:
+From AGENTS.md:
 
 - Each test creates unique log file
 - On success: minimal output

@@ -154,7 +154,7 @@ agent-harbor/
 ├─ PoC/                          # Proofs-of-concept (agent-limits, dydl-insert-libraries)
 ├─ legacy/ruby/                  # Original Ruby implementation (frozen during the Rust migration)
 ├─ codex-setup, copilot-setup, jules-setup, goose-setup # Cloud-agent provider helper scripts
-└─ README.md, AGENTS.md, CLAUDE.md, AH-GLOSSARY.md
+└─ README.md, AGENTS.md, AH-GLOSSARY.md   # AGENTS.md is the agent instructions file; no CLAUDE.md (it would shadow AGENTS.md)
 ```
 
 A handful of additional top-level directories (`.agentharborfs-runtime/`, `.agents/`, `.direnv/`, `.claude/`, `.opencode/`, `.playwright-mcp/`, `.tmp/`, `.vale/`, `.yarn/`, `nix-out/`, `nix-shell-tests/`, `repomix/`, `setup-tests/`, `notes/`, `manual-tests/`, `local-docs/`, `bench/`, `agent-requests/`, `agent-harbor-public/`) hold caches, transient state, vendored runtime caches, and curated agent inputs/outputs. They are intentionally omitted from the tree above to keep it readable.

@@ -35,7 +35,7 @@
 //! # References
 //!
 //! - VM-Recipes-for-Multi-OS-Testing.status.md: M16 milestone specification
-//! - CLAUDE.md: Test writing guidelines and log management
+//! - AGENTS.md: Test writing guidelines and log management
 
 use ah_harness_vm::darwin::{DEFAULT_BOOT_TIMEOUT_SECS, DarwinVMConfig, DarwinVMInstance};
 use std::env;
@@ -213,7 +213,7 @@ async fn darwin_lifecycle() {
     info!("  Build Version: {}", health.build_version);
     info!("========================================");
 
-    // Print minimal output on success (as per CLAUDE.md guidelines).
+    // Print minimal output on success (as per AGENTS.md guidelines).
     let log_size = fs::metadata(&log_file).map(|metadata| metadata.len()).unwrap_or(0);
     let mut stderr = stderr().lock();
     if let Err(err) = writeln!(

@@ -40,7 +40,7 @@
 //! # References
 //!
 //! - VM-Recipes-for-Multi-OS-Testing.status.md: M10 milestone specification
-//! - CLAUDE.md: Test writing guidelines and log management
+//! - AGENTS.md: Test writing guidelines and log management
 //! - Fedora VirtIO drivers: https://fedorapeople.org/groups/virt/virtio-win/
 
 use ah_harness_vm::windows::{DEFAULT_BOOT_TIMEOUT_SECS, WindowsVMConfig, WindowsVMInstance};
@@ -263,7 +263,7 @@ async fn windows_lifecycle() {
     info!("  Memory (MB): {}", health.total_memory_mb);
     info!("========================================");
 
-    // Print minimal output on success (as per CLAUDE.md guidelines).
+    // Print minimal output on success (as per AGENTS.md guidelines).
     let log_size = fs::metadata(&log_file).map(|metadata| metadata.len()).unwrap_or(0);
     let mut stderr = stderr().lock();
     if let Err(err) = writeln!(

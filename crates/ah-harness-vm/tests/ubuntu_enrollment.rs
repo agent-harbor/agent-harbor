@@ -235,7 +235,7 @@ async fn test_ubuntu_enrollment() {
     info!("  ✓ Enrolled at: {}", record.enrolled_at);
     info!("========================================");
 
-    // Print minimal output on success (as per CLAUDE.md guidelines).
+    // Print minimal output on success (as per AGENTS.md guidelines).
     let log_size = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
     let mut stderr = stderr().lock();
     writeln!(
