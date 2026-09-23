@@ -687,6 +687,10 @@ telegram-bot-stats:
 check-cargo-lock:
     python3 "{{root-dir}}/scripts/hooks/check-cargo-lock.py"
 
+# Verify an altered package archive cannot bypass the committed Yarn checksums.
+test-yarn-integrity:
+    python3 "{{root-dir}}/scripts/test_yarn_integrity.py"
+
 # The repair side of the gate above, and the reason the two locks cannot drift.
 # `platform/` resolves against its OWN lock but depends on root crates by
 # relative path, so the root `[workspace.package] version` is pinned inside

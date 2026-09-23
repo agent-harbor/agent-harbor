@@ -156,6 +156,13 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py)$
         pass_filenames: false
 
+      - id: verify-yarn-integrity
+        name: verify Yarn rejects altered package archives
+        entry: just test-yarn-integrity
+        language: system
+        files: ^(?:\.yarnrc\.yml|\.yarn/releases/.*|scripts/test_yarn_integrity\.py|Justfile|\.pre-commit-config\.yaml)$
+        pass_filenames: false
+
       - id: verify-cargo-lock-refresher
         name: verify both Cargo lockfiles are refreshed together
         # The repair side of cargo-lock-is-locked. `platform/` is a separate
