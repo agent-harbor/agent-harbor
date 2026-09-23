@@ -1831,11 +1831,19 @@
 
     `e2e_gui_onboarding_sign_in_joins_fleet` is written
     (`electron-app/tests/e2e/onboarding-fleet-connect.spec.ts`) and could not be
-    executed on this machine. The blocker is Electron itself, not the test: a
-    six-line Electron app whose only job is to log from `app.whenReady()` never
-    logs and has to be killed on a timeout, so the runtime never reaches ready
-    and no window can exist. The pre-existing `onboarding-wizard.spec.ts` fails
-    identically with `firstWindow: Timeout 30000ms exceeded`.
+    executed on this machine. The blocker is Electron's own startup, not the
+    test and not the window: a minimal app prints from the top of its script
+    and then never receives `ready`, under the default flags, under
+    `--no-sandbox`, and under `--headless` alike. The main process starts; the
+    app lifecycle never completes, so there is nothing for Playwright's
+    `firstWindow()` to wait for — which is why the pre-existing
+    `onboarding-wizard.spec.ts` fails identically with `firstWindow: Timeout
+    30000ms exceeded`.
+
+    This is specific to Electron. Chromium launches here and the WebUI
+    Playwright suite drives it, which is how M12's browser leg runs. The two
+    runtimes had to be checked separately; generalizing from one to the other
+    is how this was previously mis-scoped.
 
     This is specific to Electron, not to browsers: Chromium launches here and
     the WebUI Playwright suite drives it, which is how M12's browser leg runs. Its
@@ -2449,6 +2457,21 @@
     What specifically stops it on the machine this was written on, checked
     rather than assumed:
 
+    - A second HOME is not a second machine. `DeviceId::derive` hashes the
+      platform machine id together with the OS user id, and
+      `platform_machine_id()` reads `/usr/sbin/ioreg` on macOS and
+      `/etc/machine-id` on Linux by ABSOLUTE path, with no override. Two
+      daemons under two `AH_HOME`s on this machine therefore resolve to the
+      SAME device id and the self-enroll route, being idempotent per
+      `(tenant, device_id)`, treats the second as the first already enrolled.
+      One fleet member, not two.
+
+      Adding an override so they could differ was considered and rejected: it
+      would let the gate pass while the very thing it certifies — that two
+      machines really are two machines — was faked, which is the failure
+      `AcceptancePath` was written to refuse. The absolute paths are the
+      design, not an oversight.
+
     - `tests/fleet-container-harness/` targets docker and incus. Neither is
       installed, and nor are podman, colima or nerdctl.
     - Lima IS installed and hardware virtualization is available, so a second
@@ -2456,6 +2479,16 @@
       binary: no Linux Rust target is installed and no cross toolchain is
       configured, so the guest would have to build the whole workspace itself.
       That is a provisioning problem, not a Fleet-Connect one.
+
+    What this does NOT block: the harness the walk would run on already
+    exists and is proven. `common/fleet_connect_harness.rs` starts a real
+    platform and REST server, `UserHost` isolates a machine's home, state and
+    runtime, `spawn_user_daemon` runs a real `ah server start`, and
+    `wait_for_auto_executor` asserts a `source=auto` enrollment — the
+    automatic path the walk requires, with no `ah enroll install` anywhere.
+    `fleet_connect_m4_e2e` already drives two enrolled executors against it.
+    Whoever has a second machine inherits all of that; what is missing is the
+    machine, not the scaffolding.
 
     The failure-path walk is blocked on the same harness rather than on
     anything of its own — several of its four cases are single-host shaped, but
