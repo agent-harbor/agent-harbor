@@ -2020,10 +2020,19 @@
     Those are the parts that can be wrong independently of the transport, and
     both of the milestone's non-e2e tests cover them.
 
-    The QUIC stream itself — opening `AttachSessionTerminal` on
-    `ExecutorControl`, bridging it to the recorder's session socket, and echoing
-    `connection_epoch` — is not yet wired, so the four `e2e_*` runs remain
-    pending. They need a real enrollment channel and a real agent session.
+    The transport is now wired: `AttachSessionTerminal` / `AttachOk` /
+    `AttachErr` ride the enrollment channel beside `OpenTunnel`, told apart by
+    the first message on the stream rather than by a port or a stream-id
+    convention, and the executor bridges the stream to the session's recorder
+    socket. Downstream is a straight copy, so a frame type the executor has
+    never heard of still reaches a client that understands it; upstream is
+    dropped wholesale on a read-only attachment. `connection_epoch` is echoed
+    so a superseded transport's frames can be fenced.
+
+    The four `e2e_*` runs remain pending: they need a live enrollment channel
+    and a real agent session driving a real PTY, which this machine cannot
+    stand up. What is asserted here instead is the wire contract between the
+    two halves and the executor-side decision logic.
 
 *** Verification
     - test_name: e2e_attach_terminal_streams_real_pty_across_quic

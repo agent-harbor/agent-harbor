@@ -685,6 +685,73 @@ pub enum ControlMessage {
     /// Executor→server reply to a [`FeaturesReannounceRequest`] (M8.e).
     /// See [`FeaturesReannounceResponse`].
     FeaturesReannounceResponse(FeaturesReannounceResponse),
+
+    /// Server→executor request to attach to a session's live terminal
+    /// (Fleet-Connect M9). Opens a long-lived bidirectional stream whose body,
+    /// after the answer below, is the follower protocol verbatim.
+    AttachSessionTerminal(AttachSessionTerminal),
+
+    /// Executor→server: the attach succeeded (Fleet-Connect M9).
+    AttachOk(AttachOk),
+
+    /// Executor→server: the attach was refused (Fleet-Connect M9).
+    AttachErr(AttachErr),
+}
+
+/// Attach to a session's live terminal over the enrollment channel.
+///
+/// Carries only what the executor needs to resolve and size the attachment.
+/// The follower frames that follow are NOT described here: the stream becomes
+/// a byte pipe after the answer, which is what keeps the protocol
+/// single-sourced in `ah-passthrough-protocol` and means a future frame type
+/// needs no change on this path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachSessionTerminal {
+    pub session_id: String,
+    /// Which execution within the session. `None` means the live leader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    /// `"rw"` or `"ro"`. Resolved server-side, and enforced AGAIN by the
+    /// executor: it drops keystrokes on a read-only stream rather than
+    /// trusting this field to have been set honestly.
+    pub mode: String,
+    /// `"from_last_clear"` (default), `"none"`, or `"bytes:<n>"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    /// The connection generation this attach belongs to.
+    ///
+    /// Echoed back on the stream so frames from a superseded transport are
+    /// fenced: a reconnect that raced an in-flight attach must not have its
+    /// output mixed into the new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_epoch: Option<u64>,
+}
+
+/// The executor accepted an attach.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachOk {
+    /// The execution actually attached to, which the caller may not have named.
+    pub execution_id: String,
+    /// The negotiated PTY size — the smallest across live attachments, so it
+    /// may differ from what this client asked for.
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_epoch: Option<u64>,
+}
+
+/// The executor refused an attach.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachErr {
+    /// `session_not_found`, `no_live_execution`, or `already_terminal`.
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl ControlMessage {
@@ -709,6 +776,12 @@ impl ControlMessage {
             // control stream and don't carry org_id (M8.e).
             ControlMessage::FeaturesReannounceRequest(_) => None,
             ControlMessage::FeaturesReannounceResponse(_) => None,
+            // Attach messages ride a stream the connection already
+            // tenant-bound, exactly as the tunnel messages do. Carrying an
+            // org_id here would invite trusting it.
+            ControlMessage::AttachSessionTerminal(_) => None,
+            ControlMessage::AttachOk(_) => None,
+            ControlMessage::AttachErr(_) => None,
         }
     }
 
@@ -751,6 +824,13 @@ impl ControlMessage {
             // already-authenticated connection (M8.e).
             ControlMessage::FeaturesReannounceRequest(_) => Ok(()),
             ControlMessage::FeaturesReannounceResponse(_) => Ok(()),
+            // Attach messages ride the already-authenticated stream, as the
+            // tunnel messages do: the tenant was bound when the connection was
+            // established, and re-deriving it from a field the peer supplies
+            // would weaken that, not strengthen it.
+            ControlMessage::AttachSessionTerminal(_) => Ok(()),
+            ControlMessage::AttachOk(_) => Ok(()),
+            ControlMessage::AttachErr(_) => Ok(()),
         }
     }
 }

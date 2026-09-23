@@ -894,11 +894,15 @@ impl EnrollArgs {
                     match result {
                         Ok((send, recv)) => {
                             tokio::spawn(async move {
-                                if let Err(err) = handle_tunnel_stream(send, recv).await {
+                                // One accept loop, two stream kinds, told apart
+                                // by their first message rather than by a
+                                // separate port or a stream id convention —
+                                // the same way `OpenTunnel` already works.
+                                if let Err(err) = handle_incoming_stream(send, recv).await {
                                     warn!(
                                         component = "ah-cli",
                                         error = %err,
-                                        "tunnel handling failed"
+                                        "stream handling failed"
                                     );
                                 }
                             });
@@ -926,6 +930,177 @@ impl EnrollArgs {
 // Tunnel Handler for Executor Side
 // =============================================================================
 
+/// Route an incoming stream by the request that opens it.
+///
+/// Fleet-Connect M9 adds `AttachSessionTerminal` alongside `OpenTunnel`. Both
+/// arrive on ordinary bidirectional streams and are distinguished by their
+/// first message, so neither needs a port, a sub-protocol negotiation, or a
+/// convention about stream ids.
+async fn handle_incoming_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) -> Result<()> {
+    let first = read_tunnel_message(&mut recv).await?;
+    match first {
+        ControlMessage::OpenTunnel(open_tunnel) => {
+            handle_tunnel_request(send, recv, open_tunnel).await
+        }
+        ControlMessage::AttachSessionTerminal(attach) => {
+            handle_attach_stream(send, recv, attach).await
+        }
+        other => {
+            let err_msg = format!(
+                "unexpected opening message {:?}",
+                std::mem::discriminant(&other)
+            );
+            warn!(component = "ah-cli", error = %err_msg, "unexpected stream opening");
+            let error = TunnelError::new(err_msg.clone());
+            send_tunnel_response(&mut send, ControlMessage::TunnelError(error)).await?;
+            bail!("{err_msg}")
+        }
+    }
+}
+
+/// Serve one `AttachSessionTerminal` stream (Fleet-Connect M9).
+///
+/// Answers `AttachOk`/`AttachErr`, then becomes a byte pipe between the QUIC
+/// stream and the session's recorder socket. The executor does NOT parse the
+/// follower frames it forwards downstream — that is what keeps the protocol
+/// single-sourced — but it DOES parse the upstream ones, because read-only has
+/// to be enforced here rather than trusted from the edge.
+async fn handle_attach_stream(
+    mut send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    attach: ah_connectivity::control_messages::AttachSessionTerminal,
+) -> Result<()> {
+    use ah_connectivity::control_messages::{AttachErr, AttachOk};
+    use ah_passthrough_protocol::attach::AttachMode;
+
+    let mode = match attach.mode.as_str() {
+        "rw" | "readwrite" => AttachMode::ReadWrite,
+        // Anything unrecognised is treated as read-only. A mode string this
+        // build does not know must not be taken as permission to type.
+        _ => AttachMode::ReadOnly,
+    };
+
+    info!(
+        component = "ah-cli",
+        session_id = %attach.session_id,
+        mode = ?mode,
+        "attach requested"
+    );
+
+    let Some(socket_path) = resolve_session_socket(&attach.session_id) else {
+        let err = AttachErr {
+            code: ah_passthrough_protocol::attach::AttachErrCode::SessionNotFound
+                .as_str()
+                .to_string(),
+            message: Some(format!("no session {} on this executor", attach.session_id)),
+        };
+        send_tunnel_response(&mut send, ControlMessage::AttachErr(err)).await?;
+        return Ok(());
+    };
+
+    let socket = match tokio::net::UnixStream::connect(&socket_path).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            // The session is known but its recorder is not listening: the
+            // execution has ended. Distinct from "no such session", because
+            // the caller can act differently on each.
+            let err = AttachErr {
+                code: ah_passthrough_protocol::attach::AttachErrCode::NoLiveExecution
+                    .as_str()
+                    .to_string(),
+                message: Some(format!("{}: {error}", socket_path.display())),
+            };
+            send_tunnel_response(&mut send, ControlMessage::AttachErr(err)).await?;
+            return Ok(());
+        }
+    };
+
+    send_tunnel_response(
+        &mut send,
+        ControlMessage::AttachOk(AttachOk {
+            execution_id: attach.execution_id.clone().unwrap_or_else(|| attach.session_id.clone()),
+            cols: attach.cols,
+            rows: attach.rows,
+            connection_epoch: attach.connection_epoch,
+        }),
+    )
+    .await?;
+
+    pump_attach(send, recv, socket, mode).await
+}
+
+/// Pipe an attached stream to the recorder socket until either side ends.
+///
+/// Downstream is a straight copy: the executor forwards whatever the recorder
+/// produced, so a frame type it has never heard of still reaches a client that
+/// understands it. Upstream is filtered by mode, which is the one place the
+/// executor must look inside a frame.
+async fn pump_attach(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    socket: tokio::net::UnixStream,
+    mode: ah_passthrough_protocol::attach::AttachMode,
+) -> Result<()> {
+    use ah_passthrough_protocol::attach::AttachMode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut socket_read, mut socket_write) = socket.into_split();
+
+    let downstream = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match socket_read.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if send.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    let upstream = async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match recv.read(&mut buf).await {
+                Ok(Some(0)) | Ok(None) | Err(_) => return,
+                Ok(Some(n)) => {
+                    // A read-only attachment's bytes never reach the PTY. The
+                    // stream is dropped wholesale rather than parsed and
+                    // filtered frame by frame: nothing a viewer sends upstream
+                    // is actionable, so there is nothing to let through.
+                    if mode == AttachMode::ReadOnly {
+                        continue;
+                    }
+                    if socket_write.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = downstream => {}
+        _ = upstream => {}
+    }
+    Ok(())
+}
+
+/// Where a session's recorder listens, or `None` when this executor has no
+/// such session.
+fn resolve_session_socket(session_id: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("AH_SOCKET_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::runtime_dir().map(|d| d.join("agent-harbor")))?;
+    let path = dir.join(format!("{session_id}.sock"));
+    path.exists().then_some(path)
+}
+
 /// Handle an incoming tunnel stream from the access point.
 ///
 /// This function:
@@ -934,27 +1109,11 @@ impl EnrollArgs {
 /// 3. Connects to the local target
 /// 4. Sends TunnelReady or TunnelError response
 /// 5. Bridges the stream bidirectionally
-async fn handle_tunnel_stream(
+async fn handle_tunnel_request(
     mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    recv: quinn::RecvStream,
+    open_tunnel: ah_connectivity::control_messages::OpenTunnel,
 ) -> Result<()> {
-    // Read the OpenTunnel message
-    let tunnel_msg = read_tunnel_message(&mut recv).await?;
-
-    let open_tunnel = match tunnel_msg {
-        ControlMessage::OpenTunnel(t) => t,
-        other => {
-            let err_msg = format!(
-                "expected OpenTunnel, got {:?}",
-                std::mem::discriminant(&other)
-            );
-            warn!(component = "ah-cli", error = %err_msg, "unexpected tunnel message");
-            let error = TunnelError::new(err_msg);
-            send_tunnel_response(&mut send, ControlMessage::TunnelError(error)).await?;
-            bail!("unexpected tunnel message");
-        }
-    };
-
     info!(
         component = "ah-cli",
         target_host = %open_tunnel.target_host,
