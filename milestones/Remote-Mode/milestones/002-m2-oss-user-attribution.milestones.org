@@ -1,0 +1,49 @@
+#+TITLE: M2: OSS Edition User Attribution
+
+* Document
+  :PROPERTIES:
+  :milestone_id: M2
+  :milestone_order: 2
+  :last_updated: 2026-09-24
+  :END:
+
+* Milestone Content
+
+** M2: OSS Edition User Attribution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add api_keys: Option<HashMap<String, String>> to AuthConfig and TomlAuthConfig in crates/ah-rest-server/src/config.rs and crates/ah-rest-server/src/auth.rs.
+    - [ ] Update validate_api_key to return Result<Option<String>, ServerError> yielding the attributed user_id.
+    - [ ] In crates/ah-rest-server/src/middleware/tenant.rs, populate AuthenticatedTenantPrincipal.user_id from validated API keys or X-User-Id headers when in DeploymentMode::SingleUser.
+    - [ ] In crates/ah-rest-client/src/client.rs, allow configuring an optional user ID header on outbound requests.
+    - [ ] Ensure task creation (handlers/tasks.rs) and user question responses (handlers/feedback.rs) record the resolved user_id.
+
+*** Verification
+    - test_name: test_oss_api_key_maps_to_user_principal
+      description: Verifies an API key configured under [auth.api_keys] resolves AuthenticatedTenantPrincipal.user_id to the associated user name
+      status: pending
+
+    - test_name: test_oss_x_user_id_header_resolves_user_id
+      description: Verifies an incoming X-User-Id header in single-user mode sets user_id on the principal and attributes new tasks to that user
+      status: pending
+
+    - test_name: test_oss_question_response_attributes_responder_user_id
+      description: Verifies that submitting answers to user feedback questions stores the attributed user identity in user_questions.responder_user_id
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-rest-server/src/auth.rs - validate_api_key() and key mapping
+    - crates/ah-rest-server/src/config.rs - AuthConfig TOML deserialization
+    - crates/ah-rest-server/src/middleware/tenant.rs - Tenant and user principal resolution middleware
+
+*** Key Source Files
+    - crates/ah-rest-server/src/auth.rs - API key validation and user mapping
+    - crates/ah-rest-server/src/config.rs - Auth TOML configuration schemas
+    - crates/ah-rest-server/src/middleware/tenant.rs - Tenant principal resolution middleware
+    - crates/ah-rest-server/src/handlers/tasks.rs - Task creation attribution
+    - crates/ah-rest-server/src/handlers/feedback.rs - Question response attribution

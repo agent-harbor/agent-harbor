@@ -1,0 +1,59 @@
+#+TITLE: Remote Mode Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Canonical --api-base-url flag and auto-daemonization bypass
+  :last_updated: 2026-09-24
+  :current_milestone: M0
+  :executive_summary: Remote Mode architecture and milestone wiki scaffolded with M0 committed; M1 planned.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Provide direct REST API client execution bypassing local auto-daemonization, OSS edition user attribution, multi-server configuration catalog, and local desktop tray multi-server monitoring aggregation.
+  :related_specs: [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]]
+  :END:
+
+  Implementation tracker for the Remote Mode initiative. Large initiative split into a
+  lexicographically sortable milestone wiki under =Remote-Mode/milestones/=.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :milestone_file: ./Remote-Mode/milestones/000-m0-plan-committed.milestones.org
+   :END:
+
+** M1: Direct REST API Base URL Flag
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: small
+   :milestone_file: ./Remote-Mode/milestones/001-m1-direct-api-base-url.milestones.org
+   :END:
+
+** M2: OSS Edition User Attribution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :milestone_file: ./Remote-Mode/milestones/002-m2-oss-user-attribution.milestones.org
+   :END:
+
+** M3: Connected Servers Catalog & CLI Management
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :milestone_file: ./Remote-Mode/milestones/003-m3-servers-catalog.milestones.org
+   :END:
+
+** M4: Local Daemon Multi-Server Desktop Tray Aggregator
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: medium
+   :milestone_file: ./Remote-Mode/milestones/004-m4-tray-metrics-aggregator.milestones.org
+   :END:
