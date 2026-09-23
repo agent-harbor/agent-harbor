@@ -8,13 +8,13 @@
   "icon": "media/agent-harbor.png",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/blocksense-network/agent-harbor.git",
+    "url": "git+https://github.com/agent-harbor/agent-harbor.git",
     "directory": "ide-plugins/vscode"
   },
   "bugs": {
-    "url": "https://github.com/blocksense-network/agent-harbor/issues"
+    "url": "https://github.com/agent-harbor/agent-harbor/issues"
   },
-  "homepage": "https://github.com/blocksense-network/agent-harbor/tree/main/ide-plugins/vscode#readme",
+  "homepage": "https://github.com/agent-harbor/agent-harbor/tree/main/ide-plugins/vscode#readme",
   "engines": {
     "vscode": "^1.107.0",
     "node": ">=20.0.0"

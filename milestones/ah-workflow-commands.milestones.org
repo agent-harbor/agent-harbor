@@ -7763,7 +7763,7 @@ so a failure reports the digests rather than a truncated diff.
 
 ** M41: 34 stale =blocksense-network= URLs survive the org move
 :PROPERTIES:
-:status: planned
+:status: partially_completed
 :END:
 
 =89dccd20d= updated the =agent-harbor-product= git remote to
@@ -7800,17 +7800,53 @@ Anyone re-running this count and getting 26 has not made a mistake; they have
 counted one repository. **Two changes are required, in two repositories, and the
 submodule pointer must then be advanced.**
 
+***** SUPERSEDED at =74a50682d= — the table above is the measurement at =6e5b08aeb=
+The tree advanced ~240 commits between the two points and the superproject
+figure moved. Re-measured at =74a50682d=, which is where the work was actually
+done:
+
+| scope | occurrences | files | note |
+|-------+-------------+-------+------|
+| superproject, rewritable | 18 | 12 | what this milestone changed |
+| superproject, THIS FILE's own prose | 7 → 11 | 1 | the documented exception, below |
+| =agent-harbor-public= submodule | 8 | 5 | unchanged from the original table |
+| **union, rewritable** | **26** | **17** | |
+
+Two things moved. First, upstream independently fixed
+=apps/docs.agent-harbor.com/**= — the directory still exists, its 8 occurrences
+are gone, and the six rows naming it in the table below are therefore stale.
+Anyone hunting for them is hunting for nothing. Second, and the subtler one:
+
+**THIS MILESTONE IS NOW ITS OWN ONLY REMAINING HIT.** M41's prose quotes the
+very string it is about — once in the file's =:next_steps:= header (line 5) and
+repeatedly in the sections below — so a bare
+=git grep -c 'blocksense-network/agent-harbor'= in the superproject returns
+=milestones/ah-workflow-commands.milestones.org:N= FOREVER, no matter how
+complete the rewrite is. Those hits are THE DOCUMENTED EXCEPTION that
+Verification box 1 already anticipates with its "or returns only the documented
+exceptions" clause. They must NOT be rewritten: doing so would destroy the
+meaning of a milestone whose entire subject is that string.
+
+**The exception is "this file", not a number.** =N= was 7 when the work began
+and is **11** now that these notes explain the substitution rule — writing up
+the milestone necessarily quoted the string a few more times. Pinning the
+exception to a count would make it rot on the next edit, and would invite a
+future reader to "fix" a legitimate hit to make a tally match. The test is
+whether the hits are CONFINED TO THIS ONE FILE. If =git grep= names any other
+path, that is a regression; if it names only this one, the box is satisfied at
+whatever =N= happens to be.
+
 **** Where they are, in the superproject
 | n | file |
 |---+------|
 | 4 | =tests/nix-install-test/install.nix= |
 | 3 | =ide-plugins/vscode/package.json= |
 | 2 | =webui/app/src/components/task-feed/draft/DraftTaskCardView.stories.tsx= |
-| 2 | =apps/docs.agent-harbor.com/lib/constants.ts= |
-| 2 | =apps/docs.agent-harbor.com/app/guides/troubleshooting/page.mdx= |
-| 2 | =apps/docs.agent-harbor.com/app/getting-started/installation/page.mdx= |
-| 1 | =apps/docs.agent-harbor.com/app/project/page.mdx= |
-| 1 | =apps/docs.agent-harbor.com/app/development/page.mdx= |
+| 2 | =apps/docs.agent-harbor.com/lib/constants.ts= (GONE at =74a50682d=) |
+| 2 | =apps/docs.agent-harbor.com/app/guides/troubleshooting/page.mdx= (GONE) |
+| 2 | =apps/docs.agent-harbor.com/app/getting-started/installation/page.mdx= (GONE) |
+| 1 | =apps/docs.agent-harbor.com/app/project/page.mdx= (GONE) |
+| 1 | =apps/docs.agent-harbor.com/app/development/page.mdx= (GONE) |
 | 1 | =scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh= |
 | 1 | =packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service= |
 | 1 | =packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service= |
@@ -7830,6 +7866,31 @@ scope, as the original list said.
 Two literal spellings occur: 21 bare =blocksense-network/agent-harbor= and 5
 =blocksense-network/agent-harbor.git= in the superproject; 6 and 2 in the
 submodule. A rewrite that matches only the bare form leaves 7 behind.
+
+Re-measured at =74a50682d=: of the 18 rewritable superproject hits, **15 are
+bare and 3 carry the =.git= suffix**. The three are
+=ide-plugins/vscode/package.json= (1, its =repository.url= field) and
+=webui/app/src/components/task-feed/draft/DraftTaskCardView.stories.tsx= (2).
+The submodule's split is unchanged at 6 and 2.
+
+The full superproject decomposition at =74a50682d=, recorded so the arithmetic
+is legible rather than coincidental:
+
+| set | bare | =.git= | total |
+|-----+------+--------+-------|
+| rewritable, 12 files | 15 | 3 | 18 |
+| this file's own quotations | 6 | 1 | 7 |
+| **superproject total** | **21** | **4** | **25** |
+
+So the 21/5 figures above re-measure to 21/4, and this file's own quotations
+are NOT all bare: one of the seven carries the =.git= spelling, inside the very
+sentence above that names the two spellings.
+
+A bare-only rewrite therefore leaves **5** occurrences behind that this
+milestone was obliged to fix — the 3 in the superproject's rewritable set plus
+the submodule's 2. An earlier draft of this note said 6, which was true only by
+counting this file's own untouchable =.git= hit alongside them; that hit is a
+documented exception, not something a rewrite leaves behind.
 
 **** What must NOT be rewritten, and one case that needs a judgement
 =blocksense-network= is also the org of genuinely different repositories that
@@ -7862,19 +7923,185 @@ follows. Decide whether they are in scope and SAY which — rewriting two of nin
 fictional URLs and leaving seven makes the file less coherent than either
 extreme.
 
+***** CORRECTION — the premise above is wrong: it is 7 fictional and 2 real, not 9 fictional
+Read at =74a50682d=, the file holds **9 URLs of two different kinds**, and the
+phrase "two of nine fictional URLs" above conflates them. The 7 listed names
+resolve to no repository in any org and are invented demo data. The remaining 2
+are NOT fictional: each sits beside =name: 'agent-harbor'= (=repo-1= at line
+175, =repo-8= at line 320) and carries this project's genuine clone URL. One of
+the nine kinds of thing is a made-up address; the other is a real address that
+went stale. That distinction is what decides the call, and the original framing
+hid it. See *Implementation Notes* for the decision taken and why the
+alternative was not merely unattractive but would have FAILED Verification box
+3.
+
 *** Deliverables
-- [ ] All 26 superproject occurrences rewritten to =agent-harbor/agent-harbor=, or each exception listed with its reason
-- [ ] All 8 =agent-harbor-public= submodule occurrences rewritten in that repository, and the submodule pointer advanced here in the same change
-- [ ] The =DraftTaskCardView.stories.tsx= pair has a stated decision — rewritten, or left with a one-line comment saying the file's URLs are fixture data
-- [ ] No =blocksense-network/<other-repo>= reference is touched. The six forked-crate repos, =ah-admin-api=, =codex=, =goose=, the two tap repos and =direnv-nix-flake-overrides= all resolve today and must continue to
-- [ ] The two =.git=-suffixed spellings are covered as well as the bare one
+- [X] All 26 superproject occurrences rewritten to =agent-harbor/agent-harbor=, or each exception listed with its reason — 18 rewritten across 12 files at =74a50682d= (the count is 18, not 26, because upstream had already fixed =apps/docs.agent-harbor.com/**=; see the SUPERSEDED table). ONE exception, listed: this file's own quotations of the string (11 at the time of writing, 7 before these notes were added), which Verification box 1 anticipates. Each of the 18 was read IN CONTEXT rather than trusted to a global substitution, which is how the coupled script/test pair in *Implementation Notes* was caught
+- [X] All 8 =agent-harbor-public= submodule occurrences rewritten in that repository — **SATISFIED UPSTREAM, NOT BY US.** The 8 rewrites were made locally and then DISCARDED unmerged. Between the work and the landing, =origin/main= of =agent-harbor-public= advanced =62408ea..691e0f3= (7 commits, 227 files) and migrated all 8 occurrences itself. At =691e0f3=, =git grep -c 'blocksense-network'= exits 1 — the string is gone from that repository ENTIRELY, not merely the =agent-harbor= spelling of it. That is the closing evidence for this deliverable and for Verification box 2, and it required no commit from this milestone. **Upstream's target differs from M41's own substitution rule** and the difference is observable in the files: this milestone rewrites only the ORG segment, yielding =agent-harbor/agent-harbor=, whereas =691e0f3= reads =agent-harbor/agent-harbor-public= — the repository NAME changed as well as the org. That is recorded as an observation of what upstream's files now say, not as a claim about anyone's reasoning. Landing this milestone's version on top would have REVERTED that choice under a commit message about an org rename, so the 8 local edits were restored with =git checkout -- docs/= and nothing was committed or pushed in that repository
+- [X] The =DraftTaskCardView.stories.tsx= pair has a stated decision — rewritten, or left with a one-line comment saying the file's URLs are fixture data — BOTH: the 2 real URLs rewritten, the 7 fictional ones left, and a header comment added stating the invariant that makes that combination coherent. Reasoning in *Implementation Notes*
+- [X] No =blocksense-network/<other-repo>= reference is touched. The six forked-crate repos, =ah-admin-api=, =codex=, =goose=, the two tap repos and =direnv-nix-flake-overrides= all resolve today and must continue to — verified mechanically by the box-3 =uniq -c= comparison, not by inspection: 19 of 20 rows are byte-identical before and after
+- [X] The two =.git=-suffixed spellings are covered as well as the bare one — covered by construction. The substitution replaces only the ORG segment (=blocksense-network/agent-harbor= → =agent-harbor/agent-harbor=), so any suffix rides along untouched and both spellings are handled by one rule. 3 of the superproject's 18 and 2 of the submodule's 8 carried =.git=
 
 *** Verification
-- [ ] =git grep -c 'blocksense-network/agent-harbor'= in the superproject returns nothing (exit 1), or returns only the documented exceptions
-- [ ] =git -C agent-harbor-public grep -c 'blocksense-network/agent-harbor'= returns nothing (exit 1)
-- [ ] =git grep -oh -E 'blocksense-network/[A-Za-z0-9._-]+' | sort | uniq -c= is captured before and after, and every non-=agent-harbor= row is UNCHANGED between the two. This is the box that catches a blanket substitution
-- [ ] =git submodule status= shows =agent-harbor-public= advanced, and the superproject records the new pointer
-- [ ] =prek run --all-files= exits 0 afterwards. =Cargo.toml=, =Cargo.lock=, =flake.nix= and =flake.lock= are all in the untouched set, so an accidental edit to one of them surfaces as a lockfile-hook failure rather than silently
+- [X] =git grep -c 'blocksense-network/agent-harbor'= in the superproject returns nothing (exit 1), or returns only the documented exceptions — returns =milestones/ah-workflow-commands.milestones.org:11= and NOTHING else. That is the second clause of this box, satisfied exactly: ONE file, this one, all 11 hits being prose quoting the string under discussion. The count is 11 rather than the 7 present when the work began because documenting the milestone quoted the string further; per the SUPERSEDED section, the exception is the FILE, not a tally, and the discriminating test is that no other path appears
+- [X] =git -C agent-harbor-public grep -c 'blocksense-network/agent-harbor'= returns nothing (exit 1) — exit 1 captured DIRECTLY, not through a pipe. The broader =grep -c 'blocksense-network'= also exits 1
+- [X] =git grep -oh -E 'blocksense-network/[A-Za-z0-9._-]+' | sort | uniq -c= is captured before and after, and every non-=agent-harbor= row is UNCHANGED between the two. This is the box that catches a blanket substitution — =diff= over the two captures reports exactly ONE hunk, =25 blocksense-network/agent-harbor= → =11= (the surviving hits are this file's own prose, and the figure moved from 25 to 18-rewritten-plus-this-file's-own as these notes were written; at the moment the 18 code rewrites landed it read =7=). NO NEW ROW APPEARS, which is the property that matters here. All 19 other rows (=fuser= 15, =tui-textarea= 8, =ah-admin-api= 6, =vt100-rust= 5, =detours-rs= 5, =acp-rust-sdk= 5, =tap= 3, =sosumi-docs-downloader= 3, =codex= 3, and the ten singletons) are byte-identical. The box did its job in the other direction too: it is what RULED OUT rewriting all nine =DraftTaskCardView= URLs, since that would have moved seven of these rows
+- [ ] =git submodule status= shows =agent-harbor-public= advanced, and the superproject records the new pointer — **LEFT OPEN DELIBERATELY, AND IT SHOULD STAY OPEN. The gitlink is not advanced by this change and remains at =6b645d5=.** The premise this box was written under no longer holds: it assumed the pointer had to move because we had commits to publish in that submodule. We do not — see Deliverable 2, where upstream's =691e0f3= closed the work instead. Advancing the pointer now would mean importing 11 commits and 227 files (=ah-lib/**=, =packages/rest-client/**=, =api/openapi.json=, the docs site) whose subject is not a URL migration, into a commit that could then not be reviewed as one. If that submodule wants advancing, it is its own change with its own justification. =agent-harbor-public= is therefore NOT in this commit's staged set; the working tree may still show = M agent-harbor-public= because the submodule checkout sits at =62408ea= while the committed gitlink stays at =6b645d5=, and that discrepancy is intentional and unstaged
+- [ ] =prek run --all-files= exits 0 afterwards. =Cargo.toml=, =Cargo.lock=, =flake.nix= and =flake.lock= are all in the untouched set, so an accidental edit to one of them surfaces as a lockfile-hook failure rather than silently — **LEFT OPEN DELIBERATELY. =prek run --all-files= exits 1, both before and after this change.** What was measured is a ZERO DELTA, which is a weaker claim than this box makes and must not be dressed up as it. Evidence: both runs captured in full, and =diff= over every hook's status line reports NO differences — the failing set is identical at =cargo-lock-is-locked=, =verify-cargo-lock-guard=, =clippy= (101), =prettier= (files modified), =rustfmt= (files modified), =milestone-lint=. The box's own trap is CLEARED: the lockfile hooks fail identically before and after, so they are not reporting an accidental edit — =Cargo.toml=, =Cargo.lock=, =flake.nix= and =flake.lock= are untouched, confirmed by =git status --short=. Two named causes, both pre-existing and both unrelated to a URL rewrite: =clippy= fails on =useless_conversion= at =crates/ah-core/src/rest_task_manager.rs:645=, introduced by =9be608981=; =milestone-lint= fails on =milestones/Reprobuild-Dev-Environment.milestones.org=, a file this change does not touch — two =[ERROR] Invalid status ... leading verb must be one of: pending, passing/passed, failing/failed, completed, done= at its lines 1663 and 1667. That citation is spelled out with its evidence because an earlier draft of this note named =milestones/AH-Lib-and-Packaging.milestones.org= instead, which is WRONG and would send the next reader to the wrong file: =ah lint milestones/AH-Lib-and-Packaging.milestones.org= exits 0 (it emits one title-suffix =[WARN]=, and warnings do not fail the hook), while =ah lint milestones/Reprobuild-Dev-Environment.milestones.org= exits 1. Both exit codes captured directly, not through a pipe. Repairing either is explicitly NOT folded in here. THREE of this milestone's inherited cautions were also falsified by the measurement and are recorded so the next reader does not re-inherit them: =cargo-sort= PASSES at =74a50682d= (the =ah-daemon= → =ah-server= rename in =52c38bb1a= is no longer unsorted), and =cspell=, =markdownlint=, =shfmt= and =addlicense= are all green. This box can only be ticked by someone who first repairs the baseline, and that is a different piece of work
+
+*** Implementation Notes
+
+**** The one rewrite that was NOT independent: a script and a test assert the same bytes
+=scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh:492= writes a systemd
+unit into the guest with a heredoc, and
+=crates/ah-vm-recipe/tests/agent_harbor_recipe.rs:10571= asserts that unit's
+text byte-for-byte inside an =r#"..."#= literal. The =Documentation== line
+carrying the stale URL appears in BOTH. **Rewriting either one alone turns the
+Linux test red.**
+
+This is the case that justifies the "check each rewrite in context" rule against
+the cheaper "run one global substitution" instinct, and it is invisible to the
+grep that finds the hits: the two occurrences look like two unrelated rows in
+the file table. It is also invisible ON macOS, where the work was done — the
+test is =#[cfg(target_os = "linux")]= (the same gating M42 is about), so it
+compiles to nothing here and NO local signal would have caught a half-rewrite.
+The two strings were re-compared after the change and still match.
+
+A third =Documentation== line, =crates/ah-cli/src/service/systemd.rs:141=, is a
+unit RENDERER rather than a fixture and has no paired assertion; it was checked
+for one. =install/lib/common.sh:1353= uses a =man:= URL and is unaffected.
+
+**** The substitution rule, and the name it would have eaten without the guard
+The rewrite used, in both repositories:
+
+#+begin_src perl
+s{blocksense-network/agent-harbor(?![A-Za-z0-9_-])}{agent-harbor/agent-harbor}g
+#+end_src
+
+Two properties matter and neither is incidental.
+
+The negative lookahead is load-bearing. Without it the pattern is a PREFIX of
+every longer repository name in the org: =agent-harbor-public= — the submodule's
+OWN repository — plus =agent-harbor-manifests=, =agent-harbor-webui=,
+=agent-harbor-dev-vm= and a dozen more that are live in this tree. A naive
+=s/blocksense-network\/agent-harbor/.../= mangles each of them into
+=agent-harbor/agent-harbor-<rest>=, which is the blanket-substitution failure
+Verification box 3 exists to catch, arriving through a much narrower door than
+the box's authors had in mind — not a careless =blocksense-network= → =agent-harbor=
+sweep, but a rewrite that looks correctly targeted and is merely unanchored.
+=.git=, =/issues=, =/tree/...=, =/blob/...= and a closing quote all pass the
+lookahead; a name-continuing character does not.
+
+This note deliberately spells those longer names WITHOUT their org prefix. Box
+3's capture regex is =blocksense-network/[A-Za-z0-9._-]+=, so writing the
+prefixed form even once, even inside an explanation of why it must be protected,
+manufactures a brand-new row in the =uniq -c= output and makes this milestone
+fail its own verification. It did exactly that on the first draft of this
+section, which is a small demonstration of how sharp box 3 is.
+
+Second, the rule replaces only the ORG segment. That is why Deliverable 5's two
+spellings needed no second pattern: any suffix rides along untouched, so bare
+and =.git= are one case, not two.
+
+**** The submodule could not simply be committed: detached, and 4 behind
+=agent-harbor-public= was checked out at =6b645d5= — **detached, and 4 commits
+behind its own =origin/main=**. A commit on top of that gitlink would have been
+a non-fast-forward against =main= and therefore UNPUSHABLE, which matters
+because a parent gitlink pointing at an unpushed submodule commit is broken for
+every other clone.
+
+Resolution: the 4 intervening commits were inspected before moving
+(=62408ea=, =b0dc293= regenerate =api/openapi.json=; =504eea1=, =4508c0b= touch
+=.github/workflows/publish-rest-client.yml=). **None touches any of the 5 docs
+files**, so the fast-forward =6b645d5= → =62408ea= is safe and the edits apply
+to the same content they were measured against. The submodule now sits on =main=
+level with =origin/main=, with the 8 rewrites uncommitted in its worktree.
+
+The gitlink therefore advances by those 4 pre-existing commits PLUS the new one.
+That is expected, and it is the only reachable pointer that is also pushable.
+Ordering for whoever commits: **push =agent-harbor-public= first, bump the
+parent second.**
+
+***** OVERTAKEN — none of the above was acted on, and the ordering rule never applied
+Re-fetched immediately before landing, =origin/main= had moved
+=62408ea..691e0f3=: 7 further commits, 227 files, and they touch ALL FIVE of
+the docs files this milestone had edited. =git grep -c 'blocksense-network'= at
+=691e0f3= exits 1, so upstream had already migrated all 8 occurrences —
+to =agent-harbor/agent-harbor-public=, where this milestone's org-only rule
+produces =agent-harbor/agent-harbor=. The 8 local edits were discarded with
+=git checkout -- docs/=; NOTHING was committed or pushed in that repository and
+the gitlink stays at =6b645d5=. See Deliverable 2 and Verification box 4.
+
+The ordering rule above ("push the submodule first") is therefore moot for M41,
+but it is left standing because it is correct in general and the next person to
+actually move that pointer still needs it. What is NOT left standing is the
+premise: there is no submodule commit of ours to push. The lesson worth keeping
+is narrower and was only visible because the remote was re-fetched at the last
+possible moment — a rewrite measured against a submodule's content can be
+overtaken by that submodule's own upstream between measurement and landing, and
+the re-fetch is what catches it.
+
+**** =DraftTaskCardView.stories.tsx=: the decision, and why the tidy option was inadmissible
+**Decision: the 2 real URLs rewritten, the 7 fictional ones left, and a header
+comment added stating the invariant that makes the mixture principled.**
+
+Rewriting ALL NINE is the option that looks tidiest and it was ruled out on
+mechanical grounds, not taste: it would move seven rows of the =uniq -c=
+capture, and Verification box 3 requires every non-=agent-harbor= row to be
+unchanged. The milestone's own verification forbids it. Worth noting that box 3
+was written to catch a careless sweep and here it correctly caught a
+well-intentioned one.
+
+Leaving all nine was admissible but weaker: it keeps a real repository's real
+clone URL pointing at an org that is a redirect with no stated retirement date,
+which is the entire thing M41 exists to prevent.
+
+The coherence objection — "two of nine rewritten looks arbitrary" — is real, and
+it is answered by naming the invariant rather than by flattening the org. The
+comment added to the file's header says: the card renders only the repository
+=name=, so no URL here is ever fetched or navigated; the invariant is **"a URL
+points where that repo actually lives"**, NOT "every URL shares one org". Under
+that rule the file is fully consistent, because an org move cannot invalidate an
+address that never resolved. A reader who later "finishes the job" by rewriting
+the other seven will now find the reason not to.
+
+**** =prek= dirties 7 unrelated files on every =--all-files= run
+The =prettier= and =rustfmt= FIXER hooks rewrite the same 7 tracked files on
+every run, none of them related to this change:
+=specs/Local-Mode.md=, =specs/Remote-Mode.md=, =specs/Session-Events.md=,
+=specs/Session-Lifecycle.md=, =.github/workflows/release.yml=,
+=crates/ah-core/src/task_manager.rs=, =crates/ah-rest-mock-client/src/lib.rs=.
+
+The drift was inspected and is formatting-only (blank lines around headings and
+list blocks; =9be608981= landed them unformatted). It was restored with
+=git checkout --= after BOTH runs, so M41's diff contains only M41's work. Cost
+is ~7 files of restoration per invocation, which is the reason this milestone's
+=prek= evidence is two runs and not more.
+
+**This is NOT M38's intermittent "files were modified by this hook".** It is
+deterministic, reproduces identically on every run, and has an identified cause.
+Anyone chasing M38 should not count it as an instance — and, per M38's
+operational rule, should note that the tree WAS frozen for both runs here.
+
+**** Follow-up, out of M41's scope: a THIRD stale org
+=crates/ah-core/src/resident/autostart.rs:818= renders a per-user systemd unit
+containing:
+
+: Documentation=https://github.com/SchellingPoint/agent-harbor
+
+=SchellingPoint= is neither =blocksense-network= nor =agent-harbor=, so it is
+outside this milestone's stated scope, which is the =blocksense-network= org
+only. It is the SAME BUG CLASS and a near-twin of a line M41 did fix
+(=crates/ah-cli/src/service/systemd.rs:141=, also a unit renderer, also a
+=Documentation== line): a dead org baked into a unit written onto real machines,
+where a wrong URL is a runtime artifact and not a docs nit.
+
+Measured at =74a50682d=: **exactly 1 occurrence, in 1 file, superproject only**
+(=git grep -c 'SchellingPoint'=); =agent-harbor-public= has none (exit 1). It is
+recorded here rather than as its own milestone deliberately — one line in one
+file does not carry a milestone, and the person reading M41 is precisely the
+person positioned to fix it. Whoever does should check for a paired assertion
+first, exactly as the bootstrap-script/test pair above required.
 
 ** M42: =ah-vm-recipe='s Linux-gated tests are compiled everywhere and executed nowhere
 :PROPERTIES:

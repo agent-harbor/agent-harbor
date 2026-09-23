@@ -10568,7 +10568,7 @@ probe_daemon_as_enrollment_user
         writeln!(log, "installed unit:\n{unit}")?;
         let expected_unit = r#"[Unit]
 Description=AgentHarborFS control-plane daemon (in-VM compatibility unit)
-Documentation=https://github.com/blocksense-network/agent-harbor
+Documentation=https://github.com/agent-harbor/agent-harbor
 After=local-fs.target
 ConditionPathIsExecutable=/usr/local/bin/agentharborfs-daemon
 

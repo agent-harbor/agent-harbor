@@ -129,7 +129,7 @@ in
     systemd.services."agentharborfs-daemon" = {
       description = "AgentHarborFS control-plane daemon (SC31, in-VM)";
       documentation = [
-        "https://github.com/blocksense-network/agent-harbor"
+        "https://github.com/agent-harbor/agent-harbor"
       ];
 
       wantedBy = [ "multi-user.target" ];

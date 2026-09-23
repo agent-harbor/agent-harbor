@@ -7,6 +7,15 @@
  * Comprehensive visual states for the draft task card, rendered directly
  * with hardcoded props via the createViewProps helper pattern. Each story
  * exercises a distinct visual configuration of the component.
+ *
+ * Repository URLs below are fixture data: the card only renders the
+ * repository `name`, so nothing here is ever fetched or navigated to. The
+ * two `agent-harbor` entries name this project's real repository and so
+ * track its real location (github.com/agent-harbor); the remaining
+ * `blocksense-network/*` URLs name no repository in any org and are left
+ * as-is, since an org move cannot invalidate an address that never
+ * resolved. The invariant is "a URL points where that repo actually
+ * lives" — not "every URL shares one org".
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -172,7 +181,7 @@ export const FullyConfigured: Story = {
     selectedRepository: {
       id: 'repo-1',
       name: 'agent-harbor',
-      url: 'https://github.com/blocksense-network/agent-harbor.git',
+      url: 'https://github.com/agent-harbor/agent-harbor.git',
     },
     selectedBranch: 'feature/payment-tests',
     canSubmit: true,
@@ -317,7 +326,7 @@ export const SaveStatusSaved: Story = {
     selectedRepository: {
       id: 'repo-8',
       name: 'agent-harbor',
-      url: 'https://github.com/blocksense-network/agent-harbor.git',
+      url: 'https://github.com/agent-harbor/agent-harbor.git',
     },
     selectedBranch: 'fix/ws-reconnect',
     canSubmit: true,

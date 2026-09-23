@@ -489,7 +489,7 @@ ah_linux_vm_install_agentharborfs_daemon_systemd_override() {
   cat >"$unit_tmp" <<'UNIT'
 [Unit]
 Description=AgentHarborFS control-plane daemon (in-VM compatibility unit)
-Documentation=https://github.com/blocksense-network/agent-harbor
+Documentation=https://github.com/agent-harbor/agent-harbor
 After=local-fs.target
 ConditionPathIsExecutable=/usr/local/bin/agentharborfs-daemon
 
