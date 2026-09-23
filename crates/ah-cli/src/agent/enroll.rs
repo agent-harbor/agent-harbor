@@ -936,7 +936,7 @@ impl EnrollArgs {
 /// arrive on ordinary bidirectional streams and are distinguished by their
 /// first message, so neither needs a port, a sub-protocol negotiation, or a
 /// convention about stream ids.
-async fn handle_incoming_stream(
+pub async fn handle_incoming_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) -> Result<()> {

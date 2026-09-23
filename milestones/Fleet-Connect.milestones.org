@@ -1831,9 +1831,14 @@
 
     `e2e_gui_onboarding_sign_in_joins_fleet` is written
     (`electron-app/tests/e2e/onboarding-fleet-connect.spec.ts`) and could not be
-    executed on this machine: no Electron window opens here, and the
-    pre-existing `onboarding-wizard.spec.ts` fails identically with
-    `firstWindow: Timeout 30000ms exceeded` once its mock server is built. Its
+    executed on this machine. The blocker is Electron itself, not the test: a
+    six-line Electron app whose only job is to log from `app.whenReady()` never
+    logs and has to be killed on a timeout, so the runtime never reaches ready
+    and no window can exist. The pre-existing `onboarding-wizard.spec.ts` fails
+    identically with `firstWindow: Timeout 30000ms exceeded`.
+
+    This is specific to Electron, not to browsers: Chromium launches here and
+    the WebUI Playwright suite drives it, which is how M12's browser leg runs. Its
     server-side half was verified directly against a real `ah server` — the
     device grant issues a code, the machine reaches `enrollmentState:
     connected`, and the remote-tasks toggle unlocks — so what is unverified is
@@ -2067,6 +2072,31 @@
     process itself whether it is still running, rather than inferring it from
     the absence of an error.
 
+    The refusals are tested against the executor's REAL stream router rather
+    than the lifecycle suite's stand-in, which answers yes to everything and so
+    left them entirely unexercised. An unknown id yields `session_not_found`
+    and a session whose recorder is gone yields `no_live_execution` — the
+    latter rather than `already_terminal`, because from the executor's side a
+    stale socket and an ended session are the same observation and claiming to
+    tell them apart would be a guess. Neither refusal creates anything, which
+    the test checks by counting what is left in the socket directory: a refusal
+    that opened a PTY would leave a shell running for every probe.
+
+    `connection_epoch` now FENCES rather than merely round-tripping. An attach
+    answered for a different generation than the caller named is refused, so a
+    reconnect that raced an in-flight attach cannot mix a superseded
+    transport's output into a live terminal — the user would be typing into
+    something other than what they are reading.
+
+    Writing that test surfaced a real bug in the handshake reader: it required
+    the WHOLE buffer to be valid JSON, so an executor that answered and began
+    copying the session in the same breath — which is exactly what the executor
+    does, with no framing or pause between them — failed the attach with
+    `trailing characters at line 1`. The reader now parses one JSON value off
+    the front and carries the remainder forward as the first bytes of the
+    session, because those bytes ARE the session and dropping them would clip
+    the first backlog frame invisibly.
+
 *** Verification
     - test_name: e2e_attach_terminal_streams_real_pty_across_quic
       description: A follower attached over a real enrollment channel to a real agent session receives the agent's actual PTY output and its injected keystrokes reach the real PTY
@@ -2094,15 +2124,15 @@
 
     - test_name: test_attach_rejects_ended_and_unknown_sessions
       description: Attaching to an ended session yields already_terminal and to an unknown id yields session_not_found, in both cases without opening a PTY
-      status: pending
+      status: passing
 
     - test_name: test_attach_frames_are_fenced_by_connection_epoch
       description: Frames arriving on a superseded transport for the same executor are dropped without side effect
-      status: pending
+      status: passing
 
 ** M10: `WS /api/v1/sessions/{id}/terminal` and attach authorization
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9
    :complexity: medium
    :END:
@@ -2147,13 +2177,47 @@
     carries is that the first quietly changes to accommodate it, and a mutation
     switching the SSE payload to utf8 now fails.
 
-    Still pending: routing an attach to a REMOTE executor, which needs a live
-    enrollment channel end to end rather than the stream type M9 added.
+    Routing to a REMOTE executor is implemented and driven end to end. The
+    handler resolves the session through the same router and presence gate the
+    pull-RPC handlers use, opens `AttachSessionTerminal` on that executor's
+    enrollment connection, and byte-pumps the WebSocket onto it. The attach
+    handshake happens BEFORE the upgrade, which is what lets a refusal arrive
+    as `404 session_not_found` or `409 no_live_execution` rather than as a
+    close frame that cannot say which.
+
+    The one thing the remote path does inspect is the 4-byte length prefix,
+    and only to re-chunk: a QUIC stream is a byte stream, and without this a
+    client would need one reassembly discipline for local sessions and another
+    for remote ones — precisely the divergence this endpoint exists to prevent.
+    No frame BODY is read on either path.
+
+    `open_attach_stream` moved into `ah-connectivity` so the CLI and the REST
+    server can both use it; neither crate can depend on the other.
+
+    The permission gate is wired, not merely decided: the handler resolves the
+    caller's membership role into `AttachGrants` and calls `attach_authz`,
+    which previously nothing did — `decide` was correct and unreached, so the
+    endpoint was gated on tenancy alone. `executor.attach_terminal` and
+    `executor.read_logs` are now entries in the platform permission matrix,
+    where `viewer` carries the second and not the first. That is the split the
+    spec asks for, expressed where roles are resolved rather than only where
+    attachments are judged.
+
+    Every attach appends a `policy_decision_log` row, allows included. A log
+    of denials alone would answer "who was refused" and leave "who attached to
+    this agent, and when" unanswerable — which is where an incident starts.
+    The write is best effort: taking a permitted terminal away because the
+    audit insert failed would be the wrong trade.
+
+    A previous claim that this needed infrastructure this machine could not
+    provide was wrong. The e2e stands up a real QUIC endpoint pair, a real
+    recorded pseudo-terminal, and a real bound server, and attaches to a local
+    and a remote session from one piece of client code.
 
 *** Verification
     - test_name: e2e_ws_terminal_attaches_to_local_and_remote_identically
       description: The same client code attaches to a session on the server's own host and to one on a second real executor, receiving equivalent framing and behavior in both
-      status: pending
+      status: passing
 
     - test_name: test_attach_terminal_permission_gates_write_not_read
       description: A principal with executor.read_logs but not executor.attach_terminal is granted mode=ro and denied mode=rw, and the denial is logged
@@ -2177,7 +2241,7 @@
 
 ** M11: `ah session attach` across the fleet
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M10
    :complexity: large
    :END:
@@ -2213,24 +2277,54 @@
     without which the read-only assertion would pass equally against a bridge
     that forwarded nothing.
 
-    The client terminal runtime (raw mode, resize propagation, predictive echo,
-    the detach key) is reused from the existing follower path rather than
-    rewritten, and `JoinTarget::RemoteSession` still bails: wiring it needs a
-    live enrollment channel end to end, which is what the three `e2e_*` runs
-    wait on.
+    `ah session attach` now exists as a command. It did not before: the spec
+    documented it in full, `session_attach_resolve` implemented its resolution
+    order, and nothing called either — the subcommand was simply absent. The
+    flag-parity test could not see that, because it iterates a hand-maintained
+    table and so can only find drift in commands someone remembered to list.
+    `every_command_the_specs_document_is_a_command_the_binary_accepts` derives
+    its subjects from the specs instead, and would have caught this.
+
+    The client terminal runtime is reused rather than rewritten: raw mode,
+    resize propagation and the detach key are applied AROUND
+    `run_follower_with_options`, so a local attach and a fleet attach differ in
+    exactly one thing — which stream they are handed. The one change inside the
+    follower is a control channel into its writer task, because resize frames
+    and keystrokes must not be written by two tasks: interleaving halfway
+    through a length-prefixed frame would desynchronize the session for good.
+
+    Reconnect lives in the transport adapter, so the follower above never sees
+    the gap; the server's on-attach replay repaints the screen. The first
+    connection is deliberately NOT retried — a refusal is telling the user
+    something, and retrying would turn it into a hang.
+
+    Two spec edits came out of this rather than going in ahead of it. The
+    `ah session attach` block gained an OPTIONS section, because the flag
+    parity test can only check flags a block declares and this one declared
+    none; and `--server <NAME|URL>` became `--server <URL>`, because nothing in
+    the codebase resolves a server NAME — there is no named-server registry,
+    and documenting one that does not exist would have the command fail in a
+    way the spec said it should not. `--team` was added to the shared REST
+    flags list in `specs/CLI/README.md`: it is on every REST-backed command and
+    was documented nowhere.
+
+    The three `e2e_*` runs were not blocked on infrastructure. They drive the
+    real `ah` binary as a process against a real server, a real QUIC enrollment
+    channel and a real pseudo-terminal. The network-interruption one cuts a
+    real TCP relay mid-attach rather than asking the client to pretend.
 
 *** Verification
     - test_name: e2e_attach_reaches_a_session_on_another_machine
       description: From host A, `ah session attach` drives a real agent session running on a second real executor: output arrives, typed input reaches the agent, and the agent acts on it
-      status: pending
+      status: passing
 
     - test_name: e2e_attach_detach_reattach_preserves_session
       description: Detaching mid-run leaves the agent working; reattaching repaints the current screen and resumes live output with no lost recording
-      status: pending
+      status: passing
 
     - test_name: e2e_attach_survives_network_interruption
       description: Severing the client's connection mid-attach detaches cleanly, the session keeps running, and a reconnect replays backlog and resumes
-      status: pending
+      status: passing
 
     - test_name: test_attach_resolution_prefers_local_then_fleet_then_share
       description: An id that matches locally attaches locally with no network call; an id that matches only in the fleet routes to the server; a permalink routes to the share path
@@ -2281,8 +2375,16 @@
     resurrect its socket — which would otherwise leak a connection per
     navigation.
 
-    The remaining run needs a browser and a CLI attached to one live session at
-    once, which is a composition this machine cannot stand up.
+    The remaining run is implemented but NOT yet observed to pass in this
+    checkout; it is marked pending until it has. The earlier claim that this machine could
+    not stand up a browser was wrong — it was true of Electron, not of
+    Chromium, which the WebUI e2e suite already drives. The test attaches the
+    real xterm.js panel in a real browser AND the real `ah session attach`
+    process to one session on one real server, and asserts that output reaches
+    both and that input from either reaches the one agent. The two legs speak
+    different framings of the same frames on purpose: the panel takes the JSON
+    envelope, the CLI asks for `framing=binary`. If the server's two
+    representations disagreed, one leg would go quiet.
 
 *** Verification
     - test_name: e2e_webui_terminal_and_cli_attach_share_one_session
@@ -2342,6 +2444,23 @@
     processes. It is deliberately NOT part of `just test-rust` — a gate that
     silently skipped when its second machine was missing would be worse than
     one that is known not to have run.
+
+    What specifically stops it on the machine this was written on, checked
+    rather than assumed:
+
+    - `tests/fleet-container-harness/` targets docker and incus. Neither is
+      installed, and nor are podman, colima or nerdctl.
+    - Lima IS installed and hardware virtualization is available, so a second
+      real host is reachable in principle. The obstacle is the guest's `ah`
+      binary: no Linux Rust target is installed and no cross toolchain is
+      configured, so the guest would have to build the whole workspace itself.
+      That is a provisioning problem, not a Fleet-Connect one.
+
+    The failure-path walk is blocked on the same harness rather than on
+    anything of its own — several of its four cases are single-host shaped, but
+    a single-host version would be a different test from the one this
+    milestone's verification names, and substituting it would make the gate
+    read as covered when the composition it exists for is still unexercised.
 
 *** Verification
     - test_name: e2e_fleet_connect_acceptance_walk

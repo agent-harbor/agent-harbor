@@ -177,7 +177,12 @@ async fn e2e_attach_terminal_streams_real_pty_across_quic() -> Result<()> {
     )
     .await?;
 
-    let (mut send, mut recv, ok) = match outcome {
+    let ah_connectivity::attach_client::AttachedStream {
+        mut send,
+        mut recv,
+        ok,
+        ..
+    } = match outcome {
         Ok(parts) => parts,
         Err(err) => anyhow::bail!("the executor refused the attach: {err:?}"),
     };

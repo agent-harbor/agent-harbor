@@ -48,8 +48,19 @@ SESSION IDENTIFIERS:
 ### ah session attach
 
 ```text
-ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
-                               [--backlog <screen|N|none>]
+ah session attach <SESSION_ID> [--read-only] [--server <URL>]
+                               [--backlog <screen|N|none>] [--token <TOKEN>]
+
+OPTIONS
+  --read-only            Watch without typing. Enforced on the machine running
+                         the session, not merely in this client.
+  --server <URL>         Origin to ask about fleet sessions. Defaults to the
+                         configured / logged-in server.
+  --backlog <screen|N|none>
+                         How much of the current screen to repaint before live
+                         output resumes. Default `screen`.
+  --token <TOKEN>        Capability token, when the id names a session shared
+                         from outside your fleet. Alias: `--st`.
 
 DESCRIPTION
   Attach your terminal to a running session's live terminal, wherever that

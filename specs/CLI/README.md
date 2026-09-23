@@ -87,7 +87,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - **User `[[llm-provider]]` presets** by `name` (see [Configuration](../Configuration.md#llm-provider-presets)) — this is how you name your own endpoints, e.g. `local`, `1`, `2`, `m3`. A matched preset also supplies its default `model` and API key unless `--model` / `--llm-api-key` are given explicitly.
   - **Built-in aliases** for common backends: `ollama` (`http://localhost:11434/v1`), `llamacpp` (`http://localhost:8080/v1`), and the well-known cloud providers `openai`, `anthropic`, `openrouter`, `google`, `cursor`, `github`. User presets take precedence over built-ins with the same name.
   - An unknown alias is a hard error listing the known ones. So `--llm-api local`, `--llm-api ollama`, or `--llm-api 1` all work once the corresponding preset (or built-in) exists. Resolution is applied by the direct agent launchers (`ah <agent>` / `ah code`) and the ACP client.
-- Shared REST client flags are accepted by REST-backed command groups, not by every subcommand: `--remote-server <NAME|URL>`, `--api-key <KEY>`, and `--bearer-token <TOKEN>`.
+- Shared REST client flags are accepted by REST-backed command groups, not by every subcommand: `--remote-server <NAME|URL>`, `--api-key <KEY>`, `--bearer-token <TOKEN>`, and `--team <TEAM>` (the active team id, sent as `X-AH-Team`; falls back to `$AH_TEAM`).
 - Command-local flags include `--workspace`, `--multiplexer`, `--working-copy`, and `--overlay-materialization`; they are documented on the command groups that accept them.
 
 ## Subcommands

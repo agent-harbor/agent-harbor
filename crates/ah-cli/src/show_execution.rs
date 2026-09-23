@@ -117,7 +117,10 @@ where
 }
 
 /// Runtime options for the transport-agnostic follower driver.
-#[derive(Debug, Clone)]
+///
+/// Not `Clone`: `control_rx` is a receiver, and a second copy of it would
+/// silently split the control frames between two writers.
+#[derive(Debug)]
 pub struct FollowerOptions {
     /// Local echo prediction mode.
     pub prediction_mode: PredictionMode,
@@ -134,6 +137,15 @@ pub struct FollowerOptions {
     /// pre-backlog seek floor (`earliest_buffered_byte`). `None` for consumers
     /// that don't scrub (e.g. `ah show-sandbox-execution`).
     pub backlog_floor_tx: Option<crossbeam_channel::Sender<u64>>,
+    /// Fleet-Connect M11: out-of-band frames the CLIENT needs to send that are
+    /// not keystrokes — in practice `Resize`, when the user's window changes.
+    ///
+    /// This is a channel into the writer task rather than a second handle on
+    /// the stream because the writer owns the write half. Two writers on one
+    /// stream would eventually interleave halfway through a length-prefixed
+    /// frame and desynchronize the session for good; routing every frame
+    /// through the one task makes that unrepresentable.
+    pub control_rx: Option<tokio::sync::mpsc::UnboundedReceiver<FollowerToServer>>,
 }
 
 impl Default for FollowerOptions {
@@ -144,6 +156,7 @@ impl Default for FollowerOptions {
             prediction_threshold: Duration::from_millis(15),
             prediction_rtt_timeout: Duration::from_millis(500),
             backlog_floor_tx: None,
+            control_rx: None,
         }
     }
 }
@@ -340,22 +353,48 @@ where
     // Writer task: forward local stdin to the server as keystroke frames.
     let writer_stdout = local_stdout.clone();
     let writer_echo = predictive_echo.clone();
+    let mut control_rx = options.control_rx;
     let writer_task = tokio::spawn(async move {
         let mut buf = [0u8; 1024];
         loop {
-            let n = match local_stdin.read(&mut buf).await {
-                Ok(0) => return,
-                Ok(n) => n,
-                Err(_) => return,
+            // A control frame and a keystroke are both just frames to write;
+            // the only rule is that one task writes them, one at a time.
+            let outbound = tokio::select! {
+                read = local_stdin.read(&mut buf) => {
+                    let n = match read {
+                        Ok(0) => return,
+                        Ok(n) => n,
+                        Err(_) => return,
+                    };
+                    let predicted_output = {
+                        let mut echo = writer_echo.lock().await;
+                        echo.handle_local_input(&buf[..n], clock_origin.elapsed())
+                    };
+                    write_stdout_bytes(&writer_stdout, &predicted_output).await;
+                    FollowerToServer::Keystrokes(buf[..n].to_vec())
+                }
+                control = async {
+                    match control_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        // No control channel: park forever so the select
+                        // resolves on stdin alone, rather than spinning on a
+                        // branch that is immediately ready with `None`.
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match control {
+                        Some(frame) => frame,
+                        // The sender was dropped — the client stopped tracking
+                        // its window. Keystrokes must keep flowing.
+                        None => {
+                            control_rx = None;
+                            continue;
+                        }
+                    }
+                }
             };
-            let predicted_output = {
-                let mut echo = writer_echo.lock().await;
-                echo.handle_local_input(&buf[..n], clock_origin.elapsed())
-            };
-            write_stdout_bytes(&writer_stdout, &predicted_output).await;
 
-            let msg = FollowerToServer::Keystrokes(buf[..n].to_vec());
-            if msg.write_to(&mut writer).await.is_err() {
+            if outbound.write_to(&mut writer).await.is_err() {
                 break;
             }
         }

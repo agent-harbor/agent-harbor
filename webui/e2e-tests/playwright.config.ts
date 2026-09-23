@@ -224,6 +224,12 @@ export default defineConfig({
         '**/complete-rest-m11-binary-file-preview.spec.ts',
         '**/session-viewer-m6-click-to-open.spec.ts',
         '**/session-viewer-m8-terminal.spec.ts',
+        // Fleet-Connect M12: a browser attachment and a CLI attachment to ONE
+        // live session. Lives beside the M8 terminal spec because it needs the
+        // same real mock server and the same WS bridge; what it adds is the
+        // second attachment, which is the only way the "CLI and browser cannot
+        // diverge" claim is testable at all.
+        '**/fleet-connect-m12-browser-and-cli-attach.spec.ts',
         '**/complete-rest-m12-time-travel-and-branch.spec.ts',
         '**/complete-rest-m13-open-ide-modes.spec.ts',
         '**/complete-rest-m66-task-details-starting-points.spec.ts',

@@ -81,6 +81,12 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah lint",
         argv: &["lint"],
     },
+    // Fleet-Connect M11. Listed so the attach flags are pinned to the spec's
+    // OPTIONS block, not merely that the command exists.
+    DocumentedCommand {
+        heading: "ah session attach",
+        argv: &["session", "attach"],
+    },
     // Fleet Connect M4's two resident-mode switches. Both are documented by one
     // block, because they are one contract with two subjects, and both accept
     // the same single flag.
@@ -369,6 +375,121 @@ fn accepted_flags(bin: &str, argv: &[&str]) -> BTreeSet<String> {
         }
     }
     flags
+}
+
+/// Commands the CLI specs fully document but the binary does not implement.
+///
+/// Each is a real gap, listed so that it is tracked rather than invisible —
+/// and so that a NEW one fails immediately instead of joining a silent
+/// backlog. None belongs to Fleet-Connect; they are named here with the
+/// surface they were documented for.
+///
+/// Removing a row is how a command graduates: implement it and the test that
+/// reads this list starts requiring it.
+const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
+    // Follower admission control, documented with `ah agent followers`.
+    "ah agent followers accept-connections",
+    // Workspace preparation, documented with the agent workspace surface.
+    "ah agent workspace prepare",
+    // The conversational front end.
+    "ah chat",
+    // Hosted-agent control.
+    "ah cloud-agent",
+    // Session audit log retrieval.
+    "ah session audit",
+    // Running a process inside an existing session.
+    "ah session run",
+];
+
+/// Every command the CLI specs give a heading to must exist.
+///
+/// The flag-parity test above iterates a hand-maintained table, which means it
+/// can only find drift in commands someone remembered to list. It cannot see a
+/// command that is documented in full and simply absent — which is exactly how
+/// `ah session attach` came to have a complete spec entry, a resolution
+/// module, and no subcommand at all. This one derives its subjects from the
+/// specs themselves, so nothing has to be remembered.
+#[test]
+fn every_command_the_specs_document_is_a_command_the_binary_accepts() {
+    let root = repo_root();
+    let corpus = load_spec_corpus(&root);
+    let bin = ah_binary();
+
+    let mut headings: Vec<String> = Vec::new();
+    for file in &corpus {
+        for line in file.text.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("## ")
+                .or_else(|| trimmed.strip_prefix("### ").or_else(|| trimmed.strip_prefix("#### ")))
+            else {
+                continue;
+            };
+            let rest = rest.trim();
+            // Only plain `ah <word> [<word>...]` headings. A heading carrying
+            // prose, a slash, or parentheses is describing a topic rather than
+            // naming one command, and guessing at its argv would invent
+            // subjects the specs never claimed.
+            if !rest.starts_with("ah ") {
+                continue;
+            }
+            // Every word must be a subcommand word: lowercase, digits and
+            // inner dashes. A word starting with `-` is a FLAG the heading is
+            // about (`ah task --schedule`), not a command to look up.
+            let words_are_subcommands = rest.split_whitespace().all(|word| {
+                word.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    && word
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            });
+            if !words_are_subcommands {
+                continue;
+            }
+            if !headings.contains(&rest.to_string()) {
+                headings.push(rest.to_string());
+            }
+        }
+    }
+
+    assert!(
+        headings.len() > 50,
+        "parsed only {} command headings out of the CLI specs — the heading \
+         shape changed and this test stopped looking at anything",
+        headings.len()
+    );
+
+    let mut absent: Vec<String> = Vec::new();
+    let mut unexpectedly_present: Vec<String> = Vec::new();
+
+    for heading in &headings {
+        let argv: Vec<&str> = heading.split_whitespace().skip(1).collect();
+        let accepted = std::process::Command::new(&bin)
+            .args(&argv)
+            .arg("--help")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        let known_gap = DOCUMENTED_BUT_UNIMPLEMENTED.contains(&heading.as_str());
+
+        match (accepted, known_gap) {
+            (false, false) => absent.push(heading.clone()),
+            // A known gap that now works: the list is stale, and leaving it
+            // would keep excusing a command that no longer needs excusing.
+            (true, true) => unexpectedly_present.push(heading.clone()),
+            _ => {}
+        }
+    }
+
+    assert!(
+        absent.is_empty(),
+        "the CLI specs document these commands but `ah` does not accept them: {absent:?}. \
+         Implement them, or add them to DOCUMENTED_BUT_UNIMPLEMENTED with a note saying why."
+    );
+    assert!(
+        unexpectedly_present.is_empty(),
+        "these are listed as unimplemented but `ah` accepts them now: {unexpectedly_present:?}. \
+         Remove them from DOCUMENTED_BUT_UNIMPLEMENTED."
+    );
 }
 
 #[test]

@@ -74,6 +74,10 @@ pub enum SessionCommands {
     /// `<session_id>` reached with `--token`/`--server`, or a local session
     /// name/id. A local target behaves exactly like `ah session view <ID>`.
     Join(SessionJoinArgs),
+    /// Attach your terminal to a running session's live terminal, wherever
+    /// that session is running. Resolves local → fleet → share link, so
+    /// locality is not something the user has to know or state.
+    Attach(SessionAttachArgs),
     /// List session filesystem snapshots.
     Snapshots(SessionSnapshotsArgs),
     /// Create a manual session filesystem snapshot.
@@ -299,6 +303,39 @@ pub struct SessionJoinArgs {
     /// else a generated id).
     #[arg(long = "as", value_name = "USER")]
     pub as_user: Option<String>,
+}
+
+/// `ah session attach <SESSION_ID>` — see `specs/CLI/session.md`.
+///
+/// The flag set is deliberately small. Everything about WHERE the session is
+/// is resolved rather than stated: the whole point of the command is that a
+/// user who knows a session id does not also have to know which machine it is
+/// on. `--server` exists only to override which fleet is asked, not to say
+/// where the session lives.
+#[derive(Args, Debug, Clone)]
+pub struct SessionAttachArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session to attach to.
+    pub session_id: String,
+    /// Watch without typing.
+    ///
+    /// Enforced on the machine running the session, not merely in this client
+    /// — sending it is a request, and the executor drops keystrokes on a
+    /// read-only attachment regardless of what any intermediary believes.
+    #[arg(long = "read-only", default_value_t = false)]
+    pub read_only: bool,
+    /// Server origin to ask about fleet sessions. Defaults to the configured
+    /// / logged-in server.
+    #[arg(long = "server", value_name = "NAME|URL")]
+    pub server: Option<String>,
+    /// How much of the current screen to repaint before live output:
+    /// `screen` (default), a byte count, or `none`.
+    #[arg(long = "backlog", value_name = "screen|N|none")]
+    pub backlog: Option<String>,
+    /// Share token, when attaching to a session shared from outside the fleet.
+    #[arg(long = "token", visible_alias = "st", value_name = "TOKEN")]
+    pub token: Option<String>,
 }
 
 /// `ah session share` — mint (default form), list, or revoke share links.
@@ -811,6 +848,7 @@ pub async fn handle_session_command(
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
         SessionCommands::Join(args) => handle_session_join(config, args).await,
+        SessionCommands::Attach(args) => handle_session_attach(config, args).await,
         SessionCommands::Snapshots(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -1127,6 +1165,158 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
         }
         None => session_share_mint(config, json, args.mint).await,
     }
+}
+
+/// Dispatch `ah session attach <SESSION_ID>` — see `specs/CLI/session.md`.
+///
+/// The command's promise is that locality is not something the user states.
+/// [`crate::session_attach_resolve::resolve_attach`] decides where to go;
+/// everything after that point is the same follower runtime over a different
+/// stream, which is what makes "the same command wherever the session is"
+/// true rather than merely claimed.
+///
+/// The two `println!`s are the command's OUTPUT, not logging: the user needs
+/// to be told which of the two endings happened, and
+/// `specs/Logging-Guidelines.md` reserves stdout for exactly this.
+#[allow(clippy::disallowed_methods)]
+async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Result<()> {
+    use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
+    use crate::session_attach_terminal::{AttachExit, run_attached_terminal};
+
+    let server = args
+        .server
+        .clone()
+        .or_else(|| args.rest.remote_server.clone())
+        .or_else(|| config.startup().remote_server.clone());
+
+    // Local first, and answered without any network call: an explicit socket,
+    // or one discoverable under this machine's session-socket directory.
+    let local_socket = discover_session_socket(&args.session_id, None).ok();
+
+    // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
+    // it would not consult the callback on a local hit; not making the call at
+    // all is the same guarantee enforced where the call actually happens.
+    let fleet_has_it = if local_socket.is_some() {
+        false
+    } else {
+        match &server {
+            Some(origin) => session_exists_in_fleet(config, &args, origin).await,
+            None => false,
+        }
+    };
+
+    let inputs = ResolutionInputs {
+        local_session_ids: local_socket
+            .as_ref()
+            .map(|_| vec![args.session_id.clone()])
+            .unwrap_or_default(),
+        server: server.clone(),
+        token: args.token.clone(),
+        base_url: None,
+    };
+
+    let route = resolve_attach(&args.session_id, &inputs, |_| fleet_has_it)
+        .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+
+    // Prediction is left on its default policy rather than exposed as a flag:
+    // the spec's flag set is deliberately small, and `auto` already does the
+    // right thing on both sides of the split (off locally, on across a
+    // network, decided by a measured round trip rather than a guess).
+    let prediction_mode = crate::show_execution::PredictionMode::Auto;
+    let prediction_threshold = std::time::Duration::from_millis(15);
+
+    let exit = match route {
+        AttachRoute::Local { .. } => {
+            let socket = local_socket.context("local route without a resolved socket")?;
+            let stream = crate::session_attach_terminal::connect_local(&socket).await?;
+            run_attached_terminal(
+                stream,
+                args.read_only,
+                prediction_mode,
+                prediction_threshold,
+                crate::show_execution::PredictionTransport::Local,
+            )
+            .await?
+        }
+        AttachRoute::Fleet { session_id, server } => {
+            let (cols, rows) = crate::session_attach_terminal::current_viewport();
+            let stream = crate::session_attach::connect(crate::session_attach::AttachRequest {
+                server,
+                session_id,
+                read_only: args.read_only,
+                backlog: args.backlog.clone(),
+                cols,
+                rows,
+            })
+            .await?;
+            run_attached_terminal(
+                stream,
+                args.read_only,
+                prediction_mode,
+                prediction_threshold,
+                // A fleet attach crosses a network, which is exactly the case
+                // predictive echo exists for.
+                crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            )
+            .await?
+        }
+        // A share link is a different authorization model, and `ah session
+        // join` already implements it. Attaching with one is that command.
+        AttachRoute::Share {
+            session_id,
+            token,
+            base_url,
+        } => {
+            return join_remote_share(
+                config,
+                &args.rest,
+                // `join_remote_share` already fails with a clear "no server
+                // origin" when neither the link nor the config names one.
+                base_url.or(server),
+                session_id,
+                token,
+                None,
+                args.read_only,
+                None,
+            )
+            .await;
+        }
+    };
+
+    // Say which of the two things happened. "Detached" and "the session
+    // ended" leave the user in completely different situations, and a silent
+    // exit makes them look identical.
+    match exit {
+        AttachExit::Detached => {
+            println!(
+                "Detached from {}. The session is still running.",
+                args.session_id
+            );
+        }
+        AttachExit::SessionEnded => {
+            println!("Session {} ended.", args.session_id);
+        }
+    }
+    Ok(())
+}
+
+/// Ask the configured server whether it knows this session.
+///
+/// Best-effort by design: a server that cannot be reached is not evidence that
+/// the session does not exist, but it IS a reason to fall through to the share
+/// path rather than fail here — the next step produces a message that names
+/// the real problem.
+async fn session_exists_in_fleet(config: &Config, args: &SessionAttachArgs, origin: &str) -> bool {
+    // `--server` is the origin for this command specifically, so it has to
+    // reach the REST client too. Without this the lookup would silently go to
+    // whatever `--remote-server`/config named, and `--server` would appear to
+    // work while asking a different fleet.
+    let mut rest = args.rest.clone();
+    rest.remote_server = Some(origin.to_string());
+    let Ok(target) = rest.client_or_observe_local_daemon(config).await else {
+        return false;
+    };
+    target.rest_client().get_session(&args.session_id).await.is_ok()
 }
 
 /// Dispatch `ah session join <TARGET>` — the liberal front door to attaching to

@@ -65,6 +65,7 @@ ah-agents = { workspace = true }
 ah-analytics = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
+ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 # Delegated Agent Layer (Phase F.4) session lifecycle.  Used by the
 # F.4 sessions / audit-log REST handlers to drive the terminate path
@@ -108,6 +109,9 @@ ah-notification-routing = { workspace = true }
 # signed-in principal to their request-category grants + mint-authority role.
 # Consumed by the server-side `GranteeResolver` that replaces the header seam.
 ah-org-context = { workspace = true }
+# Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
+# fan-out (behind experimental.plugins). See specs/Plugin-Framework.md.
+ah-passthrough-protocol = { workspace = true }
 # Platform commercial API foundation (M0b/M0d).  Lives in the `platform/`
 # git submodule, which is its own Cargo workspace; referenced here by a
 # cross-workspace `path` dependency (Cargo treats it as a non-member
@@ -116,8 +120,6 @@ ah-org-context = { workspace = true }
 # assertion (`security::ensure_hosted_db_safe`) that the real hosted server
 # runs on startup so the M0b foundation is no longer runtime-dead.
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
-# Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
-# fan-out (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }

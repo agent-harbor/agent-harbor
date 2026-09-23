@@ -14,6 +14,7 @@
 //! messages include an `AuthzContext` that binds the executor to a specific
 //! tenant, preventing cross-tenant task assignment and data leakage.
 
+pub mod attach_client;
 pub mod control_messages;
 pub mod session_tunnel;
 

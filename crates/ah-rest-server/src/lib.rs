@@ -105,6 +105,10 @@ pub mod switch_os_materialize;
 /// loses.
 pub mod task_graph;
 pub mod task_socket;
+/// Test-support: a real bound server plus a stand-in task controller.
+/// See [`test_harness`] for why this is in the crate rather than `tests/`.
+#[cfg(feature = "test-support")]
+pub mod test_harness;
 pub mod tray_metrics;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
