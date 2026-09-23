@@ -314,7 +314,11 @@ impl ProviderNativeImageLauncher for RoutedProviderNativeImageLauncher {
             return Ok(false);
         }
 
-        if let Some(route_index) = self.session_routes.read().await.get(session_id).copied() {
+        // Drop the lookup guard before awaiting provider cleanup or acquiring
+        // the write lock below. An if-let scrutinee retains its temporary read
+        // guard throughout the success branch and would deadlock on removal.
+        let route_index = self.session_routes.read().await.get(session_id).copied();
+        if let Some(route_index) = route_index {
             let route = &self.routes[route_index];
             let removed = route
                 .launcher
@@ -804,6 +808,58 @@ mod tests {
         );
         assert!(devcontainer.cleanup_calls().is_empty(), "{}", log.context());
         assert!(local_vm.cleanup_calls().is_empty(), "{}", log.context());
+    }
+
+    #[tokio::test]
+    async fn successful_owned_cleanup_releases_route_lock() {
+        let mut log = TestLog::create("successful_owned_cleanup_releases_route_lock");
+        let owner = Arc::new(FakeImageLauncher::new(
+            ProviderNativeImageLaunchOutcome::local_workspace("/tmp/cloud-vm"),
+        ));
+        owner.cleanup_results.lock().expect("cleanup results mutex").push_back(true);
+        let router = RoutedProviderNativeImageLauncher::new(vec![fake_route(
+            "cloud-vm/image",
+            RuntimeType::Local,
+            StartingPointArtifactKind::CloudVmImage,
+            ["aws-ec2"],
+            owner.clone(),
+        )]);
+        router
+            .launch_image_starting_point(launch_request(
+                "session-cleanup",
+                RuntimeType::Local,
+                StartingPointArtifactKind::CloudVmImage,
+                "aws-ec2",
+                "ami-1234567890abcdef0",
+            ))
+            .await
+            .expect("route launch should succeed");
+
+        // Successful provider cleanup also removes the ownership record. The
+        // lookup's read guard must be gone before that write lock is acquired.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            router.cleanup_image_launch("session-cleanup"),
+        )
+        .await;
+        log.record(format!("cleanup result={result:?}"));
+        assert!(result.is_ok(), "cleanup deadlocked: {}", log.context());
+        assert!(
+            result.unwrap().expect("cleanup should succeed"),
+            "{}",
+            log.context()
+        );
+        assert!(
+            router.session_routes.read().await.get("session-cleanup").is_none(),
+            "successful cleanup must remove route ownership: {}",
+            log.context()
+        );
+        assert_eq!(
+            owner.cleanup_calls(),
+            vec!["session-cleanup"],
+            "{}",
+            log.context()
+        );
     }
 
     #[tokio::test]
