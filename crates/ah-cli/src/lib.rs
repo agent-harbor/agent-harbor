@@ -75,6 +75,7 @@ pub mod scheduled_task;
 pub mod search;
 pub mod server;
 pub mod service;
+pub mod session_attach_resolve;
 pub mod session_cmd;
 pub mod session_feature;
 pub mod session_file_cmd;
