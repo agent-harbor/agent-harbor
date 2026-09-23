@@ -255,3 +255,67 @@ async fn test_onboard_signin_status_reports_daemon_enrollment_state() -> Result<
     harness.shutdown();
     Ok(())
 }
+
+/// The endpoints are live when a backend is injected, and refuse plainly when
+/// one is not.
+///
+/// This is the wiring the REST surface shipped without: the handlers existed,
+/// nothing supplied a backend, and every call answered `not implemented`. The
+/// production injection lives in the daemon's server bootstrap; this asserts
+/// the two halves of that contract from the server's side, with the REAL CLI
+/// backend rather than the fake, so a regression in either is visible here.
+#[tokio::test]
+async fn the_onboarding_endpoints_are_live_only_when_a_backend_is_injected() -> Result<()> {
+    // Without one: a plain refusal, not a panic and not a misleading answer.
+    let bare = RestHarness::start(Arc::new(TestTaskController::new())).await;
+    let response = reqwest::Client::new()
+        .get(format!("{}/api/onboard/sign-in/status", bare.rest_url))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_server_error() || response.status().is_client_error(),
+        "a server with no onboarding backend must refuse rather than answer; got {}",
+        response.status()
+    );
+    bare.shutdown();
+
+    // With the real CLI backend: a real answer about this machine. What it
+    // says depends on the machine, so the assertion is on the SHAPE — that the
+    // endpoint is answering at all, from the production implementation.
+    let harness = serve(Arc::new(
+        ah_cli::onboard::backend::CliOnboardingBackend::reloading(),
+    ))
+    .await;
+    let body = get_sign_in_status(&harness).await?;
+    assert!(
+        body.get("signedIn").is_some_and(|v| v.is_boolean()),
+        "the real backend must answer with a connection status; got {body}"
+    );
+    assert!(
+        body.get("server").is_some_and(|v| v.is_string()),
+        "including the server it would sign in to; got {body}"
+    );
+
+    // And the modes endpoint answers from the same backend, describing every
+    // mode rather than only the ones this machine happens to support.
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/onboard/modes", harness.rest_url))
+        .json(&serde_json::json!({ "mode": "autostart", "enabled": false }))
+        .send()
+        .await?;
+    assert!(response.status().is_success(), "got {}", response.status());
+    let modes: serde_json::Value = response.json().await?;
+    for mode in [
+        "autostart",
+        "acceptRemoteTasks",
+        "quickLaunchShortcuts",
+        "alwaysOnVoice",
+    ] {
+        assert!(
+            modes.get(mode).is_some(),
+            "every mode must be described; got {modes}"
+        );
+    }
+    harness.shutdown();
+    Ok(())
+}

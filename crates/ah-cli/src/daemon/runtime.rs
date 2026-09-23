@@ -885,6 +885,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         recording_index_pool = Some(state.db.pool().clone());
         state.tray_metrics = Some(tray_metrics.clone());
 
+        // Fleet-Connect M6: the onboarding endpoints answer from the shared
+        // backend, and this is the only place that can supply one —
+        // `ah-rest-server` cannot reach the autostart engine, the enrollment
+        // registry or the fleet reconciler. Without this the endpoints exist
+        // and refuse every call, which is exactly how they shipped until this
+        // line was written.
+        state.onboarding = Some(std::sync::Arc::new(
+            crate::onboard::backend::CliOnboardingBackend::reloading(),
+        ));
+
         // SC2: when the caller provided a shared SVID issuer (e.g.
         // `ah server start` building the fleet QUIC service against
         // the same in-process CA), swap the freshly-minted issuer

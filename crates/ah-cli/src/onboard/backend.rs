@@ -25,21 +25,76 @@ use crate::daemon::modes::{ModeVerb, run_autostart, run_remote_tasks};
 /// The default platform this machine signs in to when nothing says otherwise.
 const DEFAULT_SERVER: &str = "agent-harbor.com";
 
-/// Borrows the already-merged configuration rather than owning a copy:
-/// `ConfigResult` is not `Clone`, and a second copy could disagree with the one
-/// the rest of the command is using.
+/// A configuration this backend either borrowed or loaded.
+///
+/// `Cow` would do, but it requires `Clone` and `ConfigResult` is deliberately
+/// not clonable — two copies could disagree about what the machine is
+/// configured to do.
+enum ResolvedConfig<'a> {
+    Borrowed(&'a ConfigResult),
+    Owned(Box<ConfigResult>),
+}
+
+impl std::ops::Deref for ResolvedConfig<'_> {
+    type Target = ConfigResult;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(config) => config,
+            Self::Owned(config) => config,
+        }
+    }
+}
+
+/// How the backend gets at the merged configuration.
+///
+/// A one-shot command already holds one and lends it. A long-lived server
+/// cannot: it outlives any particular load, and `ConfigResult` is not `Clone`,
+/// so it re-reads instead. Re-reading is also the more correct answer there —
+/// a server running for days should answer from the config as it is now, not
+/// as it was at boot.
+enum ConfigSource<'a> {
+    Borrowed(&'a ConfigResult),
+    Reload,
+}
+
 pub struct CliOnboardingBackend<'a> {
-    config: &'a ConfigResult,
+    config: ConfigSource<'a>,
 }
 
 impl<'a> CliOnboardingBackend<'a> {
     pub fn new(config: &'a ConfigResult) -> Self {
-        Self { config }
+        Self {
+            config: ConfigSource::Borrowed(config),
+        }
+    }
+
+    /// A backend that loads the configuration itself, for a caller that cannot
+    /// lend one for the backend's whole lifetime.
+    pub fn reloading() -> CliOnboardingBackend<'static> {
+        CliOnboardingBackend {
+            config: ConfigSource::Reload,
+        }
+    }
+
+    /// The configuration to answer from.
+    ///
+    /// A failed reload is reported rather than silently substituted with
+    /// defaults: answering "no modes available" because the config could not
+    /// be read would be indistinguishable from a machine that genuinely has
+    /// none.
+    fn config(&self) -> Result<ResolvedConfig<'_>> {
+        match &self.config {
+            ConfigSource::Borrowed(config) => Ok(ResolvedConfig::Borrowed(config)),
+            ConfigSource::Reload => crate::config::load_config(None, None, None)
+                .map(|config| ResolvedConfig::Owned(Box::new(config)))
+                .context("load the configuration for the onboarding backend"),
+        }
     }
 
     /// The server this machine signs in to: the configured one, else the default.
-    fn resolved_server(&self) -> String {
-        self.config
+    fn resolved_server(&self, config: &ConfigResult) -> String {
+        config
             .resolved_json
             .get("remote-server")
             .and_then(|value| value.as_str())
@@ -146,10 +201,11 @@ pub(crate) fn summarize_enrollments(
 #[async_trait::async_trait]
 impl OnboardingBackend for CliOnboardingBackend<'_> {
     async fn detect_platform_connection(&self) -> Result<PlatformConnectionStatus> {
-        let server = self.resolved_server();
+        let config = self.config()?;
+        let server = self.resolved_server(&config);
         let device_name = self.device_name();
 
-        let ctx = crate::daemon::modes::reconciliation_context(self.config, false)
+        let ctx = crate::daemon::modes::reconciliation_context(&config, false)
             .context("resolve this host's fleet inputs for the onboarding connection check")?;
         let signed_in = crate::daemon::modes::platform_session_exists(&ctx);
         if !signed_in {
@@ -202,7 +258,8 @@ impl OnboardingBackend for CliOnboardingBackend<'_> {
             // failed probe; it is a mode that cannot be offered.
             .unwrap_or_else(|_| ModeStatus::unavailable(ModeUnavailable::UnsupportedPlatform));
 
-        let accept_remote_tasks = run_remote_tasks(ModeVerb::Status, self.config)
+        let config = self.config()?;
+        let accept_remote_tasks = run_remote_tasks(ModeVerb::Status, &config)
             .await
             .map(|report| report.mode_status)
             .unwrap_or_else(|_| ModeStatus::unavailable(ModeUnavailable::NotSignedIn));
@@ -228,7 +285,8 @@ impl OnboardingBackend for CliOnboardingBackend<'_> {
                 run_autostart(verb).context("apply the autostart mode")?;
             }
             ResidentMode::AcceptRemoteTasks => {
-                run_remote_tasks(verb, self.config)
+                let config = self.config()?;
+                run_remote_tasks(verb, &config)
                     .await
                     .context("apply the accept-remote-tasks mode")?;
             }
