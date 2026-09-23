@@ -15,6 +15,13 @@
 //! `AttachSessionTerminal` stream, and the REST server routing the WebSocket
 //! onto that stream because its routing table says the session lives there.
 
+// Unix-only, like every suite built on `common/attach_quic_harness.rs`: the
+// harness reaches its recorded PTY over `tokio::net::UnixStream` in a socket
+// root under `/tmp`, none of which exists on Windows. Ungated, this target
+// does not compile there, and `cargo clippy --all-targets` fails the whole
+// workspace.
+#![cfg(unix)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

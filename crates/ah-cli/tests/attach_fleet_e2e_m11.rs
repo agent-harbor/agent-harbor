@@ -14,6 +14,13 @@
 //! protocol, the framing, the reconnect and the detach key all behave the same
 //! — while making the session's output directly readable.
 
+// Unix-only, like every suite built on `common/attach_quic_harness.rs`: the
+// harness reaches its recorded PTY over `tokio::net::UnixStream` in a socket
+// root under `/tmp`, none of which exists on Windows. Ungated, this target
+// does not compile there, and `cargo clippy --all-targets` fails the whole
+// workspace.
+#![cfg(unix)]
+
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::Arc;
