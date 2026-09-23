@@ -2490,12 +2490,19 @@
       and consequently even a trivial `aarch64-linux` derivation fails with
       `required system or feature not available`.
 
-      So the gate is one host-permission fix away from having a real second
-      machine, not an architecture away. That fix is `chmod` on a system
-      directory and belongs to whoever administers this host; it is
-      deliberately not done here. Once the builder admits connections,
+      The permission it objects to is macOS's factory default:
+      `/private/var/run` ships as `drwxrwxr-x root:daemon`. So this is not a
+      local misconfiguration to tidy up — the admission check refuses stock
+      macOS, and changing that directory away from Apple's default to satisfy
+      it could break any daemon that relies on group-write there. It is
+      deliberately not done here.
+
+      What that leaves: once some host CAN build `aarch64-linux` — a working
+      linux-builder, a Linux machine, or CI —
       `nix build .#packages.aarch64-linux.default` yields the guest binary and
-      the lima VM becomes the second host the walk needs.
+      the lima VM (already installed, with hardware virtualization available)
+      becomes the second host the walk needs. The blocker is the builder, and
+      it is upstream of this campaign.
 
     What this does NOT block: the harness the walk would run on already
     exists and is proven. `common/fleet_connect_harness.rs` starts a real
