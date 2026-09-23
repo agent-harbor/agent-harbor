@@ -27,7 +27,7 @@
 //!   process restart — the revoke side-effect is durable in the DB but
 //!   the in-process task is not stopped (M3's `OrgInstallSupervisor`
 //!   adds the stop-signal infrastructure).  The revoke handler returns
-//!   204 either way.
+//!   204 for an owned email installation, or 404 for an inaccessible ID.
 
 use crate::error::ServerError;
 use crate::state::AppState;
@@ -236,8 +236,10 @@ pub async fn install(
 /// `DELETE /api/v1/chat/email/install/{id}`.
 pub async fn revoke(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ServerError> {
+    super::chat_install_access::require_install(&state, &tenant, "email", id).await?;
     state
         .chat_org_installs
         .revoke(id)

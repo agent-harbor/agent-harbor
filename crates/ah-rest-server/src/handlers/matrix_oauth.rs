@@ -246,53 +246,44 @@ pub async fn install(
 /// shut down.
 pub async fn revoke(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ServerError> {
-    // 1. Resolve the install row so we can call /logout with the
-    //    stored access token + base URL.  Best-effort: a missing row
-    //    still 204s after the revoke.
-    let install_opt = state
-        .chat_org_installs
-        .get_by_id(id)
-        .await
-        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_by_id: {e}")))?;
+    let install =
+        super::chat_install_access::require_install(&state, &tenant, "matrix", id).await?;
 
-    if let Some(install) = install_opt {
-        // Build a probe OrgInstall so RealMatrixApiClient can read the
-        // base URL + access token from `extra`.
-        let mut extra = HashMap::new();
-        if let Some(base) = install.platform_base_url.as_deref() {
-            extra.insert(
-                "platform_base_url".to_string(),
-                JsonValue::String(base.to_string()),
-            );
-        }
-        let token = String::from_utf8(install.access_token_enc.clone()).unwrap_or_default();
-        if !token.is_empty() {
-            extra.insert("access_token".to_string(), JsonValue::String(token.clone()));
-        }
-        let probe = OrgInstall {
-            id: install.id.to_string(),
-            channel_type: install.channel_type.clone(),
-            bot_handle: install.platform_org_id.clone(),
-            org_id: install.org_id.clone(),
-            extra,
-        };
-        // Direct HTTP /logout — the trait doesn't carry a /logout
-        // method.  Best-effort: log + ignore failures.
-        if let (Some(base_url), false) = (install.platform_base_url.as_deref(), token.is_empty()) {
-            let base = base_url.trim_end_matches('/');
-            let http =
-                reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build();
-            if let Ok(http) = http {
-                let url = format!("{base}/_matrix/client/v3/logout");
-                let _ =
-                    http.post(url).bearer_auth(&token).json(&serde_json::json!({})).send().await;
-            }
-        }
-        // Silence the unused-probe warning when /logout isn't sent.
-        let _ = probe;
+    // Build a probe OrgInstall so RealMatrixApiClient can read the
+    // base URL + access token from `extra`.
+    let mut extra = HashMap::new();
+    if let Some(base) = install.platform_base_url.as_deref() {
+        extra.insert(
+            "platform_base_url".to_string(),
+            JsonValue::String(base.to_string()),
+        );
     }
+    let token = String::from_utf8(install.access_token_enc.clone()).unwrap_or_default();
+    if !token.is_empty() {
+        extra.insert("access_token".to_string(), JsonValue::String(token.clone()));
+    }
+    let probe = OrgInstall {
+        id: install.id.to_string(),
+        channel_type: install.channel_type.clone(),
+        bot_handle: install.platform_org_id.clone(),
+        org_id: install.org_id.clone(),
+        extra,
+    };
+    // Direct HTTP /logout — the trait doesn't carry a /logout
+    // method.  Best-effort: log + ignore failures.
+    if let (Some(base_url), false) = (install.platform_base_url.as_deref(), token.is_empty()) {
+        let base = base_url.trim_end_matches('/');
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build();
+        if let Ok(http) = http {
+            let url = format!("{base}/_matrix/client/v3/logout");
+            let _ = http.post(url).bearer_auth(&token).json(&serde_json::json!({})).send().await;
+        }
+    }
+    // Silence the unused-probe warning when /logout isn't sent.
+    let _ = probe;
 
     state
         .chat_org_installs

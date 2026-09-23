@@ -4185,9 +4185,14 @@ async fn test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant(
         .send()
         .await
         .expect("tenant A import snapshot AHR");
+    let import_status = import_response.status();
+    let import_body = import_response.text().await.expect("import response body");
+    log.record(format!(
+        "tenant_a_import_status={import_status} body={import_body}"
+    ));
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         assert_eq!(
-            import_response.status().as_u16(),
+            import_status.as_u16(),
             501,
             "AgentHarborFS import filesystem mounts are not implemented on this platform"
         );
@@ -4195,11 +4200,11 @@ async fn test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant(
         return;
     }
     assert_eq!(
-        import_response.status().as_u16(),
+        import_status.as_u16(),
         200,
         "tenant A should create an owned AgentHarborFS import"
     );
-    let import: serde_json::Value = import_response.json().await.expect("import json");
+    let import: serde_json::Value = serde_json::from_str(&import_body).expect("import json");
     let import_id = import
         .get("importId")
         .and_then(|value| value.as_str())
@@ -5947,4 +5952,141 @@ async fn test_http_rate_limit_isolation_uses_resolved_tenant_context() {
         200,
         "tenant B must not inherit tenant A's rate-limit exhaustion from the same forwarded IP"
     );
+}
+
+/// Exercise revocation through the real router and JWT tenant middleware. A
+/// foreign tenant and a mismatched network must neither revoke nor log out the
+/// installation; its owner must still be able to revoke it normally.
+async fn assert_chat_install_revocation_is_scoped(network: &str) {
+    use ah_bot_manager::{CreateChannelParams, CreateOrgInstallParams};
+    use ah_local_db::{TenantContext, TenantId};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let mut log = TestLog::new(&format!("{network}-revocation"));
+    let owner = "11111111-1111-4111-8111-111111111111";
+    let stranger = "22222222-2222-4222-8222-222222222222";
+    let upstream = MockServer::start().await;
+    Mock::given(path("/_matrix/client/v3/logout"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&upstream)
+        .await;
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        ..Default::default()
+    };
+    let (base, handle, state) = spawn_server_with_state(config).await;
+    let tenant = TenantContext::new(TenantId::new(owner).unwrap());
+    let channel = state
+        .channel_store
+        .create(
+            &tenant,
+            &CreateChannelParams {
+                channel_type: network.to_string(),
+                chat_id: None,
+                token: Some("fixture-token".into()),
+                agent: None,
+                workspace_path: None,
+                model: None,
+                config: HashMap::new(),
+                purpose: None,
+                transport: None,
+                production: false,
+                id: None,
+            },
+        )
+        .await
+        .expect("seed channel");
+    let install = state
+        .chat_org_installs
+        .create(CreateOrgInstallParams {
+            channel_id: channel.record.id,
+            channel_type: network.into(),
+            platform_org_id: "fixture-org".into(),
+            platform_base_url: Some(upstream.uri()),
+            access_token_enc: b"fixture-token".to_vec(),
+            org_id: owner.into(),
+            installed_by_ah_user_id: "owner".into(),
+            install_metadata: None,
+            enterprise_id: None,
+        })
+        .await
+        .expect("seed install");
+    let client = Client::new();
+    let wrong_network = if network == "email" {
+        "matrix"
+    } else {
+        "email"
+    };
+    for (caller, route) in [(stranger, network), (owner, wrong_network)] {
+        let response = client
+            .delete(format!("{base}/api/v1/chat/{route}/install/{}", install.id))
+            .bearer_auth(create_jwt_token(Some(caller)))
+            .send()
+            .await
+            .expect("revoke request");
+        log.record(format!(
+            "caller={caller}, route={route}, status={}",
+            response.status()
+        ));
+        assert_eq!(
+            response.status().as_u16(),
+            404,
+            "inaccessible install must be hidden"
+        );
+        assert_eq!(
+            state.chat_org_installs.get_by_id(install.id).await.unwrap(),
+            Some(install.clone()),
+            "unauthorized revocation must not mutate the installation or its credentials"
+        );
+        assert!(
+            upstream.received_requests().await.unwrap().is_empty(),
+            "unauthorized revocation must not use the stored credential for logout"
+        );
+    }
+    let response = client
+        .delete(format!(
+            "{base}/api/v1/chat/{network}/install/{}",
+            install.id
+        ))
+        .bearer_auth(create_jwt_token(Some(owner)))
+        .send()
+        .await
+        .expect("owner revoke request");
+    log.record(format!("owner revocation status={}", response.status()));
+    assert_eq!(response.status().as_u16(), 204);
+    assert!(
+        !state
+            .chat_org_installs
+            .get_by_id(install.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_active()
+    );
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        usize::from(network == "matrix")
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn email_install_revocation_is_tenant_scoped() {
+    assert_chat_install_revocation_is_scoped("email").await;
+}
+
+#[tokio::test]
+async fn matrix_install_revocation_is_tenant_scoped() {
+    assert_chat_install_revocation_is_scoped("matrix").await;
+}
+
+#[tokio::test]
+async fn irc_install_revocation_is_tenant_scoped() {
+    assert_chat_install_revocation_is_scoped("irc").await;
+}
+
+#[tokio::test]
+async fn zulip_install_revocation_is_tenant_scoped() {
+    assert_chat_install_revocation_is_scoped("zulip").await;
 }
