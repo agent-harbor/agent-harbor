@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790081350591,
+  "lastUpdate": 1790155391612,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -9759,6 +9759,192 @@ window.BENCHMARK_DATA = {
             "value": 450.54,
             "unit": "ms",
             "extra": "451 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "848d9bdb1128ac35eef9381fccf576a002d2a5bd",
+          "message": "feat(attach): route the terminal WebSocket to remote executors, and ship `ah session attach`\n\nFleet-Connect M9 residuals, M10 and M11.\n\n`WS /sessions/{id}/terminal` now routes a session on an enrolled\nexecutor over that executor's own enrollment channel. The attach\nhandshake happens BEFORE the WebSocket upgrade, which is what lets a\nrefusal arrive as `404 session_not_found` or `409 no_live_execution`\nrather than as a close frame that cannot say which. The only thing the\nremote path inspects is the 4-byte length prefix, and only to re-chunk:\na QUIC stream has no message boundaries, and without this a client would\nneed one reassembly discipline for local sessions and another for remote\nones — exactly the divergence this endpoint exists to prevent.\n\nThe permission gate is wired, not merely decided. `attach_authz::decide`\nwas correct and unreached, so the endpoint was gated on tenancy alone;\nthe handler now resolves the caller's membership role into `AttachGrants`\nand calls it. Every attach, allow and deny, appends a\n`policy_decision_log` row: a log of denials alone answers \"who was\nrefused\" and leaves \"who attached to this agent, and when\" unanswerable.\nAn ended session is now `409 no_live_execution` rather than \"terminal\nstreaming not available\", which is what the endpoint says when the build\nhas no task controller at all.\n\n`ah session attach` now exists. The spec documented it in full,\n`session_attach_resolve` implemented its resolution order, and there was\nno subcommand at all. The flag-parity test could not see that, because it\niterates a hand-maintained table; the new\n`every_command_the_specs_document_is_a_command_the_binary_accepts`\nderives its subjects from the specs instead and would have caught it. It\nfound six other documented-but-absent commands, now listed explicitly\nrather than left invisible.\n\nThe client reuses the follower runtime rather than rewriting it: raw\nmode, resize propagation and the detach key are applied around\n`run_follower_with_options`, so a local attach and a fleet attach differ\nin exactly one thing — which stream they are handed. The one change\ninside the follower is a control channel into its writer task, because\ntwo writers on one stream would eventually interleave halfway through a\nlength-prefixed frame and desynchronize the session for good.\n\nTwo bugs found while testing this, both of which would have bitten a real\nuser:\n\n- The reconnect pump could be cancelled mid-`write_all` and leave HALF a\n  frame in the follower's stream — a corruption that survives the\n  reconnect that caused it. The duplex halves now belong to tasks that\n  are never cancelled, so only a WebSocket message can be interrupted,\n  and those are framed by the transport.\n- The attach handshake reader required the WHOLE buffer to be valid JSON,\n  so an executor that answered and began copying the session in the same\n  breath — which is what the executor does — failed the attach with\n  `trailing characters at line 1`. It now parses one JSON value off the\n  front and carries the remainder forward as the session's first bytes.\n\n`connection_epoch` now fences rather than merely echoing: a stream\nanswered for a different generation is refused, so a reconnect that raced\nan in-flight attach cannot mix a superseded transport's output into a\nlive terminal.\n\nTests: nine new end-to-end runs over real QUIC, real pseudo-terminals and\nthe real `ah` binary, including the network-interruption one, which cuts\na real TCP relay mid-attach rather than asking the client to pretend.\nFive mutations — routing removed, length prefix stripped, reconnect\nremoved, detach key ignored, client input dropped — each fail at least\none of them. The REST harness moved into the crate under `test-support`\nso both crates can drive a real bound server instead of duplicating the\n`AppState` literal.\n\nCo-Authored-By: Claude Opus 5 <noreply@anthropic.com>",
+          "timestamp": "2026-09-23T11:38:02+03:00",
+          "tree_id": "2caab0c0aa920e25aedf251377865b9b1ec0b2ce",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/848d9bdb1128ac35eef9381fccf576a002d2a5bd"
+        },
+        "date": 1790155388563,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 2168.83,
+            "unit": "ms",
+            "extra": "2169 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 2168.83,
+            "unit": "ms",
+            "extra": "2169 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2211.38,
+            "unit": "ms",
+            "extra": "2211 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.52,
+            "unit": "ms",
+            "extra": "11 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2190.86,
+            "unit": "ms",
+            "extra": "2191 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 14.5,
+            "unit": "ms",
+            "extra": "14 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 264.28,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 264.28,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 533.8,
+            "unit": "ms",
+            "extra": "534 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 88.58,
+            "unit": "ms",
+            "extra": "89 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 129.36,
+            "unit": "ms",
+            "extra": "129 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 317.17,
+            "unit": "ms",
+            "extra": "317 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 113.94,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 113.94,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 530.87,
+            "unit": "ms",
+            "extra": "531 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 89.31,
+            "unit": "ms",
+            "extra": "89 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 135.42,
+            "unit": "ms",
+            "extra": "135 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 306.47,
+            "unit": "ms",
+            "extra": "306 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
