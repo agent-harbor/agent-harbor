@@ -1515,3 +1515,368 @@ async fn migrator_forces_tenant_isolation_on_durable_session_delivery_operations
     drop_database(&admin_url, &database).await;
     drop_bridge_roles(&admin_url, &names).await;
 }
+
+/// The four session-supervision ledger relations, with the key column each
+/// probe reads back and a minimal row shape accepted by the genesis schema.
+/// `$1` binds the row key and `$2` the owning organization.
+const SESSION_SUPERVISION_LEDGER_TABLES: &[(&str, &str, &str)] = &[
+    (
+        "executor_session_assignments",
+        "assignment_id",
+        "INSERT INTO executor_session_assignments (assignment_id, org_id, session_id, \
+             executor_id, profile_generation, execution_epoch, assignment_state, \
+             resource_intent_ids_json, assignment_json, created_at, updated_at) \
+         VALUES ($1, $2::uuid, $1, 'executor', 0, 0, 'intended', '[]', '{}', '0', '0')",
+    ),
+    (
+        "session_continuation_operations",
+        "operation_id",
+        "INSERT INTO session_continuation_operations (operation_id, org_id, source_session_id, \
+             source_execution_epoch, operation_kind, operation_state, initiator_json, \
+             target_profile_generation, target_profile_json, operation_json, \
+             root_idempotency_key, created_at, updated_at) \
+         VALUES ($1, $2::uuid, $1, 0, 'profile_transition', 'preflight', '{}', 0, '{}', '{}', \
+                 $1, '0', '0')",
+    ),
+    (
+        "session_obligations",
+        "obligation_id",
+        "INSERT INTO session_obligations (obligation_id, org_id, session_id, launch_surface_id, \
+             management_mode, desired_progress, observed_execution, admitted_at, updated_at) \
+         VALUES ($1, $2::uuid, $1, 'test:ledger-rls', 'legacy_unmanaged', 'suspended', \
+                 'absent', '0', '0')",
+    ),
+    (
+        "session_recovery_attempts",
+        "recovery_attempt_id",
+        "INSERT INTO session_recovery_attempts (recovery_attempt_id, org_id, session_id, \
+             execution_epoch, attempt_number, cause, state, effect_idempotency_key, \
+             created_at, updated_at) \
+         VALUES ($1, $2::uuid, $1, 0, 1, 'agent_crash', 'planned', $1, '0', '0')",
+    ),
+];
+
+/// Begin a transaction that acts exactly like a signed hosted request: the
+/// restricted request role with a verified organization context.
+async fn signed_request_transaction(
+    pool: &PgPool,
+    names: &PgNames,
+    org_id: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut transaction = pool.begin().await.expect("begin signed request probe");
+    let mac: Vec<u8> = sqlx::query_scalar(&format!("SELECT {}.context_mac($1)", names.sec_schema))
+        .bind(org_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("derive signed org proof");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+        .execute(&mut *transaction)
+        .await
+        .expect("assume request role");
+    sqlx::query(&format!(
+        "SELECT {}.set_org_context($1, $2)",
+        names.sec_schema
+    ))
+    .bind(org_id)
+    .bind(mac)
+    .execute(&mut *transaction)
+    .await
+    .expect("install signed request org context");
+    transaction
+}
+
+/// Begin a transaction as one NOLOGIN/LOGIN serving role without org context.
+async fn role_transaction(pool: &PgPool, role: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut transaction = pool.begin().await.expect("begin role probe");
+    sqlx::query(&format!("SET LOCAL ROLE {role}"))
+        .execute(&mut *transaction)
+        .await
+        .expect("assume serving role");
+    transaction
+}
+
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_session_supervision_ledgers() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_session_supervision_ledgers");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_ledger_rls_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_ledger_drift_{}", uniq());
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("migrate session-supervision ledgers with hosted policy convergence");
+    assert_no_migrator_sessions(&url).await;
+
+    // Seed the drift an older rollout or a manual repair could leave behind:
+    // RLS switched off, a stale permissive policy that would OR around tenant
+    // isolation, and direct grants to PUBLIC, an unknown role, the platform
+    // worker and excess request authority.
+    let drift = admin_pool(&url).await;
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&drift)
+        .await
+        .expect("create stale ledger grantee");
+    for (table, _, _) in SESSION_SUPERVISION_LEDGER_TABLES {
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY; \
+             ALTER TABLE {table} DISABLE ROW LEVEL SECURITY; \
+             CREATE POLICY stale_permissive_ledger_policy ON {table} \
+               USING (true) WITH CHECK (true); \
+             GRANT ALL ON TABLE {table} TO {drift_role}; \
+             GRANT SELECT ON TABLE {table} TO PUBLIC; \
+             GRANT SELECT, INSERT ON TABLE {table} TO {worker}; \
+             GRANT DELETE, TRUNCATE ON TABLE {table} TO {request}",
+            worker = names.worker,
+            request = names.request,
+        ))
+        .execute(&drift)
+        .await
+        .unwrap_or_else(|error| panic!("seed ledger drift on {table}: {error}"));
+    }
+    drift.close().await;
+    // Keep the result: when a ledger is missing from the pre-platform pass,
+    // the platform's exact worker-authority audit refuses the drift, and the
+    // posture comparison below names the relation that was not converged.
+    let reconverged = run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await;
+    assert_no_migrator_sessions(&url).await;
+
+    let inspect = admin_pool(&url).await;
+    let mut posture = Vec::new();
+    for (table, _, _) in SESSION_SUPERVISION_LEDGER_TABLES {
+        let (enabled, forced, tenant_policy_exact): (bool, bool, bool) = sqlx::query_as(
+            "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                      WHERE policy.polrelid = relation.oid \
+                        AND policy.polname = 'ah_tenant_isolation' \
+                        AND policy.polcmd = '*' AND policy.polpermissive \
+                        AND policy.polroles = '{0}'::oid[] \
+                        AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                            = format('org_id::text=%s.current_org_id', $2::text) \
+                        AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), \
+                                      ' ()', '') \
+                            = format('org_id::text=%s.current_org_id', $2::text)) \
+             FROM pg_catalog.pg_class relation \
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+             WHERE namespace.nspname = 'public' AND relation.relname = $1",
+        )
+        .bind(table)
+        .bind(&names.sec_schema)
+        .fetch_one(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("inspect ledger RLS posture of {table}: {error}"));
+        let mut policies: Vec<String> = sqlx::query_scalar(
+            "SELECT policy.polname::text FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = format('public.%I', $1::text)::regclass",
+        )
+        .bind(table)
+        .fetch_all(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("inspect ledger policies of {table}: {error}"));
+        policies.sort();
+        let mut acl: Vec<String> = sqlx::query_scalar(
+            "SELECT (CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                          ELSE pg_get_userbyid(privilege.grantee)::text END) \
+                    || ':' || privilege.privilege_type \
+                    || CASE WHEN privilege.is_grantable THEN ':grantable' ELSE '' END \
+             FROM pg_catalog.pg_class relation \
+             CROSS JOIN LATERAL aclexplode(COALESCE( \
+               relation.relacl, acldefault('r', relation.relowner))) privilege \
+             WHERE relation.oid = format('public.%I', $1::text)::regclass \
+               AND privilege.grantee <> relation.relowner",
+        )
+        .bind(table)
+        .fetch_all(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("inspect ledger ACL of {table}: {error}"));
+        acl.sort();
+        posture.push(format!(
+            "{table}: enabled={enabled} forced={forced} policies={policies:?} \
+             tenant_policy_exact={tenant_policy_exact} acl={acl:?}"
+        ));
+    }
+    let mut expected_acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+        format!("{}:UPDATE", names.request),
+    ];
+    expected_acl.sort();
+    let expected_policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    let expected_posture = SESSION_SUPERVISION_LEDGER_TABLES
+        .iter()
+        .map(|(table, _, _)| {
+            format!(
+                "{table}: enabled=true forced=true policies={expected_policies:?} \
+                 tenant_policy_exact=true acl={expected_acl:?}"
+            )
+        })
+        .collect::<Vec<_>>();
+    log.record(format!("reconverged={reconverged:?} posture={posture:#?}"));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, slug) in [(&org_a, "ledger-org-a"), (&org_b, "ledger-org-b")] {
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES ($1::uuid, $2, $2, 'active')",
+        )
+        .bind(org_id)
+        .bind(format!("{slug}-{}", uniq()))
+        .execute(&inspect)
+        .await
+        .expect("seed ledger organization");
+    }
+    for (table, _, insert) in SESSION_SUPERVISION_LEDGER_TABLES {
+        for (key, org_id) in [("ledger-a", &org_a), ("ledger-b", &org_b)] {
+            sqlx::query(insert)
+                .bind(key)
+                .bind(org_id)
+                .execute(&inspect)
+                .await
+                .unwrap_or_else(|error| panic!("seed {key} into {table}: {error}"));
+        }
+    }
+
+    let mut observed = Vec::new();
+    for (table, key_column, insert) in SESSION_SUPERVISION_LEDGER_TABLES {
+        let select = format!("SELECT {key_column} FROM {table} ORDER BY 1");
+
+        let mut request = signed_request_transaction(&inspect, &names, &org_a).await;
+        let request_visible: Vec<String> = sqlx::query_scalar(&select)
+            .fetch_all(&mut *request)
+            .await
+            .unwrap_or_else(|error| panic!("signed request read of {table}: {error}"));
+        let own_insert = sqlx::query(insert)
+            .bind("ledger-a-request")
+            .bind(&org_a)
+            .execute(&mut *request)
+            .await
+            .map(|_| ());
+        request.rollback().await.expect("rollback signed request read probe");
+
+        let mut request = signed_request_transaction(&inspect, &names, &org_a).await;
+        let cross_org_insert = sqlx::query(insert)
+            .bind("ledger-b-request")
+            .bind(&org_b)
+            .execute(&mut *request)
+            .await
+            .map(|_| ());
+        request.rollback().await.expect("rollback cross-org insert probe");
+
+        let mut request = signed_request_transaction(&inspect, &names, &org_a).await;
+        let cross_org_update = sqlx::query(&format!(
+            "UPDATE {table} SET updated_at = 'request-probe' WHERE org_id = $1::uuid"
+        ))
+        .bind(&org_b)
+        .execute(&mut *request)
+        .await
+        .map(|done| done.rows_affected());
+        request.rollback().await.expect("rollback cross-org update probe");
+
+        let mut request = signed_request_transaction(&inspect, &names, &org_a).await;
+        let request_delete = sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *request)
+            .await
+            .map(|done| done.rows_affected());
+        request.rollback().await.expect("rollback request delete probe");
+
+        let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+        let maintenance_without_context: Vec<String> = sqlx::query_scalar(&select)
+            .fetch_all(&mut *maintenance)
+            .await
+            .unwrap_or_else(|error| panic!("closed maintenance read of {table}: {error}"));
+        sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+            .execute(&mut *maintenance)
+            .await
+            .expect("enable audited maintenance context");
+        let maintenance_visible: Vec<String> = sqlx::query_scalar(&select)
+            .fetch_all(&mut *maintenance)
+            .await
+            .unwrap_or_else(|error| panic!("gated maintenance read of {table}: {error}"));
+        let maintenance_insert = sqlx::query(insert)
+            .bind("ledger-maintenance")
+            .bind(&org_b)
+            .execute(&mut *maintenance)
+            .await
+            .map(|_| ());
+        maintenance.rollback().await.expect("rollback maintenance probe");
+
+        let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+        let platform_worker_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *platform_worker).await;
+        platform_worker.rollback().await.expect("rollback platform worker probe");
+
+        let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+        let delivery_worker_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *direct_worker).await;
+        direct_worker.rollback().await.expect("rollback delivery worker probe");
+
+        observed.push(format!(
+            "{table}: request_visible={request_visible:?} own_insert_ok={} \
+             cross_org_insert_denied={} cross_org_update={cross_org_update:?} \
+             request_delete_denied={} maintenance_without_context={maintenance_without_context:?} \
+             maintenance_visible={maintenance_visible:?} maintenance_insert_denied={} \
+             platform_worker_denied={} delivery_worker_denied={}",
+            own_insert.is_ok(),
+            cross_org_insert.is_err(),
+            request_delete.is_err(),
+            maintenance_insert.is_err(),
+            platform_worker_read.is_err(),
+            delivery_worker_read.is_err(),
+        ));
+        log.record(format!(
+            "{table}: own_insert={own_insert:?} cross_org_insert={cross_org_insert:?} \
+             request_delete={request_delete:?} maintenance_insert={maintenance_insert:?} \
+             platform_worker_read={platform_worker_read:?} \
+             delivery_worker_read={delivery_worker_read:?}"
+        ));
+    }
+    let expected_observed = SESSION_SUPERVISION_LEDGER_TABLES
+        .iter()
+        .map(|(table, _, _)| {
+            format!(
+                "{table}: request_visible=[\"ledger-a\"] own_insert_ok=true \
+                 cross_org_insert_denied=true cross_org_update=Ok(0) \
+                 request_delete_denied=true maintenance_without_context=[] \
+                 maintenance_visible=[\"ledger-a\", \"ledger-b\"] maintenance_insert_denied=true \
+                 platform_worker_denied=true delivery_worker_denied=true"
+            )
+        })
+        .collect::<Vec<_>>();
+    log.record(format!("observed={observed:#?}"));
+    inspect.close().await;
+
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+    let cluster_admin = admin_pool(&admin_url).await;
+    sqlx::raw_sql(&format!("DROP ROLE {drift_role}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("drop stale ledger grantee");
+    cluster_admin.close().await;
+
+    assert_eq!(
+        posture, expected_posture,
+        "every session-supervision ledger must converge to forced tenant RLS with exactly \
+         the tenant and gated maintenance policies and the exact direct ACL"
+    );
+    reconverged.expect("re-converge session-supervision ledger policy and ACL drift");
+    assert_eq!(
+        observed, expected_observed,
+        "session-supervision ledgers must deny cross-tenant access at the database"
+    );
+}

@@ -249,6 +249,100 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
     converge_session_delivery_policy(&config.migration_database_url, &names, true).await
 }
 
+/// Session-supervision ledger relations (Agent Session Supervision §§3, 11).
+///
+/// They postdate the pinned platform tenant registry, so product convergence
+/// owns their forced-RLS posture. Every access goes through
+/// `SessionObligationStore` inside a signed tenant transaction; there is no
+/// tenant-global consumer, so neither the platform worker nor the delivery
+/// worker receives any authority on them. Request traffic creates and
+/// advances ledger rows but has no runtime reason to delete supervision
+/// evidence.
+const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] = [
+    "session_obligations",
+    "session_continuation_operations",
+    "session_recovery_attempts",
+    "executor_session_assignments",
+];
+
+/// Converge one product-owned `org_id` relation to the common hosted tenant
+/// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
+/// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
+/// policy and the SELECT-only, transaction-gated `ah_maintenance_read` policy.
+/// Callers add only their relation-specific worker policies and grants.
+///
+/// `table` must already be a quoted, schema-qualified identifier.
+async fn converge_forced_tenant_isolation(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+    security_schema: &str,
+    maintenance: &str,
+) -> Result<(), sqlx::Error> {
+    // Own the complete direct ACL, including roles left behind by an older
+    // or interrupted rollout. Revoking only today's known principals would
+    // make startup correctly fail on drift but leave a subsequent
+    // authoritative migration unable to repair it.
+    sqlx::raw_sql(&format!(
+        "REVOKE ALL ON TABLE {table} FROM PUBLIC; \
+         DO $ah_tenant_acl$ \
+         DECLARE grantee_role name; \
+         BEGIN \
+           FOR grantee_role IN \
+             SELECT DISTINCT role.rolname \
+             FROM pg_catalog.pg_class relation \
+             CROSS JOIN LATERAL aclexplode(COALESCE( \
+               relation.relacl, acldefault('r', relation.relowner))) privilege \
+             JOIN pg_catalog.pg_roles role ON role.oid = privilege.grantee \
+             WHERE relation.oid = '{table}'::regclass \
+               AND privilege.grantee <> relation.relowner \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE ALL ON TABLE {table} FROM %I', grantee_role); \
+           END LOOP; \
+         END $ah_tenant_acl$"
+    ))
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
+        .execute(&mut *connection)
+        .await?;
+    // Convergence owns the complete policy set for this product relation.
+    // Dropping only the expected names would leave a stale permissive policy
+    // able to OR around tenant isolation.
+    sqlx::query(&format!(
+        "DO $ah_tenant_policy$ \
+         DECLARE existing_policy name; \
+         BEGIN \
+           FOR existing_policy IN \
+             SELECT policy.polname FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = '{table}'::regclass \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'DROP POLICY %I ON {table}', existing_policy); \
+           END LOOP; \
+         END $ah_tenant_policy$"
+    ))
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(&format!(
+        "CREATE POLICY ah_tenant_isolation ON {table} \
+         USING (org_id::text = {security_schema}.current_org_id()) \
+         WITH CHECK (org_id::text = {security_schema}.current_org_id())"
+    ))
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(&format!(
+        "CREATE POLICY ah_maintenance_read ON {table} FOR SELECT TO {maintenance} \
+         USING (current_setting('ah.maintenance', true) = 'on')"
+    ))
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
 async fn converge_session_delivery_policy(
     migration_database_url: &str,
     names: &PgNames,
@@ -461,68 +555,12 @@ async fn converge_session_delivery_policy(
                 .await?;
                 sqlx::query("RESET ROLE").execute(transaction.as_mut()).await?;
 
-                // Own the complete direct ACL, including roles left behind by
-                // an older or interrupted rollout. Revoking only today's known
-                // principals would make startup correctly fail on drift but
-                // leave a subsequent authoritative migration unable to repair
-                // it.
-                sqlx::raw_sql(&format!(
-                    "REVOKE ALL ON TABLE {table} FROM PUBLIC; \
-                     DO $ah_delivery_acl$ \
-                     DECLARE grantee_role name; \
-                     BEGIN \
-                       FOR grantee_role IN \
-                         SELECT DISTINCT role.rolname \
-                         FROM pg_catalog.pg_class relation \
-                         CROSS JOIN LATERAL aclexplode(COALESCE( \
-                           relation.relacl, acldefault('r', relation.relowner))) privilege \
-                         JOIN pg_catalog.pg_roles role ON role.oid = privilege.grantee \
-                         WHERE relation.oid = '{table}'::regclass \
-                           AND privilege.grantee <> relation.relowner \
-                       LOOP \
-                         EXECUTE pg_catalog.format( \
-                           'REVOKE ALL ON TABLE {table} FROM %I', grantee_role); \
-                       END LOOP; \
-                     END $ah_delivery_acl$"
-                ))
-                .execute(transaction.as_mut())
-                .await?;
-                sqlx::query(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
-                    .execute(transaction.as_mut())
-                    .await?;
-                sqlx::query(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
-                    .execute(transaction.as_mut())
-                    .await?;
-                // Convergence owns the complete policy set for this product
-                // relation. Dropping only the expected names would leave a
-                // stale permissive policy able to OR around tenant isolation.
-                sqlx::query(&format!(
-                    "DO $ah_delivery_policy$ \
-                     DECLARE existing_policy name; \
-                     BEGIN \
-                       FOR existing_policy IN \
-                         SELECT policy.polname FROM pg_catalog.pg_policy policy \
-                         WHERE policy.polrelid = '{table}'::regclass \
-                       LOOP \
-                         EXECUTE pg_catalog.format( \
-                           'DROP POLICY %I ON {table}', existing_policy); \
-                       END LOOP; \
-                     END $ah_delivery_policy$"
-                ))
-                .execute(transaction.as_mut())
-                .await?;
-                sqlx::query(&format!(
-                    "CREATE POLICY ah_tenant_isolation ON {table} \
-                     USING (org_id::text = {security_schema}.current_org_id()) \
-                     WITH CHECK (org_id::text = {security_schema}.current_org_id())"
-                ))
-                .execute(transaction.as_mut())
-                .await?;
-                sqlx::query(&format!(
-                    "CREATE POLICY ah_maintenance_read ON {table} FOR SELECT TO {maintenance} \
-                     USING (current_setting('ah.maintenance', true) = 'on')"
-                ))
-                .execute(transaction.as_mut())
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &table,
+                    &security_schema,
+                    &maintenance,
+                )
                 .await?;
                 // Request traffic creates operations; the background worker
                 // only claims and advances existing operations. Neither
@@ -552,65 +590,12 @@ async fn converge_session_delivery_policy(
                 // the SELECT+UPDATE needed for post-ack finalization.
                 for source_table in ["session_suggestions", "feedback_requests"] {
                     let source_table = format!("{schema}.\"{source_table}\"");
-                    sqlx::raw_sql(&format!(
-                        "REVOKE ALL ON TABLE {source_table} FROM PUBLIC; \
-                         DO $ah_delivery_source_acl$ \
-                         DECLARE grantee_role name; \
-                         BEGIN \
-                           FOR grantee_role IN \
-                             SELECT DISTINCT role.rolname \
-                             FROM pg_catalog.pg_class relation \
-                             CROSS JOIN LATERAL aclexplode(COALESCE( \
-                               relation.relacl, acldefault('r', relation.relowner))) privilege \
-                             JOIN pg_catalog.pg_roles role ON role.oid = privilege.grantee \
-                             WHERE relation.oid = '{source_table}'::regclass \
-                               AND privilege.grantee <> relation.relowner \
-                           LOOP \
-                             EXECUTE pg_catalog.format( \
-                               'REVOKE ALL ON TABLE {source_table} FROM %I', grantee_role); \
-                           END LOOP; \
-                         END $ah_delivery_source_acl$"
-                    ))
-                    .execute(transaction.as_mut())
-                    .await?;
-                    sqlx::query(&format!(
-                        "ALTER TABLE {source_table} ENABLE ROW LEVEL SECURITY"
-                    ))
-                    .execute(transaction.as_mut())
-                    .await?;
-                    sqlx::query(&format!(
-                        "ALTER TABLE {source_table} FORCE ROW LEVEL SECURITY"
-                    ))
-                    .execute(transaction.as_mut())
-                    .await?;
-                    sqlx::query(&format!(
-                        "DO $ah_delivery_source_policy$ \
-                         DECLARE existing_policy name; \
-                         BEGIN \
-                           FOR existing_policy IN \
-                             SELECT policy.polname FROM pg_catalog.pg_policy policy \
-                             WHERE policy.polrelid = '{source_table}'::regclass \
-                           LOOP \
-                             EXECUTE pg_catalog.format( \
-                               'DROP POLICY %I ON {source_table}', existing_policy); \
-                           END LOOP; \
-                         END $ah_delivery_source_policy$"
-                    ))
-                    .execute(transaction.as_mut())
-                    .await?;
-                    sqlx::query(&format!(
-                        "CREATE POLICY ah_tenant_isolation ON {source_table} \
-                         USING (org_id::text = {security_schema}.current_org_id()) \
-                         WITH CHECK (org_id::text = {security_schema}.current_org_id())"
-                    ))
-                    .execute(transaction.as_mut())
-                    .await?;
-                    sqlx::query(&format!(
-                        "CREATE POLICY ah_maintenance_read ON {source_table} FOR SELECT \
-                         TO {maintenance} \
-                         USING (current_setting('ah.maintenance', true) = 'on')"
-                    ))
-                    .execute(transaction.as_mut())
+                    converge_forced_tenant_isolation(
+                        transaction.as_mut(),
+                        &source_table,
+                        &security_schema,
+                        &maintenance,
+                    )
                     .await?;
                     sqlx::query(&format!(
                         "CREATE POLICY ah_session_delivery_worker ON {source_table} \
@@ -634,44 +619,15 @@ async fn converge_session_delivery_policy(
                 // gated read-only maintenance, and one write-only cross-org
                 // policy for the dedicated delivery login.
                 let audit_table = format!("{schema}.\"audit_events\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &audit_table,
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
                 sqlx::raw_sql(&format!(
-                    "REVOKE ALL ON TABLE {audit_table} FROM PUBLIC; \
-                     DO $ah_delivery_audit_acl$ \
-                     DECLARE grantee_role name; \
-                     BEGIN \
-                       FOR grantee_role IN \
-                         SELECT DISTINCT role.rolname \
-                         FROM pg_catalog.pg_class relation \
-                         CROSS JOIN LATERAL aclexplode(COALESCE( \
-                           relation.relacl, acldefault('r', relation.relowner))) privilege \
-                         JOIN pg_catalog.pg_roles role ON role.oid = privilege.grantee \
-                         WHERE relation.oid = '{audit_table}'::regclass \
-                           AND privilege.grantee <> relation.relowner \
-                       LOOP \
-                         EXECUTE pg_catalog.format( \
-                           'REVOKE ALL ON TABLE {audit_table} FROM %I', grantee_role); \
-                       END LOOP; \
-                     END $ah_delivery_audit_acl$; \
-                     ALTER TABLE {audit_table} ENABLE ROW LEVEL SECURITY; \
-                     ALTER TABLE {audit_table} FORCE ROW LEVEL SECURITY; \
-                     DO $ah_delivery_audit_policy$ \
-                     DECLARE existing_policy name; \
-                     BEGIN \
-                       FOR existing_policy IN \
-                         SELECT policy.polname FROM pg_catalog.pg_policy policy \
-                         WHERE policy.polrelid = '{audit_table}'::regclass \
-                       LOOP \
-                         EXECUTE pg_catalog.format( \
-                           'DROP POLICY %I ON {audit_table}', existing_policy); \
-                       END LOOP; \
-                     END $ah_delivery_audit_policy$; \
-                     CREATE POLICY ah_tenant_isolation ON {audit_table} \
-                       USING (org_id::text = {security_schema}.current_org_id()) \
-                       WITH CHECK (org_id::text = {security_schema}.current_org_id()); \
-                     CREATE POLICY ah_maintenance_read ON {audit_table} FOR SELECT \
-                       TO {maintenance} \
-                       USING (current_setting('ah.maintenance', true) = 'on'); \
-                     CREATE POLICY ah_session_delivery_worker ON {audit_table} \
+                    "CREATE POLICY ah_session_delivery_worker ON {audit_table} \
                        FOR INSERT TO {delivery_worker} WITH CHECK (true); \
                      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {audit_table} TO {request}; \
                      GRANT SELECT ON TABLE {audit_table} TO {maintenance}; \
@@ -708,6 +664,26 @@ async fn converge_session_delivery_policy(
                 ))
                 .execute(transaction.as_mut())
                 .await?;
+
+                // Session-supervision ledgers take the same forced tenant
+                // floor with request-only runtime authority. Maintenance keeps
+                // its gated SELECT; no worker principal has a consumer.
+                for ledger_table in SESSION_SUPERVISION_LEDGER_TABLES {
+                    let ledger_table = format!("{schema}.\"{ledger_table}\"");
+                    converge_forced_tenant_isolation(
+                        transaction.as_mut(),
+                        &ledger_table,
+                        &security_schema,
+                        &maintenance,
+                    )
+                    .await?;
+                    sqlx::raw_sql(&format!(
+                        "GRANT SELECT, INSERT, UPDATE ON TABLE {ledger_table} TO {request}; \
+                         GRANT SELECT ON TABLE {ledger_table} TO {maintenance}"
+                    ))
+                    .execute(transaction.as_mut())
+                    .await?;
+                }
 
                 sqlx::query(&format!("SET LOCAL ROLE {owner}"))
                     .execute(transaction.as_mut())

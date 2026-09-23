@@ -129,6 +129,9 @@ const WORKER_NON_RLS_TABLES: &[&str] = &["session_events", "recordings_index", "
 
 static INSTALL: Once = Once::new();
 
+#[path = "support/session_effect_namespaces.rs"]
+mod session_effect_namespaces;
+
 fn ensure_drivers() {
     INSTALL.call_once(install_default_drivers);
 }
