@@ -542,6 +542,13 @@ pub struct TerminalCommandExecutor {
     /// Never compiled into production.
     #[cfg(test)]
     startup_failure_gate: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    /// Component-test seam that bounds the deadline of the public
+    /// [`Self::release`] (the one the ACP `terminal/release` handler calls), so
+    /// a dispatcher test can observe a release whose retirement is unconfirmed
+    /// without waiting out the production deadline. Never compiled into
+    /// production.
+    #[cfg(test)]
+    release_timeout_override: Option<Duration>,
     /// Session-held command redirect. When [`CommandRedirect::Remote`], the
     /// agent's `terminal/create` commands are routed to the given command-exec
     /// socket instead of the `AH_REMOTE_COMMAND_EXEC_SOCKET` env var. When
@@ -585,6 +592,8 @@ impl TerminalCommandExecutor {
             startup_gate: None,
             #[cfg(test)]
             startup_failure_gate: None,
+            #[cfg(test)]
+            release_timeout_override: None,
             command_redirect: Arc::new(std::sync::Mutex::new(CommandRedirect::default())),
         }
     }
@@ -1364,7 +1373,10 @@ impl TerminalCommandExecutor {
     /// inspection and any available retry. Repeated successful releases are
     /// idempotent, and releasing an unknown id is a no-op.
     pub async fn release(&mut self, execution_id: &str) -> Result<()> {
-        self.release_with_timeout(execution_id, Duration::from_secs(15)).await
+        let timeout = Duration::from_secs(15);
+        #[cfg(test)]
+        let timeout = self.release_timeout_override.unwrap_or(timeout);
+        self.release_with_timeout(execution_id, timeout).await
     }
 
     async fn release_with_timeout(&mut self, execution_id: &str, timeout: Duration) -> Result<()> {
@@ -1521,8 +1533,10 @@ impl TerminalCommandExecutor {
     }
 }
 
+// `pub(crate)` so the ACP dispatcher tests in `acp_session` can drive the same
+// real listening workload through `terminal/release`.
 #[cfg(test)]
-mod retirement_test_support {
+pub(crate) mod retirement_test_support {
     use super::*;
     use std::io::Write;
 
@@ -1736,6 +1750,23 @@ mod retirement_test_support {
 
         pub fn record(&mut self, observation: &str) {
             writeln!(self.log, "{observation}").unwrap();
+        }
+
+        /// Hold this workload's real worker open after its runtime is torn
+        /// down, so its retirement cannot be confirmed until the returned
+        /// sender is dropped. Must be called while the command is still live.
+        pub fn withhold_retirement_confirmation(&self) -> std::sync::mpsc::Sender<()> {
+            let (gate, wait) = std::sync::mpsc::channel();
+            *self.handle.ownership.completion_gate.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(wait);
+            gate
+        }
+    }
+
+    impl TerminalCommandExecutor {
+        /// Bound (or, with `None`, restore) the deadline of [`Self::release`].
+        pub(crate) fn set_release_timeout_for_test(&mut self, timeout: Option<Duration>) {
+            self.release_timeout_override = timeout;
         }
     }
 

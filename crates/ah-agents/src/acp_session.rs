@@ -5504,6 +5504,152 @@ done
         );
     }
 
+    /// terminal/release answers `{}` (ACP `ReleaseTerminalResponse`) only once
+    /// the terminal's real command has physically retired: its process is gone
+    /// and its listening socket is closed, and the terminal is freed from the
+    /// executor. An Agent that receives `{}` treats the command as dead, so an
+    /// early success would lie to it. The protocol peer is an actual `cat`
+    /// process (not a vendor agent) and is torn down explicitly at the end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_terminal_release_replies_empty_only_after_physical_retirement() {
+        let session_id = "disp-release-retirement";
+        let entry = dispatch_test_entry(session_id);
+        let executor = entry.executor();
+        let (agent_process, mut stdout) = spawn_echo_agent_process().await;
+
+        let mut workload =
+            crate::terminal_executor::retirement_test_support::TerminalWorkload::start(
+                &mut *executor.lock().await,
+                "acp-release-retirement",
+            )
+            .await;
+        let term_id = workload.handle.execution_id.clone();
+        assert_eq!(executor.lock().await.active_count().await, 1);
+
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "terminal/release",
+            "params": { "sessionId": session_id, "terminalId": term_id }
+        })
+        .to_string();
+        drive_line(session_id, &line, &entry, &executor, &agent_process).await;
+        // The dispatcher has already handed its reply to the peer's stdin, so
+        // probe the command now, before the echo round-trip, and probe the
+        // cheap listener before the slow (~100 ms) process-table scan: a reply
+        // sent ahead of a concurrent retirement is still visible here, whereas
+        // after reading the echo it would already have finished retiring.
+        let listening_at_reply = workload.listener_exists();
+        let alive_at_reply = workload.process_exists();
+        let reply = read_reply_json(&mut stdout).await;
+        workload.record(&format!(
+            "ACP reply={reply:?}; alive={alive_at_reply}; listening={listening_at_reply}"
+        ));
+        workload.cleanup().await;
+        let peer = agent_process.lock().await.take();
+        if let Some(mut peer) = peer {
+            peer.kill_tree().await.expect("retire the cat protocol peer");
+        }
+        let reply = reply.expect("release reply");
+        assert!(
+            !alive_at_reply && !listening_at_reply,
+            "ACP success preceded physical command retirement \
+             (alive={alive_at_reply}, listening={listening_at_reply}, reply={reply})"
+        );
+        assert_eq!(reply["id"], json!(7));
+        assert_eq!(
+            reply["result"],
+            json!({}),
+            "release result must be empty object"
+        );
+        assert_eq!(
+            executor.lock().await.active_count().await,
+            0,
+            "release must free the terminal"
+        );
+    }
+
+    /// The ACP success for terminal/release is CAUSED by confirmed retirement,
+    /// not merely observed near it. The real worker's retirement confirmation
+    /// is withheld and the release deadline bounded, so `release` itself must
+    /// fail: an error reply with the terminal still registered is the only
+    /// correct answer, whereas a handler that acknowledges `{}` before (or
+    /// without) awaiting a successful release has already sent it. This
+    /// depends on no timing window. Confirmation is then allowed, and the SAME
+    /// terminal must be released through ACP with `{}`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_terminal_release_does_not_reply_success_when_retirement_is_unconfirmed() {
+        let session_id = "disp-release-unconfirmed";
+        let entry = dispatch_test_entry(session_id);
+        let executor = entry.executor();
+        let (agent_process, mut stdout) = spawn_echo_agent_process().await;
+
+        let mut workload =
+            crate::terminal_executor::retirement_test_support::TerminalWorkload::start(
+                &mut *executor.lock().await,
+                "acp-release-unconfirmed",
+            )
+            .await;
+        let term_id = workload.handle.execution_id.clone();
+        let gate = workload.withhold_retirement_confirmation();
+        executor
+            .lock()
+            .await
+            .set_release_timeout_for_test(Some(Duration::from_millis(100)));
+
+        let release = |id: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "terminal/release",
+                "params": { "sessionId": session_id, "terminalId": term_id }
+            })
+            .to_string()
+        };
+        drive_line(session_id, &release(8), &entry, &executor, &agent_process).await;
+        let unconfirmed_reply = read_reply_json(&mut stdout).await;
+        let registered_after_error = executor.lock().await.get_terminal(&term_id).await.is_some();
+
+        // Allow confirmation, restore the production deadline, and retry the
+        // same terminal through the same dispatcher.
+        drop(gate);
+        executor.lock().await.set_release_timeout_for_test(None);
+        drive_line(session_id, &release(9), &entry, &executor, &agent_process).await;
+        let confirmed_reply = read_reply_json(&mut stdout).await;
+        let remaining = executor.lock().await.active_count().await;
+        workload.record(&format!(
+            "unconfirmed reply={unconfirmed_reply:?} registered={registered_after_error}; \
+             confirmed reply={confirmed_reply:?} remaining={remaining}"
+        ));
+        workload.cleanup().await;
+        let peer = agent_process.lock().await.take();
+        if let Some(mut peer) = peer {
+            peer.kill_tree().await.expect("retire the cat protocol peer");
+        }
+
+        let reply = unconfirmed_reply.expect("unconfirmed release reply");
+        assert_eq!(reply["id"], json!(8));
+        assert!(
+            reply.get("result").is_none(),
+            "ACP release acknowledged success although retirement was unconfirmed: {reply}"
+        );
+        assert_eq!(reply["error"]["code"], json!(-32000), "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("ownership retained"),
+            "error must report retained ownership: {reply}"
+        );
+        assert!(
+            registered_after_error,
+            "an unconfirmed release must keep the terminal registered"
+        );
+
+        let reply = confirmed_reply.expect("confirmed release reply");
+        assert_eq!(reply["id"], json!(9));
+        assert_eq!(reply["result"], json!({}), "{reply}");
+        assert_eq!(remaining, 0, "confirmed release must free the terminal");
+    }
+
     /// terminal/kill replies with `{}` and kills-but-keeps: the terminal stays
     /// in the executor so a later wait/output can still read its exit status.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
