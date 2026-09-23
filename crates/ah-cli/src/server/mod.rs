@@ -36,6 +36,10 @@ pub mod perm_setup;
 pub mod internal_routing;
 // M15 — executor-resident pull-RPC dispatcher.
 pub mod pull_rpc_dispatcher;
+// Executor-Enrollment §6.7.1 — executor-side retention of terminal
+// `ExecuteAgent` results, so a mid-run QUIC reconnect resumes the agent's work
+// instead of discarding it.
+pub mod agent_result_retention;
 // SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the
 // dispatcher routes an `ExecuteAgent` request to it.
 pub mod in_vm_local_services;

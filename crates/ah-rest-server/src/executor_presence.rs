@@ -733,6 +733,26 @@ impl ExecutorPresenceRegistry {
             .map(|binding| binding.connection.clone())
     }
 
+    /// Return the live connection for `executor_id` together with the hosted
+    /// tenant authorized on it, read under a **single** lock acquisition.
+    ///
+    /// Reattach (`Executor-Enrollment.md` §6.7.1) needs both facts to be about
+    /// the *same* binding: validating one connection's tenant and then using
+    /// another connection — which two separate `get_connection` /
+    /// `connection_tenant` calls permit if a reconnect lands between them —
+    /// would defeat the identity check that keeps one executor's buffered
+    /// `ExecuteAgent` result away from another.
+    pub async fn connection_with_tenant(
+        &self,
+        executor_id: &str,
+    ) -> Option<(quinn::Connection, Option<String>)> {
+        self.connections
+            .read()
+            .await
+            .get(executor_id)
+            .map(|binding| (binding.connection.clone(), binding.org_id.clone()))
+    }
+
     /// Return the hosted tenant authorization bound to the current connection.
     /// `None` denotes a local/development connection with no hosted tenant.
     pub async fn connection_tenant(&self, executor_id: &str) -> Option<String> {

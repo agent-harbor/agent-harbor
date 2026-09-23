@@ -179,6 +179,13 @@ pub struct TaskChannels {
     pub activity: Arc<Mutex<EnrollmentActivity>>,
     /// Fleet Connect M2: the live connection the shutdown Goodbye is sent on.
     pub live: Arc<RwLock<Option<LiveConnection>>>,
+    /// Executor-Enrollment §6.7.1: buffered terminal `ExecuteAgent` results.
+    ///
+    /// Owned **per enrollment, not per connection** — that is the entire point.
+    /// A reattaching server fetches the result on a *different* QUIC connection
+    /// than the one that carried the request, so the store has to outlive the
+    /// connection that died.
+    pub agent_results: Arc<crate::server::agent_result_retention::AgentResultRetention>,
 }
 
 impl EnrollmentHandle {
@@ -891,11 +898,24 @@ impl EnrollmentPool {
         let task_entry = entry.clone();
         let task_config = self.config.clone();
         let task_name = entry.name.clone();
+        // Executor-Enrollment §6.7.1: one retention store per enrollment, created
+        // here so it survives every reconnect this task performs. Its LR1
+        // activity reservation keeps the idle-shutdown ticker from stopping the
+        // daemon while an agent works on a dead connection, or while a finished
+        // result is waiting for the server to reattach and collect it.
+        let agent_results = Arc::new(
+            crate::server::agent_result_retention::AgentResultRetention::new(
+                crate::server::agent_result_retention::RetentionPolicy::production(),
+            )
+            .with_activity(activity_entry.clone()),
+        );
+
         let task_channels = TaskChannels {
             status: status.clone(),
             notify_reload: notify_reload.clone(),
             activity: activity_entry.clone(),
             live: live.clone(),
+            agent_results,
         };
 
         let mut join_set = self.join_set.lock().await;
@@ -1029,6 +1049,7 @@ async fn run_enrollment_task(
         notify_reload,
         activity,
         live,
+        agent_results,
     } = channels;
     // 1-indexed attempt counter that drives the
     // `BackoffPolicy::delay_for_attempt` schedule. The first connect
@@ -1099,6 +1120,7 @@ async fn run_enrollment_task(
                         notify_reload: &notify_reload,
                         activity: &activity,
                         live: &live,
+                        agent_results: &agent_results,
                     },
                     config.heartbeat,
                 )
@@ -1503,6 +1525,7 @@ struct DriveHandles<'a> {
     notify_reload: &'a Arc<Notify>,
     activity: &'a Arc<Mutex<EnrollmentActivity>>,
     live: &'a Arc<RwLock<Option<LiveConnection>>>,
+    agent_results: &'a Arc<crate::server::agent_result_retention::AgentResultRetention>,
 }
 
 async fn drive_connection(
@@ -1517,6 +1540,7 @@ async fn drive_connection(
         notify_reload,
         activity,
         live,
+        agent_results,
     } = handles;
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, org_id, project_id are pinned there by the
@@ -1608,8 +1632,19 @@ async fn drive_connection(
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }
-    let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
-        Arc::new(in_vm_services);
+    // Executor-Enrollment §6.7.1: wrap the in-VM services so `ExecuteAgent` runs
+    // detached from this connection's stream handler and its terminal result is
+    // buffered for a bounded window. Without this, the agent's exit code, stdout,
+    // stderr and every `--collect-output-file` payload exist only inside the
+    // single socket write on the connection that carried the request — so a
+    // mid-run reconnect discarded finished work. The store comes from the
+    // enrollment task, so it outlives this connection.
+    let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> = Arc::new(
+        crate::server::agent_result_retention::RetainingLocalServices::new(
+            Arc::new(in_vm_services),
+            (*agent_results).clone(),
+        ),
+    );
     let dispatcher_conn = conn.clone();
     let dispatcher_activity: Arc<Mutex<EnrollmentActivity>> = (*activity).clone();
 
