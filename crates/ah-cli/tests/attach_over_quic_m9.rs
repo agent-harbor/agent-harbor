@@ -15,6 +15,12 @@
 //! transport: whether the answer is read correctly off a stream that can
 //! fragment, and whether PTY bytes and keystrokes cross it intact.
 
+// Unix-only: the session it attaches to is a real PTY reached over
+// `tokio::net::UnixStream` in a socket root under `/tmp`, none of which exists
+// on Windows. Ungated, this target does not compile there, and
+// `cargo clippy --all-targets` fails the whole workspace.
+#![cfg(unix)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;

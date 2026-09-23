@@ -15,6 +15,14 @@
 //! "stays local" assertions: a test that accidentally read the real `HOME`
 //! could pass while talking to a real platform session.
 
+// Unix-only, like every other suite built on `common/fleet_connect_harness.rs`
+// (`fleet_connect_m2_e2e`, `_m3_`, `_m4_`): the harness signals its daemons
+// with `libc::kill`, which `ah-cli` only depends on under `cfg(unix)`, and
+// `tui_testing` compiles `runner_stub.rs` off unix, which has neither
+// `wait_for_text` nor `screen_text`. Ungated, this target does not compile
+// on Windows, and `cargo clippy --all-targets` fails the whole workspace.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
