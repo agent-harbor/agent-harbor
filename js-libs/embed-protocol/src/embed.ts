@@ -55,6 +55,7 @@ import {
   readIdentifier,
   validateEnvelope,
 } from './protocol.js';
+import type { EmbedOriginPolicy } from './origin-policy.js';
 
 /** The one pending Transport-B auth flow an iframe reload may restore. */
 export interface PendingAuthFlow {
@@ -79,16 +80,21 @@ export interface EmbedChannelConfig {
    */
   clientId: string;
   /**
-   * The client's verified web origins, exactly as registered
-   * (`https://host[:port]`).
+   * The client's verified-origin list, as fetched from the embed-origin-only
+   * endpoint, or **`undefined` when the embed could not obtain one**.
    *
-   * Injected rather than derived: the relay document's body is a constant
-   * template with a single nonce substitution (the M3 "no dynamic templating"
-   * rule), so the list cannot travel in the HTML, and a cross-origin child has
-   * no API for reading its own response headers. Where the relay app obtains it
-   * is recorded as an M11 residual against M12.
+   * `undefined` is not an omission to be tolerated: a channel constructed
+   * without a policy refuses **every** `init`, including one from a genuinely
+   * registered origin, because with no list it cannot tell the two apart. See
+   * `origin-policy.ts` for the whole argument and
+   * `t_embed_origin_list_is_embed_only_and_fail_closed` for the assertion.
+   *
+   * TPWI M12 discharges M11 residual 1 here. M11 injected a bare
+   * `readonly string[]` and did not say where it came from; a bare array's
+   * absent case is an *empty* array, which admits nothing only by accident, and
+   * an accidental safety property is one an optimisation removes.
    */
-  verifiedOrigins: readonly string[];
+  originPolicy: EmbedOriginPolicy | undefined;
   /** Draws a fresh `embed_nonce`. Must be CSPRNG-backed in production. */
   mintEmbedNonce: () => string;
   /** Local drop / lifecycle notifications. Never sent to the peer. */
@@ -133,7 +139,16 @@ export interface AcceptedMessage {
 export class EmbedChannel {
   private readonly config: EmbedChannelConfig;
   private readonly limits: StructuralLimits;
-  private readonly verifiedOrigins: readonly string[];
+  /**
+   * The verified-origin list, or `undefined`.
+   *
+   * Not flattened into a `readonly string[]` on purpose: the absent case must
+   * stay distinguishable from the empty case all the way to the check, or
+   * "refuse when the list is absent" degrades into "refuse when the list admits
+   * nothing", which is the same behaviour for the wrong reason and stops being
+   * true the moment somebody supplies a default.
+   */
+  private originPolicy: EmbedOriginPolicy | undefined;
 
   private state: EmbedChannelState = 'awaiting_init';
   private peer: MessagePeer | undefined;
@@ -141,13 +156,27 @@ export class EmbedChannel {
   private channelId: string | undefined;
   private embedNonce: string | undefined;
   private highestRequestId = -1;
+  /**
+   * The embed's own outbound `ah.event` counter (M12 / M11 residual 4).
+   *
+   * Separate from the ids `respond` echoes, because those belong to the SDK's
+   * request space and this one is the embed's own unsolicited stream.
+   */
+  private highestOutboundEventId = 0;
   private resumedFlow: PendingAuthFlow | undefined;
   private readonly accepted: AcceptedMessage[] = [];
 
   constructor(config: EmbedChannelConfig) {
     this.config = config;
     this.limits = config.limits ?? DEFAULT_STRUCTURAL_LIMITS;
-    this.verifiedOrigins = [...config.verifiedOrigins];
+    // A policy for a DIFFERENT client is treated as no policy at all. The store
+    // already refuses one at `accept` time, but a channel can be constructed
+    // with a policy object directly, and the document's own `client_id` is the
+    // authority either way.
+    this.originPolicy =
+      config.originPolicy !== undefined && config.originPolicy.clientId === config.clientId
+        ? config.originPolicy
+        : undefined;
 
     const resumption = config.pendingAuthResumption;
     if (
@@ -194,6 +223,42 @@ export class EmbedChannel {
   /** Whether this channel was restored from a pending Transport-B auth flow. */
   isResumedPendingAuth(): boolean {
     return this.resumedFlow !== undefined;
+  }
+
+  /**
+   * The verified-origin list this channel is pinning against, if it has one.
+   *
+   * Exposed so a test — and an operator dashboard — can tell "no list" from "a
+   * list that admits nothing", which is the distinction the whole fail-closed
+   * rule turns on.
+   */
+  currentOriginPolicy(): EmbedOriginPolicy | undefined {
+    return this.originPolicy;
+  }
+
+  /**
+   * Record that the platform reports `version` as the current
+   * `origin_policy_version`.
+   *
+   * A version **above** the one this channel's list was fetched under discards
+   * the list: the client's origin set has moved, and the copy in hand describes
+   * a policy that no longer applies — which, if the bump was a *removal*, means
+   * it admits an origin the platform has just stopped trusting. From that point
+   * every `init` is refused until a fresh list is supplied, and an **open**
+   * channel is torn down, because the peer it pinned may be exactly the origin
+   * that was removed.
+   *
+   * TPWI M12 / M11 residual 1: *"a list fetched under a stale
+   * `origin_policy_version` is refused rather than used."*
+   */
+  notePolicyVersion(version: number): void {
+    if (!Number.isSafeInteger(version) || version < 0) return;
+    const policy = this.originPolicy;
+    if (policy === undefined || policy.originPolicyVersion >= version) return;
+    this.originPolicy = undefined;
+    if (this.state === 'open') {
+      this.teardown('local');
+    }
   }
 
   /** Attach to a message target and return the detach function. */
@@ -263,7 +328,19 @@ export class EmbedChannel {
     // ONLY by the server-set header" is true of framing and reads, out of
     // context, as though it were true of the channel: TPWI "The postMessage
     // protocol", item 2, "Clarification (M11)".
-    if (typeof origin !== 'string' || !this.verifiedOrigins.includes(origin)) {
+    //
+    // **The list must exist before the list can be consulted** (M12 / M11
+    // residual 1). With no list there is no origin an `init` could be on, so
+    // every `init` is refused — including one from a genuinely registered
+    // origin, which is the case that distinguishes "fail closed" from
+    // "fail closed by coincidence". The refusal is a distinct reason so an
+    // operator can tell a missing list from a wrong origin.
+    const policy = this.originPolicy;
+    if (policy === undefined) {
+      this.drop('origin_policy', 'the embed holds no verified-origin list');
+      return false;
+    }
+    if (typeof origin !== 'string' || !policy.verifiedOrigins.includes(origin)) {
       // "An `init` from an unregistered origin is dropped silently."
       this.drop('origin', 'init from an unregistered origin');
       return false;
@@ -416,6 +493,38 @@ export class EmbedChannel {
       request_id: requestId,
       ok,
       ...(ok ? { result: body } : { error: String(body['error'] ?? 'error') }),
+    });
+    return true;
+  }
+
+  /**
+   * Emit an unsolicited `ah.event` on an open channel.
+   *
+   * **M12 / M11 residual 4's producer.** `ah.event` has been on the allowlist
+   * since M11 with nothing to send it, because the events come from the relay
+   * socket and the relay socket did not exist. `event` and `payload` are the
+   * two members the relay produces
+   * (`third_party::relay::events::SessionEvent::ah_event_body`); the envelope is
+   * this channel's, and none of it is taken from the relay.
+   *
+   * The `request_id` comes from a counter owned **here** and separate from the
+   * one `respond` echoes — see {@link SdkChannel}'s two inbound high-water marks
+   * for why one shared id space would let an event silently discard a response.
+   *
+   * Returns `false` when the channel is not open. An event that races a
+   * teardown is ordinary, not exceptional.
+   */
+  emitEvent(event: string, payload: Record<string, unknown>): boolean {
+    if (this.state !== 'open' || this.channelId === undefined) return false;
+    this.highestOutboundEventId += 1;
+    this.post({
+      type: 'ah.event',
+      channel_id: this.channelId,
+      client_id: this.config.clientId,
+      protocol_version: PROTOCOL_VERSION,
+      request_id: this.highestOutboundEventId,
+      event,
+      payload,
     });
     return true;
   }

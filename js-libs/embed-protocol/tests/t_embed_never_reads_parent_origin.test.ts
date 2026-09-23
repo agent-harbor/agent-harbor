@@ -42,13 +42,29 @@ import { fileURLToPath } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
-import { PROTOCOL_VERSION, createEmbedChannel, type MessagePeer } from '../src/index.js';
+import {
+  PROTOCOL_VERSION,
+  createEmbedChannel,
+  type EmbedOriginPolicy,
+  type MessagePeer,
+} from '../src/index.js';
+
+/**
+ * The verified-origin list, as M12 delivers it.
+ *
+ * M11 passed a bare `readonly string[]`; M12 (M11 residual 1) made it a typed
+ * policy whose ABSENT case is distinguishable from an empty list, so every call
+ * site is re-spelled. Nothing these tests assert changed.
+ */
+function originPolicy(verifiedOrigins: readonly string[]): EmbedOriginPolicy {
+  return { clientId: 'acme-docs', verifiedOrigins, originPolicyVersion: 1 };
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(HERE, '..', 'src');
 
 /** The embed-side sources the ban applies to. */
-const EMBED_SIDE_FILES = ['embed.ts', 'protocol.ts', 'framed-reauth.ts'];
+const EMBED_SIDE_FILES = ['embed.ts', 'protocol.ts', 'framed-reauth.ts', 'origin-policy.ts'];
 
 /**
  * Accesses the embed must never make.
@@ -210,7 +226,7 @@ describe('t_embed_never_reads_parent_origin', () => {
     const drops: string[] = [];
     const channel = createEmbedChannel({
       clientId: 'acme-docs',
-      verifiedOrigins: ['https://app.example.com'],
+      originPolicy: originPolicy(['https://app.example.com']),
       mintEmbedNonce: () => 'embed-nonce-1',
       observer: { onDrop: reason => drops.push(reason) },
     });
@@ -297,7 +313,7 @@ describe('t_embed_never_reads_parent_origin', () => {
     const peer = recordingPeer();
     const channel = createEmbedChannel({
       clientId: 'acme-docs',
-      verifiedOrigins: ['https://app.example.com'],
+      originPolicy: originPolicy(['https://app.example.com']),
       mintEmbedNonce: () => 'n',
     });
     expect(

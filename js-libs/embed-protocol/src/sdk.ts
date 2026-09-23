@@ -74,7 +74,32 @@ export class SdkChannel {
   private state: SdkChannelState = 'idle';
   private embedNonce: string | undefined;
   private highestOutboundRequestId = 0;
-  private highestInboundRequestId = -1;
+  /**
+   * The high-water mark for inbound `ah.response` ids.
+   *
+   * A response echoes the `request_id` of the request it answers, and this SDK
+   * mints those, strictly increasing — so a response id that does not advance
+   * is a replay of an answer already delivered.
+   */
+  private highestInboundResponseId = -1;
+  /**
+   * The high-water mark for inbound `ah.event` ids, kept **separately**.
+   *
+   * # Why two counters and not one (M12, M11 residual 4)
+   *
+   * M11 declared `ah.event` on the allowlist with no producer, so the two
+   * inbound streams shared one counter and nothing ever interleaved them. They
+   * cannot share one: `ah.response` ids come from *this* SDK's request counter
+   * while `ah.event` ids come from the *embed's* own unsolicited stream, and
+   * two independent producers writing to one monotonic space collide by
+   * construction. One event at id 6 would then silently discard the response to
+   * request 6 — a denial of service on the channel reached by ordinary traffic,
+   * with no attacker involved.
+   *
+   * Splitting them keeps replay detection on both: each stream still has a
+   * single producer and a strictly increasing id.
+   */
+  private highestInboundEventId = -1;
   private readonly accepted: ValidatedMessage[] = [];
 
   constructor(config: SdkChannelConfig) {
@@ -206,11 +231,17 @@ export class SdkChannel {
       return true;
     }
     const requestId = message.request_id;
-    if (requestId === undefined || requestId <= this.highestInboundRequestId) {
+    const isEvent = message.type === 'ah.event';
+    const highWater = isEvent ? this.highestInboundEventId : this.highestInboundResponseId;
+    if (requestId === undefined || requestId <= highWater) {
       this.drop('request_id', 'replayed or non-monotonic request_id');
       return false;
     }
-    this.highestInboundRequestId = requestId;
+    if (isEvent) {
+      this.highestInboundEventId = requestId;
+    } else {
+      this.highestInboundResponseId = requestId;
+    }
     this.accepted.push(message);
     return true;
   }

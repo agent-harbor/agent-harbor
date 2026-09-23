@@ -11,6 +11,7 @@
  */
 
 export * from './protocol.js';
+export * from './origin-policy.js';
 export * from './embed.js';
 export * from './sdk.js';
 export * from './framed-reauth.js';
