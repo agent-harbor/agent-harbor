@@ -1001,7 +1001,10 @@ async fn handle_attach_stream(
         return Ok(());
     };
 
-    let socket = match tokio::net::UnixStream::connect(&socket_path).await {
+    // Through `ah_ipc`, the same abstraction the recorder binds with: a Unix
+    // socket on Unix (so behaviour there is unchanged) and a named pipe on
+    // Windows. `tokio::net::UnixStream` does not exist on Windows at all.
+    let socket = match ah_ipc::connect(&socket_path).await {
         Ok(socket) => socket,
         Err(error) => {
             // The session is known but its recorder is not listening: the
@@ -1107,7 +1110,7 @@ where
 async fn pump_attach(
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    socket: tokio::net::UnixStream,
+    socket: ah_ipc::BoxedIpcStream,
     mode: ah_passthrough_protocol::attach::AttachMode,
 ) -> Result<()> {
     pump_attach_generic(send, recv, socket, mode).await
