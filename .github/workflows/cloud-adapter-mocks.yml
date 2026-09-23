@@ -63,7 +63,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}

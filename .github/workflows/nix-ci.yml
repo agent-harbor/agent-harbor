@@ -106,7 +106,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: true
           submodules: recursive
@@ -241,7 +241,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: true
           submodules: recursive
@@ -295,7 +295,7 @@ jobs:
 
       - name: Upload ah-migrate reproducibility log
         if: always() && matrix.system == 'x86_64-linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ah-migrate-reproducibility-${{ matrix.system }}
           path: test-logs/ah-migrate-reproducibility/*.log
@@ -330,7 +330,7 @@ jobs:
             ".#packages.${{ matrix.system }}.ah-agents"
 
       - name: Upload build metadata
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-metadata-${{ matrix.system }}
           path: |
@@ -364,7 +364,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
@@ -374,7 +374,7 @@ jobs:
           devshell: default
 
       - name: Download all build metadata
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: build-metadata-*
           path: ./build-metadata
@@ -432,7 +432,7 @@ jobs:
 
       - name: Deploy Install Script to Cloudflare Pages
         id: deploy-site
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -450,7 +450,7 @@ jobs:
 
       - name: Comment install script info on PR
         if: github.event.pull_request.number
-        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        uses: marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: 'nix-install-script'
           number: ${{ github.event.pull_request.number }}
@@ -467,7 +467,7 @@ jobs:
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Generate test matrix
         id: generate
@@ -495,14 +495,14 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       # Cache the base images with native dependencies
       - name: Cache Docker layers
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         if: ${{ github.event.inputs.cache_packages != 'false' }}
         with:
           path: /tmp/.docker-cache
@@ -541,7 +541,7 @@ jobs:
 
       - name: Upload test logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-logs-${{ matrix.safe_name }}
           path: /tmp/tmp.*/test.log
@@ -559,7 +559,7 @@ jobs:
       - test-distro
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
@@ -569,7 +569,7 @@ jobs:
           devshell: default
 
       - name: Download all build metadata
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: build-metadata-*
           path: ./build-metadata

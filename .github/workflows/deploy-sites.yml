@@ -642,7 +642,7 @@ jobs:
 
       - name: Upload sanitized recovery diagnostic and accepted evidence
         if: ${{ always() && steps.capture.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: production-webui-pages-diagnostic-deploy-run-33068640725-attempt-1-recovery-o4
           path: ${{ runner.temp }}/agent-harbor-production-webui-pages-recovery-o4/
@@ -820,7 +820,7 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Upload sanitized production deployment evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: production-webui-pages-evidence-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: |
@@ -841,7 +841,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Comment deployment links on the PR
-        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        uses: marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: '🚀 Agent Harbor Deployments'
           recreate: true

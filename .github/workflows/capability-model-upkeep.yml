@@ -47,7 +47,7 @@ jobs:
     outputs:
       new_versions: ${{ steps.detect.outputs.new_versions }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 1. Version detection — observe upstream feeds and diff against the model.
       #    `ah capability-upkeep detect` calls agent_question::upkeep::detect_new_versions
@@ -82,7 +82,7 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 3. Agent-driven proposal — launch an Agent Harbor coding-agent task that
       #    drafts the capability-model edit as a reviewed PR with cited evidence
