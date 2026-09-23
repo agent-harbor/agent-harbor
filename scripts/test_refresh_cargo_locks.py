@@ -18,6 +18,7 @@ lockfiles and the `platform/` submodule are never written to.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import ntpath
 import os
@@ -142,6 +143,34 @@ edition = "2021"
 
 [dependencies]
 shared = { path = "../../../crates/shared" }
+"""
+
+#: A workspace that has nothing to do with this repository, used as the bystander
+#: in `test_a_bump_beneath_a_foreign_cargo_workspace_refuses_to_run`.
+#:
+#: The version is deliberately far from any this repository has ever carried, so
+#: a stray rewrite is unmistakable in a diff rather than plausible noise.
+VICTIM_VERSION = "9.9.9"
+
+VICTIM_MANIFEST = f"""\
+[workspace]
+members = []
+resolver = "2"
+
+[workspace.package]
+version = "{VICTIM_VERSION}"
+edition = "2021"
+"""
+
+#: Any entry of `bump-version.sh`'s `PACKAGE_JSON_FILES` would do; this one is
+#: first in the list, so it is the first non-Cargo file a runaway bump reaches.
+VICTIM_PACKAGE_JSON_RELATIVE = "electron-app/package.json"
+
+VICTIM_PACKAGE_JSON = f"""\
+{{
+  "name": "someone-elses-project",
+  "version": "{VICTIM_VERSION}"
+}}
 """
 
 
@@ -681,6 +710,119 @@ class RefreshCargoLocksTests(LoggedRefresherTestCase):
             f'version = "{INITIAL_VERSION}"',
             fixture.root_manifest.read_text(encoding="utf-8"),
             self.detail("the refused bump still rewrote the workspace version"),
+        )
+
+    def test_a_bump_beneath_a_foreign_cargo_workspace_refuses_to_run(self) -> None:
+        r"""The degenerate root resolution must not edit a BYSTANDER workspace.
+
+        The sharper half of the case above. There the parent directory held no
+        `Cargo.toml` at all, so the original `[workspace.package]` probe caught
+        it. Here the parent IS a Cargo workspace -- a checkout of something
+        else, or on Windows a `%TEMP%` that happens to contain one -- and the
+        probe is satisfied by a manifest that has nothing to do with this
+        repository. Exercised against that guard alone, the bump read the
+        stranger's version, rewrote its `Cargo.toml` and its `package.json`, and
+        only then died in the lockfile refresh, leaving the damage behind.
+
+        The assertion is byte equality rather than a version grep: what is at
+        stake is that the files were never opened for writing, and a grep for
+        the old version would also pass if the bump had rewritten the file with
+        different quoting, ordering or a normalizing `jq` pass.
+        """
+
+        enclosure = Path(tempfile.mkdtemp(prefix="cargo-lock-refresh-victim-"))
+        self.addCleanup(shutil.rmtree, enclosure, ignore_errors=True)
+
+        # The enclosure plays the part of the directory the Windows `dirname`
+        # collapse lands PROJECT_ROOT in, and it is a perfectly ordinary Cargo
+        # workspace belonging to somebody else.
+        victim_manifest = enclosure / "Cargo.toml"
+        victim_manifest.write_text(VICTIM_MANIFEST, encoding="utf-8", newline="\n")
+        victim_package_json = enclosure / VICTIM_PACKAGE_JSON_RELATIVE
+        victim_package_json.parent.mkdir(parents=True, exist_ok=True)
+        victim_package_json.write_text(VICTIM_PACKAGE_JSON, encoding="utf-8", newline="\n")
+
+        victim_files = (victim_manifest, victim_package_json)
+        before_bytes = {path: path.read_bytes() for path in victim_files}
+        before_digests = {
+            path: hashlib.sha256(content).hexdigest()
+            for path, content in before_bytes.items()
+        }
+        self.note("victim digests before", before_digests)
+        before_entries = sorted(entry.name for entry in enclosure.iterdir())
+
+        checkout = enclosure / "checkout"
+        checkout.mkdir()
+        fixture = TwoWorkspaceFixture(checkout)
+        shutil.copy2(fixture.root / BUMP_SCRIPT, fixture.root / "bump-version.sh")
+
+        result = subprocess.run(
+            # `bash bump-version.sh` from the fixture root: `dirname` yields `.`,
+            # so SCRIPT_DIR is the checkout and PROJECT_ROOT is the enclosure --
+            # the stranger's workspace -- exactly as on Windows.
+            ["bash", "bump-version.sh", "minor"],
+            cwd=fixture.root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            # See `scripts/hook_test_env.py`: this suite runs as a pre-commit
+            # hook, and the release script must not be handed a `GIT_DIR` that
+            # names the host repository.
+            env={**scrubbed_git_env(), "NO_COLOR": "1"},
+        )
+        self.record("bump-version.sh beneath a foreign Cargo workspace", result)
+
+        after_digests = {
+            path: hashlib.sha256(path.read_bytes()).hexdigest() for path in victim_files
+        }
+        self.note("victim digests after", after_digests)
+        for path in victim_files:
+            self.assertEqual(
+                path.read_bytes(),
+                before_bytes[path],
+                self.detail(
+                    f"the bump rewrote a bystander workspace's {path.name} "
+                    f"({before_digests[path]} -> {after_digests[path]}); the root "
+                    "guard is satisfied by ANY Cargo workspace, so it did not stop "
+                    "the script from editing a tree it has nothing to do with"
+                ),
+            )
+
+        self.assertNotEqual(
+            result.returncode,
+            0,
+            self.detail("a bump whose PROJECT_ROOT was a stranger's workspace ran anyway"),
+        )
+        self.assertIn(
+            "Could not locate the Agent Harbor repository root",
+            result.stderr,
+            self.detail("the refusal does not say what went wrong"),
+        )
+        # The refusal has to name the condition that failed, otherwise a reader
+        # facing a directory that satisfies the `[workspace.package]` probe is
+        # told only that the root "is missing or carries no [workspace.package]"
+        # -- a sentence contradicted by the file in front of them.
+        self.assertIn(
+            "scripts/refresh-cargo-locks.py",
+            result.stderr,
+            self.detail(
+                "the refusal does not name the probe that failed, so it misdescribes "
+                "a PROJECT_ROOT whose Cargo.toml does carry [workspace.package]"
+            ),
+        )
+        # Nothing may have been created alongside the stranger's files either,
+        # and the checkout's own version must be untouched: this is a refusal.
+        self.assertEqual(
+            sorted(entry.name for entry in enclosure.iterdir()),
+            sorted([*before_entries, "checkout"]),
+            self.detail("the bump created or removed entries in the bystander workspace"),
+        )
+        self.assertIn(
+            f'version = "{INITIAL_VERSION}"',
+            fixture.root_manifest.read_text(encoding="utf-8"),
+            self.detail("the refused bump still rewrote the checkout's workspace version"),
         )
 
 

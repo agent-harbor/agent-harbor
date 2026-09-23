@@ -7664,7 +7664,7 @@ environment the config assumes.
 
 ** M40: =bump-version.sh='s root guard is a workspace check, not an identity check
 :PROPERTIES:
-:status: planned
+:status: completed
 :END:
 
 =b1a64a85d= added a guard to =scripts/bump-version.sh= (=:79-90=) that refuses to
@@ -7718,15 +7718,48 @@ directories that are not an Agent Harbor checkout at all, which is the class the
 =dirname= collapse actually lands in.
 
 *** Deliverables
-- [ ] The guard additionally requires =${PROJECT_ROOT}/scripts/refresh-cargo-locks.py= to exist, with the refusal message naming which of the two conditions failed
-- [ ] The comment at =scripts/bump-version.sh:62-78= is corrected to state what the guard does and does not establish, replacing the claim that it prevents edits to an arbitrary parent directory
-- [ ] A regression test in =scripts/test_refresh_cargo_locks.py= builds a victim Cargo workspace in a temporary parent, runs the script with the degenerate =SCRIPT_DIR= that Windows produces, and asserts the victim's =Cargo.toml= and =package.json= are BYTE-UNCHANGED
+- [X] The guard additionally requires =${PROJECT_ROOT}/scripts/refresh-cargo-locks.py= to exist, with the refusal message naming which of the two conditions failed. Built as a three-branch =if/elif= that sets =root_probe_failure= to a branch-specific sentence (=scripts/bump-version.sh:110-122=), printed in place of the old "missing or carries no [workspace.package]" line by the refusal at =:123-134=. All three branches exercised directly against throwaway trees — missing =Cargo.toml=, =Cargo.toml= without =[workspace.package]=, and a foreign workspace with no refresher — exit 1, 1, 1, each naming its own condition and the third naming =scripts/refresh-cargo-locks.py= by path
+- [X] The comment at =scripts/bump-version.sh:62-78= is corrected to state what the guard does and does not establish, replacing the claim that it prevents edits to an arbitrary parent directory. Now =:62-109=, in three parts: what the probes DO establish (a versioned Cargo workspace root that ships this repository's refresher, which rules out the class the =dirname= collapse lands in), what they do NOT (identity — a fork or second clone passes and must; the first probe alone was satisfied by ANY Cargo workspace), and why =refresh-cargo-locks.py= is the second probe (already invoked unconditionally, so the guard asserts a real precondition). It says outright: read the guard as "not pointed at something that is plainly not a checkout", never as "can only run against this repository"
+- [X] A regression test in =scripts/test_refresh_cargo_locks.py= builds a victim Cargo workspace in a temporary parent, runs the script with the degenerate =SCRIPT_DIR= that Windows produces, and asserts the victim's =Cargo.toml= and =package.json= are BYTE-UNCHANGED. =RefreshCargoLocksTests.test_a_bump_beneath_a_foreign_cargo_workspace_refuses_to_run=: the enclosure is a =[workspace.package] version = "9.9.9"= workspace plus =electron-app/package.json= at the same version, the checkout is a =TwoWorkspaceFixture= beneath it, and the spawn is =bash bump-version.sh minor= from the checkout so =dirname= yields =.= and PROJECT_ROOT lands on the stranger. Asserts =read_bytes()= equality on both files (sha256 of each recorded in the per-test log), that the refusal names =scripts/refresh-cargo-locks.py=, that no entry was created or removed in the enclosure, and that the checkout's own version is untouched. Uses =scrubbed_git_env()= per the suite's convention
 
 *** Verification
-- [ ] The new regression test is shown to FAIL against the current guard — the exploit above already establishes that it will, so a test that passes pre-fix means the test is wrong, not the guard
-- [ ] =python3 -m unittest scripts.test_refresh_cargo_locks= exits 0, captured directly
-- [ ] The pre-existing case =test_the_version_bump_script_refreshes_both_lockfiles= still exits 0, so the tightened guard has not refused a root the script previously handled
-- [ ] A real bump still works end to end from the repository root: the guard passes and both lockfiles are refreshed. The guard's whole risk is refusing too much, and only a real run shows that
+- [X] The new regression test is shown to FAIL against the current guard — the exploit above already establishes that it will, so a test that passes pre-fix means the test is wrong, not the guard. Run against the UNMODIFIED guard: exit **1**, =AssertionError: b'...[workspace.package]\nversion = "9.10.0"...' != b'...version = "9.9.9"...' : the bump rewrote a bystander workspace's Cargo.toml (f879a1e9… -> 0d0f5110…)=. The test's log shows the whole runaway bump — =Version bump: 9.9.9 -> 9.10.0=, =Updated Cargo.toml to 9.10.0=, =Updated electron-app/package.json= — dying only afterwards at =python3: can't open file '…/scripts/refresh-cargo-locks.py'=. The victim's =package.json= digest moved too (=21248660…= -> =eb6aa5ef…=), so BOTH files named in the deliverable were provably rewritten pre-fix. After the fix the same command exits **0**
+- [X] =python3 -m unittest scripts.test_refresh_cargo_locks= exits 0, captured directly. **14 tests, OK, exit 0**, captured without a pipe. Re-run after the refusal-message reflow: same result
+- [X] The pre-existing case =test_the_version_bump_script_refreshes_both_lockfiles= still exits 0, so the tightened guard has not refused a root the script previously handled. Run on its own: =OK=, exit **0**
+- [X] A real bump still works end to end from the repository root: the guard passes and both lockfiles are refreshed. The guard's whole risk is refusing too much, and only a real run shows that. Re-observed on this branch's final base (=dc1c852de=), because the tree the earlier =0.5.0 -> 0.5.1= run was made against no longer exists: =bash scripts/bump-version.sh patch= from the repository root gave **0.6.1 -> 0.6.2**, exit **0**, all 11 =package.json= files and both =Info.plist= files updated (=0.6, build 2=), =ok: refreshed Cargo.toml (updated)= and =ok: refreshed platform/Cargo.toml (updated)=. Confirmed in the artefacts, not just the log: root =Cargo.lock= pinned =ah-cli= at =0.6.2=, =git diff --stat= listed 15 tracked files plus the =platform= gitlink (219 insertions, 219 deletions), and =git -C platform diff --stat= showed =Cargo.lock | 22 ++++------= (12 insertions, 10 deletions). Run against a =cp -p= backup of all 16 affected files and restored byte-for-byte: =shasum -a 256 -c= verified all 16 **OK**, then =git diff --stat=, =git status --short= and =git -C platform status --short= were all empty and =--show= was back to =0.6.1=. NOTE the first attempt at the ORIGINAL base exited 1 and it was NOT the guard — see *Implementation Notes*
+
+*** Implementation Notes
+**** The first real bump exited 1 for a cold cargo cache, not the guard
+Attempt 1 of the end-to-end run exited **1**, and the instinct will be to
+suspect the tightened guard. It was not: the guard passed and the entire bump
+ran — Cargo.toml, all 11 package.json files and both Info.plist files were
+rewritten — and the failure was the refresher hitting an empty local cargo
+cache under =--offline=:
+=error: failed to download `ab_glyph v0.2.32` … attempting to make an HTTP request, but --offline was specified=.
+=cargo fetch --locked= in the root workspace and again in =platform/= (exit 0
+and 0) fixed it, and attempt 2 exited 0. Anyone reproducing this verification
+on a cold cache should warm BOTH workspaces first; =platform/= is a separate
+Cargo workspace, so a root-only fetch is not enough.
+
+One wrinkle when warming =platform/=, met while re-running this verification at
+=dc1c852de=: =cargo fetch --locked= there exits **101** with =cannot update the
+lock file ... because --locked was passed=, because =platform/Cargo.lock= is
+stale at that base — two entries (=ethereum_ssz=, =ethereum_ssz_derive=) were
+added to a manifest without refreshing it. That is a pre-existing upstream
+condition and has nothing to do with this guard. Warm it with =cargo fetch=
+(no =--locked=), which exits 0, and restore =platform/Cargo.lock= from a =cp -p=
+backup afterwards so the bump still starts from a clean tree.
+
+**** Why the test asserts byte equality, not a version grep
+The deliverable says BYTE-UNCHANGED and it is load-bearing. What is at stake is
+that the bystander's files were never opened for writing at all. A grep for
+=9.9.9= would still pass if the bump had rewritten the file with different
+quoting, key ordering or whitespace — and the package.json path runs through
+=jq ".version = …"=, which normalizes formatting wholesale, so a rewrite that
+happened to leave the version string alone would slip past a grep while having
+clearly written to somebody else's tree. =read_bytes()= equality admits none of
+that, and the sha256 of each file before and after goes into the per-test log
+so a failure reports the digests rather than a truncated diff.
 
 ** M41: 34 stale =blocksense-network= URLs survive the org move
 :PROPERTIES:
