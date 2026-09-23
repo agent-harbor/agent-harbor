@@ -1161,6 +1161,7 @@ dependencies = [
  "ah-mux",
  "ah-mux-core",
  "ah-passthrough-protocol",
+ "ah-proc-contain",
  "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session",

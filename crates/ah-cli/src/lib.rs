@@ -61,6 +61,8 @@ pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
 pub mod predictive_echo;
+#[cfg(windows)]
+pub mod private_workload;
 pub(crate) mod provider_discovery;
 pub mod record_snapshot_cmd;
 pub mod remote;

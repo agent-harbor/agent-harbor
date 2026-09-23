@@ -120,21 +120,68 @@ fn terminate_for_broken_stdout() -> ! {
 /// configuration below is exactly what `#[tokio::main]` builds, so nothing
 /// about scheduling changes; only the stack under it does.
 fn main() -> Result<()> {
-    ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
-        tokio::runtime::Builder::new_multi_thread()
+    let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?
-            .block_on(async_main())
+            .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?;
+        let result = runtime.block_on(async_main());
+        // Join normal runtime shutdown before exposing a private workload's full
+        // Windows exit status. Stable ExitCode accepts only u8; truncating a crash
+        // code would misreport the workload. No shutdown_timeout or leaked runtime.
+        drop(runtime);
+        result
     })
-    .map_err(|error| anyhow::anyhow!("spawn the ah entrypoint thread: {error}"))?
+    .map_err(|error| anyhow::anyhow!("spawn the ah entrypoint thread: {error}"))?;
+    #[cfg(windows)]
+    let result = finish_dispatch(result, |outcome| {
+        ah_cli::private_workload::retry_pending_retirement(
+            outcome,
+            std::time::Duration::from_secs(10),
+        )
+    });
+    #[cfg(not(windows))]
+    let result = result.map(|DispatchOutcome::Ordinary| None::<i32>);
+    match result? {
+        Some(status) => std::process::exit(status),
+        None => Ok(()),
+    }
 }
 
-async fn async_main() -> Result<()> {
+enum DispatchOutcome {
+    Ordinary,
+    #[cfg(windows)]
+    PrivateWorkload(Result<i32>),
+}
+
+/// Only an explicitly dispatched private workload owns this retry policy.
+/// Ordinary errors pass through unchanged without invoking private cleanup.
+#[cfg(windows)]
+fn finish_dispatch(
+    result: Result<DispatchOutcome>,
+    retry_private: impl FnOnce(Result<i32>) -> Result<i32>,
+) -> Result<Option<i32>> {
+    match result? {
+        DispatchOutcome::Ordinary => Ok(None),
+        DispatchOutcome::PrivateWorkload(outcome) => retry_private(outcome).map(Some),
+    }
+}
+
+async fn async_main() -> Result<DispatchOutcome> {
+    // The exact private-workload modes are dispatched before Clap,
+    // configuration, logging or any other application work. Keep failed
+    // cleanup's exact owner inside the outcome until normal runtime shutdown
+    // has joined; `main` then applies the executable-only retry.
+    #[cfg(windows)]
+    let arguments = std::env::args_os().collect::<Vec<_>>();
+    #[cfg(windows)]
+    if let Some(operation) = ah_cli::private_workload::maybe_run(&arguments) {
+        return Ok(DispatchOutcome::PrivateWorkload(operation.await));
+    }
     install_broken_stdout_pipe_handler();
     match run().await {
         Err(error) if is_broken_pipe_error(&error) => terminate_for_broken_stdout(),
-        result => result,
+        result => result.map(|()| DispatchOutcome::Ordinary),
     }
 }
 
@@ -814,6 +861,87 @@ async fn run() -> Result<()> {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
             args.clone().run(&repo_root, &config_result.config, &ah_lib).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    fn log_directory() -> std::path::PathBuf {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/cli-private-dispatch");
+        std::fs::create_dir_all(&directory).expect("create durable dispatch log directory");
+        directory
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_private_workload_dispatch_retry_does_not_change_ordinary_outcomes() -> anyhow::Result<()>
+    {
+        use std::io::Write;
+        let path =
+            log_directory().join(format!("ah-private-dispatch-{}.log", uuid::Uuid::new_v4()));
+        let mut log = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        writeln!(log, "starting private/ordinary dispatch outcome separation")?;
+        log.flush()?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ordinary = super::finish_dispatch(Ok(super::DispatchOutcome::Ordinary), |_| {
+                panic!("ordinary success invoked private cleanup")
+            })?;
+            assert_eq!(ordinary, None);
+            let ordinary =
+                super::finish_dispatch(Err(std::io::Error::from_raw_os_error(1234).into()), |_| {
+                    panic!("ordinary error invoked private cleanup")
+                });
+            assert_eq!(
+                ordinary.unwrap_err().downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                Some(1234)
+            );
+            for code in [0, 37, 130, 259, 0xc0000005_u32 as i32] {
+                let result = super::finish_dispatch(
+                    Ok(super::DispatchOutcome::PrivateWorkload(Ok(code))),
+                    |outcome| outcome,
+                )?;
+                assert_eq!(result, Some(code));
+            }
+            let failed = super::finish_dispatch(
+                Ok(super::DispatchOutcome::PrivateWorkload(Err(
+                    anyhow::anyhow!("original private failure"),
+                ))),
+                |outcome| outcome,
+            );
+            assert_eq!(failed.unwrap_err().to_string(), "original private failure");
+            let unconfirmed =
+                super::finish_dispatch(Ok(super::DispatchOutcome::PrivateWorkload(Ok(0))), |_| {
+                    Err(anyhow::anyhow!("cleanup still unconfirmed"))
+                });
+            assert_eq!(
+                unconfirmed.unwrap_err().to_string(),
+                "cleanup still unconfirmed"
+            );
+            writeln!(
+                log,
+                "ordinary outcomes bypass retry; private full-width/cancel/error outcomes retain exact values"
+            )?;
+            Ok::<(), anyhow::Error>(())
+        }));
+        log.flush()?;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            failure => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "private dispatch log: {} ({} bytes)",
+                    path.display(),
+                    log.metadata()?.len()
+                );
+                match failure {
+                    Ok(Err(error)) => Err(error),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                    Ok(Ok(())) => unreachable!(),
+                }
+            }
         }
     }
 }

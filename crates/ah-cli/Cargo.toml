@@ -78,6 +78,7 @@ libc = "0.2"
 nix = { workspace = true, features = ["fs", "ioctl", "user"] }
 
 [target.'cfg(windows)'.dependencies]
+ah-proc-contain = { workspace = true }
 ah-sandbox-windows = { workspace = true }
 winapi = { version = "0.3", features = [
   "handleapi",
