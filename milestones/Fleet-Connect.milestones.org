@@ -2340,7 +2340,7 @@
 
 ** M12: WebUI terminal panel on the shared endpoint
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M10
    :complexity: medium
    :END:
@@ -2375,8 +2375,7 @@
     resurrect its socket — which would otherwise leak a connection per
     navigation.
 
-    The remaining run is implemented but NOT yet observed to pass in this
-    checkout; it is marked pending until it has. The earlier claim that this machine could
+    The remaining run is implemented and passes. The earlier claim that this machine could
     not stand up a browser was wrong — it was true of Electron, not of
     Chromium, which the WebUI e2e suite already drives. The test attaches the
     real xterm.js panel in a real browser AND the real `ah session attach`
@@ -2384,12 +2383,14 @@
     both and that input from either reaches the one agent. The two legs speak
     different framings of the same frames on purpose: the panel takes the JSON
     envelope, the CLI asks for `framing=binary`. If the server's two
-    representations disagreed, one leg would go quiet.
+    representations disagreed, one leg would go quiet — which is exactly what
+    a mutation dropping `framing=binary` from the CLI's URL produces, and the
+    run fails.
 
 *** Verification
     - test_name: e2e_webui_terminal_and_cli_attach_share_one_session
       description: A browser attachment and a CLI attachment to the same live session both see the same output and both of their inputs reach the agent
-      status: pending
+      status: passing
 
     - test_name: the terminal panel renders read-only with a reason when attach is forbidden
       description: Playwright assertion that a principal without executor.attach_terminal sees a read-only terminal and an explanation rather than an unresponsive one
