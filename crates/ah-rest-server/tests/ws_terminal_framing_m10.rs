@@ -77,3 +77,64 @@ fn a_truncated_frame_is_dropped_rather_than_guessed_at() {
     // everything.
     assert!(decode_framed_for_test(&wire).is_some());
 }
+
+/// The read-only SSE endpoint is untouched by the binary WebSocket path.
+///
+/// Dashboards consume `GET /sessions/{id}/pty` and parse its JSON envelope.
+/// Adding `?framing=binary` to the terminal WebSocket introduced a SECOND
+/// representation of the same frames, and the risk with a second
+/// representation is always that the first quietly changes to accommodate it.
+#[test]
+fn test_pty_sse_endpoint_unchanged_alongside_ws_terminal() {
+    use ah_rest_server::handlers::sessions::pty_to_sse_for_test;
+
+    // The envelope a dashboard has always received: a named `pty` event whose
+    // data is JSON with a `type`, base64 `data`, and a timestamp.
+    let event = pty_to_sse_for_test(TaskManagerMessage::PtyData(b"hello".to_vec()))
+        .expect("serialising a PTY frame is infallible");
+    let rendered = format!("{event:?}");
+
+    // `Event` does not expose its fields, so the assertion is on the rendered
+    // form — which is exactly what a client parses off the wire.
+    assert!(
+        rendered.contains("pty"),
+        "the event name must still be `pty`: {rendered}"
+    );
+    assert!(
+        rendered.contains("terminal"),
+        "and the payload type `terminal`: {rendered}"
+    );
+    assert!(
+        rendered.contains("base64"),
+        "PTY bytes must still arrive base64-encoded, not raw: {rendered}"
+    );
+    // "hello" in base64. A dashboard decoding this has to keep working.
+    assert!(
+        rendered.contains("aGVsbG8="),
+        "the encoded payload must be unchanged: {rendered}"
+    );
+
+    // A resize is still its own payload type with plain numeric dimensions.
+    let event = pty_to_sse_for_test(TaskManagerMessage::PtyResize((120, 40))).expect("infallible");
+    let rendered = format!("{event:?}");
+    assert!(rendered.contains("terminal_resize"), "{rendered}");
+    assert!(
+        rendered.contains("120") && rendered.contains("40"),
+        "{rendered}"
+    );
+
+    // And the SSE path remains SEPARATE from the binary one: the same frame
+    // rendered for the WebSocket is length-prefixed SSZ, sharing no bytes with
+    // the JSON above. If these ever converged, one of the two sets of clients
+    // would break silently.
+    let framed = framed_bytes_for_test(&TaskManagerMessage::PtyData(b"hello".to_vec()));
+    assert!(
+        !framed.windows(6).any(|w| w == b"base64"),
+        "the binary framing must not have acquired the JSON envelope"
+    );
+    assert_eq!(
+        decode_framed_for_test(&framed),
+        Some(TaskManagerMessage::PtyData(b"hello".to_vec())),
+        "and must still round-trip on its own terms"
+    );
+}

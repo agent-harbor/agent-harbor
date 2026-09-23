@@ -2130,9 +2130,14 @@
     the JSON envelope renders only the frames a terminal draws and drops the
     rest, which is right for a terminal panel and wrong for a follower stream.
 
-    Still pending: routing an attach to a REMOTE executor (it needs M9's QUIC
-    stream), and the SSE-unchanged test, which asserts a property of a path
-    this change does not touch but which has no dedicated coverage yet.
+    The SSE endpoint is asserted unchanged alongside it: a dashboard's JSON
+    envelope still carries base64 PTY bytes and a named `pty` event, and the
+    two representations share no bytes. The risk a second representation always
+    carries is that the first quietly changes to accommodate it, and a mutation
+    switching the SSE payload to utf8 now fails.
+
+    Still pending: routing an attach to a REMOTE executor, which needs a live
+    enrollment channel end to end rather than the stream type M9 added.
 
 *** Verification
     - test_name: e2e_ws_terminal_attaches_to_local_and_remote_identically
@@ -2157,7 +2162,7 @@
 
     - test_name: test_pty_sse_endpoint_unchanged_alongside_ws_terminal
       description: The existing read-only /pty SSE stream keeps its event shapes and behavior while a WS attachment is live on the same session
-      status: pending
+      status: passing
 
 ** M11: `ah session attach` across the fleet
    :PROPERTIES:

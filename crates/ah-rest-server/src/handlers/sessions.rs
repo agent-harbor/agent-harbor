@@ -9601,6 +9601,17 @@ async fn relay_terminal_ws_binary(
     }
 }
 
+/// Test hook for [`pty_to_sse`].
+///
+/// Exposed so a test can assert the SSE envelope directly. The alternative —
+/// standing up a server and reading the stream — would assert the same shape
+/// through three more layers, any of which could mask a change to this one.
+pub fn pty_to_sse_for_test(
+    msg: TaskManagerMessage,
+) -> Result<axum::response::sse::Event, std::convert::Infallible> {
+    pty_to_sse(msg)
+}
+
 /// Test hook for [`framed_bytes`].
 ///
 /// Exposed because the property under test is about the WIRE bytes, and a test
