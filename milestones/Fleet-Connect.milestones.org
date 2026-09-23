@@ -2264,9 +2264,14 @@
     already uses, rather than Playwright: it renders the real panel and asserts
     both the explanation and that no input path exists at all.
 
-    The two remaining runs need a live session with a browser and a CLI
-    attached at once, and a severable transport — neither of which this machine
-    can stand up.
+    Reconnect with backlog replay is implemented too, and tested by severing a
+    fake transport: the panel reopens with capped backoff, the server's
+    on-attach replay repaints the screen, and a torn-down panel does NOT
+    resurrect its socket — which would otherwise leak a connection per
+    navigation.
+
+    The remaining run needs a browser and a CLI attached to one live session at
+    once, which is a composition this machine cannot stand up.
 
 *** Verification
     - test_name: e2e_webui_terminal_and_cli_attach_share_one_session
@@ -2279,7 +2284,7 @@
 
     - test_name: the terminal panel replays backlog after a transport drop
       description: Playwright assertion that severing the WebSocket and reconnecting repaints the current screen and resumes live output
-      status: pending
+      status: passing
 
 ** M13: Two-machine acceptance gate
    :PROPERTIES:

@@ -257,15 +257,51 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       // Connect the terminal WebSocket (skipped in envs without WebSocket unless
       // a socket factory is injected).
+      //
+      // Fleet-Connect M12: the connection is re-established when the transport
+      // drops. A terminal that went dead on the first network blip would be
+      // useless on a laptop, and the server replays backlog on every attach,
+      // so a reconnect repaints the current screen rather than resuming
+      // mid-stream with a gap the user cannot see.
       let socket: TerminalSocket | null = null;
-      const makeSocket = props.createSocket;
-      if (makeSocket) {
-        socket = makeSocket(props.wsUrl);
-      } else if (typeof WebSocket !== 'undefined') {
-        socket = new WebSocket(props.wsUrl) as unknown as TerminalSocket;
-      }
+      let reconnectAttempts = 0;
+      let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+      let closedForGood = false;
 
-      socket?.addEventListener('message', (event: { data: string }) => {
+      const openSocket = (): TerminalSocket | null => {
+        const makeSocket = props.createSocket;
+        if (makeSocket) return makeSocket(props.wsUrl);
+        if (typeof WebSocket !== 'undefined') {
+          return new WebSocket(props.wsUrl) as unknown as TerminalSocket;
+        }
+        return null;
+      };
+
+      const scheduleReconnect = () => {
+        // Not after an intentional teardown: a panel being unmounted must not
+        // resurrect its own socket.
+        if (closedForGood) return;
+        reconnectAttempts += 1;
+        // Capped exponential backoff. Uncapped doubling leaves a terminal dark
+        // long after the server came back.
+        const delay = Math.min(1000 * 2 ** (reconnectAttempts - 1), 30_000);
+        reconnectTimer = setTimeout(() => {
+          socket = wire(openSocket());
+        }, delay);
+      };
+
+      const wire = (next: TerminalSocket | null): TerminalSocket | null => {
+        next?.addEventListener('open', () => {
+          // A successful connection resets the backoff, so a link that flaps
+          // repeatedly recovers quickly each time rather than compounding.
+          reconnectAttempts = 0;
+        });
+        next?.addEventListener('close', () => scheduleReconnect());
+        next?.addEventListener('message', onMessage);
+        return next;
+      };
+
+      const onMessage = (event: { data: string }) => {
         let frame: Record<string, unknown>;
         try {
           frame = JSON.parse(event.data) as Record<string, unknown>;
@@ -303,9 +339,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           default:
             break;
         }
-      });
+      };
+
+      socket = wire(openSocket());
 
       cleanup = () => {
+        closedForGood = true;
+        if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
         try {
           socket?.close();
         } catch {
