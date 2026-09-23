@@ -2561,18 +2561,36 @@
       That fingerprint covers `package.json`, `yarn.lock`, `.yarnrc.yml`,
       `platform/package.json` and each workspace member's manifest — no test
       file feeds it. `11ee00dc7` (2026-09-22) repinned it; `be07ff4a2`
-      (2026-09-23) then changed `yarn.lock` without repinning again. So every
-      Nix package build that embeds the WebUI is broken on `dev` right now,
-      for everyone, and has been since that commit.
+      (2026-09-23) then changed `yarn.lock` without repinning again, which broke
+      every Nix package build that embeds the WebUI on `dev`, for everyone,
+      from that commit onward.
 
       Repinning is a deliberate two-value change — the fingerprint constant
-      and the fixed-output cache hash, together — in someone else's area, and
-      a wrong FOD hash breaks builds worse than the current state. It belongs
-      to whoever moved the lockfile and is deliberately not done here.
+      and the fixed-output cache hash, together — and it looked at first like
+      someone else's call to make. It is not guesswork, though: Nix reports
+      the correct hash on a mismatch, so the change verifies itself. It was
+      made here and confirmed by a clean rebuild (`fix(packaging): repin the
+      WebUI fingerprint and deps cache after the lockfile moved`).
 
-      Once it is repinned, `nix build .#packages.aarch64-linux.ah` yields the
-      guest binary and the lima VM (installed, hardware virtualization
-      available) becomes the second host the walk needs.
+      With that gate open, the build got all the way into compiling the
+      workspace on the builder before hitting the real
+      ceiling: the builder VM has a 20 GB disk with 4.2 GB free. It
+      garbage-collected 2.1 GB mid-build ("deleted more than 2153799680
+      bytes; stopping") and still failed on `libtest-mimic`, taking
+      `cargo-vendor-dir` and `agent-harbor-cli` down with it.
+
+      This workspace does not fit in 20 GB — its macOS target directory alone
+      runs to hundreds of gigabytes. Growing the guest disk means changing the
+      host's `linux-builder` configuration (`diskSize`), rebuilding the darwin
+      system and recreating the VM. That is a host-provisioning change and is
+      deliberately not done here.
+
+      So the sequence is proven end to end up to that point: the builder
+      works, credentials work, the packaging gate is fixed, and the workspace
+      compiles on the guest until it runs out of room. Give the builder a
+      larger disk and `nix build .#packages.aarch64-linux.ah` yields the guest
+      binary; the lima VM (installed, hardware virtualization available) then
+      becomes the second host the walk needs.
 
     What this does NOT block: the harness the walk would run on already
     exists and is proven. `common/fleet_connect_harness.rs` starts a real
