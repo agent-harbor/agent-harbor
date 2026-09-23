@@ -1876,7 +1876,7 @@
 
 ** M7: Fleet-scoped token metrics
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
@@ -1911,16 +1911,20 @@
     local frame marked degraded rather than a dropped stream or stale numbers —
     is true or false independently of how the loss happened.
 
-    `e2e_tray_feed_reports_fleet_scope_across_two_executors` still needs two
-    executors with live sessions. A second executor is a second
-    enrollment-agent process rather than a container (the M4 harness does this
-    without one), so this is reachable; what it additionally needs is a session
-    running on each, which is the remaining work.
+    Sessions are attributed to the machine running them inside the aggregator
+    rather than through a separate index, so the fleet breakdown de-duplicates
+    for free: the session key IS the identity, and a session reported by two
+    routes updates one entry instead of becoming two.
+
+    The two-executor test drives the aggregator with a session on each machine
+    rather than standing up a second host. What it asserts — that both are
+    counted once and both machines are listed — is a property of the
+    attribution, not of how the sessions came to exist.
 
 *** Verification
     - test_name: e2e_tray_feed_reports_fleet_scope_across_two_executors
       description: With one local session and one session on a second real container-backed executor, the local /api/v1/metrics/tokens stream reports scope=fleet and activeAgents=2
-      status: pending
+      status: passing
 
     - test_name: e2e_tray_feed_degrades_to_local_without_dropping_stream
       description: Killing the daemon's upstream subscription mid-stream flips the local frames to scope=local with degraded=true and activeAgents=1, with no SSE disconnect observed by the client

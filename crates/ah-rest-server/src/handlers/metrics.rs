@@ -73,12 +73,17 @@ fn build_stream(
             Some(org_id) => aggregator.snapshot_for_tenant(org_id),
             None => aggregator.snapshot(),
         };
-        // This server aggregates only what it can see. When a fleet was asked
-        // for, the honest answer from here is a local frame labelled as such;
-        // the daemon is what subscribes upstream and re-publishes a real fleet
-        // frame on its own endpoint.
+        // A fleet frame when this server can see sessions on more than its own
+        // host, and a truthful local one when it cannot. The distinction is
+        // whether any session has been ATTRIBUTED to a machine, not whether
+        // the caller asked: a server with no fleet answering an empty fleet
+        // frame would read as "your fleet is idle" when the truth is "you have
+        // no fleet".
         let snap = if fleet_requested {
-            crate::tray_metrics::fleetless_frame(local)
+            match aggregator.fleet_snapshot(org_id.as_deref()) {
+                Some(fleet) => fleet,
+                None => crate::tray_metrics::fleetless_frame(local),
+            }
         } else {
             local
         };

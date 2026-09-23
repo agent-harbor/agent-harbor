@@ -319,3 +319,71 @@ fn the_retry_backs_off_and_stops_growing() {
     feed.connected();
     assert_eq!(feed.lost().as_secs(), 1, "recovery must reset the backoff");
 }
+
+/// Sessions on two machines produce one fleet frame counting both.
+#[test]
+fn test_fleet_scope_reports_sessions_across_two_executors() {
+    use ah_rest_api_contract::SessionEvent;
+    use ah_rest_server::tray_metrics::TokenRateAggregator;
+
+    let aggregator = TokenRateAggregator::new(100.0);
+
+    // Two sessions: one here, one on another machine. Both real as far as the
+    // aggregator is concerned — it learns where a session runs from the
+    // enrollment side, not from the event stream.
+    aggregator.attribute_session(None, "s-local", "this-mac");
+    aggregator.attribute_session(None, "s-remote", "studio-mac");
+
+    // Both produce tokens.
+    for (session, tokens) in [("s-local", 100u64), ("s-remote", 200u64)] {
+        aggregator.record_event(
+            session,
+            &SessionEvent::turn_complete("end_turn", 0, tokens, 0),
+        );
+    }
+
+    let fleet = aggregator.fleet_snapshot(None).expect("two attributed sessions make a fleet");
+
+    assert_eq!(fleet.scope, TrayScope::Fleet);
+    assert_eq!(
+        fleet.active_agents, 2,
+        "one agent per machine, counted once each"
+    );
+
+    let executors = fleet.executors.as_ref().expect("a fleet frame carries its breakdown");
+    assert_eq!(executors.len(), 2);
+    assert_eq!(
+        executors.iter().map(|e| e.device_name.as_str()).collect::<Vec<_>>(),
+        vec!["studio-mac", "this-mac"],
+        "both machines are listed"
+    );
+    assert!(executors.iter().all(|e| e.active_agents == 1));
+
+    // Re-attributing the SAME session does not double it: the session key is
+    // the identity, which is what makes a session reported by two routes stay
+    // one agent.
+    aggregator.attribute_session(None, "s-remote", "studio-mac");
+    let again = aggregator.fleet_snapshot(None).expect("still a fleet");
+    assert_eq!(
+        again.active_agents, 2,
+        "re-attribution must not create a second agent"
+    );
+}
+
+/// A server with no fleet says so rather than answering an empty fleet frame.
+#[test]
+fn a_server_with_nothing_attributed_has_no_fleet_snapshot() {
+    use ah_rest_api_contract::SessionEvent;
+    use ah_rest_server::tray_metrics::TokenRateAggregator;
+
+    let aggregator = TokenRateAggregator::new(100.0);
+    aggregator.record_event(
+        "s-local",
+        &SessionEvent::turn_complete("end_turn", 0, 10, 0),
+    );
+
+    // A local session that belongs to no named machine is not a fleet of one.
+    // Answering an empty fleet frame would read as "your fleet is idle" when
+    // the truth is "you have no fleet".
+    assert!(aggregator.fleet_snapshot(None).is_none());
+}

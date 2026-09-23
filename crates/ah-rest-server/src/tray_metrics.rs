@@ -105,6 +105,13 @@ struct SessionTokenState {
     last_activity_ms: u64,
     /// Cached active flag refreshed by [`TokenRateAggregator::snapshot`].
     is_active: bool,
+    /// Which machine is running this session (Fleet-Connect M7).
+    ///
+    /// Recorded here rather than in a separate index so the fleet breakdown
+    /// de-duplicates for free: the session key IS the identity, so a session
+    /// reported by two routes updates one entry instead of becoming two.
+    /// `None` means this server's own host.
+    device_name: Option<String>,
 }
 
 type SessionMetricKey = (Option<String>, String);
@@ -160,6 +167,101 @@ impl TokenRateAggregator {
     /// Feed a tenant-scoped `SessionEvent` into the aggregator. Multi-tenant
     /// REST surfaces must use tenant snapshots so one tenant cannot observe
     /// another tenant's token activity.
+    /// Note which machine a session runs on (Fleet-Connect M7).
+    ///
+    /// Separate from recording an event because the mapping arrives from the
+    /// enrollment side rather than from the session's own event stream, and
+    /// because a session that has produced no tokens yet is still a session
+    /// the fleet breakdown should list.
+    pub fn attribute_session(&self, org_id: Option<&str>, session_id: &str, device_name: &str) {
+        let mut guard = self.inner.per_session.lock().expect("per_session mutex");
+        let key = (org_id.map(str::to_owned), session_id.to_string());
+        let state = guard.entry(key).or_insert_with(|| SessionTokenState {
+            samples: VecDeque::new(),
+            last_activity_ms: current_unix_ms(),
+            is_active: false,
+            device_name: None,
+        });
+        state.device_name = Some(device_name.to_owned());
+    }
+
+    /// A fleet frame: this tenant's sessions grouped by the machine running
+    /// them (Fleet-Connect M7).
+    ///
+    /// Returns `None` when no session has been attributed to a machine — a
+    /// server with no fleet answers `local` rather than an empty fleet frame,
+    /// which would read as "your fleet is idle" when the truth is "you have
+    /// no fleet".
+    pub fn fleet_snapshot(&self, org_id: Option<&str>) -> Option<TrayActivity> {
+        let now_ms = current_unix_ms();
+        let mut guard = self.inner.per_session.lock().expect("per_session mutex");
+        let active_threshold_ms = self.inner.active_threshold.as_millis() as u64;
+        let window_start_ms = now_ms.saturating_sub(TOKEN_RATE_WINDOW.as_millis() as u64);
+
+        let mut per_device: std::collections::BTreeMap<String, (u32, f64)> =
+            std::collections::BTreeMap::new();
+        let mut any_attributed = false;
+        let mut total_agents = 0u32;
+        let mut total_tokens = 0u64;
+
+        for ((session_org, _session_id), state) in guard.iter_mut() {
+            if session_org.as_deref() != org_id {
+                continue;
+            }
+            prune(state, now_ms);
+            let active = now_ms.saturating_sub(state.last_activity_ms) <= active_threshold_ms;
+            state.is_active = active;
+            if !active {
+                continue;
+            }
+            let tokens: u64 = state
+                .samples
+                .iter()
+                .filter(|sample| sample.ts_ms >= window_start_ms)
+                .map(|sample| sample.delta_tokens)
+                .sum();
+
+            total_agents += 1;
+            total_tokens += tokens;
+
+            if let Some(device) = &state.device_name {
+                any_attributed = true;
+                let entry = per_device.entry(device.clone()).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += tokens as f64 / TOKEN_RATE_WINDOW.as_secs_f64();
+            }
+        }
+
+        if !any_attributed {
+            return None;
+        }
+
+        let executors = per_device
+            .into_iter()
+            .map(
+                |(device_name, (active_agents, tokens_per_sec))| ExecutorActivity {
+                    device_name,
+                    active_agents,
+                    tokens_per_sec,
+                    // Attribution only survives while the machine reports; a
+                    // session still counted here is on a machine still talking.
+                    online: true,
+                },
+            )
+            .collect();
+
+        Some(TrayActivity {
+            active_agents: total_agents,
+            tokens_per_sec: total_tokens as f64 / TOKEN_RATE_WINDOW.as_secs_f64(),
+            target_tokens_per_sec: self.inner.target_tokens_per_sec,
+            idle_since_ms: None,
+            rate_history: None,
+            scope: TrayScope::Fleet,
+            degraded: None,
+            executors: Some(executors),
+        })
+    }
+
     pub fn record_event_for_tenant(
         &self,
         org_id: impl AsRef<str>,
@@ -181,6 +283,7 @@ impl TokenRateAggregator {
             samples: VecDeque::new(),
             last_activity_ms: 0,
             is_active: false,
+            device_name: None,
         });
         if delta > 0 {
             state.samples.push_back(TokenSample {
