@@ -162,6 +162,9 @@ fn legacy_platform_default_pid_path() -> PathBuf {
 /// `~/Library/Caches/io.agentharbor/daemon.sock`. Windows uses
 /// `%LOCALAPPDATA%/AgentHarbor/daemon.sock`.
 pub fn default_control_socket_path() -> PathBuf {
+    if let Ok(sock_dir) = std::env::var("AH_SOCKET_DIR") {
+        return PathBuf::from(sock_dir).join("daemon.sock");
+    }
     if let Ok(ah_home) = std::env::var("AH_HOME") {
         return PathBuf::from(ah_home).join("daemon.sock");
     }
@@ -173,7 +176,16 @@ pub fn default_control_socket_path() -> PathBuf {
             .join("Library")
             .join("Caches")
             .join("io.agentharbor");
-        with_worktree_isolation(app_dir).join("daemon.sock")
+        let candidate = with_worktree_isolation(app_dir).join("daemon.sock");
+        if candidate.as_os_str().len() < 104 {
+            candidate
+        } else {
+            let fallback_dir = PathBuf::from("/tmp").join("io.agentharbor");
+            match get_worktree_suffix() {
+                Some(suffix) => fallback_dir.join(suffix).join("daemon.sock"),
+                None => fallback_dir.join("daemon.sock"),
+            }
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -190,7 +202,16 @@ pub fn default_control_socket_path() -> PathBuf {
             .or_else(dirs::data_local_dir)
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("agentharbor");
-        with_worktree_isolation(app_dir).join("daemon.sock")
+        let candidate = with_worktree_isolation(app_dir).join("daemon.sock");
+        if candidate.as_os_str().len() < 108 {
+            candidate
+        } else {
+            let fallback_dir = PathBuf::from("/tmp").join("io.agentharbor");
+            match get_worktree_suffix() {
+                Some(suffix) => fallback_dir.join(suffix).join("daemon.sock"),
+                None => fallback_dir.join("daemon.sock"),
+            }
+        }
     }
 }
 

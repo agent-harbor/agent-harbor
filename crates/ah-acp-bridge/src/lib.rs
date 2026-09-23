@@ -1300,16 +1300,32 @@ fn with_worktree_isolation(app_dir: PathBuf) -> PathBuf {
 }
 
 pub fn default_uds_path() -> PathBuf {
+    if let Ok(sock_dir) = std::env::var("AH_SOCKET_DIR") {
+        return PathBuf::from(sock_dir).join("acp.sock");
+    }
+    if let Ok(ah_home) = std::env::var("AH_HOME") {
+        return PathBuf::from(ah_home).join("acp.sock");
+    }
+
     #[cfg(target_os = "macos")]
     {
-        with_worktree_isolation(
+        let preferred = with_worktree_isolation(
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("Library")
                 .join("Caches")
                 .join("io.agentharbor"),
         )
-        .join("acp.sock")
+        .join("acp.sock");
+        if preferred.as_os_str().len() < 104 {
+            preferred
+        } else {
+            let fallback_dir = PathBuf::from("/tmp").join("io.agentharbor");
+            match ah_domain_types::workspace::get_worktree_suffix() {
+                Some(suffix) => fallback_dir.join(suffix).join("acp.sock"),
+                None => fallback_dir.join("acp.sock"),
+            }
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -1327,13 +1343,22 @@ pub fn default_uds_path() -> PathBuf {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        with_worktree_isolation(
+        let preferred = with_worktree_isolation(
             dirs::runtime_dir()
                 .or_else(dirs::data_local_dir)
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join("agentharbor"),
         )
-        .join("acp.sock")
+        .join("acp.sock");
+        if preferred.as_os_str().len() < 108 {
+            preferred
+        } else {
+            let fallback_dir = PathBuf::from("/tmp").join("io.agentharbor");
+            match ah_domain_types::workspace::get_worktree_suffix() {
+                Some(suffix) => fallback_dir.join(suffix).join("acp.sock"),
+                None => fallback_dir.join("acp.sock"),
+            }
+        }
     }
 }
 
@@ -1410,6 +1435,8 @@ mod tests {
         }
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Verifies that default UDS path ends with acp.sock filename.
     #[test]
     fn default_uds_path_uses_expected_filename() {
@@ -1430,16 +1457,30 @@ mod tests {
     /// the old unconditional path fails everywhere.
     #[test]
     fn default_uds_path_is_worktree_isolated_in_dev_mode() {
-        // `get_worktree_suffix()` reads AH_DEV_MODE, so drive it explicitly and
-        // read the expected suffix while it is still set — reading it after the
-        // reset would yield `None` and make the check vacuous.
+        let _guard = ENV_LOCK.lock().expect("env lock");
         let restore = std::env::var_os("AH_DEV_MODE");
-        unsafe { std::env::set_var("AH_DEV_MODE", "1") };
+        let prev_sock_dir = std::env::var_os("AH_SOCKET_DIR");
+        let prev_home = std::env::var_os("AH_HOME");
+        unsafe {
+            std::env::remove_var("AH_SOCKET_DIR");
+            std::env::remove_var("AH_HOME");
+            std::env::set_var("AH_DEV_MODE", "1");
+        }
         let isolated = default_uds_path();
         let suffix = ah_domain_types::workspace::get_worktree_suffix();
-        match restore {
-            Some(value) => unsafe { std::env::set_var("AH_DEV_MODE", value) },
-            None => unsafe { std::env::remove_var("AH_DEV_MODE") },
+        unsafe {
+            match restore {
+                Some(value) => std::env::set_var("AH_DEV_MODE", value),
+                None => std::env::remove_var("AH_DEV_MODE"),
+            }
+            match prev_sock_dir {
+                Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
+                None => std::env::remove_var("AH_SOCKET_DIR"),
+            }
+            match prev_home {
+                Some(value) => std::env::set_var("AH_HOME", value),
+                None => std::env::remove_var("AH_HOME"),
+            }
         }
 
         // Only assert when this checkout actually resolves a worktree
@@ -1528,6 +1569,33 @@ mod tests {
                 );
             }
             other => panic!("Expected ToolResult, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn default_uds_path_honors_env_overrides() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let prev_sock_dir = std::env::var("AH_SOCKET_DIR").ok();
+        let prev_home = std::env::var("AH_HOME").ok();
+
+        unsafe { std::env::set_var("AH_SOCKET_DIR", "/custom/sockets") };
+        assert_eq!(default_uds_path(), PathBuf::from("/custom/sockets").join("acp.sock"));
+
+        unsafe {
+            std::env::remove_var("AH_SOCKET_DIR");
+            std::env::set_var("AH_HOME", "/custom/ah-home");
+        }
+        assert_eq!(default_uds_path(), PathBuf::from("/custom/ah-home").join("acp.sock"));
+
+        unsafe {
+            match prev_sock_dir {
+                Some(v) => std::env::set_var("AH_SOCKET_DIR", v),
+                None => std::env::remove_var("AH_SOCKET_DIR"),
+            }
+            match prev_home {
+                Some(v) => std::env::set_var("AH_HOME", v),
+                None => std::env::remove_var("AH_HOME"),
+            }
         }
     }
 }
