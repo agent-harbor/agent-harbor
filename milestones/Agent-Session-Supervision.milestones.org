@@ -3706,22 +3706,22 @@
     - test_name: test_sqlite_native_relative_special_names_remain_filenames
       description: Pure filename/options/memory/lock identity regression qualifies native SQLite-special basenames rather than interpreting them as memory or file URIs. Windows parsing evidence is not Unix literal-file persistence evidence.
       file: crates/ah-local-db/src/connection.rs
-      status: passing
+      status: passing 2026-09-23; ported from campaign/windows-diy-20260918 onto c5a99fc88, executed on Windows (nextest) and Linux (eli-wsl, cargo test). Control that lets a literal :memory: basename count as memory fails on literal basename selected memory. Unix literal-file persistence is not exercised by this test; macOS not run.
 
     - test_name: test_sqlite_canonical_filename_url_keeps_lock_and_runtime_identity
       description: Preserves the exact Win32 canonical native filename across typed serialization, migration lock selection and SQLx runtime parsing; includes literal percent/hash/space characters. Final DB package LRahO4 passes 376/376; higher daemon/CLI startup remains separate.
       file: crates/ah-local-db/src/connection.rs
-      status: passing
+      status: passing 2026-09-23; ported onto c5a99fc88; #[cfg(windows)], so executed on Windows only (nextest) and absent from Linux/macOS builds. Control dropping the \\?\ prefix in sqlite_connect_options fails on migration file identity differs from intended canonical filename. The LRahO4 376/376 figure above is campaign-branch evidence, not reproduced here.
 
     - test_name: test_sqlite_uri_memory_queries_and_encoded_names_agree
       description: Keeps memory/query, relative native URI and ordinary/nested encoded Windows drive filenames coherent without filesystem mutation; rejects ambiguous drive-relative URI forms. Encoded-drive RED42gVGd corrected; final DB package LRahO4 passes 376/376.
       file: crates/ah-local-db/src/connection.rs
-      status: passing
+      status: passing 2026-09-23; ported onto c5a99fc88, executed on Windows (nextest; drive-URI cases included) and Linux (eli-wsl; Windows-only drive cases compiled out). Control removing nested file: percent decoding fails on file query/encoding identity mismatch. The LRahO4 376/376 figure above is campaign-branch evidence, not reproduced here.
 
     - test_name: test_sqlite_native_filename_persists_at_exact_path_across_reopen
       description: Actual migrations and AnyPool writes create the exact intended native file and adjacent lock; typed non-verbatim, nested native URI and encoded ordinary drive URL reopen the same value without creating another filesystem namespace. Final package NNGdxc passes375/375; expanded persistence log93c53617 is1666 bytes.
       file: crates/ah-local-db/src/connection.rs
-      status: passing
+      status: passing 2026-09-23; ported onto c5a99fc88, executed on Windows (nextest) and Linux (eli-wsl). Control removing nested file: percent decoding fails on reopen decoded a different exact filename; control building the runtime AnyPool from the raw URL fails at runtime-pool connect (configuration error), not on a filename assertion. The NNGdxc 375/375 figure above is campaign-branch evidence; macOS not run.
 
     - test_name: test_session_supervision_obligation_store_round_trip
       description: Round-trips every desired/liveness/recovery/terminal state and the redacted launch capsule through SQLite and PostgreSQL with equivalent semantics.

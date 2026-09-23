@@ -116,45 +116,128 @@ pub fn sqlite_url_from_path(path: &Path) -> crate::Result<String> {
         .to_string())
 }
 
+/// Parse a SQLite URL into the connect options SQLx will open.
+///
+/// This is the single place a SQLite URL becomes `SqliteConnectOptions`: the
+/// migration lock path, the in-memory decision, the migration pool and the
+/// runtime pool's normalized URL all derive from its result, so they cannot
+/// disagree about which file is opened.
+///
+/// On Windows, `sqlite:\\?\C:\...` (a native canonical path concatenated after
+/// the scheme, as existing daemon callers do) is defined as a native filename:
+/// its namespace `?` and any literal `%`/`#` are path data. Only a SUBSEQUENT
+/// `?` starts ordinary SQLx query options.
+fn sqlite_connect_options(url: &str) -> crate::Result<SqliteConnectOptions> {
+    #[cfg(windows)]
+    if let Some(native) = url.strip_prefix(r"sqlite:\\?\") {
+        let (filename, query) =
+            native.split_once('?').map_or((native, None), |(p, q)| (p, Some(q)));
+        let path = PathBuf::from(format!(r"\\?\{filename}"));
+        let encoded = sqlite_url_from_path(&path)?;
+        let mut options_url = SqliteConnectOptions::from_str(&encoded)?.to_url_lossy();
+        if let Some(query) = query {
+            options_url.set_query(Some(query));
+        }
+        return SqliteConnectOptions::from_str(options_url.as_str()).map_err(Into::into);
+    }
+    SqliteConnectOptions::from_str(url).map_err(Into::into)
+}
+
+/// Decode SQLite's native `file:` layer, which remains inside SQLx's filename.
+///
+/// SQLx keeps a leading `file:` as part of the filename it hands to
+/// `sqlite3_open_v2`, and the bundled SQLite is built with `SQLITE_USE_URI`,
+/// so SQLite itself then parses that filename as a URI. Unlike a generic file
+/// URL, `file:relative` stays relative. SQLite ignores fragments and applies
+/// its own percent decoding after SQLx's URL decoding.
+/// <https://www.sqlite.org/uri.html#the_uri_path>
+fn sqlite_native_uri_options(
+    options: &SqliteConnectOptions,
+) -> crate::Result<Option<SqliteConnectOptions>> {
+    let Some(uri) = options.get_filename().to_str().and_then(|name| name.strip_prefix("file:"))
+    else {
+        return Ok(None);
+    };
+    let uri = uri.split('#').next().unwrap_or_default();
+    let mut path_and_query = uri.to_owned();
+    if let Some(authority_path) = uri.strip_prefix("//") {
+        let (authority, path) = authority_path.split_once('/').unwrap_or((authority_path, ""));
+        if !authority.is_empty() && authority != "localhost" {
+            return Err(crate::Error::generic(
+                "SQLite file URI authority must be empty or localhost",
+            ));
+        }
+        path_and_query = format!("/{path}");
+    }
+    Ok(Some(SqliteConnectOptions::from_str(&format!(
+        "sqlite:{path_and_query}"
+    ))?))
+}
+
+/// Match SQLite's Windows VFS after every URI layer has decoded its filename.
+/// This is shared by ordinary SQLx URLs and SQLite's nested native file: URIs.
+fn sqlite_storage_path(path: &Path) -> crate::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        // SQLite's Windows VFS applies its drive-prefix rule to the DECODED
+        // filename, after native URI parsing. An encoded colon/slash must not
+        // leave our lock rooted at /C: while SQLite opens C: instead.
+        let filename = path
+            .to_str()
+            .ok_or_else(|| crate::Error::generic("SQLite file URI filename must be UTF-8"))?;
+        if filename.as_bytes().first() == Some(&b'/')
+            && filename.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+            && filename.as_bytes().get(2) == Some(&b':')
+        {
+            if !matches!(filename.as_bytes().get(3), Some(b'/' | b'\\')) {
+                return Err(crate::Error::generic(
+                    "SQLite Windows drive URI must use an absolute /X:/ path",
+                ));
+            }
+            return Ok(PathBuf::from(&filename[1..]));
+        }
+    }
+    Ok(path.to_owned())
+}
+
+fn sqlite_options_are_memory(options: &SqliteConnectOptions) -> crate::Result<bool> {
+    let is_memory = |options: &SqliteConnectOptions| {
+        options
+            .to_url_lossy()
+            .query_pairs()
+            .any(|(key, value)| key == "mode" && value == "memory")
+    };
+    Ok(is_memory(options) || sqlite_native_uri_options(options)?.as_ref().is_some_and(is_memory))
+}
+
 /// The file behind a SQLite URL, or `None` for in-memory databases.
 ///
-/// Parsed by SQLx itself (`SqliteConnectOptions::from_str`) rather than by
-/// hand, so `sqlite:` and `sqlite://` forms, percent-encoded paths (which
-/// [`sqlite_url_from_path`] produces) and `file:` prefixes all resolve to the
-/// same file SQLx will open. This path is what the migration lock is derived
-/// from and what a legacy database deletion removes, so it must never name a
-/// different file than the one being opened.
-fn sqlite_file_path_from_url(url: &str) -> Option<PathBuf> {
-    if sqlite_url_is_memory(url) {
-        return None;
+/// Derived from [`sqlite_connect_options`] rather than by hand, so `sqlite:`
+/// and `sqlite://` forms, percent-encoded paths (which
+/// [`sqlite_url_from_path`] produces) and nested native `file:` URIs all
+/// resolve to the same file SQLite will open. This path is what the migration
+/// lock is derived from and what a legacy database deletion removes, so it
+/// must never name a different file than the one being opened. An
+/// unparseable URL is an error, never a silent "no file" that would skip the
+/// migration lock.
+fn sqlite_file_path_from_url(url: &str) -> crate::Result<Option<PathBuf>> {
+    if !url.starts_with("sqlite:") {
+        return Ok(None);
     }
-    let options = SqliteConnectOptions::from_str(url).ok()?;
-    let filename = options.get_filename();
-    if filename.as_os_str().is_empty() {
-        return None;
+    let options = sqlite_connect_options(url)?;
+    if sqlite_options_are_memory(&options)? || options.get_filename().as_os_str().is_empty() {
+        return Ok(None);
     }
-    Some(filename.to_path_buf())
+    Ok(Some(sqlite_storage_path(
+        sqlite_native_uri_options(&options)?.as_ref().unwrap_or(&options).get_filename(),
+    )?))
 }
 
-/// Strip the `sqlite://` / `sqlite:` scheme exactly as SQLx's parser does.
-fn sqlite_url_without_scheme(url: &str) -> Option<&str> {
-    if let Some(rest) = url.strip_prefix("sqlite://") {
-        return Some(rest);
+fn sqlite_url_is_memory(url: &str) -> crate::Result<bool> {
+    if !url.starts_with("sqlite:") {
+        return Ok(false);
     }
-    url.strip_prefix("sqlite:")
-}
-
-fn sqlite_url_is_memory(url: &str) -> bool {
-    let Some(raw_path) = sqlite_url_without_scheme(url) else {
-        return false;
-    };
-    let (raw_path, query) =
-        raw_path.split_once('?').map_or((raw_path, ""), |(path, query)| (path, query));
-    if query.split('&').any(|part| part == "mode=memory") {
-        return true;
-    }
-    let raw_path = raw_path.strip_prefix("file:").unwrap_or(raw_path);
-    raw_path == ":memory:" || raw_path.starts_with(":memory:?")
+    sqlite_options_are_memory(&sqlite_connect_options(url)?)
 }
 
 fn unique_sqlite_memory_url() -> String {
@@ -174,7 +257,7 @@ fn sqlite_migration_lock_path(db_path: &Path) -> PathBuf {
 }
 
 async fn acquire_sqlite_migration_lock(url: &str) -> crate::Result<Option<std::fs::File>> {
-    let Some(db_path) = sqlite_file_path_from_url(url) else {
+    let Some(db_path) = sqlite_file_path_from_url(url)? else {
         return Ok(None);
     };
     let lock_path = sqlite_migration_lock_path(&db_path);
@@ -282,7 +365,7 @@ fn sqlite_journal_mode_requires_wal_transition(current_mode: &str) -> bool {
 ///   call so SQLite installs the busy handler before SQLx executes any of
 ///   these PRAGMAs.
 fn sqlite_migration_connect_options(url: &str) -> crate::Result<SqliteConnectOptions> {
-    Ok(SqliteConnectOptions::from_str(url)
+    Ok(sqlite_connect_options(url)
         .map_err(|e| crate::Error::generic(format!("Invalid SQLite URL: {}", e)))?
         .create_if_missing(true)
         .busy_timeout(SQLITE_BUSY_TIMEOUT)
@@ -347,7 +430,7 @@ async fn recreate_legacy_sqlite_database(
             "in-memory SQLite database is a legacy database ({evidence}) and cannot be recreated"
         )));
     }
-    let db_path = sqlite_file_path_from_url(migration_url).ok_or_else(|| {
+    let db_path = sqlite_file_path_from_url(migration_url)?.ok_or_else(|| {
         crate::Error::generic(format!(
             "cannot resolve the SQLite file behind {migration_url} to recreate it"
         ))
@@ -979,9 +1062,22 @@ impl Database {
                 crate::Error::generic(format!("Unsupported database URL: {}", url))
             })?;
 
+            let anonymous_memory = backend == DatabaseBackend::Sqlite && url.ends_with(":memory:");
+            // Normalize a SQLite URL once, through `sqlite_connect_options`,
+            // before ANY path mutation or pool construction. The directory
+            // creation, the migration lock, the migration pool and the runtime
+            // AnyPool below all consume this one normalized URL, so no
+            // independent parse can select a different file.
+            let normalized_url = if backend == DatabaseBackend::Sqlite {
+                sqlite_connect_options(url)?.to_url_lossy().to_string()
+            } else {
+                url.to_owned()
+            };
+            let url = normalized_url.as_str();
+
             // For SQLite file paths, ensure parent directory exists
             if backend == DatabaseBackend::Sqlite {
-                if let Some(path) = sqlite_file_path_from_url(url) {
+                if let Some(path) = sqlite_file_path_from_url(url)? {
                     if let Some(parent) =
                         path.parent().filter(|parent| !parent.as_os_str().is_empty())
                     {
@@ -1003,7 +1099,7 @@ impl Database {
             // For in-memory databases, we use SQLite's shared memory mode to ensure
             // the database persists across connections. The format is:
             // "sqlite:file::memory:?mode=memory&cache=shared"
-            let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url);
+            let is_in_memory = backend == DatabaseBackend::Sqlite && sqlite_url_is_memory(url)?;
 
             let migration_url = if backend == DatabaseBackend::Sqlite {
                 if is_in_memory {
@@ -1012,7 +1108,7 @@ impl Database {
                     // test database share the same cache; a unique name still lets
                     // the migration pool and runtime AnyPool share this database
                     // without leaking rows across independent server instances.
-                    if url.ends_with(":memory:") {
+                    if anonymous_memory {
                         unique_sqlite_memory_url()
                     } else {
                         url.to_string()
@@ -1089,7 +1185,7 @@ impl Database {
 
             // Now create the AnyPool connection
             // Use the same migration URL to ensure we connect to the same database
-            let final_url = if backend == DatabaseBackend::Sqlite && url.ends_with(":memory:") {
+            let final_url = if backend == DatabaseBackend::Sqlite {
                 &migration_url
             } else {
                 url
@@ -1692,6 +1788,7 @@ pub struct PoolStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -1727,6 +1824,394 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_sqlite_native_relative_special_names_remain_filenames() {
+        let mut log = TestLog::new("sqlite-relative-native-special-names");
+        log.record("starting no-I/O native basename versus SQLite sentinel regression");
+        let result = (|| -> anyhow::Result<()> {
+            for native in [
+                ":memory:",
+                "file:literal%20name#part",
+                "file:relative?mode=memory",
+            ] {
+                let expected = Path::new(".").join(native);
+                let url = sqlite_url_from_path(Path::new(native))?;
+                let actual = sqlite_file_path_from_url(&url)?;
+                log.record(format!("native={native:?}; url={url}; decoded={actual:?}"));
+                anyhow::ensure!(
+                    !sqlite_url_is_memory(&url)?,
+                    "literal basename selected memory"
+                );
+                anyhow::ensure!(
+                    actual == Some(expected.clone()),
+                    "native basename interpreted as SQLite URI"
+                );
+                let options = sqlite_connect_options(&url)?;
+                anyhow::ensure!(
+                    options.get_filename() == expected,
+                    "runtime filename differs from native lock path"
+                );
+                anyhow::ensure!(
+                    sqlite_url_from_path(&expected)? == url,
+                    "explicit qualification changed native filename semantics"
+                );
+            }
+            let ordinary = sqlite_url_from_path(Path::new("ordinary.db"))?;
+            anyhow::ensure!(
+                sqlite_file_path_from_url(&ordinary)? == Some(PathBuf::from("ordinary.db")),
+                "ordinary relative filename changed"
+            );
+            anyhow::ensure!(
+                sqlite_url_is_memory("sqlite::memory:")?,
+                "explicit URI memory semantics changed"
+            );
+            Ok(())
+        })();
+        log.record(format!("result={result:#?}"));
+        result.expect("native special basename identity failed; inspect unique log");
+    }
+
+    /// A canonical Windows filename is not a URL: its namespace question mark
+    /// and percent characters must remain path data for every pool and lock.
+    /// This pure boundary check precedes any database/directory mutation.
+    #[cfg(windows)]
+    #[test]
+    fn test_sqlite_canonical_filename_url_keeps_lock_and_runtime_identity() {
+        let mut log = TestLog::new("canonical-sqlite-url-identity");
+        log.record("starting raw/encoded canonical SQLite identity regression");
+        let result = (|| -> anyhow::Result<()> {
+            let directory = tempfile::tempdir()?;
+            let base = directory.path().canonicalize()?;
+            let plain = base.join("state.sqlite");
+            let encoded = base.join("percent%20literal # & space").join("state.sqlite");
+            for (expected, url) in [
+                (plain.clone(), format!("sqlite:{}", plain.display())),
+                (
+                    encoded.clone(),
+                    format!("sqlite:{}?cache=shared", encoded.display()),
+                ),
+                (
+                    encoded.clone(),
+                    SqliteConnectOptions::new()
+                        .filename(&encoded)
+                        .create_if_missing(true)
+                        .to_url_lossy()
+                        .to_string(),
+                ),
+            ] {
+                let actual = sqlite_file_path_from_url(&url)?;
+                log.record(format!(
+                    "url={url}; expected={expected:?}; actual={actual:?}"
+                ));
+                anyhow::ensure!(
+                    actual.as_ref() == Some(&expected),
+                    "migration file identity differs from intended canonical filename"
+                );
+                let lock = sqlite_migration_lock_path(actual.as_ref().unwrap());
+                let normalized = sqlite_connect_options(&url)?.to_url_lossy();
+                let runtime = SqliteConnectOptions::from_str(normalized.as_str())?;
+                anyhow::ensure!(
+                    runtime.get_filename() == expected,
+                    "runtime pool filename differs from lock/migration filename"
+                );
+                anyhow::ensure!(
+                    lock == expected.with_file_name("state.sqlite.migrate.lock"),
+                    "migration lock selected a different directory"
+                );
+            }
+            Ok(())
+        })();
+        log.record(format!("result={result:#?}"));
+        result.expect("canonical SQLite identity failed; inspect unique log");
+    }
+
+    /// Standard URI queries and percent encoding use SQLx's parser, not the
+    /// native-Windows compatibility rule. This test mutates no filesystem.
+    #[test]
+    fn test_sqlite_uri_memory_queries_and_encoded_names_agree() {
+        let mut log = TestLog::new("sqlite-uri-query-identity");
+        log.record("starting SQLite memory/query/encoding regression");
+        let result = (|| -> anyhow::Result<()> {
+            for url in [
+                "sqlite::memory:",
+                "sqlite://:memory:",
+                "sqlite:file::memory:?cache=shared",
+                "sqlite:file:unique?mode=memory&cache=shared",
+                "sqlite://unique?%6dode=memory&cache=private",
+            ] {
+                log.record(format!("memory URI={url}"));
+                anyhow::ensure!(
+                    sqlite_url_is_memory(url)? && sqlite_file_path_from_url(url)?.is_none(),
+                    "memory URI acquired a file identity: {url}"
+                );
+            }
+            for (url, expected) in [
+                (
+                    "sqlite:relative%20name%2520%23.db?mode=rwc&cache=private",
+                    "relative name%20#.db",
+                ),
+                ("sqlite://relative.db?cache=shared", "relative.db"),
+                ("sqlite:file:relative.db?mode=rwc", "relative.db"),
+                (
+                    "sqlite:file:relative%252520literal%2523.db?mode=rwc",
+                    "relative%20literal#.db",
+                ),
+                (
+                    "sqlite:file:relative.db%23ignored-fragment?mode=rwc",
+                    "relative.db",
+                ),
+            ] {
+                let actual = sqlite_file_path_from_url(url)?;
+                log.record(format!("file URI={url}; filename={actual:?}"));
+                anyhow::ensure!(
+                    actual == Some(PathBuf::from(expected)) && !sqlite_url_is_memory(url)?,
+                    "file query/encoding identity mismatch"
+                );
+            }
+            anyhow::ensure!(
+                sqlite_file_path_from_url("sqlite:relative.db?unknown=value").is_err(),
+                "invalid query silently bypassed migration locking"
+            );
+            #[cfg(windows)]
+            {
+                anyhow::ensure!(
+                    sqlite_file_path_from_url("sqlite:file:///C:/owned%2520path/state.db")?
+                        == Some(PathBuf::from("C:/owned path/state.db")),
+                    "SQLite Windows drive URI selected a relative path"
+                );
+                let encoded_drive = "sqlite:file:///C%253A/owned%2520path/state.db";
+                let actual = sqlite_file_path_from_url(encoded_drive)?;
+                log.record(format!(
+                    "encoded drive URI={encoded_drive}; filename={actual:?}"
+                ));
+                anyhow::ensure!(
+                    actual == Some(PathBuf::from("C:/owned path/state.db")),
+                    "encoded Windows drive lock differs from SQLite runtime path"
+                );
+                for url in [
+                    "sqlite:///C:/owned%20path/state.db",
+                    "sqlite:///C%3A/owned%20path/state.db",
+                ] {
+                    let actual = sqlite_file_path_from_url(url)?;
+                    log.record(format!("ordinary drive URI={url}; filename={actual:?}"));
+                    anyhow::ensure!(
+                        actual == Some(PathBuf::from("C:/owned path/state.db")),
+                        "ordinary SQLx drive URI differs from SQLite VFS filename"
+                    );
+                }
+                for malformed in [
+                    "sqlite:file:///C:relative.db",
+                    "sqlite:file:///C:",
+                    "sqlite:file:///C%253Arelative.db",
+                    "sqlite:file:///C%253A",
+                    "sqlite:///C%3Arelative.db",
+                ] {
+                    log.record(format!("rejecting ambiguous drive URI={malformed}"));
+                    anyhow::ensure!(
+                        sqlite_file_path_from_url(malformed).is_err(),
+                        "malformed drive URI became a drive-relative lock path"
+                    );
+                }
+            }
+            Ok(())
+        })();
+        log.record(format!("result={result:#?}"));
+        result.expect("SQLite URI identity failed; inspect unique log");
+    }
+
+    /// Actual migrations, AnyPool writes and reopen must share exactly the
+    /// native filename and adjacent lock, including URI-significant characters.
+    #[tokio::test]
+    async fn test_sqlite_native_filename_persists_at_exact_path_across_reopen() {
+        let mut log = TestLog::new("sqlite-native-file-persistence");
+        log.record("starting native SQLite migration/runtime/reopen regression");
+        let result = async {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let parent = root.join("percent%20literal # & space");
+            let path = parent.join("state.sqlite");
+            let typed = sqlite_url_from_path(&path)?;
+            #[cfg(windows)]
+            let first = format!("sqlite:{}?cache=shared", path.display());
+            #[cfg(not(windows))]
+            let first = typed.clone();
+            log.record(format!("intended={path:?}; first={first}; reopen={typed}"));
+            let db = Database::open(&first, &PoolConfig::default()).await?;
+            let write = async {
+                anyhow::ensure!(
+                    path.is_file(),
+                    "migration created a different database filename"
+                );
+                anyhow::ensure!(
+                    parent.join("state.sqlite.migrate.lock").is_file(),
+                    "migration lock was not adjacent to exact database"
+                );
+                let (_, _, actual): (i64, String, String) =
+                    sqlx::query_as("PRAGMA database_list").fetch_one(db.pool()).await?;
+                log.record(format!("runtime database_list filename={actual:?}"));
+                anyhow::ensure!(
+                    Path::new(&actual).canonicalize()? == path.canonicalize()?,
+                    "runtime pool opened a different file"
+                );
+                sqlx::query("CREATE TABLE native_path_probe (value INTEGER NOT NULL)")
+                    .execute(db.pool())
+                    .await?;
+                sqlx::query("INSERT INTO native_path_probe VALUES (731)")
+                    .execute(db.pool())
+                    .await?;
+                anyhow::Ok(())
+            }
+            .await;
+            db.close().await;
+            write?;
+            // Known filename callers need the same identity even without the
+            // Win32 verbatim prefix; ordinary URLs must not be guessed raw.
+            #[cfg(windows)]
+            let ordinary_path = PathBuf::from(
+                path.to_str()
+                    .context("UTF-8 fixture path")?
+                    .strip_prefix(r"\\?\")
+                    .context("canonical Win32 fixture prefix")?,
+            );
+            #[cfg(not(windows))]
+            let ordinary_path = path.clone();
+            let ordinary =
+                Database::open_sqlite_path(&ordinary_path, &PoolConfig::default()).await?;
+            let ordinary_value =
+                sqlx::query_scalar::<_, i64>("SELECT value FROM native_path_probe")
+                    .fetch_one(ordinary.pool())
+                    .await;
+            ordinary.close().await;
+            anyhow::ensure!(
+                ordinary_value? == 731,
+                "native non-verbatim filename changed database"
+            );
+            log.record(format!(
+                "native non-verbatim reopen persisted value: {ordinary_path:?}"
+            ));
+            // A nested SQLite file: URI incurs SQLx decoding followed by the
+            // SQLite URI layer. Both must still select the same literal '%20'.
+            let encoded_filename = typed
+                .strip_prefix("sqlite://")
+                .context("SQLx serialized URL prefix")?
+                .split('?')
+                .next()
+                .unwrap();
+            let native_uri = SqliteConnectOptions::new()
+                .filename(format!("file:{encoded_filename}"))
+                .create_if_missing(true)
+                .to_url_lossy()
+                .to_string();
+            let reopen_urls = vec![(typed.clone(), path.clone()), (native_uri, path.clone())];
+            #[cfg(windows)]
+            let reopen_urls = {
+                let mut reopen_urls = reopen_urls;
+                let uri_path = ordinary_path
+                    .to_str()
+                    .context("UTF-8 ordinary fixture path")?
+                    .replace('\\', "/");
+                let encoded = sqlite_url_from_path(Path::new(&uri_path))?;
+                let encoded = encoded
+                    .strip_prefix("sqlite://")
+                    .context("SQLx serialized drive URI")?
+                    .split('?')
+                    .next()
+                    .unwrap();
+                reopen_urls.push((
+                    SqliteConnectOptions::new()
+                        .filename(format!("file:///{encoded}"))
+                        .create_if_missing(true)
+                        .to_url_lossy()
+                        .to_string(),
+                    PathBuf::from(&uri_path),
+                ));
+                reopen_urls.push((
+                    format!("sqlite:///{encoded}?mode=rwc"),
+                    PathBuf::from(&uri_path),
+                ));
+                reopen_urls
+            };
+            for (url, expected_path) in &reopen_urls {
+                let actual = sqlite_file_path_from_url(url)?.context("reopen file identity")?;
+                anyhow::ensure!(
+                    &actual == expected_path,
+                    "reopen decoded a different exact filename"
+                );
+                anyhow::ensure!(
+                    actual.canonicalize()? == path.canonicalize()?,
+                    "reopen lock selected a different filename"
+                );
+                let lock = sqlite_migration_lock_path(&sqlite_file_path_from_url(url)?.unwrap());
+                anyhow::ensure!(
+                    lock.canonicalize()?
+                        == parent.join("state.sqlite.migrate.lock").canonicalize()?,
+                    "reopen selected a different on-disk lock"
+                );
+                let reopened = Database::open(url, &PoolConfig::default()).await?;
+                let value = sqlx::query_scalar::<_, i64>("SELECT value FROM native_path_probe")
+                    .fetch_one(reopened.pool())
+                    .await;
+                reopened.close().await;
+                anyhow::ensure!(
+                    value? == 731,
+                    "reopened URL did not preserve data from native-path pool"
+                );
+                log.record(format!("reopen persisted exact value: {url}"));
+            }
+            let roots = std::fs::read_dir(&root)?.collect::<std::io::Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                roots.len() == 1 && roots[0].path() == parent,
+                "URL text created a second filesystem namespace"
+            );
+            anyhow::Ok(())
+        }
+        .await;
+        log.record(format!("result={result:#?}"));
+        result.expect("native SQLite persistence failed; inspect unique log");
+    }
+
+    /// `AnyConnectOptions::from_str` runs the URL through the WHATWG URL
+    /// parser, which silently drops ASCII tab/newline before SQLx sees the
+    /// filename; SQLx's own SQLite parser (used for the lock and migration
+    /// pool) keeps them. A raw `sqlite:` URL naming such a legal Unix filename
+    /// therefore parses on both paths yet names two different files, so the
+    /// runtime pool must be built from the normalized URL, never the raw one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sqlite_runtime_pool_opens_migrated_file_when_url_parsers_disagree() {
+        let mut log = TestLog::new("sqlite-runtime-url-parser-identity");
+        let result = async {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path().canonicalize()?;
+            let path = root.join("state\tprobe.sqlite");
+            let url = format!("sqlite:{}?mode=rwc", path.display());
+            log.record(format!("intended={path:?}; url={url:?}"));
+            let db = Database::open(&url, &PoolConfig::default()).await?;
+            let listed = sqlx::query_as::<_, (i64, String, String)>("PRAGMA database_list")
+                .fetch_one(db.pool())
+                .await;
+            db.close().await;
+            let (_, _, actual) = listed?;
+            log.record(format!("runtime database_list filename={actual:?}"));
+            anyhow::ensure!(
+                Path::new(&actual) == path,
+                "runtime pool opened a different file than the migrated one"
+            );
+            anyhow::ensure!(
+                root.join("state\tprobe.sqlite.migrate.lock").is_file(),
+                "migration lock was not adjacent to the runtime database"
+            );
+            anyhow::ensure!(
+                !root.join("stateprobe.sqlite").exists(),
+                "a URL parser created a tab-stripped sibling database"
+            );
+            anyhow::Ok(())
+        }
+        .await;
+        log.record(format!("result={result:#?}"));
+        result.expect("runtime/lock SQLite identity failed; inspect unique log");
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -2361,28 +2846,33 @@ mod tests {
         let path = std::path::Path::new("/tmp/ah space/daemon.sqlite");
         let from_path = sqlite_url_from_path(path).expect("url from path");
         assert!(from_path.starts_with("sqlite://"), "{from_path}");
+        let resolve = |url: &str| sqlite_file_path_from_url(url).expect("parse SQLite URL");
         assert_eq!(
-            sqlite_file_path_from_url(&from_path).as_deref(),
+            resolve(&from_path).as_deref(),
             Some(path),
             "percent-encoded sqlite:// URL must resolve to the original path"
         );
         assert_eq!(
-            sqlite_file_path_from_url("sqlite:/tmp/ah space/daemon.sqlite").as_deref(),
+            resolve("sqlite:/tmp/ah space/daemon.sqlite").as_deref(),
             Some(path)
         );
+        // SQLx keeps a literal `file:` prefix inside the filename it passes to
+        // `sqlite3_open_v2`, but the bundled SQLite is built with
+        // `SQLITE_USE_URI`, so SQLite opens the URI-decoded file. The lock
+        // path must name that same file, not a `file:`-prefixed sibling.
         assert_eq!(
-            sqlite_file_path_from_url("sqlite:file:/tmp/ah space/daemon.sqlite").as_deref(),
-            Some(std::path::Path::new("file:/tmp/ah space/daemon.sqlite")),
-            "SQLx keeps a literal file: prefix as part of the filename"
+            resolve("sqlite:file:/tmp/ah space/daemon.sqlite").as_deref(),
+            Some(path),
+            "a native file: URI must resolve to the file SQLite actually opens"
         );
-        assert_eq!(sqlite_file_path_from_url("sqlite::memory:"), None);
-        assert_eq!(sqlite_file_path_from_url("sqlite://:memory:"), None);
+        assert_eq!(resolve("sqlite::memory:"), None);
+        assert_eq!(resolve("sqlite://:memory:"), None);
         assert_eq!(
-            sqlite_file_path_from_url("sqlite:file:ah-memory-1?mode=memory&cache=shared"),
+            resolve("sqlite:file:ah-memory-1?mode=memory&cache=shared"),
             None
         );
-        assert!(sqlite_url_is_memory("sqlite://:memory:"));
-        assert!(!sqlite_url_is_memory(&from_path));
+        assert!(sqlite_url_is_memory("sqlite://:memory:").expect("parse memory URL"));
+        assert!(!sqlite_url_is_memory(&from_path).expect("parse file URL"));
     }
 
     #[test]
