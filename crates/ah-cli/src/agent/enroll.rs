@@ -1036,18 +1036,28 @@ async fn handle_attach_stream(
 ///
 /// Downstream is a straight copy: the executor forwards whatever the recorder
 /// produced, so a frame type it has never heard of still reaches a client that
-/// understands it. Upstream is filtered by mode, which is the one place the
-/// executor must look inside a frame.
-async fn pump_attach(
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
-    socket: tokio::net::UnixStream,
+/// understands it. Upstream is gated by mode, which is the one thing the
+/// executor must decide for itself rather than trust from the edge.
+///
+/// Generic over the stream types rather than written against `quinn` so the
+/// behaviour above can be tested against an in-memory pipe. A bridge that
+/// could only be exercised through a real QUIC handshake would be a bridge
+/// nobody tested.
+pub async fn pump_attach_generic<SendT, RecvT, SockT>(
+    mut send: SendT,
+    mut recv: RecvT,
+    socket: SockT,
     mode: ah_passthrough_protocol::attach::AttachMode,
-) -> Result<()> {
+) -> Result<()>
+where
+    SendT: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    RecvT: tokio::io::AsyncRead + Unpin + Send + 'static,
+    SockT: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     use ah_passthrough_protocol::attach::AttachMode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (mut socket_read, mut socket_write) = socket.into_split();
+    let (mut socket_read, mut socket_write) = tokio::io::split(socket);
 
     let downstream = async move {
         let mut buf = vec![0u8; 16 * 1024];
@@ -1058,6 +1068,7 @@ async fn pump_attach(
                     if send.write_all(&buf[..n]).await.is_err() {
                         return;
                     }
+                    let _ = send.flush().await;
                 }
             }
         }
@@ -1067,18 +1078,19 @@ async fn pump_attach(
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             match recv.read(&mut buf).await {
-                Ok(Some(0)) | Ok(None) | Err(_) => return,
-                Ok(Some(n)) => {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
                     // A read-only attachment's bytes never reach the PTY. The
                     // stream is dropped wholesale rather than parsed and
-                    // filtered frame by frame: nothing a viewer sends upstream
-                    // is actionable, so there is nothing to let through.
+                    // filtered: nothing a viewer sends upstream is actionable,
+                    // so there is nothing to let through.
                     if mode == AttachMode::ReadOnly {
                         continue;
                     }
                     if socket_write.write_all(&buf[..n]).await.is_err() {
                         return;
                     }
+                    let _ = socket_write.flush().await;
                 }
             }
         }
@@ -1089,6 +1101,16 @@ async fn pump_attach(
         _ = upstream => {}
     }
     Ok(())
+}
+
+/// The `quinn` binding of [`pump_attach_generic`].
+async fn pump_attach(
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    socket: tokio::net::UnixStream,
+    mode: ah_passthrough_protocol::attach::AttachMode,
+) -> Result<()> {
+    pump_attach_generic(send, recv, socket, mode).await
 }
 
 /// Where a session's recorder listens, or `None` when this executor has no
