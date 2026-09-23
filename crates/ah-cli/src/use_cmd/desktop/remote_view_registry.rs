@@ -470,6 +470,96 @@ pub(crate) mod tests {
         path
     }
 
+    /// The same fake host as [`write_fake_host`], except that it dumps the
+    /// environment it was actually launched with to `<dir>/host.env` before
+    /// settling into its long-lived loop.
+    ///
+    /// This is the only unfakeable way to check what a caller told the host:
+    /// the file is written by the child itself, from the child's own
+    /// environment, after `exec`. A provider that merely *computed* the right
+    /// variables and never applied them to the `Command` cannot produce it.
+    /// Read it back with [`fake_host_env`].
+    ///
+    /// The `--get-id` probe returns before the dump so the file always
+    /// describes the `--server` process, even though the provider deliberately
+    /// runs the probe in the same environment.
+    #[cfg(unix)]
+    pub(crate) fn write_env_recording_fake_host(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("env-recording-remote-view-host");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--get-id\" ]; then echo 199058877; exit 0; fi\n\
+                 env > {env}\n\
+                 i=0\nwhile [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done\n",
+                env = dir.join("host.env").display(),
+            ),
+        )
+        .expect("write the env-recording remote-view host");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the env-recording remote-view host executable");
+        path
+    }
+
+    /// The environment [`write_env_recording_fake_host`]'s child recorded,
+    /// waiting up to two seconds for it: the host is spawned detached and
+    /// writes the file after `exec`, so it is not there the instant `start`
+    /// returns.
+    #[cfg(unix)]
+    pub(crate) fn fake_host_env(dir: &Path) -> String {
+        let path = dir.join("host.env");
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!(
+            "the fake remote-view host never recorded its environment at {}",
+            path.display()
+        );
+    }
+
+    /// Points desktop *session metadata* at a private directory for as long as
+    /// it is held, so a test can plant a session's persisted `displayHandle`
+    /// without touching the developer's real sessions — and so a session the
+    /// test did not plant provably has no metadata at all.
+    pub(crate) struct MetadataDirGuard {
+        /// Held only for its `Drop`: the directory must outlive the guard's
+        /// hold on the variable that points at it.
+        _temp_dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl MetadataDirGuard {
+        pub(crate) const ENV: &'static str = "AH_DESKTOP_SESSION_METADATA_DIR";
+
+        pub(crate) fn new() -> Self {
+            let temp_dir = tempfile::tempdir().expect("create session metadata temp dir");
+            let previous = std::env::var_os(Self::ENV);
+            unsafe { std::env::set_var(Self::ENV, temp_dir.path()) };
+            Self {
+                _temp_dir: temp_dir,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for MetadataDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(Self::ENV, value),
+                    None => std::env::remove_var(Self::ENV),
+                }
+            }
+        }
+    }
+
     /// Points the *desktop session* registry at a private directory for as long
     /// as it is held. Tests that need a session to exist (or provably not to)
     /// must not read the developer's real sessions.

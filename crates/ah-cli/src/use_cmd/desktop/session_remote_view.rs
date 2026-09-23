@@ -602,11 +602,19 @@ impl SessionProvider for super::wayvnc_provider::WayvncProvider {}
 /// `internal-session-host` process (`session.rs:696`), which writes the handle
 /// to metadata (`session.rs:809`) precisely so other processes can find it.
 /// That is how every other cross-process consumer of this session's display
-/// already works (`convenience.rs:651`, `actions.rs:1098`, `capture.rs:250`).
+/// already works (`convenience.rs:626`, `actions.rs:1098`, `capture.rs:247`),
+/// and they share this one's reading of the handle too — see
+/// [`SessionDisplay::from_session_handle`](super::session::SessionDisplay::from_session_handle).
 ///
 /// A missing or unreadable metadata file is *not* an error. This value only
 /// makes a remote view work better when it is known; a surface that could be
 /// started before must not stop starting because a metadata file went missing.
+///
+/// This lookup and its use in [`build_provider`] are the *wiring* half of the
+/// display declaration, and they are covered as such: deleting the
+/// `with_session_display` call below left the whole `use_cmd::desktop` suite
+/// green until `tests::the_started_host_is_told_this_sessions_display_and_no_one_elses`
+/// was written, because every existing test stopped at the provider's own API.
 fn session_display_handle(session_id: &str) -> Option<String> {
     super::session::load_metadata(session_id)
         .ok()
@@ -639,6 +647,151 @@ mod tests {
     fn the_host_identity_is_derived_from_the_session_id() {
         assert_eq!(host_id_for_session("d-abc"), "ah-desktop-d-abc");
         assert_ne!(host_id_for_session("d-a"), host_id_for_session("d-b"));
+    }
+
+    /// Plant a desktop session's persisted metadata with a given
+    /// `displayHandle`. Only the handle matters here; the rest is the minimum a
+    /// `DesktopSession` needs to round-trip.
+    #[cfg(unix)]
+    fn plant_session_metadata(session_id: &str, display_handle: &str) {
+        use ah_domain_types::desktop_session::{
+            DesktopSession, DesktopSessionState, ExecutionMode, RemoteView, RemoteViewState,
+        };
+
+        super::super::session::save_metadata(&DesktopSession {
+            session_id: session_id.to_string(),
+            host_id: host_id_for_session(session_id),
+            execution_mode: ExecutionMode::CurrentUser,
+            owner_account: "tester".to_string(),
+            display_handle: display_handle.to_string(),
+            accessibility_handle: "unknown-dbus".to_string(),
+            appium_endpoint: String::new(),
+            remote_view: RemoteView {
+                provider: "rustdesk".to_string(),
+                state: RemoteViewState::Stopped,
+            },
+            artifacts_dir: String::new(),
+            state: DesktopSessionState::Ready,
+            platform_account: None,
+            platform_bindings: Vec::new(),
+            fingerprint: None,
+        })
+        .expect("plant the session's metadata");
+    }
+
+    /// The *wiring*: a started host's environment names the display that
+    /// **this session's own metadata** records, and names none when the
+    /// metadata records none.
+    ///
+    /// This is the half that `rustdesk_provider`'s tests cannot reach. They
+    /// stop at the provider's own API — `with_session_display(":98")` in,
+    /// `DISPLAY=:98` out — so every one of them still passed with the
+    /// [`session_display_handle`] lookup and its [`build_provider`] call
+    /// deleted, which is to say the path from a session's persisted
+    /// `displayHandle` to the spawned child had no test at all. Deleting that
+    /// call is the mutation this test exists to fail.
+    ///
+    /// It is asserted on the **child's own recorded environment**, dumped by
+    /// the fake host after `exec` (see
+    /// [`write_env_recording_fake_host`](super::super::remote_view_registry::tests::write_env_recording_fake_host)),
+    /// because that is the only artefact a provider that computed the right
+    /// variables and forgot to apply them cannot produce.
+    ///
+    /// Both arms, on two sessions started from the same parent process:
+    ///
+    /// - a session whose handle names a display — the child carries `DISPLAY`
+    ///   **and** the `XDG_SESSION_TYPE` it implies;
+    /// - a session whose handle names none (`unknown-display`) — the child
+    ///   carries neither, and in particular does not carry the *other*
+    ///   session's display, so the host reports the truth and a viewer gets an
+    ///   honest refusal instead of an empty surface.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    fn the_started_host_is_told_this_sessions_display_and_no_one_elses() {
+        use super::super::remote_view_registry::tests::{
+            MetadataDirGuard, RegistryDirGuard, RustdeskBinGuard, fake_host_env,
+            write_env_recording_fake_host,
+        };
+
+        let _registry = RegistryDirGuard::new();
+        let _metadata = MetadataDirGuard::new();
+
+        let config_for = |session: &str| RemoteViewConfig {
+            provider: RemoteViewProvider::Rustdesk,
+            server_endpoint: "relay.example.com:21116".to_string(),
+            host_id: host_id_for_session(session),
+            access_token: None,
+            web_client_url: None,
+        };
+
+        // Arm 1 — the session's metadata names a display.
+        let seeing = tempfile::tempdir().expect("tempdir");
+        plant_session_metadata("d-seeing", ":98");
+        let seeing_env = {
+            let _bin = RustdeskBinGuard::new(&write_env_recording_fake_host(seeing.path()));
+            start_surface("d-seeing", &config_for("d-seeing")).unwrap();
+            let env = fake_host_env(seeing.path());
+            assert!(stop_surface("d-seeing").unwrap());
+            env
+        };
+
+        assert!(
+            seeing_env.lines().any(|line| line == "DISPLAY=:98"),
+            "the host was not told the display its own session records:\n{seeing_env}"
+        );
+        assert!(
+            seeing_env.lines().any(|line| line == "XDG_SESSION_TYPE=x11"),
+            "the host was not told the session type that display implies:\n{seeing_env}"
+        );
+
+        // Arm 2 — the three shapes of "this session has no display": the
+        // Linux sentinel, the Darwin sentinel, and no metadata file at all.
+        // The last one must still *start*: the display only makes a remote
+        // view work better, so a session that was never persisted has to get
+        // a surface anyway rather than lose one it used to get.
+        for (session, handle) in [
+            ("d-blind-linux", Some("unknown-display")),
+            ("d-blind-darwin", Some("macos-aqua")),
+            ("d-blind-absent", None),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            if let Some(handle) = handle {
+                plant_session_metadata(session, handle);
+            }
+            let blind_env = {
+                let _bin = RustdeskBinGuard::new(&write_env_recording_fake_host(dir.path()));
+                start_surface(session, &config_for(session)).unwrap_or_else(|error| {
+                    panic!("{session} must still get a surface without a display: {error}")
+                });
+                let env = fake_host_env(dir.path());
+                assert!(stop_surface(session).unwrap());
+                env
+            };
+
+            assert!(
+                !blind_env.contains("DISPLAY=:98"),
+                "{session} was handed another session's display:\n{blind_env}"
+            );
+            // Asserted as *inheritance*, not as absence: the child inherits
+            // this test process's environment, and on a Linux developer box
+            // that already carries `XDG_SESSION_TYPE=tty` and possibly a
+            // `DISPLAY`. What must hold is that nothing was *added* — so
+            // whatever the child sees is exactly what this process sees,
+            // including seeing nothing.
+            for key in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE"] {
+                let inherited = std::env::var(key).ok();
+                let child = blind_env
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                    .map(str::to_string);
+                assert_eq!(
+                    child, inherited,
+                    "{session} names no display, so {key} must be passed through \
+                     untouched:\n{blind_env}"
+                );
+            }
+        }
     }
 
     /// Session-scoping, end to end: two desktop sessions own two independent

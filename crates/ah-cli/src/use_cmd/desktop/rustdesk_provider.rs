@@ -624,55 +624,17 @@ pub(crate) fn rustdesk_args(_config: &RemoteViewConfig) -> Vec<String> {
 /// The display server a RustDesk host is being pointed at, as this provider was
 /// able to observe it.
 ///
-/// There is deliberately no "headless" or "none" arm: the absence of a display
-/// is represented by `Option::None`, because the whole point of this type is
-/// that it is only ever constructed when something real was seen. A variant
-/// meaning "no display" would be a value this provider could hand to
-/// [`rustdesk_env`], and there is nothing truthful to declare in that case.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HostDisplay {
-    /// A Wayland compositor's socket, spelled as `WAYLAND_DISPLAY` takes it:
-    /// either a bare `wayland-N` name resolved against `XDG_RUNTIME_DIR`, or an
-    /// absolute socket path. The Linux substrate publishes the absolute form
-    /// (`linux_substrate.rs:316`-`:319`) precisely so a client started by a
-    /// different process need not inherit its runtime directory.
-    Wayland(String),
-    /// An X server's display, spelled as `DISPLAY` takes it (`:N`).
-    X11(String),
-}
-
-impl HostDisplay {
-    /// Classify a [`DesktopSession::display_handle`] into the display it names,
-    /// or `None` when it names no display at all.
-    ///
-    /// The rule is **not invented here**: it is the one every other consumer of
-    /// that field already applies — a handle beginning with `:` is an X display
-    /// and anything else is a Wayland socket (`convenience.rs:655`-`:662`,
-    /// mirrored at `convenience.rs:483`-`:500` and `actions.rs:1098`-`:1125`).
-    /// Using a second rule here would mean a session whose surface is pointed at
-    /// one display while its screenshots come from another.
-    ///
-    /// The two rejected strings are the two sentinels `session.rs` writes when
-    /// there *is* no display to name: `"unknown-display"` when the Linux
-    /// substrate had no compositor and neither `WAYLAND_DISPLAY` nor `DISPLAY`
-    /// was set (`session.rs:1016`-`:1021`), and `"macos-aqua"` for the Darwin
-    /// substrate (`session.rs:754`), which names the window server rather than
-    /// an X or Wayland display. Neither is something a RustDesk host can be
-    /// pointed at, so neither may be declared as one — and rejecting them here,
-    /// rather than at the call site, is what keeps this function total: it
-    /// cannot be handed a session handle it would misclassify.
-    pub(crate) fn from_session_handle(handle: &str) -> Option<Self> {
-        let handle = handle.trim();
-        if handle.is_empty() || handle == "unknown-display" || handle == "macos-aqua" {
-            return None;
-        }
-        if handle.starts_with(':') {
-            Some(Self::X11(handle.to_string()))
-        } else {
-            Some(Self::Wayland(handle.to_string()))
-        }
-    }
-}
+/// This is [`session::SessionDisplay`](super::session::SessionDisplay) under a
+/// provider-local name, and deliberately *not* a second type with a second
+/// classification rule. It used to be one: this module open-coded the same
+/// `starts_with(':')` test that `convenience`, `actions` and `capture` each
+/// open-coded too, and all five shared a bug none of them could fix alone — a
+/// host-qualified `DISPLAY` such as the `localhost:10.0` that ssh X-forwarding
+/// produces was classified as Wayland. Two rules would have meant a session
+/// whose remote view is pointed at one display while its screenshots come from
+/// another, so there is now one, owned by the module that *writes* the handle.
+/// See [`SessionDisplay::from_session_handle`](super::session::SessionDisplay::from_session_handle).
+pub(crate) use super::session::SessionDisplay as HostDisplay;
 
 /// Build the RustDesk host environment (pure; testable).
 ///
@@ -1475,41 +1437,6 @@ mod tests {
                 "the display server must be answered, not forced: {env:?}"
             );
         }
-    }
-
-    /// A session handle is classified by the *same* rule every other consumer of
-    /// `DesktopSession::display_handle` applies — leading `:` is an X display,
-    /// anything else is a Wayland socket (`convenience.rs:655`-`:662`,
-    /// `convenience.rs:483`-`:500`, `actions.rs:1098`-`:1125`). A second rule
-    /// here would point the remote view at one display while the session's
-    /// screenshots came from another.
-    ///
-    /// Both sentinels that name *no* display must be rejected, because they are
-    /// what a session writes when it has none: `"unknown-display"`
-    /// (`session.rs:1016`-`:1021`) and `"macos-aqua"` (`session.rs:754`). Either
-    /// one classified as a Wayland socket would make this provider declare a
-    /// graphical session that does not exist — the precise failure this whole
-    /// change exists to avoid.
-    #[test]
-    fn a_session_handle_names_a_display_only_when_it_is_one() {
-        assert_eq!(
-            HostDisplay::from_session_handle(":98"),
-            Some(HostDisplay::X11(":98".to_string()))
-        );
-        assert_eq!(
-            HostDisplay::from_session_handle("wayland-0"),
-            Some(HostDisplay::Wayland("wayland-0".to_string()))
-        );
-        assert_eq!(
-            HostDisplay::from_session_handle("  /run/user/1000/ah/wayland-1 \n"),
-            Some(HostDisplay::Wayland(
-                "/run/user/1000/ah/wayland-1".to_string()
-            ))
-        );
-        assert_eq!(HostDisplay::from_session_handle("unknown-display"), None);
-        assert_eq!(HostDisplay::from_session_handle("macos-aqua"), None);
-        assert_eq!(HostDisplay::from_session_handle(""), None);
-        assert_eq!(HostDisplay::from_session_handle("   "), None);
     }
 
     /// `$XDG_CONFIG_HOME/rustdesk` — `directories_next` lowercases the app name

@@ -245,14 +245,15 @@ impl DesktopCaptureEnv {
     }
 
     fn from_metadata(metadata: &DesktopSession) -> Self {
-        let display_handle = metadata.display_handle.trim();
+        // One classification rule for the whole desktop module — see
+        // [`SessionDisplay::from_session_handle`](super::session::SessionDisplay::from_session_handle).
+        // A screenshot taken against the wrong one of these is not a worse
+        // screenshot, it is no screenshot at all.
         let (wayland_display, display) =
-            if display_handle.is_empty() || display_handle == "unknown-display" {
-                (None, None)
-            } else if display_handle.starts_with(':') {
-                (None, Some(display_handle.to_string()))
-            } else {
-                (Some(display_handle.to_string()), None)
+            match super::session::SessionDisplay::from_session_handle(&metadata.display_handle) {
+                Some(super::session::SessionDisplay::Wayland(socket)) => (Some(socket), None),
+                Some(super::session::SessionDisplay::X11(display)) => (None, Some(display)),
+                None => (None, None),
             };
 
         let accessibility_handle = metadata.accessibility_handle.trim();

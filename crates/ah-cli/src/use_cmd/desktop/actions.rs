@@ -1107,17 +1107,21 @@ fn apply_wayland_input_environment(
         anyhow::anyhow!("missing desktop session metadata for {}", target.entity.id)
     })?;
     let display_handle = metadata.display_handle.trim();
-    if display_handle.is_empty() || display_handle == "unknown-display" {
-        anyhow::bail!("desktop session {} has no display handle", target.entity.id);
-    }
-    if display_handle.starts_with(':') {
-        anyhow::bail!(
-            "wtype fallback requires a Wayland display, but session {} is on {display_handle}",
+    // One classification rule for the whole desktop module — see
+    // [`SessionDisplay::from_session_handle`](super::session::SessionDisplay::from_session_handle).
+    // `wtype` speaks the Wayland virtual-keyboard protocol and has no X11 path,
+    // so anything that is not a Wayland socket is refused by name rather than
+    // pointed at `WAYLAND_DISPLAY` and left to fail obscurely.
+    let socket = match super::session::SessionDisplay::from_session_handle(display_handle) {
+        Some(super::session::SessionDisplay::Wayland(socket)) => socket,
+        Some(super::session::SessionDisplay::X11(display)) => anyhow::bail!(
+            "wtype fallback requires a Wayland display, but session {} is on {display}",
             target.entity.id
-        );
-    }
+        ),
+        None => anyhow::bail!("desktop session {} has no display handle", target.entity.id),
+    };
 
-    cmd.env("WAYLAND_DISPLAY", display_handle)
+    cmd.env("WAYLAND_DISPLAY", socket)
         .env("XDG_SESSION_TYPE", "wayland")
         .env_remove("DISPLAY");
 

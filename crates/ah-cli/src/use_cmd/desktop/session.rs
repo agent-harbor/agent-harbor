@@ -324,6 +324,85 @@ pub fn save_metadata(session: &DesktopSession) -> Result<()> {
     Ok(())
 }
 
+/// The display server a desktop session's [`DesktopSession::display_handle`]
+/// names.
+///
+/// There is deliberately no "headless" or "none" arm: the absence of a display
+/// is represented by `Option::None`, because this type is only ever constructed
+/// when the handle named something real. A variant meaning "no display" would
+/// be a value a consumer could hand to an environment builder, and there is
+/// nothing truthful to declare in that case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionDisplay {
+    /// A Wayland compositor's socket, spelled as `WAYLAND_DISPLAY` takes it:
+    /// either a bare `wayland-N` name resolved against `XDG_RUNTIME_DIR`, or an
+    /// absolute socket path. The Linux substrate publishes the absolute form
+    /// (`linux_substrate.rs:316`-`:319`) precisely so a client started by a
+    /// different process need not inherit its runtime directory.
+    Wayland(String),
+    /// An X server's display, spelled as `DISPLAY` takes it —
+    /// `[host]:display[.screen]`.
+    X11(String),
+}
+
+impl SessionDisplay {
+    /// Classify a [`DesktopSession::display_handle`] into the display it names,
+    /// or `None` when it names no display at all.
+    ///
+    /// # Why this lives here
+    ///
+    /// This module is what *writes* the field: `desktop_display_handle` builds
+    /// it, and this module authors both sentinels that mean "no display" —
+    /// `"unknown-display"` when the Linux substrate had no compositor and
+    /// neither `WAYLAND_DISPLAY` nor `DISPLAY` was set, and `"macos-aqua"` for
+    /// the Darwin substrate, which names the window server rather than an X or
+    /// Wayland display. Every consumer reaches the handle through
+    /// [`load_metadata`], so putting the reading rule next to the writing rule
+    /// is what keeps there being exactly one. The rule used to be open-coded at
+    /// five call sites — `rustdesk_provider`, `convenience` twice, `actions`,
+    /// `capture` — which is how they came to disagree in the case below without
+    /// anyone noticing.
+    ///
+    /// Rejecting the sentinels here rather than at each call site is also what
+    /// keeps this function total: it cannot be handed a session handle it would
+    /// misclassify.
+    ///
+    /// # The rule, and why it is not "starts with `:`"
+    ///
+    /// A handle *containing* a colon is an X display; anything else is a
+    /// Wayland socket name.
+    ///
+    /// The five call sites previously tested `starts_with(':')`, which is true
+    /// only of a **local** X display (`:0`, `:98`). It is false for every
+    /// host-qualified one — and `desktop_display_handle` produces exactly those:
+    /// with no managed compositor it falls back to the ambient `DISPLAY`, which
+    /// under ssh X-forwarding is `localhost:10.0`. Such a session was then
+    /// classified as **Wayland** by all five, so
+    /// `convenience::apply_target_environment` declared
+    /// `WAYLAND_DISPLAY=localhost:10.0` + `XDG_SESSION_TYPE=wayland` *and
+    /// removed `DISPLAY`* — a false declaration that also left the session
+    /// unable to launch anything — while `capture` pointed screenshots at a
+    /// Wayland socket that does not exist.
+    ///
+    /// `contains(':')` is the right discriminator rather than a second special
+    /// case because the two spellings are disjoint by construction: an X
+    /// `DISPLAY` is `[host]:display[.screen]` and so always carries the colon,
+    /// while a `WAYLAND_DISPLAY` is either a socket *filename* (`wayland-0`) or
+    /// an absolute path to one, neither of which contains a colon in any
+    /// spelling this tree produces (`linux_substrate.rs:316`-`:319`).
+    pub(crate) fn from_session_handle(handle: &str) -> Option<Self> {
+        let handle = handle.trim();
+        if handle.is_empty() || handle == "unknown-display" || handle == "macos-aqua" {
+            return None;
+        }
+        if handle.contains(':') {
+            Some(Self::X11(handle.to_string()))
+        } else {
+            Some(Self::Wayland(handle.to_string()))
+        }
+    }
+}
+
 fn apply_bind(args: &SessionBindArgs) -> Result<DesktopSession> {
     let mut session = match load_metadata(&args.session)? {
         Some(session) => session,
@@ -1889,6 +1968,73 @@ fn exit_session_not_found(target: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session handle names a display only when it *is* one, and names the
+    /// right kind of one.
+    ///
+    /// This is the whole desktop module's classification rule — the remote-view
+    /// provider, `convenience`'s two launch paths, `actions`' `wtype` fallback
+    /// and `capture` all read it from here — so every shape the tree can write
+    /// into `DesktopSession::display_handle` is pinned in one table.
+    ///
+    /// Both sentinels that name *no* display must be rejected, because they are
+    /// what a session writes when it has none: `"unknown-display"` and
+    /// `"macos-aqua"`. Either one classified as a Wayland socket would make a
+    /// consumer declare a graphical session that does not exist.
+    ///
+    /// The host-qualified cases are the ones the previous `starts_with(':')`
+    /// rule got wrong, in the direction that matters. `desktop_display_handle`
+    /// falls back to the ambient `DISPLAY` when there is no managed compositor,
+    /// and under ssh X-forwarding that is `localhost:10.0` — a real, working X
+    /// display which all five consumers classified as **Wayland**. The
+    /// consequences were not cosmetic: the remote-view host would be told
+    /// `WAYLAND_DISPLAY=localhost:10.0` + `XDG_SESSION_TYPE=wayland`, a false
+    /// declaration handed to the very gate that admits a viewer; and
+    /// `convenience::apply_target_environment` would set that pair *and remove
+    /// `DISPLAY`*, so such a session could not launch an application at all.
+    #[test]
+    fn a_session_handle_names_a_display_only_when_it_is_one() {
+        let x11 = |value: &str| Some(SessionDisplay::X11(value.to_string()));
+        let wayland = |value: &str| Some(SessionDisplay::Wayland(value.to_string()));
+
+        // Local X displays — `DISPLAY=:N[.S]`.
+        assert_eq!(SessionDisplay::from_session_handle(":98"), x11(":98"));
+        assert_eq!(SessionDisplay::from_session_handle(":0"), x11(":0"));
+        assert_eq!(SessionDisplay::from_session_handle(":0.0"), x11(":0.0"));
+
+        // Host-qualified X displays — `DISPLAY=[host]:N[.S]`. Every one of
+        // these is an X display and none of them starts with `:`.
+        assert_eq!(
+            SessionDisplay::from_session_handle("localhost:10.0"),
+            x11("localhost:10.0"),
+            "ssh X-forwarding's DISPLAY must not be classified as a Wayland socket"
+        );
+        assert_eq!(
+            SessionDisplay::from_session_handle("host:0.0"),
+            x11("host:0.0")
+        );
+        assert_eq!(
+            SessionDisplay::from_session_handle("192.168.1.9:0"),
+            x11("192.168.1.9:0")
+        );
+
+        // Wayland sockets — a bare name, or the absolute path the Linux
+        // substrate publishes. Neither carries a colon.
+        assert_eq!(
+            SessionDisplay::from_session_handle("wayland-0"),
+            wayland("wayland-0")
+        );
+        assert_eq!(
+            SessionDisplay::from_session_handle("  /run/user/1000/ah/wayland-1 \n"),
+            wayland("/run/user/1000/ah/wayland-1")
+        );
+
+        // The two sentinels, and nothing at all.
+        assert_eq!(SessionDisplay::from_session_handle("unknown-display"), None);
+        assert_eq!(SessionDisplay::from_session_handle("macos-aqua"), None);
+        assert_eq!(SessionDisplay::from_session_handle(""), None);
+        assert_eq!(SessionDisplay::from_session_handle("   "), None);
+    }
 
     /// Killing a desktop session must take its remote-view surface with it.
     ///

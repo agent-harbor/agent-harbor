@@ -480,12 +480,14 @@ fn sway_exec_command_line(
             target.entity.id
         )
     })?;
-    let display_handle = metadata.display_handle.trim();
-    if !display_handle.is_empty()
-        && display_handle != "unknown-display"
-        && !display_handle.starts_with(':')
+    // The `env -u DISPLAY` above already discards the caller's X display, so
+    // an X11 session contributes nothing here; only a Wayland socket does.
+    // Which of the two the handle names is decided in one place — see
+    // [`SessionDisplay::from_session_handle`](super::session::SessionDisplay::from_session_handle).
+    if let Some(super::session::SessionDisplay::Wayland(socket)) =
+        super::session::SessionDisplay::from_session_handle(&metadata.display_handle)
     {
-        words.push(format!("WAYLAND_DISPLAY={display_handle}"));
+        words.push(format!("WAYLAND_DISPLAY={socket}"));
         words.push("XDG_SESSION_TYPE=wayland".to_string());
     }
 
@@ -651,15 +653,20 @@ fn apply_target_environment(
         )
     })?;
 
-    let display_handle = metadata.display_handle.trim();
-    if !display_handle.is_empty() && display_handle != "unknown-display" {
-        if display_handle.starts_with(':') {
-            cmd.env("DISPLAY", display_handle);
-        } else {
-            cmd.env("WAYLAND_DISPLAY", display_handle);
+    // One classification rule for the whole desktop module — see
+    // [`SessionDisplay::from_session_handle`](super::session::SessionDisplay::from_session_handle).
+    // Getting this wrong is not inert here: the Wayland arm *removes* `DISPLAY`,
+    // so a misclassified X session could not launch anything at all.
+    match super::session::SessionDisplay::from_session_handle(&metadata.display_handle) {
+        Some(super::session::SessionDisplay::X11(display)) => {
+            cmd.env("DISPLAY", display);
+        }
+        Some(super::session::SessionDisplay::Wayland(socket)) => {
+            cmd.env("WAYLAND_DISPLAY", socket);
             cmd.env("XDG_SESSION_TYPE", "wayland");
             cmd.env_remove("DISPLAY");
         }
+        None => {}
     }
 
     let accessibility_handle = managed_dbus_address(&metadata.accessibility_handle)?;
