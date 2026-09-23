@@ -2476,9 +2476,26 @@
       installed, and nor are podman, colima or nerdctl.
     - Lima IS installed and hardware virtualization is available, so a second
       real host is reachable in principle. The obstacle is the guest's `ah`
-      binary: no Linux Rust target is installed and no cross toolchain is
-      configured, so the guest would have to build the whole workspace itself.
-      That is a provisioning problem, not a Fleet-Connect one.
+      binary, and it narrows to ONE fixable thing.
+
+      The flake already declares `aarch64-linux`, and
+      `nix build .#packages.aarch64-linux.default --dry-run` resolves the whole
+      graph, so the package is buildable in principle. A remote Linux builder
+      is configured too — `/etc/nix/machines` names
+      `ssh-ng://builder@linux-builder aarch64-linux`. It just refuses to run:
+      connecting closes with
+
+        Linux-builder admission state is group/world writable: /private/var/run
+
+      and consequently even a trivial `aarch64-linux` derivation fails with
+      `required system or feature not available`.
+
+      So the gate is one host-permission fix away from having a real second
+      machine, not an architecture away. That fix is `chmod` on a system
+      directory and belongs to whoever administers this host; it is
+      deliberately not done here. Once the builder admits connections,
+      `nix build .#packages.aarch64-linux.default` yields the guest binary and
+      the lima VM becomes the second host the walk needs.
 
     What this does NOT block: the harness the walk would run on already
     exists and is proven. `common/fleet_connect_harness.rs` starts a real
