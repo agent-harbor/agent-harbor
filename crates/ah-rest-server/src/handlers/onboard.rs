@@ -20,7 +20,12 @@ use utoipa::ToSchema;
 pub struct OnboardStatusResponse {
     /// Whether this machine is signed in, and what fleet it connects to
     /// (Fleet-Connect M6). Absent when this server has no onboarding backend.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    ///
+    /// Spelled camelCase, unlike its snake_case neighbours: the fields around
+    /// it predate this surface, and the M6 contract the GUI reads — including
+    /// every field inside these two blocks — is camelCase throughout. Renaming
+    /// the older keys would break existing callers for tidiness alone.
+    #[serde(rename = "platformConnection", skip_serializing_if = "Option::is_none")]
     pub platform_connection: Option<PlatformConnectionBody>,
     /// Every resident mode's resolved state (Fleet-Connect M6).
     #[serde(skip_serializing_if = "Option::is_none")]

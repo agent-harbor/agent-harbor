@@ -122,6 +122,39 @@ export function setupWizardIpcHandlers(): void {
     }
   });
 
+  // Fleet-Connect M6: the two onboarding decisions.
+
+  ipcMain.handle('wizard:sign-in', async (_event, server?: string) => {
+    const connection = await apiClient.signIn(server);
+    stateManager.updateState({
+      signInAttempted: true,
+      signedIn: connection.signedIn,
+    });
+    return connection;
+  });
+
+  ipcMain.handle('wizard:sign-in-status', async () => apiClient.signInStatus());
+
+  ipcMain.handle('wizard:skip-sign-in', async () => {
+    // Recorded so the next run does not ask again. Skipping is never
+    // penalized: everything local keeps working.
+    stateManager.updateState({ signInAttempted: true, signInSkipped: true });
+    return stateManager.getState();
+  });
+
+  ipcMain.handle('wizard:set-mode', async (_event, mode: string, enabled: boolean) => {
+    const modes = await apiClient.setMode(mode, enabled);
+    // Record what the machine REPORTS, not what was asked for: a mode it
+    // refused must not read back as on.
+    stateManager.updateState({
+      autostartEnabled: modes.autostart.enabled,
+      acceptRemoteTasksEnabled: modes.acceptRemoteTasks.enabled,
+      autostartAvailable: modes.autostart.available,
+      acceptRemoteTasksAvailable: modes.acceptRemoteTasks.available,
+    });
+    return modes;
+  });
+
   // Navigate to next step
   ipcMain.handle('wizard:next-step', async () => {
     try {

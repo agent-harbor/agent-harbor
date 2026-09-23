@@ -18,6 +18,11 @@ contextBridge.exposeInMainWorld('agentHarborConfig', {
 contextBridge.exposeInMainWorld('electron', {
   wizardGetState: () => ipcRenderer.invoke('wizard:get-state'),
   wizardNextStep: () => ipcRenderer.invoke('wizard:next-step'),
+  wizardSignIn: (server?: string) => ipcRenderer.invoke('wizard:sign-in', server),
+  wizardSignInStatus: () => ipcRenderer.invoke('wizard:sign-in-status'),
+  wizardSkipSignIn: () => ipcRenderer.invoke('wizard:skip-sign-in'),
+  wizardSetMode: (mode: string, enabled: boolean) =>
+    ipcRenderer.invoke('wizard:set-mode', mode, enabled),
   wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
   wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) =>
     ipcRenderer.invoke('wizard:system-setup', installDaemon, createSymlink),
@@ -101,6 +106,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Onboarding Wizard IPC (M30)
   wizardGetState: () => ipcRenderer.invoke('wizard:get-state'),
   wizardNextStep: () => ipcRenderer.invoke('wizard:next-step'),
+  wizardSignIn: (server?: string) => ipcRenderer.invoke('wizard:sign-in', server),
+  wizardSignInStatus: () => ipcRenderer.invoke('wizard:sign-in-status'),
+  wizardSkipSignIn: () => ipcRenderer.invoke('wizard:skip-sign-in'),
+  wizardSetMode: (mode: string, enabled: boolean) =>
+    ipcRenderer.invoke('wizard:set-mode', mode, enabled),
   wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
   wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) =>
     ipcRenderer.invoke('wizard:system-setup', installDaemon, createSymlink),
@@ -216,6 +226,10 @@ declare global {
       // Onboarding Wizard IPC (M30)
       wizardGetState: () => Promise<any>;
       wizardNextStep: () => Promise<any>;
+      wizardSignIn: (server?: string) => Promise<any>;
+      wizardSignInStatus: () => Promise<any>;
+      wizardSkipSignIn: () => Promise<any>;
+      wizardSetMode: (mode: string, enabled: boolean) => Promise<any>;
       wizardPreviousStep: () => Promise<any>;
       wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) => Promise<any>;
       wizardEnableFskit: () => Promise<any>;
@@ -232,6 +246,10 @@ declare global {
     electron: {
       wizardGetState: () => Promise<any>;
       wizardNextStep: () => Promise<any>;
+      wizardSignIn: (server?: string) => Promise<any>;
+      wizardSignInStatus: () => Promise<any>;
+      wizardSkipSignIn: () => Promise<any>;
+      wizardSetMode: (mode: string, enabled: boolean) => Promise<any>;
       wizardPreviousStep: () => Promise<any>;
       wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) => Promise<any>;
       wizardEnableFskit: () => Promise<any>;

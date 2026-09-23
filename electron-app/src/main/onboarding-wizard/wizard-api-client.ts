@@ -10,7 +10,7 @@
  * agent configuration, and status checks.
  */
 
-import type { OnboardingStatus } from './wizard-state';
+import type { PlatformConnectionBody, ResidentModesBody, OnboardingStatus } from './wizard-state';
 
 export interface SystemSetupRequest {
   install_daemon: boolean;
@@ -147,6 +147,54 @@ export class WizardApiClient {
       throw new Error(`Failed to enable FSKit extension: ${response.statusText}`);
     }
 
+    return response.json();
+  }
+
+  /**
+   * Start the device grant for this machine (Fleet-Connect M6).
+   *
+   * Returns as soon as the grant is issued, carrying the code the wizard shows.
+   * It deliberately does NOT wait for the human to finish: the step polls
+   * {@link signInStatus} and is free to move on while enrollment is still
+   * `connecting`.
+   */
+  async signIn(server?: string): Promise<PlatformConnectionBody> {
+    const response = await fetch(`${this.baseUrl}/api/onboard/sign-in`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(server ? { server } : {}),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to start sign-in: ${response.statusText}`);
+    }
+    return response.json();
+  }
+
+  /** What the daemon's reconciliation actually produced. */
+  async signInStatus(): Promise<PlatformConnectionBody> {
+    const response = await fetch(`${this.baseUrl}/api/onboard/sign-in/status`);
+    if (!response.ok) {
+      throw new Error(`Failed to get sign-in status: ${response.statusText}`);
+    }
+    return response.json();
+  }
+
+  /**
+   * Switch one resident mode, and read back the resolved state of EVERY mode.
+   *
+   * A mode the machine refused comes back disabled with its reason rather than
+   * as the value that was asked for, so the caller must render what it is
+   * given instead of assuming the request took effect.
+   */
+  async setMode(mode: string, enabled: boolean): Promise<ResidentModesBody> {
+    const response = await fetch(`${this.baseUrl}/api/onboard/modes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, enabled }),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to set mode ${mode}: ${response.statusText}`);
+    }
     return response.json();
   }
 

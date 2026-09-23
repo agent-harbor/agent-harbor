@@ -16,6 +16,11 @@ export type WizardStep =
   | 'system-setup'
   | 'fskit-activation'
   | 'agent-setup'
+  // Fleet-Connect M6: the two remaining decisions, in the order the TUI wizard
+  // asks them — connect first, because whether this machine is signed in is
+  // what decides if the second step's remote-tasks toggle can be used at all.
+  | 'connect-account'
+  | 'run-modes'
   | 'completion';
 
 export interface WizardState {
@@ -39,14 +44,78 @@ export interface WizardState {
   selectedMultiplexer?: string;
   agentSetupComplete: boolean;
 
+  // Fleet-Connect M6 — connect-account step.
+  /// Whether the user has been through the sign-in step at all.
+  signInAttempted: boolean;
+  signedIn: boolean;
+  /// Set when the user chose to skip. Distinct from `!signedIn`, which is also
+  /// true for someone who tried and failed: only a skip suppresses the step on
+  /// the next run.
+  signInSkipped: boolean;
+
+  // Fleet-Connect M6 — run-modes step.
+  autostartEnabled: boolean;
+  acceptRemoteTasksEnabled: boolean;
+  /**
+   * Whether each toggle can be acted on at all.
+   *
+   * Kept on the state rather than re-read from the status on every hop,
+   * because a sign-in DURING the run changes it: the step planner has to see
+   * the availability as of now, not as of the probe that ran before the wizard
+   * opened.
+   */
+  autostartAvailable: boolean;
+  acceptRemoteTasksAvailable: boolean;
+
   // Metadata
   lastCheckTime?: string;
   platform: string;
 }
 
+/// One resident mode, as `GET /api/onboard/status` and `POST /api/onboard/modes`
+/// report it.
+export interface ModeStatusBody {
+  enabled: boolean;
+  /** False when the toggle must render disabled rather than be hidden. */
+  available: boolean;
+  /** Why it is disabled, already phrased for a human. */
+  reason?: string;
+}
+
+export interface ResidentModesBody {
+  autostart: ModeStatusBody;
+  acceptRemoteTasks: ModeStatusBody;
+  quickLaunchShortcuts: ModeStatusBody;
+  alwaysOnVoice: ModeStatusBody;
+}
+
+/**
+ * Whether this machine is signed in and what fleet it connects to.
+ *
+ * Deliberately carries no executor id, bootstrap token or transport URL: M6's
+ * anti-requirement is that no enrollment implementation detail reaches the
+ * wizard, and the way to enforce that is for the type the wizard reads to have
+ * nowhere to put one.
+ */
+export interface PlatformConnectionBody {
+  signedIn: boolean;
+  server: string;
+  account?: string;
+  deviceName: string;
+  enrollmentState: 'connected' | 'connecting' | 'offline' | 'denied' | 'none';
+  fleetSize?: number;
+  reason?: string;
+  /** The one sentence the completion screen shows, when there is one. */
+  summary?: string;
+}
+
 export interface OnboardingStatus {
   onboarding_completed: boolean;
   platform: string;
+  /** Fleet-Connect M6. Absent when the server has no onboarding backend. */
+  platformConnection?: PlatformConnectionBody;
+  /** Fleet-Connect M6. Absent for the same reason. */
+  modes?: ResidentModesBody;
   daemon?: {
     installed: boolean;
     running: boolean;
@@ -117,10 +186,22 @@ export class WizardStateManager {
       platform === 'darwin' && (!status.daemon?.installed || !status.cli_symlink?.exists);
     const needsFskit = platform === 'darwin' && !status.fskit_extension?.activated;
 
+    // Fleet-Connect M6: the two remaining decisions, included on the same terms
+    // as the TUI wizard's. Connect is skipped for a machine already signed in
+    // or one whose owner declined before — asking again is the nag the recorded
+    // skip exists to prevent. Run-modes is skipped only when BOTH of its
+    // toggles would be unavailable, never because one of them is.
+    const needsConnect = !status.platformConnection?.signedIn && !existingState?.signInSkipped;
+    const needsRunModes =
+      (status.modes?.autostart.available ?? false) ||
+      (status.modes?.acceptRemoteTasks.available ?? false);
+
     // Calculate total steps (welcome + agent-setup + completion are always included)
     let totalSteps = 3; // welcome, agent-setup, completion
     if (needsDaemon) totalSteps++;
     if (needsFskit) totalSteps++;
+    if (needsConnect) totalSteps++;
+    if (needsRunModes) totalSteps++;
 
     // Determine starting step
     let currentStep: WizardStep = 'welcome';
@@ -141,6 +222,19 @@ export class WizardStateManager {
       selectedAgents: status.current_config?.agents || [],
       selectedMultiplexer: status.current_config?.multiplexer,
       agentSetupComplete: false,
+      signInAttempted: existingState?.signInAttempted || false,
+      signedIn: status.platformConnection?.signedIn || false,
+      signInSkipped: existingState?.signInSkipped || false,
+      // Both toggles default ON, and an unavailable mode is never defaulted on
+      // because it cannot be acted on.
+      autostartEnabled:
+        existingState?.autostartEnabled ?? status.modes?.autostart.available ?? false,
+      acceptRemoteTasksEnabled:
+        existingState?.acceptRemoteTasksEnabled ??
+        status.modes?.acceptRemoteTasks.available ??
+        false,
+      autostartAvailable: status.modes?.autostart.available ?? false,
+      acceptRemoteTasksAvailable: status.modes?.acceptRemoteTasks.available ?? false,
       platform,
       lastCheckTime: new Date().toISOString(),
     };
@@ -215,6 +309,15 @@ export class WizardStateManager {
         return 'agent-setup';
 
       case 'agent-setup':
+        return this.firstFleetStep(state) ?? 'completion';
+
+      case 'connect-account':
+        // Whether the run-modes step follows is re-decided here rather than
+        // read off the plan: the user may have just signed in, which is
+        // exactly what makes the remote-tasks toggle usable.
+        return this.needsRunModes(state) ? 'run-modes' : 'completion';
+
+      case 'run-modes':
         return 'completion';
 
       case 'completion':
@@ -223,6 +326,34 @@ export class WizardStateManager {
       default:
         return null;
     }
+  }
+
+  /**
+   * Whether this machine still has a sign-in question to answer.
+   *
+   * A machine that is signed in has nothing to ask, and one whose owner
+   * already declined must not be asked again — that is the nag the recorded
+   * skip exists to prevent.
+   */
+  private needsConnect(state: WizardState): boolean {
+    return !state.signedIn && !state.signInSkipped;
+  }
+
+  /**
+   * Whether the run-modes step has anything to ask about.
+   *
+   * Skipped only when BOTH toggles would be unavailable, never because one of
+   * them is: a single disabled toggle still renders, with its reason.
+   */
+  private needsRunModes(state: WizardState): boolean {
+    return state.autostartAvailable || state.acceptRemoteTasksAvailable;
+  }
+
+  /** The first fleet step that runs, if any. */
+  private firstFleetStep(state: WizardState): WizardStep | null {
+    if (this.needsConnect(state)) return 'connect-account';
+    if (this.needsRunModes(state)) return 'run-modes';
+    return null;
   }
 
   /**
@@ -256,7 +387,15 @@ export class WizardStateManager {
         }
         return 'welcome';
 
+      case 'connect-account':
+        return 'agent-setup';
+
+      case 'run-modes':
+        return this.needsConnect(state) ? 'connect-account' : 'agent-setup';
+
       case 'completion':
+        if (this.needsRunModes(state)) return 'run-modes';
+        if (this.needsConnect(state)) return 'connect-account';
         return 'agent-setup';
 
       default:
