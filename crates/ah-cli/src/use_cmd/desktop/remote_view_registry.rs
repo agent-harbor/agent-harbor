@@ -560,6 +560,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// Points the local-X11 socket lookup at a private directory for as long as
+    /// it is held, so a test decides for itself whether the display a session's
+    /// handle names is there.
+    ///
+    /// Needed because `session::load_metadata` now suppresses a handle whose
+    /// display is provably gone, and a test that plants `:98` without this
+    /// would be asserting something about the developer's `/tmp/.X11-unix` —
+    /// it would pass or fail depending on which X servers happen to be running
+    /// on the machine, and could never make a *dead* display exist to be
+    /// probed. Creating `X98` under the real root is not an option either: it
+    /// is shared with every X client on the host.
+    pub(crate) struct X11SocketDirGuard {
+        temp_dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl X11SocketDirGuard {
+        pub(crate) const ENV: &'static str = "AH_DESKTOP_X11_SOCKET_DIR";
+
+        pub(crate) fn new() -> Self {
+            let temp_dir = tempfile::tempdir().expect("create X11 socket temp dir");
+            let previous = std::env::var_os(Self::ENV);
+            unsafe { std::env::set_var(Self::ENV, temp_dir.path()) };
+            Self { temp_dir, previous }
+        }
+
+        /// Make the socket a local display `:N` would be reached through, and
+        /// hold it open: the liveness probe `connect`s, so a file alone is a
+        /// *dead* display, not a live one.
+        #[cfg(unix)]
+        pub(crate) fn listen(&self, display_number: u32) -> std::os::unix::net::UnixListener {
+            std::os::unix::net::UnixListener::bind(
+                self.temp_dir.path().join(format!("X{display_number}")),
+            )
+            .expect("listen on the fake X display socket")
+        }
+    }
+
+    impl Drop for X11SocketDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(Self::ENV, value),
+                    None => std::env::remove_var(Self::ENV),
+                }
+            }
+        }
+    }
+
     /// Points the *desktop session* registry at a private directory for as long
     /// as it is held. Tests that need a session to exist (or provably not to)
     /// must not read the developer's real sessions.

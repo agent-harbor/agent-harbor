@@ -12,6 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
@@ -227,6 +228,19 @@ impl TestEnv {
         });
 
         (session_id, session_host)
+    }
+
+    /// Bind — and return — a listener on the Wayland socket a session's
+    /// `displayHandle` names, so the session has a display that is actually
+    /// there.
+    ///
+    /// Needed because `session::load_metadata` suppresses a handle whose
+    /// display is provably gone: without this, a test that plants an absolute
+    /// Wayland path and never creates it is planting a session whose compositor
+    /// has died, and the managed pointer path refuses it — correctly. The
+    /// returned listener must be held for as long as the `ah` child runs.
+    fn live_wayland_socket(&self, path: &Path) -> UnixListener {
+        UnixListener::bind(path).expect("bind the session's Wayland socket")
     }
 
     fn write_desktop_metadata(
@@ -2101,6 +2115,7 @@ fn e2e_desktop_click_uses_virtual_pointer_for_managed_session() {
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
     let display_handle = env.runtime_dir.join("wayland-pointer-test");
+    let _display_socket = env.live_wayland_socket(&display_handle);
     let metadata_dir = env.write_desktop_metadata(
         &session_id,
         endpoint,
@@ -2193,6 +2208,7 @@ fn e2e_desktop_element_click_uses_geometry_then_virtual_pointer() {
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
     let display_handle = env.runtime_dir.join("wayland-element-pointer");
+    let _display_socket = env.live_wayland_socket(&display_handle);
     let metadata_dir = env.write_desktop_metadata(
         &session_id,
         &endpoint,
@@ -2309,6 +2325,7 @@ fn e2e_desktop_click_propagates_virtual_pointer_failure() {
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
     let display_handle = env.runtime_dir.join("wayland-pointer-failure");
+    let _display_socket = env.live_wayland_socket(&display_handle);
     let metadata_dir = env.write_desktop_metadata(
         &session_id,
         endpoint,
@@ -2408,6 +2425,7 @@ fn e2e_desktop_click_bounds_virtual_pointer_timeout() {
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
     let display_handle = env.runtime_dir.join("wayland-pointer-timeout");
+    let _display_socket = env.live_wayland_socket(&display_handle);
     let metadata_dir = env.write_desktop_metadata(
         &session_id,
         endpoint,
@@ -2499,6 +2517,7 @@ fn e2e_desktop_click_preserves_modifiers_with_virtual_pointer() {
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
     let display_handle = env.runtime_dir.join("wayland-pointer-modifiers");
+    let _display_socket = env.live_wayland_socket(&display_handle);
     let metadata_dir = env.write_desktop_metadata(
         &session_id,
         endpoint,
@@ -2657,6 +2676,7 @@ fn e2e_desktop_scroll_and_drag_use_virtual_pointer() {
     let sway_socket = env.runtime_dir.join(format!("ah-cu-{}-test-ipc", session_host.id()));
     fs::write(&sway_socket, "").expect("fake sway socket marker");
     let display_handle = env.runtime_dir.join("wayland-pointer-operations");
+    let _display_socket = env.live_wayland_socket(&display_handle);
     let metadata_dir = env.write_desktop_metadata(
         &session_id,
         "http://127.0.0.1:9",

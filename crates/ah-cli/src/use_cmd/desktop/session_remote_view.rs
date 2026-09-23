@@ -705,17 +705,25 @@ mod tests {
     ///   carries neither, and in particular does not carry the *other*
     ///   session's display, so the host reports the truth and a viewer gets an
     ///   honest refusal instead of an empty surface.
+    ///
+    /// The first arm now has to make its display *exist*: `load_metadata`
+    /// suppresses a handle whose display is provably gone, so a fixture that
+    /// merely writes `:98` into a file is a session with a dead display and
+    /// must — correctly — be told nothing. `X11SocketDirGuard` gives the test
+    /// its own socket root so it can say which of the two it means; a third arm
+    /// below says the other one.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
     fn the_started_host_is_told_this_sessions_display_and_no_one_elses() {
         use super::super::remote_view_registry::tests::{
-            MetadataDirGuard, RegistryDirGuard, RustdeskBinGuard, fake_host_env,
+            MetadataDirGuard, RegistryDirGuard, RustdeskBinGuard, X11SocketDirGuard, fake_host_env,
             write_env_recording_fake_host,
         };
 
         let _registry = RegistryDirGuard::new();
         let _metadata = MetadataDirGuard::new();
+        let x11 = X11SocketDirGuard::new();
 
         let config_for = |session: &str| RemoteViewConfig {
             provider: RemoteViewProvider::Rustdesk,
@@ -725,7 +733,10 @@ mod tests {
             web_client_url: None,
         };
 
-        // Arm 1 — the session's metadata names a display.
+        // Arm 1 — the session's metadata names a display, and that display is
+        // there. The listener is held for the whole arm: the liveness check
+        // `connect`s, so a socket nobody is listening on is a dead display.
+        let _x98 = x11.listen(98);
         let seeing = tempfile::tempdir().expect("tempdir");
         plant_session_metadata("d-seeing", ":98");
         let seeing_env = {
@@ -745,15 +756,28 @@ mod tests {
             "the host was not told the session type that display implies:\n{seeing_env}"
         );
 
-        // Arm 2 — the three shapes of "this session has no display": the
-        // Linux sentinel, the Darwin sentinel, and no metadata file at all.
-        // The last one must still *start*: the display only makes a remote
-        // view work better, so a session that was never persisted has to get
-        // a surface anyway rather than lose one it used to get.
+        // Arm 2 — the four shapes of "this session has no display": the Linux
+        // sentinel, the Darwin sentinel, no metadata file at all, and a handle
+        // that names a display which is *gone*.
+        //
+        // The third must still *start*: the display only makes a remote view
+        // work better, so a session that was never persisted has to get a
+        // surface anyway rather than lose one it used to get.
+        //
+        // The fourth is the one this arm was extended for. `:99` is spelled
+        // exactly like arm 1's live display and resolves under the same
+        // private socket root, where nothing has bound it — so the difference
+        // between "told `DISPLAY=:98` + `XDG_SESSION_TYPE=x11`" and "told
+        // nothing" is decided by whether the display is there, which is the
+        // whole claim. Declaring `x11` for a display that has died pushes an
+        // *authenticated* viewer past RustDesk's display-server gate
+        // (`connection.rs:1562`-`:1574`) and into an empty surface; declaring
+        // nothing gets it refused at login with the accurate reason.
         for (session, handle) in [
             ("d-blind-linux", Some("unknown-display")),
             ("d-blind-darwin", Some("macos-aqua")),
             ("d-blind-absent", None),
+            ("d-blind-dead", Some(":99")),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             if let Some(handle) = handle {
