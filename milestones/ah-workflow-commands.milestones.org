@@ -8188,7 +8188,7 @@ outcome for a suite that has been compiled but not run.
 
 ** M43: one cargo target directory, twenty-six worktrees, and nothing that reclaims
 :PROPERTIES:
-:status: planned
+:status: completed
 :END:
 
 Mid-campaign, a test run exhausted the root volume: 122 MB free. 117 GB of it was
@@ -8219,6 +8219,37 @@ What is NOT addressed is the accumulation itself, and it is measurable now.
 Twenty-six worktrees share ONE target directory. That is the design — it is what
 makes a new worktree cheap — and it is also why a single =incremental= tree can
 reach 117 GB without any one worktree looking large.
+
+**Re-measured when this milestone was implemented, and the delta IS the finding.**
+The table above is kept as written; these are the numbers the work was actually
+done against:
+
+| quantity | at =6e5b08aeb= | at implementation |
+|----------+----------------+-------------------|
+| worktrees sharing it | 26 | 50 |
+| =du -sh ~/.cache/ah/cargo-target= | 163 GB | 327 GB |
+| — this checkout's hash =f29b3676d3d00311= | — | 292 GB |
+| — =debug/deps= within it | — | 240 GB (83%) |
+| — =debug/incremental= within it | 13 GB | 49 GB (17%) |
+| — the other hash =35074382290185b5= | — | 35 GB |
+| =df -h /= available | 65 G, 97% used | 127 GiB, 94% used |
+| orphan processes under =$CARGO_TARGET_DIR= | 2 (elapsed 1d 23h) | 0 |
+
+The root grew from roughly 127 GB to 327 GB inside a single campaign afternoon —
+order 100 GB/day under agent-driven load. That rate is this milestone's thesis
+reproducing live, and it is better evidence than any of the prose above.
+
+Two corrections to the framing, both measured rather than inferred:
+
+1. **=deps/= is the problem; =incremental/= is only the famous one.** The
+   remembered incident was 117 GB of =debug/incremental=, so that is where
+   attention goes. At implementation time =deps/= was 240 GB of the 292 GB and
+   =incremental/= was 49 GB. A sweep aimed only at =incremental/= reclaims a
+   sixth. =scripts/sweep-cargo-deps.sh= already existed for the other five
+   sixths and the =exit 78= refusal text never mentioned it.
+2. **The two orphan processes were gone**, so the "live test case" this
+   milestone relied on had to be manufactured. It was manufactured from the
+   same fixture that produced the originals — see *Verification* below.
 
 The preflight would PASS right now: 65 GB free against a 20 GB floor. The
 preflight refuses to start a run on a full disk; nothing prevents the disk
@@ -8251,14 +8282,14 @@ Three reasons, and the third is the deciding one:
 3. It failed a run once already. A campaign-blocking failure that recurs on the same mechanism is exactly what a milestone is for, and the correct scope is small: this is not a proposal to re-architect the shared target directory.
 
 *** Deliverables
-- [ ] A reaper for orphaned test binaries: something that identifies processes whose executable path is under =$CARGO_TARGET_DIR= and whose elapsed time exceeds any plausible test duration, and reports or kills them. The two PIDs above are a live test case
-- [ ] A stated policy for =~/.cache/ah/cargo-target=: a ceiling, a retention rule for the per-hash directories, or an explicit decision that unbounded growth is accepted and swept by hand. Two hash directories exist today and nothing removes the stale one
-- [ ] =scripts/sweep-cargo-target.sh= documented at the point a developer meets the problem — the =exit 78= refusal text at =scripts/run-test-suite.sh:682= names only the =AH_TEST_MIN_FREE_DISK_GB= override, not the sweeper that would let the run proceed honestly
-- [ ] A decision on whether =debug/incremental= is worth keeping at all for this workspace. It was 117 GB of a 122-MB-free incident and reclaiming it cost nothing but a rebuild; =CARGO_INCREMENTAL=0= for the shared target directory is a one-line alternative that should be measured against rebuild time before being adopted or rejected
+- [X] A reaper for orphaned test binaries — =scripts/reap-orphan-test-binaries.sh= (=just reap-orphan-test-binaries=). The discriminator is deliberately NOT elapsed time: a process is an orphan only when its executable resolves under the cargo-target root AND its parent chain reaches PID 1 without passing through a live non-test-binary supervisor AND it is older than =--min-age-minutes= (default 60). The ancestry test is the load-bearing one — a full =cargo nextest run --workspace= here has been observed at 75+ minutes, and any elapsed-time threshold low enough to catch a stray promptly is low enough to kill a healthy suite, whereas a binary supervised by a live =cargo-nextest= is never a candidate at any age. Every ambiguity resolves towards NOT reaping (an unreadable ancestor counts as a supervisor; a non-terminating parent chain counts as supervised). Reports by default, exits 3 when strays exist and were left alone, and kills only under an explicit =--kill=. Regression test =tests/reap-orphan-test-binaries-test= (=just test-reap-orphan-test-binaries=), 9 cases, all four load-bearing branches shown to fail under mutation
+- [X] A stated policy — =docs/contributors/Cargo-Target-Disk-Policy.md=. The root is bounded by FREE SPACE rather than by its own size (=df= is instant; =du= over a 290 GB root costs minutes, which is the worst thing to spend when the disk is already full): sweep below 100 GiB free, =exit 78= below 20 GiB. Retention for the per-hash dirs is unchanged (unowned AND idle >= 14d) but the document records why it must stay that way: =35074382290185b5= is =/Users/zahary/ah/dev/agent-harbor=, a LIVE 35 GB checkout that is not a worktree of this repository and is therefore classified as unowned — only the 14-day idle test protects it. New =--owned-only= inverts the judgement for hosts with sibling clones. Two blind spots closed in =scripts/sweep-cargo-target.sh=: =--free-floor-gb=N= drops the age gate to 0 automatically under pressure (the 24h default spares exactly what a just-finished run wrote — measured: 0 GiB reclaimable against a 292 GB root), and abandoned =s-*-working= sessions are now collected (measured: three, 6.5h old, no rustc alive, each permanently shielding its crate dir from every future sweep). Regression test =tests/sweep-cargo-target-test=, 11 cases, mutation-verified
+- [X] The refusal text rewritten — =scripts/run-test-suite.sh:672-707=, reached at =exit 78= (=:716=; the milestone's =:689= had moved). It now orders the remedies by payoff instead of naming only the override: the reaper FIRST (a stray pins the =deps/= artifact it was exec'd from, so the sweeps silently reclaim less than they report), then =just sweep-cargo-deps= — which the old text never mentioned at all despite =deps/= being 240 GB of the 292 GB — then =sweep-cargo-target --free-floor-gb=100= with an explicit warning that the plain form often reclaims nothing on a full disk, then =free-disk-space=. =--orphans= is deliberately NOT listed, with the sibling-clone hazard spelled out. The header at =:75= points at the policy document
+- [X] A decision, measured — KEEP =debug/incremental=, as a cache that is reclaimed under pressure rather than as an unbounded one. On =ah-core= (55,611 lines, 12 workspace deps), rebuilding after a single-function edit, steady state, three measured builds per arm with the post-toggle build discarded: =--lib= 6/7/6s at =CARGO_INCREMENTAL=0= against 3/2/2s at =1=; =--all-targets= 9/9/9s against 4/4/4s. Roughly 2x on the edit-rebuild loop for 47 GB. Turning it off reclaims 16% of the hash dir and gives up the iteration loop permanently, while =--free-floor-gb= now reclaims the same 16% on demand and gives up nothing; the 83% in =deps/= is where the disk actually goes. Two measurements that complicate this are recorded rather than smoothed over: =ah-core= alone owns 10 separate incremental crate dirs (2.3 GB) because the cache does not travel between worktrees, and 627 of 840 crate dirs (75%) hold exactly one finalized session — written once, never read again. Both say incremental earns its keep inside ONE worktree and is close to pure cost for a fifty-worktree campaign. **The narrower question is left explicitly open**: whether =run-test-suite.sh= should export =CARGO_INCREMENTAL=0= for full-suite runs, as the =clippy= pre-commit hook already does for lint runs. Deciding it honestly needs two full =just test-rust= runs; the host was at 94% used and could not afford them. The measurement to run is written down in the policy document
 
 *** Verification
-- [ ] The reaper is run against a deliberately orphaned test binary and observed to find it. An orphan is cheap to manufacture: start a long test, kill the runner, leave the child
-- [ ] =du -sh ~/.cache/ah/cargo-target= captured before and after a sweep, both numbers recorded. 163 GB is the before at =6e5b08aeb=
-- [ ] =scripts/run-test-suite.sh='s preflight is exercised in both directions: =AH_TEST_MIN_FREE_DISK_GB= set above available space exits 78, and =AH_TEST_MIN_FREE_DISK_GB=none= proceeds. Capture both exit codes directly
-- [ ] =ps -eo pid,etime,command= shows no process older than one hour running from under =$CARGO_TARGET_DIR= at the close of the work, and the command used to check it is recorded so it can be re-run
-- [ ] If =CARGO_INCREMENTAL=0= is adopted: a before/after on one full =just test-rust= wall-clock, so the trade is stated in seconds rather than assumed
+- [X] Run against a deliberately orphaned test binary and observed to find it — and the orphan was the REAL one, not a stand-in: =ah_proc_contain-6d5cd39fd61b0aef --exact macos::tests::macos_container_fixture_process=, the same fixture (it =park_forever=s and ignores SIGTERM/SIGHUP/SIGINT) whose two instances this milestone recorded at 1d 22:58. Orphaned by letting an intermediate shell background it and exit, so it reparented to PID 1. Four observations: with a LIVE parent and the age gate fully open (=--min-age-minutes=0=) the verdict is "supervised", exit 0 — this is the 75-minute-suite safety case, proven rather than argued; orphaned at =--min-age-minutes=0=, verdict ORPHAN, exit 3, nothing killed; orphaned at the default 60m, spared by the age gate, exit 0; =--kill --min-age-minutes=0=, SIGTERM ignored by the fixture so the SIGKILL escalation fired, process gone, exit 0
+- [X] =du -sh= before and after, both recorded — whole root 327 G -> 282 G; this checkout's hash 292 G -> 247 G; =debug/incremental= 49 G -> 0; =debug/deps= 240 G -> 240 G (disjoint blast radius holding); the other checkout's hash 35 G -> 35 G (untouched, as required); =df /= 127 GiB free at 94% -> 172 GiB at 91%. 843 paths, 48 GiB, 21 seconds, via =sweep-cargo-target.sh --owned-only --free-floor-gb=200 --working-age-hours=4=, exit 0. The milestone's note about "0 GB reclaimable" reproduced exactly and is the headline finding: the SAME sweep reported 0 GiB reclaimable at the 24-hour default and 47 GiB with the escalation. Full table in docs/contributors/Cargo-Target-Disk-Policy.md
+- [X] Preflight exercised in both directions, exit codes captured directly (no pipe) — =AH_TEST_MIN_FREE_DISK_GB=999999 ./scripts/run-test-suite.sh echo ...= exited **78** against 126 GiB free; =AH_TEST_MIN_FREE_DISK_GB=none= exited **0** and printed =disk-preflight: disabled= plus the command's own output; a third control at the default 20 GiB floor exited **0** with =free=126GiB required=20GiB=
+- [X] Nothing older than an hour running from under =$CARGO_TARGET_DIR= at the close of the work. Commands recorded so they can be re-run: =ps -eo pid,etime,command | grep "$CARGO_TARGET_DIR" | grep -v grep= (exit 1, no match), and =just reap-orphan-test-binaries --all --min-age-minutes=60= (exit 0, "0 process(es) running from the root, 0 orphaned"). Also checked at =--min-age-minutes=0=, which reports every process from the root at any age: still zero
+- [X] N/A by its own condition — =CARGO_INCREMENTAL=0= was NOT adopted, so the full =just test-rust= before/after this box requires is not owed. The decision not to adopt it is backed by the per-crate measurements in the deliverable above rather than by assumption, and the one sub-question that WOULD need the full-suite number (setting it for the test-suite runner specifically) is left explicitly open with its measurement design written down, not asserted

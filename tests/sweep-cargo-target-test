@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Regression tests for scripts/sweep-cargo-target.sh, covering the two
+# reclamation blind spots the sweep had and the pressure escalation that closes
+# them:
+#
+#   * the 24h age default spares exactly the sessions a just-finished run
+#     wrote, so a sweep run when the disk is full reclaims nothing;
+#   * a `-working` session left behind by a killed rustc shields its whole
+#     crate directory from every future sweep, permanently.
+#
+# The safety property that must survive both is that a genuinely live build is
+# never disturbed: a fresh `-working` session, and the finalized sessions
+# beside it, stay untouched even under escalation.
+#
+# Everything runs against a fixture root via --root; no Cargo, no real target
+# directory.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+sweeper="$repo_root/scripts/sweep-cargo-target.sh"
+
+log_dir="${AH_TEST_LOG_DIR:-$repo_root/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$log_dir/sweep-cargo-target-$$-$(date +%Y%m%d%H%M%S).log"
+: >"$log_file"
+
+failures=0
+case_count=0
+log() { printf '%s\n' "$*" >>"$log_file"; }
+
+check() {
+  local name="$1" ok="$2" detail="$3"
+  case_count=$((case_count + 1))
+  if [[ "$ok" == "yes" ]]; then
+    log "PASS $name"
+  else
+    log "FAIL $name: $detail"
+    failures=$((failures + 1))
+  fi
+}
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-test.XXXXXX")" || {
+  echo "sweep-cargo-target-test: could not create a work directory" >&2
+  exit 1
+}
+trap 'rm -rf "$workdir"' EXIT
+
+# Set a path's mtime to N hours ago. `touch -d`/`touch -t` differ between BSD
+# and GNU; os.utime does not.
+age_hours() {
+  python3 -c 'import os,sys,time; t=time.time()-float(sys.argv[2])*3600; os.utime(sys.argv[1],(t,t))' "$1" "$2"
+}
+
+# Build a fresh fixture root. Two crate directories, each with one finalized
+# session aged $1 hours, differing only in the age of their `-working` session:
+#   live_crate    a working session 1 hour old   (a build in flight)
+#   killed_crate  a working session 48 hours old (a build that died)
+root=""
+make_fixture() {
+  local finalized_age_hours="$1"
+  rm -rf "$workdir/cargo-target"
+  root="$workdir/cargo-target"
+  local inc="$root/abcdef0123456789/debug/incremental"
+
+  mkdir -p "$inc/live_crate-1111111111111/s-live-1111-working"
+  mkdir -p "$inc/live_crate-1111111111111/s-done-1111-abcd"
+  mkdir -p "$inc/killed_crate-2222222222222/s-dead-2222-working"
+  mkdir -p "$inc/killed_crate-2222222222222/s-done-2222-abcd"
+  # A crate with no working session at all: the ordinary age-based path.
+  mkdir -p "$inc/plain_crate-3333333333333/s-done-3333-abcd"
+
+  # Give each session some bytes so the reported sizes are not all zero.
+  local d
+  for d in "$inc"/*/*; do
+    head -c 4096 /dev/zero >"$d/dep-graph.bin" 2>/dev/null
+  done
+
+  age_hours "$inc/live_crate-1111111111111/s-done-1111-abcd" "$finalized_age_hours"
+  age_hours "$inc/killed_crate-2222222222222/s-done-2222-abcd" "$finalized_age_hours"
+  age_hours "$inc/plain_crate-3333333333333/s-done-3333-abcd" "$finalized_age_hours"
+  age_hours "$inc/live_crate-1111111111111/s-live-1111-working" 1
+  age_hours "$inc/killed_crate-2222222222222/s-dead-2222-working" 48
+  # A crate directory's own mtime is the sweep's "last compiled" stamp, so it
+  # has to be aged alongside its sessions or the crate dir looks brand new.
+  age_hours "$inc/live_crate-1111111111111" "$finalized_age_hours"
+  age_hours "$inc/killed_crate-2222222222222" "$finalized_age_hours"
+  age_hours "$inc/plain_crate-3333333333333" "$finalized_age_hours"
+}
+
+inc_dir() { printf '%s\n' "$root/abcdef0123456789/debug/incremental"; }
+
+run_sweep() {
+  "$sweeper" --root="$root" "$@" >"$workdir/out" 2>&1
+  printf '%s\n' "$?"
+}
+
+exists() { [[ -e "$(inc_dir)/$1" ]]; }
+
+# `--free-floor-gb` fires when free space is BELOW the floor. No host has this
+# much free, so this value guarantees the escalation; `--free-floor-gb=1`
+# guarantees it does not fire.
+ALWAYS_ESCALATE=999999999
+
+# ── Case 1: the default spares everything a recent run wrote ──────────────
+# This is the 24-hour blind spot, asserted rather than described: every
+# session is 2h old, so the 24h default reclaims nothing at all.
+make_fixture 2
+status="$(run_sweep)"
+log "--- case 1 (default, recent sessions) exit=$status"; log "$(cat "$workdir/out")"
+ok="yes"; detail=""
+[[ "$status" == "0" ]] || { ok="no"; detail="expected exit 0, got $status"; }
+exists "plain_crate-3333333333333/s-done-3333-abcd" || { ok="no"; detail="$detail; a 2h-old session was pruned by the 24h default"; }
+grep -q "0GiB" "$workdir/out" || { ok="no"; detail="$detail; expected a 0GiB reclaim summary"; }
+check "default_age_gate_reclaims_nothing_after_a_recent_run" "$ok" "$detail"
+
+# ── Case 2: escalation reclaims what the default spared ───────────────────
+make_fixture 2
+status="$(run_sweep --free-floor-gb=$ALWAYS_ESCALATE)"
+log "--- case 2 (escalated) exit=$status"; log "$(cat "$workdir/out")"
+ok="yes"; detail=""
+[[ "$status" == "0" ]] || { ok="no"; detail="expected exit 0, got $status"; }
+grep -q "escalating" "$workdir/out" || { ok="no"; detail="$detail; the escalation did not announce itself"; }
+! exists "plain_crate-3333333333333/s-done-3333-abcd" || { ok="no"; detail="$detail; a recent session survived the escalation"; }
+check "escalation_prunes_sessions_the_age_gate_spared" "$ok" "$detail"
+
+# ── Case 3: the escalation never touches a live build ─────────────────────
+# The single most important assertion here. live_crate's working session is an
+# hour old, so a rustc is plausibly writing it; neither it nor the finalized
+# session beside it may be removed, escalation or not.
+ok="yes"; detail=""
+exists "live_crate-1111111111111/s-live-1111-working" || { ok="no"; detail="a fresh working session was deleted"; }
+exists "live_crate-1111111111111/s-done-1111-abcd" || { ok="no"; detail="$detail; a session beside a fresh working session was deleted"; }
+check "escalation_leaves_a_live_build_alone" "$ok" "$detail"
+
+# ── Case 4: an abandoned working session is collected, and un-shields ─────
+ok="yes"; detail=""
+! exists "killed_crate-2222222222222/s-dead-2222-working" || { ok="no"; detail="the 48h-old working session survived"; }
+! exists "killed_crate-2222222222222/s-done-2222-abcd" || { ok="no"; detail="$detail; the crate dir stayed shielded after its abandoned session went"; }
+grep -q "abandoned-working-session" "$workdir/out" || { ok="no"; detail="$detail; removal was not reported as abandoned-working-session"; }
+check "abandoned_working_session_is_collected_and_unshields_its_crate" "$ok" "$detail"
+
+# ── Case 5: without escalation, an abandoned session is still respected ───
+# The escalation is what authorises the judgement call, because the cost of
+# getting it wrong is a failed in-flight compilation.
+make_fixture 48
+status="$(run_sweep --free-floor-gb=1)"
+log "--- case 5 (floor not reached) exit=$status"; log "$(cat "$workdir/out")"
+ok="yes"; detail=""
+[[ "$status" == "0" ]] || { ok="no"; detail="expected exit 0, got $status"; }
+grep -q "no escalation" "$workdir/out" || { ok="no"; detail="$detail; expected the no-escalation message"; }
+exists "killed_crate-2222222222222/s-dead-2222-working" || { ok="no"; detail="$detail; an abandoned session was collected without escalation"; }
+exists "killed_crate-2222222222222/s-done-2222-abcd" || { ok="no"; detail="$detail; a shielded crate dir was pruned without escalation"; }
+# The ordinary age path must still work: plain_crate is 48h old.
+! exists "plain_crate-3333333333333/s-done-3333-abcd" || { ok="no"; detail="$detail; the 24h age gate did not prune a 48h-old session"; }
+check "no_escalation_below_the_floor_but_the_age_gate_still_works" "$ok" "$detail"
+
+# ── Case 6: --dry-run removes nothing ─────────────────────────────────────
+make_fixture 48
+status="$(run_sweep --dry-run --free-floor-gb=$ALWAYS_ESCALATE)"
+log "--- case 6 (dry run) exit=$status"; log "$(cat "$workdir/out")"
+ok="yes"; detail=""
+[[ "$status" == "0" ]] || { ok="no"; detail="expected exit 0, got $status"; }
+exists "killed_crate-2222222222222/s-dead-2222-working" || { ok="no"; detail="$detail; --dry-run deleted an abandoned working session"; }
+exists "plain_crate-3333333333333/s-done-3333-abcd" || { ok="no"; detail="$detail; --dry-run deleted a finalized session"; }
+grep -q "would remove" "$workdir/out" || { ok="no"; detail="$detail; --dry-run reported no candidates"; }
+check "dry_run_removes_nothing" "$ok" "$detail"
+
+# ── Case 7: argument validation ───────────────────────────────────────────
+make_fixture 48
+status="$(run_sweep --free-floor-gb=not-a-number)"
+[[ "$status" == "2" ]] &&
+  check "non_numeric_free_floor_is_rejected" "yes" "" ||
+  check "non_numeric_free_floor_is_rejected" "no" "expected exit 2, got $status"
+
+status="$(run_sweep --working-age-hours=not-a-number)"
+[[ "$status" == "2" ]] &&
+  check "non_numeric_working_age_is_rejected" "yes" "" ||
+  check "non_numeric_working_age_is_rejected" "no" "expected exit 2, got $status"
+
+# The root-shape guard is the only thing standing between a mistyped --root and
+# a recursive delete somewhere else, and it deliberately applies to --root too.
+mkdir -p "$workdir/not-a-target-root"
+"$sweeper" --root="$workdir/not-a-target-root" >"$workdir/out" 2>&1
+status=$?
+log "--- case 7c (bad root) exit=$status"; log "$(cat "$workdir/out")"
+[[ "$status" == "2" ]] &&
+  check "a_root_not_named_cargo_target_is_refused" "yes" "" ||
+  check "a_root_not_named_cargo_target_is_refused" "no" "expected exit 2, got $status"
+
+# ── Case 8: --owned-only refuses to touch a dir it cannot attribute ───────
+# The fixture's workspace-id belongs to no checkout, so --owned-only must skip
+# it -- even with the escalation firing, which would otherwise delete
+# everything in it. This is the guard that lets a sweep run safely on a host
+# carrying sibling clones of the project, where `git worktree list` cannot see
+# the other clone's checkout and --orphans would call its 35 GB an orphan.
+make_fixture 48
+status="$(run_sweep --owned-only --free-floor-gb=$ALWAYS_ESCALATE)"
+log "--- case 8 (owned-only) exit=$status"; log "$(cat "$workdir/out")"
+ok="yes"; detail=""
+[[ "$status" == "0" ]] || { ok="no"; detail="expected exit 0, got $status"; }
+grep -q "skipped (--owned-only)" "$workdir/out" || { ok="no"; detail="$detail; the skip was not reported"; }
+exists "plain_crate-3333333333333/s-done-3333-abcd" || { ok="no"; detail="$detail; an unattributable target dir was swept anyway"; }
+exists "killed_crate-2222222222222/s-dead-2222-working" || { ok="no"; detail="$detail; an unattributable target dir lost a working session"; }
+check "owned_only_skips_a_target_dir_with_no_reachable_owner" "$ok" "$detail"
+
+# ── Case 9: --owned-only and --orphans cannot be combined ─────────────────
+# They are opposite answers to "what do I do with a dir whose owner I cannot
+# find?", so accepting both would mean silently choosing one of them.
+status="$(run_sweep --owned-only --orphans)"
+log "--- case 9 (mutually exclusive) exit=$status"
+[[ "$status" == "2" ]] &&
+  check "owned_only_and_orphans_are_mutually_exclusive" "yes" "" ||
+  check "owned_only_and_orphans_are_mutually_exclusive" "no" "expected exit 2, got $status"
+
+# ── Result ────────────────────────────────────────────────────────────────
+if ((failures == 0)); then
+  echo "sweep-cargo-target-test: ${case_count} case(s) passed"
+  exit 0
+fi
+
+echo "sweep-cargo-target-test: ${failures} of ${case_count} case(s) FAILED" >&2
+echo "  full output: $log_file ($(wc -c <"$log_file" | tr -d ' ') bytes)" >&2
+grep '^FAIL ' "$log_file" >&2
+exit 1

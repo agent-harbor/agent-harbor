@@ -78,7 +78,10 @@
 #                           root before the suite is allowed to start (default:
 #                           20). Set to "0" or "none" to disable the check. See
 #                           the disk-space pre-flight block below for why this
-#                           is a hard error rather than a tracked skip.
+#                           is a hard error rather than a tracked skip, and
+#                           docs/contributors/Cargo-Target-Disk-Policy.md for
+#                           what to reclaim, in what order, when it fires --
+#                           the override buys a run, it does not buy space.
 
 set -euo pipefail
 
@@ -669,14 +672,41 @@ ERROR: refusing to start the test suite — not enough free disk space.
   truncated rustc object file, an opaque linker error, or a missing log — see
   the disk-space pre-flight comment in scripts/run-test-suite.sh.
 
-  To reclaim space:
-    just sweep-cargo-target --dry-run            # report what is reclaimable
-    just sweep-cargo-target                      # prune incremental sessions older than 24h
-    just sweep-cargo-target --max-age-hours=0 --orphans
-                                                 # also prune every finalized session and
-                                                 # target dirs of deleted checkouts
-    just free-disk-space                         # last resort: \`cargo clean\` wipes this
-                                                 # checkout's target dir entirely
+  To reclaim space — in this order, because it is the order of payoff. The
+  policy behind these, and the measurements behind the numbers, are in
+  docs/contributors/Cargo-Target-Disk-Policy.md.
+
+    1. Strays first. A test binary that outlived its run pins the \`deps/\`
+       artifact it was exec'd from and can hold an incremental session open, so
+       the two sweeps below silently reclaim less than they report. Reports
+       only; it never kills without --kill.
+
+         just reap-orphan-test-binaries
+
+    2. \`deps/\` is where the space actually is — measured at 239 GB of a 289 GB
+       target dir, against 47 GB for incremental/. Reports only until --apply.
+
+         just sweep-cargo-deps --dry-run
+         just sweep-cargo-deps --apply
+
+    3. Incremental sessions. Note the default: it prunes sessions older than
+       24h, which spares exactly the ones a just-finished run wrote — so on a
+       full disk the plain form often reclaims nothing. --free-floor-gb drops
+       the age gate automatically when free space is below the floor, which is
+       the form you want here.
+
+         just sweep-cargo-target --dry-run              # report only
+         just sweep-cargo-target --free-floor-gb=100    # sweep under pressure
+
+    4. Last resort, and only for THIS checkout: \`cargo clean\` wipes its whole
+       target dir and costs a full rebuild.
+
+         just free-disk-space
+
+  \`just sweep-cargo-target --orphans\` is deliberately NOT listed above. It can
+  only see worktrees of the repository you are standing in, so a sibling clone
+  elsewhere on the host is classified as unowned and is protected by nothing
+  but a 14-day timestamp. Read the policy document before reaching for it.
 
   To proceed anyway (the suite may still fail opaquely):
     AH_TEST_MIN_FREE_DISK_GB=none just <target>

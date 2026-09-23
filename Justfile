@@ -3591,6 +3591,22 @@ test-attic-workflow-contract:
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
 
+# Prove the stray-test-binary reaper cannot shoot a live test run.
+#
+# The property is asymmetric: a missed stray costs some disk until the next
+# sweep, a false positive destroys a suite that may have been running for over
+# an hour. The load-bearing case runs with the age gate fully open and asserts
+# that a supervised binary is still not a candidate.
+test-reap-orphan-test-binaries:
+    @bash "{{root-dir}}/tests/reap-orphan-test-binaries-test"
+
+# Cover the two reclamation blind spots in the cargo-target sweep: the 24h age
+# default that spares exactly what a just-finished run wrote, and the
+# `-working` session a killed rustc leaves behind to shield its crate dir
+# forever. Asserts in the same breath that a live build is never disturbed.
+test-sweep-cargo-target:
+    @bash "{{root-dir}}/tests/sweep-cargo-target-test"
+
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
@@ -7446,6 +7462,30 @@ sweep-cargo-target *args:
 [doc('Evict stale deps/ artifacts from the shared Cargo target root (see --help)')]
 sweep-cargo-deps *args:
     "{{root-dir}}/scripts/sweep-cargo-deps.sh" {{args}}
+
+# Report test binaries that have outlived the run that launched them.
+#
+# The third tool in the disk story, and the one that explains why a sweep can
+# reclaim less than it reported: a stray test binary pins the `deps/` artifact
+# it was exec'd from and can hold a `debug/incremental/*/s-*-working` session
+# open, which makes `sweep-cargo-target` skip that crate's cache entirely. The
+# target root is shared by every worktree, so one worktree's straggler is
+# every worktree's straggler. Observed here: two fixture processes still
+# running 1 day 22:58 after their run ended.
+#
+# Reports by default and never kills without `--kill`, because the cost of
+# being wrong is asymmetric: a missed stray costs some disk until the next
+# sweep, while a false positive destroys a test run that may have been going
+# for over an hour. The verdict comes from the PARENT CHAIN, not from elapsed
+# time — a binary supervised by a live `cargo-nextest` is never a candidate no
+# matter how long it has been running. See
+# docs/contributors/Cargo-Target-Disk-Policy.md and the script's own header.
+#
+# Exits 3 (not 1) when strays exist and were left alone, so a caller can tell
+# "there are strays" from "this failed".
+[doc('Report (or --kill) test binaries that outlived their run')]
+reap-orphan-test-binaries *args:
+    "{{root-dir}}/scripts/reap-orphan-test-binaries.sh" {{args}}
 
 # Print per-profile cookie status for every Agent Browser Profile.
 # Cross-reference the output against docs/contributors/Browser-Profile-Baseline.md
