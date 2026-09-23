@@ -2060,7 +2060,7 @@
 
 ** M10: `WS /api/v1/sessions/{id}/terminal` and attach authorization
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9
    :complexity: medium
    :END:
@@ -2086,6 +2086,18 @@
     - [ ] The read-only `GET /sessions/{id}/pty` SSE endpoint keeps working
       unchanged for dashboards
 
+*** Deviations
+    The authorization decision and the refusal shapes are implemented and
+    tested in `crates/ah-passthrough-protocol/src/attach_authz.rs`: the
+    rw/ro verb split, the check ordering that keeps a cross-tenant probe
+    indistinguishable from a missing session, and the unreachable-executor
+    refusal that names the machine and its last-seen time.
+
+    The WebSocket endpoint itself is not yet wired, so the two tests about
+    frame bodies and the SSE endpoint remain pending along with the e2e run:
+    all three need the byte-pump to exist before they can assert anything
+    about it.
+
 *** Verification
     - test_name: e2e_ws_terminal_attaches_to_local_and_remote_identically
       description: The same client code attaches to a session on the server's own host and to one on a second real executor, receiving equivalent framing and behavior in both
@@ -2093,15 +2105,15 @@
 
     - test_name: test_attach_terminal_permission_gates_write_not_read
       description: A principal with executor.read_logs but not executor.attach_terminal is granted mode=ro and denied mode=rw, and the denial is logged
-      status: pending
+      status: passing
 
     - test_name: test_ws_terminal_reports_unreachable_executor_with_context
       description: Attaching to a session on a Lost executor returns 503 executor_unreachable naming the machine and its last-seen time rather than hanging
-      status: pending
+      status: passing
 
     - test_name: test_ws_terminal_cross_tenant_attach_is_denied
       description: A principal in another tenant cannot attach to a session by id, and the denial appears in policy_decision_log with a hashed actor
-      status: pending
+      status: passing
 
     - test_name: test_ws_terminal_does_not_rewrite_frame_bodies
       description: Bytes captured at the executor and at the client are identical for every frame type, including an unrecognized one
