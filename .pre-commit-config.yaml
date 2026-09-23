@@ -231,6 +231,13 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:parse-test-results|test_parse_test_results)\.py)$
         pass_filenames: false
 
+      - id: verify-platform-runner
+        name: verify platform tests require PostgreSQL
+        entry: just test-platform-runner
+        language: system
+        files: ^(?:Justfile|\.pre-commit-config\.yaml|scripts/(?:test_platform_runner\.py|with-ephemeral-postgres\.sh))$
+        pass_filenames: false
+
       # ========================================================================
       # Rust linting
       # ========================================================================

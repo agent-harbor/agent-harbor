@@ -954,6 +954,12 @@ test-vm-recipe-live-nix-context:
 # scripts/run-test-suite.sh, so platform tests get the same cgroup memory cap
 # and per-worktree tmux socket as every other suite in the repo.
 
+# Verify that missing PostgreSQL tooling cannot turn platform coverage green.
+test-platform-runner:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    AH_TEST_JUST="{{just_executable()}}" python3 "{{root-dir}}/scripts/test_platform_runner.py"
+
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
 [private]
@@ -974,17 +980,10 @@ test-platform-impl profile *args:
       echo "  run: git submodule update --init platform"
       exit 0
     fi
-    # Degrade rather than hard-fail outside the Nix dev shell (e.g. the Windows
-    # DIY shell), where the ephemeral-Postgres helper's tooling is absent. The
-    # `*_pg` tests then take their normal skip path instead of breaking
-    # `just test-rust` wholesale; inside the dev shell this branch never runs.
-    pg_wrapper=("{{root-dir}}/scripts/with-ephemeral-postgres.sh" --)
-    if ! command -v initdb >/dev/null 2>&1; then
-      echo "WARN: initdb not on PATH; running platform tests WITHOUT Postgres." >&2
-      echo "WARN: the *_pg suites will skip. Use the Nix dev shell for the real gate." >&2
-      pg_wrapper=()
-    fi
-    exec "{{root-dir}}/scripts/run-test-suite.sh" "${pg_wrapper[@]}" \
+    # Always use the database gate: missing tooling must fail before nextest,
+    # otherwise the *_pg suites can return early and falsely report success.
+    exec "{{root-dir}}/scripts/run-test-suite.sh" \
+      "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
       bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} {{args}}'
 
 # No-ops with a message when the submodule is absent, so it is safe to chain
