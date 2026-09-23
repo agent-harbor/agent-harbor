@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790155391612,
+  "lastUpdate": 1790175014057,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -9945,6 +9945,192 @@ window.BENCHMARK_DATA = {
             "value": 306.47,
             "unit": "ms",
             "extra": "306 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "8a1b79eb4e61a84f47f16e7e3a96a8935e29b985",
+          "message": "fix(urls): point agent-harbor references at the agent-harbor org\n\nThe `agent-harbor-product` remote moved to\n`github.com/agent-harbor/agent-harbor` in `89dccd20d`, but the tracked\nfiles were not moved with it. GitHub still redirects the old org, which\nis why nothing is broken today and why nothing will warn before it is;\nthe redirect is a courtesy with no stated retirement date.\n\nRewrites 18 occurrences across 12 files. The substitution replaces only\nthe ORG segment and is anchored with a negative lookahead, so `.git`,\n`/issues`, `/tree/...` and a closing quote all ride along untouched\nwhile a name-continuing character does not. That anchor is load-bearing:\nunanchored, the pattern is a prefix of every longer repository name in\nthe org.\n\nOnly the `agent-harbor` repository reference was rewritten. The old org\nalso hosts genuinely different repositories this workspace resolves\nagainst, and 19 of them are provably untouched: a\n`git grep -oh -E '<old-org>/[A-Za-z0-9._-]+' | sed 's/\\.git$//' |\nsort | uniq -c` capture taken before and after differs in exactly one\nhunk, 25 -> 11, with every other row byte-identical and no new row\nappearing. That mechanical check is also what ruled out rewriting all\nnine URLs in `DraftTaskCardView.stories.tsx`: seven of them name no\nrepository in any org, so flattening them would have moved seven rows.\nThe two that sit beside `name: 'agent-harbor'` carry this project's real\nclone URL and were rewritten, with a header comment recording the\ninvariant that makes the mixture principled — the card renders only the\nrepository name, so no URL here is ever fetched, and the rule is \"a URL\npoints where that repo actually lives\", not \"every URL shares one org\".\n\nOne rewrite was not independent.\n`scripts/dev-vm/stages/agent-harbor-linux-vm-bootstrap.sh:492` writes a\nsystemd unit with a heredoc, and\n`crates/ah-vm-recipe/tests/agent_harbor_recipe.rs:10571` asserts that\nunit byte-for-byte in an `r#\"...\"#` literal; the `Documentation=` line\nappears in both, so rewriting either alone turns the Linux test red. The\ntest is `#[cfg(target_os = \"linux\")]` and this work was done on macOS,\nwhere it compiles to nothing and no local signal would have caught a\nhalf-rewrite. Both were changed together and re-compared afterwards:\n26 lines each, identical SHA-256.\n\nThe remaining rewrites are runtime artifacts rather than docs nits —\nthree `Documentation=` lines in shipped `.service` units, three Nix\n`documentation = [...]` lists, one emitted by ah-cli's unit renderer,\nthree npm metadata fields, and four in `tests/nix-install-test/install.nix`\nincluding a live `builtins.getFlake`.\n\nThe `agent-harbor-public` submodule is deliberately NOT advanced here.\nIts upstream migrated all 8 of its own occurrences independently, to\n`agent-harbor/agent-harbor-public` rather than to `agent-harbor/agent-harbor`\n— the repository name changed as well as the org, which is coherent for\na public mirror whose install docs should point at what a reader can\nactually clone. Landing our version would have reverted that choice\nunder a commit message about an org rename, so the local edits were\ndiscarded and the gitlink stays put; advancing it would import 11\ncommits and 227 unrelated files.\n\nM41 stays `partially_completed`: box 4 (submodule pointer advanced) is\nnow moot and left open with that reason, and box 5 (`prek run\n--all-files` exits 0) remains open because what was measured is a zero\ndelta against a red baseline, which is a weaker claim. The baseline is\nred for two pre-existing causes unrelated to this change: a clippy\n`useless_conversion` at `crates/ah-core/src/rest_task_manager.rs:645`\nfrom `9be608981`, and milestone-lint failing on\n`milestones/Reprobuild-Dev-Environment.milestones.org:1663,1667`.\nCommit-scoped hooks over all 13 changed paths pass apart from that\nclippy error, which `--no-verify` was used to step past.\n\nCo-Authored-By: Claude Opus 5 <noreply@anthropic.com>",
+          "timestamp": "2026-09-23T16:51:16+03:00",
+          "tree_id": "37fd6e348476d9daeb8af7b74fc804ebe8b6fdbe",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/8a1b79eb4e61a84f47f16e7e3a96a8935e29b985"
+        },
+        "date": 1790175010973,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 6254.86,
+            "unit": "ms",
+            "extra": "6255 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 6254.86,
+            "unit": "ms",
+            "extra": "6255 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 5985.84,
+            "unit": "ms",
+            "extra": "5986 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 13.8,
+            "unit": "ms",
+            "extra": "14 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 5948.87,
+            "unit": "ms",
+            "extra": "5949 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.02,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 23.28,
+            "unit": "ms",
+            "extra": "23 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 581.23,
+            "unit": "ms",
+            "extra": "581 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 581.23,
+            "unit": "ms",
+            "extra": "581 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 1229.26,
+            "unit": "ms",
+            "extra": "1229 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 167.34,
+            "unit": "ms",
+            "extra": "167 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 549.1,
+            "unit": "ms",
+            "extra": "549 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.02,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 524.12,
+            "unit": "ms",
+            "extra": "524 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 488.03,
+            "unit": "ms",
+            "extra": "488 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 488.03,
+            "unit": "ms",
+            "extra": "488 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 1013.82,
+            "unit": "ms",
+            "extra": "1014 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 169.69,
+            "unit": "ms",
+            "extra": "170 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 370.01,
+            "unit": "ms",
+            "extra": "370 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 464.41,
+            "unit": "ms",
+            "extra": "464 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
