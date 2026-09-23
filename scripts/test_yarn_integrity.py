@@ -25,7 +25,12 @@ class YarnIntegrityTests(unittest.TestCase):
         log_dir = ROOT / "target" / "test-logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
-            mode="w+", prefix="yarn-integrity-", suffix=".log", dir=log_dir, delete=False
+            mode="w+",
+            encoding="utf-8",
+            prefix="yarn-integrity-",
+            suffix=".log",
+            dir=log_dir,
+            delete=False,
         ) as log, tempfile.TemporaryDirectory(prefix="yarn-integrity-") as directory:
             try:
                 fixture = Path(directory)
@@ -40,16 +45,18 @@ class YarnIntegrityTests(unittest.TestCase):
                 )
                 # Use the real repository policy and vendored Yarn, with no registry
                 # or global cache access. No untrusted script is executed by this test.
-                config = (ROOT / ".yarnrc.yml").read_text()
+                config = (ROOT / ".yarnrc.yml").read_text(encoding="utf-8")
+                yarn_path = (ROOT / ".yarn/releases/yarn-4.13.0.cjs").as_posix()
                 config = re.sub(
                     r"(?m)^yarnPath:.*$",
-                    "yarnPath: " + json.dumps(str(ROOT / ".yarn/releases/yarn-4.13.0.cjs")),
+                    f"yarnPath: {json.dumps(yarn_path)}",
                     config,
                 )
                 (fixture / ".yarnrc.yml").write_text(
                     config
                     + "\nenableGlobalCache: false\nenableNetwork: false\n"
-                    + "enableTelemetry: false\ncacheFolder: .yarn/cache\n"
+                    + "enableTelemetry: false\ncacheFolder: .yarn/cache\n",
+                    encoding="utf-8",
                 )
                 with tarfile.open(fixture / "fixture.tgz", "w:gz") as archive:
                     data = b'{"name":"fixture-package","version":"1.0.0"}'
@@ -67,6 +74,8 @@ class YarnIntegrityTests(unittest.TestCase):
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=60,
                         check=False,
                     )

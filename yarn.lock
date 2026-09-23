@@ -7009,7 +7009,7 @@ __metadata:
     vite-plugin-solid: "npm:^2.11.1"
   peerDependencies:
     vinxi: ^0.5.7
-  checksum: 10c0/0a7fc780830693107d18036554a1f1409d5b1abf896987a185a63a0f4df5cf015a58c28bf22bec2cc95150bbc8b33b8cce688cd3e3f21e960566e440e2ccec7a
+  checksum: 10c0/80241c1b62a7da0306b8dd6d50a8cef91c87afd67095de8b48e40cd4f0cac28bbbc52f988325a152fdd027a1af7bcce7f674e5acf8d65c0b71dfb0cb626f31ee
   languageName: node
   linkType: hard
 
