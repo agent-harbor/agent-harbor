@@ -1662,8 +1662,10 @@
     - *The seeded plaintext password becomes the permanent password.* It was
       re-stored encrypted and decrypts — libsodium secretbox, key = the machine
       uuid padded to 32 bytes, zero nonce — back to exactly the seeded string.
-      What is *not* measured is a viewer authenticating with it; that needs a
-      real hbbs + hbbr and a client, so the claim is a config-layer claim.
+      A viewer authenticating with it needed a real hbbs + hbbr and a client,
+      so on 2026-09-21 this was only a config-layer claim; it was measured end
+      to end on 2026-09-22 and the answer is yes — see the live-topology
+      section below.
     - *The id a viewer dials is answerable, and the provider now answers it.*
       =rustdesk --get-id= returned =199058877=, which is upstream's
       =Config::get_auto_id= hashing the NIC MAC — recomputed independently from
@@ -1671,9 +1673,10 @@
       instead, including a non-numeric one: seeding =ah-desktop-probe-1= made
       =--get-id= answer that and made the host register under that exact string
       (visible byte-for-byte in the observer's protobuf). In every case the id
-      is re-stored *encrypted* as =enc_id=. Whether a real hbbs accepts a
-      non-numeric id is still unmeasured, which is why the provider *reads* the
-      id rather than imposing one.
+      is re-stored *encrypted* as =enc_id=. Whether a real hbbs *accepts* such a
+      registration was unmeasurable against an observer that does not speak its
+      protocol; it was measured against a real hbbs on 2026-09-22 and the answer
+      is yes — see the live-topology section below.
     - *CONTRADICTION — =--get-id= does not need a running host.* The source note
       said it was "a probe against a live host". Measured: with no =rustdesk=
       process on the box at all, it answered immediately. =ipc::get_id= asks the
@@ -1703,6 +1706,155 @@
     the same box overwrites the seeded config. The guest ran no such service —
     its log shows the host trying and continuing without one.
 
+    *The live hbbs + hbbr + viewer topology, measured 2026-09-22/23.* The two
+    questions the 2026-09-21 run could not reach — does a real hbbs accept a
+    non-numeric id, and can a viewer authenticate with the seeded permanent
+    password without a human click — are both **answered yes**. The guest was a
+    fresh throwaway =tart= clone of =ghcr.io/cirruslabs/ubuntu:latest= (Ubuntu
+    24.04.4 LTS, aarch64, kernel =7.0.0-30-generic=, 8 vCPU / 12 GB), deleted
+    afterwards. Both servers came from this tree's own pin,
+    =github:NixOS/nixpkgs/549bd84d6279f9852cae6225e372cc67fb91a4c1#rustdesk-server=
+    → =/nix/store/vymb9zdj7mr2qyaqnivr5pd3ppfkpis6-rustdesk-server-1.1.14=
+    (=hbbs= + =hbbr= 1.1.14, from the binary cache); the host was the same pin's
+    =rustdesk= → =/nix/store/f54i7qhz7p2bk4q70w5hdhb2415nlvg3-rustdesk-1.4.6=,
+    the *identical store path* the 2026-09-21 run built, seeded by the
+    provider's own =rustdesk_state_dir= / =rustdesk_config_dir= /
+    =rustdesk_server_config= / =rustdesk_identity_config= / =rustdesk_args= /
+    =rustdesk_env= (dumped verbatim from a temporary =#[test]= that was reverted
+    immediately, leaving the tree byte-identical).
+
+    - *The viewer could not be the packaged binary, and that is a finding in its
+      own right.* =pkgs.rustdesk= on =aarch64-linux= builds the **sciter** UI,
+      and sciter cannot render RustDesk's remote-session window on that arch:
+      every =rustdesk --connect= died with =Got signal 11= inside
+      =libsciter-gtk.so= (=SciterLoadFile_api= → =html::view::load_url= →
+      =tis::ElementCreatorCtx::set_attributes=) about 10 ms after start, before
+      any =LoginRequest=, and *independently of the connection* — it reproduced
+      against an id that does not exist. The no-argument =index.html= window
+      renders fine in the same environment, so this is =remote.html=
+      specifically, not a missing display or GL. Building the tree's own
+      =rustdesk= with upstream's headless =cli= feature was tried and does not
+      compile: =src/cli.rs= has bit-rotted against the current =Interface=
+      trait (19 errors). The viewer half therefore used **upstream's official
+      aarch64 Linux build** — the Flutter one,
+      =rustdesk-1.4.6-aarch64.deb=, sha256
+      =d767b042c53a169f4bc6273d884a238fc44501a9fda2095fb05820dfc538b34c= — with
+      its systemd unit disabled so no root =--service= could touch the seeded
+      config. The *host under test was the pinned nixpkgs build throughout*.
+    - *A real hbbs accepts a non-numeric id and routes a viewer to it.* hbbs
+      logged =update_pk ah-desktop-probe-1 [::ffff:127.0.0.1]:50746
+      b"4700cb7f…" b"D>\x8al…"= and its =peer= table held
+      =ah-desktop-probe-1|32|2026-09-22 23:36:21|{"ip":"::ffff:127.0.0.1"}= —
+      stored verbatim, neither normalised nor rejected. A viewer dialling that
+      exact string was routed through: =#1 TCP punch attempt with
+      127.0.0.1:41357, id: ah-desktop-probe-1=, =TCP Hole Punched
+      ah-desktop-probe-1 = 127.0.0.1:44391=, =TCP punch secure_connection ok=,
+      and the host answered =Handle intranet from 127.0.0.1:41357=, =Server
+      listening on: 127.0.0.1:44391=, =#1569 Connection opened from
+      127.0.0.1:41357=. The control — the default MAC-derived numeric id, with
+      nothing seeded — behaves identically (=update_pk 199058877=, =TCP Hole
+      Punched 199058877 = 127.0.0.1:45639=). *So a per-session RustDesk id is
+      available if it is ever wanted*, and the provider's reason for reading the
+      id rather than seeding one changes: it is no longer "the server might
+      reject it" but "one live host per box (finding 6) makes a per-session id
+      buy nothing".
+    - *The seeded permanent password authenticates a viewer with nothing
+      clicked.* With =verification-method = "use-permanent-password"= and the
+      seeded =password=, the viewer got *past* login unattended; the host's
+      reply was the substrate refusal below. *The argument is differential, and
+      it has to be* — it must **not** be restated as "that message is only
+      reachable after =validate_password()=". It is sent from
+      =send_logon_response_and_keep_alive=, which has *five* call sites
+      (connection.rs lines 563, 2317, 2355, 2375, 2428), and line 563 is
+      =ipc::Data::Authorize= from the connection manager — the human clicking
+      Accept — so reaching the refusal proves authentication only together with
+      the observation that nothing was clicked. What carries the weight is the
+      **pair** of runs: line 2338 is =if !self.validate_password()=, whose arms
+      are mutually exclusive (=LOGIN_MSG_PASSWORD_WRONG= at line 2341 on
+      failure, =send_logon_response_and_keep_alive= at line 2355 on success),
+      and the only thing that differed between the run answered =Wrong password=
+      and the run answered with the display-server refusal was the password. The
+      remaining three call sites are each behind a prior authenticated session
+      (line 2317 is =is_recent_session=, itself a =validate_one_password=
+      against a cached session password, lines 2005-2026; line 2375 needs
+      =require_2fa=, set by a completed password login; line 2428 needs a
+      =SWITCH_SIDES_UUID= from an established session). Four runs separate that
+      from every other outcome, each read off the viewer's own dialog: token
+      host + correct password → past login; token host + wrong password →
+      =Wrong password — Do you want to enter again?=; no-token host + no
+      password → =Password required — Verify RustDesk password= (an input box:
+      a human); no-token host + the would-be password → =Wrong password=.
+    - *CONTRADICTION — a token-less host is not click-gated, it is OTP-gated.*
+      The note beside =access_token= said that with no token there is "no valid
+      password at all", so =approve-mode='s default =Both= demands a human click
+      (connection.rs lines 2300-2303) and "nothing could connect". Measured, the
+      token-less host took the **password** branch (=Wrong password=), so
+      =has_valid_password()= was **true** — because with =verification-method=
+      unset the default =UseBothPasswords= leaves =temporary_enabled()= on and
+      the host mints a six-character one-time password
+      (password_security.rs lines 42-51 and 72-75). The conclusion survives (a
+      token-less host still cannot be connected to unattended; its only
+      credential is an OTP displayed on its own screen) but the recorded
+      mechanism was wrong, and the real reason to pin =use-permanent-password=
+      is to stop that OTP being a second, unmanaged key to the same host.
+    - *A viewer must be given hbbs's public key, and the provider does not
+      surface it.* A stock =hbbs= with no =-k= is not keyless: =main.rs= line 35
+      passes =get_arg_or("key", "-")=, and =get_server_sk= turns =-= into the
+      generated =id_ed25519= pair and uses its public half as the licence key
+      (rendezvous_server.rs lines 1183-1207; the server logs =Key: <base64>= on
+      every start). =handle_punch_hole_request= then refuses any request whose
+      =licence_key= differs (lines 682-688, =LICENSE_MISMATCH=). Measured both
+      ways against the same running host: a viewer with no =key= option got
+      =Connection closed: Key mismatch(2)= and never reached the host; the same
+      viewer with =key = "<hbbs id_ed25519.pub>"= was routed straight through.
+      *The asymmetry was measured too:* the **host** needs no key — it
+      registered and was reachable with exactly the keyless =RustDesk2.toml=
+      =rustdesk_server_config= renders. So the key is a viewer-side credential,
+      which is why the provider writes none; but it means the practical answer
+      to "what must a viewer be given?" is **four** things and the surface
+      publishes three — endpoint, =dialableId=, permanent password, *and hbbs's
+      public key, which appears nowhere in the provider's vocabulary*.
+    - *On a substrate with no graphical seat session an authenticated viewer is
+      still refused, by the host, after login.* Every remote-control login ended
+      at =Login error: Unsupported display server type "tty", x11 or wayland
+      expected= — connection.rs lines 1562-1574, inside
+      =send_logon_response_and_keep_alive=, guarded by =is_remote()=, comparing
+      =platform::linux::get_display_server()= against x11/wayland. =DISPLAY= is
+      not one of that function's inputs: giving the host a private =Xvfb=
+      changed nothing (it logged =DISPLAY=Ok(":98")= and refused identically).
+      This is not a credential failure and must not be read as one — it is
+      reached only after the password was accepted.
+
+      *What the refusal keys off was read from the pinned source afterwards, and
+      it is not what this finding first said.* =get_display_server=
+      (hbb_common/src/platform/linux.rs lines 135-188) is not a pure logind
+      probe: it short-circuits on =RUSTDESK_FORCED_DISPLAY_SERVER= (line 137),
+      and where logind does answer, =get_display_server_of_session= *discards* a
+      =Type== of =tty= (or empty, or =unspecified=) and returns
+      =XDG_SESSION_TYPE= instead when that variable is set (lines 179-186),
+      falling back to =x11= when it is not; the seat-less path does the same
+      (lines 160-161). So the literal string =tty= can only have come **out of
+      =XDG_SESSION_TYPE===, which the host inherited from the ssh session that
+      started it, because =rustdesk_env= sets only =XDG_CONFIG_HOME= and passes
+      everything else through. The gate is a property of *the environment the
+      provider hands the host*, not a ceiling of the substrate. It means
+      =remote-view start= can report a live surface with a =dialableId= on a box
+      where, as configured today, no viewer gets past login. See Outstanding
+      Tasks.
+    - *Attempted and still unanswered: the relay path.* Forcing it
+      (=ALWAYS_USE_RELAY=Y= on hbbs, plus host and viewer reaching hbbs from
+      different source addresses so its same-IP =Handle intranet= shortcut does
+      not fire) got as far as =create_relay requested … relay_server:
+      127.0.0.1:21117 … secure: true= on the host and =relay requested from
+      peer= on the viewer, then failed with =Failed to create relay connection …
+      Failed to receive public key=, with =hbbr= logging nothing at all. It is
+      **not** the missing =key=: repeated with =key= seeded into the host's
+      options it failed byte-identically, which matches =hbbr='s own default —
+      hbbr.rs lines 40-42 fall back to an *empty* =KEY= and relay_server.rs line
+      430 only checks a non-empty one. Everything above was therefore measured
+      over the direct/intranet path. Screen capture remains unexercised, for the
+      display-server reason above.
+
 *** Key Source Files
     - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — screenshot and recording
     - =crates/ah-cli/src/use_cmd/desktop/wayvnc_provider.rs= — the surviving remote-view transport (Linux wlroots/VNC), owned by the login request rather than globally reachable
@@ -1716,7 +1868,11 @@
     - [X] Re-expose remote-view start/stop/status on the public CLI in a *session-scoped* shape — keyed by =sessionId= from M1.a1's =DesktopSession= contract, mirroring how Interactive-Login-Requests keys its surface by request id — rather than restoring the global =remote_view_cmd.rs= that =login_request_m6.rs= forbids. *Done 2026-09-21:* =ah desktop session remote-view start|stop|status=, with a =remote-view-<session_id>.json= registry entry per session, the same symlink-refusing atomic-rename =0600= write discipline as the login surface registry, and a teardown that signals only the named session's PIDs. =login_request_m6.rs= still passes and still fails when a forbidden argument name is introduced. This was the fourth of M3.d's four RustDesk clauses.
     - [X] Re-expose the same three verbs on the *MCP* surface. *Done 2026-09-21, and it was the contract-touching change this task said it would be.* =DesktopRequest= gains =RemoteViewStart= / =RemoteViewStop= / =RemoteViewStatus=; =crates/ah-domain-types/= is no longer at a zero diff. The admission test is the one M3.c applied when it *refused* a =Windows= variant — being in that enum claims both substrates answer the verb — and remote view passes it because =RemoteViewProvider= already carries the Linux =Wayvnc= arm behind the same provider-neutral trait. The tools are declared and mapped in =mcp_tools.rs= and executed in =mcp_exec.rs= through the CLI verbs' own functions, ahead of the =routed()= gate so they are not inert on Linux. The owner key is carried by the type (=session: String=, not =Option=) and the one remaining hole, a present-but-blank key, is closed at the mapping boundary. =login_request_m6.rs= is byte-identical and still passes.
     - [ ] Rewrite =tests/computer-use/e2e_linux_remote_view_start_stop_preserves_session_identity.sh= against the session-scoped verbs and run it on a Linux host. The file still drives the deleted global =ah desktop remote-view-start= / =-stop= / =-status=, so it cannot pass on any tree and has not since 2026-07-16; its verification entry is =pending=, which is why nothing reported it. *This no longer carries any RustDesk unknown with it.* The argv/env spelling was settled from upstream source at tag =1.4.6= on 2026-09-21; the three things then recorded as needing a live host — the id a viewer dials, whether the seeded config takes effect, and the single-host-per-machine limit — were all measured on 2026-09-21 against a real =rustdesk --server= built from this tree's own nixpkgs pin, and two of them contradicted what had been reasoned from source (see Implementation Details). What is left here is this shell test's own subject: that starting and stopping a session's surface leaves the session's PID, Wayland socket, AT-SPI bus and =sessionId= untouched. Until this and =e2e_linux_screenshot_recording_pipeline= are measured, this milestone's =:status:= stays =partially_completed= — every deliverable box is now =[X]=, but a milestone whose verification entries are both =pending= has not been verified, and one of them named a surface that no longer existed.
-    - [ ] Measure whether a real hbbs accepts a *non-numeric* RustDesk id. The client side is settled: a seeded plaintext =id= is kept, is what =--get-id= reports, and is the string the host registers under, non-numeric included (measured 2026-09-21). What the observer standing in for hbbs could not answer is whether the server accepts such a registration and lets a viewer dial it. Until it does, the provider *reads* the id rather than seeding =host_id= as one — a per-session id would otherwise be bought at the risk of an unroutable host. Doing so would also make RustDesk ids per-session rather than per-machine, which is only interesting if upstream's one-host-per-box limit is lifted first.
+    - [X] Measure whether a real hbbs accepts a *non-numeric* RustDesk id. *Done 2026-09-22 against real =hbbs= + =hbbr= 1.1.14 from this tree's own pin, and the answer is yes.* hbbs stored =ah-desktop-probe-1= verbatim (=update_pk ah-desktop-probe-1 …=, one =peer= row =ah-desktop-probe-1|32|…=) and routed a viewer that dialled that exact string to the host (=TCP Hole Punched ah-desktop-probe-1 = 127.0.0.1:44391=, host: =#1569 Connection opened=), with the default MAC-derived numeric id as a control behaving identically. *This removes the stated reason for reading the id rather than seeding one, but not the decision:* a per-session id is now known to be routable, and the remaining objection is the one that was always the real one — upstream allows a single live host per box (measured finding 6, enforced by =start_surface=), so a per-session id buys nothing until that ceiling is lifted. The provider is unchanged and =dialable_id='s doc now says so in those terms. Full topology, versions, store paths and logs in Implementation Details.
+    - [X] Measure whether a viewer can authenticate end to end with the seeded permanent password and no human approval. *Done 2026-09-22, and the answer is yes.* With =verification-method = "use-permanent-password"= and the seeded =password=, a real viewer got past login with nothing clicked anywhere — proved differentially rather than by reachability: the same host answered =Wrong password= with the wrong password and the display-server refusal with the right one, which is exactly the two mutually exclusive arms of =if !self.validate_password()= (connection.rs lines 2338-2358) — the reachability form of this argument does *not* hold, because the refusal is also sent from the human-Accept path (line 563), so the unattendedness is an observation about the run, not a property of the code — against three controls that each produce a *different* dialog (wrong password → =Wrong password=; no-token host + no password → =Password required=; no-token host + the would-be password → =Wrong password=). *One source-derived claim was contradicted and the code comments now say so:* a token-less host is not left click-gated, it is OTP-gated, because the default =UseBothPasswords= keeps =has_valid_password()= true via a one-time password. The conclusion (nothing connects unattended without the token) is unchanged.
+    - [ ] *Decide what =remote-view start= should do on a substrate with no graphical seat session, because today it reports a surface that cannot serve one.* Measured 2026-09-22: on a Linux box whose logind seat0 session type is =tty= — exactly the headless substrate this provider's own module docs describe — every *authenticated* remote-control login is refused by the host with =Unsupported display server type "tty", x11 or wayland expected= (connection.rs lines 1562-1574). =DISPLAY= is not consulted; pointing the host at a private =Xvfb= changes nothing. So =ah desktop session remote-view start= can return =Connected= with a =dialableId= for a surface from which, as configured today, no viewer gets past login. *Read the source before choosing an option, because the obvious reading of the measurement is wrong:* =get_display_server= (hbb_common/src/platform/linux.rs lines 135-188) discards a logind =Type== of =tty= and answers from =XDG_SESSION_TYPE= (lines 179-186), and short-circuits entirely on =RUSTDESK_FORCED_DISPLAY_SERVER= (line 137) — so the =tty= that was measured came out of the environment =rustdesk_env= passes through from the caller, not out of logind. The options are therefore: (a) have =rustdesk_env= declare a display server, which is the cheapest and is the one the measurement did *not* try — it would need a real X or Wayland server behind it and a decision about whether the provider owns starting one, and it changes =rustdesk_env_is_only_the_per_session_config_root=; (b) probe the display server before registering the surface and fail the start with that reason; (c) report it as a degraded state on the entry; (d) declare it out of scope until the Linux desktop-session work supplies a real seat session. Nothing was implemented here, because the measurement's job was to answer the two questions above and a new gate on — or a new variable in — =start= deserves its own change. Note that whether capture yields a frame once the gate passes is itself unmeasured.
+    - [ ] *Surface the hbbs public key, or decide deliberately not to.* Measured 2026-09-22: a stock =hbbs= (no =-k=) enforces a licence key equal to its generated =id_ed25519= public half, and refuses a viewer's punch-hole with =LICENSE_MISMATCH= without it — so a viewer needs *four* things and the surface publishes three (endpoint, =dialableId=, permanent password). The host needs no key, which is why =rustdesk_server_config= writes none and a test now pins that absence. Carrying the key would mean a new field in =RemoteViewConfig=, i.e. widening =crates/ah-domain-types/=, for a value the host never reads — so it was left alone and written down instead. Revisit if AH ever hands a viewer its config rather than expecting the hbbs operator to supply the key.
+    - [ ] *=pkgs.rustdesk= cannot act as a viewer on =aarch64-linux=.* Measured 2026-09-22: the packaged sciter UI segfaults inside =libsciter-gtk.so= while loading =remote.html= (=index.html= renders fine), before any =LoginRequest=; and upstream's headless =cli= feature no longer compiles (=src/cli.rs= has bit-rotted against the current =Interface= trait). The live measurement used upstream's official aarch64 Flutter =.deb= as the viewer instead. This does not affect the *host* role, which is all this provider plays, but any future test that needs a viewer on arm64 Linux has to solve it.
     - [X] Give =RustdeskProvider= a real implementation before wiring it to a public verb. *Done 2026-09-21, and this ordering was honoured:* the provider was made real *first*, so the verb has never routed to a stub. It now spawns the host detached, captures the real child PID, fails the start when the child exits inside its settle window, reports the live PIDs through =RemoteViewOperations::pids=, and terminates *and reaps* on stop. The surface layer refuses to register an entry for a provider that reports no host process, so "start succeeded" can no longer mean "nothing is running". The launch/track/stop/reap logic is unit-tested against an injected fake host binary because RustDesk cannot be installed on Darwin at all. *The argv/env spelling, recorded here on 2026-09-21 as needing a Linux measurement, needed none and was wrong in every clause; it was corrected on 2026-09-21 by reading upstream RustDesk at tag =1.4.6= --- the version this tree's =flake.lock= pins, via the root =nixpkgs= that follows =nixos-modules/nixpkgs-unstable= at rev =549bd84d6279f9852cae6225e372cc67fb91a4c1= --- and its =hbb_common= submodule at =48c37de3e6c4e399af6f51ca20e8e3e1fd037976=.* *Then measured against a live host on 2026-09-21*, which confirmed the argv/env/config spelling and contradicted two of the notes written beside it: =--get-id= needs no running host, and a second host does not merely fail — it closes the first, so both die. The provider now learns and publishes the id a viewer dials (=dialableId= on the surface entry and in both public payloads), and =start_surface= refuses a second concurrent RustDesk host. See this milestone's Implementation Details for the guest, the binary, and the verbatim findings.
 
 ** M2.f: Linux OCR and visual fallback
@@ -3996,13 +4152,21 @@
     answer is derived from the NIC MAC (hbb_common config.rs lines 904-928), so
     it is the *machine's* id and two sessions on one box would report the same
     one --- which costs nothing while one host per box is the ceiling. What
-    genuinely still needs a live hbbs is narrower than what stood here: a
+    genuinely still needed a live hbbs was narrower than what stood here: a
     plaintext =id= seed is accepted by =Config::load= (config.rs lines 583-589)
     when =enc_id= is empty, and measurement confirmed a non-numeric one is kept
     and registered under, but whether a real hbbs *accepts* such a registration
-    and lets a viewer dial it is still unanswered, as is whether a viewer can
-    authenticate with the seeded password end to end. Both are tracked in M2.e's
-    Outstanding Tasks. All of the above is stated in the module docs of
+    and lets a viewer dial it, and whether a viewer can authenticate with the
+    seeded password end to end, both needed one. *Both were measured on
+    2026-09-22 against real =hbbs= + =hbbr= 1.1.14 and both are yes;* the
+    provider's decision to read the id rather than seed one is unchanged, but
+    its stated reason is, because the risk it was hedging against turned out not
+    to exist. Two things the same run surfaced are new open items rather than
+    closed ones — a viewer additionally needs hbbs's public key, which the
+    surface does not publish, and on a =tty=-only substrate the host refuses an
+    *authenticated* viewer outright. See M2.e's Implementation Details for the
+    topology, versions, store paths and verbatim logs, and its Outstanding Tasks
+    for what is left. All of the above is stated in the module docs of
     =rustdesk_provider.rs= as well.
 
     *The MCP half, deferred here and delivered on 2026-09-21.* M2.e's deliverable

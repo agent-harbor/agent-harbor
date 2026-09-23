@@ -126,10 +126,16 @@
 //!   "use-permanent-password"` (`password_security.rs:42`-`:51`), because the
 //!   default `UseBothPasswords` additionally mints a six-character one-time
 //!   password that grants the same control of an unattended host. The option is
-//!   only set when a token exists: with no valid password at all,
-//!   `approve-mode`'s default `Both` demands a human click
-//!   (`src/server/connection.rs:2300`-`:2303`,
-//!   `password_security.rs:72`), and nothing could connect.
+//!   only set when a token exists, and what happens when it is *not* set was
+//!   measured rather than reasoned (finding 9): a token-less host is **not**
+//!   left with "no valid password at all", so `approve-mode`'s default `Both`
+//!   does **not** fall through to the human-click branch
+//!   (`src/server/connection.rs:2300`-`:2303`) — the one-time password keeps
+//!   `has_valid_password()` true (`password_security.rs:72`-`:75`), and a viewer
+//!   is answered `Wrong password` until a human reads that OTP off the host's
+//!   own screen. Either way nothing connects unattended without the token; the
+//!   point of pinning the option is to stop the OTP being a second, unmanaged
+//!   credential to the same host.
 //! - `host_id` — per-session identity. It names the state directory, so each
 //!   session gets its own RustDesk config root rather than sharing
 //!   `~/.config/rustdesk`. It is **not** the RustDesk id a viewer dials; see
@@ -170,9 +176,9 @@
 //!    decrypts — libsodium `secretbox`, key = the machine uuid padded to 32
 //!    bytes, zero nonce (`password_security.rs:210`-`:218`) — back to exactly
 //!    `ah-probe-pw-42`. So the plaintext seed is accepted once and
-//!    self-encrypts, as the source said. What is *not* measured is a viewer
-//!    authenticating with it: that needs a real hbbs + hbbr and a client, and
-//!    the claim here is a config-layer claim.
+//!    self-encrypts, as the source said. A viewer authenticating with it was
+//!    *not* measurable then, for want of a real hbbs + hbbr and a client; it
+//!    was measured on 2026-09-22 and the answer is yes — see finding 9.
 //! 3. **The RustDesk id is machine-wide, not per-session, unless it is seeded.**
 //!    With no `id` in the seed, `--get-id` answered `199058877` — and that is
 //!    `Config::get_auto_id` hashing the NIC MAC (`config.rs:906`-`:925`): the
@@ -190,10 +196,9 @@
 //!    the same. In every case `Config::load` re-stored it **encrypted**: the
 //!    plaintext `id` key is gone from `RustDesk.toml` afterwards and `enc_id`
 //!    holds a version-`00` ciphertext that decrypts back to the seed
-//!    (`config.rs:605`-`:610`). *Whether a real hbbs accepts a non-numeric id
-//!    is still not measured* — the observer above is not hbbs — which is why
-//!    this provider reads the id rather than imposing one; see
-//!    [`RustdeskProvider::dialable_id`].
+//!    (`config.rs:605`-`:610`). Whether a real hbbs *accepts* such a
+//!    registration was not measurable here — the observer above is not hbbs —
+//!    and that gap is now closed by finding 8.
 //! 5. **CONTRADICTION — `--get-id` does not need a running host.** The source
 //!    note here previously said it "is a probe against a live host, not
 //!    something derivable here", because `core_main.rs:453`-`:455` calls
@@ -232,6 +237,182 @@
 //!    the host ran, registered and stayed up; only a forked tray/GUI child died
 //!    (`Gtk-WARNING **: cannot open display`), leaving one reaped `<defunct>`
 //!    entry that the main process owns. Screen capture was not exercised.
+//!    *Headlessness **is** a blocker for the session a viewer asks for* — see
+//!    finding 11, which was measured later and is the thing that actually
+//!    stops a remote view on a box like this one.
+//!
+//! # What a live hbbs + hbbr + viewer actually did
+//!
+//! Findings 8-11 were **measured on 2026-09-22/23** against the real topology
+//! the findings above could only stand in for: `rustdesk-server` **1.1.14**
+//! (`hbbs` + `hbbr`, `/nix/store/vymb9zdj7mr2qyaqnivr5pd3ppfkpis6-rustdesk-server-1.1.14`,
+//! from the same pin), the host still being
+//! `/nix/store/f54i7qhz7p2bk4q70w5hdhb2415nlvg3-rustdesk-1.4.6` seeded by the
+//! functions in this file, and a real RustDesk viewer. The guest was a fresh
+//! throwaway `tart` clone of `ghcr.io/cirruslabs/ubuntu:latest` — **Ubuntu
+//! 24.04.4 LTS, aarch64**, kernel `7.0.0-30-generic`, 8 vCPU / 12 GB.
+//!
+//! *The viewer could not be the packaged binary, and that is itself a finding.*
+//! `pkgs.rustdesk` on `aarch64-linux` builds the **sciter** UI, and sciter
+//! cannot render RustDesk's remote-session window on that arch: every
+//! `rustdesk --connect` run died with `Got signal 11` inside
+//! `libsciter-gtk.so` (`SciterLoadFile_api` → `html::view::load_url` →
+//! `tis::ElementCreatorCtx::set_attributes`) about 10 ms after start — before
+//! any `LoginRequest` is sent, and *independently of the connection*, since it
+//! reproduced against an id that does not exist. The no-argument `index.html`
+//! window renders fine in the same environment, so this is `remote.html`
+//! specifically, not a missing display or GL. The viewer half therefore used
+//! **upstream's own official aarch64 Linux build** — the Flutter one,
+//! `rustdesk-1.4.6-aarch64.deb`, sha256
+//! `d767b042c53a169f4bc6273d884a238fc44501a9fda2095fb05820dfc538b34c` — with
+//! its systemd unit disabled so no root `--service` could touch the seeded
+//! config. The *host* under test was the pinned nixpkgs build throughout.
+//!
+//! 8. **A real hbbs accepts a non-numeric id, and routes a viewer to it.**
+//!    This closes the question finding 4 could not. With `id =
+//!    "ah-desktop-probe-1"` seeded, hbbs logged
+//!    `INFO [src/peer.rs:102] update_pk ah-desktop-probe-1
+//!    [::ffff:127.0.0.1]:50746 b"4700cb7f…" b"D>\x8al…"` and its `peer` table
+//!    held one row, `ah-desktop-probe-1|32|2026-09-22 23:36:21|{"ip":"::ffff:127.0.0.1"}`
+//!    — the id stored verbatim, not normalised or rejected. A viewer then
+//!    dialled that exact string and was routed to the host:
+//!    `#1 TCP punch attempt with 127.0.0.1:41357, id: ah-desktop-probe-1`,
+//!    `TCP Hole Punched ah-desktop-probe-1 = 127.0.0.1:44391`,
+//!    `TCP punch secure_connection ok`; the host answered
+//!    `Handle intranet from 127.0.0.1:41357`, `Server listening on:
+//!    127.0.0.1:44391`, `#1569 Connection opened from 127.0.0.1:41357`. The
+//!    control — the default machine-derived numeric id, nothing seeded — behaves
+//!    identically (`update_pk 199058877`, `TCP Hole Punched 199058877 =
+//!    127.0.0.1:45639`). **So a per-session RustDesk id is available if it is
+//!    ever wanted.** This provider still *reads* the id rather than seeding one,
+//!    but the reason is no longer "the server might reject it": it is that
+//!    upstream allows one live host per box anyway (finding 6), which makes a
+//!    per-session id buy nothing until that ceiling is lifted. See
+//!    [`RustdeskProvider::dialable_id`].
+//! 9. **The seeded permanent password authenticates a viewer with no human
+//!    approval.** With `verification-method = "use-permanent-password"` and
+//!    `password = "ah-probe-pw-42"` — the exact bytes
+//!    [`rustdesk_server_config`] and [`rustdesk_identity_config`] render — a
+//!    viewer given that password got *past* login unattended: nothing was
+//!    clicked anywhere, and the host's reply was the substrate refusal of
+//!    finding 11.
+//!
+//!    *The argument is differential, and it has to be —* do **not** restate it
+//!    as "that message is only reachable after `validate_password()`". It is
+//!    sent from `send_logon_response_and_keep_alive`, which has **five** call
+//!    sites (`connection.rs:563`, `:2317`, `:2355`, `:2375`, `:2428`), and one
+//!    of them, `:563`, is `ipc::Data::Authorize` from the connection manager —
+//!    *the human clicking Accept*. Reaching the refusal therefore proves
+//!    authentication only together with the observation that nothing was
+//!    clicked. What carries the weight instead is the **pair** of runs: the
+//!    branch at `:2338` is `if !self.validate_password()`, whose two arms are
+//!    mutually exclusive — `LOGIN_MSG_PASSWORD_WRONG` at `:2341` when it fails,
+//!    `send_logon_response_and_keep_alive` at `:2355` when it succeeds — and
+//!    the *only* thing that differed between the run answered `Wrong password`
+//!    and the run answered with the display-server refusal was the password.
+//!    That is the password check flipping, and nothing else in the file
+//!    produces that pairing. (The other three call sites are each behind a
+//!    prior authenticated session: `:2317` is `is_recent_session`, itself a
+//!    `validate_one_password` against a cached session password (`:2005`-
+//!    `:2026`); `:2375` needs `require_2fa`, set by a completed password login;
+//!    `:2428` needs a `SWITCH_SIDES_UUID` from an established session.)
+//!
+//!    The three controls separate the result from every other outcome, and all
+//!    four were read off the viewer's own dialog:
+//!    - token host + **correct** password → past login (finding 11's message).
+//!    - token host + **wrong** password → `Wrong password — Do you want to
+//!      enter again?` (`LOGIN_MSG_PASSWORD_WRONG`).
+//!    - **no-token** host + no password → `Password required — Verify RustDesk
+//!      password`, an input box: a human.
+//!    - **no-token** host + the would-be password → `Wrong password`.
+//!
+//!    **CONTRADICTION — a token-less host is not click-gated, it is
+//!    OTP-gated.** The note beside `access_token` used to say that with no
+//!    token there is "no valid password at all", so `approve-mode`'s default
+//!    `Both` demands a human click (`connection.rs:2300`-`:2303`) and "nothing
+//!    could connect". Measured, the token-less host answered **`Wrong
+//!    password`** — i.e. it took the *password* branch, so
+//!    `has_valid_password()` was **true**. It is true because with
+//!    `verification-method` unset the default is `UseBothPasswords`, which
+//!    leaves `temporary_enabled()` on (`password_security.rs:42`-`:51`,
+//!    `:72`-`:75`), and the host mints a six-character one-time password. The
+//!    conclusion survives — a token-less host still cannot be connected to
+//!    unattended, because the only credential it will accept is an OTP shown on
+//!    its own screen — but the mechanism recorded here was wrong, and the real
+//!    reason to pin `use-permanent-password` is the one already given: to stop
+//!    that OTP from being a second key to an unattended host.
+//! 10. **A viewer must be given the hbbs *public key*, and this provider does
+//!     not surface it.** A stock `hbbs` with no `-k` does **not** run keyless:
+//!     `main.rs:35` passes `get_arg_or("key", "-")`, and `get_server_sk` turns
+//!     `"-"` into the generated `id_ed25519` pair and sets the licence key to its
+//!     public half (`rendezvous_server.rs:1183`-`:1207`) — the server logs
+//!     `Key: <base64>` on every start. `handle_punch_hole_request` then refuses
+//!     any request whose `licence_key` differs
+//!     (`rendezvous_server.rs:682`-`:688`, `LICENSE_MISMATCH`). Measured both
+//!     ways on the same running host: a viewer with no `key` option got
+//!     `Connection closed: Key mismatch(2)` and never reached the host; the same
+//!     viewer with `key = "<hbbs id_ed25519.pub>"` in its `RustDesk2.toml` was
+//!     routed straight through. The asymmetry matters and was measured too: the
+//!     **host** needs no key — it registered (`update_pk`) and was reachable with
+//!     exactly the keyless `RustDesk2.toml` this file renders. So the key is a
+//!     *viewer*-side credential, which is why nothing here writes one; but it
+//!     means the practical answer to "what does a viewer need?" is **four**
+//!     things, and the surface publishes three: the rendezvous endpoint
+//!     (`server_endpoint`), the id (`dialableId`), the permanent password
+//!     (`access_token`) — **and hbbs's public key, which comes from whoever runs
+//!     hbbs and appears nowhere in this provider's vocabulary.**
+//! 11. **On a substrate with no graphical seat session, an authenticated viewer
+//!     is still refused — by the host, after login.** Every remote-control login
+//!     on the measurement guest ended at
+//!     `Login error: Unsupported display server type "tty", x11 or wayland
+//!     expected`. That string is `connection.rs:1562`-`:1574`, inside
+//!     `send_logon_response_and_keep_alive`, guarded by `is_remote()`; it
+//!     compares `platform::linux::get_display_server()` against `x11`/`wayland`.
+//!     `DISPLAY` is not one of that function's inputs: setting it to a private
+//!     `Xvfb` changed nothing — the host logged `DISPLAY=Ok(":98")` and refused
+//!     identically. This is *not* a credential failure and must not be read as
+//!     one: it is reached only after the password was accepted.
+//!
+//!     *What the refusal actually keys off was read from the pinned source
+//!     afterwards, and it is not what the first write-up of this finding said.*
+//!     `get_display_server` (`hbb_common/src/platform/linux.rs:135`-`:188`) is
+//!     not a pure logind probe. It short-circuits on
+//!     `RUSTDESK_FORCED_DISPLAY_SERVER` (`:137`); and where logind *does*
+//!     answer, `get_display_server_of_session` **discards** a `Type=` of `tty`
+//!     (or empty, or `unspecified`) and returns `XDG_SESSION_TYPE` instead when
+//!     that variable is set (`:179`-`:186`), falling back to `x11` when it is
+//!     not. The seat-less path does the same (`:160`-`:161`). So the literal
+//!     string `"tty"` can only have come **out of `XDG_SESSION_TYPE`** — which
+//!     the host inherited from the ssh session that started it, because
+//!     [`rustdesk_env`] sets only `XDG_CONFIG_HOME` and passes everything else
+//!     through. The gate is therefore a property of *the environment this
+//!     provider hands the host*, not a ceiling of the substrate: declaring
+//!     `XDG_SESSION_TYPE=x11` (or forcing `RUSTDESK_FORCED_DISPLAY_SERVER`)
+//!     would pass it. **That was not tried** — whether capture then yields a
+//!     frame against an `Xvfb` is a separate and still unmeasured question, and
+//!     changing `rustdesk_env` is a behaviour change this measurement did not
+//!     make. Its practical consequence for this provider is recorded in the
+//!     milestone's Outstanding Tasks: `start` can report a live surface with a
+//!     `dialableId` on a box where, as configured today, no viewer gets past
+//!     login.
+//!
+//! Two things were **attempted and remain unanswered**, and are named here so
+//! they are not mistaken for settled:
+//!
+//! - **The relay path was never established, and the cause was not isolated.**
+//!   Forcing it (`ALWAYS_USE_RELAY=Y` on hbbs, plus host and viewer reaching
+//!   hbbs from different source addresses so its same-IP "intranet" shortcut —
+//!   `Handle intranet` — does not fire) got as far as
+//!   `create_relay requested … relay_server: 127.0.0.1:21117 … secure: true` on
+//!   the host and `relay requested from peer` on the viewer, then failed with
+//!   `Failed to create relay connection … Failed to receive public key`, while
+//!   `hbbr` logged nothing at all. It is **not** the missing `key`: the run was
+//!   repeated with `key` seeded into the host's `RustDesk2.toml` and failed
+//!   byte-identically, which matches `hbbr`'s own default — `hbbr.rs:40`-`:42`
+//!   falls back to an *empty* `KEY`, and `relay_server.rs:430` only checks a
+//!   non-empty one. Everything above was therefore measured over the
+//!   direct/`intranet` path.
+//! - **Screen capture was still not exercised**, for the reason in finding 11.
 //!
 //! Still **settled from upstream source and not measured**: a root `rustdesk
 //! --service` on the same box overwrites the seeded config, because
@@ -708,18 +889,26 @@ impl RustdeskProvider {
     /// with no address on it. It is answered by running `rustdesk --get-id`
     /// against *this session's* config root — see [`rustdesk_dialable_id`].
     ///
-    /// Two measured facts shape this (module docs, findings 3-5):
+    /// Two measured facts shape this (module docs, findings 3-5 and 8):
     ///
-    /// - The id is read, not imposed. A seeded plaintext `id` *is* honoured and
-    ///   is what the host registers under, so `host_id` could be forced to
-    ///   become the RustDesk id — but whether a real hbbs accepts a non-numeric
-    ///   id was not measurable without one, and seeding an id the server may
-    ///   reject would trade a dialable host for an undialable one.
+    /// - The id is read, not imposed — but no longer because imposing one is
+    ///   *risky*. A seeded plaintext `id` is honoured and is what the host
+    ///   registers under, and on 2026-09-22 a real hbbs 1.1.14 was measured
+    ///   storing a non-numeric one verbatim and routing a viewer that dialled
+    ///   it (finding 8). So `host_id` *could* be forced to become the RustDesk
+    ///   id. It is not, because the thing that would make a per-session id
+    ///   worth having — more than one live host per box — is forbidden upstream
+    ///   (finding 6), so seeding one would add a failure mode and buy nothing.
+    ///   If that ceiling is ever lifted, this is the seam to change.
     /// - Without a seed the id is derived from the NIC MAC, so it is the
     ///   *machine's* id, not the session's: two sessions on one box would report
     ///   the same one. That is not the collision it looks like, because
     ///   upstream allows only one live host per box anyway (finding 6) and
     ///   `session_remote_view::start_surface` now enforces exactly that.
+    ///
+    /// The id is also only *part* of what a viewer needs. It must additionally
+    /// be given the rendezvous endpoint, the permanent password, and hbbs's own
+    /// public key — the last of which this provider never sees; see finding 10.
     pub(crate) fn dialable_id(&self) -> Option<String> {
         let state_dir = self.state_dir.as_ref()?;
         rustdesk_dialable_id(&self.executable, state_dir)
@@ -1006,10 +1195,17 @@ mod tests {
         );
     }
 
-    /// Without a token there is no permanent password, and pinning that method
-    /// would leave `has_valid_password()` false — which makes `approve-mode`'s
-    /// default `Both` demand a human click (`src/server/connection.rs:2303`,
-    /// `password_security.rs:72`) and nothing could connect at all.
+    /// Without a token there is no permanent password, so pinning that method
+    /// would leave `has_valid_password()` false and nothing could connect at
+    /// all. *What a token-less host does instead was measured, and it is not
+    /// what this comment used to claim* (module docs, finding 9): it does **not**
+    /// fall through to `approve-mode`'s human-click branch
+    /// (`src/server/connection.rs:2303`), because leaving the method alone
+    /// leaves the default `UseBothPasswords`, whose one-time password keeps
+    /// `has_valid_password()` true (`password_security.rs:72`-`:75`). A real
+    /// viewer against a real host was answered `Wrong password`, not a
+    /// click-through prompt — so a token-less host is still unusable
+    /// unattended, by a different mechanism.
     #[test]
     fn no_token_leaves_the_verification_method_alone() {
         let rendered = rustdesk_server_config(&cfg("s1", None));
@@ -1017,6 +1213,30 @@ mod tests {
             !rendered.contains("verification-method"),
             "rendered: {rendered}"
         );
+    }
+
+    /// The host's options carry **no `key`**, with or without a token, and that
+    /// absence is measured rather than incidental (module docs, finding 10).
+    ///
+    /// A stock `hbbs` does enforce a licence key — `main.rs:35` defaults it to
+    /// `"-"`, which `get_server_sk` turns into the generated `id_ed25519`
+    /// public half — but it enforces it on the *punch-hole* path only
+    /// (`rendezvous_server.rs:682`-`:688`). Measured on a real hbbs 1.1.14: a
+    /// host carrying exactly these keyless options registered (`update_pk`) and
+    /// was routed to; the *viewer* is the side that is refused with
+    /// `Key mismatch` without one. Writing a `key` here would therefore add a
+    /// credential the host never reads, in the one file RustDesk rewrites on
+    /// every start — so the absence is the contract, and this test is what
+    /// stops it being "fixed" by someone reading the viewer's error message.
+    #[test]
+    fn the_server_config_seeds_no_licence_key_because_the_host_needs_none() {
+        for token in [None, Some("hunter2")] {
+            let rendered = rustdesk_server_config(&cfg("s1", token));
+            assert!(
+                !rendered.contains("key"),
+                "the host options must carry no licence key, got: {rendered}"
+            );
+        }
     }
 
     /// `Config::get_permanent_password` reads the `password` field of
