@@ -13,7 +13,7 @@
 use super::config_writer::OnboardSelections;
 use super::detection::{
     BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
-    detect_browser_profiles, migrate_browser_cookies,
+    migrate_browser_cookies,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,12 @@ pub struct WizardInputs {
     pub modes: ResidentModes,
     /// Where the session the connect step writes lives.
     pub credentials_dir: PathBuf,
+    /// Whether a previous run already asked about signing in and was skipped.
+    ///
+    /// User-Onboarding.md §Step 4: the wizard records the skip so it does not
+    /// nag on the next run, and the option stays reachable via `ah login`.
+    /// Asking again IS the nag.
+    pub sign_in_previously_skipped: bool,
 }
 
 /// What a completed wizard run decided.
@@ -58,6 +64,8 @@ pub struct WizardOutcome {
     pub selections: OnboardSelections,
     /// The user's answer for each of [`ONBOARDING_MODES`], in that order.
     pub mode_answers: [Option<bool>; 2],
+    /// Whether the user skipped signing in during this run.
+    pub sign_in_skipped: bool,
     /// The server the user signed in to during this run, if they did.
     ///
     /// `None` when they were already signed in or chose to skip — in both
@@ -114,12 +122,15 @@ impl StepPlan {
         has_browser_profiles: bool,
         connection: &PlatformConnectionStatus,
         modes: &ResidentModes,
+        sign_in_previously_skipped: bool,
     ) -> Self {
         let mut steps = vec![WizardPhase::Multiplexer, WizardPhase::Agents];
         if has_browser_profiles {
             steps.push(WizardPhase::BrowserMigration);
         }
-        if !connection.signed_in {
+        // Asked once. A machine still signed out because the user said no is
+        // not a machine that needs asking again.
+        if !connection.signed_in && !sign_in_previously_skipped {
             steps.push(WizardPhase::Connect);
         }
         if modes.onboarding_step_has_a_question() {
@@ -227,6 +238,7 @@ impl WizardState {
             connection,
             modes,
             credentials_dir,
+            sign_in_previously_skipped,
         } = inputs;
         // Pre-select the default multiplexer if it exists and is available.
         let mux_selected =
@@ -244,7 +256,12 @@ impl WizardState {
 
         let browser_selected = vec![false; browser_profiles.len()];
 
-        let plan = StepPlan::compute(!browser_profiles.is_empty(), &connection, &modes);
+        let plan = StepPlan::compute(
+            !browser_profiles.is_empty(),
+            &connection,
+            &modes,
+            sign_in_previously_skipped,
+        );
 
         // Both checkboxes are on by default (User-Onboarding.md): the
         // recommended answer is preselected, and an unavailable mode is never
@@ -305,22 +322,10 @@ fn is_agent_selectable(agent: &DetectedAgent) -> bool {
 /// Returns `Ok(None)` if the user cancelled the wizard. Returns `Err` on
 /// terminal I/O failures.
 pub fn run_wizard(
-    multiplexers: Vec<DetectedMultiplexer>,
-    agents: Vec<DetectedAgent>,
+    inputs: WizardInputs,
     default_mux: Option<&str>,
     default_agents: &[String],
-    connection: PlatformConnectionStatus,
-    modes: ResidentModes,
-    credentials_dir: PathBuf,
 ) -> io::Result<Option<WizardOutcome>> {
-    let inputs = WizardInputs {
-        multiplexers,
-        agents,
-        browser_profiles: detect_browser_profiles(),
-        connection,
-        modes,
-        credentials_dir,
-    };
     info!("Starting onboarding wizard");
 
     let mut state = WizardState::new(inputs, default_mux, default_agents);
@@ -396,6 +401,7 @@ fn run_event_loop(
                         agents: agent_ids,
                     },
                     mode_answers,
+                    sign_in_skipped: state.sign_in_skipped,
                     signed_in_to,
                 }));
             }
@@ -1735,6 +1741,7 @@ mod tests {
             connection,
             modes,
             credentials_dir: test_credentials_dir(),
+            sign_in_previously_skipped: false,
         }
     }
 
@@ -2856,5 +2863,40 @@ mod tests {
         handle_connect_key(&mut state, KeyEvent::from(KeyCode::Enter));
         assert!(state.sign_in_skipped);
         assert_eq!(state.phase, WizardPhase::RunModes);
+    }
+
+    #[test]
+    fn a_recorded_skip_stops_the_next_run_asking_again() {
+        let connection = PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
+        let mut base = inputs(
+            sample_muxes(),
+            sample_agents(),
+            connection,
+            both_modes_on_offer(),
+            vec![],
+        );
+
+        // First run: still signed out and never asked, so the step runs.
+        let first = WizardState::new(base, None, &[]);
+        assert_eq!(first.plan.number_of(WizardPhase::Connect), Some(3));
+
+        // Next run, having skipped: still signed out, but asking again is the
+        // nag the recorded skip exists to prevent.
+        base = inputs(
+            sample_muxes(),
+            sample_agents(),
+            PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine"),
+            both_modes_on_offer(),
+            vec![],
+        );
+        base.sign_in_previously_skipped = true;
+        let second = WizardState::new(base, None, &[]);
+        assert_eq!(
+            second.plan.number_of(WizardPhase::Connect),
+            None,
+            "a recorded skip must not be asked about again"
+        );
+        assert_eq!(second.plan.len(), 3, "and the step count shrinks with it");
+        assert_eq!(second.plan.number_of(WizardPhase::RunModes), Some(3));
     }
 }

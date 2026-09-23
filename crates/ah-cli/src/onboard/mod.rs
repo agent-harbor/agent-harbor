@@ -142,6 +142,36 @@ fn record_remote_server_if_unset(target: &std::path::Path, server: &str) -> anyh
     crate::config_commands::write_config_key(target, KEY, toml::Value::String(server.to_owned()))
 }
 
+/// Whether an earlier run recorded that the user skipped signing in.
+///
+/// Read from the merged configuration, because a skip recorded in any scope is
+/// still an answer the user gave.
+fn sign_in_previously_skipped(config: &crate::config::ConfigResult) -> bool {
+    config
+        .resolved_json
+        .get(SIGN_IN_SKIPPED_KEY)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+/// Record that the user skipped signing in.
+///
+/// Written under `[general]`, the table the wizard already persists its
+/// answers in and which the config loader hoists to the root. A boolean for the
+/// same reason `daemon.autostart` is one: a quoted `"true"` is not a boolean
+/// and would read back as "never asked".
+fn record_sign_in_skip(target: &std::path::Path) -> anyhow::Result<()> {
+    crate::config_commands::write_config_key(
+        target,
+        &format!("general.{SIGN_IN_SKIPPED_KEY}"),
+        toml::Value::Boolean(true),
+    )
+}
+
+/// The key recording a skipped sign-in. Hoisted out of `[general]` to the root
+/// by the loader, which is why the read side looks for it unprefixed.
+const SIGN_IN_SKIPPED_KEY: &str = "sign-in-skipped";
+
 impl OnboardArgs {
     /// Run the onboarding wizard.
     ///
@@ -234,13 +264,17 @@ impl OnboardArgs {
 
         // ---- Run interactive wizard ----
         let selections = wizard::run_wizard(
-            multiplexers,
-            agents,
+            wizard::WizardInputs {
+                multiplexers,
+                agents,
+                browser_profiles: detection::detect_browser_profiles(),
+                connection,
+                modes,
+                credentials_dir: crate::login::credentials_dir(config)?,
+                sign_in_previously_skipped: sign_in_previously_skipped(config),
+            },
             default_mux.as_deref(),
             &default_agents,
-            connection,
-            modes,
-            crate::login::credentials_dir(config)?,
         )?;
 
         let outcome = match selections {
@@ -258,6 +292,16 @@ impl OnboardArgs {
         // not run leaves `None`, and switching a mode off because it was never
         // offered would be a decision the user did not make.
         apply_mode_answers(&backend, config, outcome.mode_answers).await;
+
+        // Record a skip so the next run does not ask again. Only a fresh skip
+        // is written: re-writing it on every run would churn the file, and
+        // writing `false` when the step did not run would erase an earlier
+        // decision the user has not revisited.
+        if outcome.sign_in_skipped {
+            if let Err(error) = record_sign_in_skip(&config.paths.user) {
+                debug!(%error, "could not record that sign-in was skipped");
+            }
+        }
 
         // `remote-server` is recorded only when this run signed in AND the key
         // was previously unset (User-Onboarding.md §Step 4): a machine that
