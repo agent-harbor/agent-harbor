@@ -2202,7 +2202,7 @@
 
 ** M12: WebUI terminal panel on the shared endpoint
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M10
    :complexity: medium
    :END:
@@ -2221,6 +2221,20 @@
       terminal
     - [ ] Reconnect with backlog replay on transport loss
 
+*** Deviations
+    The panel was already bound to `WS /api/v1/sessions/{id}/terminal` and
+    already honoured a `readOnly` prop; what it lacked was the REASON, so a
+    viewer met a terminal that silently swallowed keystrokes. That is
+    implemented and tested against the real component with a fake socket.
+
+    The test is vitest under `webui/app`, which is the harness that crate
+    already uses, rather than Playwright: it renders the real panel and asserts
+    both the explanation and that no input path exists at all.
+
+    The two remaining runs need a live session with a browser and a CLI
+    attached at once, and a severable transport — neither of which this machine
+    can stand up.
+
 *** Verification
     - test_name: e2e_webui_terminal_and_cli_attach_share_one_session
       description: A browser attachment and a CLI attachment to the same live session both see the same output and both of their inputs reach the agent
@@ -2228,7 +2242,7 @@
 
     - test_name: the terminal panel renders read-only with a reason when attach is forbidden
       description: Playwright assertion that a principal without executor.attach_terminal sees a read-only terminal and an explanation rather than an unresponsive one
-      status: pending
+      status: passing
 
     - test_name: the terminal panel replays backlog after a transport drop
       description: Playwright assertion that severing the WebSocket and reconnecting repaints the current screen and resumes live output

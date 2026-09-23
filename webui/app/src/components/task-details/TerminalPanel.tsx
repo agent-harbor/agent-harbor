@@ -18,7 +18,7 @@
  * column layout can adapt (see {@link ../../lib/terminal-layout}).
  */
 
-import { onCleanup, onMount, type JSX } from 'solid-js';
+import { Show, onCleanup, onMount, type JSX } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
@@ -84,6 +84,16 @@ export interface TerminalPanelProps {
   wsUrl: string;
   /** Read-only observer: never forward keystrokes. */
   readOnly?: boolean;
+  /**
+   * Why this terminal is read-only, shown to the user (Fleet-Connect M12).
+   *
+   * Without it a viewer meets a terminal that silently swallows every
+   * keystroke, which reads as broken rather than as restricted. The panel is
+   * read-only for a reason the caller knows — usually a missing
+   * `executor.attach_terminal` — and saying so is the difference between "you
+   * may watch this" and "this is not working".
+   */
+  readOnlyReason?: string;
   initialCols?: number;
   initialRows?: number;
   /** Reports the agent's fixed grid so the column layout can adapt. */
@@ -322,13 +332,24 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   });
 
   return (
-    <div
-      ref={container}
-      class={`h-full min-h-0 w-full overflow-auto bg-[#0b0f14] p-2 ${props.class ?? ''}`}
-      data-testid="terminal-panel"
-      data-session-id={props.sessionId}
-      data-readonly={props.readOnly === true ? 'true' : 'false'}
-    />
+    <div class={`flex h-full min-h-0 w-full flex-col ${props.class ?? ''}`}>
+      <Show when={props.readOnly === true && props.readOnlyReason}>
+        <div
+          class="shrink-0 border-b border-amber-700/40 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200"
+          data-testid="terminal-readonly-reason"
+          role="status"
+        >
+          {props.readOnlyReason}
+        </div>
+      </Show>
+      <div
+        ref={container}
+        class="min-h-0 w-full flex-1 overflow-auto bg-[#0b0f14] p-2"
+        data-testid="terminal-panel"
+        data-session-id={props.sessionId}
+        data-readonly={props.readOnly === true ? 'true' : 'false'}
+      />
+    </div>
   );
 }
 
