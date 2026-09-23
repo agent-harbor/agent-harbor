@@ -9,6 +9,13 @@
 //! code that makes it here — a stand-in that always said yes would leave this
 //! entirely untested, which is what it was.
 
+// Unix-only, like every suite built on `common/attach_quic_harness.rs`: the
+// harness reaches its recorded PTY over `tokio::net::UnixStream` in a socket
+// root under `/tmp`, none of which exists on Windows. Ungated, this target
+// does not compile there, and `cargo clippy --all-targets` fails the whole
+// workspace.
+#![cfg(unix)]
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
