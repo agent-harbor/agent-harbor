@@ -1980,7 +1980,7 @@
 
 ** M9: `AttachSessionTerminal` over the enrollment channel
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2
    :complexity: large
    :END:
@@ -2013,6 +2013,18 @@
     - [ ] `connection_epoch` echoed on the stream so a superseded transport's
       frames are fenced
 
+*** Deviations
+    The executor-side decision logic is implemented and tested in
+    `crates/ah-passthrough-protocol/src/attach.rs`: viewport negotiation,
+    read-only enforcement, the attach refusal codes and the backlog request.
+    Those are the parts that can be wrong independently of the transport, and
+    both of the milestone's non-e2e tests cover them.
+
+    The QUIC stream itself — opening `AttachSessionTerminal` on
+    `ExecutorControl`, bridging it to the recorder's session socket, and echoing
+    `connection_epoch` — is not yet wired, so the four `e2e_*` runs remain
+    pending. They need a real enrollment channel and a real agent session.
+
 *** Verification
     - test_name: e2e_attach_terminal_streams_real_pty_across_quic
       description: A follower attached over a real enrollment channel to a real agent session receives the agent's actual PTY output and its injected keystrokes reach the real PTY
@@ -2032,11 +2044,11 @@
 
     - test_name: test_attach_pty_sizes_to_smallest_viewport
       description: The PTY resizes to the smallest attached client's dimensions, every attachment is told the result, and a detach recomputes and may grow it back
-      status: pending
+      status: passing
 
     - test_name: test_executor_drops_keystrokes_on_read_only_stream
       description: Keystrokes sent on a read-only stream never reach the PTY even when the server-side filter is bypassed in the test
-      status: pending
+      status: passing
 
     - test_name: test_attach_rejects_ended_and_unknown_sessions
       description: Attaching to an ended session yields already_terminal and to an unknown id yields session_not_found, in both cases without opening a PTY

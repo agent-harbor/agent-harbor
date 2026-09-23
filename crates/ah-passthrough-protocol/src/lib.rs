@@ -59,6 +59,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 ///
 /// On the wire each variant is encoded as a length-prefixed
 /// [`TaskManagerMessage`] union — see crate-level docs for compatibility
+pub mod attach;
+
 /// notes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FollowerToServer {
