@@ -219,7 +219,7 @@ ah --api-base-url https://harbor.internal.corp session attach <session-id>
 
 ## 6. Planned Changes & Implementation Roadmap
 
-Implementation tracking and verification criteria for Remote Mode live in [Remote-Mode.milestones.org](../milestones/Remote-Mode.milestones.org).
+Implementation tracking and verification criteria for Remote Mode live in [2026-09-24-Remote-Mode.milestones.org](../milestones/2026-09-24-Remote-Mode.milestones.org).
 
 | Feature / Component | Status | Description |
 | :--- | :---: | :--- |

@@ -51,7 +51,7 @@ All images include:
 - Common provisioning scripts (reused from Docker container setup)
 - Nix flake for agent-harbor tools
 
-Implementation Plan: See [Lima VM Images.status.md](Lima-VM-Images.status.md) for milestones, success criteria, and CI strategy.
+Implementation Plan: See [Lima-VM-Images.milestones.org](../milestones/Lima-VM-Images.milestones.org) for milestones, success criteria, and CI strategy.
 
 ### Deliverables
 

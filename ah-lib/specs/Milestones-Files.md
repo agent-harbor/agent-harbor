@@ -25,7 +25,7 @@ Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Mar
 - Milestone files use the extension `.milestones.org` (or `.plan.org` for campaign plans).
 - **Recommended location:** Projects should maintain all milestone and plan files in a dedicated `milestones/` directory at the repository root (e.g., `milestones/<InitiativeName>.milestones.org`). Keeping milestone files in a single top-level directory separates mutable execution ledgers from authoritative specifications, simplifies tooling discovery, and prevents cluttering specification trees.
 - **Legacy compatibility:** Placing milestone files in `specs/` or its subdirectories alongside related specification files remains supported for backward compatibility with existing repositories and tooling.
-- Naming convention: `<InitiativeName>.milestones.org` (e.g., `MVP.milestones.org`, `TUI.milestones.org`)
+- Naming convention: Files in the `milestones/` directory should be prefixed by date in `YYYY-MM-DD` format (e.g., `YYYY-MM-DD-<InitiativeName>.milestones.org`, such as `2026-09-24-Remote-Mode.milestones.org`) so that entries in the milestones folder are lexicographically sortable by date. Legacy un-prefixed names (`<InitiativeName>.milestones.org`, e.g., `MVP.milestones.org`, `TUI.milestones.org`) remain supported for backward compatibility.
 - Large initiatives MAY be split into a milestone wiki. The entry point may be
   either an index `.milestones.org` file or a directory of split milestone pages
   such as `milestones/<initiative>/`.

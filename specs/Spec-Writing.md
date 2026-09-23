@@ -586,7 +586,7 @@ Apply that methodology here rather than a naive "repeat until quiet" loop:
 
 1. Update all document statuses from `proposed` to `draft`
 2. Generate `Spec-Index.md` listing all documents with summaries
-3. Create initial `<Initiative>.status.md` with milestones
+3. Create initial `YYYY-MM-DD-<Initiative>.milestones.org` with milestones
 4. Notify user that specification is ready for review
 
 ## Specification Refinement Methodology
@@ -2301,7 +2301,7 @@ You are creating a milestone file to track implementation of this specification.
 
 ## Your Task
 
-Create an initial .status.md file with milestones derived from the specification.
+Create an initial .milestones.org file with milestones derived from the specification.
 
 ## Instructions
 
@@ -2635,7 +2635,7 @@ per minute per IP for unauthenticated endpoints.
 
 ### Relationship to Milestone Files
 
-Generated specifications create an initial `.status.md` file with:
+Generated specifications create an initial `.milestones.org` file with:
 
 - Milestones derived from PRD phases
 - Deliverables derived from functional requirements
@@ -2697,7 +2697,7 @@ specs/quickspec-20251216-143022/
 ├── Configuration.md
 ├── Testing-Strategy.md
 ├── Spec-Index.md
-└── Dark-Mode.status.md
+└── 2025-12-16-Dark-Mode.milestones.org
 ```
 
 ### Example: deepspec for New Product
@@ -2741,7 +2741,7 @@ specs/deepspec-20251216-150000/
 ├── Security-Checklist.md
 ├── Consistency-Report.md
 ├── Spec-Index.md
-└── Credential-Management.status.md
+└── 2025-12-16-Credential-Management.milestones.org
 ```
 
 ## Future Enhancements

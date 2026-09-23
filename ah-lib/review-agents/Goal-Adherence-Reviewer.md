@@ -20,7 +20,7 @@ TOPIC: MILESTONE GOALS / REQUIREMENTS MATCH
 
 You will be provided with:
 1. The diff to review
-2. The milestone goals/deliverables from the status.org file
+2. The milestone goals/deliverables from the .milestones.org file
 3. The verification criteria
 
 Your job: Verify the diff meets the stated goals, not just that it "does something."
@@ -115,7 +115,7 @@ REPORTING RULES (Post-Fix):
 enabled = true
 blocking = true
 model = "sonnet"  # Use stronger model for requirements analysis
-# Path to status.md files
-status_file_pattern = "**/*.status.md"
+# Path to milestone files
+status_file_pattern = "**/*.milestones.org"
 
 ````

@@ -796,7 +796,7 @@ The REST and SSE contract is verified by the existing `js-libs/rest-client/` and
 | 13  | BranchFS protocol workspace focus (Model B).                                                | `agentHarbor.workspaceMode = "protocol-branch-workspace"` opens/focuses `agentharborfs://branches/<id>/` folders for local or remote branch heads; deprecated `single-window-live-retarget` aliases here during migration.                                  |
 | 14  | Marketplace + Open VSX publishing.                                                          | Phase 2.                                                                                                                                                                                                                                                    |
 
-Detailed sequencing belongs in a separate `.status.md` file once this PRD is approved.
+Detailed sequencing belongs in a separate `.milestones.org` file once this PRD is approved.
 
 ## Risks
 
