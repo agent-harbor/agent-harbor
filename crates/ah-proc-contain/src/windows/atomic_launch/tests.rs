@@ -1506,3 +1506,46 @@ fn test_windows_workload_atomic_launch_spawner_crash_boundaries() -> Result {
     log.passed = true;
     Ok(())
 }
+
+/// Hidden `=`-prefixed variables are ordinary on Windows and must be accepted,
+/// while any name whose `=` would make the `name=value` split ambiguous must not.
+///
+/// Launched from PowerShell, the inherited block carries `=ExitCode`; before
+/// this, every private workload started from PowerShell failed with "invalid
+/// native environment entry" even though the same command worked from Git Bash.
+#[test]
+fn test_windows_environment_names_accept_hidden_entries_but_not_ambiguous_ones() {
+    let name = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    for accepted in [
+        "PATH",
+        "=C:",
+        "=d:",
+        "=ExitCode",
+        "=ExitCodeAscii",
+        "=::",
+        "A:",
+    ] {
+        assert!(
+            valid_name(&name(accepted)),
+            "{accepted:?} must be a valid name"
+        );
+    }
+    for rejected in ["", "=", "A=B", "=A=B", "==C:", "NUL\0NAME"] {
+        assert!(
+            !valid_name(&name(rejected)),
+            "{rejected:?} must be rejected"
+        );
+    }
+
+    // Through the real insertion path, as `inherited_environment` would feed it.
+    let mut entries = Vec::new();
+    insert_env(&mut entries, name("=ExitCode"), Some(name("00000025")))
+        .expect("PowerShell's hidden =ExitCode must be insertable");
+    insert_env(&mut entries, name("=C:"), Some(name(r"C:\work")))
+        .expect("a drive entry must stay insertable");
+    assert!(
+        insert_env(&mut entries, name("A=B"), Some(name("x"))).is_err(),
+        "an embedded '=' must still be refused"
+    );
+    assert_eq!(entries.len(), 2);
+}

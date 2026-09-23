@@ -390,15 +390,22 @@ fn compare_names(left: &[u16], right: &[u16]) -> io::Result<Ordering> {
         _ => Err(io::Error::last_os_error()),
     }
 }
+/// Whether `name` can stand as the name half of a `name=value` block entry.
+///
+/// A leading `=` is legal and common: Windows keeps hidden variables such as
+/// the per-drive working directories (`=C:`), `=ExitCode`, `=ExitCodeAscii` and
+/// `=::`, and PowerShell- or `cmd`-launched processes inherit them. What the
+/// block format cannot express is a `=` AFTER the first unit, because the
+/// separator is the first `=` past index 0 (see `inherited_environment`). So
+/// the rule is: non-empty, no NUL, and no `=` beyond an optional leading one,
+/// with something after it.
+///
+/// This used to admit only the `=X:` drive form, so every workload inherited
+/// from PowerShell failed with "invalid native environment entry" on
+/// `=ExitCode`.
 fn valid_name(name: &[u16]) -> bool {
-    !name.is_empty()
-        && name.len() < MAX_ENV_UNITS
-        && !name.contains(&0)
-        && (!name.contains(&61)
-            || (name.len() == 3
-                && name[0] == 61
-                && name[2] == 58
-                && ((65..=90).contains(&name[1]) || (97..=122).contains(&name[1]))))
+    let rest = name.strip_prefix(&[61]).unwrap_or(name);
+    !rest.is_empty() && name.len() < MAX_ENV_UNITS && !name.contains(&0) && !rest.contains(&61)
 }
 fn insert_env(
     entries: &mut Vec<(Vec<u16>, Vec<u16>)>,
