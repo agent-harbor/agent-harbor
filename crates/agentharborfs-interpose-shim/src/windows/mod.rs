@@ -277,6 +277,14 @@ pub fn init() {
     // `windows::log` module docs).  Reading the env var once here keeps
     // the hot path free of getenv() calls.
     log::init();
+    // Reported here, not inside `bind_private_device_map`: the bind has to
+    // run before `log::init` (it must precede every path resolution), so a
+    // success line emitted from inside it was gated on a log channel that
+    // was not open yet and never appeared. Without this line a process that
+    // bound the map and one that had no directory to bind produce identical
+    // logs, which is exactly the distinction the escape census
+    // (`bench/escape_census.py`) needs to attribute adapter traffic.
+    log_device_map_bind_status();
     hooks::attach_msvcrt_hooks();
     // Keep resume_hook's static items linked in by referencing them
     // from a live path.  The function itself is a no-op; without this
@@ -671,7 +679,27 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
         .to_string();
 
     // Try GetLongPathNameW to resolve 8.3 names.
-    let resolved = get_long_path_name(&normalized).unwrap_or(normalized);
+    let long = get_long_path_name(&normalized);
+    // Logged because this call does file-system I/O of its own, and that
+    // I/O is invisible otherwise: `GetLongPathNameW` opens the parent of
+    // every path component that could be an 8.3 name and enumerates it,
+    // and those nested opens re-enter the hooks under the re-entrancy
+    // guard, which passes them through unlogged.  On a device-mapped
+    // drive they are adapter operations, and the escape census
+    // (`bench/escape_census.py`) needs this line to attribute them to the
+    // classifier rather than count them as traffic that never met a hook.
+    log::log_hook_str(
+        "shim:GetLongPathNameW",
+        Some(&normalized),
+        long.as_deref(),
+        "canonicalize",
+        if long.is_some() {
+            log::Outcome::Ok
+        } else {
+            log::Outcome::Error(0)
+        },
+    );
+    let resolved = long.unwrap_or(normalized);
     Some(resolved)
 }
 
@@ -1727,6 +1755,36 @@ pub enum DeviceMapBindStatus {
     Failed,
 }
 
+impl DeviceMapBindStatus {
+    /// The `status=` token of the `device-map status` log line.  Stable:
+    /// `bench/escape_census.py` and the ah-cli escape-census test parse it.
+    pub fn as_log_token(self) -> &'static str {
+        match self {
+            DeviceMapBindStatus::NotConfigured => "not-configured",
+            DeviceMapBindStatus::Bound => "bound",
+            DeviceMapBindStatus::Failed => "failed",
+        }
+    }
+}
+
+/// Emit `device-map status pid=<pid> status=<bound|failed|not-configured>`
+/// on the per-hook log channel, if it is enabled.
+///
+/// One line per process, every time, including `not-configured`: a
+/// process whose log lacks the line is then distinguishable from one that
+/// had nothing to bind, which is what lets a reader count the processes a
+/// sandbox's § 5.8 safety net does NOT cover.
+fn log_device_map_bind_status() {
+    if !log::is_enabled() {
+        return;
+    }
+    log::log_line(&format!(
+        "device-map status pid={} status={}",
+        std::process::id(),
+        device_map_bind_status().as_log_token()
+    ));
+}
+
 /// Set once by [`bind_private_device_map`]; read by
 /// [`device_map_bind_status`].
 ///
@@ -1809,13 +1867,9 @@ fn bind_private_device_map() {
     }
     match ah_win_device_map::bind_current_process_to_device_map(&directory) {
         Ok(()) => {
+            // Logged by `log_device_map_bind_status` once the log channel
+            // is open; see the call site in `init`.
             DEVICE_MAP_BIND_STATUS.store(DEVICE_MAP_STATUS_BOUND, Ordering::Release);
-            if log::is_enabled() {
-                log::log_line(&format!(
-                    "device-map bound pid={} directory={directory}",
-                    std::process::id()
-                ));
-            }
         }
         Err(err) => {
             DEVICE_MAP_BIND_STATUS.store(DEVICE_MAP_STATUS_FAILED, Ordering::Release);
@@ -2106,6 +2160,25 @@ fn dll_init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tokens are a parse contract (`bench/escape_census.py`, the
+    /// ah-cli escape-census test): each status must have its own, and
+    /// none may be a prefix of another or a reader matching `status=bound`
+    /// would also match a future `status=bound-late`.
+    #[test]
+    fn device_map_status_tokens_are_distinct_and_stable() {
+        let tokens = [
+            DeviceMapBindStatus::NotConfigured.as_log_token(),
+            DeviceMapBindStatus::Bound.as_log_token(),
+            DeviceMapBindStatus::Failed.as_log_token(),
+        ];
+        assert_eq!(tokens, ["not-configured", "bound", "failed"]);
+        for a in tokens {
+            for b in tokens {
+                assert!(a == b || !b.starts_with(a), "{a} is a prefix of {b}");
+            }
+        }
+    }
 
     #[test]
     fn canonicalize_strips_nt_namespace_prefix() {
