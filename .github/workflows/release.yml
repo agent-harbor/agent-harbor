@@ -1363,7 +1363,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
-    runs-on: windows-latest
+    runs-on: eph-win-x64
     # Surface the Azure signing endpoint as a job-level env var so the
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
@@ -1386,36 +1386,6 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
-
-      - name: Free up disk space on Windows runner
-        shell: pwsh
-        run: |
-          Write-Host "Free disk space before cleanup:"
-          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
-          $pathsToRemove = @(
-            "C:\Program Files\Android",
-            "C:\Program Files\dotnet\sdk",
-            "C:\hostedtoolcache\windows\Ruby",
-            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk"
-          )
-          foreach ($path in $pathsToRemove) {
-            if (Test-Path $path) {
-              Write-Host "Removing $path..."
-              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $path
-            }
-          }
-          Write-Host "Free disk space after cleanup:"
-          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{Name="FreeGB";Expression={[math]::round($_.Free/1GB,2)}}, @{Name="UsedGB";Expression={[math]::round($_.Used/1GB,2)}}
-
-          # Configure paging file on D: (70+ GB free) to prevent rustc-LLVM OOM on 7GB GitHub-hosted runners
-          try {
-            Write-Host "Configuring paging file on D:..."
-            Set-CimInstance -Query "Select * from Win32_ComputerSystem" -Property @{AutomaticManagedPagefile = $False} -ErrorAction SilentlyContinue
-            New-CimInstance -ClassName Win32_PageFileSetting -Property @{Name = "D:\pagefile.sys"; InitialSize = 8192; MaximumSize = 24576} -ErrorAction SilentlyContinue
-            Write-Host "Paging file configured on D: (8GB-24GB)."
-          } catch {
-            Write-Warning "Could not configure pagefile: $_"
-          }
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev

@@ -1871,10 +1871,9 @@
           name = "ghcr.io/agent-harbor/agent-harbor";
           tag = "latest";
 
-          fakeRootCommands = ''
-            mkdir -m 1777 -p ./tmp
-            chown 0:0 ./tmp
-            chmod 1777 ./tmp
+          extraCommands = ''
+            mkdir -m 1777 -p tmp
+            chmod 1777 tmp
           '';
 
           copyToRoot = pkgs.buildEnv {
@@ -1927,10 +1926,9 @@
         name = "ghcr.io/agent-harbor/ah-admin-api";
         tag = "latest";
 
-        fakeRootCommands = ''
-          mkdir -m 1777 -p ./tmp
-          chown 0:0 ./tmp
-          chmod 1777 ./tmp
+        extraCommands = ''
+          mkdir -m 1777 -p tmp
+          chmod 1777 tmp
         '';
 
         copyToRoot = pkgs.buildEnv {
