@@ -1,0 +1,28 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-win-short-names"
+description = "8.3 short-name resolution for AgentHarborFS path classification, shared by the interpose shim and the WinFsp adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# The decision logic is platform-neutral (and unit-tested against a fake
+# namespace on every platform); only the host oracle in `win32` touches the
+# file system.  It is linked into `agentharborfs-interpose-shim`, a cdylib
+# injected into every sandboxed process, so it adds no dependency the shim
+# does not already carry: `windows-sys` 0.60 with a subset of the shim's own
+# features.
+[dependencies]
+
+[dev-dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+] }

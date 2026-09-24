@@ -251,6 +251,9 @@ members = [
   "crates/ah-win-device-map",
   # Windows PE-image inspection shared by the sandbox launcher and its shim
   "crates/ah-win-image",
+  # 8.3 short-name resolution for path classification, shared by the
+  # AgentHarborFS interpose shim and the WinFsp adapter
+  "crates/ah-win-short-names",
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
   "crates/amp-poc-backend",
@@ -492,6 +495,7 @@ ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
 ah-voice = { path = "./crates/ah-voice", default-features = false }
 ah-win-device-map = { path = "./crates/ah-win-device-map" }
 ah-win-image = { path = "./crates/ah-win-image" }
+ah-win-short-names = { path = "./crates/ah-win-short-names" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
 amp-poc-backend = { path = "./crates/amp-poc-backend" }

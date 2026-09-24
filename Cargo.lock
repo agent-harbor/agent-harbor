@@ -645,6 +645,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-ipc",
  "ah-win-device-map",
+ "ah-win-short-names",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "ctor 0.2.9",
@@ -3766,6 +3767,13 @@ name = "ah-win-image"
 version = "0.6.1"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "ah-win-short-names"
+version = "0.6.1"
+dependencies = [
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
