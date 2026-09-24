@@ -49,7 +49,7 @@ export {
 export type { ApiClientOptions } from './client.js';
 
 // Re-export error types
-export { ApiClientError, TimeoutError, NetworkError } from './errors.js';
+export { ApiClientError, TimeoutError, NetworkError, isNonJsonResponseError } from './errors.js';
 export type { ApiError } from './errors.js';
 
 // Re-export all types

@@ -284,15 +284,41 @@ const DEFAULT_CONTEXT_VALUE: PlatformContextValue = {
 
 const PlatformContext = createContext<PlatformContextValue>(DEFAULT_CONTEXT_VALUE);
 
+/**
+ * Capabilities assumed when the capabilities endpoint itself demands
+ * authentication.
+ *
+ * A deployment that answers `401`/`403` here IS an authenticating deployment —
+ * it just will not describe itself to an anonymous caller. Falling back to
+ * {@link DEFAULT_CAPABILITIES} in that case would say `auth: false`, which opens
+ * the hosted auth gate and mounts the whole dashboard for a signed-out viewer;
+ * every listing then rejects with 401. Fail closed instead: require auth, and
+ * let the gate send the viewer to sign-in.
+ */
+const AUTH_REQUIRED_CAPABILITIES: PlatformCapabilities = {
+  ...DEFAULT_CAPABILITIES,
+  mode: 'hosted',
+  auth: true,
+};
+
 async function fetchCapabilities(): Promise<PlatformCapabilities> {
   try {
     const response = await fetch('/api/v1/platform/capabilities');
+    if (response.status === 401 || response.status === 403) {
+      return AUTH_REQUIRED_CAPABILITIES;
+    }
     if (!response.ok) {
+      return DEFAULT_CAPABILITIES;
+    }
+    const payload: unknown = await response.json();
+    if (!isObjectRecord(payload)) {
+      // A non-object body (most often an SPA shell or proxy page served in place
+      // of the API) describes nothing, so no capability can be claimed from it.
       return DEFAULT_CAPABILITIES;
     }
     return {
       ...DEFAULT_CAPABILITIES,
-      ...((await response.json()) as Partial<PlatformCapabilities>),
+      ...(payload as Partial<PlatformCapabilities>),
     };
   } catch {
     // Endpoint may not exist in older/local deployments

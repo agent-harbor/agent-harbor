@@ -4,9 +4,10 @@
  */
 
 import { A } from '@solidjs/router';
-import { Show, type JSX } from 'solid-js';
+import { createEffect, Show, type JSX } from 'solid-js';
 
 import { usePlatform } from '~/contexts/PlatformContext';
+import { redirectToLogin } from '~/lib/auth-redirect';
 
 interface HostedAuthGateProps {
   children: JSX.Element;
@@ -69,6 +70,20 @@ export function HostedAuthGate(props: HostedAuthGateProps) {
   const hasRequiredRole = () =>
     !platform.authRequired() || !props.requireAdmin || platform.isPlatformAdmin();
   const canRender = () => hasAuthenticatedAccess() && hasRequiredRole();
+
+  // A viewer who is not signed in belongs on the sign-in page, not on a panel
+  // that merely links to it. This is the deterministic path: it fires from the
+  // resolved session state, so it happens even when nothing has issued an API
+  // request whose 401 the transport would have redirected on.
+  //
+  // Only the unauthenticated case navigates. A signed-in viewer who lacks the
+  // admin role stays on the explanatory panel — sending them to sign in would be
+  // a loop, since they already are.
+  createEffect(() => {
+    if (!checkingAccess() && !hasAuthenticatedAccess()) {
+      redirectToLogin();
+    }
+  });
 
   return (
     <Show when={!checkingAccess()} fallback={<AccessCheckLoading />}>
