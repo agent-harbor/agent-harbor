@@ -12,6 +12,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+
+# Prefer NixOS's setuid sudo wrapper over the plain store copy.
+source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
+
 CLI_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
 
 # Identity normalization — see start-ah-fs-snapshots-daemon.sh for context.
@@ -96,19 +100,12 @@ find_daemon_pid() {
   echo ""
 }
 
-cleanup_transient_unit() {
-  # Tear down the transient systemd unit launched by start-ah-fs-snapshots-daemon.
-  # Newer start scripts pick a unique unit name per launch and persist it next
-  # to the socket; older versions used a fixed name (kept as fallback).
-  local sudo_prefix=()
-  if [ "$(id -u)" != "0" ]; then
-    if sudo -n true >/dev/null 2>&1; then
-      sudo_prefix=(sudo -n)
-    else
-      echo "Skipping transient systemd unit cleanup; sudo authentication is not currently available." >&2
-      return 1
-    fi
-  fi
+# Units the previous launch may have left behind that systemd still knows
+# about. `systemctl show` needs no privileges, so this is a cheap way to tell
+# "nothing to clean" apart from "needs root to clean".
+transient_unit_candidates() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+
   local units=()
   if [ -r "$SOCKET_PATH.unit" ]; then
     local recorded
@@ -118,7 +115,51 @@ cleanup_transient_unit() {
   # Always also try the legacy fixed-name unit for backward compatibility.
   units+=("ah-fs-snapshots-daemon-$REAL_UID.service")
 
+  local unit load
+  for unit in "${units[@]}"; do
+    load="$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)"
+    if [ -n "$load" ] && [ "$load" != "not-found" ]; then
+      printf '%s\n' "$unit"
+    fi
+  done
+}
+
+cleanup_transient_unit() {
+  # Tear down the transient systemd unit launched by start-ah-fs-snapshots-daemon.
+  # Newer start scripts pick a unique unit name per launch and persist it next
+  # to the socket; older versions used a fixed name (handled as a fallback in
+  # transient_unit_candidates).
+  local units=()
   local unit
+  while IFS= read -r unit; do
+    [ -n "$unit" ] && units+=("$unit")
+  done < <(transient_unit_candidates)
+
+  if [ ${#units[@]} -eq 0 ]; then
+    # Systemd has no trace of any unit, so the only possible leftover is the
+    # tracking file. It lives in the user's own runtime directory, so removing
+    # it needs no privileges and no prompt.
+    rm -f "$SOCKET_PATH.unit" 2>/dev/null || true
+    return 0
+  fi
+
+  local sudo_prefix=()
+  if [ "$(id -u)" != "0" ]; then
+    # There is a real unit to tear down. Ask for credentials rather than
+    # skipping: a stale transient unit is exactly what a clean restart has to
+    # remove, and leaving it makes the next launch inherit its wedged cgroup.
+    # Non-fatal on failure -- the caller may be a plain "daemon not running"
+    # path that should still exit 0.
+    if ! sudo -n true >/dev/null 2>&1; then
+      echo "sudo authentication required to remove the leftover transient systemd unit..."
+      if ! sudo -v; then
+        echo "Skipping transient systemd unit cleanup; sudo authentication failed." >&2
+        return 1
+      fi
+    fi
+    sudo_prefix=(sudo -n)
+  fi
+
   for unit in "${units[@]}"; do
     # `--no-block` so we don't wait when defunct FUSE-host children remain
     # stuck in the unit's cgroup (systemd keeps the unit "deactivating" until
@@ -131,7 +172,7 @@ cleanup_transient_unit() {
     "${sudo_prefix[@]}" rm -f "/run/systemd/transient/$unit" 2>/dev/null || true
   done
   "${sudo_prefix[@]}" systemctl daemon-reload 2>/dev/null || true
-  "${sudo_prefix[@]}" rm -f "$SOCKET_PATH.unit" 2>/dev/null || true
+  rm -f "$SOCKET_PATH.unit" 2>/dev/null || "${sudo_prefix[@]}" rm -f "$SOCKET_PATH.unit" 2>/dev/null || true
 }
 
 if ! daemon_is_running; then

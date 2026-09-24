@@ -150,59 +150,100 @@ where
     Ok(())
 }
 
+/// Probe every provider compiled into this build, in selection order.
+///
+/// Selection order matters: [`provider_for`] keeps the first provider on a
+/// score tie, so this list defines the tie-break precedence
+/// (AgentHarborFS, ZFS, Btrfs, Git).
+fn probe_providers(path: &Path) -> Vec<(Box<dyn FsSnapshotProvider>, ProviderCapabilities)> {
+    let mut probed: Vec<(Box<dyn FsSnapshotProvider>, ProviderCapabilities)> = Vec::new();
+
+    {
+        let provider = AgentHarborFsProvider::new();
+        let capabilities = provider.detect_capabilities(path);
+        probed.push((Box::new(provider), capabilities));
+    }
+
+    #[cfg(feature = "zfs")]
+    {
+        let provider = ZfsProvider::new();
+        let capabilities = provider.detect_capabilities(path);
+        probed.push((Box::new(provider), capabilities));
+    }
+
+    #[cfg(feature = "btrfs")]
+    {
+        let provider = BtrfsProvider::new();
+        let capabilities = provider.detect_capabilities(path);
+        probed.push((Box::new(provider), capabilities));
+    }
+
+    // Git is the portability fallback and is always available.
+    {
+        let provider = GitProvider::new();
+        let capabilities = provider.detect_capabilities(path);
+        probed.push((Box::new(provider), capabilities));
+    }
+
+    probed
+}
+
+/// Report the capabilities of every provider compiled into this build.
+///
+/// [`provider_for`] returns only the winner and discards everything else,
+/// including the losing providers' `notes`. Those notes are exactly what an
+/// operator needs when the selection is surprising: a ZFS dataset that the
+/// snapshots daemon refuses to manage scores 0 and loses to Git, and without
+/// this function the only thing the CLI can report is "Git", with no hint that
+/// ZFS was found at all. Returned in selection order.
+pub fn probe_all_providers(path: &Path) -> Result<Vec<ProviderCapabilities>> {
+    validate_destination_path(path)?;
+    Ok(probe_providers(path)
+        .into_iter()
+        .map(|(_, capabilities)| capabilities)
+        .collect())
+}
+
+/// Index of the winning provider in `capabilities`, or `None` when no provider
+/// is usable.
+///
+/// The selection rule, split out from [`provider_for`] so it can be tested
+/// directly: the real providers' scores depend on the host (AgentHarborFS
+/// always scores at least 5 on Linux, for instance), so driving this through
+/// `provider_for` cannot reach the "everything is unusable" case.
+///
+/// - A score of 0 means "unusable here" and can never win, not even when it is
+///   the only provider probed.
+/// - Otherwise the highest score wins, and a tie keeps the earlier provider,
+///   making the probe order the tie-break precedence.
+fn select_best_index(capabilities: &[ProviderCapabilities]) -> Option<usize> {
+    let mut best: Option<(usize, u8)> = None;
+    for (index, caps) in capabilities.iter().enumerate() {
+        let is_better = match best {
+            None => caps.score > 0,
+            // Strictly greater, so the earlier provider keeps a tie.
+            Some((_, best_score)) => caps.score > best_score,
+        };
+        if is_better {
+            best = Some((index, caps.score));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
 /// Auto-detect and return the appropriate provider for a given path.
 pub fn provider_for(path: &Path) -> Result<Box<dyn FsSnapshotProvider>> {
     // Validate the path first
     validate_destination_path(path)?;
 
-    // Find the provider with the highest capability score
-    let mut best_provider: Option<Box<dyn FsSnapshotProvider>> = None;
-    let mut best_score = 0;
+    let mut probed = probe_providers(path);
+    let capabilities: Vec<ProviderCapabilities> =
+        probed.iter().map(|(_, caps)| caps.clone()).collect();
 
-    // Check AgentHarborFS provider
-    {
-        let agentharborfs_provider = AgentHarborFsProvider::new();
-        let capabilities = agentharborfs_provider.detect_capabilities(path);
-        if capabilities.score > best_score {
-            best_score = capabilities.score;
-            best_provider = Some(Box::new(agentharborfs_provider));
-        }
+    match select_best_index(&capabilities) {
+        Some(index) => Ok(probed.swap_remove(index).0),
+        None => Err(Error::provider("No suitable provider found")),
     }
-
-    // Check ZFS provider if feature is enabled
-    #[cfg(feature = "zfs")]
-    {
-        let zfs_provider = ZfsProvider::new();
-        let capabilities = zfs_provider.detect_capabilities(path);
-        if capabilities.score > best_score {
-            best_score = capabilities.score;
-            best_provider = Some(Box::new(zfs_provider));
-        }
-    }
-
-    // Check Btrfs provider if feature is enabled
-    #[cfg(feature = "btrfs")]
-    {
-        let btrfs_provider = BtrfsProvider::new();
-        let capabilities = btrfs_provider.detect_capabilities(path);
-        if capabilities.score > best_score {
-            best_score = capabilities.score;
-            best_provider = Some(Box::new(btrfs_provider));
-        }
-    }
-
-    // Check Git provider (fallback for portability)
-    {
-        let git_provider = GitProvider::new();
-        let capabilities = git_provider.detect_capabilities(path);
-        if capabilities.score > best_score {
-            best_score = capabilities.score;
-            best_provider = Some(Box::new(git_provider));
-        }
-    }
-
-    let _ = best_score;
-    best_provider.ok_or_else(|| Error::provider("No suitable provider found"))
 }
 
 /// Return a specific provider kind for a given path.
@@ -373,6 +414,79 @@ mod tests {
         ));
         std::fs::write(&log_path, body).expect("write snapshot test log");
         log_path
+    }
+
+    /// Build a capability record with just the fields selection cares about.
+    fn caps(kind: SnapshotProviderKind, score: u8) -> ProviderCapabilities {
+        ProviderCapabilities {
+            kind,
+            score,
+            supports_cow_overlay: false,
+            notes: vec!["synthetic".to_string()],
+            metadata: std::collections::HashMap::new(),
+        }
+    }
+
+    /// A score of 0 means "unusable here". When every provider scores 0 there is
+    /// no winner, and selection must report that rather than handing back a
+    /// provider that cannot work.
+    ///
+    /// This cannot be driven through `provider_for` on a real host: on Linux the
+    /// AgentHarborFS provider always scores at least 5, so the all-zero case is
+    /// unreachable there and a test written against the public API passes no
+    /// matter what the selection rule does.
+    #[test]
+    fn selection_rejects_an_all_unusable_provider_set() {
+        let probed = vec![
+            caps(SnapshotProviderKind::AgentHarborFs, 0),
+            caps(SnapshotProviderKind::Zfs, 0),
+            caps(SnapshotProviderKind::Git, 0),
+        ];
+        assert_eq!(
+            select_best_index(&probed),
+            None,
+            "a set of unusable providers must not produce a winner"
+        );
+    }
+
+    /// A single zero-scoring provider is still no winner.
+    #[test]
+    fn selection_rejects_a_lone_zero_scoring_provider() {
+        let probed = vec![caps(SnapshotProviderKind::Git, 0)];
+        assert_eq!(select_best_index(&probed), None);
+    }
+
+    /// The highest score wins regardless of probe position.
+    #[test]
+    fn selection_picks_the_highest_score() {
+        let probed = vec![
+            caps(SnapshotProviderKind::AgentHarborFs, 5),
+            caps(SnapshotProviderKind::Zfs, 90),
+            caps(SnapshotProviderKind::Git, 10),
+        ];
+        assert_eq!(select_best_index(&probed), Some(1));
+    }
+
+    /// A tie keeps the earlier provider, so the probe order is the documented
+    /// tie-break precedence (AgentHarborFS, ZFS, Btrfs, Git).
+    #[test]
+    fn selection_keeps_the_earlier_provider_on_a_tie() {
+        let probed = vec![
+            caps(SnapshotProviderKind::AgentHarborFs, 80),
+            caps(SnapshotProviderKind::Zfs, 80),
+        ];
+        assert_eq!(select_best_index(&probed), Some(0));
+    }
+
+    /// A usable provider wins even when it is probed after unusable ones.
+    #[test]
+    fn selection_skips_unusable_providers_to_reach_a_usable_one() {
+        let probed = vec![
+            caps(SnapshotProviderKind::AgentHarborFs, 0),
+            caps(SnapshotProviderKind::Zfs, 0),
+            caps(SnapshotProviderKind::Git, 10),
+        ];
+        assert_eq!(select_best_index(&probed), Some(2));
     }
 
     /// Verifies that path validation rejects root and system directories.

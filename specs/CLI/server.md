@@ -864,6 +864,8 @@ The `ah agent sandbox` command provides a seamless workflow for launching a proc
 
 - **Repository Selection**: Selects the working directory through the standard [Repository Selection](../CLI-Repository-Selection.md) logic.
 - **FS Snapshots Provider Selection**: Applies the standard [FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md) algorithm with the repository root to select a provider.
+- **Explicit Provider Selection**: When the global `--fs-snapshots <KIND>` names a provider, that provider is reported and auto-detection is NOT consulted. If the named provider is unusable for the path, the command fails with its capability notes rather than reporting whichever other provider happened to score highest — answering a question about one provider with facts about another is the failure this rule exists to prevent.
+- **All Probed Providers**: Reports every provider compiled into the build, including those that scored 0, each with its detection notes. A provider that was found but is unusable (for example a ZFS dataset the snapshots daemon is not configured to manage) explains itself here; otherwise a fallback to the Git provider is indistinguishable from ZFS not being present at all.
 
 3. **Pre-Sandbox Snapshot Creation**: Before entering the sandbox, creates filesystem snapshots/clones to preserve the current workspace state.
 
@@ -1670,6 +1672,10 @@ OPTIONS
   --verbose             Include detailed capability information
   --detect-only         Only perform detection without provider selection
 
+GLOBAL OPTIONS
+  --fs-snapshots <KIND> Report on this provider specifically instead of
+                        auto-detecting. `auto` (the default) is unchanged.
+
 ARGUMENTS
   PATH                  Optional path to analyze filesystem capabilities
 ```
@@ -1687,20 +1693,43 @@ JSON output schema (example):
 ```json
 {
   "path": "/home/user/work/project",
-  "provider": "zfs",
+  "filesystem_type": "zfs",
   "mount_point": "/pool/dataset",
-  "capabilities": {
-    "cow": true
-  }
-  "provider_data": {
-    "dataset": "pool/dataset"
+  "requested": "zfs",
+  "selected": {
+    "name": "Zfs",
+    "capabilities": { "score": 90, "supports_cow_overlay": true },
+    "detection_notes": ["Using ZFS dataset: pool/dataset"]
+  },
+  "providers": [
+    {
+      "name": "AgentHarborFs",
+      "capabilities": { "score": 5, "supports_cow_overlay": true },
+      "detection_notes": ["AgentHarborFS FUSE mount unavailable for ..."]
+    },
+    {
+      "name": "Zfs",
+      "capabilities": { "score": 90, "supports_cow_overlay": true },
+      "detection_notes": ["Using ZFS dataset: pool/dataset"]
+    }
+  ],
+  "agentharborfs": {
+    "name": "AgentHarborFs",
+    "capabilities": { "score": 5, "supports_cow_overlay": true },
+    "detection_notes": ["AgentHarborFS FUSE mount unavailable for ..."]
   }
 }
 ```
 
+`requested` is omitted when selection was left to auto-detection. `providers`
+lists every probed provider in selection order. On failure the object is
+replaced by `{ "path", "filesystem_type", "mount_point", "requested", "error",
+"providers" }` with a non-zero exit, and carries no `selected` key.
+
 Implementation notes:
 
-- MUST call `ah_fs_snapshots::provider_for(path)` for provider detection and capability scoring.
+- MUST call `ah_fs_snapshots::provider_for(path)` for provider detection and capability scoring when selection is left to auto-detection. `ah_fs_snapshots::provider_for_kind(path, Auto)` satisfies this by delegating to `provider_for`; a named `--fs-snapshots` kind is resolved through `provider_for_kind` so it is honoured rather than overridden.
+- MUST report the capabilities of every probed provider via `ah_fs_snapshots::probe_all_providers(path)`, which preserves the notes `provider_for` discards.
 - Errors MUST be descriptive (e.g., invalid path, permission denied); `--json` mode emits `{ "error": "..." }` with non‑zero exit.
 
 Examples:

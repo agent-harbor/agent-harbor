@@ -211,7 +211,7 @@ async fn test_self_enroll_requires_only_self_enroll_permission() {
 
     // Now revoke the verb org-wide. The same call must become 403 and the body
     // must name the withholding policy so the daemon can say WHY.
-    OrgExecutorPolicyStore::new(state.db.pool())
+    OrgExecutorPolicyStore::new(&state.db)
         .set_self_enroll_allowed(&org_id, false, "acme-no-personal-laptops", "v2", 0)
         .await
         .expect("revoke org-wide");
@@ -226,7 +226,7 @@ async fn test_self_enroll_requires_only_self_enroll_permission() {
     );
 
     // A principal with no member role at all never held the verb to begin with.
-    OrgExecutorPolicyStore::new(state.db.pool())
+    OrgExecutorPolicyStore::new(&state.db)
         .set_self_enroll_allowed(&org_id, true, "acme-personal-laptops-ok", "v3", 0)
         .await
         .expect("re-grant");
@@ -759,15 +759,15 @@ async fn test_self_enroll_decisions_are_logged_allow_and_deny() {
 
     let state = enrollment_state().await;
     let tenant_ctx = tenant(ORG);
-    let log = PolicyDecisionLogStore::new(state.db.pool());
+    let log = PolicyDecisionLogStore::new(&state.db);
 
     // Pin a non-default policy version and epoch so the assertions below prove
     // the handler reads them rather than hardcoding "v1"/0.
-    OrgExecutorPolicyStore::new(state.db.pool())
+    OrgExecutorPolicyStore::new(&state.db)
         .set_self_enroll_allowed(ORG, true, "acme-fleet-policy", "v7", 0)
         .await
         .expect("set policy");
-    let policy = OrgExecutorPolicyStore::new(state.db.pool())
+    let policy = OrgExecutorPolicyStore::new(&state.db)
         .get_or_default(ORG)
         .await
         .expect("read policy");
@@ -895,11 +895,11 @@ async fn test_unauthenticated_self_enroll_denial_is_logged() {
     config.deployment_mode = ah_rest_server::DeploymentMode::MultiTenant;
     let state = MockServerDependencies::new(config).await.expect("mock deps").into_state();
     let tenant_ctx = tenant(ORG);
-    let log = PolicyDecisionLogStore::new(state.db.pool());
+    let log = PolicyDecisionLogStore::new(&state.db);
 
     // Pin a non-default policy version so the assertions below prove the row is
     // stamped from the tenant's policy rather than from a constant.
-    OrgExecutorPolicyStore::new(state.db.pool())
+    OrgExecutorPolicyStore::new(&state.db)
         .set_self_enroll_allowed(ORG, true, "acme-fleet-policy", "v9", 0)
         .await
         .expect("set policy");
@@ -1105,7 +1105,7 @@ async fn self_enroll_applies_the_per_user_mint_rate_limit() {
     );
 
     // The refusal is on the record.
-    let rows = PolicyDecisionLogStore::new(state.db.pool())
+    let rows = PolicyDecisionLogStore::new(&state.db)
         .list_for_tenant(ORG)
         .await
         .expect("decision log");
@@ -1215,11 +1215,11 @@ async fn test_unauthenticated_share_denial_is_logged() {
     config.deployment_mode = ah_rest_server::DeploymentMode::MultiTenant;
     let state = MockServerDependencies::new(config).await.expect("mock deps").into_state();
     let tenant_ctx = tenant(ORG);
-    let log = PolicyDecisionLogStore::new(state.db.pool());
+    let log = PolicyDecisionLogStore::new(&state.db);
 
     // A non-default policy version, so an assertion on it cannot be satisfied by
     // a hardcoded constant.
-    OrgExecutorPolicyStore::new(state.db.pool())
+    OrgExecutorPolicyStore::new(&state.db)
         .set_self_enroll_allowed(ORG, true, "acme-fleet-policy", "v11", 0)
         .await
         .expect("set policy");

@@ -54,9 +54,8 @@
 
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, NewSessionSuggestion,
-    SessionDeliveryAuditEvent, SessionDeliveryCompletion, SessionDeliveryState,
-    SessionSuggestionRecord, SessionSuggestionStore, ShareGrantRecord, ShareGrantStore,
-    TenantContext, TenantId,
+    ResolvedShareGrant, SessionDeliveryAuditEvent, SessionDeliveryCompletion, SessionDeliveryState,
+    SessionSuggestionRecord, SessionSuggestionStore, ShareGrantStore, TenantContext, TenantId,
 };
 use ah_notification_routing::{AwaitOutcome, ResolvedNotification};
 use ah_rest_api_contract::org::RequestCategory;
@@ -242,11 +241,14 @@ async fn resolve_suggest_token(
     state: &AppState,
     session_id: &str,
     token: &str,
-) -> ServerResult<ShareGrantRecord> {
+) -> ServerResult<ResolvedShareGrant> {
     use ah_rest_api_contract::sharing::{TokenClaims, authorize_token};
-    let store = ShareGrantStore::new(state.db.pool());
+    // Resolution is keyed by the `(session_id, token)` pair and returns only a
+    // live grant (hosted: the SECURITY DEFINER resolver), exactly like the M6
+    // permalink resolver in `sharing.rs`.
+    let store = ShareGrantStore::new(state.db.as_ref());
     let rec = store
-        .get_by_token(token)
+        .resolve_for_session(session_id, token)
         .await
         .map_err(|e| ServerError::Internal(format!("failed to resolve share token: {e}")))?
         .ok_or_else(|| ServerError::Forbidden("invalid share token".to_string()))?;
@@ -256,7 +258,7 @@ async fn resolve_suggest_token(
         mode: granted_mode,
         scope: parse_scope(&rec.scope),
         expires_at: rec.expires_at,
-        revoked_at: rec.revoked_at,
+        revoked_at: None,
     };
     // A suggest OR drive token authorizes suggesting; a bare view token does not.
     authorize_token(&claims, session_id, ShareMode::Suggest, now_secs()).map_err(|_| {

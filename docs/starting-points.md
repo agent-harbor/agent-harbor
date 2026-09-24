@@ -617,7 +617,7 @@ auto-selection via the cost function, and the tombstone lifecycle. The trait is 
 
 Starting point metadata is stored in the `starting_points` table in the local SQLite
 database managed by the `ah-local-db` crate. The table schema
-(from [`crates/ah-local-db/migrations/20260208000006_add_starting_points.up.sql`](../crates/ah-local-db/migrations/20260208000006_add_starting_points.up.sql)):
+(from [`crates/ah-local-db/migrations/20260921000001_genesis.up.sql`](../crates/ah-local-db/migrations/20260921000001_genesis.up.sql), which defines `starting_points`; the per-feature migrations that previously carried this table were flattened into that single genesis migration):
 
 | Column                 | Type    | Description                                                                 |
 | ---------------------- | ------- | --------------------------------------------------------------------------- |

@@ -110,6 +110,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # CARGO_TARGET_DIR; fall back to the in-tree $REPO_ROOT/target when unset.
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
+# Prefer NixOS's setuid sudo wrapper over the plain store copy.
+source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
+
 # ── FUSE availability detection ──────────────────────────────────────────────
 # macOS mounts the AgentHarborFS dev filesystem via *interpose* (a userspace dylib
 # shim driven by agentharborfs-daemon), NOT via macFUSE — so the daemon and its

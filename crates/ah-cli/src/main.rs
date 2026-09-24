@@ -508,7 +508,7 @@ async fn run() -> Result<()> {
             AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,
             AgentCommands::Fs {
                 subcommand: ref cmd,
-            } => cmd.clone().run().await,
+            } => cmd.clone().run(cli.fs_snapshots).await,
             AgentCommands::Workspace(ref args) => args.clone().run(cli.fs_snapshots).await,
             AgentCommands::Sandbox(ref args) => {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await

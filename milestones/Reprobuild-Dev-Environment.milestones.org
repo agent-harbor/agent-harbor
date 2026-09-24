@@ -1590,14 +1590,28 @@
             =node_modules=) and named the launcher after the package; it now
             installs only the ~50 MB bundle as =usr/bin/gemini=.
 
-          Status: through the engine, in portable tarball mode, fetch →
-          vendor → offline =npm ci= → upstream's full =bundle= pipeline all
-          succeed; by hand the same closure yields a =bundle/gemini.js= whose
-          =--version= is =0.59.0=. The run that would confirm the last fix
-          (install + stage + publish to the shared cache) was stopped by the
-          host's memory-pressure guard — from OTHER workloads on the machine;
-          the build itself peaks near 1–2 GB — and is the one remaining step
-          for gemini.
+          Status: **gemini-cli builds from source end to end through the
+          engine**, in portable tarball mode (=cachePortability: portable=),
+          all seven actions green — fetch → vendor → offline =npm ci= →
+          upstream's full =bundle= → launcher install → stage → install
+          mirror. The installed =usr/bin/gemini= and =gemini.cmd= both report
+          =0.59.0=; the prefix is 50 MB. A follow-up rebuild is fast: the
+          vendor step now skips an up-to-date private cache (it had re-run for
+          about an hour on every build, being non-cacheable and monitored).
+
+          **It is NOT published to the shared binary cache, deliberately.**
+          The build report traces
+          =binary-cache-identity-incomplete: source closure, resolved
+          dependencies/options and toolchain are unbound= on the
+          install-mirror action. That is reprobuild issue #171's containment
+          (=16a992fd=): a source package's cache identity hashes only the
+          entry =repro.nim=, so imported recipe code, options and the actual
+          toolchain do not reach the key, and every from-source package — the
+          cargo ones included — is refused publication and substitution until
+          complete identity binding lands. #171 is open and actively owned;
+          when it lands, this recipe publishes with no change here, and
+          "properly cached" for the from-source tier is gated on it, not on
+          anything gemini-specific.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are

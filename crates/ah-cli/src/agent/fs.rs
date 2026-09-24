@@ -13,7 +13,7 @@ use ah_fs_snapshots::{
 use anyhow::{Result, anyhow};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::debug;
 
 fn is_expected_provider_unavailable_error(err: &ah_fs_snapshots::Error) -> bool {
@@ -54,8 +54,35 @@ struct FsStatusJson {
     path: String,
     filesystem_type: String,
     mount_point: Option<String>,
+    /// The provider named by `--fs-snapshots`, or `None` when the caller left
+    /// selection to auto-detection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested: Option<String>,
     selected: ProviderStatusJson,
+    /// Every provider compiled into this build, in selection order, including
+    /// the ones that scored 0. Their `detection_notes` carry the reason a
+    /// provider was passed over, which is the whole diagnostic value of this
+    /// command.
+    providers: Vec<ProviderStatusJson>,
     agentharborfs: Option<ProviderStatusJson>,
+}
+
+/// Emitted instead of [`FsStatusJson`] when detection or selection fails.
+///
+/// `specs/CLI-FS-Snapshot-Provider-Selection.md` ("Error semantics") and
+/// `specs/CLI/server.md` (`ah agent fs status`) both require `--json` to emit
+/// an `error` field and exit non-zero in this case.
+#[derive(Serialize, Deserialize, Clone)]
+struct FsStatusErrorJson {
+    path: String,
+    filesystem_type: String,
+    mount_point: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested: Option<String>,
+    error: String,
+    /// Reported even on failure: when the requested provider is unusable these
+    /// notes say why, and which providers were available instead.
+    providers: Vec<ProviderStatusJson>,
 }
 
 fn build_provider_status(caps: &ProviderCapabilities) -> ProviderStatusJson {
@@ -231,9 +258,12 @@ pub enum AgentHarborFsCommands {
 }
 
 impl AgentHarborFsCommands {
-    pub async fn run(self) -> Result<()> {
+    /// `fs_snapshots` is the global `--fs-snapshots` selector. `status` is the
+    /// only subcommand that consumes it; the others address an already-mounted
+    /// AgentHarborFS control plane directly.
+    pub async fn run(self, fs_snapshots: Option<crate::tui::FsSnapshotsType>) -> Result<()> {
         match self {
-            AgentHarborFsCommands::Status(opts) => Self::status(opts).await,
+            AgentHarborFsCommands::Status(opts) => Self::status(opts, fs_snapshots).await,
             AgentHarborFsCommands::InitSession(opts) => Self::init_session(opts).await,
             AgentHarborFsCommands::Snapshot(opts) => Self::snapshot(opts).await,
             AgentHarborFsCommands::Snapshots(opts) => Self::list_snapshots(opts).await,
@@ -268,10 +298,62 @@ impl AgentHarborFsCommands {
         super::agentharborfs_helpers::get_mount_point(mount)
     }
 
-    async fn status(opts: StatusOptions) -> Result<()> {
+    async fn status(
+        opts: StatusOptions,
+        fs_snapshots: Option<crate::tui::FsSnapshotsType>,
+    ) -> Result<()> {
         let path = opts.path.unwrap_or_else(|| std::env::current_dir().unwrap());
 
-        let provider = provider_for(&path)?;
+        let filesystem_type = Self::detect_filesystem_type(&path);
+        let mount_point = Self::detect_mount_point(&path);
+
+        // `--fs-snapshots auto` (and the flag being absent) must behave exactly
+        // as before: `provider_for_kind` delegates to `provider_for` for
+        // `Auto`, which is what `specs/CLI/server.md` requires this command to
+        // call. A named provider is honoured rather than silently replaced by
+        // whatever scored highest — reporting "Git" to someone who asked
+        // whether ZFS works is the failure this guards against.
+        let requested_kind = fs_snapshots.map(|selector| selector.provider_kind());
+        let requested = fs_snapshots
+            .filter(|selector| !matches!(selector, crate::tui::FsSnapshotsType::Auto))
+            .map(|selector| selector.as_config_str().to_string());
+
+        // Probe everything first: these notes are reported whether selection
+        // succeeds or fails, and they are the only place a detected-but-unusable
+        // provider (e.g. a ZFS dataset the snapshots daemon will not manage)
+        // becomes visible.
+        let probed = ah_fs_snapshots::probe_all_providers(&path)
+            .map(|capabilities| capabilities.iter().map(build_provider_status).collect())
+            .unwrap_or_else(|_| Vec::new());
+
+        let selection = match requested_kind {
+            Some(kind) => ah_fs_snapshots::provider_for_kind(&path, kind),
+            None => provider_for(&path),
+        };
+
+        let provider = match selection {
+            Ok(provider) => provider,
+            Err(err) => {
+                // Spec-mandated failure shape: an `error` field in JSON and a
+                // non-zero exit, never a success naming a different provider.
+                if opts.json {
+                    let json = FsStatusErrorJson {
+                        path: path.display().to_string(),
+                        filesystem_type,
+                        mount_point,
+                        requested,
+                        error: err.to_string(),
+                        providers: probed,
+                    };
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        println!("{}", serde_json::to_string_pretty(&json)?);
+                    }
+                }
+                return Err(anyhow!(err));
+            }
+        };
+
         let capabilities = provider.detect_capabilities(&path);
         let selected_status = build_provider_status(&capabilities);
         let selected_is_agentharborfs = selected_status.name == "AgentHarborFs";
@@ -281,46 +363,17 @@ impl AgentHarborFsCommands {
             Some(build_provider_status(&caps))
         };
 
-        if opts.detect_only {
-            if opts.json {
-                let json = FsStatusJson {
-                    path: path.display().to_string(),
-                    filesystem_type: Self::detect_filesystem_type(&path),
-                    mount_point: Self::detect_mount_point(&path),
-                    selected: selected_status.clone(),
-                    agentharborfs: agentharborfs_status.clone(),
-                };
-                #[allow(clippy::disallowed_methods)]
-                {
-                    println!("{}", serde_json::to_string_pretty(&json)?);
-                }
-            } else {
-                tracing::info!(target: "ah-cli", "Filesystem detection for: {}", path.display());
-                tracing::info!(target: "ah-cli", "Filesystem type: {}", Self::detect_filesystem_type(&path));
-                if let Some(mount) = Self::detect_mount_point(&path) {
-                    tracing::info!(target: "ah-cli", "Mount point: {}", mount);
-                }
-                Self::print_provider_status("Selected provider", &selected_status, opts.verbose);
-                if let Some(agentharborfs) = &agentharborfs_status {
-                    tracing::info!(target: "ah-cli", "");
-                    Self::print_provider_status(
-                        "AgentHarborFS provider (experimental)",
-                        agentharborfs,
-                        true,
-                    );
-                }
-            }
-            return Ok(());
-        }
+        let json = FsStatusJson {
+            path: path.display().to_string(),
+            filesystem_type: filesystem_type.clone(),
+            mount_point: mount_point.clone(),
+            requested,
+            selected: selected_status.clone(),
+            providers: probed,
+            agentharborfs: agentharborfs_status.clone(),
+        };
 
         if opts.json {
-            let json = FsStatusJson {
-                path: path.display().to_string(),
-                filesystem_type: Self::detect_filesystem_type(&path),
-                mount_point: Self::detect_mount_point(&path),
-                selected: selected_status.clone(),
-                agentharborfs: agentharborfs_status.clone(),
-            };
             #[allow(clippy::disallowed_methods)]
             {
                 println!("{}", serde_json::to_string_pretty(&json)?);
@@ -328,13 +381,46 @@ impl AgentHarborFsCommands {
             return Ok(());
         }
 
-        tracing::info!(target: "ah-cli", "Filesystem status for: {}", path.display());
-        tracing::info!(target: "ah-cli", "Filesystem type: {}", Self::detect_filesystem_type(&path));
-        if let Some(mount) = Self::detect_mount_point(&path) {
+        let heading = if opts.detect_only {
+            "Filesystem detection for"
+        } else {
+            "Filesystem status for"
+        };
+        tracing::info!(target: "ah-cli", "{}: {}", heading, path.display());
+        tracing::info!(target: "ah-cli", "Filesystem type: {}", filesystem_type);
+        if let Some(mount) = &mount_point {
             tracing::info!(target: "ah-cli", "Mount point: {}", mount);
+        }
+        if let Some(requested) = &json.requested {
+            tracing::info!(target: "ah-cli", "Requested provider: {}", requested);
         }
 
         Self::print_provider_status("Selected provider", &selected_status, opts.verbose);
+
+        // Show the providers that lost, so a surprising selection explains
+        // itself without a second command.
+        for candidate in &json.providers {
+            if candidate.name == selected_status.name {
+                continue;
+            }
+            Self::print_provider_status(
+                &format!("Other provider: {}", candidate.name),
+                candidate,
+                opts.verbose,
+            );
+        }
+
+        if opts.detect_only {
+            if let Some(agentharborfs) = &agentharborfs_status {
+                tracing::info!(target: "ah-cli", "");
+                Self::print_provider_status(
+                    "AgentHarborFS provider (experimental)",
+                    agentharborfs,
+                    true,
+                );
+            }
+            return Ok(());
+        }
 
         if let Some(agentharborfs) = &agentharborfs_status {
             if !selected_is_agentharborfs {
@@ -365,16 +451,18 @@ impl AgentHarborFsCommands {
         }
     }
 
-    fn detect_filesystem_type(_path: &PathBuf) -> String {
-        // Simple filesystem type detection using /proc/mounts or similar
-        // For now, return a placeholder
-        "unknown".to_string()
+    /// Filesystem type backing `path`, or `"unknown"` when the platform
+    /// cannot report one.
+    ///
+    /// Shares the mount-table lookup with `ah health` (see
+    /// `crate::mount_info`); this used to be a hardcoded `"unknown"`.
+    fn detect_filesystem_type(path: &Path) -> String {
+        crate::mount_info::detect_filesystem_type(path).unwrap_or_else(|| "unknown".to_string())
     }
 
-    fn detect_mount_point(_path: &PathBuf) -> Option<String> {
-        // Simple mount point detection
-        // For now, return None
-        None
+    /// Mount point backing `path`, when the platform can report one.
+    fn detect_mount_point(path: &Path) -> Option<String> {
+        crate::mount_info::detect_mount_point(path)
     }
 
     async fn init_session(opts: InitSessionOptions) -> Result<()> {

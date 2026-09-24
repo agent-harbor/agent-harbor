@@ -29,10 +29,10 @@
 //! verb, the decision, the timestamp) breaks [`verify_chain`].
 
 use sha2::{Digest, Sha256};
-use sqlx::{AnyPool, Row};
+use sqlx::Row;
 
-use crate::db_time::backend_is_postgres;
-use crate::dialect::portable;
+use crate::connection::{Database, DatabaseBackend};
+use crate::dialect::portable_conn;
 use crate::{Error, Result};
 
 /// Domain separator for the tenant-scoped actor hash. Changing it rotates every
@@ -221,57 +221,84 @@ fn compute_event_hash(decision: &PolicyDecision, seq: i64, prev_hash: &[u8]) -> 
     hasher.finalize().to_vec()
 }
 
+/// Namespace of the per-tenant PostgreSQL advisory lock that serializes
+/// [`PolicyDecisionLogStore::append`]. The key is
+/// `hashtextextended(namespace || org_id, 0)`; a hash collision with another
+/// tenant only serializes two appenders a little more than needed.
+const APPEND_LOCK_NAMESPACE: &str = "agent-harbor/policy_decision_log/append/v1:";
+
 /// Append + read operations over `policy_decision_log`.
+///
+/// Every operation runs in its own [`Database::begin_tenant_tx`] for the
+/// tenant whose chain it touches: a signed transaction on hosted PostgreSQL,
+/// where the table is forced-RLS and the request role holds SELECT and INSERT
+/// only, and an ordinary transaction on SQLite. Unsigned, the rate-limit
+/// count would read 0 rows (failing open) and every append would be refused.
 pub struct PolicyDecisionLogStore<'a> {
-    pool: &'a AnyPool,
+    database: &'a Database,
 }
 
 impl<'a> PolicyDecisionLogStore<'a> {
-    pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+    pub fn new(database: &'a Database) -> Self {
+        Self { database }
     }
 
     /// Append one decision, allocating `seq` and linking it into the tenant's
     /// chain.
     ///
-    /// Runs in a transaction that reads the tenant's head row `FOR UPDATE` on
-    /// PostgreSQL, so two concurrent decisions for one tenant serialize instead
-    /// of both claiming the same `seq`. On SQLite the write lock provides the
-    /// same guarantee. The `(org_id, seq)` primary key is the final
-    /// backstop: a lost race surfaces as a UNIQUE violation rather than a
-    /// silently forked chain.
+    /// The head read and the insert share one transaction signed for
+    /// `decision.org_id`, so the head is always this tenant's own chain: the
+    /// policy hides every other tenant's rows, and the insert's WITH CHECK
+    /// refuses a row for any other tenant. Before reading the head, the
+    /// transaction takes the tenant's append lock, so two concurrent decisions
+    /// for one tenant serialize instead of both claiming the same `seq`:
+    ///
+    /// * PostgreSQL: a transaction-scoped advisory lock keyed by the tenant.
+    ///   `SELECT ... FOR UPDATE` on the head row would need UPDATE, which the
+    ///   request role deliberately does not hold on this append-only table,
+    ///   and it locked nothing for a tenant's first row. The head read runs
+    ///   after the lock is granted, so under READ COMMITTED it sees the
+    ///   previous holder's committed row.
+    /// * SQLite: the transaction's first statement is a write that matches no
+    ///   row, which takes the database writer lock before anything is read. A
+    ///   deferred transaction that read the head first could not later be
+    ///   promoted to a writer after a concurrent commit (SQLITE_BUSY, which
+    ///   the busy timeout cannot wait out). Matching no row, it never fires
+    ///   the append-only trigger.
+    ///
+    /// The `(org_id, seq)` primary key stays the final backstop: a lost race
+    /// surfaces as a UNIQUE violation rather than a silently forked chain.
     pub async fn append(&self, decision: &PolicyDecision) -> Result<PolicyDecisionRow> {
-        let head_template = if backend_is_postgres(self.pool).await? {
+        let mut tx = self.database.begin_tenant_tx(&decision.org_id).await?;
+        match self.database.backend() {
+            DatabaseBackend::Postgres => {
+                sqlx::query(
+                    "SELECT pg_catalog.pg_advisory_xact_lock( \
+                       pg_catalog.hashtextextended($1, 0))",
+                )
+                .bind(format!("{APPEND_LOCK_NAMESPACE}{}", decision.org_id))
+                .execute(tx.as_mut())
+                .await?;
+            }
+            DatabaseBackend::Sqlite => {
+                sqlx::query("UPDATE policy_decision_log SET seq = seq WHERE 1 = 0")
+                    .execute(tx.as_mut())
+                    .await?;
+            }
+        }
+        let head_sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT seq, event_hash FROM policy_decision_log
             WHERE org_id = ?
             ORDER BY seq DESC
             LIMIT 1
-            FOR UPDATE
-            "#
-        } else {
-            r#"
-            SELECT seq, event_hash FROM policy_decision_log
-            WHERE org_id = ?
-            ORDER BY seq DESC
-            LIMIT 1
-            "#
-        };
-        let head_sql = portable(self.pool, head_template).await?;
-        let insert_sql = portable(
-            self.pool,
-            r#"
-            INSERT INTO policy_decision_log (
-                org_id, seq, decision_id, request_id, actor_id_hash,
-                executor_id, verb, decision, reason_code, policy_version,
-                access_epoch, trace_id, decided_at, prev_hash, event_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
-        )
-        .await?;
-
-        let mut tx = self.pool.begin().await?;
-        let head = sqlx::query(&head_sql).bind(&decision.org_id).fetch_optional(&mut *tx).await?;
+        );
+        let head = sqlx::query(&head_sql)
+            .bind(&decision.org_id)
+            .fetch_optional(tx.as_mut())
+            .await?;
         let (seq, prev_hash) = match head {
             None => (1i64, GENESIS_PREV_HASH.to_vec()),
             Some(row) => {
@@ -282,6 +309,16 @@ impl<'a> PolicyDecisionLogStore<'a> {
         };
         let event_hash = compute_event_hash(decision, seq, &prev_hash);
 
+        let insert_sql = portable_conn(
+            tx.as_mut(),
+            r#"
+            INSERT INTO policy_decision_log (
+                org_id, seq, decision_id, request_id, actor_id_hash,
+                executor_id, verb, decision, reason_code, policy_version,
+                access_epoch, trace_id, decided_at, prev_hash, event_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        );
         sqlx::query(&insert_sql)
             .bind(&decision.org_id)
             .bind(seq)
@@ -298,7 +335,7 @@ impl<'a> PolicyDecisionLogStore<'a> {
             .bind(decision.decided_at)
             .bind(prev_hash.as_slice())
             .bind(event_hash.as_slice())
-            .execute(&mut *tx)
+            .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
 
@@ -323,8 +360,9 @@ impl<'a> PolicyDecisionLogStore<'a> {
 
     /// Every row for one tenant, in chain order.
     pub async fn list_for_tenant(&self, org_id: &str) -> Result<Vec<PolicyDecisionRow>> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.database.begin_tenant_tx(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT org_id, seq, decision_id, request_id, actor_id_hash,
                    executor_id, verb, decision, reason_code, policy_version,
@@ -333,9 +371,9 @@ impl<'a> PolicyDecisionLogStore<'a> {
             WHERE org_id = ?
             ORDER BY seq ASC
             "#,
-        )
-        .await?;
-        let rows = sqlx::query(&sql).bind(org_id).fetch_all(self.pool).await?;
+        );
+        let rows = sqlx::query(&sql).bind(org_id).fetch_all(tx.as_mut()).await?;
+        tx.commit().await?;
         rows.iter().map(row_to_decision).collect()
     }
 
@@ -354,22 +392,23 @@ impl<'a> PolicyDecisionLogStore<'a> {
         verb: &str,
         since_unix: i64,
     ) -> Result<i64> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.database.begin_tenant_tx(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT COUNT(*) AS n FROM policy_decision_log
             WHERE org_id = ? AND actor_id_hash = ? AND verb = ?
               AND decision = 'allow' AND decided_at >= ?
             "#,
-        )
-        .await?;
+        );
         let row = sqlx::query(&sql)
             .bind(org_id)
             .bind(actor_id_hash)
             .bind(verb)
             .bind(since_unix)
-            .fetch_one(self.pool)
+            .fetch_one(tx.as_mut())
             .await?;
+        tx.commit().await?;
         row.try_get::<i64, _>("n").map_err(Error::Database)
     }
 
@@ -517,7 +556,7 @@ mod tests {
     #[tokio::test]
     async fn append_links_rows_into_a_verifiable_per_tenant_chain() {
         let db = Database::open_in_memory().await.expect("open db");
-        let store = PolicyDecisionLogStore::new(db.pool());
+        let store = PolicyDecisionLogStore::new(&db);
 
         let first = store
             .append(&decision("tenant-a", "alice", PolicyDecisionOutcome::Allow))
@@ -557,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn the_table_refuses_update_and_delete() {
         let db = Database::open_in_memory().await.expect("open db");
-        let store = PolicyDecisionLogStore::new(db.pool());
+        let store = PolicyDecisionLogStore::new(&db);
         store
             .append(&decision("tenant-a", "alice", PolicyDecisionOutcome::Allow))
             .await
@@ -580,7 +619,7 @@ mod tests {
     #[tokio::test]
     async fn count_allows_since_counts_only_this_actors_allows_in_window() {
         let db = Database::open_in_memory().await.expect("open db");
-        let store = PolicyDecisionLogStore::new(db.pool());
+        let store = PolicyDecisionLogStore::new(&db);
 
         let mut old_allow = decision("tenant-a", "alice", PolicyDecisionOutcome::Allow);
         old_allow.decided_at = 1_000;
@@ -622,5 +661,74 @@ mod tests {
             0,
             "the limit is per-verb"
         );
+    }
+
+    /// The append takes the SQLite writer lock with its first statement, so a
+    /// concurrent writer that commits while the append is waiting delays it
+    /// instead of failing it. A deferred transaction that read the head first
+    /// would hold a read snapshot the concurrent commit invalidates, and its
+    /// promotion to a writer would fail at once with SQLITE_BUSY ("database is
+    /// locked"), which the busy timeout cannot wait out.
+    #[tokio::test]
+    async fn append_waits_for_a_concurrent_sqlite_writer() {
+        let temp = tempfile::tempdir().expect("create SQLite test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 2,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed SQLite database");
+        let store = PolicyDecisionLogStore::new(&db);
+        let first = store
+            .append(&decision("tenant-a", "alice", PolicyDecisionOutcome::Allow))
+            .await
+            .expect("append the first decision");
+
+        let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("acquire SQLite writer lock");
+        sqlx::query(
+            "INSERT INTO org_executor_policies (org_id, access_epoch, updated_at) \
+             VALUES ('tenant-a', 3, 1)",
+        )
+        .execute(&mut *blocker)
+        .await
+        .expect("stage a concurrent write");
+
+        let concurrent = decision("tenant-a", "alice", PolicyDecisionOutcome::Deny);
+        let append = store.append(&concurrent);
+        let release_writer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *blocker)
+                .await
+                .expect("commit concurrent writer");
+        };
+        let (second, ()) = tokio::join!(append, release_writer);
+        let second = second.unwrap_or_else(|error| {
+            panic!("a write-first append must wait for the active writer: {error}")
+        });
+        drop(blocker);
+
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.prev_hash, first.event_hash);
+        assert_eq!(
+            store.verify_chain("tenant-a").await.expect("verify"),
+            Ok(())
+        );
+        let committed: i64 =
+            sqlx::query_scalar("SELECT access_epoch FROM org_executor_policies WHERE org_id = ?")
+                .bind("tenant-a")
+                .fetch_one(db.pool())
+                .await
+                .expect("read the concurrent writer's row");
+        assert_eq!(committed, 3, "the concurrent writer committed too");
     }
 }

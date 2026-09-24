@@ -4024,12 +4024,35 @@ fn launch_parallel_review_panes(
             plan.workspace.exec_path.display()
         );
         split_source = pane;
+
+        // Rebalance after EVERY split, not just once at the end.
+        //
+        // Each split halves the pane it splits, and the new pane becomes the
+        // next split's source, so the available space halves geometrically:
+        // with a plain 80x24 tmux window the *fifth* pane already fails with
+        // "no space for new pane", and even a 400x300 window runs out at the
+        // ninth. A nine-reviewer run therefore aborted before any reviewer
+        // started. Rebalancing between splits keeps every pane the same size,
+        // which is what makes the reviewer count independent of the window
+        // geometry — measured on tmux 3.6a, split-then-rebalance reaches 13
+        // panes even in an 80x24 window, where split-only manages 4.
+        //
+        // A failure here is not fatal: the panes exist and the reviewer is
+        // already running, so a cramped layout beats aborting the run.
+        if let Err(err) = mux.balance_panes(&window_id) {
+            tracing::warn!(
+                "failed to rebalance reviewer panes in {} window {} after \
+                 launching {}: {err}",
+                mux.id(),
+                window_id,
+                plan.reviewer
+            );
+        }
     }
-    // Rebalance panes so the recursive 50/50 splits above don't leave the
-    // last few reviewers in 2-col wide panes (observed during the
-    // 2026-05-30 platform security campaign, Bug D in
-    // review-system-findings.md). For backends that already lay panes
-    // out automatically this is a default no-op.
+    // Final rebalance, kept so that backends whose `balance_panes` is a no-op
+    // during incremental layout still get one pass, and so the window is tidy
+    // if the loop above skipped a rebalance after a warning.
+    // For backends that already lay panes out automatically this is a no-op.
     if plans.len() > 1 {
         if let Err(err) = mux.balance_panes(&window_id) {
             tracing::warn!(
@@ -11634,12 +11657,21 @@ mod tests {
     }
 
     #[test]
-    fn launch_parallel_review_panes_rebalances_after_creating_multiple_panes() {
+    fn launch_parallel_review_panes_rebalances_after_every_split() {
         // Bug D: pre-fix, the recursive 50/50 splits left later panes too
         // narrow to observe (`tmux capture-pane` returned blanks for the
         // 2-col panes). After all panes are created the launcher must
         // call `balance_panes` so multiplexers like tmux can apply a
         // tiled layout.
+        //
+        // Rebalancing only *after* the loop was not enough, and this assertion
+        // used to require exactly that single call. Each split halves the pane
+        // it splits and the new pane is the next split's source, so the space
+        // available halves geometrically: on tmux 3.6a a plain 80x24 window
+        // runs out at the fifth pane and even 400x300 runs out at the ninth,
+        // with "no space for new pane" aborting the whole run before any
+        // reviewer started. Rebalancing between splits keeps the panes equal
+        // and makes the reviewer count independent of the window geometry.
         let mux = RecordingMux::default();
         let run_dir = PathBuf::from("/tmp/rev-run");
         let repo_root = PathBuf::from("/tmp/rev-repo");
@@ -11651,11 +11683,50 @@ mod tests {
         launch_parallel_review_panes(&mux, &run_dir, &repo_root, &plans).expect("launch");
 
         let balanced = mux.balanced.lock().unwrap().clone();
+        // Two splits for three reviewers, each followed by a rebalance, plus
+        // the final tidy-up pass.
         assert_eq!(
             balanced,
-            vec!["recording:1".to_string()],
-            "balance_panes must be called exactly once on the launched window"
+            vec![
+                "recording:1".to_string(),
+                "recording:1".to_string(),
+                "recording:1".to_string(),
+            ],
+            "balance_panes must run after every split (not only once at the \
+             end) and always on the launched window"
         );
+    }
+
+    /// The rebalance must keep pace with the splits for any reviewer count, so
+    /// that no geometry can run the layout out of space.
+    #[test]
+    fn every_reviewer_pane_is_rebalanced_for_larger_reviewer_counts() {
+        let run_dir = PathBuf::from("/tmp/rev-run");
+        let repo_root = PathBuf::from("/tmp/rev-repo");
+
+        // Nine is the real review's reviewer count, which is what exposed the
+        // bug; check the neighbours too so an off-by-one cannot hide.
+        for reviewers in [2usize, 5, 9, 12] {
+            let mux = RecordingMux::default();
+            let plans: Vec<ParallelReviewerRun> =
+                (0..reviewers).map(|idx| make_plan(&format!("reviewer-{idx}"), idx)).collect();
+            launch_parallel_review_panes(&mux, &run_dir, &repo_root, &plans).expect("launch");
+
+            let splits = *mux.panes.lock().unwrap();
+            let rebalances = mux.balanced.lock().unwrap().len();
+            assert_eq!(
+                splits as usize,
+                reviewers - 1,
+                "{reviewers} reviewers should mean {} splits",
+                reviewers - 1
+            );
+            assert_eq!(
+                rebalances,
+                splits as usize + 1,
+                "{reviewers} reviewers: expected one rebalance per split plus a \
+                 final pass, got {rebalances} for {splits} splits"
+            );
+        }
     }
 
     #[test]

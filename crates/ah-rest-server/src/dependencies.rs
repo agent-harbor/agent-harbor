@@ -44,6 +44,50 @@ type AuditTablePosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// policy, exact policy count, effective grants, exact direct ACL.
 type SessionSupervisionLedgerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 
+/// Boolean columns returned by the signed-request tenant relation posture
+/// probe: RLS enabled, RLS forced, safe owner, exact tenant policy, exact
+/// maintenance policy, exact definer-owner resolver policy (vacuously true
+/// when none is expected), exact policy count, exact effective grants, exact
+/// direct ACL, owned sequences without any non-owner authority.
+type SignedRequestTenantRelationPosture =
+    (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool);
+
+/// Boolean columns returned by the share-grant resolver posture probe:
+/// exactly one routine of that name, SECURITY DEFINER, owned by the platform
+/// schema owner, exact pinned search path, exact shape (plain STABLE SQL
+/// function, not leakproof, exact arguments and result), exact body, exact
+/// direct ACL (request EXECUTE only, no PUBLIC), exact effective EXECUTE.
+type ShareGrantResolverPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
+
+/// Genesis tenant relations outside the pinned platform registry whose every
+/// hosted accessor runs in the signed tenant transaction. ah-migrate converges
+/// them to the forced tenant floor (`REQUEST_SIGNED_TENANT_TABLES` in
+/// `crates/ah-migrate/src/lib.rs`); each entry is the exact effective request
+/// privilege set and the request role's exact direct privilege set on every
+/// sequence the relation owns, both sorted and comma-separated (an empty set
+/// means no non-owner grantee at all). `events` has no hosted writer, so the
+/// request role only reads it and gets nothing on its id sequence.
+/// `login_requests` is never deleted, and its inserts draw from the owned
+/// `login_requests_id_seq`. No hosted path writes `org_executor_policies`, so
+/// the request role only reads it (a tenant request must not lift its own
+/// org's revocation). `policy_decision_log` is an append-only audit chain:
+/// SELECT and INSERT only, never UPDATE or DELETE.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 5] = [
+    ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("events", "SELECT", ""),
+    ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
+    ("org_executor_policies", "SELECT", ""),
+    ("policy_decision_log", "INSERT,SELECT", ""),
+];
+
+/// Exact effective request privileges on `share_grants`, sorted and
+/// comma-separated. The owner's mint/list/revoke run in the signed tenant
+/// transaction; revocation is an UPDATE of `revoked_at` and nothing deletes a
+/// grant. Cross-org permalink resolution goes only through the SECURITY
+/// DEFINER resolver (`SHARE_GRANTS_REQUEST_PRIVILEGES` and
+/// `converge_share_grant_resolver` in `crates/ah-migrate/src/lib.rs`).
+const REAL_HOSTED_SHARE_GRANTS_REQUEST_PRIVILEGES: &str = "INSERT,SELECT,UPDATE";
+
 /// Product request-store adapter for the platform's signed PostgreSQL org
 /// context. The signer arrives through typed server configuration and is never
 /// rediscovered from environment or process-global state.
@@ -870,6 +914,281 @@ async fn validate_real_hosted_session_delivery_posture(
                  refusing production startup"
             );
         }
+    }
+
+    // Nothing else asserts these relations at boot either: a drift back to
+    // unforced RLS or widened authority must refuse startup rather than serve
+    // cross-tenant drafts, session events, login requests, executor policy or
+    // policy decisions.
+    for (tenant_table, request_privileges, request_sequence_privileges) in
+        REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES
+    {
+        validate_real_hosted_signed_request_tenant_relation(
+            pool,
+            names,
+            delivery_worker_role,
+            tenant_table,
+            request_privileges,
+            request_sequence_privileges,
+            None,
+        )
+        .await?;
+    }
+
+    // `share_grants` holds live permalink capability tokens. The same forced
+    // floor, plus the SELECT-only policy and SELECT grant through which the
+    // resolver's NOLOGIN owner reads it, and the resolver's own hardening.
+    validate_real_hosted_signed_request_tenant_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        "share_grants",
+        REAL_HOSTED_SHARE_GRANTS_REQUEST_PRIVILEGES,
+        "",
+        Some(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY),
+    )
+    .await?;
+    validate_real_hosted_share_grant_resolver(pool, names, delivery_worker_role).await?;
+    Ok(())
+}
+
+/// Assert the hosted permalink resolver
+/// [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION`] carries exactly the
+/// hardening ah-migrate converges: the only routine of that name in `public`;
+/// SECURITY DEFINER; owned by the platform schema owner; the exact pinned
+/// `search_path`; a plain STABLE, non-leakproof SQL function with the exact
+/// `(p_session_id, p_token)` arguments and scoped result; the exact body
+/// (session AND token AND not revoked AND not expired); a direct ACL whose only
+/// non-owner entry is the request role's non-grantable EXECUTE (so no PUBLIC);
+/// and effective EXECUTE for the request role but neither worker principal nor
+/// maintenance.
+async fn validate_real_hosted_share_grant_resolver(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    let function = ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION;
+    let posture: ShareGrantResolverPosture = sqlx::query_as(
+        "WITH routine AS ( \
+           SELECT candidate.*, language.lanname AS language_name \
+           FROM pg_catalog.pg_proc candidate \
+           JOIN pg_catalog.pg_namespace namespace ON namespace.oid = candidate.pronamespace \
+           JOIN pg_catalog.pg_language language ON language.oid = candidate.prolang \
+           WHERE namespace.nspname = 'public' AND candidate.proname = $1) \
+         SELECT (SELECT COUNT(*) FROM routine) = 1, \
+           COALESCE((SELECT bool_and(routine.prosecdef) FROM routine), false), \
+           COALESCE((SELECT bool_and(pg_get_userbyid(routine.proowner)::text = $2) \
+             FROM routine), false), \
+           COALESCE((SELECT bool_and(routine.proconfig IS NOT NULL \
+               AND routine.proconfig = ARRAY[format('search_path=%s', $3::text)]) \
+             FROM routine), false), \
+           COALESCE((SELECT bool_and(routine.prokind = 'f' AND routine.language_name = 'sql' \
+               AND routine.provolatile = 's' AND NOT routine.proleakproof \
+               AND pg_get_function_arguments(routine.oid) = $4 \
+               AND pg_get_function_result(routine.oid) = $5) \
+             FROM routine), false), \
+           COALESCE((SELECT bool_and(regexp_replace(btrim(routine.prosrc), '\\s+', ' ', 'g') \
+               = regexp_replace(btrim($6::text), '\\s+', ' ', 'g')) \
+             FROM routine), false), \
+           COALESCE((SELECT bool_and( \
+               (SELECT COUNT(*) FROM aclexplode(COALESCE( \
+                  routine.proacl, acldefault('f', routine.proowner))) privilege \
+                WHERE privilege.grantee <> routine.proowner) = 1 \
+               AND EXISTS (SELECT 1 FROM aclexplode(COALESCE( \
+                  routine.proacl, acldefault('f', routine.proowner))) privilege \
+                WHERE privilege.grantee = ($7::name)::regrole::oid \
+                  AND privilege.privilege_type = 'EXECUTE' \
+                  AND NOT privilege.is_grantable)) \
+             FROM routine), false), \
+           COALESCE((SELECT bool_and(has_function_privilege($7, routine.oid, 'EXECUTE') \
+               AND NOT has_function_privilege($8, routine.oid, 'EXECUTE') \
+               AND NOT has_function_privilege($9, routine.oid, 'EXECUTE') \
+               AND NOT has_function_privilege($10, routine.oid, 'EXECUTE')) \
+             FROM routine), false)",
+    )
+    .bind(function)
+    .bind(&names.owner)
+    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH)
+    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS)
+    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_RESULT)
+    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_BODY)
+    .bind(&names.request)
+    .bind(&names.worker)
+    .bind(delivery_worker_role)
+    .bind(&names.maintenance)
+    .fetch_one(pool)
+    .await
+    .with_context(|| format!("inspect share-grant resolver posture for {function}"))?;
+    let (single, security_definer, owner, search_path, shape, body, acl, execute) = posture;
+    if !(single && security_definer && owner && search_path && shape && body && acl && execute) {
+        anyhow::bail!(
+            "real-hosted share-grant resolver `{function}` lacks its exact SECURITY DEFINER \
+             hardening (single={single}, security_definer={security_definer}, owner={owner}, \
+             search_path={search_path}, shape={shape}, body={body}, acl={acl}, \
+             execute={execute}); refusing production startup"
+        );
+    }
+    Ok(())
+}
+
+/// Assert one relation of [`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`] carries
+/// exactly the posture ah-migrate converges: ENABLE+FORCE RLS; exactly the
+/// signed-org `ah_tenant_isolation` policy and the gated, SELECT-only
+/// `ah_maintenance_read` policy; the listed request privileges and nothing
+/// more; maintenance SELECT only; no authority for either worker principal;
+/// no other direct grantee; and, on every sequence the relation owns, no
+/// non-owner authority beyond exactly `request_sequence_privileges`, held
+/// directly and without grant option by the request role.
+///
+/// With `owner_resolver_policy`, the relation additionally carries exactly one
+/// more policy of that name, SELECT-only (`USING (true)`, no WITH CHECK) and
+/// scoped to the platform schema-owner role that owns a SECURITY DEFINER
+/// resolver, and that role holds a non-grantable direct SELECT (unless it owns
+/// the relation). Without it, neither is allowed.
+async fn validate_real_hosted_signed_request_tenant_relation(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    tenant_table: &str,
+    request_privileges: &str,
+    request_sequence_privileges: &str,
+    owner_resolver_policy: Option<&str>,
+) -> Result<()> {
+    let posture: Option<SignedRequestTenantRelationPosture> = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+           relation_owner.rolname NOT IN ($2, $3, $5, $6), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid \
+               AND policy.polname = 'ah_tenant_isolation' \
+               AND policy.polcmd = '*' AND policy.polpermissive \
+               AND policy.polroles = '{0}'::oid[] \
+               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                   IN (format('org_id::text=%s.current_org_id', $4), \
+                       format('org_id=%s.current_org_id', $4)) \
+               AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                   IN (format('org_id::text=%s.current_org_id', $4), \
+                       format('org_id=%s.current_org_id', $4))), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid \
+               AND policy.polname = 'ah_maintenance_read' \
+               AND policy.polcmd = 'r' AND policy.polpermissive \
+               AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
+               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                   = 'current_setting''ah.maintenance''::text,true=''on''::text' \
+               AND policy.polwithcheck IS NULL), \
+           NOT $8 OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid \
+               AND policy.polname = $9 \
+               AND policy.polcmd = 'r' AND policy.polpermissive \
+               AND policy.polroles = ARRAY[($10::name)::regrole::oid] \
+               AND pg_get_expr(policy.polqual, policy.polrelid) = 'true' \
+               AND policy.polwithcheck IS NULL), \
+           (SELECT COUNT(*) = CASE WHEN $8 THEN 3 ELSE 2 END FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid), \
+           COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
+               FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                 'REFERENCES', 'TRIGGER']) privilege \
+               WHERE has_table_privilege($2, relation.oid, privilege)), '') = $7 \
+             AND COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
+               FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                 'REFERENCES', 'TRIGGER']) privilege \
+               WHERE has_table_privilege($5, relation.oid, privilege)), '') = 'SELECT' \
+             AND NOT has_table_privilege($3, relation.oid, \
+               'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+             AND NOT has_table_privilege($6, relation.oid, \
+               'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'), \
+           (SELECT COUNT(*) = cardinality(string_to_array($7, ',')) + 1 \
+                 + CASE WHEN $8 AND relation.relowner <> ($10::name)::regrole::oid \
+                        THEN 1 ELSE 0 END \
+              FROM aclexplode(COALESCE( \
+                relation.relacl, acldefault('r', relation.relowner))) privilege \
+              WHERE privilege.grantee <> relation.relowner) \
+             AND NOT EXISTS (SELECT 1 \
+               FROM aclexplode(COALESCE( \
+                 relation.relacl, acldefault('r', relation.relowner))) privilege \
+               WHERE privilege.grantee <> relation.relowner \
+                 AND (privilege.is_grantable \
+                      OR NOT (privilege.grantee IN (($2::name)::regrole::oid, \
+                                                    ($5::name)::regrole::oid) \
+                              OR ($8 AND privilege.grantee = ($10::name)::regrole::oid \
+                                  AND privilege.privilege_type = 'SELECT')))), \
+           NOT EXISTS (SELECT 1 \
+             FROM pg_catalog.pg_depend dependency \
+             JOIN pg_catalog.pg_class sequence ON sequence.oid = dependency.objid \
+             WHERE dependency.classid = 'pg_catalog.pg_class'::regclass \
+               AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+               AND dependency.refobjid = relation.oid \
+               AND dependency.deptype IN ('a', 'i') \
+               AND sequence.relkind = 'S' \
+               AND (COALESCE((SELECT string_agg(privilege.privilege_type, ',' \
+                                                ORDER BY privilege.privilege_type) \
+                     FROM aclexplode(COALESCE( \
+                       sequence.relacl, acldefault('s', sequence.relowner))) privilege \
+                     WHERE privilege.grantee <> sequence.relowner), '') <> $11 \
+                 OR EXISTS (SELECT 1 \
+                   FROM aclexplode(COALESCE( \
+                     sequence.relacl, acldefault('s', sequence.relowner))) privilege \
+                   WHERE privilege.grantee <> sequence.relowner \
+                     AND (privilege.is_grantable \
+                          OR privilege.grantee <> ($2::name)::regrole::oid)))) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+         WHERE namespace.nspname = 'public' AND relation.relname = $1 \
+           AND relation.relkind IN ('r', 'p')",
+    )
+    .bind(tenant_table)
+    .bind(&names.request)
+    .bind(delivery_worker_role)
+    .bind(&names.sec_schema)
+    .bind(&names.maintenance)
+    .bind(&names.worker)
+    .bind(request_privileges)
+    .bind(owner_resolver_policy.is_some())
+    .bind(owner_resolver_policy.unwrap_or(""))
+    .bind(&names.owner)
+    .bind(request_sequence_privileges)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| {
+        format!("inspect signed-request tenant relation posture for {tenant_table}")
+    })?;
+    let Some((
+        rls,
+        forced,
+        owner_safe,
+        tenant_policy,
+        maintenance_policy,
+        resolver_policy,
+        exact_policy_set,
+        grants,
+        exact_acl,
+        sequence_acl,
+    )) = posture
+    else {
+        anyhow::bail!(
+            "real-hosted signed-request tenant relation `{tenant_table}` is absent; refusing production startup"
+        );
+    };
+    if !(rls
+        && forced
+        && owner_safe
+        && tenant_policy
+        && maintenance_policy
+        && resolver_policy
+        && exact_policy_set
+        && grants
+        && exact_acl
+        && sequence_acl)
+    {
+        anyhow::bail!(
+            "real-hosted signed-request tenant relation `{tenant_table}` lacks exact forced-RLS \
+             policies/grants (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
+             tenant_policy={tenant_policy}, maintenance_policy={maintenance_policy}, \
+             resolver_policy={resolver_policy}, exact_policy_set={exact_policy_set}, \
+             grants={grants}, exact_acl={exact_acl}, sequence_acl={sequence_acl}); \
+             refusing production startup"
+        );
     }
     Ok(())
 }

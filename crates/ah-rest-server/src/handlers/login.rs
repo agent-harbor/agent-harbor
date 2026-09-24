@@ -128,7 +128,7 @@ async fn create_login_request_inner(
         expires_at: request.expires_at.clone(),
     };
 
-    let store = LoginRequestStore::new(state.db.pool(), tenant_ctx);
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant_ctx);
     let record = store.create(&params).await?;
 
     let id_str = record.id.0.to_string();
@@ -250,7 +250,7 @@ pub async fn list_login_requests(
     State(state): State<AppState>,
     Query(filters): Query<LoginRequestFilterQuery>,
 ) -> ServerResult<Json<LoginRequestListResponse>> {
-    let store = LoginRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
 
     let status_filter = filters.status.as_ref().and_then(|s| s.parse::<DbLoginStatus>().ok());
 
@@ -279,7 +279,7 @@ pub async fn get_login_request(
     Path(login_id): Path<String>,
 ) -> ServerResult<Json<LoginRequestResponse>> {
     let id = parse_login_id(&login_id)?;
-    let store = LoginRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
 
     let record = store
         .get(id)
@@ -315,7 +315,7 @@ pub async fn get_login_surface(
     Query(viewer): Query<LoginSurfaceViewerQuery>,
 ) -> ServerResult<Json<LoginSurfaceResponse>> {
     let id = parse_login_id(&login_id)?;
-    let store = LoginRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
 
     // Tenant-scoped fetch: a request belonging to another tenant is invisible
     // (404), so a surface is never resolvable across tenants.
@@ -357,7 +357,7 @@ pub async fn transition_login_request(
     Json(request): Json<TransitionLoginRequest>,
 ) -> ServerResult<Json<TransitionLoginResponse>> {
     let id = parse_login_id(&login_id)?;
-    let store = LoginRequestStore::new(state.db.pool(), &tenant_ctx);
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
 
     let existing = store
         .get(id)

@@ -56,6 +56,7 @@ pub mod logout;
 pub mod manager;
 pub mod messages;
 pub mod milestone;
+pub(crate) mod mount_info;
 pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;

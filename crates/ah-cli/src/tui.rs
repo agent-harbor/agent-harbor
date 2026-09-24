@@ -186,6 +186,29 @@ impl FsSnapshotsType {
         }
     }
 
+    /// Map the CLI-facing selector onto the provider kind the
+    /// `ah-fs-snapshots` selection algorithm understands.
+    ///
+    /// This is a pure mapping: `Auto` maps to
+    /// [`SnapshotProviderKind::Auto`], which
+    /// [`ah_fs_snapshots::provider_for_kind`] resolves by delegating to
+    /// `provider_for`. The four AgentHarborFS spellings differ only in which
+    /// backend they request and all select the one AgentHarborFS provider.
+    pub fn provider_kind(&self) -> ah_fs_snapshots::SnapshotProviderKind {
+        use ah_fs_snapshots::SnapshotProviderKind;
+        match self {
+            FsSnapshotsType::Auto => SnapshotProviderKind::Auto,
+            FsSnapshotsType::Zfs => SnapshotProviderKind::Zfs,
+            FsSnapshotsType::Btrfs => SnapshotProviderKind::Btrfs,
+            FsSnapshotsType::AgentHarborFs
+            | FsSnapshotsType::AgentHarborFsFuse
+            | FsSnapshotsType::AgentHarborFsInterpose
+            | FsSnapshotsType::AgentHarborFsFskit => SnapshotProviderKind::AgentHarborFs,
+            FsSnapshotsType::Git => SnapshotProviderKind::Git,
+            FsSnapshotsType::Disable => SnapshotProviderKind::Disable,
+        }
+    }
+
     /// Check if this is any AgentHarborFS variant
     pub fn is_agentharborfs(&self) -> bool {
         matches!(

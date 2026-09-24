@@ -2425,6 +2425,9 @@ impl TaskCreateArgs {
     ) -> ah_fs_snapshots::SnapshotProviderKind {
         use ah_fs_snapshots::SnapshotProviderKind;
         match fs_snapshots {
+            // `Auto` is the one case that is not a pure mapping: resolve it to
+            // the provider detection would actually pick, so the recorded
+            // telemetry names a concrete provider.
             crate::tui::FsSnapshotsType::Auto => ah_fs_snapshots::provider_for(repo_root)
                 .map(|provider| provider.kind())
                 // Detection failing is not fatal here: the manager's own
@@ -2433,16 +2436,7 @@ impl TaskCreateArgs {
                 // resolved, and so nothing downstream reads this as `Disable`
                 // (which would mean "run in the user's working copy").
                 .unwrap_or(SnapshotProviderKind::Auto),
-            crate::tui::FsSnapshotsType::Zfs => SnapshotProviderKind::Zfs,
-            crate::tui::FsSnapshotsType::Btrfs => SnapshotProviderKind::Btrfs,
-            crate::tui::FsSnapshotsType::AgentHarborFs
-            | crate::tui::FsSnapshotsType::AgentHarborFsFuse
-            | crate::tui::FsSnapshotsType::AgentHarborFsInterpose
-            | crate::tui::FsSnapshotsType::AgentHarborFsFskit => {
-                SnapshotProviderKind::AgentHarborFs
-            }
-            crate::tui::FsSnapshotsType::Git => SnapshotProviderKind::Git,
-            crate::tui::FsSnapshotsType::Disable => SnapshotProviderKind::Disable,
+            explicit => explicit.provider_kind(),
         }
     }
 
