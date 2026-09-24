@@ -6955,6 +6955,137 @@ fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() 
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// **Security regression gate for the shim's reserved-device-name rule.**
+/// A workspace file whose stem is a DOS device name (`nul.txt`, `con.txt`,
+/// `aux.c`, `com1.log`) is an ordinary file on Windows 11, and a write to it
+/// must land in the overlay like any other workspace write.
+///
+/// ## Why
+///
+/// The shim hands names the Win32 layer maps to a device (`nul`, `CONOUT$`)
+/// straight to the real API, and used to decide which those are from the
+/// documented rule "NUL.txt is equivalent to NUL".  Windows 11 no longer
+/// applies it (`RtlIsDosDeviceName_U("nul.txt") == 0` on 26200, and
+/// `echo x> nul.txt` creates a file), so the shim passed a real workspace
+/// file through, unmediated.  With the § 5.8 safety net off — the
+/// configuration in which the shim's classification is the whole isolation
+/// mechanism — that is a write to the **host** workspace.  The rule now asks
+/// the OS (`is_win32_reserved_device` in the shim's `windows/mod.rs`).
+///
+/// ## Shape
+///
+/// Native `cmd.exe` writes and reads each name relative to the workspace
+/// (one `CreateFileW` each, no MSYS2 name mangling), with the net off.  Each
+/// name must be written and read back inside the sandbox (non-vacuity: the
+/// file really was created, in the sandbox's view) and must be absent from
+/// the host workspace afterwards.  Skips when this Windows still maps
+/// `nul.txt` to the device — there, passing it through is correct.
+#[test]
+fn e2e_windows_sandbox_interpose_reserved_stem_files_stay_in_the_overlay() {
+    const TEST: &str = "interpose_reserved_stem_files_stay_in_the_overlay";
+    const PAYLOAD: &str = "RESERVED_STEM_PAYLOAD";
+    const NAMES: &[&str] = &["nul.txt", "con.txt", "aux.c", "com1.log"];
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+
+    // Precondition, asked of this OS rather than assumed: are these names
+    // files here?  Each is created in a scratch directory the same way the
+    // sandboxed `cmd` will create it.
+    let probe_dir = std::env::temp_dir().join(format!("ah-{TEST}-{}", rand_u64()));
+    std::fs::create_dir_all(&probe_dir).expect("create probe dir");
+    let devices_here: Vec<&str> = NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            let path = probe_dir.join(name);
+            let _ = std::fs::write(&path, PAYLOAD);
+            !std::fs::read_dir(&probe_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    if !devices_here.is_empty() {
+        skip(
+            TEST,
+            &format!(
+                "this Windows version maps {devices_here:?} to DOS devices, so passing them \
+                 through is correct here and there is no file to leak"
+            ),
+        );
+        return;
+    }
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    // By absolute path, in MSYS2 form: the harness PATH need not carry
+    // System32.  The names carry no backslash, so nothing here is exposed
+    // to the MSYS2 runtime's `\\` collapsing (research log hazard 26).
+    let cmd_exe =
+        PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join("System32")
+            .join("cmd.exe");
+    let cmd_exe = bash_single_quote(&cmd_exe.to_string_lossy().replace('\\', "/"));
+    // Only `type`'s stdout is captured: the harness enables the shim's log,
+    // which goes to stderr.
+    let mut bash_cmd = String::new();
+    for name in NAMES {
+        bash_cmd.push_str(&format!(
+            "if {cmd_exe} //c 'echo {PAYLOAD}> {name}'; then echo 'WRITE_OK:{name}'; \
+               else echo 'WRITE_FAILED:{name}'; fi; \
+             out=$({cmd_exe} //c 'type {name}' 2>/dev/null) || true; \
+             echo \"READ:{name}:$out\"; "
+        ));
+    }
+    bash_cmd.push_str("echo RESERVED_STEM_PROBE_DONE");
+
+    let off = std::ffi::OsString::from("0");
+    let (rc, stdout, stderr) = run_sandbox_with_env(
+        &ah,
+        ws_path,
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+        &[("AGENTHARBORFS_INTERPOSE_SAFETY_NET", off.as_os_str())],
+        SandboxNetwork::Isolated,
+    );
+    let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    let context = format!(
+        "\nexit {rc}\nstdout:\n{stdout}\ncapture: {}",
+        capture.display()
+    );
+    assert!(
+        stdout.contains("RESERVED_STEM_PROBE_DONE"),
+        "{TEST}: the probe did not run to completion.{context}"
+    );
+
+    for name in NAMES {
+        assert!(
+            stdout.contains(&format!("WRITE_OK:{name}")),
+            "{TEST}: `cmd` could not write `{name}` inside the sandbox.{context}"
+        );
+        assert!(
+            stdout.contains(&format!("READ:{name}:{PAYLOAD}")),
+            "{TEST}: `{name}` written inside the sandbox was not read back there — it is \
+             a file, and the write and the read must name the same object.{context}"
+        );
+        let leaked = ws_path.join(name);
+        assert!(
+            !leaked.exists(),
+            "{TEST}: ISOLATION VIOLATION — `{name}` written inside the sandbox reached the \
+             HOST workspace at {}.  The shim classified an ordinary file as a DOS device and \
+             passed the write through unmediated.{context}",
+            leaked.display()
+        );
+    }
+}
+
 /// The adapter operations the classifier's old path walk inflated, summed
 /// from one op-counter snapshot.
 const CLASSIFIER_SENSITIVE_OPS: &[&str] = &[
