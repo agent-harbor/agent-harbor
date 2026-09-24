@@ -851,17 +851,49 @@ impl AgentHarborFsWinFsp {
     /// must return only the entries that sort *after* it, so the ordering
     /// has to be stable across calls.
     fn emit_dir_entries(
-        mut entries: Vec<(String, bool, u64)>,
+        entries: Vec<(String, bool, u64)>,
         marker: &DirMarker,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
-        let mut cursor = 0;
         let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+        Self::emit_dir_entries_after(entries, marker_str.as_deref(), buffer)
+    }
+
+    /// Body of [`Self::emit_dir_entries`] with the marker as a plain string,
+    /// so the paging contract can be unit-tested (`DirMarker` cannot be
+    /// constructed outside `winfsp`).
+    ///
+    /// # End-of-directory is written only when the listing is complete
+    ///
+    /// `DirInfo::finalize_buffer` is `FspFileSystemAddDirInfo(NULL, …)`,
+    /// which the WinFsp header documents as "an EOF marker for a
+    /// ReadDirectory operation" (`winfsp.h`, `FspFileSystemAddDirInfo`); it
+    /// needs only two bytes, and a failed append leaves the cursor where it
+    /// was, so after a buffer-full `break` it nearly always still fits.
+    /// This function used to call it unconditionally, i.e. it told the FSD
+    /// "that was the whole directory" after the first 64 KiB of entries.
+    /// A plain `dir` survived that — every chunk it received had matches,
+    /// so it asked again with a marker — but a query whose pattern matched
+    /// nothing in the first chunk got `STATUS_NO_SUCH_FILE`: in a sandbox,
+    /// `FindFirstFileW("…\include\stdio.h")` failed for every entry of a
+    /// 1 911-entry pass-through directory past roughly the 511th, and
+    /// `GetLongPathNameW`, `cmd`'s `if exist` and every other exact-name
+    /// lookup failed with it (`docs/AgentHarborFS-Overhead-Research-Log.md`,
+    /// 2026-09-23, incidental findings; 2026-09-24).  WinFsp's own `memfs`
+    /// writes the marker only after its enumeration finishes, and its
+    /// `FspFileSystemReadDirectoryBuffer` returns without one on a full
+    /// buffer — the driver then resumes from the last name it received.
+    fn emit_dir_entries_after(
+        mut entries: Vec<(String, bool, u64)>,
+        marker: Option<&str>,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
+        let mut cursor = 0;
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (name, is_dir, len) in entries {
-            if let Some(ref m) = marker_str {
-                if name.as_str() <= m.as_ref() as &str {
+            if let Some(m) = marker {
+                if name.as_str() <= m {
                     continue;
                 }
             }
@@ -876,9 +908,14 @@ impl AgentHarborFsWinFsp {
             f.file_size = len;
             f.allocation_size = len;
             if !dir_info.append_to_buffer(buffer, &mut cursor) {
-                break;
+                // Buffer full: more entries follow.  No EOF marker — the FSD
+                // asks again with the last name it received as the marker.
+                return Ok(cursor);
             }
         }
+        // Every entry emitted.  If the last one filled the buffer exactly the
+        // marker does not fit; that is harmless — the next call starts past
+        // the last entry, emits nothing, and writes the marker then.
         let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
         Ok(cursor)
     }
@@ -4286,6 +4323,114 @@ mod passthrough_path_tests {
 #[cfg(all(test, target_os = "windows"))]
 mod ghost_listing_tests {
     use super::*;
+
+    /// `sizeof(FSP_FSCTL_DIR_INFO)` — the fixed header before `FileNameBuf`
+    /// (`fsctl.h`: `UINT16 Size`, the 72-byte `FSP_FSCTL_FILE_INFO` at
+    /// offset 8, a 24-byte union).  A record whose `Size` is below it is the
+    /// end-of-directory marker.
+    const DIR_INFO_HEADER: usize = 104;
+
+    /// The largest `ReadDirectory` buffer the WinFsp FSD hands user mode
+    /// (`FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX`, 64 KiB less the response
+    /// header), which is what an exact-name `FindFirstFileW` gets.
+    const FSD_READDIR_BUFFER: usize = 65_520;
+
+    /// Decode one reply the way the FSD does: the names it carries, and
+    /// whether it ended with the end-of-directory marker.
+    fn decode_reply(buf: &[u8], len: usize) -> (Vec<String>, bool) {
+        let mut names = Vec::new();
+        let mut off = 0;
+        while off + 2 <= len {
+            let size = usize::from(u16::from_le_bytes([buf[off], buf[off + 1]]));
+            if size < DIR_INFO_HEADER {
+                return (names, true);
+            }
+            let wide: Vec<u16> = buf[off + DIR_INFO_HEADER..off + size]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            names.push(String::from_utf16(&wide).expect("the adapter emits valid UTF-16"));
+            off += (size + 7) & !7;
+        }
+        (names, false)
+    }
+
+    /// **Regression gate for the false end-of-directory** (research log,
+    /// 2026-09-24): paging a directory far larger than one FSD buffer must
+    /// deliver every entry exactly once and signal the end exactly once, in
+    /// the last reply.  Before the fix the first reply already carried the
+    /// end marker, so the FSD believed the directory held ~500 entries and
+    /// every exact-name lookup past them failed with `ERROR_FILE_NOT_FOUND`.
+    #[test]
+    fn paging_a_large_directory_loses_nothing_and_ends_only_at_the_end() {
+        // 2 000 entries of the shape of a MinGW `include` directory.
+        let mut expected: Vec<String> = (0..2000).map(|i| format!("header-{i:05}.h")).collect();
+        let entries: Vec<(String, bool, u64)> =
+            expected.iter().rev().map(|n| (n.clone(), false, 42)).collect();
+        expected.sort();
+
+        let mut received = Vec::new();
+        let mut marker: Option<String> = None;
+        let mut replies = 0;
+        loop {
+            replies += 1;
+            assert!(replies <= 64, "paging did not terminate");
+            let mut buf = vec![0u8; FSD_READDIR_BUFFER];
+            let len = AgentHarborFsWinFsp::emit_dir_entries_after(
+                entries.clone(),
+                marker.as_deref(),
+                &mut buf,
+            )
+            .expect("emit") as usize;
+            let (names, eof) = decode_reply(&buf, len);
+            if !eof {
+                assert!(
+                    !names.is_empty(),
+                    "reply {replies} carried neither entries nor the end marker"
+                );
+            }
+            if let Some(last) = names.last() {
+                marker = Some(last.clone());
+            }
+            received.extend(names);
+            if eof {
+                break;
+            }
+        }
+        assert!(
+            replies >= 3,
+            "2 000 entries cannot fit in fewer than three {FSD_READDIR_BUFFER}-byte replies; \
+             got {replies} — the end marker was sent early"
+        );
+        assert_eq!(
+            received.len(),
+            expected.len(),
+            "entries lost or duplicated across pages"
+        );
+        assert_eq!(received, expected);
+    }
+
+    /// A reply that the last entry fills exactly has no room for the end
+    /// marker; the next call must then return the marker alone.
+    #[test]
+    fn a_reply_filled_exactly_is_followed_by_an_end_marker_alone() {
+        let entries = vec![("only-entry.h".to_string(), false, 1u64)];
+        let record = (DIR_INFO_HEADER + 2 * "only-entry.h".len() + 7) & !7;
+        let mut buf = vec![0u8; record];
+        let len = AgentHarborFsWinFsp::emit_dir_entries_after(entries.clone(), None, &mut buf)
+            .expect("emit") as usize;
+        let (names, eof) = decode_reply(&buf, len);
+        assert_eq!(names, vec!["only-entry.h".to_string()]);
+        assert!(!eof, "the marker cannot fit in an exactly-full buffer");
+
+        let mut buf = vec![0u8; FSD_READDIR_BUFFER];
+        let len =
+            AgentHarborFsWinFsp::emit_dir_entries_after(entries, Some("only-entry.h"), &mut buf)
+                .expect("emit") as usize;
+        assert_eq!(decode_reply(&buf, len), (Vec::new(), true));
+    }
 
     fn names(entries: &[(String, bool, u64)]) -> Vec<String> {
         let mut out: Vec<String> = entries.iter().map(|(n, _, _)| n.clone()).collect();
