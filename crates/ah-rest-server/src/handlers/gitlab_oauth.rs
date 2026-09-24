@@ -447,6 +447,7 @@ pub struct GatResponse {
 /// `POST /api/v1/chat/gitlab/install/gat`.
 pub async fn install_gat(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Json(req): Json<GatRequest>,
 ) -> Result<Json<GatResponse>, ServerError> {
     if req.group_access_token.trim().is_empty() {
@@ -455,18 +456,22 @@ pub async fn install_gat(
         ));
     }
 
-    let install = state
-        .chat_org_installs
-        .get_by_id(req.install_id)
-        .await
-        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_by_id: {e}")))?
-        .ok_or_else(|| ServerError::NotFound(format!("install {} not found", req.install_id)))?;
-    if install.channel_type != GITLAB_CHANNEL_TYPE {
-        return Err(ServerError::BadRequest(format!(
-            "install {} is type '{}', not 'gitlab'",
-            install.id, install.channel_type
-        )));
-    }
+    // This endpoint writes a caller-supplied Group Access Token into the
+    // matched install row, so resolving the row by its bare primary key
+    // was credential *injection* into whichever tenant happened to own
+    // that id. `chat_org_installs.id` is `INTEGER PRIMARY KEY
+    // AUTOINCREMENT` — small and sequential — so the id was never a
+    // secret to begin with. Resolve the install only inside the
+    // authenticated tenant and only for this network; a foreign or
+    // wrong-network id is reported exactly like a missing one, so the
+    // response cannot be used to enumerate other tenants' installs.
+    let install = super::chat_install_access::require_install(
+        &state,
+        &tenant,
+        GITLAB_CHANNEL_TYPE,
+        req.install_id,
+    )
+    .await?;
     let base_url = install
         .platform_base_url
         .clone()
@@ -1168,20 +1173,25 @@ pub struct WebhookRescueResponse {
 /// 6. Returns 200 with the rescue summary.
 pub async fn webhook_rescue(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Path(install_id): Path<i64>,
 ) -> Result<Json<WebhookRescueResponse>, ServerError> {
-    let install = state
-        .chat_org_installs
-        .get_by_id(install_id)
-        .await
-        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_by_id: {e}")))?
-        .ok_or_else(|| ServerError::NotFound(format!("install {install_id} not found")))?;
-    if install.channel_type != GITLAB_CHANNEL_TYPE {
-        return Err(ServerError::BadRequest(format!(
-            "install {install_id} is type '{}', not 'gitlab'",
-            install.channel_type
-        )));
-    }
+    // Despite the route name this endpoint is operator-invoked, not
+    // GitLab-invoked (see the runbook in
+    // `docs/operations/gitlab-cutover.md`), so it can and must carry the
+    // operator's session. It rotates the install's signing and webhook
+    // secrets, which silently breaks inbound delivery for whoever owns
+    // the row, and it spends that row's stored GAT against GitLab — so
+    // the sequential `install_id` in the path cannot be the
+    // authorization. Scope the lookup to the authenticated tenant and
+    // this network.
+    let install = super::chat_install_access::require_install(
+        &state,
+        &tenant,
+        GITLAB_CHANNEL_TYPE,
+        install_id,
+    )
+    .await?;
 
     let metadata = install.metadata_json();
     let scope = metadata.get("webhook_scope").and_then(|v| v.as_str()).unwrap_or("group");

@@ -25,7 +25,7 @@ use ah_bot_manager::{
     CreateChannelParams, CreateOrgInstallParams, OrgInstall, RealZulipApiClient,
     ZULIP_CHANNEL_TYPE, ZulipApiClient, ZulipError,
 };
-use ah_local_db::{TenantContext, TenantId};
+use ah_local_db::TenantContext;
 use axum::{
     Json,
     extract::{Path, State},
@@ -93,12 +93,22 @@ pub struct InstallResponse {
 /// `POST /api/v1/chat/zulip/install`.
 pub async fn install(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Json(req): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, ServerError> {
     // 1. Validate request shape.
     if req.org_id.trim().is_empty() {
         return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
+    // `org_id` arrives in an attacker-controlled request body and decides
+    // *both* which tenant's data key encrypts the credentials below and
+    // which tenant owns the resulting `chat_org_installs` row. Authorize it
+    // against the tenant the middleware resolved from the caller's
+    // credential. This happens before the upstream validation probe on
+    // purpose: an unauthorized caller must not be able to use this endpoint
+    // as a credential-checking oracle or as an outbound-connection
+    // primitive either.
+    let org_id = super::chat_install_access::require_org_access(&tenant, &req.org_id)?;
     if req.base_url.trim().is_empty() {
         return Err(ServerError::BadRequest("base_url is required".to_string()));
     }
@@ -144,9 +154,7 @@ pub async fn install(
     };
 
     // 3. Encrypt bot_api_key under the tenant's DEK.
-    let tenant_id_obj = TenantId::new(&req.org_id)
-        .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?;
-    let tenant_ctx = TenantContext::new(tenant_id_obj);
+    let tenant_ctx = TenantContext::new(org_id);
 
     let api_key_wrapped = state
         .data_key_manager
@@ -207,7 +215,9 @@ pub async fn install(
             platform_org_id: base_url.clone(),
             platform_base_url: Some(base_url.clone()),
             access_token_enc: req.bot_api_key.as_bytes().to_vec(),
-            org_id: req.org_id.clone(),
+            // Store the canonical, authorized tenant id rather than the raw
+            // body string, so the row is one `require_install` can match.
+            org_id: tenant_ctx.org_id().as_str().to_string(),
             installed_by_ah_user_id: req.org_id.clone(),
             install_metadata: Some(metadata),
             enterprise_id: None,

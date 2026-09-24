@@ -132,13 +132,19 @@ With the bot account provisioned, post the install to AH:
 ```sh
 curl -X POST https://ah.example.com/api/v1/chat/matrix/install \
     -H 'Content-Type: application/json' \
+    -H 'Authorization: Bearer <ah-api-key>' \
     -d '{
-        "tenant_id": "<tenant-uuid>",
+        "org_id": "<tenant-uuid>",
         "homeserver_url": "https://matrix.example.com",
         "bot_localpart": "ahbot",
         "bot_password": "<strong-password>"
     }'
 ```
+
+The `org_id` in the body must be the tenant the credential in
+`Authorization` is authenticated for; naming another tenant is
+refused with 403. It is that tenant's data-encryption key that wraps
+the secrets above, so the parameter cannot be taken on trust.
 
 AH performs the following:
 
@@ -282,8 +288,9 @@ To install in appservice mode:
    ```sh
    curl -X POST https://ah.example.com/api/v1/chat/matrix/install/appservice \
        -H 'Content-Type: application/json' \
+       -H 'Authorization: Bearer <ah-api-key>' \
        -d '{
-           "tenant_id": "<tenant-uuid>",
+           "org_id": "<tenant-uuid>",
            "homeserver_url": "https://matrix.example.com",
            "appservice_id": "ah_appservice",
            "appservice_token": "<long-random-secret-1>",

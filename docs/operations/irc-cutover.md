@@ -151,7 +151,7 @@ Content-Type: application/json
 Authorization: Bearer <ah-api-key>
 
 {
-  "tenant_id": "<tenant>",
+  "org_id": "<tenant>",
   "server_host": "irc.libera.chat",
   "server_port": 6697,
   "use_tls": true,
