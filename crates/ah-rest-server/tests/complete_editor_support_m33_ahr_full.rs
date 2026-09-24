@@ -251,6 +251,7 @@ async fn export_mode(
                 api_key: None,
                 bearer_token: None,
                 team: None,
+                api_base_url: None,
             },
         },
         &config,

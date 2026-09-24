@@ -24,6 +24,10 @@ use tokio::task::JoinHandle;
 
 pub struct RestHarness {
     pub rest_url: String,
+    /// The durable database backing the running server. Exposed so tests can
+    /// assert persisted attribution (e.g. Remote-Mode M2 checks that a feedback
+    /// response stored `responder_user_id`) via the `ah_local_db` stores.
+    pub db: Arc<ah_local_db::Database>,
     pub session_store: Arc<DatabaseSessionStore>,
     /// Fleet-Connect M10: the routing table the server consults to decide
     /// whether a session is server-resident or lives on an enrolled executor.
@@ -288,6 +292,7 @@ impl RestHarness {
 
         Self {
             rest_url: format!("http://{}", rest_addr),
+            db,
             session_store,
             executor_router,
             executor_presence,
