@@ -2572,24 +2572,48 @@
       WebUI fingerprint and deps cache after the lockfile moved`).
 
       With that gate open, the build got all the way into compiling the
-      workspace on the builder before hitting the real
-      ceiling: the builder VM has a 20 GB disk with 4.2 GB free. It
-      garbage-collected 2.1 GB mid-build ("deleted more than 2153799680
-      bytes; stopping") and still failed on `libtest-mimic`, taking
-      `cargo-vendor-dir` and `agent-harbor-cli` down with it.
+      workspace on the builder before running out of disk: the guest has a
+      20 GB filesystem, and the build died on `libtest-mimic`, taking
+      `cargo-vendor-dir` and `agent-harbor-cli` with it.
 
-      This workspace does not fit in 20 GB — its macOS target directory alone
-      runs to hundreds of gigabytes. Growing the guest disk means changing the
-      host's `linux-builder` configuration (`diskSize`), rebuilding the darwin
-      system and recreating the VM. That is a host-provisioning change and is
-      deliberately not done here.
+      The first reading of that was "20 GB is too small, resize the VM", and
+      it was wrong. Nix's automatic GC stops at its `min-free` target rather
+      than at the floor — the log says so plainly, "deleted more than
+      2153799680 bytes; stopping" — so the 2.1 GB it reclaimed was all it
+      intended to reclaim, not all there was. Measured afterwards, the guest
+      held 737 dead store paths against 521 live ones, with `/run/booted-system`
+      as the only GC root. A plain `nix-collect-garbage -d` in the guest freed
+      **13.6 GB**, taking it from 4.2 GB free to 19 GB free, and no change to
+      the host's `linux-builder` configuration was needed at all.
 
-      So the sequence is proven end to end up to that point: the builder
-      works, credentials work, the packaging gate is fixed, and the workspace
-      compiles on the guest until it runs out of room. Give the builder a
-      larger disk and `nix build .#packages.aarch64-linux.ah` yields the guest
-      binary; the lima VM (installed, hardware virtualization available) then
-      becomes the second host the walk needs.
+      The lesson generalizes past this milestone: a nix build that fails on
+      space in a VM has not necessarily outgrown the VM. Check what is
+      reclaimable before concluding the disk is too small.
+
+  *** The second machine, found
+      With the disk reclaimed the builder VM itself turns out to be the second
+      host, which removes the obstacle this milestone had been describing as
+      the hard one. It is not merely a build sandbox:
+
+      - It is `aarch64` Linux with `/home/builder` writable and a running
+        `systemd --user`, which is what the per-user daemon and the autostart
+        run mode need.
+      - Its `/etc/machine-id` (`5432cdf0...`) differs from this Mac's
+        `IOPlatformUUID` (`CBFB6300-...`), so `DeviceId::derive` yields a
+        genuinely different device id — the exact property a second `AH_HOME`
+        could not provide, obtained without faking anything.
+
+      Its networking needed measuring rather than assuming. The guest sits on
+      10.0.2.15/24 behind gateway 10.0.2.2, which looks like SLIRP and invites
+      the conclusion that 10.0.2.2 is the host. It is not: a connection there
+      on an arbitrary port is REFUSED, and only vfkit's separate forward on
+      :22 works. The host's LAN address does work, and a connection from the
+      guest arrives at the host bearing that same address as its source. So
+      one address — the host's LAN address — is dialable by both machines,
+      which is what a single advertised `AH_EXECUTOR_GATEWAY_URL` requires.
+
+      `nix build .#packages.aarch64-linux.ah` is running against the reclaimed
+      builder to produce the guest binary.
 
     What this does NOT block: the harness the walk would run on already
     exists and is proven. `common/fleet_connect_harness.rs` starts a real
