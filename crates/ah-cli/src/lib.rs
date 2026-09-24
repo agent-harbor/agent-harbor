@@ -134,6 +134,18 @@ pub struct Cli {
     #[arg(long)]
     pub repo: Option<String>,
 
+    /// Direct REST API base URL for the Agent Harbor server (Remote Mode).
+    ///
+    /// When set, `ah` acts as a stateless thin REST client that talks directly
+    /// to this server and **bypasses local auto-daemonization entirely**: no
+    /// local `ah-server` daemon is discovered, spawned, or consulted
+    /// (`specs/Remote-Mode.md` §4). This is the canonical flag for Direct API
+    /// Server Mode; the matching environment variable is `AH_API_BASE_URL`
+    /// (clap prepends `AH_` automatically). Global so it may precede the
+    /// subcommand, e.g. `ah --api-base-url https://harbor.corp session attach`.
+    #[arg(long = "api-base-url", env = "AH_API_BASE_URL", global = true)]
+    pub api_base_url: Option<String>,
+
     /// Print the SHA-256 of the running `ah` binary and exit.
     ///
     /// Used by the recipe driver's cache-key composition (SC4, see
