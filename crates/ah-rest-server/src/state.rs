@@ -14,7 +14,7 @@ use crate::{
     models::SessionStore,
     sandbox_defaults::SandboxHostCapacityProvider,
     sdk_auth::SdkTokenIssuer,
-    tray_metrics::TokenRateAggregator,
+    tray_metrics::{MultiServerSubscriber, TokenRateAggregator},
 };
 use ah_config_types::starting_point::TrackedRefConfig;
 use ah_domain_types::AgentCatalog;
@@ -2357,6 +2357,17 @@ pub struct AppState {
     /// the endpoint returns 503; the daemon constructs and shares the
     /// aggregator with its recording aggregator.
     pub tray_metrics: Option<Arc<TokenRateAggregator>>,
+
+    /// Multi-server tray aggregator (Remote-Mode M4).
+    ///
+    /// When `Some`, the resident daemon subscribes to every `[servers.<name>]`
+    /// entry's `GET /api/v1/metrics/tokens` stream and the loopback metrics
+    /// endpoint merges their frames with the local snapshot into one
+    /// aggregate-across-all-connected-servers tray frame. Reconciled by the
+    /// `servers` config-reload subsystem so `ah servers add|remove` re-subscribes
+    /// without a restart. `None` on a plain server with no connected-server
+    /// catalog (the endpoint then serves its ordinary local/fleet frame).
+    pub multi_server_tray: Option<Arc<MultiServerSubscriber>>,
 
     /// In-memory registry of task-associated context files declared at
     /// task creation time. Populated by `POST /api/v1/tasks` whenever

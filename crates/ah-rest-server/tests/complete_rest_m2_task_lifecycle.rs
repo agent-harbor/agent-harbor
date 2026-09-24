@@ -252,6 +252,7 @@ async fn spawn_m2_server_with_recordings_dir(
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        multi_server_tray: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
         onboarding: None,

@@ -94,6 +94,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        multi_server_tray: None,
         task_context_files: std::sync::Arc::new(
             ah_rest_server::state::TaskContextFileRegistry::new(),
         ),

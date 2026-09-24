@@ -100,6 +100,7 @@ async fn spawn_export_server(
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        multi_server_tray: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),

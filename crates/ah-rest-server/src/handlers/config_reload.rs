@@ -98,7 +98,9 @@ fn servers_config_path() -> PathBuf {
 /// enabled servers; here in M3 the reload re-reads the file and returns the
 /// current catalog as evidence. The reported `catalog` carries each server name
 /// with its URL in `title`.
-fn reload_servers() -> ServerResult<ConfigReloadSubsystemEffect> {
+fn reload_servers(
+    subscriber: Option<&std::sync::Arc<crate::tray_metrics::MultiServerSubscriber>>,
+) -> ServerResult<ConfigReloadSubsystemEffect> {
     let path = servers_config_path();
     let catalog = if path.exists() {
         let body = std::fs::read_to_string(&path).map_err(|err| {
@@ -118,6 +120,16 @@ fn reload_servers() -> ServerResult<ConfigReloadSubsystemEffect> {
         entry
             .validate()
             .map_err(|err| ServerError::BadRequest(format!("server '{name}': {err}")))?;
+    }
+
+    // Remote-Mode M4: re-point the workstation daemon's multi-server tray
+    // aggregator at the refreshed catalog. Reconcile spawns subscriptions for
+    // newly-added servers and tears them down for removed ones, so `ah servers
+    // add|remove` (which triggers this reload) re-subscribes the tray without a
+    // restart. Only meaningful on the resident daemon; a plain server carries no
+    // subscriber and this is a no-op.
+    if let Some(subscriber) = subscriber {
+        subscriber.reconcile(&catalog);
     }
 
     let entries: Vec<ConfigReloadCatalogEntry> = catalog
@@ -200,7 +212,7 @@ pub async fn config_reload(
                 subsystems.insert(MARKETPLACE_SUBSYSTEM.to_string(), effect);
             }
             SERVERS_SUBSYSTEM => {
-                let effect = reload_servers()?;
+                let effect = reload_servers(state.multi_server_tray.as_ref())?;
                 subsystems.insert(SERVERS_SUBSYSTEM.to_string(), effect);
             }
             other => {
@@ -502,7 +514,7 @@ enabled = false
         .unwrap();
 
         std::env::set_var("AH_SERVERS_CONFIG", &path);
-        let effect = reload_servers().expect("servers reload succeeds");
+        let effect = reload_servers(None).expect("servers reload succeeds");
         std::env::remove_var("AH_SERVERS_CONFIG");
 
         // Only the enabled server is reported; the disabled one is filtered out.
@@ -519,7 +531,7 @@ enabled = false
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("does-not-exist.toml");
         std::env::set_var("AH_SERVERS_CONFIG", &path);
-        let effect = reload_servers().expect("missing catalog is empty, not an error");
+        let effect = reload_servers(None).expect("missing catalog is empty, not an error");
         std::env::remove_var("AH_SERVERS_CONFIG");
         assert!(effect.catalog.is_empty());
     }
