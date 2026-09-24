@@ -10,8 +10,9 @@
 //! production-constructor proof into an optional test.
 
 use ah_local_db::{
-    Database, DraftRecord, DraftStore, NewSessionSuggestion, PoolConfig, SessionSuggestionStore,
-    TeamId, TenantContext, TenantId, TenantTransactionContext,
+    Database, DraftRecord, DraftStore, NewSessionSuggestion, NewShareGrant, PoolConfig,
+    ResolvedShareGrant, SessionSuggestionStore, ShareGrantStore, TeamId, TenantContext, TenantId,
+    TenantTransactionContext,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::schema::PgNames;
@@ -403,6 +404,331 @@ async fn draft_crud_and_ot4_scope_use_signed_request_role_transactions() {
         .expect("drop isolated request-role database");
     sqlx::raw_sql(&format!(
         "DROP ROLE IF EXISTS {}, {}, {}, {}",
+        names.request, names.worker, names.maintenance, names.owner
+    ))
+    .execute(&cluster_admin)
+    .await
+    .expect("drop isolated platform roles");
+    cluster_admin.close().await;
+}
+
+fn share_grant(
+    id: &str,
+    session_id: &str,
+    org_id: &str,
+    token: &str,
+    expires_at: Option<i64>,
+) -> NewShareGrant {
+    NewShareGrant {
+        id: id.to_string(),
+        session_id: session_id.to_string(),
+        org_id: org_id.to_string(),
+        created_by: Some("share-owner".to_string()),
+        mode: "suggest".to_string(),
+        scope: "signed_in".to_string(),
+        token: token.to_string(),
+        expires_at,
+        max_drivers: Some(2),
+        approval_policy: Some("always_human".to_string()),
+        created_at: 1_788_800_000,
+    }
+}
+
+/// `ShareGrantStore` through the actual non-owner request login: the owner's
+/// mint/list/revoke run in the owning org's signed transaction under forced
+/// RLS, and permalink resolution goes through the SECURITY DEFINER resolver
+/// with no org context, reaching another org's grant only by its exact
+/// `(session_id, token)` pair and only while it is live.
+#[tokio::test]
+async fn share_grant_store_uses_signed_transactions_and_the_definer_resolver() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "share-grant-signed-transactions-and-resolver",
+    );
+    sqlx::any::install_default_drivers();
+    let admin_url = required_postgres_url();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database_name = format!("ahshare_request_{suffix}");
+    let url = database_url(&admin_url, &database_name);
+    let names = shared_public_names(&suffix);
+
+    let cluster_admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect PostgreSQL cluster admin");
+    sqlx::raw_sql(&format!("CREATE DATABASE {database_name}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("create isolated request-role database");
+    // A failing assertion must not leave this fixture's owner in the shared
+    // crypto executor (every later hosted test in the cluster would fail).
+    let mut fixture = RequestRoleFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database_name.clone(),
+        names: names.clone(),
+        released: false,
+    };
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare product catalog and exact platform security layer");
+
+    let owner = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect migration identity for test seeding");
+    let org_a_id = uuid::Uuid::new_v4().to_string();
+    let org_b_id = uuid::Uuid::new_v4().to_string();
+    seed_org(&owner, &org_a_id, &format!("share-a-{suffix}")).await;
+    seed_org(&owner, &org_b_id, &format!("share-b-{suffix}")).await;
+    let request_url =
+        ah_platform_api::test_support::prepare_request_login(&owner, &url, &names).await;
+    let signer = ah_platform_api::test_support::org_context_signer_for_names(&names);
+    let request_db = Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+        .await
+        .expect("connect as prepared request login")
+        .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext { signer }));
+    let identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(request_db.pool())
+        .await
+        .expect("read serving identity");
+    assert_eq!(identity, names.request);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs() as i64;
+    let session_a = format!("share-session-a-{suffix}");
+    let session_b = format!("share-session-b-{suffix}");
+    let token_a = format!("share-token-a-{suffix}");
+    let token_b = format!("share-token-b-{suffix}");
+    let token_expired = format!("share-token-expired-{suffix}");
+    let token_future = format!("share-token-future-{suffix}");
+    let store = ShareGrantStore::new(&request_db);
+    for grant in [
+        share_grant("grant-a", &session_a, &org_a_id, &token_a, None),
+        share_grant("grant-b", &session_b, &org_b_id, &token_b, None),
+        share_grant(
+            "grant-a-expired",
+            &session_a,
+            &org_a_id,
+            &token_expired,
+            Some(now - 60),
+        ),
+        share_grant(
+            "grant-a-future",
+            &session_a,
+            &org_a_id,
+            &token_future,
+            Some(now + 3600),
+        ),
+    ] {
+        store
+            .create(&grant)
+            .await
+            .unwrap_or_else(|error| panic!("mint {} in a signed transaction: {error}", grant.id));
+    }
+
+    // Owner-side operations are org-scoped by the database.
+    let listed_a = store
+        .list_for_session(&session_a, &org_a_id)
+        .await
+        .expect("list org A grants")
+        .into_iter()
+        .map(|grant| grant.id)
+        .collect::<Vec<_>>();
+    let listed_a_as_b = store
+        .list_for_session(&session_a, &org_b_id)
+        .await
+        .expect("list the org A session as org B");
+    let foreign_get = store
+        .get_for_tenant("grant-a", &org_b_id)
+        .await
+        .expect("get the org A grant as org B");
+    let foreign_revoke = store
+        .revoke("grant-a", &org_b_id, now)
+        .await
+        .expect("revoke the org A grant as org B");
+    log.record(format_args!(
+        "listed_a={listed_a:?} listed_a_as_b={listed_a_as_b:?} foreign_get={foreign_get:?} \
+         foreign_revoke={foreign_revoke}"
+    ));
+    assert_eq!(
+        listed_a,
+        vec!["grant-a-future", "grant-a-expired", "grant-a"],
+        "org A lists exactly its own grants for the session"
+    );
+    assert!(
+        listed_a_as_b.is_empty(),
+        "org B must not list the org A grants"
+    );
+    assert!(foreign_get.is_none(), "org B must not read the org A grant");
+    assert!(!foreign_revoke, "org B must not revoke the org A grant");
+
+    // Resolution crosses orgs, but only for the exact pair of a live grant.
+    let resolved = store
+        .resolve_for_session(&session_a, &token_a)
+        .await
+        .expect("resolve the org A grant without org context");
+    assert_eq!(
+        resolved,
+        Some(ResolvedShareGrant {
+            id: "grant-a".to_string(),
+            session_id: session_a.clone(),
+            org_id: org_a_id.clone(),
+            mode: "suggest".to_string(),
+            scope: "signed_in".to_string(),
+            expires_at: None,
+            max_drivers: Some(2),
+            approval_policy: Some("always_human".to_string()),
+        })
+    );
+    let mut misses = Vec::new();
+    for (label, session_id, token) in [
+        ("wrong session", &session_b, &token_a),
+        ("token of another org", &session_a, &token_b),
+        ("expired", &session_a, &token_expired),
+    ] {
+        let resolved = store
+            .resolve_for_session(session_id, token)
+            .await
+            .unwrap_or_else(|error| panic!("resolve {label}: {error}"));
+        misses.push((label, resolved.map(|grant| grant.id)));
+    }
+    assert_eq!(
+        misses,
+        vec![
+            ("wrong session", None),
+            ("token of another org", None),
+            ("expired", None)
+        ]
+    );
+    assert_eq!(
+        store
+            .resolve_for_session(&session_a, &token_future)
+            .await
+            .expect("resolve an unexpired grant")
+            .map(|grant| grant.id),
+        Some("grant-a-future".to_string())
+    );
+
+    // Revocation is the owner's signed UPDATE and ends resolution at once.
+    assert!(store.revoke("grant-a", &org_a_id, now).await.expect("revoke own grant"));
+    assert!(!store.revoke("grant-a", &org_a_id, now + 1).await.expect("revoke twice"));
+    assert_eq!(
+        store
+            .get_for_tenant("grant-a", &org_a_id)
+            .await
+            .expect("read the revoked grant")
+            .and_then(|grant| grant.revoked_at),
+        Some(now)
+    );
+    assert!(
+        store
+            .resolve_for_session(&session_a, &token_a)
+            .await
+            .expect("resolve the revoked grant")
+            .is_none(),
+        "a revoked grant must not resolve"
+    );
+
+    // The request login without a signed org context reads no token at all:
+    // the database, not the store's WHERE clause, isolates the table.
+    let unsigned_tokens: Vec<String> = sqlx::query_scalar("SELECT token FROM share_grants")
+        .fetch_all(request_db.pool())
+        .await
+        .expect("unsigned request-login token read");
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM share_grants")
+        .fetch_one(&owner)
+        .await
+        .expect("count share grants through the migration identity");
+    log.record(format_args!(
+        "unsigned_tokens={unsigned_tokens:?} stored={stored}"
+    ));
+    assert!(
+        unsigned_tokens.is_empty(),
+        "an unsigned request must read no share token"
+    );
+    assert_eq!(stored, 4, "every minted grant must be persisted");
+
+    request_db.pool().close().await;
+    owner.close().await;
+    cluster_admin.close().await;
+    fixture.release().await;
+}
+
+/// Drop one isolated request-role database and its platform roles on every
+/// exit path. A panic between migration and teardown otherwise leaves the
+/// fixture owner enrolled in the cluster-global crypto executor, and every
+/// later hosted migration in the same cluster then fails, hiding the one real
+/// failure among many. The happy path calls
+/// [`RequestRoleFixtureGuard::release`]; `Drop` covers the panic path on a
+/// dedicated thread and runtime (the test's runtime cannot be re-entered).
+struct RequestRoleFixtureGuard {
+    admin_url: String,
+    database: String,
+    names: PgNames,
+    released: bool,
+}
+
+impl RequestRoleFixtureGuard {
+    async fn release(&mut self) {
+        self.released = true;
+        release_request_role_fixture(&self.admin_url, &self.database, &self.names).await;
+    }
+}
+
+impl Drop for RequestRoleFixtureGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let (admin_url, database, names) = (
+            self.admin_url.clone(),
+            self.database.clone(),
+            self.names.clone(),
+        );
+        // Best effort while already unwinding: a second panic here would
+        // abort the process and destroy the original failure.
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build fixture cleanup runtime")
+                .block_on(release_request_role_fixture(&admin_url, &database, &names));
+        })
+        .join();
+    }
+}
+
+async fn release_request_role_fixture(admin_url: &str, database: &str, names: &PgNames) {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive the delivery worker role");
+    let cluster_admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(admin_url)
+        .await
+        .expect("connect PostgreSQL cluster admin for fixture release");
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(database)
+    .execute(&cluster_admin)
+    .await
+    .expect("terminate isolated request-role database sessions");
+    sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {database}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("drop isolated request-role database");
+    sqlx::raw_sql(&format!(
+        "DROP ROLE IF EXISTS {delivery_worker}, {}, {}, {}, {}",
         names.request, names.worker, names.maintenance, names.owner
     ))
     .execute(&cluster_admin)

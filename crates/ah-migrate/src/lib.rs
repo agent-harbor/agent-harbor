@@ -283,6 +283,15 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 2] = [
     ("events", "SELECT"),
 ];
 
+/// Request-role privileges on `share_grants` (Session-Sharing permalink
+/// capability grants). `ShareGrantStore` mints (INSERT), lists and checks
+/// ownership (SELECT) and revokes by setting `revoked_at` (UPDATE), each in
+/// the owning org's signed tenant transaction. Nothing deletes a grant, so
+/// the request role gets no DELETE. The one cross-org read, permalink
+/// resolution, goes through the SECURITY DEFINER resolver converged by
+/// [`converge_share_grant_resolver`], never through a table grant.
+const SHARE_GRANTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
 /// Converge one product-owned `org_id` relation to the common hosted tenant
 /// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
 /// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
@@ -399,6 +408,143 @@ async fn converge_owned_sequence_acl(
     ))
     .execute(&mut *connection)
     .await?;
+    Ok(())
+}
+
+/// Converge the hosted permalink resolver
+/// [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION`] on `share_grants`.
+///
+/// A share token is a capability the grantee may hold from outside the owning
+/// org, so resolution has no org context to sign and cannot read the forced-RLS
+/// table directly. This mirrors the platform's `invitation_by_token` resolver:
+/// a STABLE, SECURITY DEFINER SQL function with a pinned `search_path`, owned
+/// by the NOLOGIN schema owner, EXECUTE revoked from PUBLIC and every other
+/// grantee and granted only to the request role. It is keyed by BOTH the
+/// permalink's session id and token, returns only the scoped descriptor
+/// fields and only for a grant that is neither revoked nor expired, and has
+/// no token-only or listing form. Its owner reads the table through the
+/// SELECT-only [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY`] policy,
+/// which the caller creates.
+///
+/// Convergence owns every routine of that name in `schema`: it drops them all
+/// (a stale overload, a non-definer variant, a changed body or search path)
+/// and recreates the exact function, so the ACL is rebuilt from nothing.
+///
+/// The function is created, and its ACL rebuilt, while the transaction runs
+/// `SET LOCAL ROLE` to the schema owner, following the platform's
+/// `invitation_by_token` / `user_memberships` helpers. The production
+/// migration login is a CREATEROLE non-superuser holding the owner role with
+/// SET but without INHERIT, so creating the function as the login and then
+/// transferring ownership would leave the login unable to change the ACL: its
+/// REVOKE/GRANT degrade to "no privileges could be revoked/granted" WARNINGs
+/// and PUBLIC keeps the default EXECUTE. As the owner, every ACL statement
+/// takes effect and records the owner as grantor.
+///
+/// Existing routines are dropped by whoever holds their owner's privileges:
+/// the migration login drops what it can act for directly (everything, for a
+/// superuser; routines the login itself owns otherwise), then the schema owner
+/// drops the rest. A routine owned by any other role makes `DROP ROUTINE` fail,
+/// so convergence fails closed rather than leaving an unknown overload.
+///
+/// Creating a function as the owner needs the owner's CREATE on `schema`. In
+/// production the product schema is the platform schema, where the platform
+/// migration already grants the owner USAGE and CREATE. Where it does not hold
+/// CREATE (a layout whose platform catalog lives in another schema), the login
+/// grants it for this transaction's creation only and revokes it afterwards,
+/// so the schema ACL is left exactly as found.
+///
+/// The owner identity is transaction-local: `RESET ROLE` restores the login
+/// after the final GRANT, and on any error the caller rolls the transaction
+/// back, which discards the `SET LOCAL ROLE` (and any transient schema grant)
+/// with it.
+///
+/// `schema`, `owner` and `request` must already be quoted identifiers.
+async fn converge_share_grant_resolver(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    owner: &str,
+    request: &str,
+) -> Result<(), sqlx::Error> {
+    use ah_local_db::{
+        HOSTED_SHARE_GRANT_RESOLVER_BODY, HOSTED_SHARE_GRANT_RESOLVER_FUNCTION,
+        HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH,
+    };
+    let function = format!("{schema}.{HOSTED_SHARE_GRANT_RESOLVER_FUNCTION}");
+    // `only_actable_owners` restricts the pass to routines whose owner's
+    // privileges the current role holds; the final pass (as the schema owner)
+    // takes every remaining routine and fails on a foreign owner.
+    let drop_routines = |only_actable_owners: bool| {
+        let owner_filter = if only_actable_owners {
+            "AND pg_catalog.pg_has_role(current_user, routine.proowner, 'USAGE')"
+        } else {
+            ""
+        };
+        format!(
+            "DO $ah_share_grant_resolver_routines$ \
+             DECLARE existing_routine regprocedure; \
+             BEGIN \
+               FOR existing_routine IN \
+                 SELECT routine.oid::regprocedure \
+                 FROM pg_catalog.pg_proc routine \
+                 WHERE routine.pronamespace = '{schema}'::regnamespace \
+                   AND routine.proname = '{HOSTED_SHARE_GRANT_RESOLVER_FUNCTION}' \
+                   {owner_filter} \
+               LOOP \
+                 EXECUTE pg_catalog.format('DROP ROUTINE %s', existing_routine); \
+               END LOOP; \
+             END $ah_share_grant_resolver_routines$"
+        )
+    };
+    sqlx::raw_sql(&drop_routines(true)).execute(&mut *connection).await?;
+    let owner_can_create: bool = sqlx::query_scalar(&format!(
+        "SELECT pg_catalog.has_schema_privilege( \
+           '{owner}'::regrole, '{schema}'::regnamespace, 'CREATE')"
+    ))
+    .fetch_one(&mut *connection)
+    .await?;
+    if !owner_can_create {
+        sqlx::query(&format!("GRANT CREATE ON SCHEMA {schema} TO {owner}"))
+            .execute(&mut *connection)
+            .await?;
+    }
+    sqlx::query(&format!("SET LOCAL ROLE {owner}"))
+        .execute(&mut *connection)
+        .await?;
+    sqlx::raw_sql(&drop_routines(false)).execute(&mut *connection).await?;
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION {function}(p_session_id text, p_token text) \
+         RETURNS TABLE(grant_id text, org_id text, mode text, scope text, \
+                       expires_at bigint, max_drivers bigint, approval_policy text) \
+         LANGUAGE sql STABLE SECURITY DEFINER \
+         SET search_path = {HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH} \
+         AS $ah_share_grant_resolver${HOSTED_SHARE_GRANT_RESOLVER_BODY}$ah_share_grant_resolver$; \
+         REVOKE ALL ON FUNCTION {function}(text, text) FROM PUBLIC; \
+         DO $ah_share_grant_resolver_acl$ \
+         DECLARE grantee_role name; \
+         BEGIN \
+           FOR grantee_role IN \
+             SELECT DISTINCT role.rolname \
+             FROM pg_catalog.pg_proc routine \
+             CROSS JOIN LATERAL aclexplode(COALESCE( \
+               routine.proacl, acldefault('f', routine.proowner))) privilege \
+             JOIN pg_catalog.pg_roles role ON role.oid = privilege.grantee \
+             WHERE routine.oid = '{function}(text, text)'::regprocedure \
+               AND privilege.grantee <> routine.proowner \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE ALL ON FUNCTION {function}(text, text) FROM %I', grantee_role); \
+           END LOOP; \
+         END $ah_share_grant_resolver_acl$; \
+         GRANT EXECUTE ON FUNCTION {function}(text, text) TO {request}; \
+         RESET ROLE"
+    ))
+    .execute(&mut *connection)
+    .await?;
+    if !owner_can_create {
+        sqlx::query(&format!("REVOKE CREATE ON SCHEMA {schema} FROM {owner}"))
+            .execute(&mut *connection)
+            .await?;
+    }
     Ok(())
 }
 
@@ -772,6 +918,37 @@ async fn converge_session_delivery_policy(
                     "id",
                 )
                 .await?;
+
+                // `share_grants` holds live permalink capability tokens. The
+                // owner's mint/list/revoke run in the owning org's signed
+                // tenant transaction, so the table takes the same forced
+                // floor. Permalink resolution crosses orgs by design (the
+                // grantee may be outside the owning org); it reads only
+                // through the SECURITY DEFINER resolver, whose NOLOGIN owner
+                // gets SELECT and one SELECT-only policy of its own. The
+                // request role never matches that policy. The table's text
+                // id has no sequence.
+                let share_grants_table = format!("{schema}.\"share_grants\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &share_grants_table,
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {SHARE_GRANTS_REQUEST_PRIVILEGES} ON TABLE {share_grants_table} \
+                       TO {request}; \
+                     GRANT SELECT ON TABLE {share_grants_table} TO {maintenance}; \
+                     GRANT SELECT ON TABLE {share_grants_table} TO {owner}; \
+                     CREATE POLICY {resolver_policy} ON {share_grants_table} \
+                       FOR SELECT TO {owner} USING (true)",
+                    resolver_policy = ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY,
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+                converge_share_grant_resolver(transaction.as_mut(), &schema, &owner, &request)
+                    .await?;
 
                 // `start_token_uses` is the chat start-token JTI anti-replay
                 // set. The platform keeps it out of org RLS on purpose as a

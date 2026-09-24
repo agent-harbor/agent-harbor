@@ -222,6 +222,81 @@ async fn drop_bridge_roles(admin_url: &str, names: &PgNames) {
     admin.close().await;
 }
 
+/// Drop one test database, its bridge roles and any extra test roles on every
+/// exit path. A panic between migration and teardown otherwise leaves the
+/// fixture owner enrolled in the cluster-global crypto executor, and every
+/// later migration in the same cluster then fails with `PlatformMigration`,
+/// hiding the one real failure among many. The happy path calls
+/// [`DatabaseFixtureGuard::release`]; `Drop` covers the panic path on a
+/// dedicated thread and runtime (the test's runtime cannot be re-entered).
+struct DatabaseFixtureGuard {
+    admin_url: String,
+    database: String,
+    names: PgNames,
+    extra_roles: Vec<String>,
+    released: bool,
+}
+
+impl DatabaseFixtureGuard {
+    async fn release(&mut self) {
+        self.released = true;
+        release_database_fixture(
+            &self.admin_url,
+            &self.database,
+            &self.names,
+            &self.extra_roles,
+        )
+        .await;
+    }
+}
+
+impl Drop for DatabaseFixtureGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let (admin_url, database, names, extra_roles) = (
+            self.admin_url.clone(),
+            self.database.clone(),
+            self.names.clone(),
+            self.extra_roles.clone(),
+        );
+        // Best effort while already unwinding: a second panic here would
+        // abort the process and destroy the original failure.
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build fixture cleanup runtime")
+                .block_on(release_database_fixture(
+                    &admin_url,
+                    &database,
+                    &names,
+                    &extra_roles,
+                ));
+        })
+        .join();
+    }
+}
+
+async fn release_database_fixture(
+    admin_url: &str,
+    database: &str,
+    names: &PgNames,
+    extra_roles: &[String],
+) {
+    drop_database(admin_url, database).await;
+    drop_bridge_roles(admin_url, names).await;
+    let admin = admin_pool(admin_url).await;
+    for role in extra_roles {
+        sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {role}"))
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("drop test role {role}: {error}"));
+    }
+    admin.close().await;
+}
+
 async fn assert_no_migrator_sessions(url: &str) {
     let observer = admin_pool(url).await;
     let sessions: i64 = sqlx::query_scalar(
@@ -674,6 +749,27 @@ async fn migrator_full_current_applies_genesis_and_prepares_platform() {
         recorded_migration_versions(&inspect).await,
         vec![GENESIS_VERSION]
     );
+    // The platform catalog lives in its own schema here, so the schema owner
+    // holds no CREATE on the product schema. The permalink resolver is still
+    // created as (and owned by) that owner, and the transient CREATE it needed
+    // must not survive the migration.
+    let resolver_layout: (bool, Vec<String>) = sqlx::query_as(
+        "SELECT pg_catalog.has_schema_privilege($1, 'public', 'CREATE'), \
+                ARRAY(SELECT pg_get_userbyid(routine.proowner)::text \
+                      FROM pg_catalog.pg_proc routine \
+                      WHERE routine.pronamespace = 'public'::regnamespace \
+                        AND routine.proname = $2)",
+    )
+    .bind(&names.owner)
+    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION)
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect product-schema CREATE and resolver owner");
+    assert_eq!(
+        resolver_layout,
+        (false, vec![names.owner.clone()]),
+        "split-schema owner must own the resolver without keeping CREATE on public"
+    );
     inspect.close().await;
     log.record("full-current applied genesis, prepared the platform, and was idempotent");
     drop_database(&admin_url, &database).await;
@@ -799,6 +895,96 @@ async fn migrator_failure_closes_privileged_pool_and_does_not_prepare_platform()
     drop_bridge_roles(&admin_url, &names).await;
 }
 
+/// Under the production migration principal (CREATEROLE, not superuser, and a
+/// member of the application roles with SET but without INHERIT), the
+/// permalink resolver must end with exactly one routine, owned by the schema
+/// owner, whose ACL is exactly the owner's own EXECUTE and the request role's
+/// EXECUTE, both granted by the owner. Nothing else may execute it: not
+/// PUBLIC, the platform worker, the delivery worker, maintenance, or the
+/// migration login itself. A PostgreSQL REVOKE/GRANT issued by a role that is
+/// not the owner degrades to a WARNING and leaves PUBLIC's default EXECUTE in
+/// place, which this pins.
+async fn assert_restricted_share_grant_resolver_acl(
+    pool: &PgPool,
+    names: &PgNames,
+    migration_role: &str,
+    log: &mut TestLog,
+) {
+    let resolver = ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let routines: Vec<(String, String)> = sqlx::query_as(
+        "SELECT routine.proname::text || '(' || oidvectortypes(routine.proargtypes) || ')', \
+                pg_get_userbyid(routine.proowner)::text \
+         FROM pg_catalog.pg_proc routine \
+         WHERE routine.pronamespace = 'public'::regnamespace AND routine.proname = $1 \
+         ORDER BY 1",
+    )
+    .bind(resolver)
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted share-grant resolver routines");
+    assert_eq!(
+        routines,
+        vec![(format!("{resolver}(text, text)"), names.owner.clone())],
+        "restricted migration must leave exactly one owner-owned resolver"
+    );
+    let signature = format!("public.{resolver}(text, text)");
+    let mut acl: Vec<String> = sqlx::query_scalar(
+        "SELECT (CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                      ELSE pg_get_userbyid(privilege.grantee)::text END) \
+                || ':' || privilege.privilege_type \
+                || ':grantor=' || pg_get_userbyid(privilege.grantor)::text \
+                || CASE WHEN privilege.is_grantable THEN ':grantable' ELSE '' END \
+         FROM pg_catalog.pg_proc routine \
+         CROSS JOIN LATERAL aclexplode(COALESCE( \
+           routine.proacl, acldefault('f', routine.proowner))) privilege \
+         WHERE routine.oid = $1::regprocedure",
+    )
+    .bind(&signature)
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted share-grant resolver ACL");
+    acl.sort();
+    let mut expected_acl = vec![
+        format!("{}:EXECUTE:grantor={}", names.owner, names.owner),
+        format!("{}:EXECUTE:grantor={}", names.request, names.owner),
+    ];
+    expected_acl.sort();
+    let mut executors = Vec::new();
+    for role in [
+        "public",
+        names.owner.as_str(),
+        names.request.as_str(),
+        names.worker.as_str(),
+        delivery_worker.as_str(),
+        names.maintenance.as_str(),
+        migration_role,
+    ] {
+        let can: bool = sqlx::query_scalar("SELECT has_function_privilege($1, $2, 'EXECUTE')")
+            .bind(role)
+            .bind(&signature)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|error| panic!("inspect EXECUTE of {signature} for {role}: {error}"));
+        if can {
+            executors.push(role.to_owned());
+        }
+    }
+    let mut expected_executors = vec![names.owner.clone(), names.request.clone()];
+    expected_executors.sort();
+    executors.sort();
+    log.record(format!(
+        "restricted resolver acl={acl:?} executors={executors:?}"
+    ));
+    assert_eq!(
+        (acl, executors),
+        (expected_acl, expected_executors),
+        "restricted migration must leave the resolver ACL exactly owner + request EXECUTE \
+         (no PUBLIC, worker, delivery worker, maintenance or migration-login EXECUTE)"
+    );
+}
+
 #[tokio::test]
 async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() {
     let mut log =
@@ -893,6 +1079,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
         .await
         .expect("restricted CREATEROLE migration principal must converge the delivery role");
     log.record("restricted migration created and converged the safe delivery role");
+    assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
 
     let creator_edge_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_auth_members membership \
@@ -962,6 +1149,8 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     run_migration(config())
         .await
         .expect("restricted migration must resume after external privilege repair");
+    // A re-run replaces the resolver; its ACL must converge identically.
+    assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
     let exact_posture: (bool, bool, i64, i64, i64) = sqlx::query_as(
         "SELECT role.rolcanlogin AND role.rolinherit \
                   AND NOT role.rolsuper AND NOT role.rolcreatedb \
@@ -2224,7 +2413,8 @@ async fn migrator_revokes_request_role_from_start_token_uses() {
 }
 
 /// Posture of one signed-request tenant relation: RLS flags, policy names,
-/// whether `ah_tenant_isolation` is the exact signed-org predicate, the exact
+/// whether `ah_tenant_isolation` is the exact signed-org predicate (with the
+/// `::text` cast a UUID `org_id` needs, bare for a TEXT one), the exact
 /// direct ACL, the request login's effective authority, and the direct ACL of
 /// every sequence the relation owns.
 async fn signed_request_tenant_posture(pool: &PgPool, names: &PgNames, table: &str) -> String {
@@ -2237,10 +2427,12 @@ async fn signed_request_tenant_posture(pool: &PgPool, names: &PgNames, table: &s
                     AND policy.polcmd = '*' AND policy.polpermissive \
                     AND policy.polroles = '{0}'::oid[] \
                     AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
-                        = format('org_id::text=%s.current_org_id', $2::text) \
+                        IN (format('org_id::text=%s.current_org_id', $2::text), \
+                            format('org_id=%s.current_org_id', $2::text)) \
                     AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), \
                                   ' ()', '') \
-                        = format('org_id::text=%s.current_org_id', $2::text)) \
+                        IN (format('org_id::text=%s.current_org_id', $2::text), \
+                            format('org_id=%s.current_org_id', $2::text))) \
          FROM pg_catalog.pg_class relation WHERE relation.oid = $1::text::regclass",
     )
     .bind(&relation)
@@ -2668,6 +2860,651 @@ async fn migrator_forces_tenant_isolation_on_drafts_and_events() {
     );
 }
 
+/// One resolver routine: regprocedure signature, SECURITY DEFINER, owner,
+/// pinned configuration, volatility, result shape, body equals the reviewed one.
+type ResolverRoutineRow = (String, bool, String, String, String, String, bool);
+
+/// One seeded share grant: id, session, org, token, mode, expires_at,
+/// revoked_at, max_drivers, approval_policy.
+type SeededShareGrant<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<&'a str>,
+);
+
+/// Posture of the hosted permalink resolver: every routine carrying its name
+/// in `public` (signature, SECURITY DEFINER, owner, pinned configuration,
+/// volatility, result shape, whether the body is exactly the reviewed one),
+/// its direct ACL with PUBLIC spelled out (owner excluded), and which serving
+/// principals can effectively EXECUTE it.
+async fn share_grant_resolver_posture(pool: &PgPool, names: &PgNames) -> String {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let routines: Vec<ResolverRoutineRow> = sqlx::query_as(
+        "SELECT routine.oid::regprocedure::text, routine.prosecdef, \
+                pg_get_userbyid(routine.proowner)::text, \
+                COALESCE(array_to_string(routine.proconfig, ';'), '<null>'), \
+                routine.provolatile::text, pg_get_function_result(routine.oid), \
+                regexp_replace(btrim(routine.prosrc), '\\s+', ' ', 'g') \
+                  = regexp_replace(btrim($2::text), '\\s+', ' ', 'g') \
+         FROM pg_catalog.pg_proc routine \
+         WHERE routine.pronamespace = 'public'::regnamespace AND routine.proname = $1 \
+         ORDER BY 1",
+    )
+    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION)
+    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_BODY)
+    .fetch_all(pool)
+    .await
+    .expect("inspect share-grant resolver routines");
+    let mut described = Vec::new();
+    for (signature, definer, owner, config, volatility, result, body_exact) in routines {
+        let mut acl: Vec<String> = sqlx::query_scalar(
+            "SELECT (CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                          ELSE pg_get_userbyid(privilege.grantee)::text END) \
+                    || ':' || privilege.privilege_type \
+                    || CASE WHEN privilege.is_grantable THEN ':grantable' ELSE '' END \
+             FROM pg_catalog.pg_proc routine \
+             CROSS JOIN LATERAL aclexplode(COALESCE( \
+               routine.proacl, acldefault('f', routine.proowner))) privilege \
+             WHERE routine.oid = $1::text::regprocedure \
+               AND privilege.grantee <> routine.proowner",
+        )
+        .bind(&signature)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect ACL of {signature}: {error}"));
+        acl.sort();
+        let mut executors = Vec::new();
+        for role in [
+            names.request.as_str(),
+            names.worker.as_str(),
+            delivery_worker.as_str(),
+            names.maintenance.as_str(),
+        ] {
+            let can: bool = sqlx::query_scalar(
+                "SELECT has_function_privilege($1, $2::text::regprocedure, \
+                                    'EXECUTE')",
+            )
+            .bind(role)
+            .bind(&signature)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|error| panic!("inspect EXECUTE of {signature}: {error}"));
+            executors.push(format!("{role}={can}"));
+        }
+        described.push(format!(
+            "{signature} definer={definer} owner={owner} config={config} \
+             volatility={volatility} result={result} body_exact={body_exact} acl={acl:?} \
+             execute={executors:?}"
+        ));
+    }
+    format!("{described:#?}")
+}
+
+/// One resolver probe: label, signing org (none = unsigned), session id, token.
+type ResolverProbe<'a> = (
+    &'a str,
+    Option<&'a String>,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+/// The permalink resolver's scoped descriptor columns.
+type ResolvedGrantRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
+
+/// `share_grants` holds live permalink capability tokens. The owner's
+/// mint/list/revoke run in the signed tenant transaction, so ah-migrate
+/// converges the table to the forced tenant floor with request
+/// SELECT/INSERT/UPDATE (revocation is an UPDATE; nothing deletes a grant).
+/// Resolution crosses orgs by design, so it reads only through the SECURITY
+/// DEFINER resolver, keyed by BOTH session id and token, returning only a live
+/// grant's scoped descriptor. Probes run through the actual request login.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_share_grants_with_definer_resolver() {
+    let mut log =
+        TestLog::new("migrator_forces_tenant_isolation_on_share_grants_with_definer_resolver");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_share_grants_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD reaches the
+    // table, so only product convergence narrows it.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_share_grants_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let resolver = ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION;
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration()).await.expect("migrate share_grants with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = (
+        signed_request_tenant_posture(&inspect, &names, "share_grants").await,
+        share_grant_resolver_posture(&inspect, &names).await,
+    );
+
+    // Seed the drift an older rollout or a manual repair could leave behind:
+    // RLS off, a stale permissive policy, the resolver policy and owner grant
+    // gone, direct grants to PUBLIC, an unknown role, the platform worker and
+    // excess request authority; a non-definer resolver with an unpinned search
+    // path executable by PUBLIC, a stale grantee and the worker; and a
+    // token-only definer overload that would enable lookup without a session.
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE share_grants NO FORCE ROW LEVEL SECURITY; \
+         ALTER TABLE share_grants DISABLE ROW LEVEL SECURITY; \
+         CREATE POLICY stale_permissive_policy ON share_grants USING (true) WITH CHECK (true); \
+         DROP POLICY {resolver_policy} ON share_grants; \
+         REVOKE ALL ON TABLE share_grants FROM {owner}; \
+         GRANT ALL ON TABLE share_grants TO {drift_role}; \
+         GRANT SELECT ON TABLE share_grants TO PUBLIC; \
+         GRANT SELECT, INSERT ON TABLE share_grants TO {worker}; \
+         GRANT ALL ON TABLE share_grants TO {request}; \
+         ALTER FUNCTION {resolver}(text, text) SECURITY INVOKER; \
+         ALTER FUNCTION {resolver}(text, text) SET search_path = public; \
+         GRANT EXECUTE ON FUNCTION {resolver}(text, text) TO PUBLIC, {drift_role}, {worker}; \
+         CREATE FUNCTION {resolver}(p_token text) RETURNS SETOF share_grants \
+           LANGUAGE sql STABLE SECURITY DEFINER \
+           AS $$ SELECT * FROM share_grants WHERE token = p_token $$",
+        resolver_policy = ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY,
+        owner = names.owner,
+        worker = names.worker,
+        request = names.request,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed share_grants and resolver drift");
+    let drifted = share_grant_resolver_posture(&inspect, &names).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = (
+        signed_request_tenant_posture(&inspect, &names, "share_grants").await,
+        share_grant_resolver_posture(&inspect, &names).await,
+    );
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}"
+    ));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let far_future: i64 = 4_102_444_800;
+    let seeded: [SeededShareGrant<'_>; 5] = [
+        (
+            "grant-a-live",
+            "session-a",
+            &org_a,
+            "token-a-live",
+            "drive",
+            None,
+            None,
+            Some(3),
+            Some("always_human"),
+        ),
+        (
+            "grant-a-future",
+            "session-a",
+            &org_a,
+            "token-a-future",
+            "view",
+            Some(far_future),
+            None,
+            None,
+            None,
+        ),
+        (
+            "grant-a-revoked",
+            "session-a",
+            &org_a,
+            "token-a-revoked",
+            "view",
+            None,
+            Some(100),
+            None,
+            None,
+        ),
+        (
+            "grant-a-expired",
+            "session-a",
+            &org_a,
+            "token-a-expired",
+            "view",
+            Some(100),
+            None,
+            None,
+            None,
+        ),
+        (
+            "grant-b-live",
+            "session-b",
+            &org_b,
+            "token-b-live",
+            "suggest",
+            None,
+            None,
+            None,
+            None,
+        ),
+    ];
+    for (id, session, org_id, token, mode, expires_at, revoked_at, max_drivers, policy) in seeded {
+        sqlx::query(
+            "INSERT INTO share_grants (id, session_id, org_id, created_by, mode, scope, token, \
+                                       expires_at, revoked_at, max_drivers, approval_policy, \
+                                       created_at) \
+             VALUES ($1, $2, $3, 'owner', $4, 'org_members', $5, $6, $7, $8, $9, 1)",
+        )
+        .bind(id)
+        .bind(session)
+        .bind(org_id)
+        .bind(mode)
+        .bind(token)
+        .bind(expires_at)
+        .bind(revoked_at)
+        .bind(max_drivers)
+        .bind(policy)
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed share grant {id}: {error}"));
+    }
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed), as org A (signed), or with no org context at all, and is
+    // rolled back so later probes see the seeded rows.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let grant_insert = "INSERT INTO share_grants (id, session_id, org_id, mode, scope, token, \
+                                                  created_at) \
+                        VALUES ($1, 'session-probe', $2, 'view', 'org_members', $1, 1)";
+    let mut observed = Vec::new();
+    for (label, org_id) in [("signed-b", Some(&org_b)), ("unsigned", None)] {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned share grant probe"),
+        };
+        let visible = sqlx::query_scalar::<_, String>("SELECT token FROM share_grants ORDER BY 1")
+            .fetch_all(&mut *transaction)
+            .await;
+        transaction.rollback().await.expect("rollback share grant read probe");
+        observed.push(format!(
+            "share_grants {label} select={}",
+            probe_outcome(visible)
+        ));
+    }
+    let write_probes = [
+        (
+            "signed-b",
+            "un-revoke org-a row",
+            "UPDATE share_grants SET revoked_at = NULL WHERE id = 'grant-a-revoked'",
+            None,
+        ),
+        (
+            "signed-b",
+            "extend org-a expiry",
+            "UPDATE share_grants SET expires_at = NULL WHERE id = 'grant-a-expired'",
+            None,
+        ),
+        (
+            "signed-b",
+            "delete org-a row",
+            "DELETE FROM share_grants WHERE id = 'grant-a-live'",
+            None,
+        ),
+        (
+            "signed-b",
+            "insert for org-a",
+            grant_insert,
+            Some(("grant-forged-a", &org_a)),
+        ),
+        (
+            "signed-b",
+            "move own row to org-a",
+            "UPDATE share_grants SET org_id = $2 WHERE id = $1",
+            Some(("grant-b-live", &org_a)),
+        ),
+        (
+            "signed-b",
+            "insert own",
+            grant_insert,
+            Some(("grant-own-b", &org_b)),
+        ),
+        (
+            "signed-b",
+            "revoke own",
+            "UPDATE share_grants SET revoked_at = 5 WHERE id = 'grant-b-live'",
+            None,
+        ),
+        (
+            "signed-b",
+            "delete own",
+            "DELETE FROM share_grants WHERE id = 'grant-b-live'",
+            None,
+        ),
+        (
+            "unsigned",
+            "update",
+            "UPDATE share_grants SET revoked_at = NULL",
+            None,
+        ),
+        ("unsigned", "delete", "DELETE FROM share_grants", None),
+        (
+            "unsigned",
+            "insert for org-a",
+            grant_insert,
+            Some(("grant-forged-u", &org_a)),
+        ),
+    ];
+    for (who, label, statement, binds) in write_probes {
+        let mut transaction = if who == "signed-b" {
+            signed_login_transaction(&request, &inspect, &names, &org_b).await
+        } else {
+            request.begin().await.expect("begin unsigned share grant write probe")
+        };
+        let mut query = sqlx::query(statement);
+        if let Some((id, org_id)) = binds {
+            query = query.bind(id).bind(org_id);
+        }
+        let result = query.execute(&mut *transaction).await.map(|done| done.rows_affected());
+        transaction.rollback().await.expect("rollback share grant write probe");
+        observed.push(format!(
+            "share_grants {who} {label}={}",
+            probe_outcome(result)
+        ));
+    }
+
+    // The resolver: org A's grant is reachable from no org context and from
+    // another org, but only with its own (session, token) pair and only while
+    // it is live. NULL, empty and LIKE-pattern keys match nothing.
+    let resolve = format!(
+        "SELECT grant_id, org_id, mode, scope, expires_at, max_drivers, approval_policy \
+         FROM {resolver}($1, $2) ORDER BY 1"
+    );
+    let resolver_probes: [ResolverProbe<'_>; 13] = [
+        (
+            "unsigned live",
+            None,
+            Some("session-a"),
+            Some("token-a-live"),
+        ),
+        (
+            "signed-b live",
+            Some(&org_b),
+            Some("session-a"),
+            Some("token-a-live"),
+        ),
+        (
+            "signed-a live",
+            Some(&org_a),
+            Some("session-a"),
+            Some("token-a-live"),
+        ),
+        (
+            "unsigned future expiry",
+            None,
+            Some("session-a"),
+            Some("token-a-future"),
+        ),
+        (
+            "unsigned wrong session",
+            None,
+            Some("session-b"),
+            Some("token-a-live"),
+        ),
+        (
+            "unsigned other org's token",
+            None,
+            Some("session-a"),
+            Some("token-b-live"),
+        ),
+        (
+            "unsigned wrong token",
+            None,
+            Some("session-a"),
+            Some("token-a-live-x"),
+        ),
+        (
+            "unsigned revoked",
+            None,
+            Some("session-a"),
+            Some("token-a-revoked"),
+        ),
+        (
+            "unsigned expired",
+            None,
+            Some("session-a"),
+            Some("token-a-expired"),
+        ),
+        ("unsigned null token", None, Some("session-a"), None),
+        ("unsigned null session", None, None, Some("token-a-live")),
+        (
+            "unsigned wildcard token",
+            None,
+            Some("session-a"),
+            Some("%"),
+        ),
+        ("unsigned empty keys", None, Some(""), Some("")),
+    ];
+    for (label, org_id, session_id, token) in resolver_probes {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned resolver probe"),
+        };
+        let rows = sqlx::query_as::<_, ResolvedGrantRow>(&resolve)
+            .bind(session_id)
+            .bind(token)
+            .fetch_all(&mut *transaction)
+            .await;
+        transaction.rollback().await.expect("rollback resolver probe");
+        observed.push(format!("resolver {label}={}", probe_outcome(rows)));
+    }
+    // There is no token-only (or any other) form to call.
+    {
+        let mut unsigned = request.begin().await.expect("begin token-only resolver probe");
+        let token_only = sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT count(*) FROM {resolver}('token-a-live')"
+        ))
+        .fetch_one(&mut *unsigned)
+        .await;
+        unsigned.rollback().await.expect("rollback token-only resolver probe");
+        let outcome = match token_only {
+            Err(error) if error.to_string().contains("does not exist") => {
+                "no-such-function".to_string()
+            }
+            other => probe_outcome(other),
+        };
+        observed.push(format!("resolver unsigned token-only={outcome}"));
+    }
+    // No other serving principal may call the resolver.
+    for (label, role) in [
+        ("worker", names.worker.as_str()),
+        ("delivery_worker", delivery_worker.as_str()),
+        ("maintenance", names.maintenance.as_str()),
+    ] {
+        let mut transaction = role_transaction(&inspect, role).await;
+        let rows = sqlx::query_as::<_, ResolvedGrantRow>(&resolve)
+            .bind("session-a")
+            .bind("token-a-live")
+            .fetch_all(&mut *transaction)
+            .await;
+        transaction.rollback().await.expect("rollback resolver role probe");
+        observed.push(format!("resolver {label}={}", probe_outcome(rows)));
+    }
+
+    let select = "SELECT id FROM share_grants ORDER BY 1";
+    let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+    let closed = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance)
+        .await
+        .expect("enable audited maintenance context");
+    let gated = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+    let write = sqlx::query("UPDATE share_grants SET revoked_at = NULL")
+        .execute(&mut *maintenance)
+        .await
+        .map(|done| done.rows_affected());
+    maintenance.rollback().await.expect("rollback maintenance probe");
+    let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+    let worker_read =
+        sqlx::query_scalar::<_, String>(select).fetch_all(&mut *platform_worker).await;
+    platform_worker.rollback().await.expect("rollback platform worker probe");
+    let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+    let delivery_read =
+        sqlx::query_scalar::<_, String>(select).fetch_all(&mut *direct_worker).await;
+    direct_worker.rollback().await.expect("rollback delivery worker probe");
+    observed.push(format!(
+        "share_grants maintenance closed={} gated={} update={} worker={} delivery_worker={}",
+        probe_outcome(closed),
+        probe_outcome(gated),
+        probe_outcome(write),
+        probe_outcome(worker_read),
+        probe_outcome(delivery_read),
+    ));
+    let intact: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM share_grants), \
+                (SELECT count(*) FROM share_grants WHERE revoked_at IS NOT NULL), \
+                (SELECT count(*) FROM share_grants WHERE expires_at = 100)",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect seeded rows after probes");
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let mut table_acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:SELECT", names.owner),
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+        format!("{}:UPDATE", names.request),
+    ];
+    table_acl.sort();
+    let policies = [
+        "ah_maintenance_read",
+        ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY,
+        "ah_tenant_isolation",
+    ];
+    let expected_table = format!(
+        "share_grants: enabled=true forced=true policies={policies:?} tenant_policy_exact=true \
+         acl={table_acl:?} request=[\"SELECT\", \"INSERT\", \"UPDATE\"] column_access=true \
+         sequences=[]"
+    );
+    let expected_resolver = format!(
+        "{:#?}",
+        vec![format!(
+            "{resolver}(text,text) definer=true owner={owner} config=search_path=pg_catalog, \
+             public volatility=s result={result} body_exact=true acl={acl:?} execute={execute:?}",
+            owner = names.owner,
+            result = ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_RESULT,
+            acl = vec![format!("{}:EXECUTE", names.request)],
+            execute = vec![
+                format!("{}=true", names.request),
+                format!("{}=false", names.worker),
+                format!("{delivery_worker}=false"),
+                format!("{}=false", names.maintenance),
+            ],
+        )]
+    );
+    let expected_posture = (expected_table, expected_resolver);
+    assert_eq!(
+        migrated, expected_posture,
+        "full-current must force tenant RLS on share_grants with the exact policies and direct \
+         ACL, and create exactly one hardened SECURITY DEFINER resolver"
+    );
+    assert!(
+        drifted.contains("definer=false") && drifted.contains("PUBLIC:EXECUTE"),
+        "the seeded resolver drift must be visible before re-convergence: {drifted}"
+    );
+    reconverged.expect("re-converge share_grants and resolver drift");
+    assert_eq!(
+        repaired, expected_posture,
+        "re-running full-current must repair share_grants RLS, policy and ACL drift and rebuild \
+         the resolver (definer, search path, ACL, stray overloads)"
+    );
+    let a_live = format!(
+        "ok:[(\"grant-a-live\", \"{org_a}\", \"drive\", \"org_members\", None, Some(3), \
+         Some(\"always_human\"))]"
+    );
+    let a_future = format!(
+        "ok:[(\"grant-a-future\", \"{org_a}\", \"view\", \"org_members\", Some({far_future}), \
+         None, None)]"
+    );
+    let expected_observed = vec![
+        "share_grants signed-b select=ok:[\"token-b-live\"]".to_string(),
+        "share_grants unsigned select=ok:[]".to_string(),
+        "share_grants signed-b un-revoke org-a row=ok:0".to_string(),
+        "share_grants signed-b extend org-a expiry=ok:0".to_string(),
+        "share_grants signed-b delete org-a row=permission-denied".to_string(),
+        "share_grants signed-b insert for org-a=rls-denied".to_string(),
+        "share_grants signed-b move own row to org-a=rls-denied".to_string(),
+        "share_grants signed-b insert own=ok:1".to_string(),
+        "share_grants signed-b revoke own=ok:1".to_string(),
+        "share_grants signed-b delete own=permission-denied".to_string(),
+        "share_grants unsigned update=ok:0".to_string(),
+        "share_grants unsigned delete=permission-denied".to_string(),
+        "share_grants unsigned insert for org-a=rls-denied".to_string(),
+        format!("resolver unsigned live={a_live}"),
+        format!("resolver signed-b live={a_live}"),
+        format!("resolver signed-a live={a_live}"),
+        format!("resolver unsigned future expiry={a_future}"),
+        "resolver unsigned wrong session=ok:[]".to_string(),
+        "resolver unsigned other org's token=ok:[]".to_string(),
+        "resolver unsigned wrong token=ok:[]".to_string(),
+        "resolver unsigned revoked=ok:[]".to_string(),
+        "resolver unsigned expired=ok:[]".to_string(),
+        "resolver unsigned null token=ok:[]".to_string(),
+        "resolver unsigned null session=ok:[]".to_string(),
+        "resolver unsigned wildcard token=ok:[]".to_string(),
+        "resolver unsigned empty keys=ok:[]".to_string(),
+        "resolver unsigned token-only=no-such-function".to_string(),
+        "resolver worker=permission-denied".to_string(),
+        "resolver delivery_worker=permission-denied".to_string(),
+        "resolver maintenance=permission-denied".to_string(),
+        "share_grants maintenance closed=ok:[] gated=ok:[\"grant-a-expired\", \
+         \"grant-a-future\", \"grant-a-live\", \"grant-a-revoked\", \"grant-b-live\"] \
+         update=permission-denied worker=permission-denied delivery_worker=permission-denied"
+            .to_string(),
+        "seeded rows after probes=(5, 1, 1)".to_string(),
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "share_grants must deny cross-tenant and unsigned access at the database, and the \
+         resolver must return only a live grant for its exact (session, token) pair, for the \
+         real request login"
+    );
+}
+
 /// Column names that make a relation tenant-scoped for the hosted forced-RLS
 /// rule in `specs/State-Persistence.md` ("Hosted forced-RLS /
 /// security-scoped-tables coverage"). `tenant` is included because
@@ -2772,10 +3609,6 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
         "shards",
         "durable-HA shard ownership with no hosted accessor; forced floor pending",
-    ),
-    (
-        "share_grants",
-        "bearer tokens resolved cross-org by design; definer resolver + store port",
     ),
     (
         "vault_devices",

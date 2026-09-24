@@ -40,8 +40,8 @@
 //! `effective_capability`) are real and unit-tested.
 
 use ah_local_db::{
-    AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, ShareGrantRecord,
-    ShareGrantStore, TenantContext, TenantId,
+    AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, ResolvedShareGrant,
+    ShareGrantRecord, ShareGrantStore, TenantContext, TenantId,
 };
 use ah_rest_api_contract::sharing::{
     ApprovalPolicy, MintShareRequest, MintShareResponse, ShareGrant, ShareListResponse, ShareMode,
@@ -287,7 +287,7 @@ async fn audit_share(
 
 /// Build the [`ShareOpenEvent`] describing an external open of `rec`.
 fn share_open_event(
-    rec: &ShareGrantRecord,
+    rec: &ResolvedShareGrant,
     actor: Option<&str>,
     mode: ShareMode,
     class: ShareParticipantClass,
@@ -437,7 +437,7 @@ pub async fn mint_share(
         created_at,
     };
 
-    let store = ShareGrantStore::new(state.db.pool());
+    let store = ShareGrantStore::new(state.db.as_ref());
     store
         .create(&new_grant)
         .await
@@ -499,7 +499,7 @@ pub async fn list_shares(
         )));
     }
 
-    let store = ShareGrantStore::new(state.db.pool());
+    let store = ShareGrantStore::new(state.db.as_ref());
     let rows = store
         .list_for_session(&session_id, tenant_ctx.org_id().as_str())
         .await
@@ -526,7 +526,7 @@ pub async fn revoke_share(
         )));
     }
 
-    let store = ShareGrantStore::new(state.db.pool());
+    let store = ShareGrantStore::new(state.db.as_ref());
     let existing = store
         .get_for_tenant(&grant_id, tenant_ctx.org_id().as_str())
         .await
@@ -566,21 +566,28 @@ async fn resolve_token(
     session_id: &str,
     token: &str,
     requested_mode: ShareMode,
-) -> ServerResult<ShareGrantRecord> {
-    let store = ShareGrantStore::new(state.db.pool());
+) -> ServerResult<ResolvedShareGrant> {
+    // The permalink's `(session_id, token)` pair is the whole lookup key: the
+    // store (on hosted PostgreSQL, the SECURITY DEFINER resolver) returns only
+    // a live grant bound to BOTH, so an unknown, revoked or expired token, or a
+    // valid token presented for another session, all resolve to nothing and
+    // are refused alike, without revealing which.
+    let store = ShareGrantStore::new(state.db.as_ref());
     let rec = store
-        .get_by_token(token)
+        .resolve_for_session(session_id, token)
         .await
         .map_err(|e| ServerError::Internal(format!("failed to resolve share token: {e}")))?
         .ok_or_else(|| ServerError::Forbidden("invalid share token".to_string()))?;
 
+    // Mode (and, as defense in depth, session and expiry) stay enforced by
+    // the pure fail-closed authorization.
     let granted_mode = ShareMode::parse(&rec.mode).unwrap_or(ShareMode::View);
     let claims = TokenClaims {
         session_id: &rec.session_id,
         mode: granted_mode,
         scope: parse_scope(&rec.scope),
         expires_at: rec.expires_at,
-        revoked_at: rec.revoked_at,
+        revoked_at: None,
     };
     authorize_token(&claims, session_id, requested_mode, now_secs()).map_err(reject_to_error)?;
     Ok(rec)
@@ -875,7 +882,7 @@ async fn authorize_drive(
     principal: &RequestPrincipal,
     headers: &HeaderMap,
     params: &HashMap<String, String>,
-) -> ServerResult<(ShareGrantRecord, String, TenantContext, InternalSession)> {
+) -> ServerResult<(ResolvedShareGrant, String, TenantContext, InternalSession)> {
     let token = params
         .get("st")
         .map(String::as_str)
@@ -942,7 +949,7 @@ async fn authorize_drive(
 /// Existing drivers (already on the roster) are unaffected.
 fn enforce_max_drivers(
     roster: &SessionRoster,
-    rec: &ShareGrantRecord,
+    rec: &ResolvedShareGrant,
     grantee_id: &str,
 ) -> ServerResult<()> {
     if let Some(cap) = rec.max_drivers {

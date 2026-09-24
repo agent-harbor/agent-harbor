@@ -184,7 +184,12 @@ pub use session_delivery_operations::{
 pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
-pub use share_grants::{NewShareGrant, ShareGrantRecord, ShareGrantStore};
+pub use share_grants::{
+    HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
+    HOSTED_SHARE_GRANT_RESOLVER_FUNCTION, HOSTED_SHARE_GRANT_RESOLVER_POLICY,
+    HOSTED_SHARE_GRANT_RESOLVER_RESULT, HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH, NewShareGrant,
+    ResolvedShareGrant, ShareGrantRecord, ShareGrantStore,
+};
 
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):
 /// the emergency ledger that keeps stop/terminate available during a Postgres

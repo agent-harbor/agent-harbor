@@ -904,6 +904,176 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
     );
 }
 
+/// `share_grants` and its SECURITY DEFINER permalink resolver are converged
+/// by ah-migrate only, so the product boot posture check is the only thing
+/// that notices drift. Independent drifts, one at a time, each reverted
+/// exactly: the resolver made SECURITY INVOKER, EXECUTE granted to PUBLIC, its
+/// search path unpinned, its owner changed to the request role, a token-only
+/// overload added, its body changed to ignore revocation; and on the table the
+/// owner-only resolver policy dropped, and a request DELETE granted. Each must
+/// refuse the real hosted boot naming the resolver or the relation; the
+/// reverted catalog must boot again, so the refusals are attributable.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_share_grant_resolver() {
+    let mut log = FailureLog::new("share-grant-resolver-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_share_grant_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let resolver = format!(
+        "public.{}(text, text)",
+        ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION
+    );
+    let definition = |body: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION public.{}(p_session_id text, p_token text) \
+             RETURNS {} LANGUAGE sql STABLE SECURITY DEFINER SET search_path = {} \
+             AS $resolver${body}$resolver$",
+            ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION,
+            ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_RESULT,
+            ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH,
+        )
+    };
+    let body = ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_BODY;
+    let ignores_revocation = body.replace("AND grant_row.revoked_at IS NULL", "");
+    assert_ne!(
+        ignores_revocation, body,
+        "the body drift must actually drop the revocation predicate"
+    );
+    let resolver_refusal = format!(
+        "share-grant resolver `{}`",
+        ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION
+    );
+    let table_refusal = "signed-request tenant relation `share_grants`".to_string();
+    // (expected refusal, drift, exact revert)
+    let drifts = [
+        (
+            &resolver_refusal,
+            format!("ALTER FUNCTION {resolver} SECURITY INVOKER"),
+            format!("ALTER FUNCTION {resolver} SECURITY DEFINER"),
+        ),
+        (
+            &resolver_refusal,
+            format!("GRANT EXECUTE ON FUNCTION {resolver} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {resolver} FROM PUBLIC"),
+        ),
+        (
+            &resolver_refusal,
+            format!("ALTER FUNCTION {resolver} RESET search_path"),
+            format!(
+                "ALTER FUNCTION {resolver} SET search_path = {}",
+                ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH
+            ),
+        ),
+        (
+            &resolver_refusal,
+            format!("ALTER FUNCTION {resolver} OWNER TO {}", names.request),
+            format!(
+                "ALTER FUNCTION {resolver} OWNER TO {}; \
+                 GRANT EXECUTE ON FUNCTION {resolver} TO {}",
+                names.owner, names.request
+            ),
+        ),
+        (
+            &resolver_refusal,
+            format!(
+                "CREATE FUNCTION public.{}(p_token text) RETURNS bigint \
+                 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public \
+                 AS $$ SELECT 1::bigint $$",
+                ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION
+            ),
+            format!(
+                "DROP FUNCTION public.{}(text)",
+                ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION
+            ),
+        ),
+        (
+            &resolver_refusal,
+            definition(&ignores_revocation),
+            definition(body),
+        ),
+        (
+            &table_refusal,
+            format!(
+                "DROP POLICY {} ON public.share_grants",
+                ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY
+            ),
+            format!(
+                "CREATE POLICY {} ON public.share_grants FOR SELECT TO {} USING (true)",
+                ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY,
+                names.owner
+            ),
+        ),
+        (
+            &table_refusal,
+            format!(
+                "GRANT DELETE ON TABLE public.share_grants TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.share_grants FROM {}",
+                names.request
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (expected, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push(((*expected).clone(), drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (expected, drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains(&expected) && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `{expected}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) share_grants/resolver catalog must boot"
+    );
+}
+
 // ============================================================================
 // Regression: an ABORTED fixture in THIS binary must not poison the cluster.
 // ============================================================================
