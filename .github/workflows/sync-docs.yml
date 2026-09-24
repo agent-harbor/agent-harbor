@@ -35,7 +35,8 @@ concurrency:
 jobs:
   sync:
     name: Sync docs site content
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
     if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
 
     steps:

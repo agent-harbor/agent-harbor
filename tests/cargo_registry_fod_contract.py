@@ -152,7 +152,7 @@ def validate_protected_wiring(
     lint = jobs.get("lint")
     require(
         isinstance(lint, dict)
-        and lint.get("runs-on") == ["self-hosted", "nixos", "x86-64-v3", "bare-metal"]
+        and lint.get("runs-on") == ["self-hosted", "linux", "x64"]
         and "if" not in lint
         and "continue-on-error" not in lint,
         "Cargo FOD protected lint job is skipped, masked, or moved",

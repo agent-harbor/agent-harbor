@@ -30,7 +30,7 @@ concurrency:
 jobs:
   unit-tests:
     name: Unit Tests
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     # Allow failure - some tests may depend on browser profiles with logged-in users
     continue-on-error: true
@@ -68,7 +68,7 @@ jobs:
 
   integration-tests:
     name: Integration Tests (Playwright + Electron)
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
     # Allow failure until confirmed stable in CI environment
     continue-on-error: true
@@ -189,7 +189,8 @@ jobs:
   # Summary job that requires all tests to pass
   tests-complete:
     name: All Electron Tests Complete
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     needs:
       - unit-tests
       - integration-tests

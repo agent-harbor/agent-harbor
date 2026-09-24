@@ -1027,7 +1027,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     )
     require(
         reusable["jobs"]["deploy-site"]["runs-on"]
-        == ["self-hosted", "nixos", "x86-64-v3", "bare-metal"],
+        == ["self-hosted", "linux", "x64"],
         "deployment runner labels changed",
     )
     require(

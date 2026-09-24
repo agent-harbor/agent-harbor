@@ -22,7 +22,9 @@ concurrency:
 jobs:
   fuse-harness:
     name: FUSE harness
-    runs-on: [self-hosted, nixos, x86-64-v3, microvm]
+    # `bare-metal`: FUSE kernel mounts via sudo modprobe/mknod are not possible in an ephemeral container. (Was `microvm`, served by no agent-harbor runner.)
+    runs-on: [self-hosted, linux, x64, bare-metal]
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v5
@@ -78,7 +80,9 @@ jobs:
   pjdfstest:
     name: pjdfstest suite
     needs: fuse-harness
-    runs-on: [self-hosted, nixos, x86-64-v3, microvm]
+    # `bare-metal`: FUSE kernel mounts via sudo modprobe/mknod are not possible in an ephemeral container. (Was `microvm`, served by no agent-harbor runner.)
+    runs-on: [self-hosted, linux, x64, bare-metal]
+    timeout-minutes: 90
 
     steps:
       - name: Test passwordless `sudo`

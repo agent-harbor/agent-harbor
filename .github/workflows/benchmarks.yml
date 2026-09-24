@@ -39,6 +39,7 @@ env:
 jobs:
   bench:
     name: Agent Harbor E2E Benchmarks
+    # Timing-sensitive: `bare-metal` + `x86-64-v3` keep results on the GPU-host bare-metal class so history stays comparable.
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 60
 
