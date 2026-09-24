@@ -1881,6 +1881,348 @@ async fn migrator_forces_tenant_isolation_on_session_supervision_ledgers() {
     );
 }
 
+/// Test-only password for the platform request role, so probes connect AS the
+/// real request login instead of a superuser `SET ROLE` surrogate.
+const REQUEST_LOGIN_PASSWORD: &str = "ahmigrate_request_login_pw";
+
+/// Connect as the actual request login: the platform's NOLOGIN request role is
+/// given LOGIN and a password, as hosted credential preparation does. The pool
+/// proves it is that exact non-superuser, non-BYPASSRLS principal.
+async fn request_login_pool(admin: &PgPool, url: &str, names: &PgNames) -> PgPool {
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {} LOGIN PASSWORD '{REQUEST_LOGIN_PASSWORD}'",
+        names.request
+    ))
+    .execute(admin)
+    .await
+    .expect("give the request role a test login");
+    let mut login_url = url::Url::parse(url).expect("valid database URL");
+    login_url.set_username(&names.request).expect("set request login user");
+    login_url
+        .set_password(Some(REQUEST_LOGIN_PASSWORD))
+        .expect("set request login password");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(login_url.as_str())
+        .await
+        .expect("connect as the request login");
+    let (session_user, current_user, privileged): (String, String, bool) = sqlx::query_as(
+        "SELECT session_user::text, current_user::text, role.rolsuper OR role.rolbypassrls \
+         FROM pg_catalog.pg_roles role WHERE role.rolname = session_user",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect request login identity");
+    assert_eq!(
+        (session_user.as_str(), current_user.as_str(), privileged),
+        (names.request.as_str(), names.request.as_str(), false),
+        "probes must run as the restricted request login itself"
+    );
+    pool
+}
+
+/// Begin a transaction on the request login with the platform's signed org
+/// context installed, exactly as `Database::begin_tenant_tx` does in hosted
+/// serving. The proof is derived on the admin pool, which can call the
+/// owner-only MAC function; the request login only presents it.
+async fn signed_login_transaction(
+    request: &PgPool,
+    admin: &PgPool,
+    names: &PgNames,
+    org_id: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mac: Vec<u8> = sqlx::query_scalar(&format!("SELECT {}.context_mac($1)", names.sec_schema))
+        .bind(org_id)
+        .fetch_one(admin)
+        .await
+        .expect("derive signed org proof");
+    let mut transaction = request.begin().await.expect("begin signed request login probe");
+    sqlx::query(&format!(
+        "SELECT {}.set_org_context($1, $2)",
+        names.sec_schema
+    ))
+    .bind(org_id)
+    .bind(mac)
+    .execute(&mut *transaction)
+    .await
+    .expect("install signed org context on the request login");
+    transaction
+}
+
+/// Classify one probe result so expectations name the enforcing layer: a
+/// missing grant (`permission-denied`), a policy WITH CHECK rejection
+/// (`rls-denied`), or success with its value.
+fn probe_outcome<T: std::fmt::Debug>(result: Result<T, sqlx::Error>) -> String {
+    match result {
+        Ok(value) => format!("ok:{value:?}"),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("permission denied") {
+                "permission-denied".to_string()
+            } else if message.contains("row-level security") {
+                "rls-denied".to_string()
+            } else {
+                format!("error:{message}")
+            }
+        }
+    }
+}
+
+/// Every table privilege PostgreSQL can grant on a relation.
+const TABLE_PRIVILEGES: &[&str] = &[
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+];
+
+/// One relation's direct ACL (owner excluded) as sorted
+/// `grantee:privilege[:grantable]` strings, PUBLIC spelled out.
+async fn relation_acl(pool: &PgPool, relation: &str) -> Vec<String> {
+    let mut acl: Vec<String> = sqlx::query_scalar(
+        "SELECT (CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                      ELSE pg_get_userbyid(privilege.grantee)::text END) \
+                || ':' || privilege.privilege_type \
+                || CASE WHEN privilege.is_grantable THEN ':grantable' ELSE '' END \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(COALESCE(relation.relacl, acldefault( \
+           CASE WHEN relation.relkind = 'S' THEN 's' ELSE 'r' END::\"char\", \
+           relation.relowner))) privilege \
+         WHERE relation.oid = $1::text::regclass AND privilege.grantee <> relation.relowner",
+    )
+    .bind(relation)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect ACL of {relation}: {error}"));
+    acl.sort();
+    acl
+}
+
+/// Effective table privileges `role` holds on `relation` (direct, inherited or
+/// through PUBLIC), plus whether it holds any column-level privilege.
+async fn effective_table_privileges(pool: &PgPool, role: &str, relation: &str) -> String {
+    let privileges: Vec<String> = sqlx::query_scalar(
+        "SELECT privilege FROM unnest($3::text[]) WITH ORDINALITY AS listed(privilege, position) \
+         WHERE has_table_privilege($1, $2::text::regclass, privilege) ORDER BY position",
+    )
+    .bind(role)
+    .bind(relation)
+    .bind(TABLE_PRIVILEGES)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect {role} privileges on {relation}: {error}"));
+    let column_access: bool = sqlx::query_scalar(
+        "SELECT has_any_column_privilege($1, $2::text::regclass, \
+                                         'SELECT, INSERT, UPDATE, REFERENCES')",
+    )
+    .bind(role)
+    .bind(relation)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect {role} column access on {relation}: {error}"));
+    format!("{privileges:?} column_access={column_access}")
+}
+
+/// `start_token_uses` posture: RLS flags, policy names, exact direct ACL and
+/// the request login's effective authority.
+async fn start_token_uses_posture(pool: &PgPool, names: &PgNames) -> String {
+    let (enabled, forced): (bool, bool) = sqlx::query_as(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid = 'public.start_token_uses'::regclass",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect start_token_uses RLS flags");
+    let policies: Vec<String> = sqlx::query_scalar(
+        "SELECT polname::text FROM pg_catalog.pg_policy \
+         WHERE polrelid = 'public.start_token_uses'::regclass ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect start_token_uses policies");
+    format!(
+        "enabled={enabled} forced={forced} policies={policies:?} acl={:?} request={}",
+        relation_acl(pool, "public.start_token_uses").await,
+        effective_table_privileges(pool, &names.request, "public.start_token_uses").await,
+    )
+}
+
+/// `start_token_uses` is the platform worker-direct JTI anti-replay relation:
+/// deliberately outside org RLS and used only by `DbJtiSeenSet` on the
+/// background worker login. Product convergence must strip every request-role
+/// privilege (a request DELETE would re-enable start-token replay) and repair
+/// a re-grant, while leaving the worker's exact direct grant, maintenance's
+/// platform SELECT and the RLS-off state exactly as the platform set them.
+#[tokio::test]
+async fn migrator_revokes_request_role_from_start_token_uses() {
+    let mut log = TestLog::new("migrator_revokes_request_role_from_start_token_uses");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_start_token_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request grant reaches the
+    // product relation, so only product convergence can take it away.
+    let names = platform_names_in_product_schema(&uniq());
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate start_token_uses with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = start_token_uses_posture(&inspect, &names).await;
+
+    // Drift an older rollout or a manual grant could leave behind: full
+    // request authority and PUBLIC read/delete the request login inherits.
+    sqlx::raw_sql(&format!(
+        "GRANT ALL ON TABLE start_token_uses TO {}; \
+         GRANT SELECT, DELETE ON TABLE start_token_uses TO PUBLIC",
+        names.request
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed start_token_uses request drift");
+    let drifted = start_token_uses_posture(&inspect, &names).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = start_token_uses_posture(&inspect, &names).await;
+    log.record(format!(
+        "migrated={migrated}\ndrifted={drifted}\nreconverged={reconverged:?}\nrepaired={repaired}"
+    ));
+
+    let org_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES ($1::uuid, $2, $2, 'active')")
+        .bind(&org_id)
+        .bind(format!("start-token-org-{}", uniq()))
+        .execute(&inspect)
+        .await
+        .expect("seed start-token organization");
+    sqlx::query("INSERT INTO start_token_uses (jti, consumed_at) VALUES ('seeded-jti', '0')")
+        .execute(&inspect)
+        .await
+        .expect("seed consumed start-token JTI");
+
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let statements = [
+        ("select", "SELECT jti FROM start_token_uses"),
+        (
+            "insert",
+            "INSERT INTO start_token_uses (jti, consumed_at) VALUES ('request-jti', '0')",
+        ),
+        (
+            "update",
+            "UPDATE start_token_uses SET consumed_at = '1' WHERE jti = 'seeded-jti'",
+        ),
+        (
+            "delete",
+            "DELETE FROM start_token_uses WHERE jti = 'seeded-jti'",
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (operation, statement) in statements {
+        let mut signed = signed_login_transaction(&request, &inspect, &names, &org_id).await;
+        let signed_result = sqlx::query(statement)
+            .execute(&mut *signed)
+            .await
+            .map(|done| done.rows_affected());
+        signed.rollback().await.expect("rollback signed start-token probe");
+        let mut unsigned = request.begin().await.expect("begin unsigned start-token probe");
+        let unsigned_result = sqlx::query(statement)
+            .execute(&mut *unsigned)
+            .await
+            .map(|done| done.rows_affected());
+        unsigned.rollback().await.expect("rollback unsigned start-token probe");
+        observed.push(format!(
+            "request {operation}: signed={} unsigned={}",
+            probe_outcome(signed_result),
+            probe_outcome(unsigned_result)
+        ));
+    }
+    // The only consumer keeps working: the worker's anti-replay insert and
+    // its replay read are the exact statements `DbJtiSeenSet` issues.
+    let mut worker = role_transaction(&inspect, &names.worker).await;
+    let worker_insert = sqlx::query(
+        "INSERT INTO start_token_uses (jti, consumed_at) VALUES ('worker-jti', '0') \
+         ON CONFLICT(jti) DO NOTHING",
+    )
+    .execute(&mut *worker)
+    .await
+    .map(|done| done.rows_affected());
+    let worker_replay = sqlx::query(
+        "INSERT INTO start_token_uses (jti, consumed_at) VALUES ('seeded-jti', '0') \
+         ON CONFLICT(jti) DO NOTHING",
+    )
+    .execute(&mut *worker)
+    .await
+    .map(|done| done.rows_affected());
+    worker.rollback().await.expect("rollback worker start-token probe");
+    observed.push(format!(
+        "worker insert={} replay={}",
+        probe_outcome(worker_insert),
+        probe_outcome(worker_replay)
+    ));
+    let seeded_survives: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM start_token_uses WHERE jti = 'seeded-jti')",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect seeded JTI after probes");
+    observed.push(format!("seeded jti survives={seeded_survives}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+
+    let mut expected_acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:DELETE", names.worker),
+        format!("{}:INSERT", names.worker),
+        format!("{}:SELECT", names.worker),
+        format!("{}:UPDATE", names.worker),
+    ];
+    expected_acl.sort();
+    let expected_posture = format!(
+        "enabled=false forced=false policies=[] acl={expected_acl:?} request=[] column_access=false"
+    );
+    assert_eq!(
+        migrated, expected_posture,
+        "full-current must leave start_token_uses worker-direct, RLS-off and with no request \
+         authority"
+    );
+    assert_ne!(
+        drifted, expected_posture,
+        "the seeded drift must actually widen request authority"
+    );
+    reconverged.expect("re-converge start_token_uses request drift");
+    assert_eq!(
+        repaired, expected_posture,
+        "re-running full-current must strip drifted request and PUBLIC authority again"
+    );
+    let denied = "signed=permission-denied unsigned=permission-denied";
+    assert_eq!(
+        observed,
+        vec![
+            format!("request select: {denied}"),
+            format!("request insert: {denied}"),
+            format!("request update: {denied}"),
+            format!("request delete: {denied}"),
+            "worker insert=ok:1 replay=ok:0".to_string(),
+            "seeded jti survives=true".to_string(),
+        ],
+        "the request login must have no authority on start_token_uses while the worker's \
+         anti-replay path keeps working"
+    );
+}
+
 /// Column names that make a relation tenant-scoped for the hosted forced-RLS
 /// rule in `specs/State-Persistence.md` ("Hosted forced-RLS /
 /// security-scoped-tables coverage"). `tenant` is included because
@@ -1888,7 +2230,8 @@ async fn migrator_forces_tenant_isolation_on_session_supervision_ledgers() {
 const TENANT_SCOPE_COLUMNS: &[&str] = &["org_id", "owner_org_id", "tenant_id", "tenant"];
 
 /// KNOWN-GAP LIST. Every `public` relation with a [`TENANT_SCOPE_COLUMNS`]
-/// column that a `full-current` migration leaves WITHOUT forced tenant RLS.
+/// column that a `full-current` migration leaves WITHOUT forced tenant RLS,
+/// other than the reviewed [`NO_REQUEST_ACCESS_TENANT_TABLES`].
 ///
 /// `specs/State-Persistence.md` requires every tenant-scoped table to be
 /// registered in the hosted forced-RLS set, and says an unregistered one fails
@@ -1900,9 +2243,11 @@ const TENANT_SCOPE_COLUMNS: &[&str] = &["org_id", "owner_org_id", "tenant_id", "
 ///
 /// This list is a debt ledger, NOT an allow-list, and it may only SHRINK:
 ///
-/// * a listed table that gains ENABLE+FORCE RLS fails
+/// * a listed table that gains ENABLE+FORCE RLS, or loses every request-login
+///   privilege, fails
 ///   [`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap`] until
-///   its entry is removed here;
+///   its entry is removed here (and, for the latter, moved to
+///   [`NO_REQUEST_ACCESS_TENANT_TABLES`]);
 /// * a new tenant-column table that is not forced fails the same test. The fix
 ///   is to converge it (the platform registry and `rls.sql`, or ah-migrate's
 ///   `converge_forced_tenant_isolation`) and add a product boot posture check
@@ -1996,10 +2341,6 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
         "bearer tokens resolved cross-org by design; definer resolver + store port",
     ),
     (
-        "start_token_uses",
-        "worker-direct JTI anti-replay table kept out of org RLS; request grant open",
-    ),
-    (
         "vault_devices",
         "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
     ),
@@ -2017,6 +2358,22 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     ),
 ];
 
+/// REVIEWED NO-REQUEST-ACCESS LIST. Tenant-column relations that are
+/// deliberately NOT under org RLS and that the request login cannot touch at
+/// all. [`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap`]
+/// proves the second half: the request role must hold no table privilege
+/// (directly, inherited or through PUBLIC) and no column privilege. This is
+/// the only accepted alternative to forced tenant RLS, and adding an entry
+/// needs the same security review as a known gap: the relation's hosted
+/// accessors must all run as a non-request principal.
+///
+/// Kept sorted by table name; each reason names the only accessor.
+const NO_REQUEST_ACCESS_TENANT_TABLES: &[(&str, &str)] = &[(
+    "start_token_uses",
+    "worker-direct JTI anti-replay set outside org RLS; only the worker's DbJtiSeenSet \
+     uses it, and ah-migrate revokes the request login",
+)];
+
 /// One `public` relation carrying a tenant-scope column, as the catalog shows
 /// it after `full-current`.
 struct TenantRelationPosture {
@@ -2027,31 +2384,41 @@ struct TenantRelationPosture {
     forced: bool,
     tenant_policy: bool,
     request_privileges: Vec<String>,
+    request_column_access: bool,
 }
 
 impl TenantRelationPosture {
     fn describe(&self) -> String {
         format!(
             "{} (relkind={} columns={} rls={} forced={} ah_tenant_isolation={} \
-             request_privileges={:?})",
+             request_privileges={:?} request_column_access={})",
             self.name,
             self.kind,
             self.tenant_columns,
             self.rls,
             self.forced,
             self.tenant_policy,
-            self.request_privileges
+            self.request_privileges,
+            self.request_column_access
         )
+    }
+
+    /// The request login holds no table or column privilege at all.
+    fn request_has_no_access(&self) -> bool {
+        self.request_privileges.is_empty() && !self.request_column_access
     }
 }
 
 /// Catalog guardrail for the hosted forced-RLS rule in
 /// `specs/State-Persistence.md`: after `full-current`, every `public` relation
 /// with a tenant-scope column is either ENABLE+FORCE RLS with an
-/// `ah_tenant_isolation` policy, or listed in [`KNOWN_TENANT_RLS_GAPS`]. The
-/// list can only shrink: a listed table that becomes forced fails until its
-/// entry is removed. This test changes no table; it pins today's posture so a
-/// regression, or a new unsecured tenant table, cannot land silently.
+/// `ah_tenant_isolation` policy, a reviewed relation the request login cannot
+/// touch at all ([`NO_REQUEST_ACCESS_TENANT_TABLES`], proven here from the
+/// catalog), or listed in [`KNOWN_TENANT_RLS_GAPS`]. The gap list can only
+/// shrink: a listed table that becomes forced, or loses all request access,
+/// fails until its entry is removed. This test changes no table; it pins
+/// today's posture so a regression, or a new unsecured tenant table, cannot
+/// land silently.
 ///
 /// It also records, for visibility only, the relations with NO tenant column
 /// on which the request login holds DML without RLS. Session-child tables
@@ -2080,7 +2447,9 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
     let inspect = admin_pool(&url).await;
     let tenant_columns: Vec<String> =
         TENANT_SCOPE_COLUMNS.iter().map(|column| (*column).to_string()).collect();
-    type TenantRelationRow = (String, String, String, bool, bool, bool, Vec<String>);
+    let table_privileges: Vec<String> =
+        TABLE_PRIVILEGES.iter().map(|privilege| (*privilege).to_string()).collect();
+    type TenantRelationRow = (String, String, String, bool, bool, bool, Vec<String>, bool);
     let rows: Vec<TenantRelationRow> = sqlx::query_as(
         "SELECT relation.relname::text, relation.relkind::text, \
                 (SELECT string_agg(attribute.attname::text, ',' ORDER BY attribute.attname) \
@@ -2092,9 +2461,12 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
                 EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
                   WHERE policy.polrelid = relation.oid \
                     AND policy.polname = 'ah_tenant_isolation'), \
-                ARRAY(SELECT privilege \
-                  FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']::text[]) privilege \
-                  WHERE has_table_privilege($2, relation.oid, privilege)) \
+                ARRAY(SELECT listed.privilege \
+                  FROM unnest($3::text[]) WITH ORDINALITY AS listed(privilege, position) \
+                  WHERE has_table_privilege($2, relation.oid, listed.privilege) \
+                  ORDER BY listed.position), \
+                has_any_column_privilege($2, relation.oid, \
+                                         'SELECT, INSERT, UPDATE, REFERENCES') \
          FROM pg_catalog.pg_class relation \
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          WHERE namespace.nspname = 'public' AND relation.relkind IN ('r', 'p') \
@@ -2106,22 +2478,31 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
     )
     .bind(&tenant_columns)
     .bind(&names.request)
+    .bind(&table_privileges)
     .fetch_all(&inspect)
     .await
     .expect("enumerate public tenant-column relations");
     let relations: Vec<TenantRelationPosture> = rows
         .into_iter()
         .map(
-            |(name, kind, tenant_columns, rls, forced, tenant_policy, request_privileges)| {
-                TenantRelationPosture {
-                    name,
-                    kind,
-                    tenant_columns,
-                    rls,
-                    forced,
-                    tenant_policy,
-                    request_privileges,
-                }
+            |(
+                name,
+                kind,
+                tenant_columns,
+                rls,
+                forced,
+                tenant_policy,
+                request_privileges,
+                request_column_access,
+            )| TenantRelationPosture {
+                name,
+                kind,
+                tenant_columns,
+                rls,
+                forced,
+                tenant_policy,
+                request_privileges,
+                request_column_access,
             },
         )
         .collect();
@@ -2181,12 +2562,66 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
         }
     }
 
+    for pair in NO_REQUEST_ACCESS_TENANT_TABLES.windows(2) {
+        if pair[0].0 >= pair[1].0 {
+            violations.push(format!(
+                "NO_REQUEST_ACCESS_TENANT_TABLES must stay sorted and unique: `{}` precedes `{}`",
+                pair[0].0, pair[1].0
+            ));
+        }
+    }
+    for (table, reason) in NO_REQUEST_ACCESS_TENANT_TABLES {
+        if reason.trim().is_empty() {
+            violations.push(format!(
+                "NO_REQUEST_ACCESS_TENANT_TABLES entry `{table}` has no reviewed reason"
+            ));
+        }
+        if !relations.iter().any(|relation| relation.name == *table) {
+            violations.push(format!(
+                "STALE NO-REQUEST-ACCESS `{table}`: no public relation with a tenant column \
+                 {TENANT_SCOPE_COLUMNS:?} has this name any more. Remove the entry from \
+                 NO_REQUEST_ACCESS_TENANT_TABLES."
+            ));
+        }
+        if KNOWN_TENANT_RLS_GAPS.iter().any(|(gap, _)| gap == table) {
+            violations.push(format!(
+                "`{table}` is listed both in KNOWN_TENANT_RLS_GAPS and in \
+                 NO_REQUEST_ACCESS_TENANT_TABLES; a relation has exactly one reviewed state"
+            ));
+        }
+    }
+
     let mut covered = Vec::new();
+    let mut no_request_access = Vec::new();
     let mut known_gaps = Vec::new();
     for relation in &relations {
+        let no_request_entry = NO_REQUEST_ACCESS_TENANT_TABLES
+            .iter()
+            .find(|(table, _)| *table == relation.name.as_str());
+        if let Some((_, reason)) = no_request_entry {
+            if relation.request_has_no_access() {
+                no_request_access.push(format!("{} -- {reason}", relation.describe()));
+            } else {
+                violations.push(format!(
+                    "REQUEST ACCESS `{}`: this relation is reviewed as unreachable by the \
+                     request login, but the request role holds privileges on it. Converge it \
+                     in ah-migrate (revoke the request role and PUBLIC) or bring it under \
+                     forced tenant RLS. Recorded reason was: {reason}",
+                    relation.describe()
+                ));
+            }
+            continue;
+        }
         let gap = KNOWN_TENANT_RLS_GAPS.iter().find(|(table, _)| *table == relation.name.as_str());
         let forced = relation.rls && relation.forced;
         match gap {
+            Some((_, reason)) if relation.request_has_no_access() => violations.push(format!(
+                "NOW NO REQUEST ACCESS `{}`: the request login can no longer touch this known \
+                 gap. Remove it from KNOWN_TENANT_RLS_GAPS (the known-gap list may only \
+                 shrink) and, if the revoke is deliberate, record it in \
+                 NO_REQUEST_ACCESS_TENANT_TABLES. Recorded reason was: {reason}",
+                relation.describe()
+            )),
             Some((_, reason)) if forced => violations.push(format!(
                 "NOW FORCED `{}`: this known gap now has ENABLE+FORCE RLS. Remove it from \
                  KNOWN_TENANT_RLS_GAPS in crates/ah-migrate/tests/migration_pg.rs (the \
@@ -2210,13 +2645,15 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
     }
 
     log.record(format!(
-        "tenant-column relations={} covered={} known_gaps={} (list size {})",
+        "tenant-column relations={} covered={} no_request_access={} known_gaps={} (list size {})",
         relations.len(),
         covered.len(),
+        no_request_access.len(),
         known_gaps.len(),
         KNOWN_TENANT_RLS_GAPS.len()
     ));
     log.record(format!("covered={covered:#?}"));
+    log.record(format!("no_request_access={no_request_access:#?}"));
     log.record(format!("known_gaps={known_gaps:#?}"));
     let (session_children, other_untenanted): (Vec<_>, Vec<_>) = untenanted_request_dml
         .iter()

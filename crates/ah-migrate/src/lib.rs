@@ -685,6 +685,24 @@ async fn converge_session_delivery_policy(
                     .await?;
                 }
 
+                // `start_token_uses` is the chat start-token JTI anti-replay
+                // set. The platform keeps it out of org RLS on purpose as a
+                // worker-direct relation, and its only accessor is
+                // `DbJtiSeenSet` on the background worker login. The
+                // platform's schema-wide request grant would otherwise let
+                // any request transaction read or forge consumed JTIs, or
+                // DELETE them to re-enable start-token replay. Remove every
+                // request-role privilege (and any PUBLIC one the request login
+                // would inherit). The worker's exact direct grant and the
+                // relation's RLS-off state are platform-owned and untouched.
+                let start_token_table = format!("{schema}.\"start_token_uses\"");
+                sqlx::raw_sql(&format!(
+                    "REVOKE ALL ON TABLE {start_token_table} FROM PUBLIC; \
+                     REVOKE ALL ON TABLE {start_token_table} FROM {request}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
                 sqlx::query(&format!("SET LOCAL ROLE {owner}"))
                     .execute(transaction.as_mut())
                     .await?;
