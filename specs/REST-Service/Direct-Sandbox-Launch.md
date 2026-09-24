@@ -457,35 +457,27 @@ written: nothing was recorded, nothing can leak.
 
 ## CLI ≡ REST equivalence
 
-`ah agent sandbox [options] -- <cmd…>` gains:
+The `ah agent sandbox` command offers a client path onto these endpoints
+(`--via-daemon`, `--detach`). Its flags, stdin/environment forwarding and exit
+status are specified in the CLI specification
+[`specs/CLI/agent-sandbox.md`](../CLI/agent-sandbox.md). The domain contract is:
 
-- `--via-daemon` — ensure the local daemon is running (auto-daemonize), `POST`
-  the job, stream its stdout/stderr through the logs endpoint, and exit with the
-  job's exit code. `Ctrl-C` destroys the job.
-- `--detach` (implies `--via-daemon`) — print the created SandboxJob JSON and
-  return immediately.
-- `--ttl <seconds>`, `--job-name <name>`, `--label <k=v>` — map to the request
-  fields.
-- Piped (non-terminal) stdin is forwarded as the job's `stdin`; the CLI's
-  environment is forwarded as `env`, so the job sees what an in-process run
-  would. Flags that only make sense for an interactive in-process sandbox
-  (`--mode dynamic`, `--mount-rw`, `--overlay`, `--blacklist`, `--branch`,
-  `--debug`, `--seccomp`, `--mmap-exec-*`, `--allow-vms`) are rejected with
-  `--via-daemon`, not silently dropped.
-
-Environment `AH_SANDBOX_VIA_DAEMON=1` is equivalent to `--via-daemon`. Direct
-(in-process) execution remains the default while interactive features (PTY
-passthrough, dynamic-mode approval prompts) are not available through the job
-API; the default flips once they are.
-
-Shared path. Both entry points build the same `SandboxJobSpec`; the daemon's
-`local-sandbox` substrate converts it into an `ah agent sandbox` argv with
-exactly one function and runs it with a sanitized environment. A job launched
-from the CLI with `--via-daemon`, one launched by a raw `POST`, and — for the
-same options — a direct `ah agent sandbox` invocation therefore run the same
-sandbox code with the same isolation. This is proven by the gate test
-`t_ah_rest_direct_launch`, which runs one probe through all three paths and
-requires identical observations.
+- **One request model.** The CLI client builds the same
+  `CreateSandboxJobRequest` a REST caller sends. The `local-sandbox`
+  substrate turns every job into a sandbox-launcher invocation through a
+  single translation (`SandboxJobOptions` → launcher options). That
+  translation always enforces static mode and a disabled escape hatch.
+- **One launcher.** The substrate runs the same sandbox launcher the
+  in-process path uses, with the sanitized environment described in
+  [Launch](#launch). A job launched from the CLI through the daemon, one
+  launched by a raw `POST`, and an in-process run with the same options
+  therefore get the same sandbox and report the same exit status.
+- **Auto-daemonization.** The client path discovers or starts the per-user
+  daemon exactly like every other on-demand client
+  ([Auto-Daemonization](../Auto-Daemonization.md)). No other daemon is
+  involved.
+- **Proof.** The gate test `t_ah_rest_direct_launch` runs one probe through
+  all three paths and requires identical observations.
 
 ## Isolation status (Linux `local-sandbox`)
 
