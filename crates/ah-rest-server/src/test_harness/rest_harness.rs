@@ -259,6 +259,7 @@ impl RestHarness {
             scheduled_tasks_wakeup_tx: None,
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
+            sandbox_jobs: None,
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),

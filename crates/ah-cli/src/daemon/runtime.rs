@@ -1193,6 +1193,21 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 cloud_launcher,
             );
 
+        // AH2: direct (no-agent) sandbox jobs. Opening the manager runs the
+        // startup reconcile (R4: free every job a previous daemon instance
+        // left live) before the REST server accepts launches. A failure only
+        // disables the endpoints (501), never the daemon.
+        match crate::sandbox_jobs::open_daemon_manager().await {
+            Ok(manager) => {
+                tracing::info!(?manager, "AH2 sandbox-job manager installed");
+                state.sandbox_jobs = Some(manager);
+            }
+            Err(err) => tracing::warn!(
+                error = %format!("{err:#}"),
+                "AH2 sandbox-job manager unavailable; /api/v1/sandbox-jobs will answer 501"
+            ),
+        }
+
         // Durable-Execution-State-and-HA M8 (§4): construct the per-workload DB
         // connection budgets + the DB-saturation-keyed admission gate ONCE, and
         // share them across the operations worker, command poller, reconciler,

@@ -1445,6 +1445,25 @@ impl Server {
             // See `milestones/Legacy-Retirement-Integration.plan.org
             // §LR3`.
             .route("/vm-sessions/launch", post(handlers::vm_sessions::launch))
+            // AH2: direct (no-agent) sandbox jobs. See
+            // `specs/REST-Service/Direct-Sandbox-Launch.md`.
+            .route(
+                "/sandbox/capabilities",
+                get(handlers::sandbox_jobs::capabilities),
+            )
+            .route(
+                "/sandbox-jobs",
+                post(handlers::sandbox_jobs::create).get(handlers::sandbox_jobs::list),
+            )
+            .route(
+                "/sandbox-jobs/cleanup",
+                post(handlers::sandbox_jobs::cleanup),
+            )
+            .route(
+                "/sandbox-jobs/:job",
+                get(handlers::sandbox_jobs::get).delete(handlers::sandbox_jobs::destroy),
+            )
+            .route("/sandbox-jobs/:job/logs", get(handlers::sandbox_jobs::logs))
             // Capability-aware placement dry-run (M8.f).  Runs the
             // ExecutorPlacementMatcher against the current
             // `executor_features` table without launching a session.

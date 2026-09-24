@@ -77,6 +77,7 @@ pub mod rest_cli;
 pub mod review;
 pub mod role_extras;
 pub mod sandbox;
+pub mod sandbox_jobs;
 pub mod scheduled_task;
 pub mod search;
 pub mod server;

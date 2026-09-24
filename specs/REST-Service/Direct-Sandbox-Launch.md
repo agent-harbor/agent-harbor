@@ -1,0 +1,520 @@
+---
+title: Direct (no-agent) Sandbox Launch — REST API
+status: Draft
+last_updated: 2026-09-24
+---
+
+<!-- cspell:words GARM GOSTI JIT pgid starttime -->
+
+# Direct (no-agent) Sandbox Launch — REST API
+
+## Summary
+
+This document specifies the **sandbox-job** endpoints of the existing Agent Harbor
+REST service ([API.md](API.md)): launch, track, and destroy an arbitrary process
+inside an isolated **substrate** — a local sandbox, a local VM, or a cloud VM —
+with **no agent session** attached. It is the execution surface that CI runtimes
+(first consumer: the GARM provider `garm-provider-agentharbor`) use to run
+ephemeral jobs on Agent Harbor, as motivated in
+[Using Agent Harbor for CI Purposes](../Using-Agent-Harbor-for-CI-Purposes.md).
+
+The endpoints live in the **same** REST service that the per-user daemon (`ah
+daemon serve`) and `ah server` already host. No new daemon is introduced. The
+`ah agent sandbox` CLI shares this code path: with `--via-daemon` it
+auto-starts the local daemon (per [Auto-Daemonization](../Auto-Daemonization.md))
+and launches through these endpoints; the daemon's `local-sandbox` substrate in
+turn runs the job through the very same `ah agent sandbox` launcher. The two
+entry points therefore produce the same sandbox (see
+[CLI ≡ REST equivalence](#cli--rest-equivalence)).
+
+Campaign context: `reprobuild-specs: Sovereign-CI-Fleet-And-GOSTI-Substrate`,
+Phase AH — this is **AH2**. AH3 (the GARM provider) is the primary client; AH6
+(leak-safe cloud VMs) relies on the lifecycle, `cleanupToken`, TTL, and
+reconcile semantics defined here. AH1 (GOSTI-backed VM creation) supplies the
+`vm` and `cloud-vm` substrates.
+
+## Goals and non-goals
+
+Goals:
+
+- Launch / get / list / destroy a process in a sandbox parameterized by
+  `substrate` (`local-sandbox` | `vm` | `cloud-vm`).
+- A lifecycle that is **leak-safe by construction**: record-before-create,
+  mandatory TTL, idempotent destroy, a self-sufficient `cleanupToken`, and
+  resume-or-free on restart — i.e. rules R1–R7 of
+  [Using Agent Harbor for CI Purposes § Normative cleanup policies](../Using-Agent-Harbor-for-CI-Purposes.md#normative-cleanup-policies).
+- A **signed capability manifest** from which the host's runner **labels** are
+  derived, so a control plane can trust what a host claims to offer.
+- Exactly the operations a stateless GARM external provider needs
+  (`CreateInstance`, `DeleteInstance`, `GetInstance`, `ListInstances`) plus the
+  ability to run the GitHub JIT runner-install script as the job's payload.
+
+Non-goals:
+
+- Interactive terminals (PTY attach) and dynamic-mode read-approval prompts for
+  sandbox jobs. Jobs are non-interactive: they always run in `static` sandbox
+  mode with the supervisor escape hatch disabled.
+- Re-implementing GARM's job/webhook/JIT model. The caller supplies the command.
+- Artifact storage. Logs are retained only for the tombstone window.
+
+## Concepts
+
+- **Sandbox job** — one process tree launched in one substrate instance. A job is
+  **ephemeral**: the substrate instance (sandbox, VM, cloud VM) is created for
+  the job and destroyed with it; it is never reused across jobs (R2).
+- **Substrate** — where the job runs:
+  - `local-sandbox` — an `ah agent sandbox` on the serving host (Linux: user/PID/
+    mount/network namespaces + a delegated cgroup scope; macOS/Windows: the
+    platform sandbox of [Sandbox Profiles](../Sandbox-Profiles.md)).
+  - `vm` — a local VM created through GOSTI (AH1).
+  - `cloud-vm` — a cloud instance created through GOSTI's cloud backends (AH1),
+    with the extra leak-safety of AH6.
+- **Ledger** — the durable, per-server record of every job. An entry is written
+  _before_ its substrate resource is created (R1) and is the input of the
+  startup reconcile (R4) and of the orphan reaper (R5).
+- **Tombstone** — the record of a destroyed job, retained for
+  `tombstoneRetentionSeconds` (default 3600) so that repeated `GET`/`DELETE`
+  calls and reconcilers observe a stable final state.
+
+## Conventions
+
+All general conventions of [API.md § API Conventions](API.md#api-conventions)
+apply: base URL `/api/v1`, JSON bodies in `camelCase`, Problem+JSON errors, the
+`Idempotency-Key` header on `POST`.
+
+### Authentication and authorization
+
+- The endpoints sit behind the service's standard authentication middleware
+  (`Authorization: ApiKey …` or `Authorization: Bearer <jwt>`). A per-user local
+  daemon without configured auth binds loopback only, exactly like the rest of
+  its API.
+- Launching a job is equivalent to running arbitrary code on the host as the
+  service user. Launch, destroy and cleanup require the resolved principal
+  role `owner`, `operator`, `admin` or `platform_admin` (single-user/local
+  requests resolve to `owner`); any other role may only `GET`/list. A deployment that exposes
+  these endpoints beyond loopback MUST configure authentication.
+- **Tenancy**: every job is owned by the tenant resolved for the request
+  (`TenantContext`). List/get/destroy only ever see the caller's tenant's jobs; a
+  job id from another tenant answers `404`, never `403`, so ids do not leak.
+
+### Identifiers
+
+- `id` — server-assigned, `sbj_` + 32 lowercase hex chars (a random 128-bit
+  value). It is the GARM `provider_id`.
+- `name` — caller-assigned, 1–128 chars of `[A-Za-z0-9._-]`, not starting with
+  `sbj_`. Unique among the tenant's **non-tombstoned** jobs. GARM uses its
+  instance name here.
+- Path parameters named `{job}` accept either the `id` or the `name`. A value
+  starting with `sbj_` is always treated as an id.
+
+## Lifecycle
+
+```
+          POST                substrate       process
+ (none) ───────► pending ───► starting ─────► running ───────────► exited
+                   │  record      │  create       │  exits by itself    │
+                   │  written     │  failed       │                     │
+                   │              ▼               │ DELETE / TTL / idle │
+                   │            failed ◄──────────┼─────────────────────┤
+                   │              │               ▼                     │
+                   └─────────────►└──────────► destroying ─────────────►└──► destroyed
+                                                  (free resources)          (tombstone)
+```
+
+| state        | meaning                                                                                | GARM `InstanceStatus` |
+| ------------ | -------------------------------------------------------------------------------------- | --------------------- |
+| `pending`    | Ledger entry written (R1); substrate resource not created yet.                         | `pending_create`      |
+| `starting`   | Substrate resource being created / process being spawned.                              | `creating`            |
+| `running`    | Process alive in the substrate.                                                        | `running`             |
+| `exited`     | Process exited on its own; `exitCode` is set. Substrate already freed (R2).            | `stopped`             |
+| `failed`     | Launch failed (substrate error, spawn error); `error` is set. Substrate already freed. | `error`               |
+| `destroying` | Teardown in progress (by request, TTL, idle timeout, or reconcile).                    | `deleting`            |
+| `destroyed`  | All resources freed; the record is a tombstone until `tombstoneExpiresAt`.             | _(not listed)_        |
+
+`terminationReason` (set once the job leaves `running`): `completed` (process
+exited), `destroyed` (DELETE), `ttlExpired`, `idleTimeout`, `launchFailed`,
+`serverRestart` (R4 chose FREE), `reaped` (orphan reaper / cleanup-token
+teardown).
+
+Free-on-completion (R2): when the process exits, the substrate instance is torn
+down immediately; the record stays in `exited` so the caller can read the exit
+code and logs, and becomes a tombstone on `DELETE` or when its TTL elapses.
+
+### Exit codes
+
+`exitCode` is the exit status of the job's launcher. For `local-sandbox` that is
+`ah agent sandbox`, whose stable CLI contract is `0` when the command succeeded
+and `1` when it failed; the command's own code is reported on the job's stderr
+(`Child process exited with code N`). A launcher killed by signal `N` reports
+`128 + N`. Direct `ah agent sandbox`, `--via-daemon` and a raw `POST` therefore
+all observe the same status. Surfacing the command's own exit code is a
+follow-up that must change all three paths together.
+
+### TTL and idle timeout (R3)
+
+- `ttlSeconds` is **mandatory in effect**: when omitted the server applies
+  `defaultTtlSeconds` (21600 = 6 h, GitHub's job ceiling); values above
+  `maxTtlSeconds` (default 86400) are rejected with `422`. `expiresAt =
+createdAt + ttl`. At `expiresAt` the job is destroyed with no further grace
+  (`terminationReason: ttlExpired`). A `cloud-vm` instance is **terminated**,
+  never merely stopped.
+- `idleTimeoutSeconds` (optional): destroy the job when it has produced no
+  stdout/stderr output for that long (`idleTimeout`).
+- TTL enforcement MUST NOT depend on the caller: the server's own sweeper
+  enforces it, and for `cloud-vm` the instance additionally carries its
+  `expiresAt` in a cloud tag so an external reaper can enforce it with the
+  ledger lost (R6).
+
+### Destroy semantics (R7)
+
+- `DELETE` is idempotent. Destroying a job in `destroying`/`destroyed` returns
+  the current record with `200`. Destroying an `exited`/`failed` job only
+  tombstones it (its substrate is already freed).
+- Destroy sends the process tree a graceful termination signal, waits
+  `destroyGraceSeconds` (default 10), then force-kills, then frees the
+  substrate. The response is returned after the job reached `destroyed`, or
+  with `202` and state `destroying` if `?wait=false` was given.
+- After the tombstone expires, `DELETE` answers `404 not-found`. Clients MUST
+  treat `404` on `DELETE` as success (the resource is gone — the GARM provider
+  maps it to a nil error).
+
+### Crash and restart: resume-or-free (R4)
+
+On server startup the ledger is reconciled before the endpoints accept launches.
+For each non-terminal entry the server chooses exactly one of:
+
+- **RESUME** — only when the substrate can re-attach the job without data loss.
+  No substrate implements resume in v1.
+- **FREE** — otherwise, and under any uncertainty: tear the job down via its
+  `cleanupToken`, mark it `destroyed` with `terminationReason: serverRestart`.
+
+For `local-sandbox`, jobs are bound to the serving process's lifetime (on Linux
+the launcher is spawned with a parent-death signal), so after a crash the
+process tree is normally already gone; the reconcile still runs the
+`cleanupToken` teardown, which is a no-op if nothing is left. A consequence:
+a daemon hot upgrade (successor process) FREEs the `local-sandbox` jobs of the
+old process; CI hosts should drain before upgrading.
+
+### Orphans and reconcile (R5, R6)
+
+- Every substrate resource carries owner tags. `local-sandbox`: the job id in
+  the environment of every process of the job (`AH_SANDBOX_JOB_ID`), labels in
+  the ledger. `vm`/`cloud-vm`: resource tags `ah-job-id`, `ah-server-id`,
+  `ah-expires-at`, plus the caller's labels.
+- `vm`/`cloud-vm` (AH6): a periodic reconcile, run by the sweeper and by
+  `ah gc`, compares the ledger with the substrate's list source. For
+  `cloud-vm` that source is the cloud list-instances API, which is
+  authoritative for billable resources. A resource tagged with this server's
+  id but not backed by a live ledger entry is destroyed within the sweep
+  interval.
+- `local-sandbox` (v1): the job's processes die with the server (parent-death
+  signal), the startup reconcile FREEs anything the ledger still lists, and the
+  cleanup-token teardown also sweeps processes by owner tag. A continuous
+  orphan scan by owner tag is part of the AH6 `ah gc` integration.
+- GARM additionally reconciles its own DB against `GET /sandbox-jobs` (its
+  `ListInstances`), and deletes instances it does not know — the two layers are
+  independent backstops.
+
+### `cleanupToken`
+
+An opaque string returned with every job. Its contract (shared with the
+`FsSnapshotProvider` / `PreparedWorkspace` cleanup token):
+
+1. **Self-sufficient** — it carries enough information to tear down the job's
+   substrate resources _without_ the ledger entry (a crashed/relocated ledger
+   must not strand a resource).
+2. **Idempotent** — tearing down an already-freed resource is a no-op success.
+3. **Safe against reuse** — it identifies the resource precisely (e.g. PID plus
+   process start time, VM/instance id plus owner tag) so a recycled PID or a
+   foreign instance is never killed.
+4. **Format** — `<substrate>.<version>.<base64url(JSON)>`; clients MUST NOT parse
+   it. `local-sandbox.v1` carries `{jobId, pid, startTime, tenant, serverId}`
+   where `startTime` is the launcher's kernel start time (Linux
+   `/proc/<pid>/stat` field 22). Its teardown kills the recorded launcher's
+   process group only if the start time still matches, then kills any
+   same-user process whose environment carries `AH_SANDBOX_JOB_ID=<jobId>`
+   (this covers the window between spawn and the ledger update).
+
+`POST /sandbox-jobs/cleanup` redeems a token (see below). Tokens are only
+redeemable on the server that issued them and within the issuing tenant.
+
+## Endpoints
+
+### Capability manifest
+
+`GET /api/v1/sandbox/capabilities` → `200`
+
+Returns a signed statement of what this host offers. Labels are derived **only**
+from the signed payload.
+
+```json
+{
+  "payload": "<base64url of the exact manifest JSON bytes>",
+  "signature": "<base64url Ed25519 signature over the payload bytes>",
+  "alg": "Ed25519",
+  "keyId": "ahcap-3f1c9a0b7d2e4c51",
+  "publicKey": "<base64url 32-byte Ed25519 public key>",
+  "manifest": { "...": "decoded copy of payload, informational only" }
+}
+```
+
+Manifest (`schema: "ah.sandbox.capabilities/v1"`):
+
+```json
+{
+  "schema": "ah.sandbox.capabilities/v1",
+  "serverId": "ahsrv-…",
+  "issuedAt": "2026-09-24T12:00:00Z",
+  "expiresAt": "2026-09-24T12:10:00Z",
+  "os": "linux",
+  "arch": "x86_64",
+  "substrates": [
+    {
+      "name": "local-sandbox",
+      "available": true,
+      "isolation": ["pid", "mount", "network", "cgroup"]
+    },
+    {
+      "name": "vm",
+      "available": false,
+      "reason": "no VM substrate is wired into this server (AH1)"
+    },
+    {
+      "name": "cloud-vm",
+      "available": false,
+      "reason": "no cloud-VM substrate is wired into this server (AH1/AH6)"
+    }
+  ],
+  "limits": { "maxTtlSeconds": 86400, "defaultTtlSeconds": 21600 },
+  "labels": ["ah-sandbox", "ah-substrate-local-sandbox", "linux", "x64"]
+}
+```
+
+Signing rules:
+
+- The key is an Ed25519 key held by the server (per-user daemon: generated on
+  first use in the daemon state directory, mode `0600`). `keyId` = `ahcap-` + the
+  first 16 hex chars of `SHA-256(publicKey)`.
+- The signature covers the **exact `payload` bytes**. Verifiers MUST verify
+  against the decoded `payload`, never against a re-serialization of `manifest`
+  (no JSON canonicalization is required or assumed).
+- A verifier MUST pin the expected `keyId`/`publicKey` out of band (GARM provider
+  config) and MUST reject an expired manifest (`expiresAt` in the past) — the
+  embedded `publicKey` is a convenience for key enrollment, not a trust root.
+- Labels: `ah-sandbox` for every manifest; `ah-substrate-<name>` for each
+  **available** substrate; the OS (`linux`, `macos`, `windows`) and the GitHub
+  architecture spelling (`x64`, `arm64`); plus operator-configured extra labels.
+  A consumer MUST NOT advertise a label for a substrate that is not
+  `available`.
+
+### Launch
+
+`POST /api/v1/sandbox-jobs` → `201 Created` (body: [SandboxJob](#sandboxjob))
+
+```json
+{
+  "name": "garm-runner-7f3a",
+  "substrate": "local-sandbox",
+  "command": ["bash", "-s"],
+  "stdin": "#!/bin/bash\n# GitHub JIT runner install script …\n",
+  "env": { "RUNNER_JIT_CONFIG": "…" },
+  "workingDirectory": null,
+  "labels": { "garm-pool-id": "p-123", "garm-controller-id": "c-9" },
+  "ttlSeconds": 21600,
+  "idleTimeoutSeconds": null,
+  "sandbox": {
+    "allowNetwork": true,
+    "memoryMax": "8G",
+    "pidsMax": 4096,
+    "cpuMax": "400000 100000",
+    "tmpfsSize": "1G"
+  },
+  "image": null,
+  "flavor": null
+}
+```
+
+- `command` (required, non-empty argv) — executed directly, not through a shell.
+- `stdin` (optional) — UTF-8 text written to the process's stdin, then closed.
+  This is how a GARM provider delivers the JIT runner-install script without a
+  shared filesystem. Max 1 MiB. Without it stdin is `/dev/null`.
+- `env` (optional) — **the complete** caller-supplied environment. The server
+  does not leak its own environment into the job: the job sees an allow-listed
+  base (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TMPDIR`, and — needed by the
+  Linux launcher for its delegated cgroup scope — `XDG_RUNTIME_DIR`,
+  `DBUS_SESSION_BUS_ADDRESS`; Windows: `SystemRoot`, `USERPROFILE`, `TEMP`,
+  `TMP`) overlaid with `env`, plus the job identification variables
+  `AH_SANDBOX_JOB_ID` (the owner tag) and `AH_SANDBOX_JOB_NAME`.
+  Values are treated as secrets: never logged, never echoed back.
+- `workingDirectory` (optional) — a host path that becomes the sandbox
+  workspace (copy-on-write where a snapshot provider exists, exactly as with
+  `ah agent sandbox`). When omitted, the server creates a fresh, empty,
+  per-job directory and deletes it on teardown.
+- `labels` — string map, ≤ 64 entries; keys `[a-z0-9._/-]{1,63}`, values ≤ 256
+  chars. Used for filtering and as owner tags (R1).
+- `sandbox` — the non-interactive subset of the `ah agent sandbox` options.
+  Jobs always run in `static` mode with the escape hatch disabled
+  (`--no-escape`); dynamic mode is rejected.
+- `image`, `flavor` — substrate-specific (VM image / instance type); ignored by
+  `local-sandbox` and rejected (`422`) when set for it.
+
+Idempotency and duplicates — the two retry-safety mechanisms a stateless
+provider needs:
+
+- An `Idempotency-Key` header replayed within 24 h by the same tenant returns
+  the original job (`200`) instead of launching a second one.
+- A `name` that belongs to a live (non-tombstoned) job of the tenant answers
+  `409 name-conflict` with the existing job's id in `existingJobId`. GARM retries
+  therefore never double-launch.
+
+The response is returned once the job reached `running`, `exited` or `failed`
+(the launch waits for the substrate spawn, not for the process to finish). A
+substrate spawn failure is reported as a `201` job in state `failed` with
+`error` set — the ledger entry exists and must be observable — not as a 5xx.
+
+### Get
+
+`GET /api/v1/sandbox-jobs/{job}` → `200` [SandboxJob](#sandboxjob) | `404`.
+
+### List
+
+`GET /api/v1/sandbox-jobs?label=<k>=<v>&state=<s>&substrate=<s>&includeTombstones=<bool>`
+→ `200 { "items": [SandboxJob…] }`
+
+`label` may repeat (AND). Tombstones are excluded unless `includeTombstones=true`.
+This is GARM's `ListInstances` (filtered by `garm-pool-id`).
+
+### Destroy
+
+`DELETE /api/v1/sandbox-jobs/{job}[?wait=false]` → `200` (destroyed) | `202`
+(destroying, when `wait=false`) | `404` (unknown — treat as success).
+
+### Logs
+
+`GET /api/v1/sandbox-jobs/{job}/logs?stream=stdout|stderr&offset=<n>` →
+`200 text/plain` with the bytes from `offset` (default 0) to the current end, at
+most 1 MiB per response, and the header `X-Ah-Log-Next-Offset`. Logs are kept
+until the tombstone expires. The CLI `--via-daemon` path polls this endpoint.
+
+### Cleanup-token teardown
+
+`POST /api/v1/sandbox-jobs/cleanup` `{ "cleanupToken": "…" }` → `200
+{ "outcome": "freed" | "alreadyFreed" }`
+
+Idempotent teardown for reapers that hold a token but no live job (R5, R7). If
+the token names a ledger entry, this is equivalent to `DELETE`. Otherwise the
+substrate tears the resource down from the token alone. Malformed tokens →
+`400`; tokens of another server or tenant → `404`.
+
+### SandboxJob
+
+```json
+{
+  "id": "sbj_01j8z6q6x7m3v2k9c4b5n8r1td",
+  "name": "garm-runner-7f3a",
+  "substrate": "local-sandbox",
+  "state": "running",
+  "terminationReason": null,
+  "exitCode": null,
+  "error": null,
+  "labels": { "garm-pool-id": "p-123" },
+  "command": ["bash", "-s"],
+  "createdAt": "2026-09-24T12:00:00Z",
+  "startedAt": "2026-09-24T12:00:01Z",
+  "endedAt": null,
+  "expiresAt": "2026-09-24T18:00:00Z",
+  "tombstoneExpiresAt": null,
+  "ttlSeconds": 21600,
+  "idleTimeoutSeconds": null,
+  "cleanupToken": "local-sandbox.v1.eyJqb2JJZCI6…",
+  "host": { "serverId": "ahsrv-…", "os": "linux", "arch": "x86_64" },
+  "addresses": [],
+  "links": { "self": "/api/v1/sandbox-jobs/sbj_…", "logs": "/api/v1/sandbox-jobs/sbj_…/logs" }
+}
+```
+
+`env` and `stdin` are never returned.
+
+## Error model
+
+Problem+JSON ([API.md § API Conventions](API.md#api-conventions)) with a stable
+machine-readable `code` extension member. `type` is
+`https://docs.agent-harbor.com/errors/sandbox-jobs/<code>`.
+
+| status | `code`                   | when                                                                            |
+| ------ | ------------------------ | ------------------------------------------------------------------------------- |
+| 400    | `invalid-request`        | malformed body, empty `command`, bad `name`/label syntax, malformed token       |
+| 403    | `forbidden`              | caller's roles do not permit launch/destroy                                     |
+| 404    | `not-found`              | unknown job (incl. other tenants' jobs, expired tombstones), foreign token      |
+| 409    | `name-conflict`          | `name` in use by a live job; body carries `existingJobId`                       |
+| 422    | `invalid-sandbox-option` | `ttlSeconds` > max, dynamic mode requested, `image`/`flavor` on local-sandbox   |
+| 501    | `substrate-unavailable`  | the requested substrate has no backend on this server (`vm`/`cloud-vm` pre-AH1) |
+| 503    | `admission-shed`         | control plane saturated; retry later (same gate as session launches)            |
+| 503    | `capacity-exhausted`     | `maxConcurrentJobs` reached for the substrate; retry later                      |
+
+A `501 substrate-unavailable` is returned **before** any ledger entry is
+written: nothing was recorded, nothing can leak.
+
+## CLI ≡ REST equivalence
+
+`ah agent sandbox [options] -- <cmd…>` gains:
+
+- `--via-daemon` — ensure the local daemon is running (auto-daemonize), `POST`
+  the job, stream its stdout/stderr through the logs endpoint, and exit with the
+  job's exit code. `Ctrl-C` destroys the job.
+- `--detach` (implies `--via-daemon`) — print the created SandboxJob JSON and
+  return immediately.
+- `--ttl <seconds>`, `--job-name <name>`, `--label <k=v>` — map to the request
+  fields.
+- Piped (non-terminal) stdin is forwarded as the job's `stdin`; the CLI's
+  environment is forwarded as `env`, so the job sees what an in-process run
+  would. Flags that only make sense for an interactive in-process sandbox
+  (`--mode dynamic`, `--mount-rw`, `--overlay`, `--blacklist`, `--branch`,
+  `--debug`, `--seccomp`, `--mmap-exec-*`, `--allow-vms`) are rejected with
+  `--via-daemon`, not silently dropped.
+
+Environment `AH_SANDBOX_VIA_DAEMON=1` is equivalent to `--via-daemon`. Direct
+(in-process) execution remains the default while interactive features (PTY
+passthrough, dynamic-mode approval prompts) are not available through the job
+API; the default flips once they are.
+
+Shared path. Both entry points build the same `SandboxJobSpec`; the daemon's
+`local-sandbox` substrate converts it into an `ah agent sandbox` argv with
+exactly one function and runs it with a sanitized environment. A job launched
+from the CLI with `--via-daemon`, one launched by a raw `POST`, and — for the
+same options — a direct `ah agent sandbox` invocation therefore run the same
+sandbox code with the same isolation. This is proven by the gate test
+`t_ah_rest_direct_launch`, which runs one probe through all three paths and
+requires identical observations.
+
+## Isolation status (Linux `local-sandbox`)
+
+Measured through these endpoints by `crates/ah-cli/tests/sandbox_jobs_rest.rs`
+(AH4 part 3):
+
+| invariant                                                                                                            | status                                                                                         |
+| -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| process enumeration: a job sees neither host processes nor another job's                                             | holds                                                                                          |
+| signal/kill: a job cannot signal a host process or another job                                                       | holds                                                                                          |
+| same-port illusion: two jobs bind the same TCP and UDP port, each reaches its own listener, the host port stays free | holds                                                                                          |
+| filesystem: system dirs sealed, private `/tmp`, host `/tmp` unreachable                                              | holds when the workspace is outside `/tmp`                                                     |
+| filesystem: `$HOME` and other unsealed host paths not writable                                                       | **does not hold** — agent-harbor#589; the test is ignored until AH4 part 2 hardens the sandbox |
+| no residue: no tagged process and no owned workspace after exit/destroy                                              | holds                                                                                          |
+
+Until #589 is fixed, mutually distrusting jobs MUST NOT share a host user
+account's home directory. Run the daemon as a dedicated service user whose home
+holds nothing sensitive.
+
+## Implementation status
+
+| part                                                         | status                                              |
+| ------------------------------------------------------------ | --------------------------------------------------- |
+| endpoints, ledger, TTL sweeper, idempotency, name conflict   | AH2 — implemented                                   |
+| `local-sandbox` substrate (Linux)                            | AH2 — implemented                                   |
+| `local-sandbox` substrate (macOS, Windows)                   | launcher runs; not yet gated                        |
+| signed capability manifest + labels                          | AH2 — implemented                                   |
+| `ah agent sandbox --via-daemon/--detach`                     | AH2 — implemented                                   |
+| `vm` substrate                                               | AH1 — returns `501` until then                      |
+| `cloud-vm` substrate, cloud reconcile source, cost reconcile | AH1 + AH6 — `501` until then                        |
+| ledger in the daemon DB + `ah gc` integration                | AH6 (v1 ledger: JSON files in the daemon state dir) |
+| RESUME branch of R4                                          | not planned for v1                                  |

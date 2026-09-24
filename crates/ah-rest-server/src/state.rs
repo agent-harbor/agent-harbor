@@ -3085,6 +3085,13 @@ pub struct AppState {
     /// completes deterministically.
     pub vm_session_launcher: std::sync::Arc<dyn crate::vm_session_launcher::VmSessionLauncher>,
 
+    /// AH2 direct (no-agent) sandbox jobs. `None` when the serving process
+    /// has not installed a manager (the endpoints then answer
+    /// `501 substrate-unavailable`); the per-user daemon installs one with
+    /// the `local-sandbox` substrate. See
+    /// `specs/REST-Service/Direct-Sandbox-Launch.md`.
+    pub sandbox_jobs: Option<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>>,
+
     /// The provider fan-out behind `POST /api/v1/ask`.
     ///
     /// The ah-lib loops ask questions through `sdk.ask()` so that provider

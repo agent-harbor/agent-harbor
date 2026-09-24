@@ -63,6 +63,7 @@ pub mod repositories;
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
 pub mod domain_approvals;
 pub mod running_agent;
+pub mod sandbox_jobs;
 pub mod scheduled_tasks;
 pub mod sdk;
 pub mod semantic_search;
