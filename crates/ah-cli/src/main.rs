@@ -711,6 +711,7 @@ async fn run() -> Result<()> {
             ah_cli::search::run(args, &repo_root).await
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
+        Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Executor(args)) => args.run().await,
         Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,
