@@ -1030,54 +1030,62 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 - Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found.
 - Operating-system-specific key variants are **not** a general facility. A `<key>-<os>` spelling is meaningful only where a key's own section documents it — currently only [Command execution shell](#command-execution-shell). Making the suffix universal would require every layer of the merge, the [admin-enforced values](#admin-enforced-values), the [monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor), and the [non-overridable pins](#non-overridable-pins-generalized) to treat `<key>` and `<key>-<os>` as one pinnable unit — otherwise an admin pin on `<key>` would be trivially bypassed by setting `<key>-<os>` in a lower-trust scope. Any key adopting the suffix must state so explicitly, so an unrecognized `<key>-<os>` remains an error rather than a key that silently does nothing.
 
-### Validation
+### Configuration Schema, Validation & Evolution
 
-- The configuration file format is TOML, validated against a single holistic JSON Schema:
-  - Schema: `specs/schemas/config.schema.json` (draft 2020-12)
-  - Method: parse TOML → convert to a JSON data model → validate against the schema
-  - Editors: tools like Taplo can use the JSON Schema to provide completions and diagnostics
+Agent Harbor employs a code-first, single-source configuration schema designed to satisfy four core architectural requirements without manual drift:
 
-- DRY definitions: the schema uses `$defs` for shared `enums` and shapes reused across the CLI (e.g., `Mode`, `Multiplexer`, `Vcs`, `DevEnv`, `TaskRunner`, `AgentName`, `SupportedAgents`).
+1. **Compact Agent Catalog**: Provides AI agents with a relatively small, machine-readable resource (`specs/config.schema.expected.json`) capturing the full configuration surface. Agents read this catalog to understand available keys, discover types, detect pattern inconsistencies, and avoid introducing redundant CLI flags.
+2. **Runtime Configuration Validation**: Validates user, repo, and system TOML configuration files at application startup by converting TOML to a JSON data model and validating against the compiled schema.
+3. **Evolution & Migration Tracking**: Tracks schema changes, deprecations, and migrations over time. Fields marked with `deprecated = true` and `description` annotations (such as `"Deprecated in 0.5.0: replaced by ui"`) allow configuration loaders to handle older configuration files smoothly and issue clear upgrade guidance.
+4. **Zero DRY Drift**: The JSON Schema is derived directly from the canonical Rust structs in `crates/ah-config-types` and `crates/ah-cli/src/config.rs` using `schemars::JsonSchema`. Field doc comments directly produce schema descriptions. The checked-in schema is verified in CI via `crates/config-core/src/schema_gate.rs`.
+
+#### Schema Export and Generation
+
+The checked-in schema is regenerated directly from code:
+
+```bash
+# Regenerate checked-in schema from Rust configuration types
+just regen-config-schema
+# Or export via CLI
+ah config schema --json > specs/config.schema.expected.json
+```
+
+#### Mutual Coverage Gate (Spec ↔ Implementation)
+
+To ensure the specification and implementation stay synchronized without manual duplication:
+- **Implementation → Spec**: Every top-level section and property generated in `specs/config.schema.expected.json` MUST be documented in `specs/Configuration.md`.
+- **Spec → Implementation**: Every configuration section or key defined in `specs/Configuration.md` MUST exist in the code-generated schema.
+- **Verification**: `ah lint` and CI gates assert bidirectional coverage between this specification and the generated schema artifact.
 
 Tools in the dev shell:
-
 - `taplo` (taplo-cli): TOML validation with JSON Schema mapping
 - `ajv` (ajv-cli): JSON Schema `validator` for JSON instances
 - `docson` (via shell function): local schema viewer using `yarn dlx` (no global install)
 
-Examples (use Just targets inside the Nix dev shell):
-
-```bash
-# Validate all JSON Schemas (meta-schema compile)
-just conf-schema-validate
-
-# Check TOML files with Taplo
-just conf-schema-taplo-check
-
-# Preview the schemas with Docson (serves http://localhost:3000)
-just conf-schema-docs
-```
-
-Tip: from the host without entering the shell explicitly, you can run any target via:
-
-```bash
-nix develop --command just conf-schema-validate
-```
-
 ### Servers, Fleets, and Sandboxes
 
-AH supports declaring remote servers, fleets (multi-environment presets), and sandbox profiles.
+Agent Harbor distinguishes between two separate remote concepts:
+1. **Connected REST Servers (`[servers.<name>]`)**: Upstream Agent Harbor REST API endpoints enrolled with the local daemon for multi-server fleet execution, session forwarding, and centralized desktop tray metrics aggregation.
+2. **Direct SSH/WinRM Workers (`[remote]`)**: Default connection and credential parameters used by `ah task --remote` or `ah ssh` when targeting remote machines directly over SSH or WinRM rather than the Agent Harbor REST API.
+
+#### Connected Server Catalog (`[servers.<name>]`)
+
+Configured in user or system scope (`config.toml`):
 
 ```toml
-remote-server = "office-1"  # optional; can be a name from [[server]] or a raw URL
+# Canonical connected server catalog (named tables)
+[servers.office-1]
+url = "https://ah.office-1.corp/api"
+api-key = "ah_sec_..."
 
-[[server]]
-name = "office-1"
-url  = "https:/ah.office-1.corp/api"
+[servers.office-2]
+url = "https://ah.office-2.corp/api"
+api-key = "ah_sec_..."
 
-[[server]]
-name = "office-2"
-url  = "https://ah.office-2.corp/api"
+# Legacy backward-compatibility format (automatically aliased to [servers.<name>]):
+# [[server]]
+# name = "office-1"
+# url  = "https://ah.office-1.corp/api"
 
 # Fleets define a combination of local testing strategies and remote servers
 # to be used as presets in multi-OS or multi-environment tasks.
@@ -1096,19 +1104,13 @@ name = "default"  # chosen when no other fleet is provided
 [[sandbox]]
 name = "container"
 type = "container"      # predefined types with their own options
-
-# Examples (type-specific options are illustrative and optional):
-# [sandbox.options]
-# engine = "docker"           # docker|podman
-# image  = "ghcr.io/ah/agents-base:latest"
-# user   = "1000:1000"        # uid:gid inside the container
-# network = "isolated"         # bridge|host|none|isolated
 ```
 
 Flags and mapping:
 
-- `--remote-server <NAME|URL>` selects a server (overrides `remote-server` in config).
-- `--fleet <NAME>` selects a fleet; default is the fleet named `default`.
+- `--api-base-url <URL>` / `AH_API_BASE_URL`: Bypasses auto-daemonization and directs commands immediately to the target REST API.
+- `--server <NAME|URL>`: Selects a named server from `[servers.<name>]` (or legacy `[[server]]`).
+- `--fleet <NAME>`: Selects a fleet preset; default is the fleet named `default`.
 - Bare `ah` uses `ui` to decide between TUI and WebUI (defaults to `tui`).
 
 ### LLM Provider Presets
