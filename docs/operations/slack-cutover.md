@@ -87,9 +87,16 @@ rollout. All ten steps must succeed; any failure surfaces a bug
 that blocks the cutover.
 
 1. **Start the install flow.** Open
-   `https://<ah-instance>/api/v1/chat/slack/install?tenant_id=<your-tenant>`
+   `https://<ah-instance>/api/v1/chat/slack/install?org_id=<your-tenant>`
    in a browser session that already has an AH user logged in for
-   `<your-tenant>`.
+   `<your-tenant>`. The session is required and is enforced: the server
+   returns 403 when `org_id` is not the tenant the caller is
+   authenticated for, because that parameter decides which tenant's data
+   key encrypts the bot token the callback stores. The `state` in the
+   resulting redirect is an opaque handle to a server-side record of the
+   authorized tenant; it discloses nothing to Slack, is single-use, and
+   expires after an hour. The callback refuses any `state` this server
+   did not issue.
 
 2. **Authorize on a test workspace.** Slack redirects to the OAuth
    consent screen showing the 16 bot scopes + 3 user scopes. Click

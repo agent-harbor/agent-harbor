@@ -267,6 +267,9 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         linear_api_client: None,
         linear_install_states: ah_rest_server::handlers::linear_oauth::LinearInstallStateStore::new(
         ),
+        github_install_states: ah_rest_server::handlers::github_oauth::GithubInstallStateStore::new(
+        ),
+        slack_install_states: ah_rest_server::handlers::slack_oauth::SlackInstallStateStore::new(),
         linear_complexity_tracker: std::sync::Arc::new(
             ah_bot_manager::LinearComplexityTracker::new(),
         ),

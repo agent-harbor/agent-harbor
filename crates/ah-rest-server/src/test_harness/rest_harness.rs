@@ -209,6 +209,8 @@ impl RestHarness {
             linear_api_per_row: None,
             linear_api_client: None,
             linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore::new(),
+            github_install_states: crate::handlers::github_oauth::GithubInstallStateStore::new(),
+            slack_install_states: crate::handlers::slack_oauth::SlackInstallStateStore::new(),
             linear_complexity_tracker: std::sync::Arc::new(
                 ah_bot_manager::LinearComplexityTracker::new(),
             ),

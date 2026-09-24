@@ -2632,13 +2632,14 @@ pub struct AppState {
     /// fly" — matches the GitHub handler's pattern.
     pub gitlab_api_client: Option<std::sync::Arc<dyn ah_bot_manager::GitLabApiClient>>,
 
-    /// GitLab-Channel M2: in-memory store of pending OAuth install
-    /// states keyed by the `state` JTI minted in
-    /// `POST /chat/gitlab/install`.  Each entry carries the
-    /// `(org_id, platform_base_url, client_id, client_secret)` the
-    /// callback handler needs to complete the `code` exchange.
-    /// Entries expire after 1 hour.  Always populated by
-    /// `DefaultServerDependencies`.
+    /// GitLab-Channel M2: store of pending OAuth install states keyed by
+    /// the opaque `state` minted in `POST /chat/gitlab/install`.  Each
+    /// entry carries the authorized `org_id` plus the
+    /// `(platform_base_url, client_id, client_secret)` the callback
+    /// handler needs to complete the `code` exchange.  The callback takes
+    /// the tenant from the record, never from its query string — see
+    /// [`crate::chat_install_state`].  Entries expire after 1 hour.
+    /// Always populated by `DefaultServerDependencies`.
     pub gitlab_install_states: crate::handlers::gitlab_oauth::GitLabInstallStateStore,
 
     /// GitLab-Channel M3: per-install OAuth refresh-token coalescing
@@ -2673,13 +2674,31 @@ pub struct AppState {
     /// fly" — matches the GitHub / GitLab handler pattern.
     pub linear_api_client: Option<std::sync::Arc<dyn ah_bot_manager::LinearApiClient>>,
 
-    /// Linear-Channel M2: in-memory store of pending OAuth install
-    /// states keyed by the `state` JTI minted in
-    /// `GET /chat/linear/install`.  Each entry carries the
-    /// `org_id` the callback handler attaches to the resulting
-    /// `chat_org_installs` row.  Entries expire after 1 hour.  Always
-    /// populated by `DefaultServerDependencies`.
+    /// Linear-Channel M2: store of pending OAuth install states keyed by
+    /// the opaque `state` minted in `GET /chat/linear/install`.  Each
+    /// entry carries the authorized `org_id` the callback handler
+    /// attaches to the resulting `chat_org_installs` row — taken from the
+    /// record, never from the query string.  See
+    /// [`crate::chat_install_state`].  Entries expire after 1 hour.
+    /// Always populated by `DefaultServerDependencies`.
     pub linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore,
+
+    /// GitHub-Channel M2: store of pending App-install states keyed by
+    /// the opaque `state` minted in `GET /chat/github/install`.  Each
+    /// entry carries the authorized `org_id` the install callback
+    /// attaches the resulting `chat_org_installs` row to — taken from the
+    /// record, never from the query string.  See
+    /// [`crate::chat_install_state`].  Entries expire after 1 hour.
+    /// Always populated.
+    pub github_install_states: crate::handlers::github_oauth::GithubInstallStateStore,
+
+    /// Slack-Chat M2: store of pending workspace-install states keyed by
+    /// the opaque `state` minted in `GET /chat/slack/install`.  Each
+    /// entry carries the authorized `org_id` whose DEK encrypts the bot
+    /// token the callback stores — taken from the record, never from the
+    /// query string.  See [`crate::chat_install_state`].  Entries expire
+    /// after 1 hour.  Always populated.
+    pub slack_install_states: crate::handlers::slack_oauth::SlackInstallStateStore,
 
     /// Linear-Channel M3: shared per-install complexity-budget tracker.
     /// Every GraphQL response's `X-RateLimit-Complexity-Used` header is

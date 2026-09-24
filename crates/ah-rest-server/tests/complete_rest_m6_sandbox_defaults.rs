@@ -205,6 +205,9 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         linear_api_client: None,
         linear_install_states: ah_rest_server::handlers::linear_oauth::LinearInstallStateStore::new(
         ),
+        github_install_states: ah_rest_server::handlers::github_oauth::GithubInstallStateStore::new(
+        ),
+        slack_install_states: ah_rest_server::handlers::slack_oauth::SlackInstallStateStore::new(),
         linear_complexity_tracker: std::sync::Arc::new(
             ah_bot_manager::LinearComplexityTracker::new(),
         ),

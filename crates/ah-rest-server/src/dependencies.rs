@@ -1542,6 +1542,8 @@ impl DefaultServerDependencies {
             linear_api_client: None,
             // Linear-Channel M2: install state store always populated.
             linear_install_states: crate::handlers::linear_oauth::LinearInstallStateStore::new(),
+            github_install_states: crate::handlers::github_oauth::GithubInstallStateStore::new(),
+            slack_install_states: crate::handlers::slack_oauth::SlackInstallStateStore::new(),
             // Linear-Channel M3: complexity tracker + throttle queue +
             // refresh-coalescing locks always populated.  Tests
             // override the tracker via state mutation (small budget,

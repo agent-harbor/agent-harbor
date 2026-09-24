@@ -137,19 +137,28 @@ rollout. All eight steps must succeed; any failure surfaces a bug
 that blocks the cutover.
 
 1. **Start the install flow.** Open
-   `https://<ah-instance>/api/v1/chat/github/install?tenant_id=<your-tenant>`
+   `https://<ah-instance>/api/v1/chat/github/install?org_id=<your-tenant>`
    in a browser session that already has an AH user logged in for
-   `<your-tenant>`. The AH server returns a 303 redirect to
-   `https://github.com/apps/<app-slug>/installations/new?state=<jwt>`.
+   `<your-tenant>`. The session is required and is enforced: the server
+   returns 403 when `org_id` is not the tenant the caller is
+   authenticated for, because that parameter decides which tenant owns
+   the installation the callback creates. On success the AH server
+   returns a 303 redirect to
+   `https://github.com/apps/<app-slug>/installations/new?state=<opaque>`.
+   The `state` value is an opaque handle to a server-side record of the
+   authorized tenant; it discloses nothing to GitHub, is single-use, and
+   expires after an hour.
 
 2. **Click "Install".** Choose the test organization and grant the
    App access to one or more repositories (any selection works for
    the canary; the dispatcher only acts on bound repos). GitHub
    redirects to
-   `${AH_PUBLIC_BASE_URL}/api/v1/chat/github/install-callback?installation_id=<id>&setup_action=install&state=<jwt>`;
-   the AH server exchanges the install state for an installation
-   token, calls `/installation/repositories` to cache the allowlist,
-   and writes a row in `chat_org_installs`.
+   `${AH_PUBLIC_BASE_URL}/api/v1/chat/github/install-callback?installation_id=<id>&setup_action=install&state=<opaque>`;
+   the AH server consumes the install state (refusing any `state` it did
+   not issue, or that has expired or already been used), mints an
+   installation token, calls `/installation/repositories` to cache the
+   allowlist, and writes a row in `chat_org_installs` under the tenant
+   recorded at step 1.
 
 3. **Verify the install row.** Inspect:
 
