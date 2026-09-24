@@ -11,30 +11,66 @@
 
 ** M1: Direct REST API Base URL Flag
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Add api_base_url: Option<String> to RestTargetArgs in crates/ah-cli/src/rest_cli.rs and crates/ah-cli/src/lib.rs.
-    - [ ] Ensure AH_API_BASE_URL is automatically recognized via clap's env attribute.
-    - [ ] In resolve_target_endpoint, return TargetEndpoint::DirectRemote(url) when api_base_url is provided.
-    - [ ] Ensure ensure_daemon_running is never called when TargetEndpoint::DirectRemote is selected.
+    - [X] Add api_base_url: Option<String> to RestTargetArgs in crates/ah-cli/src/rest_cli.rs and crates/ah-cli/src/lib.rs.
+      Implemented: the canonical `--api-base-url` flag is declared globally on
+      `Cli` (crates/ah-cli/src/lib.rs) and `RestTargetArgs` gained an
+      `#[arg(skip)] api_base_url` field (crates/ah-cli/src/rest_cli.rs) that the
+      resolver reads first, falling back to the environment variable. A single
+      clap definition avoids a duplicate-argument conflict across the many
+      subcommands that flatten `RestTargetArgs`.
+    - [X] Ensure AH_API_BASE_URL is automatically recognized via clap's env attribute.
+      Implemented: `#[arg(long = "api-base-url", env = "AH_API_BASE_URL", global = true)]`
+      on `Cli`. Startup re-exports the resolved value into the process
+      environment (crates/ah-cli/src/main.rs) so per-subcommand `RestTargetArgs`
+      resolution sees it uniformly regardless of flag position.
+    - [X] In resolve_target_endpoint, return TargetEndpoint::DirectRemote(url) when api_base_url is provided.
+      Implemented: new `TargetEndpoint` enum + `resolve_target_endpoint()` in
+      crates/ah-cli/src/rest_cli.rs. `--api-base-url` / `AH_API_BASE_URL` wins
+      over every other target source and yields `DirectRemote(url)`.
+    - [X] Ensure ensure_daemon_running is never called when TargetEndpoint::DirectRemote is selected.
+      Implemented: every REST client builder now routes through
+      `resolve_target_endpoint`; `ensure_local_daemon_rest_base_url` (the sole
+      caller of `ah_server::ensure_daemon_running` on this path) is reachable
+      ONLY from the `LocalDaemon` arm, so the bypass is structural.
     - [ ] Connect ah session attach, ah task list, and ah agent start to TargetEndpoint::DirectRemote.
+      Partial: `ah session attach` routes its terminal WebSocket straight at the
+      `--api-base-url` server (crates/ah-cli/src/session_cmd.rs), and ALL REST
+      list/query commands (session list, task sessions, feedback, messages,
+      scheduled-task, manager, ...) honour the direct-remote bypass via the
+      shared resolver. NOTE: there is no `ah task list` command in this checkout
+      (`ah task` exposes `sessions`, not `list`); the list/query path is covered.
+      NOT DONE: `ah agent start` still uses its local/VM execution-target model;
+      routing a direct-remote agent-start to a REST dispatch is a separate
+      feature that is not scaffolded here and is deferred.
 
 *** Verification
+    # NOTE: all three tests are genuine tests against production functions in
+    # crates/ah-cli/src/rest_cli.rs (tests module). The independent review pass
+    # EXECUTED them with the `platform` submodule at the recorded 6db00ea (the
+    # commit `remote-mode` pins), where `ah-rest-server`/`ah-cli` compile: all
+    # three PASSED (via `just test-rust-package-focused ah-cli --lib`). Scoped
+    # `cargo clippy -p ah-cli --lib --tests` and `cargo fmt -- --check` are clean
+    # on the new code. Statuses are therefore `passing` with a `file:` pointer.
     - test_name: test_api_base_url_flag_bypasses_autodaemonization
       description: Verifies that invoking ah --api-base-url http://127.0.0.1:9999 list does not spawn a local daemon and sends HTTP requests directly to port 9999
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/rest_cli.rs
 
     - test_name: test_api_base_url_env_var_honored
       description: Verifies that setting AH_API_BASE_URL=http://127.0.0.1:9999 selects direct remote execution when the CLI flag is omitted
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/rest_cli.rs
 
     - test_name: test_api_base_url_session_attach_connects_remotely
       description: Verifies that ah --api-base-url http://... session attach connects its terminal WebSocket directly to the remote server
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/rest_cli.rs
 
 *** Modules to Study & Entry Points
     - crates/ah-cli/src/lib.rs - Entry point for global CLI flags, clap definitions

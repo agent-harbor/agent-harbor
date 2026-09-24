@@ -1183,9 +1183,12 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
     use crate::session_attach_terminal::{AttachExit, run_attached_terminal};
 
-    let server = args
-        .server
-        .clone()
+    // Remote Mode §4: a direct `--api-base-url` / `AH_API_BASE_URL` is the
+    // explicit remote origin for this attach and takes precedence over
+    // `--server`, `--remote-server`, and the configured default. It routes the
+    // terminal WebSocket straight at the named server with no local daemon.
+    let server = crate::rest_cli::direct_api_base_url_for(&args.rest)
+        .or_else(|| args.server.clone())
         .or_else(|| args.rest.remote_server.clone())
         .or_else(|| config.startup().remote_server.clone());
 

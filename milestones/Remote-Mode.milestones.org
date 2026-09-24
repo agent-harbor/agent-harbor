@@ -28,7 +28,7 @@
 
 ** M1: Direct REST API Base URL Flag
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :complexity: small
    :milestone_file: ./Remote-Mode/milestones/001-m1-direct-api-base-url.milestones.org
