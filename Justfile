@@ -3594,6 +3594,11 @@ test-attic-workflow-contract:
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
 
+# Validate that every workflow job running yarn checks out the private
+# submodules with a scoped, read-only, unpersisted App token.
+test-private-submodule-checkout-contract:
+    @bash "{{root-dir}}/tests/private-submodule-checkout-contract-test"
+
 # Prove the stray-test-binary reaper cannot shoot a live test run.
 #
 # The property is asymmetric: a missed stray costs some disk until the next
