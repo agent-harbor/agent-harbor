@@ -2833,12 +2833,15 @@ impl SandboxRunArgs {
                 // present and not an off-value. §5.10 records why: measured on
                 // the `csources_v3` build, the respelling moves the wall clock
                 // by at most ~6 % and by nothing at all in a contention-matched
-                // micro-benchmark, because the traffic the whole-drive redirect
-                // actually taxes is overwhelmingly traffic no path hook sees
-                // (the kernel's own image open / section / page-ins inside
-                // `NtCreateUserProcess`, and Cygwin's multi-call stat path).
-                // Turning a mechanism on by default for an effect inside the
-                // noise would be shipping on a hypothesis.
+                // micro-benchmark. The escape census (research log, 2026-09-23)
+                // found why, and it is not that the traffic is invisible to
+                // hooks: most of what the redirect taxes is the shim's OWN
+                // classifier I/O — `canonicalize_for_daemon`'s
+                // `GetLongPathNameW` walks every ancestor of every path it
+                // classifies, through the map, before the respelling runs —
+                // and respelling only the final call leaves that walk in
+                // place. Turning a mechanism on by default for an effect inside
+                // the noise would be shipping on a hypothesis.
                 //
                 // Two further gates, both about not leaking the permission
                 // where it would be unsafe or meaningless:

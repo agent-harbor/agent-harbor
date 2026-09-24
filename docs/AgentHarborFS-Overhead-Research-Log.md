@@ -83,7 +83,9 @@ branches, copy-up); the _adapter_ is `agentharborfs-winfsp-host` translating
 WinFsp callbacks into `FsCore` calls; the _transport_ is how a sandboxed process
 reaches `FsCore` at all (a WinFsp mount, or forwarded handles). The campaign's
 central result is that the 6.4x shipping penalty is **85% transport**, 15%
-everything else.
+everything else — and (2026-09-23) that ~95 % of the operations the transport
+serves in interpose mode are the shim's own classifier walking path ancestors
+through the § 5.8 map, not traffic the hooks miss.
 
 ---
 
@@ -266,6 +268,14 @@ difference happens where no path hook exists:
 `INFERRED`: this is why a user-space routing fix cannot recover the cost — the
 routing layer never sees most of the traffic.
 
+> **Refuted 2026-09-23 (escape census).** The ~174 operations missing from the
+> hook log were overwhelmingly the shim's **own** I/O — `canonicalize_for_daemon`
+> calls `GetLongPathNameW` on every classified path, which walks the path's
+> ancestors through the map under the hooks' re-entrancy guard, unlogged. The
+> kernel's image traffic is 1.8–4.2 % of adapter operations. Gating that one
+> call removed ~90 % of a `gcc` compile's adapter operations, so a user-space
+> fix _can_ recover most of the cost. See the 2026-09-23 entry.
+
 ### O4 — The kernel metadata cache is deliberately disabled
 
 `PROVED`. `crates/agentharborfs-winfsp-host/src/main.rs:3535-3536` sets
@@ -361,6 +371,12 @@ Implemented and measured: **522 s with respelling ON vs 555 s OFF** — ~33 s of
 neither number (O2). The mechanism engaged exactly as designed (11 of 26 path
 hooks respelled) and still did not matter, because of O3.
 
+> **Explanation corrected 2026-09-23.** The measurement stands; "because of O3"
+> does not. Respelling rewrites the final call, but the classifier has already
+> walked the path's ancestors through the map with `GetLongPathNameW` before it
+> runs — and that walk, not image traffic, is most of the adapter's work (see
+> the O3 note and the 2026-09-23 entry).
+
 Shipped **opt-in and off by default** (`AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL`).
 The work was not wasted — it forced the classification audit that found a sandbox
 escape (see [Incidental findings](#incidental-findings)) — but it is not the fix.
@@ -426,6 +442,10 @@ O3 attributes spawn cost to image open / section creation / page-ins inside
 `NtCreateUserProcess`, which no path hook sees. If forwarding cannot cover image
 loads by construction, spawn may need its own mechanism. Unresolved.
 
+> **2026-09-23:** image traffic is measured at 1.8–4.2 % of adapter operations;
+> the spawn cost of a `D:`-resident child is mostly the classifier walking the
+> toolchain paths that child names. See the 2026-09-23 entry.
+
 ---
 
 ## Measurement hazards
@@ -455,8 +475,13 @@ Learned the hard way; ignore these and you will measure noise.
 7. **Instrument the enable/disable state.** "Never engaged" and "engaged and
    didn't help" are indistinguishable without a log line; add one before
    measuring.
-8. …through **19**: see the "New measurement hazards" sections in the
-   2026-09-16 and the two 2026-09-17 log entries below. Hazards 14–19 (the
+8. …through **24**: see the "New measurement hazards" sections in the
+   2026-09-16, the two 2026-09-17 and the 2026-09-23 log entries below.
+   Hazards 20–24 (2026-09-23) cover `just test-*` killing a bench in the same
+   worktree, debug `ah` injecting the release shim, an `ah`-spawned host
+   losing its last counters/census interval, a reused
+   `AGENTHARBORFS_FUSE_MOUNT_POINT` merging sessions, and MSYS2 splitting
+   `D:/…` PATH entries. Hazards 14–19 (the
    later 2026-09-17 entry) cover an op-counters probe swamping its own stage
    deltas, the counters' own cost, `AGENTHARBORFS_DISABLE_REFLINK` silently
    relocating the backstore, a foreign `ah agent sandbox` session being worse
@@ -490,6 +515,12 @@ thread.
   `NtQueryFullAttributesFile` never consult `is_blacklisted`, unlike
   `NtCreateFile`/`NtOpenFile`, so a blacklisted path's existence, size and
   timestamps leak even though opens are denied.
+- **§ 5.8 net missing from MSYS2 grandchildren, fixed 2026-09-23.**
+  `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` was not re-injected by the shim's
+  `CreateProcess*` hooks; see the 2026-09-23 entry, Result 4.
+- **Exact-name `FindFirstFileW` misses later entries of a large pass-through
+  directory, open.** Also breaks `GetLongPathNameW` there; see the 2026-09-23
+  entry's incidental findings.
 
 ---
 
@@ -923,7 +954,8 @@ least one `req=FdOpen` naming the file in the shim log; the adapter's aggregate
 `open` count grew). **It passes** — see the T4 result section above. It is deliberately per-file rather than global: § 5.8's
 whole-drive redirect means the adapter legitimately serves the sandboxed tree's
 own image loads and DLL page-ins, and O3 measured ~200 WinFsp operations for a
-single `gcc.exe` from exactly that source. A global assertion would fail for a
+single `gcc.exe` from exactly that source. _(2026-09-23: mostly not from that
+source — from the shim's own classifier; the per-file design is still right.)_ A global assertion would fail for a
 reason T4 is not about, and the pressure would then be to soften it into a
 threshold.
 
@@ -1635,6 +1667,10 @@ does not exist. This is a sharper, **fixable** version of the residual limit
 § 5.8 already states ("safety-net coverage equals shim-_injection_ coverage"):
 the cause is a missing allow-list entry, not a Windows limitation.
 
+> **Fixed 2026-09-23** — measured first (700 of 6 034 shim instances of a
+> Nim bootstrap outside the net), then closed with regression tests; see that
+> entry, "Result 4".
+
 **Not fixed here, deliberately.** Adding `ENV_DEVICE_MAP_DIRECTORY` to that
 list is a one-line change that _increases_ the security posture, but it also
 (a) puts every grandchild's out-of-workspace traffic on that drive through the
@@ -2033,6 +2069,13 @@ does not tax "process spawn"; **it taxes the image load and page-in of
 children whose binaries happen to sit on the redirected letter**, which is
 exactly the traffic O3 identified as invisible to every path hook.
 
+> **Mechanism corrected 2026-09-23.** The discriminator is right; the mechanism
+> is not. A `D:`-resident `gcc` names dozens of `D:` toolchain paths (its specs,
+> `-B` prefixes, include and library directories), and the classifier walks the
+> ancestors of each through the map; `/usr/bin/true` names almost none. Image
+> load and page-in are 1.8–4.2 % of adapter operations (escape census,
+> 2026-09-23 entry).
+
 `INFERRED`, and important for any product claim: **a large part of this host's
 measured penalty is a layout artifact.** The toolchain being on the same drive
 letter as the workspace is a property of this machine, not of AgentHarborFS.
@@ -2132,7 +2175,9 @@ compilation and that it is not `FsCore` — citing 20 ms native → 67 ms net-OF
   total net-ON penalty of ~1900 s. And its mechanism is now named and
   measured: ~2517 adapter operations per spawn, of which the drive-letter
   discriminator shows the overwhelming majority is image/DLL resolution
-  through the redirected letter.
+  through the redirected letter. _(Corrected 2026-09-23: the majority is the
+  shim's classifier walking the toolchain paths the child names; image/DLL
+  traffic is 1.8–4.2 % — see that entry.)_
 
 So the redirection the brief anticipated does happen — **away from
 `FsCore`** — but not toward the shim. It lands on the § 5.8 whole-drive
@@ -2155,17 +2200,26 @@ whole-drive redirect putting traffic the sandbox had already decided not to
 mediate through a user-mode filesystem** — 57 % of the adapter's operations
 and 65 % of its time are `BranchPassthrough`, and `read_overlay` is zero.
 
+> **Refined 2026-09-23.** The table's third row says "for everything unhooked";
+> in interpose mode that traffic is ~95 % the shim's own classifier walk
+> (`GetLongPathNameW` over path ancestors, through the map). The attribution to
+> the redirect stands; what it redirects is mostly the shim's own I/O. The
+> same shim is injected into WinFsp-transport sessions, which is why the two
+> arms issued identical adapter loads (433 756 vs 433 805 above): gating the
+> walk removes 89.8 % of a `gcc` compile's adapter operations on the shipping
+> WinFsp transport too. See the 2026-09-23 entry, Result 5.
+
 ##### Can real compilation get on par with native? By operation class
 
 Direct answer: **not in the default posture without changing the redirect, and
 plausibly yes for everything else.**
 
-| operation class            | status                                                                                                                                                                                                                                                                                                                                               |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **bulk data I/O**          | **already at parity, structurally.** T4 proves the adapter sees zero read/write callbacks for a forwarded file, and this session's counters show `read_overlay = 0` in both shipping-posture arms — every adapter read was out-of-workspace pass-through. The kernel serves workspace file data on a real NTFS/ReFS handle. Nothing to recover here. |
-| **per-open**               | **reachable.** In-workspace opens cost ~65 adapter operations end-to-end with the transport and ~2–2.5× native with FD forwarding alone. Reducing the count is ordinary engineering (`FileInfoTimeout`, fewer resolution round trips), not architecture.                                                                                             |
-| **per-metadata-operation** | **reachable for in-workspace traffic** (3.1 ms vs 1.0 ms native with forwarding; 6.1 ms with the transport). **Structurally hard for out-of-workspace traffic on the redirected letter** — 47 ms, ~488 operations, and R3 already refuted the user-space respelling answer because O3's traffic never enters the shim.                               |
-| **per-process**            | **reachable to ~1.5–2× native, not to parity.** The floor is the sandbox (+31 % of the per-spawn cost with no shim at all); the shim adds ~21 %. The +342 ms the device map adds per `D:`-resident child is not a per-process cost at all — it is per-image-load metadata cost, and it disappears for `C:`-resident children in the same session.    |
+| operation class            | status                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **bulk data I/O**          | **already at parity, structurally.** T4 proves the adapter sees zero read/write callbacks for a forwarded file, and this session's counters show `read_overlay = 0` in both shipping-posture arms — every adapter read was out-of-workspace pass-through. The kernel serves workspace file data on a real NTFS/ReFS handle. Nothing to recover here.                                                                     |
+| **per-open**               | **reachable.** In-workspace opens cost ~65 adapter operations end-to-end with the transport and ~2–2.5× native with FD forwarding alone. Reducing the count is ordinary engineering (`FileInfoTimeout`, fewer resolution round trips), not architecture.                                                                                                                                                                 |
+| **per-metadata-operation** | **reachable for in-workspace traffic** (3.1 ms vs 1.0 ms native with forwarding; 6.1 ms with the transport). **Structurally hard for out-of-workspace traffic on the redirected letter** — 47 ms, ~488 operations, and R3 already refuted the user-space respelling answer because O3's traffic never enters the shim. _(2026-09-23: it does enter the shim — most of it is the shim's own classifier; see that entry.)_ |
+| **per-process**            | **reachable to ~1.5–2× native, not to parity.** The floor is the sandbox (+31 % of the per-spawn cost with no shim at all); the shim adds ~21 %. The +342 ms the device map adds per `D:`-resident child is not a per-process cost at all — it is per-image-load metadata cost, and it disappears for `C:`-resident children in the same session.                                                                        |
 
 **What specifically would have to change**, in value order:
 
@@ -2342,3 +2396,416 @@ than `bench-nim`.
   _this_ workload in the default posture. A workload dominated by in-workspace
   writes should diverge, because interpose writes through a forwarded handle
   and WinFsp writes through the adapter.
+
+---
+
+### 2026-09-23 — The escape census: the § 5.8 net mostly absorbs the shim's own classifier
+
+**Goal.** Answer the question the aggregate counters could not: in
+`agentharborfs-interpose` mode with the § 5.8 net ON, **why** does each adapter
+operation reach the adapter? The design premise (`Local-Sandboxing-on-Windows.md`
+§ 5.8, first paragraph) is that the shim's hook coverage is the isolation
+mechanism and the device map is a fail-closed safety net. The map points at a
+working overlay, so traffic that bypasses every hook silently succeeds and a
+coverage gap is invisible. The census splits adapter traffic into (a) objects a
+hook classified and handed back to the real API, (b) traffic that never entered
+a hook — the true escapes — categorized by cause, and, as it turned out,
+(c) traffic the shim generates itself. The answer decides between the pending
+map-target redesign (point the map at an unreachable target, respell at
+`CreateProcess`) and materially extending hook coverage.
+
+**Machine state.** Windows 11 Pro 26200, workspace and MinGW toolchain on `D:`
+(ReFS Dev Drive, 170–201 GB free), scratch/logs/census files on `C:`. No foreign
+`cargo`/`rustc` in this worktree's target dir during any measured run (a foreign
+`D:\ah\installer` build ran early in the session); `Win32_Processor` load 6 % at
+the start of the first bench run. Release binaries (`ah.exe`,
+`agentharborfs_interpose_shim.dll`, `agentharborfs-daemon.exe`,
+`agentharborfs-winfsp-host.exe`) were rebuilt from this tree before every run
+that used them (mtimes checked; hazard 3). **No wall-clock figure below is
+compared across runs**: every census run has the census, the op counters and
+per-hook shim logging on (hazards 15 and 20+). Every number is an operation or
+process **count**.
+
+#### The instrument
+
+- **Host side** — `AGENTHARBORFS_WINFSP_OP_CENSUS=<file>`
+  (`crates/agentharborfs-winfsp-host/src/op_counters.rs`, `census`): one row per
+  (originating pid, virtual path) with per-callback counts and the
+  pass-through/overlay split; the originating pid comes from
+  `FspFileSystemOperationProcessIdF` (valid for Create-kind requests; `0` for
+  handle-scoped callbacks). The host also records, **on first sight**, each
+  originating process's parent pid and image (`OpenProcess` +
+  `QueryFullProcessImageNameW` + `NtQueryInformationProcess`), because an
+  unshimmed process leaves no other trace. Zero-cost when the variable is
+  unset (one relaxed bool load; the path's UTF-8 conversion happens behind the
+  gate). The publisher is off the redirected drive by construction and its
+  interval stretches to keep it under 20 % of one thread.
+- **Shim side** — the per-process hook logs (`AGENTHARBORFS_INTERPOSE_LOG_DIR`)
+  plus two lines this entry added: `device-map status pid=… status=…` (the bind
+  outcome was never visible: the success line was emitted from inside the bind,
+  which runs before `log::init`, so it was silently dropped), and
+  `hook=shim:GetLongPathNameW` for the classifier's own `GetLongPathNameW` call
+  (see below).
+- **The join** — `bench/escape_census.py` (unit-tested by
+  `bench/test_escape_census.py`, run by `just test-bench-harness`). Joins at
+  (pid, path) granularity, attributes the kernel's image open inside
+  `NtCreateUserProcess` to the **creator** (that is where WinFsp attributes it),
+  and assigns every operation to exactly one cause; the per-cause totals are
+  asserted to sum to the census total.
+- **Inventory, not sample.** Every run below: `census_dropped_ops = 0`, and for
+  every censused callback the per-path rows sum to the aggregate counter of the
+  same name (the observer-effect check) — exactly for the probes; within 1–3
+  operations per callback for the Nim run, whose host `ah` terminates with
+  `TerminateProcess` before the final snapshot (new hazard 22).
+- **Regression test** —
+  `e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified`
+  (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`): a real
+  MinGW compile + link + run + an MSYS2 program from a forked shell, against a
+  dedicated host; asserts the inventory identity, that every shimmed process
+  bound the device map, and that **no** adapter operation from the sandbox tree
+  is unclassified (every one is hook-classified, the shim's own I/O, an image
+  load, or a process-startup directory open).
+
+#### Result 1 — a `gcc` compile: 54 % of adapter traffic is the shim's own I/O (lower bound), 4.5 % escapes
+
+`PROVED`. Command: `census-run.sh gcc2 cmd-gcc.sh` (scratch driver: `ah agent
+sandbox --fs-snapshots agentharborfs-interpose -- bash ./cmd.sh` with a fresh
+dedicated host; the workload is `gcc -O1 -c probe.c; gcc probe.o -o probe.exe;
+./probe.exe`), analyzed with `python3 bench/escape_census.py --census
+census.tsv --shim-logs logs --counters counters.txt`. 13 shimmed processes,
+33 766 adapter operations (identity exact on all 8 callbacks):
+
+| group                    | cause                                                            |    ops |  share |
+| ------------------------ | ---------------------------------------------------------------- | -----: | -----: |
+| hook-classified          | `classified` (pid-attributed)                                    |  6 870 | 20.3 % |
+|                          | `handle-scoped-named`                                            |  7 048 | 20.9 % |
+| **shim's own I/O**       | `shim-internal` (ancestors of what the classifier canonicalized) |  8 039 | 23.8 % |
+|                          | `handle-scoped-shim-internal`                                    | 10 228 | 30.3 % |
+| **never entered a hook** | `handle-scoped-spawn-image` (page-ins of spawned images)         |    991 |  2.9 % |
+|                          | `spawn-image` (kernel image open, creator's context)             |    430 |  1.3 % |
+|                          | `loader-image` (the injected shim DLLs themselves)               |     76 |  0.2 % |
+|                          | `startup-directory` (a process's cwd handle)                     |     14 | 0.04 % |
+| outside the tree         | `MsMpEng.exe` scanning spawned images; control file              |     70 |  0.2 % |
+
+The "escapes" are image loads and startup directories, **and nothing else** —
+no unhooked open of an ordinary file or directory anywhere.
+
+#### Result 2 — the shim's classifier walks every ancestor of every path, through the map
+
+`PROVED` by a controlled probe. `walk.exe` (scratch, MinGW-built, image on `C:`)
+calls one API in a loop against `D:\…\x86_64-w64-mingw32\include\stdio.h`
+(outside the workspace, on the redirected drive), each mode in its own process:
+
+| mode (100 calls)                  | shim hook lines | `shim:GetLongPathNameW` lines | pid-attributed adapter ops |
+| --------------------------------- | --------------: | ----------------------------: | -------------------------: |
+| nothing (process start/exit only) |              11 |                             5 |                          2 |
+| `GetFileAttributesW`              |             411 |                           205 |                      1 802 |
+| `GetLongPathNameW`                |           1 911 |                         1 405 |                     12 002 |
+
+plus 18 094 handle-scoped operations between them, **91.1 %** of the probe
+session's adapter traffic attributed to the shim's own I/O. The mechanism, in
+source: `canonicalize_for_daemon` (`agentharborfs-interpose-shim/src/windows/mod.rs`)
+calls `get_long_path_name` on **every** path it classifies, workspace or not, and
+that helper calls `GetLongPathNameW` **twice** (a size query, then the fill).
+`GetLongPathNameW` probes the full path and opens + enumerates the parent of
+every component that could be an 8.3 name. It runs inside a hook, so those
+nested opens pass the re-entrancy guard **unlogged** — which is why they looked,
+to every previous analysis, like traffic "no path hook sees".
+
+**The ablation, which makes the attribution exact rather than a lower bound.**
+A measurement-only shim build (not committed; `ablation-glpn.py` in the session
+scratch) that skips `GetLongPathNameW` unless the path contains `~` (every
+auto-generated 8.3 name does) and calls it once when it does, same workload,
+same session: `census-run.sh gcc-ablation cmd-gcc.sh … AGENTHARBORFS_INTERPOSE_SHIM_PATH=<ablation dll>`:
+
+|                          | adapter ops | `get_file_info` | `get_security_by_name` | `open` | `read_directory` | `read` |
+| ------------------------ | ----------: | --------------: | ---------------------: | -----: | ---------------: | -----: |
+| shipping shim            |  **33 766** |          12 595 |                  9 103 |  6 314 |            4 306 |  1 443 |
+| `GetLongPathNameW` gated |   **3 434** |             844 |                    843 |    316 |            **0** |  1 426 |
+
+**−89.8 % of adapter operations.** Data reads (`read`) are unchanged; every
+directory enumeration the adapter served came from the classifier. The walk also
+inflated rows the census had credited as hook-classified — `stdio.h` itself:
+36 → 6 opens — so the 54 % "shim's own I/O" share above is a lower bound and the
+true share, for this workload, is ~90 %. The compile still succeeded; the
+ablation's semantics are discussed under the recommendation.
+
+#### Result 3 — the Nim bootstrap
+
+`PROVED`. `python3 bench/ah_bench.py --projects nim-bootstrap --run-script
+<wrapper> --sandbox yes --fs agentharborfs-interpose --snapshot-modes none
+--warmup-level none --no-rebuild`, with `AGENTHARBORFS_FUSE_MOUNT_POINT` pointing
+at a private mount (dedicated host), census + counters + per-process shim logs
+on, `APPDATA`/`AH_HOME` isolated to scratch. The wrapper runs
+`bench-nim-bootstrap.sh` and then idles 60 s so the host publishes a final
+snapshot before `ah` terminates it. Run twice — with the shim as shipped
+before this entry's fix ("pre") and with it ("post") — every phase exiting 0
+both times. Rows restricted to the bench session's branch with `--branch`
+(hazard 23). 6 034 shim instances in both runs; ~6.5 M hook-log lines,
+1.6 GB of logs, 285 k (pre) / 366 k (post) census rows, 0 dropped.
+
+| cause                                                                  |    pre-fix ops |      share |   post-fix ops |      share |
+| ---------------------------------------------------------------------- | -------------: | ---------: | -------------: | ---------: |
+| **total adapter operations**                                           | **31 534 829** |            | **32 108 657** |            |
+| `classified`                                                           |      7 219 355 |     22.9 % |      7 318 208 |     22.8 % |
+| `handle-scoped-named`                                                  |     14 062 067 |     44.6 % |     14 214 200 |     44.3 % |
+| **= hook-classified**                                                  |     21 281 422 | **67.5 %** |     21 532 408 | **67.1 %** |
+| `shim-internal`                                                        |      7 727 769 |     24.5 % |      7 989 306 |     24.9 % |
+| `handle-scoped-shim-internal`                                          |      1 902 760 |      6.0 % |      1 943 774 |      6.1 % |
+| **= shim's own I/O (lower bound)**                                     |      9 630 529 | **30.5 %** |      9 933 080 | **30.9 %** |
+| `handle-scoped-spawn-image` (page-ins of `as`/`cc1`/`gcc` images)      |        415 369 |      1.3 % |        432 211 |      1.3 % |
+| `spawn-image` (kernel image open, creator's context)                   |        165 162 |      0.5 % |        171 802 |      0.5 % |
+| `loader-image` (materialized `0-nim.exe` copies, shim DLLs)            |          6 594 |     0.02 % |          6 118 |     0.02 % |
+| `shimmed-unhooked-other` — **all** interpose-backstore paths           |          6 377 |     0.02 % |          5 005 |     0.02 % |
+| `handle-scoped-unnamed` — **all** interpose-backstore paths            |          2 980 |     0.01 % |              0 |            |
+| `startup-directory`                                                    |             28 |            |            122 |            |
+| `unshimmed-in-sandbox-tree`                                            |          **0** |            |          **0** |            |
+| **= never entered a hook**                                             |        596 510 |  **1.9 %** |        615 258 |  **1.9 %** |
+| outside the tree (`MsMpEng.exe` 26–28 k, `svchost.exe` 240) + plumbing |         26 368 |      0.1 % |         27 911 |      0.1 % |
+
+Ranked by operation count, the causes of traffic that never entered a hook
+are: (1) the kernel's page-ins/queries on spawned toolchain images (1.3 %),
+(2) the kernel's image open itself, in the creator's context (0.5 %),
+(3) sandboxed `git`/`cc1`/`gcc`/`bash` naming paths **inside the interpose
+backstore** (0.02 %, incidental findings), (4) loader-mapped images — the
+materialized copies of workspace executables and the injected shim DLLs
+(0.02 %), (5) process-startup directory opens (< 0.001 %). **No unshimmed
+process inside the sandbox tree reached the adapter, and no ordinary file or
+directory was reached by an unhooked API in a shimmed process.** The
+brief's candidate causes — "child processes without the shim", "specific
+unhooked APIs" — measured at zero; "MSYS2 grandchildren missing the
+directory" is real but is a _coverage_ hole of the net (Result 4), not traffic
+the net absorbed.
+
+The shim's-own-I/O share (30.5 %) is a **lower bound** for the same reason as
+in Result 1: the walk also inflates rows credited as hook-classified, and the
+handle-scoped `read_directory` / `get_file_info` on toolchain directories
+(44 % of the total, 4.1 M `read_directory` alone) can only be joined by path.
+The ablation below measures it directly.
+
+**The Nim ablation.** Same command, same post-fix tree, with
+`AGENTHARBORFS_INTERPOSE_SHIM_PATH` pointing at the measurement-only shim that
+gates the classifier's `GetLongPathNameW` on `~` (Result 2). Every phase exited
+0 and the workspace stayed clean (the harness's `workspace modified` check
+fired in none of the three runs). The shim logged the same **3 569 554**
+`shim:GetLongPathNameW` calls in both runs — the same classification work,
+only the walk removed:
+
+|                                            | shipping (post-fix) | `GetLongPathNameW` gated |      change |
+| ------------------------------------------ | ------------------: | -----------------------: | ----------: |
+| **adapter operations**                     |      **32 108 657** |            **1 695 280** | **−94.7 %** |
+| `get_file_info`                            |          11 453 557 |                  727 583 |     −93.6 % |
+| `get_security_by_name`                     |           8 615 224 |                  502 049 |     −94.2 % |
+| `open`                                     |           6 897 881 |                  279 966 |     −95.9 % |
+| `read_directory`                           |           4 917 529 |                      104 |    −100.0 % |
+| `read`                                     |             221 543 |                  182 655 |     −17.6 % |
+| hook-classified (census join)              |          21 532 408 |                1 353 919 |             |
+| never entered a hook                       |             615 258 |                  233 361 |             |
+| bench wall-clock (instrumented, see below) |           1 904.9 s |                  939.4 s |       0.49× |
+
+So on the whole bootstrap **~95 % of all adapter operations are the
+classifier's walk** — including most of what the join had to credit as
+hook-classified or as image page-ins, because the walk's directory
+enumerations and repeated opens inflate those rows too. What is left is
+~1.36 M operations of genuine § 5.10 hand-back and ~0.23 M of image/loader
+residue. The wall-clock pair is from two consecutive runs with identical
+instrumentation (census, counters and per-hook logging all on) and is quoted
+only as indicative: one pair, ±25 % spread (hazard 1), instrumented — but a
+halving is well outside that spread.
+
+#### Result 4 — the § 5.8 net did not cover MSYS2 grandchildren; fixed
+
+`PROVED`, and this settles the 2026-09-17 entry's "`PROVED` § 5.8 coverage
+hole". With the new `device-map status` line, the pre-fix Nim run shows
+**700 of 6 034 shim instances (11.6 %) `not-configured`** — every one an
+MSYS2/Cygwin program (`bash.exe` 453 — fork children included —
+`cygwin-console-helper.exe` 157, `mkdir.exe` 15, `cut` 13, `date` 10, `grep`,
+`rm`, `tr`, `awk`, `du`, `head`, …) — while the native `gcc.exe`/`cc1.exe`
+beside them were `bound`. (Counted per shim instance, not per pid: 1 421 pids
+carried more than one log file in that run, and a per-pid tally undercounts —
+an early draft said 231 of 2 202, and the fix commit's message repeats that
+undercount.) MSYS2 builds a Cygwin
+child's environment block itself and drops `AGENTHARBORFS_DEVICE_MAP_DIRECTORY`,
+exactly as the 2026-09-17 entry inferred; the net therefore did not cover that
+whole class, and an unhooked syscall there resolved `D:` to the host volume.
+
+The fix is the one line that entry deferred: `ENV_DEVICE_MAP_DIRECTORY` added to
+`process_hooks::PROPAGATED_ENV_VARS`. It grants nothing a process could not
+already name — the bind opens the directory `DIRECTORY_TRAVERSE`-only and the
+launcher owns every object in it. Regression coverage, both proven to fail
+without the fix:
+
+- unit: `the_device_map_directory_is_reinjected_into_a_stripped_child_environment`
+  (`process_hooks.rs`), a caller-built environment block lacking the variable;
+- e2e: `e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified`
+  asserts every shimmed process reports `status=bound`. Against the pre-fix shim
+  it **fails**: `pid=19376 image=true.exe device-map status=not-configured`
+  (`just test-rust-package-focused ah-cli --test
+sandbox_workspace_agentharborfs_windows escape_census`); with the fix, 7/7 pass.
+
+Effect on the whole build (post-fix Nim census, same command, Result 3's
+table): **6 034 of 6 034 shim instances `bound`**; adapter operations
+31 534 829 → 32 108 657 (+1.8 %, the newly covered MSYS2 processes' own
+traffic now reaching the adapter); the cause composition is unchanged to
+within 0.4 points, and `unshimmed-in-sandbox-tree` stays 0. The Windows
+AgentHarborFS sandbox e2e suite with the fix: 42 of 45 pass; the 3 failures
+(`…_git_clone_creates_refs_directory`, `…_git_clone_existing_empty_directory`,
+`…_safety_net_off_bypasses_the_adapter_entirely` — its "pass-through > 50 % of
+adapter time" guard read 21–23 %) **fail identically with the fix ablated and
+with the shim built from the pre-census base commit `12927fde6`**
+(`AGENTHARBORFS_INTERPOSE_SHIM_PATH` pointed at it; `git`: `fatal: unable to
+get current working directory`), so they are pre-existing on this tree and
+host, not caused by this change. Not investigated here.
+
+#### Result 5 — the same walk dominates the shipping WinFsp transport
+
+`PROVED` for one workload. The interpose shim is injected into
+`agentharborfs-winfsp` sessions as well (§ 5.10: "The same shim DLL is
+injected into WinFsp-transport sessions"), and the 2026-09-17 entry measured
+the two arms issuing identical adapter loads (433 756 vs 433 805) without an
+explanation. Same `gcc` probe, `--fs-snapshots agentharborfs-winfsp`
+(`PROVIDER=agentharborfs-winfsp census-run.sh …`):
+
+| WinFsp transport         | adapter ops | `read_directory` | `get_security_by_name` | `open` | `read` |
+| ------------------------ | ----------: | ---------------: | ---------------------: | -----: | -----: |
+| shipping shim            |  **33 768** |            4 306 |                  9 104 |  6 315 |  1 443 |
+| `GetLongPathNameW` gated |   **3 435** |                0 |                    844 |    317 |  1 425 |
+
+**−89.8 %** on the transport that ships, workload succeeding — within 2
+operations of the interpose arm in both columns. The classifier's walk is
+therefore not an interpose-mode artifact: it is the bulk of the shipping
+posture's adapter traffic for this workload too, and the lever in the
+recommendation below applies to the product, not only to the instrument.
+
+#### Recommendation for the map-target redesign
+
+`INFERRED` from the measurements above; nothing below is implemented.
+
+1. **Hook coverage does not need material extension.** Across a whole Nim
+   bootstrap — ~6 000 shimmed process instances, csources clone, ~1 000
+   compiler invocations, git, the MSYS2 userland — no unshimmed sandbox
+   process and no unhooked API family reached the adapter. What never met a
+   hook is image traffic the kernel performs on the creator's behalf, the
+   loader mapping images that exist before any hook does, startup-directory
+   opens, and a 0.02 % sliver of backstore-path re-opens. That residue is
+   bounded and nameable, which is exactly the precondition the map-target
+   redesign needs.
+2. **But do the classifier fix first — it is most of the bill and needs no
+   redesign.** The single largest mechanism the net absorbs is the shim's own
+   `GetLongPathNameW` walk (gating it removed 89.8 % of a `gcc` compile's
+   adapter operations and 94.7 % of a whole Nim bootstrap's, with the build
+   still succeeding and the workspace still clean). The same gate removed 89.8 % on the
+   shipping WinFsp transport (Result 5), so this is a product fix, not only an
+   instrument fix. Candidate: call it only
+   when a component can be a short name (contains `~`), or on a volume with
+   8.3 generation disabled not at all, or respell the classifier's own call
+   past the map (the volume-GUID form § 5.10 already uses). This touches the
+   workspace-membership check's handling of short names, so it deserves its
+   own change, review and the census e2e test as its gate — not a ride-along
+   here. It also makes § 5.10's opt-in respelling worth re-measuring, because
+   the walk it could never reach would be gone.
+3. **Then the map-target redesign becomes viable** — point the map at an
+   unreachable target so it fails closed again, and respell at
+   `CreateProcess` so the kernel's image open of a `D:`-resident child
+   resolves on the host (the page-ins follow the handle). The census says
+   what that must cover and nothing more: (a) the child image open inside
+   `NtCreateUserProcess`; (b) the injected shim DLLs and materialized
+   executables, which live on `D:` in this layout; (c) the startup
+   directory; (d) whatever makes sandboxed `git`/`cc1` name backstore paths
+   (incidental findings). Everything else is already hook-classified and
+   would reach the host through § 5.10 respelling. The census e2e test is the
+   natural regression gate: its assertion 4 already enumerates the allowed
+   residue.
+4. **Keep the net ON meanwhile**, now that it covers MSYS2 processes too
+   (Result 4). The residual limit § 5.8 states — coverage equals shim
+   _injection_ coverage — held: every sandbox process that reached the
+   adapter had a shim.
+
+#### Corrections to earlier entries (each also annotated in place)
+
+- **O3 is refuted as stated.** "Most of the taxed operations are not visible to
+  path hooks": the operations missing from the hook log were overwhelmingly the
+  **shim's own** `GetLongPathNameW` walk, not the kernel's image traffic. The
+  kernel's image open and page-ins are real but are 1.8–4.2 % of adapter
+  operations (Results 1, 3).
+- **R3's measurement stands; its explanation does not.** Respelling the final
+  call did not help because the classifier's walk — which runs _before_ the
+  respelling, through the map — was left in place, not because the traffic was
+  invisible to hooks.
+- **The drive-letter discriminator** (2026-09-17, later) is still right that
+  `D:`-resident children are expensive and `C:`-resident ones are not, but its
+  mechanism was "image/DLL resolution through the redirected letter". It is
+  mostly the classifier walking every `D:` toolchain path each process names.
+- **The "~2517 operations per `gcc` spawn … overwhelming majority image/DLL
+  resolution"** attribution, same entry, is corrected the same way.
+- **`Local-Sandboxing-on-Windows.md` § 5.8 "Scope" and § 5.10 "Where the cost
+  actually is"** made the same image-load claim and are corrected there.
+- **The census module's own first draft** said "~433 000 adapter operations
+  across one Nim bootstrap". 433 756 was the 2026-09-17 posture-_probe_ arm (50
+  `gcc` spawns, 50 `true` spawns, 2×50 `test -f` and their mark sequences); a
+  whole Nim bootstrap is ~31.5 M. Fixed before commit.
+
+#### Incidental findings
+
+- **`FindFirstFileW` on an exact name fails for later entries of a large
+  pass-through directory.** In the sandbox, `FindFirstFileW("…\include\_mingw.h")`,
+  `accctrl.h`, `basetsd.h` succeed and `gdiplus.h`, `stdio.h`, `zmouse.h` fail with
+  `ERROR_FILE_NOT_FOUND` (2) — the directory has 1 911 entries; the same calls
+  succeed on the host. `GetLongPathNameW` fails the same way (it uses the same
+  lookup), so the classifier's walk also usually **fails** and falls back to the
+  un-resolved path — paying the full cost for nothing. `INFERRED` mechanism: the
+  adapter's `read_directory` for `BranchPassthrough` (`list_passthrough_dir` /
+  `emit_dir_entries`) ignores the pattern and pages by a byte-order marker, and
+  the WinFsp FSD's handling of a non-wildcard pattern across buffers does not
+  reach entries past the first buffer. Not fixed; needs its own test.
+- **Sandboxed `git` names interpose-backstore paths.** 9 357 Nim-run operations
+  (0.03 %) are unlogged opens/queries of `D:\AgentHarbor\agentharborfs-backstores\
+interpose-sessions\…\.git\config`, `tmp_pack_*`, `*.gch` by `git.exe`, `cc1.exe`,
+  `mkdir.exe` — objects whose real path only the forwarded handle knows. They
+  resolve read-only through the map. `INFERRED`: the shim's forwarded-handle
+  bookkeeping re-opening by backstore path; with the net OFF they would reach the
+  real backstore. Not investigated further.
+- **Windows Defender** (`MsMpEng.exe`) opens every newly executed image through
+  the mount: 26 066 operations (Nim run), all `gcc.exe`/`cc1.exe`/`as.exe`.
+
+#### New measurement hazards (fold into the list)
+
+20. **Any `just test-*` recipe kills a bench running in the same worktree.**
+    `scripts/cleanup-test-processes.sh`'s Windows startup sweep terminates every
+    `ah.exe`, `agentharborfs-winfsp-host.exe` and `agentharborfs-daemon.exe` whose
+    image is inside the worktree. A census bench died at 395 s with exit
+    `4294967295` this way. Never run a `just test-*` target while a bench cell
+    from the same checkout is running.
+21. **Debug `ah` injects the RELEASE shim.** `find_shim_library` searches
+    `target/release` before `target/debug`, so `just test-rust-package-focused
+ah-cli …` uses `target/release/agentharborfs_interpose_shim.dll` whenever one
+    exists. Rebuild the release shim (not only `build-interpose-test-binaries`)
+    before trusting an e2e result; hazard 3 is the same trap from the other side.
+22. **An `ah`-spawned host dies without a final flush.** `ah` stops its WinFsp
+    host with `TerminateProcess`, so the counters and census lose their last
+    interval. End a workload with a few seconds' idle (or use a dedicated
+    `WinFspHost`, as the e2e test does) before reading either.
+23. **A reused `AGENTHARBORFS_FUSE_MOUNT_POINT` merges sessions.** Two sandboxes
+    pointed at the same mount point share one host, one census and one counters
+    file (a probe landed in the Nim census this way). Each session is its own
+    branch; `bench/escape_census.py --branch <id>` separates them and the tool
+    warns when a census spans more than one.
+24. **MSYS2 splits `D:/…` PATH entries at the colon.** Prepend `$(cygpath -u …)`,
+    and verify `command -v` — a `D:/…` entry silently let the dev env's `C:` gcc
+    win.
+
+#### Where I may be wrong
+
+- Handle-scoped callbacks carry no pid, so they are joined by path across all
+  processes — the lenient direction; the ablation, not the attribution, is the
+  measurement to trust for the classifier's share.
+- The ablation gates on `~`. Custom 8.3 names without `~` exist only if an
+  administrator set them (`SetFileShortNameW` needs `SeRestorePrivilege`), and the
+  Dev Drive under test (ReFS) has no 8.3 names at all; on an NTFS volume with 8.3
+  generation enabled the gate is still correct for auto-generated names. The
+  ablation was measured, not shipped.
+- `startup-directory` is a shape (open-only, a workspace directory, no hook
+  named it), matched to "the process's current-directory handle" by inference:
+  one or two such rows per process, on the workspace root or the directory the
+  shim materialized an executable into.
+- One workload (plus the probes). `bench-llvm-subset` was not run.
