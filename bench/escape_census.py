@@ -417,6 +417,12 @@ class ShimInventory:
     canon_ancestors_anywhere: set[str] = field(default_factory=set)
     # workspace roots from the shims' `init pid= pipe= workdir=` lines
     workdirs: set[str] = field(default_factory=set)
+    # One (pid, log-file image, status) per `device-map status` line, i.e.
+    # per shim initialisation.  Counted per INSTANCE rather than per pid:
+    # a whole-build run reuses pids (1 421 of ~2 200 in one Nim bootstrap
+    # had more than one log file), so a per-pid tally lets a later bound
+    # process overwrite an earlier unbound one.
+    bind_instances: list[tuple[int, str, str]] = field(default_factory=list)
     lines: int = 0
 
 
@@ -457,6 +463,7 @@ def harvest_shim_logs(log_dir: Path) -> ShimInventory:
                         sm = _DEVICE_MAP_STATUS_RE.search(line)
                         if sm:
                             proc.device_map = sm.group(1)
+                            inv.bind_instances.append((pid, m.group("image").lower(), sm.group(1)))
                     elif "failed to bind private device map" in line:
                         proc.device_map = "failed"
                     elif " init pid=" in line and " workdir=" in line:
@@ -705,21 +712,21 @@ def render_report(
             agg = counters.get(op)
             w(f"  {op:24} census={censused:>10} aggregate={agg!s:>10} {'OK' if agg == censused else 'MISMATCH'}")
 
-    bound = Counter(p.device_map or "unreported" for p in inv.processes.values())
     w("")
-    w("device-map binding of shimmed processes: " + ", ".join(f"{k}={v}" for k, v in sorted(bound.items())))
-    unbound_images = Counter(
-        image_of(p.pid, census, inv) for p in inv.processes.values() if p.device_map != "bound"
-    )
-    if unbound_images:
-        w("  unbound, by image: " + ", ".join(f"{k}={v}" for k, v in unbound_images.most_common(top)))
-        parents = Counter(
-            image_of(p.ppid, census, inv) if p.ppid else "?"
-            for p in inv.processes.values()
-            if p.device_map != "bound"
+    if inv.bind_instances:
+        bound = Counter(status for _, _, status in inv.bind_instances)
+        w(
+            f"device-map binding, per shim instance ({len(inv.bind_instances)} instances in "
+            f"{len(inv.processes)} pids): " + ", ".join(f"{k}={v}" for k, v in sorted(bound.items()))
         )
-        w("  unbound, by parent image: " + ", ".join(f"{k}={v}" for k, v in parents.most_common(top)))
-
+        unbound_images = Counter(img for _, img, status in inv.bind_instances if status != "bound")
+        if unbound_images:
+            w("  unbound, by image: " + ", ".join(f"{k}={v}" for k, v in unbound_images.most_common(top)))
+    else:
+        w(
+            "device-map binding: no `device-map status` lines (a shim predating them, or "
+            "logs that could not be opened)"
+        )
     w("")
     w(f"adapter operations: total={dec.total_ops}  passthrough={dec.passthrough_ops}  overlay={dec.overlay_ops}")
     w("")
@@ -786,7 +793,7 @@ def decomposition_json(census: Census, inv: ShimInventory, dec: Decomposition) -
         },
         "escape_ops": sum(dec.by_cause[c]["ops"] for c in ESCAPE_CAUSES),
         "shimmed_processes": len(inv.processes),
-        "device_map": dict(Counter(p.device_map or "unreported" for p in inv.processes.values())),
+        "device_map": dict(Counter(status for _, _, status in inv.bind_instances)),
     }
 
 

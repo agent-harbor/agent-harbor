@@ -6067,7 +6067,13 @@ fn harvest_shim_logs(log_dir: &std::path::Path) -> ShimInventory {
                 } else if line.contains(" device-map status ") {
                     let status = shim_log_field(line, "status", None)
                         .map(|s| s.split_whitespace().next().unwrap_or("").to_string());
-                    inv.device_map.insert(pid, status);
+                    // Worst status wins: Windows reuses pids, and a later
+                    // bound process must not overwrite an earlier unbound
+                    // one that shared its pid (and so its map entry).
+                    let slot = inv.device_map.entry(pid).or_insert(None);
+                    if slot.as_deref().is_none_or(|s| s == "bound") {
+                        *slot = status;
+                    }
                 } else if line.contains(" init pid=") {
                     if let Some(wd) =
                         shim_log_field(line, "workdir", None).and_then(drive_relative_key)

@@ -203,6 +203,23 @@ class ClassificationTests(LoggedTestCase):
         self.assertIsNone(inv.processes[self.GCC].device_map)
         self.assertEqual(inv.processes[self.GCC].ppid, self.BASH)
 
+    def test_bind_status_is_counted_per_instance_when_pids_are_reused(self) -> None:
+        """Windows reuses pids within a build: an unbound MSYS2 `true.exe`
+        and a later bound `gcc.exe` can share one.  A per-pid tally lets the
+        second overwrite the first and hides the unbound process."""
+        logs = Path(tempfile.mkdtemp(prefix="escape-census-reuse-"))
+        (logs / "agentharborfs-shim-true.exe-77.log").write_text(
+            shim_line(77, "device-map status pid=77 status=not-configured"), encoding="utf-8"
+        )
+        (logs / "agentharborfs-shim-gcc.exe-77.log").write_text(
+            shim_line(77, "device-map status pid=77 status=bound"), encoding="utf-8"
+        )
+        inv = ec.harvest_shim_logs(logs)
+        self.assertEqual(len(inv.processes), 1)
+        self.assertEqual(
+            sorted(status for _, _, status in inv.bind_instances), ["bound", "not-configured"]
+        )
+
     def test_the_report_names_the_escape_total(self) -> None:
         census, inv = self._build()
         report = ec.render_report(census, inv, ec.decompose(census, inv), None, 5)
