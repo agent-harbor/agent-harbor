@@ -355,8 +355,9 @@ jobs:
 
   performance-tests:
     name: Performance Tests
-    # Timing-sensitive: `bare-metal` + `x86-64-v3` keep results on the GPU-host bare-metal class so timing budgets are measured on one hardware class.
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `bare-metal`: timing-sensitive; measured without container overhead.
+    # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
+    runs-on: [self-hosted, linux, x64, x86-64-v3, bare-metal]
     timeout-minutes: 10
     # Allow failure until Nix chromium compatibility is fixed (see PR #310)
     continue-on-error: true
