@@ -41,7 +41,8 @@ env:
 
 jobs:
   lint:
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
@@ -196,7 +197,9 @@ jobs:
 
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
-    runs-on: ubuntu-latest
+    # GitHub-hosted minutes are unavailable to this org; this job only emits JSON.
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
     steps:
@@ -213,10 +216,11 @@ jobs:
           # Generate matrix JSON
           matrix='{"include":['
 
-          # Linux shards use the one-shot GARM scale set. Each job gets a
-          # fresh Incus runner that is destroyed after completion.
+          # Linux shards take any Linux x64 runner (ephemeral GARM pools or
+          # persistent). The retired `eph-linux-x64` class name is served by
+          # no runner any more, so it would queue forever.
           for i in $(seq 1 $LINUX_SHARDS); do
-            matrix+='{"name":"x86_64-linux","runner":["eph-linux-x64"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
+            matrix+='{"name":"x86_64-linux","runner":["self-hosted","linux","x64"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
           done
 
           # macOS shards
@@ -237,6 +241,7 @@ jobs:
 
     name: Rust tests | ${{ matrix.name }} (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
     continue-on-error: ${{ matrix.allowedToFail }}
 
     # Enable worktree isolation to prevent cross-fire between concurrent CI runs.
@@ -414,7 +419,8 @@ jobs:
   commercial-platform-pg:
     name: Commercial platform Postgres tests
     # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 45
 
     steps:
       # The platform submodule is a private cross-repository checkout; the
@@ -488,7 +494,8 @@ jobs:
   rust-tests:
     name: Rust tests
     needs: [test, commercial-platform-pg]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     if: always()
     steps:
       - name: Check shard results
@@ -530,7 +537,7 @@ jobs:
   # --------------------------------------------------------------------------
   typescript:
     name: TypeScript tests | ${{ matrix.name }}
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     strategy:
@@ -585,7 +592,8 @@ jobs:
   typescript-tests:
     name: TypeScript tests
     needs: [typescript]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     if: always()
     steps:
       - name: Check suite results
@@ -599,7 +607,8 @@ jobs:
   report-skipped-tests:
     name: Report skipped tests
     needs: [test]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
     if: always() && github.event.pull_request.number
     permissions:
       contents: read
@@ -637,7 +646,8 @@ jobs:
 
   cloud-automation-mock:
     name: Cloud automation mock (headless)
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
     if: ${{ false }} # temporarily disabled
 
     steps:
@@ -665,7 +675,8 @@ jobs:
         run: just test-cloud-automation-playwright-mock
 
   commitlint:
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v5
@@ -687,7 +698,8 @@ jobs:
         run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
 
   webui:
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -725,7 +737,9 @@ jobs:
 
   editor-support-benchmarks:
     name: Editor support benchmarks (warning-only)
+    # Timing-sensitive: `bare-metal` + `x86-64-v3` keep results on the GPU-host bare-metal class so history stays comparable.
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 60
     continue-on-error: true
     env:
       AH_IDE_BENCH_FULL: '1'
@@ -969,7 +983,8 @@ jobs:
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
     name: Build Linux packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 150
 
     steps:
       - uses: actions/checkout@v5
@@ -1020,7 +1035,9 @@ jobs:
   verify-deb-packages:
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -1064,7 +1081,9 @@ jobs:
   verify-rpm-packages:
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -1106,7 +1125,9 @@ jobs:
   verify-archlinux-packages:
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v5
@@ -1139,7 +1160,9 @@ jobs:
   verify-alpine-packages:
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v5
@@ -1174,7 +1197,9 @@ jobs:
   verify-install-script:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

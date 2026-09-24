@@ -30,7 +30,8 @@ on:
 jobs:
   publish:
     name: Publish Release Assets
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 120
     permissions:
       contents: write
       actions: read

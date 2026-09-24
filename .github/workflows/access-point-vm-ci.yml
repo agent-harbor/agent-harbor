@@ -34,7 +34,9 @@ concurrency:
 jobs:
   access-point-vm:
     name: Real hosted access-point VM
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `bare-metal`: needs /dev/kvm; ephemeral runners have no nested KVM.
+    runs-on: [self-hosted, linux, x64, bare-metal]
+    timeout-minutes: 60
 
     steps:
       - name: Generate token for internal submodules

@@ -40,7 +40,8 @@ jobs:
     # marketplace CLIs with `--help`, without publishing anything, which is
     # what makes an environment change here checkable before a release tag
     # depends on it.
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
