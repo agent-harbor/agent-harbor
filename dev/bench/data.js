@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790231439045,
+  "lastUpdate": 1790244970249,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -10503,6 +10503,192 @@ window.BENCHMARK_DATA = {
             "value": 443.84,
             "unit": "ms",
             "extra": "444 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "b65f16c3b73b54d277edb2719f58adb57e8e45c7",
+          "message": "fix(fs-snapshots): stop reporting a provider the caller did not ask about\n\n`ah agent fs status` was the only `AgentCommands::Fs` subcommand not handed\n`cli.fs_snapshots` (`main.rs:509`, while `Branch`, `Workspace` and `Sandbox` all\nreceived it), so the global `--fs-snapshots` selector was accepted and silently\ndropped. Asking `--fs-snapshots zfs` on a host where ZFS is unusable printed\nthe **Git** provider and exited 0 — `supports_cow_overlay: false` reported to\nsomeone who asked for CoW isolation. `specs/CLI-FS-Snapshot-Provider-Selection.md`\n(\"Error semantics\") and `specs/CLI/server.md` both require an `error` field and\na non-zero exit here. `provider_for_kind(path, Auto)` delegates to\n`provider_for`, so the documented auto-detection path is unchanged.\n\nSecond, `provider_for` returns only the winner and discards every other\nprovider's notes, so a provider that was *found but refused* was invisible. On\nthis host ZFS reported \"ZFS dataset detected: rpool/userdata/home/zahary; the\nsnapshots daemon cannot manage this dataset: not within any allowed dataset\" —\nscored 0, lost to Git, and the CLI printed \"Git\" with no hint ZFS existed at\nall. New `ah_fs_snapshots::probe_all_providers` preserves those notes and the\ncommand now reports every probed provider. That is not a hypothetical: this\ncampaign had recorded ZFS as \"blocked, needs sudo\" on the strength of the\nmissing diagnostic, and the real answer was that the repo simply sat outside the\ndaemon's allowlist.\n\nThird, `filesystem_type` and `mount_point` were hardcoded `\"unknown\"` and\n`null`, which `milestones/MVP.status.md` still listed as outstanding work —\nwhile `ah health` had a working mount-table lookup in the same crate. That\nimplementation matched mount points by *textual* prefix, so `/home/zaharyother`\nmatched the `/home/zahary` mount and, being the longer match, won the\nlongest-prefix contest and reported the wrong filesystem. Both commands now\nshare `crate::mount_info`, which compares path components, decodes the kernel's\noctal escapes (`\\040` for a space in `/proc/self/mounts`, see `mangle()` in\n`fs/proc_namespace.c`) and canonicalizes once instead of once per mount line.\n\nAlso fixes a link in `docs/starting-points.md` to a migration that the earlier\nmigration flattening deleted. The `milestones/*.org` references to removed\nmigration files are left alone: they are records of what each milestone did,\nnot live links.\n\nRegressions, each confirmed to fail with its fix reverted:\n- `--fs-snapshots disable` must exit non-zero with an `error` field and no\n  `selected` key; `--fs-snapshots git` must report `requested: \"git\"`. Both pass\n  when the selector is dropped again only if the plumbing is restored.\n- every probed provider appears with non-empty `detection_notes`.\n- `filesystem_type` is not `\"unknown\"` and `mount_point` is a real ancestor.\n- `/home/zaharyother` resolves to `/home` and not to the `/home/zahary` mount.\n- the selection rule rejects an all-unusable provider set and keeps the earlier\n  provider on a tie.\n\nThe selection-rule tests are unit tests against a new pure `select_best_index`\nrather than integration tests against `provider_for`: an earlier attempt at the\nlatter passed even with the rule mutated to select a zero-scoring provider,\nbecause AgentHarborFS always scores at least 5 on Linux and the all-unusable\nbranch is unreachable through the public API. The overclaiming test was deleted\nrather than kept.\n\nThe two vacuous `ah health` detection tests (`if let Some(x) = ... { assert }`,\nwhich asserted nothing when detection returned `None`) now assert\nunconditionally.\n\nah-fs-snapshots 234/234, ah-cli fs status 5/5, mount_info 7/7, health 47/47,\nall 0 skipped. The 8 remaining `ah-cli` package failures are pre-existing and\nwere reproduced with these documentation edits reverted; they trace to\n`401c94800c`'s specs/milestones restructure and to missing `CLI.md` /\n`Packaging.md` sections.\n\nCo-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>",
+          "timestamp": "2026-09-24T12:17:03+03:00",
+          "tree_id": "44232ed551d062808b55c0cdbce989f0c9a74dbc",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/b65f16c3b73b54d277edb2719f58adb57e8e45c7"
+        },
+        "date": 1790244967413,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 4814.11,
+            "unit": "ms",
+            "extra": "4814 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 4814.11,
+            "unit": "ms",
+            "extra": "4814 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 4923.62,
+            "unit": "ms",
+            "extra": "4924 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 13.2,
+            "unit": "ms",
+            "extra": "13 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 4887.05,
+            "unit": "ms",
+            "extra": "4887 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 22.06,
+            "unit": "ms",
+            "extra": "22 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 316.17,
+            "unit": "ms",
+            "extra": "316 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 316.17,
+            "unit": "ms",
+            "extra": "316 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 857.28,
+            "unit": "ms",
+            "extra": "857 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 147.29,
+            "unit": "ms",
+            "extra": "147 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 248.23,
+            "unit": "ms",
+            "extra": "248 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 450.47,
+            "unit": "ms",
+            "extra": "450 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 329.39,
+            "unit": "ms",
+            "extra": "329 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 329.39,
+            "unit": "ms",
+            "extra": "329 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 864.32,
+            "unit": "ms",
+            "extra": "864 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 150.28,
+            "unit": "ms",
+            "extra": "150 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 278.5,
+            "unit": "ms",
+            "extra": "278 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 425.9,
+            "unit": "ms",
+            "extra": "426 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
