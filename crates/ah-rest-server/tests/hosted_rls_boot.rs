@@ -1051,6 +1051,161 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
     );
 }
 
+/// The unserved tenant relations (base-local `agents` and `runtimes`, and the
+/// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
+/// `org_cell_route_cache` and `org_cell_route_history`) are forced-RLS with no
+/// serving authority by ah-migrate convergence only, so the product boot
+/// posture check is the only thing that notices drift. Independent drifts,
+/// one at a time, each reverted exactly. Base-local class: `agents` RLS no
+/// longer FORCED, a request SELECT on `agents`, request USAGE on the
+/// `runtimes` id sequence, and a column-only request SELECT on `runtimes`
+/// (outside the table ACL). Durable-HA class: a request SELECT on `shards`, a
+/// platform-worker SELECT on `operations`, a stale permissive policy on
+/// `org_cell_routes`, PUBLIC SELECT on `org_cell_route_cache`, and RLS
+/// disabled on `org_cell_route_history`. Each must refuse the real hosted
+/// boot naming the relation; the reverted catalog must boot again, so the
+/// refusals are attributable to the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_unserved_tenant_relation() {
+    let mut log = FailureLog::new("unserved-tenant-relation-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_unserved_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // (relation, drift, exact revert)
+    let drifts = [
+        (
+            "agents",
+            "ALTER TABLE public.agents NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.agents FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "agents",
+            format!("GRANT SELECT ON TABLE public.agents TO {}", names.request),
+            format!(
+                "REVOKE SELECT ON TABLE public.agents FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "runtimes",
+            format!(
+                "GRANT USAGE ON SEQUENCE public.runtimes_id_seq TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE USAGE ON SEQUENCE public.runtimes_id_seq FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "runtimes",
+            format!(
+                "GRANT SELECT (org_id) ON TABLE public.runtimes TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT (org_id) ON TABLE public.runtimes FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "shards",
+            format!("GRANT SELECT ON TABLE public.shards TO {}", names.request),
+            format!(
+                "REVOKE SELECT ON TABLE public.shards FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "operations",
+            format!(
+                "GRANT SELECT ON TABLE public.operations TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.operations FROM {}",
+                names.worker
+            ),
+        ),
+        (
+            "org_cell_routes",
+            "CREATE POLICY stale_permissive_route_policy ON public.org_cell_routes \
+               USING (true) WITH CHECK (true)"
+                .to_string(),
+            "DROP POLICY stale_permissive_route_policy ON public.org_cell_routes".to_string(),
+        ),
+        (
+            "org_cell_route_cache",
+            "GRANT SELECT ON TABLE public.org_cell_route_cache TO PUBLIC".to_string(),
+            "REVOKE SELECT ON TABLE public.org_cell_route_cache FROM PUBLIC".to_string(),
+        ),
+        (
+            "org_cell_route_history",
+            "ALTER TABLE public.org_cell_route_history DISABLE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.org_cell_route_history ENABLE ROW LEVEL SECURITY".to_string(),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (table, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift on {table}: {error}"));
+        admin.close().await;
+        refusals.push((*table, drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (table, drift, error) in refusals {
+        let error = error
+            .unwrap_or_else(|| panic!("drift `{drift}` on `{table}` must refuse hosted startup"));
+        assert!(
+            error.contains(&format!("no-request-access tenant relation `{table}`"))
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name the drifted relation `{table}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) agents/runtimes/operations/shards/org_cell_* catalog must boot"
+    );
+}
+
 /// `share_grants` and its SECURITY DEFINER permalink resolver are converged
 /// by ah-migrate only, so the product boot posture check is the only thing
 /// that notices drift. Independent drifts, one at a time, each reverted

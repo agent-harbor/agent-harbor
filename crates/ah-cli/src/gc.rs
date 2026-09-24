@@ -2406,11 +2406,20 @@ fn parse_zfs_gc_authority(output: &str, name: &str) -> std::result::Result<ZfsGc
     {
         return Err(format!("incomplete or unexpected ZFS authority for {name}"));
     }
+    // Only a locally-set property authorizes anything: an inherited value would
+    // let a marker on an ancestor dataset speak for a descendant AH never
+    // created. `zfs get` reports an unset property with source `-`, which is a
+    // different situation from an inherited one and has to say so — an operator
+    // told "inherited" goes looking up the dataset tree for a value that is not
+    // there at all.
     let local = |property: &str| -> std::result::Result<&str, String> {
         match values.get(property) {
             Some(&(value, "local")) if !value.is_empty() && value != "-" => Ok(value),
+            Some(&(value, "-")) if value.is_empty() || value == "-" => {
+                Err(format!("{property} is not set on {name}"))
+            }
             Some(&(_, source)) if source != "local" => Err(format!(
-                "{property} is inherited rather than locally set on {name}"
+                "{property} is set with source {source:?} rather than locally on {name}"
             )),
             _ => Err(format!("{property} is missing on {name}")),
         }
@@ -4037,6 +4046,59 @@ mod zfs_gc_tests {
              ah:lease-expires\t{expiry}\t{source}\n\
              ah:lifecycle\t{lifecycle}\t{source}\n"
         )
+    }
+
+    /// A dataset with no AH properties at all must be refused, and must be told
+    /// apart from one whose properties are merely inherited.
+    ///
+    /// `zfs get` reports an unset property with source `-`. Reporting that as
+    /// "inherited rather than locally set" sends an operator up the dataset tree
+    /// looking for a value that was never set anywhere — and this is the message
+    /// printed for every one of the developer's own datasets when
+    /// `ah gc zfs-snapshots` runs without `--dataset-prefix`, because the
+    /// inventory enumerates the whole pool and lets this check reject them.
+    #[test]
+    fn an_unset_authority_property_is_reported_as_unset_not_inherited() {
+        let unset = "ah:owner\t-\t-\n\
+                     ah:branch\t-\t-\n\
+                     ah:lease-id\t-\t-\n\
+                     ah:lease-expires\t-\t-\n\
+                     ah:lifecycle\t-\t-\n\
+                     origin\t-\t-\n\
+                     creation\t1669390716\t-\n";
+        let error = parse_zfs_gc_authority(unset, "rpool/userdata/home/developer")
+            .expect_err("a dataset with no AH properties must be refused");
+        assert!(
+            error.contains("is not set on"),
+            "expected an \"is not set\" reason, got {error:?}"
+        );
+        assert!(
+            !error.contains("inherited"),
+            "an unset property must not be described as inherited: {error:?}"
+        );
+    }
+
+    /// A genuinely inherited property is still refused — a marker on an ancestor
+    /// must not authorize destroying a descendant AH never created — and says so.
+    #[test]
+    fn an_inherited_authority_property_is_refused_and_named_as_inherited() {
+        let inherited = "ah:owner\tah-local\tinherited from rpool\n\
+                         ah:branch\tbranch-x\tinherited from rpool\n\
+                         ah:lease-id\tlease-x\tinherited from rpool\n\
+                         ah:lease-expires\t1790349326\tinherited from rpool\n\
+                         ah:lifecycle\tephemeral-workspace\tinherited from rpool\n\
+                         origin\t-\t-\n\
+                         creation\t1669390716\t-\n";
+        let error = parse_zfs_gc_authority(inherited, "rpool/child")
+            .expect_err("an inherited marker must not authorize destruction");
+        assert!(
+            error.contains("rather than locally"),
+            "expected the reason to name the non-local source, got {error:?}"
+        );
+        assert!(
+            !error.contains("is not set on"),
+            "an inherited property is set, just not locally: {error:?}"
+        );
     }
 
     fn test_log(name: &str) -> std::fs::File {

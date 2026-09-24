@@ -48,9 +48,22 @@ type SessionSupervisionLedgerPosture = (bool, bool, bool, bool, bool, bool, bool
 /// probe: RLS enabled, RLS forced, safe owner, exact tenant policy, exact
 /// maintenance policy, exact definer-owner resolver policy (vacuously true
 /// when none is expected), exact policy count, exact effective grants, exact
-/// direct ACL, owned sequences without any non-owner authority.
-type SignedRequestTenantRelationPosture =
-    (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool);
+/// direct ACL, owned sequences without any non-owner authority, no column
+/// privilege for any role (vacuously true unless the relation is expected to
+/// grant the request role nothing).
+type SignedRequestTenantRelationPosture = (
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+);
 
 /// Boolean columns returned by the share-grant resolver posture probe:
 /// exactly one routine of that name, SECURITY DEFINER, owned by the platform
@@ -78,6 +91,25 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 5] = [
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
+];
+
+/// Genesis tenant relations that no hosted serving path touches: the
+/// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the
+/// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
+/// `org_cell_route_cache` and `org_cell_route_history` (local daemon and HA
+/// harness stores only). ah-migrate converges them to the forced tenant floor
+/// with no serving authority (`UNSERVED_TENANT_TABLES` in
+/// `crates/ah-migrate/src/lib.rs`): the request role holds no table, column or
+/// sequence privilege, neither worker principal holds any, and maintenance
+/// keeps only its gated SELECT.
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 7] = [
+    "agents",
+    "runtimes",
+    "operations",
+    "shards",
+    "org_cell_routes",
+    "org_cell_route_cache",
+    "org_cell_route_history",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -935,6 +967,23 @@ async fn validate_real_hosted_session_delivery_posture(
         .await?;
     }
 
+    // Tenant relations no hosted path reads or writes: a drift back to
+    // unforced RLS, or any serving authority at all, refuses startup rather
+    // than expose cross-tenant agents, runtimes or durable-HA control-plane
+    // rows to the request login.
+    for unserved_table in REAL_HOSTED_UNSERVED_TENANT_TABLES {
+        validate_real_hosted_signed_request_tenant_relation(
+            pool,
+            names,
+            delivery_worker_role,
+            unserved_table,
+            "",
+            "",
+            None,
+        )
+        .await?;
+    }
+
     // `share_grants` holds live permalink capability tokens. The same forced
     // floor, plus the SELECT-only policy and SELECT grant through which the
     // resolver's NOLOGIN owner reads it, and the resolver's own hardening.
@@ -1045,6 +1094,13 @@ async fn validate_real_hosted_share_grant_resolver(
 /// scoped to the platform schema-owner role that owns a SECURITY DEFINER
 /// resolver, and that role holds a non-grantable direct SELECT (unless it owns
 /// the relation). Without it, neither is allowed.
+///
+/// An empty `request_privileges` is the no-request-access mode used for
+/// [`REAL_HOSTED_UNSERVED_TENANT_TABLES`]: besides no table privilege, no
+/// role (the request role, a worker, PUBLIC or any other) may hold a column
+/// privilege on the relation, since column grants sit outside the table ACL
+/// the other checks inspect. With a non-empty set this column check is
+/// vacuous, so the signed-request relations are checked exactly as before.
 async fn validate_real_hosted_signed_request_tenant_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
@@ -1054,6 +1110,11 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     request_sequence_privileges: &str,
     owner_resolver_policy: Option<&str>,
 ) -> Result<()> {
+    let relation_kind = if request_privileges.is_empty() {
+        "no-request-access tenant relation"
+    } else {
+        "signed-request tenant relation"
+    };
     let posture: Option<SignedRequestTenantRelationPosture> = sqlx::query_as(
         "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
            relation_owner.rolname NOT IN ($2, $3, $5, $6), \
@@ -1130,7 +1191,12 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                      sequence.relacl, acldefault('s', sequence.relowner))) privilege \
                    WHERE privilege.grantee <> sequence.relowner \
                      AND (privilege.is_grantable \
-                          OR privilege.grantee <> ($2::name)::regrole::oid)))) \
+                          OR privilege.grantee <> ($2::name)::regrole::oid)))), \
+           $7 <> '' OR NOT EXISTS (SELECT 1 \
+             FROM pg_catalog.pg_attribute attribute \
+             CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+             WHERE attribute.attrelid = relation.oid \
+               AND privilege.grantee <> relation.relowner) \
          FROM pg_catalog.pg_class relation \
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
@@ -1150,9 +1216,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     .bind(request_sequence_privileges)
     .fetch_optional(pool)
     .await
-    .with_context(|| {
-        format!("inspect signed-request tenant relation posture for {tenant_table}")
-    })?;
+    .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;
     let Some((
         rls,
         forced,
@@ -1164,10 +1228,11 @@ async fn validate_real_hosted_signed_request_tenant_relation(
         grants,
         exact_acl,
         sequence_acl,
+        column_acl,
     )) = posture
     else {
         anyhow::bail!(
-            "real-hosted signed-request tenant relation `{tenant_table}` is absent; refusing production startup"
+            "real-hosted {relation_kind} `{tenant_table}` is absent; refusing production startup"
         );
     };
     if !(rls
@@ -1179,15 +1244,16 @@ async fn validate_real_hosted_signed_request_tenant_relation(
         && exact_policy_set
         && grants
         && exact_acl
-        && sequence_acl)
+        && sequence_acl
+        && column_acl)
     {
         anyhow::bail!(
-            "real-hosted signed-request tenant relation `{tenant_table}` lacks exact forced-RLS \
+            "real-hosted {relation_kind} `{tenant_table}` lacks exact forced-RLS \
              policies/grants (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
              tenant_policy={tenant_policy}, maintenance_policy={maintenance_policy}, \
              resolver_policy={resolver_policy}, exact_policy_set={exact_policy_set}, \
-             grants={grants}, exact_acl={exact_acl}, sequence_acl={sequence_acl}); \
-             refusing production startup"
+             grants={grants}, exact_acl={exact_acl}, sequence_acl={sequence_acl}, \
+             column_acl={column_acl}); refusing production startup"
         );
     }
     Ok(())

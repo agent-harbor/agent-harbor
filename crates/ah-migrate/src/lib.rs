@@ -305,6 +305,55 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 5] = [
     ("policy_decision_log", "SELECT, INSERT"),
 ];
 
+/// Product genesis tenant relations that no hosted serving path reads or
+/// writes, so no serving principal gets any authority on them. Each takes the
+/// forced tenant floor (the signed-org `ah_tenant_isolation` policy and the
+/// gated `ah_maintenance_read` policy), maintenance keeps its gated SELECT,
+/// and the request login, the platform worker and the delivery worker hold
+/// nothing. Least privilege here also fails closed: a future hosted accessor
+/// gets "permission denied" until it is designed, signed and granted, rather
+/// than an unsigned read that silently sees no row.
+///
+/// Base-local tables (State-Persistence.md base schema), whose only accessors
+/// are the SQLite local-mode stores:
+///
+/// * `agents`: `AgentStore`, used by the CLI task tracker
+///   (`ah_core::DatabaseManager`) on the local SQLite database;
+/// * `runtimes`: `RuntimeStore`, used the same way.
+///
+/// The hosted `sessions.agent_id`/`runtime_id` foreign keys still resolve:
+/// PostgreSQL's referential-integrity checks run as the referenced table's
+/// owner and are not subject to row security.
+///
+/// Durable-HA control-plane tables (Durable-Execution-State-and-HA.md §4),
+/// whose stores run only in the local daemon on SQLite and in the HA check
+/// harnesses on a genesis-only PostgreSQL database, never against a hosted
+/// database converged here:
+///
+/// * `operations`: the operations outbox (`OperationsStore`);
+/// * `shards`: team-shard ownership and fencing (`ShardStore`, and the
+///   `SessionEventStore::append_fenced` epoch fence);
+/// * `org_cell_routes`, `org_cell_route_cache`, `org_cell_route_history`: the
+///   deferred org-to-cell directory (`OrgCellDirectory`).
+///
+/// The real-hosted boot posture check in
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
+const UNSERVED_TENANT_TABLES: [&str; 7] = [
+    "agents",
+    "runtimes",
+    "operations",
+    "shards",
+    "org_cell_routes",
+    "org_cell_route_cache",
+    "org_cell_route_history",
+];
+
+/// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
+/// sequence. Nothing hosted inserts into them, so convergence strips every
+/// non-owner grantee from the sequence, including the request USAGE/SELECT
+/// the platform's schema-wide pass grants.
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 2] = ["agents", "runtimes"];
+
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
 /// capability grants). `ShareGrantStore` mints (INSERT), lists and checks
 /// ownership (SELECT) and revokes by setting `revoked_at` (UPDATE), each in
@@ -330,7 +379,10 @@ async fn converge_forced_tenant_isolation(
     // Own the complete direct ACL, including roles left behind by an older
     // or interrupted rollout. Revoking only today's known principals would
     // make startup correctly fail on drift but leave a subsequent
-    // authoritative migration unable to repair it.
+    // authoritative migration unable to repair it. A role holding only
+    // column privileges appears in no relation ACL entry, so column ACL
+    // grantees are revoked too (a table-level REVOKE ALL also revokes the
+    // role's column privileges, as REVOKE ... FROM PUBLIC does for PUBLIC).
     sqlx::raw_sql(&format!(
         "REVOKE ALL ON TABLE {table} FROM PUBLIC; \
          DO $ah_tenant_acl$ \
@@ -338,12 +390,21 @@ async fn converge_forced_tenant_isolation(
          BEGIN \
            FOR grantee_role IN \
              SELECT DISTINCT role.rolname \
-             FROM pg_catalog.pg_class relation \
-             CROSS JOIN LATERAL aclexplode(COALESCE( \
-               relation.relacl, acldefault('r', relation.relowner))) privilege \
-             JOIN pg_catalog.pg_roles role ON role.oid = privilege.grantee \
-             WHERE relation.oid = '{table}'::regclass \
-               AND privilege.grantee <> relation.relowner \
+             FROM ( \
+               SELECT privilege.grantee \
+               FROM pg_catalog.pg_class relation \
+               CROSS JOIN LATERAL aclexplode(COALESCE( \
+                 relation.relacl, acldefault('r', relation.relowner))) privilege \
+               WHERE relation.oid = '{table}'::regclass \
+                 AND privilege.grantee <> relation.relowner \
+               UNION \
+               SELECT privilege.grantee \
+               FROM pg_catalog.pg_attribute attribute \
+               JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+               CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+               WHERE attribute.attrelid = '{table}'::regclass \
+                 AND privilege.grantee <> relation.relowner) grantee \
+             JOIN pg_catalog.pg_roles role ON role.oid = grantee.grantee \
            LOOP \
              EXECUTE pg_catalog.format( \
                'REVOKE ALL ON TABLE {table} FROM %I', grantee_role); \
@@ -998,6 +1059,33 @@ async fn converge_session_delivery_policy(
                 .await?;
                 converge_share_grant_resolver(transaction.as_mut(), &schema, &owner, &request)
                     .await?;
+
+                // Tenant tables no hosted path touches: the forced floor with
+                // maintenance's gated SELECT and no serving authority at all.
+                for unserved_table in UNSERVED_TENANT_TABLES {
+                    let unserved_table = format!("{schema}.\"{unserved_table}\"");
+                    converge_forced_tenant_isolation(
+                        transaction.as_mut(),
+                        &unserved_table,
+                        &security_schema,
+                        &maintenance,
+                    )
+                    .await?;
+                    sqlx::query(&format!(
+                        "GRANT SELECT ON TABLE {unserved_table} TO {maintenance}"
+                    ))
+                    .execute(transaction.as_mut())
+                    .await?;
+                }
+                for unserved_table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {
+                    converge_owned_sequence_acl(
+                        transaction.as_mut(),
+                        &format!("{schema}.\"{unserved_table}\""),
+                        "id",
+                        None,
+                    )
+                    .await?;
+                }
 
                 // `start_token_uses` is the chat start-token JTI anti-replay
                 // set. The platform keeps it out of org RLS on purpose as a
