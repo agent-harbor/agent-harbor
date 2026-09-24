@@ -63,11 +63,16 @@ type ShareGrantResolverPosture = (bool, bool, bool, bool, bool, bool, bool, bool
 /// hosted accessor runs in the signed tenant transaction. ah-migrate converges
 /// them to the forced tenant floor (`REQUEST_SIGNED_TENANT_TABLES` in
 /// `crates/ah-migrate/src/lib.rs`); each entry is the exact effective request
-/// privilege set, sorted and comma-separated. `events` has no hosted writer,
-/// so the request role only reads it.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str); 2] = [
-    ("drafts", "DELETE,INSERT,SELECT,UPDATE"),
-    ("events", "SELECT"),
+/// privilege set and the request role's exact direct privilege set on every
+/// sequence the relation owns, both sorted and comma-separated (an empty set
+/// means no non-owner grantee at all). `events` has no hosted writer, so the
+/// request role only reads it and gets nothing on its id sequence.
+/// `login_requests` is never deleted, and its inserts draw from the owned
+/// `login_requests_id_seq`.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 3] = [
+    ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("events", "SELECT", ""),
+    ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -909,13 +914,16 @@ async fn validate_real_hosted_session_delivery_posture(
     // Nothing else asserts these relations at boot either: a drift back to
     // unforced RLS or widened authority must refuse startup rather than serve
     // cross-tenant drafts or session events.
-    for (tenant_table, request_privileges) in REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES {
+    for (tenant_table, request_privileges, request_sequence_privileges) in
+        REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES
+    {
         validate_real_hosted_signed_request_tenant_relation(
             pool,
             names,
             delivery_worker_role,
             tenant_table,
             request_privileges,
+            request_sequence_privileges,
             None,
         )
         .await?;
@@ -930,6 +938,7 @@ async fn validate_real_hosted_session_delivery_posture(
         delivery_worker_role,
         "share_grants",
         REAL_HOSTED_SHARE_GRANTS_REQUEST_PRIVILEGES,
+        "",
         Some(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY),
     )
     .await?;
@@ -1021,8 +1030,9 @@ async fn validate_real_hosted_share_grant_resolver(
 /// signed-org `ah_tenant_isolation` policy and the gated, SELECT-only
 /// `ah_maintenance_read` policy; the listed request privileges and nothing
 /// more; maintenance SELECT only; no authority for either worker principal;
-/// no other direct grantee; and no non-owner authority on any sequence the
-/// relation owns.
+/// no other direct grantee; and, on every sequence the relation owns, no
+/// non-owner authority beyond exactly `request_sequence_privileges`, held
+/// directly and without grant option by the request role.
 ///
 /// With `owner_resolver_policy`, the relation additionally carries exactly one
 /// more policy of that name, SELECT-only (`USING (true)`, no WITH CHECK) and
@@ -1035,6 +1045,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     delivery_worker_role: &str,
     tenant_table: &str,
     request_privileges: &str,
+    request_sequence_privileges: &str,
     owner_resolver_policy: Option<&str>,
 ) -> Result<()> {
     let posture: Option<SignedRequestTenantRelationPosture> = sqlx::query_as(
@@ -1098,14 +1109,22 @@ async fn validate_real_hosted_signed_request_tenant_relation(
            NOT EXISTS (SELECT 1 \
              FROM pg_catalog.pg_depend dependency \
              JOIN pg_catalog.pg_class sequence ON sequence.oid = dependency.objid \
-             CROSS JOIN LATERAL aclexplode(COALESCE( \
-               sequence.relacl, acldefault('s', sequence.relowner))) privilege \
              WHERE dependency.classid = 'pg_catalog.pg_class'::regclass \
                AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
                AND dependency.refobjid = relation.oid \
                AND dependency.deptype IN ('a', 'i') \
                AND sequence.relkind = 'S' \
-               AND privilege.grantee <> sequence.relowner) \
+               AND (COALESCE((SELECT string_agg(privilege.privilege_type, ',' \
+                                                ORDER BY privilege.privilege_type) \
+                     FROM aclexplode(COALESCE( \
+                       sequence.relacl, acldefault('s', sequence.relowner))) privilege \
+                     WHERE privilege.grantee <> sequence.relowner), '') <> $11 \
+                 OR EXISTS (SELECT 1 \
+                   FROM aclexplode(COALESCE( \
+                     sequence.relacl, acldefault('s', sequence.relowner))) privilege \
+                   WHERE privilege.grantee <> sequence.relowner \
+                     AND (privilege.is_grantable \
+                          OR privilege.grantee <> ($2::name)::regrole::oid)))) \
          FROM pg_catalog.pg_class relation \
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
@@ -1122,6 +1141,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     .bind(owner_resolver_policy.is_some())
     .bind(owner_resolver_policy.unwrap_or(""))
     .bind(&names.owner)
+    .bind(request_sequence_privileges)
     .fetch_optional(pool)
     .await
     .with_context(|| {

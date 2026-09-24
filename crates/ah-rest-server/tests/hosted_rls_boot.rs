@@ -803,13 +803,19 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
     );
 }
 
-/// `drafts` and `events` are forced-RLS by ah-migrate convergence only, like
-/// the ledgers, so the product boot posture check is the only thing that
-/// notices drift. Three independent drifts, one at a time: `drafts` RLS no
-/// longer FORCED, a widened request grant on the read-only `events` table, and
-/// request authority on the `events` id sequence nobody may use. Each must
-/// refuse the real hosted boot naming the relation; the reverted catalog must
-/// boot again, so the refusals are attributable to the drift.
+/// `drafts`, `events` and `login_requests` are forced-RLS by ah-migrate
+/// convergence only, like the ledgers, so the product boot posture check is
+/// the only thing that notices drift. Independent drifts, one at a time:
+/// `drafts` RLS no longer FORCED, a widened request grant on the read-only
+/// `events` table, and request authority on the `events` id sequence nobody
+/// may use; `login_requests` RLS no longer FORCED, a request DELETE, the
+/// request role's USAGE on `login_requests_id_seq` taken away (its inserts
+/// would fail), a widened request UPDATE on that sequence, PUBLIC USAGE on it,
+/// and the request's USAGE/SELECT on it held WITH GRANT OPTION; and that same
+/// USAGE/SELECT on the `events` id sequence, which the `login_requests`
+/// allowance must not extend to. Each must refuse the real hosted boot naming
+/// the relation; the reverted
+/// catalog must boot again, so the refusals are attributable to the drift.
 #[tokio::test]
 async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
     let mut log = FailureLog::new("signed-request-tenant-relation-drift-refusal");
@@ -848,6 +854,75 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
             ),
             format!(
                 "REVOKE USAGE ON SEQUENCE public.events_id_seq FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "login_requests",
+            "ALTER TABLE public.login_requests NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.login_requests FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "login_requests",
+            format!(
+                "GRANT DELETE ON TABLE public.login_requests TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.login_requests FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "login_requests",
+            format!(
+                "REVOKE USAGE ON SEQUENCE public.login_requests_id_seq FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT USAGE ON SEQUENCE public.login_requests_id_seq TO {}",
+                names.request
+            ),
+        ),
+        (
+            "login_requests",
+            format!(
+                "GRANT UPDATE ON SEQUENCE public.login_requests_id_seq TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON SEQUENCE public.login_requests_id_seq FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "login_requests",
+            "GRANT USAGE ON SEQUENCE public.login_requests_id_seq TO PUBLIC".to_string(),
+            "REVOKE USAGE ON SEQUENCE public.login_requests_id_seq FROM PUBLIC".to_string(),
+        ),
+        (
+            "login_requests",
+            format!(
+                "GRANT USAGE, SELECT ON SEQUENCE public.login_requests_id_seq TO {} \
+                 WITH GRANT OPTION",
+                names.request
+            ),
+            format!(
+                "REVOKE GRANT OPTION FOR USAGE, SELECT ON SEQUENCE \
+                 public.login_requests_id_seq FROM {}",
+                names.request
+            ),
+        ),
+        // The exact sequence set `login_requests` may hold must still refuse
+        // on `events`, whose id sequence nobody may use.
+        (
+            "events",
+            format!(
+                "GRANT USAGE, SELECT ON SEQUENCE public.events_id_seq TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE USAGE, SELECT ON SEQUENCE public.events_id_seq FROM {}",
                 names.request
             ),
         ),
@@ -900,7 +975,7 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
     }
     assert_eq!(
         restored_error, None,
-        "the undrifted (reverted) drafts/events catalog must boot"
+        "the undrifted (reverted) drafts/events/login_requests catalog must boot"
     );
 }
 

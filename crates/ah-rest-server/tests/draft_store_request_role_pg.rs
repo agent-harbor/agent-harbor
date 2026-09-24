@@ -10,7 +10,8 @@
 //! production-constructor proof into an optional test.
 
 use ah_local_db::{
-    Database, DraftRecord, DraftStore, NewSessionSuggestion, NewShareGrant, PoolConfig,
+    CreateLoginRequestParams, Database, DraftRecord, DraftStore, LoginRequestFilter,
+    LoginRequestStore, LoginStatus, NewSessionSuggestion, NewShareGrant, PoolConfig,
     ResolvedShareGrant, SessionSuggestionStore, ShareGrantStore, TeamId, TenantContext, TenantId,
     TenantTransactionContext,
 };
@@ -656,6 +657,254 @@ async fn share_grant_store_uses_signed_transactions_and_the_definer_resolver() {
         "an unsigned request must read no share token"
     );
     assert_eq!(stored, 4, "every minted grant must be persisted");
+
+    request_db.pool().close().await;
+    owner.close().await;
+    cluster_admin.close().await;
+    fixture.release().await;
+}
+
+fn login_request(
+    provider: &str,
+    task_id: &str,
+    expires_at: Option<&str>,
+) -> CreateLoginRequestParams {
+    CreateLoginRequestParams {
+        provider: provider.to_string(),
+        task_id: Some(task_id.to_string()),
+        session_id: None,
+        owner: None,
+        surface: None,
+        profile_path: format!("/managed/profiles/{provider}"),
+        expires_at: expires_at.map(str::to_string),
+    }
+}
+
+/// `LoginRequestStore` through the actual non-owner request login: every
+/// operation runs in the owning org's signed transaction under forced RLS, so
+/// another org can neither read, list, transition nor expire a login request,
+/// and the request login without a signed org context reads nothing.
+#[tokio::test]
+async fn login_request_store_uses_signed_request_role_transactions() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "login-request-signed-transactions",
+    );
+    sqlx::any::install_default_drivers();
+    let admin_url = required_postgres_url();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database_name = format!("ahlogin_request_{suffix}");
+    let url = database_url(&admin_url, &database_name);
+    let names = shared_public_names(&suffix);
+
+    let cluster_admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect PostgreSQL cluster admin");
+    sqlx::raw_sql(&format!("CREATE DATABASE {database_name}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("create isolated request-role database");
+    // A failing assertion must not leave this fixture's owner in the shared
+    // crypto executor (every later hosted test in the cluster would fail).
+    let mut fixture = RequestRoleFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database_name.clone(),
+        names: names.clone(),
+        released: false,
+    };
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare product catalog and exact platform security layer");
+
+    let owner = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect migration identity for test seeding");
+    let org_a_id = uuid::Uuid::new_v4().to_string();
+    let org_b_id = uuid::Uuid::new_v4().to_string();
+    seed_org(&owner, &org_a_id, &format!("login-a-{suffix}")).await;
+    seed_org(&owner, &org_b_id, &format!("login-b-{suffix}")).await;
+    let request_url =
+        ah_platform_api::test_support::prepare_request_login(&owner, &url, &names).await;
+    let signer = ah_platform_api::test_support::org_context_signer_for_names(&names);
+    let request_db = Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+        .await
+        .expect("connect as prepared request login")
+        .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext { signer }));
+    let identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(request_db.pool())
+        .await
+        .expect("read serving identity");
+    assert_eq!(identity, names.request);
+
+    let org_a = TenantContext::new(TenantId::new(org_a_id.clone()).expect("valid org A"));
+    let org_b = TenantContext::new(TenantId::new(org_b_id.clone()).expect("valid org B"));
+    let store_a = LoginRequestStore::new(&request_db, &org_a);
+    let store_b = LoginRequestStore::new(&request_db, &org_b);
+
+    // Create: each org's insert draws its id from the owned sequence and
+    // passes WITH CHECK only for its own org.
+    let a_live = store_a
+        .create(&login_request("gemini", "task-a", None))
+        .await
+        .expect("create org A login request in a signed transaction");
+    let a_overdue = store_a
+        .create(&login_request(
+            "chatgpt",
+            "task-a",
+            Some("2020-01-01T00:00:00.000Z"),
+        ))
+        .await
+        .expect("create overdue org A login request");
+    let b_live = store_b
+        .create(&login_request("claude", "task-b", None))
+        .await
+        .expect("create org B login request in a signed transaction");
+    log.record(format_args!(
+        "a_live={a_live:?} a_overdue={a_overdue:?} b_live={b_live:?}"
+    ));
+    assert_eq!(a_live.status, LoginStatus::Pending);
+    assert_eq!(a_live.task_id.as_deref(), Some("task-a"));
+    assert!(
+        a_live.created_at.ends_with('Z') && a_live.created_at.len() == 24,
+        "created_at must be the ISO-8601 millisecond UTC form: {}",
+        a_live.created_at
+    );
+    assert_eq!(
+        a_overdue.expires_at.as_deref(),
+        Some("2020-01-01T00:00:00.000Z")
+    );
+
+    // Own-org reads round-trip; the other org sees nothing of org A.
+    let fetched = store_a
+        .get(a_live.id)
+        .await
+        .expect("get own login request")
+        .expect("own login request is visible");
+    assert_eq!(fetched.provider, "gemini");
+    assert_eq!(fetched.created_at, a_live.created_at);
+    let listed_a: Vec<String> = store_a
+        .list(&LoginRequestFilter::default())
+        .await
+        .expect("list org A login requests")
+        .into_iter()
+        .map(|record| record.provider)
+        .collect();
+    let listed_a_task: Vec<String> = store_a
+        .list(&LoginRequestFilter {
+            task_id: Some("task-a".to_string()),
+            status: Some(LoginStatus::Pending),
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("filter org A login requests")
+        .into_iter()
+        .map(|record| record.provider)
+        .collect();
+    let listed_b: Vec<String> = store_b
+        .list(&LoginRequestFilter::default())
+        .await
+        .expect("list org B login requests")
+        .into_iter()
+        .map(|record| record.provider)
+        .collect();
+    let foreign_get = store_b.get(a_live.id).await.expect("get org A request as org B");
+    let foreign_transition = store_b
+        .complete(a_live.id)
+        .await
+        .map(|record| record.status)
+        .map_err(|error| error.to_string());
+    let foreign_expired = store_b.expire_overdue().await.expect("expire as org B");
+    log.record(format_args!(
+        "listed_a={listed_a:?} listed_a_task={listed_a_task:?} listed_b={listed_b:?} \
+         foreign_get={foreign_get:?} foreign_transition={foreign_transition:?} \
+         foreign_expired={foreign_expired}"
+    ));
+    assert_eq!(
+        listed_a.len(),
+        2,
+        "org A lists exactly its own two requests"
+    );
+    assert!(listed_a.contains(&"gemini".to_string()) && listed_a.contains(&"chatgpt".to_string()));
+    assert_eq!(
+        listed_a_task.len(),
+        1,
+        "filters and LIMIT apply within org A"
+    );
+    assert_eq!(listed_b, vec!["claude".to_string()]);
+    assert!(
+        foreign_get.is_none(),
+        "org B must not read the org A request"
+    );
+    let not_found = format!("Login request {} not found", a_live.id);
+    assert!(
+        foreign_transition.as_ref().is_err_and(|error| error.contains(&not_found)),
+        "org B must not transition the org A request: {foreign_transition:?}"
+    );
+    assert_eq!(
+        foreign_expired, 0,
+        "org B must not expire the org A request"
+    );
+
+    // Own-org transitions: the status guard and the completion stamp hold.
+    let completed = store_a.complete(a_live.id).await.expect("complete own request");
+    assert_eq!(completed.status, LoginStatus::Completed);
+    assert!(
+        completed.completed_at.as_deref().is_some_and(|stamp| stamp.ends_with('Z')),
+        "completion stamps completed_at: {completed:?}"
+    );
+    let again = store_a.withdraw(a_live.id).await.map_err(|error| error.to_string());
+    assert!(
+        again.as_ref().is_err_and(|error| error.contains("Cannot transition")),
+        "a terminal request must not transition again: {again:?}"
+    );
+    assert_eq!(
+        store_a.expire_overdue().await.expect("expire own overdue"),
+        1
+    );
+    assert_eq!(
+        store_a
+            .get(a_overdue.id)
+            .await
+            .expect("read expired request")
+            .map(|record| record.status),
+        Some(LoginStatus::Expired)
+    );
+    assert_eq!(
+        store_b
+            .get(b_live.id)
+            .await
+            .expect("read org B request")
+            .map(|record| record.status),
+        Some(LoginStatus::Pending),
+        "org A's transitions must leave org B untouched"
+    );
+
+    // The request login without a signed org context reads nothing: the
+    // database, not the store's WHERE clause, isolates the table.
+    let unsigned: Vec<String> = sqlx::query_scalar("SELECT provider FROM login_requests")
+        .fetch_all(request_db.pool())
+        .await
+        .expect("unsigned request-login read");
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM login_requests")
+        .fetch_one(&owner)
+        .await
+        .expect("count login requests through the migration identity");
+    log.record(format_args!("unsigned={unsigned:?} stored={stored}"));
+    assert!(
+        unsigned.is_empty(),
+        "an unsigned request must read no login request"
+    );
+    assert_eq!(stored, 3, "every created login request must be persisted");
 
     request_db.pool().close().await;
     owner.close().await;

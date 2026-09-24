@@ -274,13 +274,19 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// * `events`: the legacy per-session event log. Its only hosted accessor is
 ///   the admin usage count inside `begin_tenant_operation`; nothing writes it,
 ///   so the request role may only read it.
+/// * `login_requests`: `LoginRequestStore` (REST login-request handlers)
+///   creates, reads, lists and transitions login requests, each operation in
+///   the owning org's signed tenant transaction. A transition or expiry is an
+///   UPDATE of `status`/`completed_at`, and nothing deletes a login request,
+///   so the request role gets no DELETE.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 2] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 3] = [
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
     ("events", "SELECT"),
+    ("login_requests", "SELECT, INSERT, UPDATE"),
 ];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
@@ -372,15 +378,16 @@ async fn converge_forced_tenant_isolation(
 
 /// Own the complete direct ACL of the sequence backing `table.column`: revoke
 /// PUBLIC and every non-owner grantee, including stale ones, the same way
-/// [`converge_forced_tenant_isolation`] owns the relation ACL. Callers grant
-/// back only what their principals need.
+/// [`converge_forced_tenant_isolation`] owns the relation ACL. Then grant
+/// back exactly `grant` (`(privileges, role)`), if any, without grant option.
 ///
-/// `table` must already be a quoted, schema-qualified identifier and `column`
-/// a plain column name.
+/// `table` must already be a quoted, schema-qualified identifier, `column` a
+/// plain column name, and the role of `grant` a quoted identifier.
 async fn converge_owned_sequence_acl(
     connection: &mut sqlx::PgConnection,
     table: &str,
     column: &str,
+    grant: Option<(&str, &str)>,
 ) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(&format!(
         "DO $ah_owned_sequence_acl$ \
@@ -408,6 +415,20 @@ async fn converge_owned_sequence_acl(
     ))
     .execute(&mut *connection)
     .await?;
+    if let Some((privileges, role)) = grant {
+        // `pg_get_serial_sequence` returns the name already quoted as needed;
+        // the DO block above has proven it exists.
+        let sequence: String = sqlx::query_scalar(&format!(
+            "SELECT pg_catalog.pg_get_serial_sequence('{table}', '{column}')"
+        ))
+        .fetch_one(&mut *connection)
+        .await?;
+        sqlx::query(&format!(
+            "GRANT {privileges} ON SEQUENCE {sequence} TO {role}"
+        ))
+        .execute(&mut *connection)
+        .await?;
+    }
     Ok(())
 }
 
@@ -916,6 +937,18 @@ async fn converge_session_delivery_policy(
                     transaction.as_mut(),
                     &format!("{schema}.\"events\""),
                     "id",
+                    None,
+                )
+                .await?;
+                // `LoginRequestStore::create` draws each id from the owned
+                // `login_requests_id_seq`, so the request role keeps exactly
+                // the USAGE/SELECT the platform's schema-wide pass gives it.
+                // Every other grantee (stale, PUBLIC, worker) is stripped.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"login_requests\""),
+                    "id",
+                    Some(("USAGE, SELECT", request.as_str())),
                 )
                 .await?;
 

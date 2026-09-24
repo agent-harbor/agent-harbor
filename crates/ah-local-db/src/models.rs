@@ -3910,17 +3910,80 @@ pub struct LoginRequestFilter {
 /// entities, tenant-scoped exactly like [`FeedbackRequestStore`]. A login
 /// request is a top-level durable resource addressable without a task or
 /// session.
+///
+/// Every operation runs in its own tenant transaction opened by
+/// [`crate::Database::begin_tenant_tx`] for the context's org. On hosted
+/// PostgreSQL that transaction carries the signed org context, so the forced
+/// `ah_tenant_isolation` policy on `login_requests` binds each statement to
+/// that org in the database, not only in the `WHERE` clause. Local SQLite gets
+/// an ordinary transaction.
 pub struct LoginRequestStore<'a> {
-    pool: &'a AnyPool,
+    database: &'a crate::Database,
     tenant: &'a crate::tenant::TenantContext,
 }
 
 impl<'a> LoginRequestStore<'a> {
-    /// Create a new LoginRequestStore with the given database pool and tenant context.
+    /// Create a new LoginRequestStore over the given database and tenant context.
     ///
     /// All operations are automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(database: &'a crate::Database, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self { database, tenant }
+    }
+
+    async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'a, Any>> {
+        self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await
+    }
+
+    /// Keep `AnyRow` decoding backend-neutral. sqlx's `Any` driver cannot
+    /// decode PostgreSQL TIMESTAMPTZ into the strings of the record model, so
+    /// PostgreSQL renders each timestamp as the same ISO-8601 millisecond UTC
+    /// string the store writes on SQLite, and widens the INTEGER id.
+    fn row_projection(is_postgres: bool) -> String {
+        if !is_postgres {
+            return "id, provider, status, task_id, session_id, \
+                    owner, surface, profile_path, created_at, completed_at, expires_at"
+                .to_string();
+        }
+        let iso = |column: &str| {
+            format!(
+                "to_char({column} AT TIME ZONE 'UTC', \
+                 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS {column}"
+            )
+        };
+        format!(
+            "CAST(id AS BIGINT) AS id, provider, status, task_id, session_id, \
+             owner, surface, profile_path, {}, {}, {}",
+            iso("created_at"),
+            iso("completed_at"),
+            iso("expires_at")
+        )
+    }
+
+    /// Placeholder for a timestamp bound as an ISO-8601 string.
+    fn timestamp_parameter(is_postgres: bool) -> &'static str {
+        if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        }
+    }
+
+    async fn get_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        id: LoginRequestId,
+    ) -> crate::Result<Option<LoginRequestRecord>> {
+        let projection = Self::row_projection(crate::db_time::conn_is_postgres(conn));
+        let sql = portable_conn(
+            conn,
+            &format!("SELECT {projection} FROM login_requests WHERE id = ? AND org_id = ?"),
+        );
+        let row = sqlx::query(&sql)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+        row.as_ref().map(Self::map_row).transpose()
     }
 
     /// Create a new login request and return the created record.
@@ -3930,29 +3993,35 @@ impl<'a> LoginRequestStore<'a> {
     ) -> crate::Result<LoginRequestRecord> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query(
-            r#"
+        let mut transaction = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let timestamp = Self::timestamp_parameter(is_postgres);
+        let projection = Self::row_projection(is_postgres);
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
             INSERT INTO login_requests (
                 org_id, provider, status, task_id, session_id,
                 owner, surface, profile_path, created_at, completed_at, expires_at
             )
-            VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, NULL, ?)
-            RETURNING id, provider, status, task_id, session_id,
-                      owner, surface, profile_path, created_at, completed_at, expires_at
-            "#,
-        )
-        .bind(self.tenant.org_id().as_str())
-        .bind(&params.provider)
-        .bind(&params.task_id)
-        .bind(&params.session_id)
-        .bind(&params.owner)
-        .bind(&params.surface)
-        .bind(&params.profile_path)
-        .bind(&now)
-        .bind(&params.expires_at)
-        .fetch_one(&mut *transaction)
-        .await?;
+            VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, {timestamp}, NULL, {timestamp})
+            RETURNING {projection}
+            "#
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .bind(&params.provider)
+            .bind(&params.task_id)
+            .bind(&params.session_id)
+            .bind(&params.owner)
+            .bind(&params.surface)
+            .bind(&params.profile_path)
+            .bind(&now)
+            .bind(&params.expires_at)
+            .fetch_one(&mut *transaction)
+            .await?;
 
         let record = Self::map_row(&row)?;
         // As with feedback creation above, force SQLite's RETURNING statement
@@ -3963,22 +4032,10 @@ impl<'a> LoginRequestStore<'a> {
 
     /// Get a login request by its ID (scoped to the current tenant).
     pub async fn get(&self, id: LoginRequestId) -> crate::Result<Option<LoginRequestRecord>> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, provider, status, task_id, session_id,
-                   owner, surface, profile_path, created_at, completed_at, expires_at
-            FROM login_requests WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .bind(id.0)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_optional(self.pool)
-        .await?;
-
-        match row {
-            Some(row) => Ok(Some(Self::map_row(&row)?)),
-            None => Ok(None),
-        }
+        let mut transaction = self.begin_operation().await?;
+        let record = self.get_on(transaction.as_mut(), id).await?;
+        transaction.commit().await?;
+        Ok(record)
     }
 
     /// List login requests with optional filtering (scoped to the current tenant).
@@ -3986,12 +4043,11 @@ impl<'a> LoginRequestStore<'a> {
         &self,
         filter: &LoginRequestFilter,
     ) -> crate::Result<Vec<LoginRequestRecord>> {
+        let mut transaction = self.begin_operation().await?;
+        let projection =
+            Self::row_projection(crate::db_time::conn_is_postgres(transaction.as_mut()));
         // Always include the org_id filter for security.
-        let mut sql = String::from(
-            "SELECT id, provider, status, task_id, session_id, \
-             owner, surface, profile_path, created_at, completed_at, expires_at \
-             FROM login_requests WHERE org_id = ?",
-        );
+        let mut sql = format!("SELECT {projection} FROM login_requests WHERE org_id = ?");
 
         if filter.task_id.is_some() {
             sql.push_str(" AND task_id = ?");
@@ -4006,7 +4062,9 @@ impl<'a> LoginRequestStore<'a> {
             sql.push_str(" AND status = ?");
         }
 
-        sql.push_str(" ORDER BY created_at DESC");
+        // Order by the stored column, not the PostgreSQL text projection that
+        // carries the same name.
+        sql.push_str(" ORDER BY login_requests.created_at DESC");
 
         // LIMIT/OFFSET cannot use prepared-statement parameters (database
         // limitation); validate explicitly to prevent SQL injection.
@@ -4023,6 +4081,7 @@ impl<'a> LoginRequestStore<'a> {
             sql.push_str(&format!(" OFFSET {offset}"));
         }
 
+        let sql = portable_conn(transaction.as_mut(), &sql);
         let mut query = sqlx::query(&sql);
         query = query.bind(self.tenant.org_id().as_str());
         if let Some(ref task_id) = filter.task_id {
@@ -4038,7 +4097,8 @@ impl<'a> LoginRequestStore<'a> {
             query = query.bind(status.to_string());
         }
 
-        let rows = query.fetch_all(self.pool).await?;
+        let rows = query.fetch_all(transaction.as_mut()).await?;
+        transaction.commit().await?;
         let mut result = Vec::new();
         for row in rows {
             result.push(Self::map_row(&row)?);
@@ -4052,53 +4112,78 @@ impl<'a> LoginRequestStore<'a> {
     /// transition, and only into one of the terminal states (`Completed` /
     /// `Expired` / `Withdrawn`). Any attempt to transition a terminal request,
     /// or to transition to `Pending`, is rejected. On a successful transition
-    /// the `completed_at` audit timestamp is stamped.
+    /// the `completed_at` audit timestamp is stamped. The guarded update and
+    /// the read-back share one tenant transaction.
     pub async fn transition(
         &self,
         id: LoginRequestId,
         next: LoginStatus,
     ) -> crate::Result<LoginRequestRecord> {
+        let terminal_target = matches!(
+            next,
+            LoginStatus::Completed | LoginStatus::Expired | LoginStatus::Withdrawn
+        );
+        let mut transaction = self.begin_operation().await?;
+
+        if terminal_target {
+            // Make the guarded write the transaction's first statement, as in
+            // `TaskStore::update`. A deferred SQLite transaction that reads
+            // first and then promotes itself to a writer fails immediately
+            // with SQLITE_BUSY (or SQLITE_BUSY_SNAPSHOT) while another
+            // connection writes; busy_timeout cannot wait that out. The
+            // `status = 'pending'` predicate is the guard, so two concurrent
+            // transitions of one request cannot both succeed.
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+            let timestamp =
+                Self::timestamp_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
+            let sql = portable_conn(
+                transaction.as_mut(),
+                &format!(
+                    r#"
+            UPDATE login_requests
+            SET status = ?, completed_at = {timestamp}
+            WHERE id = ? AND org_id = ? AND status = 'pending'
+            "#
+                ),
+            );
+            let updated = sqlx::query(&sql)
+                .bind(next.to_string())
+                .bind(&now)
+                .bind(id.0)
+                .bind(self.tenant.org_id().as_str())
+                .execute(transaction.as_mut())
+                .await?
+                .rows_affected();
+            if updated == 1 {
+                let record = self.get_on(transaction.as_mut(), id).await?.ok_or_else(|| {
+                    crate::Error::generic("Failed to retrieve updated login request")
+                })?;
+                transaction.commit().await?;
+                return Ok(record);
+            }
+        }
+
+        // Nothing was written: report why, in the guard's order.
         let current = self
-            .get(id)
+            .get_on(transaction.as_mut(), id)
             .await?
             .ok_or_else(|| crate::Error::generic(format!("Login request {} not found", id)))?;
-
         if !current.is_pending() {
             return Err(crate::Error::generic(format!(
                 "Cannot transition login request in '{}' status",
                 current.status
             )));
         }
-
-        if !matches!(
-            next,
-            LoginStatus::Completed | LoginStatus::Expired | LoginStatus::Withdrawn
-        ) {
+        if !terminal_target {
             return Err(crate::Error::generic(format!(
                 "Invalid login request transition target '{}'",
                 next
             )));
         }
-
-        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-
-        sqlx::query(
-            r#"
-            UPDATE login_requests
-            SET status = ?, completed_at = ?
-            WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .bind(next.to_string())
-        .bind(&now)
-        .bind(id.0)
-        .bind(self.tenant.org_id().as_str())
-        .execute(self.pool)
-        .await?;
-
-        self.get(id)
-            .await?
-            .ok_or_else(|| crate::Error::generic("Failed to retrieve updated login request"))
+        Err(crate::Error::generic(format!(
+            "Login request {} was not transitioned",
+            id
+        )))
     }
 
     /// Complete a login request (transition to `Completed`).
@@ -4118,18 +4203,27 @@ impl<'a> LoginRequestStore<'a> {
     pub async fn expire_overdue(&self) -> crate::Result<usize> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-        let result = sqlx::query(
-            r#"
+        let mut transaction = self.begin_operation().await?;
+        let timestamp =
+            Self::timestamp_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
             UPDATE login_requests
-            SET status = 'expired', completed_at = ?
-            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND org_id = ?
-            "#,
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(self.tenant.org_id().as_str())
-        .execute(self.pool)
-        .await?;
+            SET status = 'expired', completed_at = {timestamp}
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < {timestamp}
+              AND org_id = ?
+            "#
+            ),
+        );
+        let result = sqlx::query(&sql)
+            .bind(&now)
+            .bind(&now)
+            .bind(self.tenant.org_id().as_str())
+            .execute(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
 
         Ok(result.rows_affected() as usize)
     }
@@ -5908,7 +6002,7 @@ mod tests {
     async fn test_create_login_request_record() {
         let db = setup_test_db().await;
         let tenant_ctx = TenantContext::default();
-        let store = LoginRequestStore::new(db.pool(), &tenant_ctx);
+        let store = LoginRequestStore::new(&db, &tenant_ctx);
 
         // A top-level login request can be created WITHOUT a task or session:
         // this is what lets a bare `ah ask` raise and block on one.
@@ -6001,7 +6095,7 @@ mod tests {
         .await
         .expect("open file-backed database");
         let tenant = TenantContext::default();
-        let store = LoginRequestStore::new(db.pool(), &tenant);
+        let store = LoginRequestStore::new(&db, &tenant);
         let mut reader = db.pool().acquire().await.expect("reserve reader connection");
 
         for index in 0..128 {
@@ -6051,6 +6145,99 @@ mod tests {
                 log.path.display()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn login_request_transition_waits_for_a_concurrent_sqlite_writer() {
+        let mut log = TestLog::new("login-request-transition-sqlite-writer-race");
+        let temp = tempfile::tempdir().expect("create SQLite test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 2,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed SQLite database");
+        let tenant = TenantContext::default();
+        let store = LoginRequestStore::new(&db, &tenant);
+        let created = store
+            .create(&CreateLoginRequestParams {
+                provider: "chatgpt".to_string(),
+                task_id: None,
+                session_id: None,
+                owner: None,
+                surface: None,
+                profile_path: "/managed/profiles/chatgpt".to_string(),
+                expires_at: None,
+            })
+            .await
+            .expect("create login request fixture");
+
+        let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("acquire SQLite writer lock");
+        sqlx::query("UPDATE login_requests SET owner = ? WHERE id = ?")
+            .bind("concurrent writer committed")
+            .bind(created.id.0)
+            .execute(&mut *blocker)
+            .await
+            .expect("stage concurrent login request update");
+        log.record("held a WAL writer transaction while LoginRequestStore::transition started");
+
+        let transition = store.transition(created.id, LoginStatus::Completed);
+        let release_writer = async {
+            // A read-first transition would promote its read transaction while
+            // this writer is active and fail at once with SQLITE_BUSY.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *blocker)
+                .await
+                .expect("commit concurrent writer");
+        };
+        let (transitioned, ()) = tokio::join!(transition, release_writer);
+        let transitioned = transitioned.unwrap_or_else(|error| {
+            panic!(
+                "write-first transition must wait for the active writer: {error}; log={}",
+                log.path.display()
+            )
+        });
+        log.record(format!("transition completed: {transitioned:?}"));
+        assert_eq!(transitioned.status, LoginStatus::Completed);
+        assert_eq!(
+            transitioned.owner.as_deref(),
+            Some("concurrent writer committed")
+        );
+        assert!(transitioned.completed_at.is_some());
+
+        let again = store
+            .transition(created.id, LoginStatus::Withdrawn)
+            .await
+            .expect_err("a terminal login request must not transition again");
+        assert!(
+            again
+                .to_string()
+                .contains("Cannot transition login request in 'completed' status"),
+            "unexpected terminal-state error: {again}; log={}",
+            log.path.display()
+        );
+        let missing = store
+            .transition(LoginRequestId(created.id.0 + 1000), LoginStatus::Completed)
+            .await
+            .expect_err("a missing login request must not transition");
+        assert!(
+            missing.to_string().contains("not found"),
+            "unexpected missing-request error: {missing}; log={}",
+            log.path.display()
+        );
+        let after = store.get(created.id).await.expect("read back").expect("still present");
+        assert_eq!(after.status, LoginStatus::Completed);
+        log.record("terminal and missing transitions were refused without writing");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

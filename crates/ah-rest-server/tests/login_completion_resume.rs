@@ -178,7 +178,7 @@ async fn create_login_request(
     provider: &str,
     session_id: Option<String>,
 ) -> String {
-    let store = LoginRequestStore::new(state.db.pool(), tenant);
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let record = store
         .create(&CreateLoginRequestParams {
             provider: provider.to_string(),
@@ -276,7 +276,7 @@ async fn e2e_login_completion_unblocks_long_poll() {
     let login_id = create_login_request(&state, &tenant, "gemini", None).await;
 
     // The long-poll observes Pending until completion.
-    let store = LoginRequestStore::new(state.db.pool(), &tenant);
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
     let before = store
         .get(ah_local_db::LoginRequestId(login_id.parse().unwrap()))
         .await

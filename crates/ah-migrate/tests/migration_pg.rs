@@ -985,6 +985,42 @@ async fn assert_restricted_share_grant_resolver_acl(
     );
 }
 
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, `login_requests` must still converge to
+/// exactly the posture the superuser migration produces: forced RLS, the two
+/// tenant policies, request SELECT/INSERT/UPDATE, maintenance SELECT, and only
+/// the request role's USAGE/SELECT on `login_requests_id_seq`. A GRANT or
+/// REVOKE the login cannot perform would degrade to a WARNING and leave the
+/// platform's broader grants in place, which this pins. Every grant must be
+/// issued by the relation owner, so none is attributable to another grantor.
+async fn assert_restricted_login_requests_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let posture = signed_request_tenant_posture(pool, names, "login_requests").await;
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT relation.relname::text || ':' || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid IN ('public.login_requests'::regclass, \
+                                'public.login_requests_id_seq'::regclass) \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted login_requests grantors");
+    log.record(format!(
+        "restricted login_requests posture={posture} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (posture, foreign_grantors),
+        (expected_login_requests_posture(names), Vec::<String>::new()),
+        "restricted migration must leave login_requests at the exact converged posture"
+    );
+}
+
 #[tokio::test]
 async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() {
     let mut log =
@@ -1012,6 +1048,16 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     .await
     .expect("create migration-owned database");
     cluster_admin.close().await;
+    let drift_role = format!("delivery_drift_{suffix}");
+    // A failing assertion must not leave this fixture's owner in the shared
+    // crypto executor (every later migration in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone(), migration_role.clone()],
+        released: false,
+    };
 
     let url = url_with_database(&admin_url, &database);
     let bootstrap = admin_pool(&url).await;
@@ -1080,6 +1126,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
         .expect("restricted CREATEROLE migration principal must converge the delivery role");
     log.record("restricted migration created and converged the safe delivery role");
     assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
+    assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
 
     let creator_edge_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_auth_members membership \
@@ -1101,7 +1148,6 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
         "restricted creator must retain one exact inert administrator edge"
     );
 
-    let drift_role = format!("delivery_drift_{suffix}");
     sqlx::raw_sql(&format!(
         "CREATE ROLE {drift_role} NOLOGIN NOSUPERUSER NOBYPASSRLS \
            NOCREATEDB NOCREATEROLE NOREPLICATION; \
@@ -1151,6 +1197,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
         .expect("restricted migration must resume after external privilege repair");
     // A re-run replaces the resolver; its ACL must converge identically.
     assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
+    assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
     let exact_posture: (bool, bool, i64, i64, i64) = sqlx::query_as(
         "SELECT role.rolcanlogin AND role.rolinherit \
                   AND NOT role.rolsuper AND NOT role.rolcreatedb \
@@ -1184,14 +1231,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_eq!(exact_posture, (true, true, 1, 2, 1));
     bootstrap.close().await;
 
-    drop_database(&admin_url, &database).await;
-    drop_bridge_roles(&admin_url, &names).await;
-    let cluster_admin = admin_pool(&admin_url).await;
-    sqlx::raw_sql(&format!("DROP ROLE {drift_role}, {migration_role}"))
-        .execute(&cluster_admin)
-        .await
-        .expect("drop restricted migration principal");
-    cluster_admin.close().await;
+    fixture.release().await;
 }
 
 #[tokio::test]
@@ -2860,6 +2900,293 @@ async fn migrator_forces_tenant_isolation_on_drafts_and_events() {
     );
 }
 
+/// Exact converged posture of `login_requests` as
+/// [`signed_request_tenant_posture`] renders it: forced RLS with exactly the
+/// two tenant policies, request SELECT/INSERT/UPDATE (no DELETE), maintenance
+/// SELECT, and only the request role's USAGE/SELECT on the id sequence.
+fn expected_login_requests_posture(names: &PgNames) -> String {
+    let mut acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+        format!("{}:UPDATE", names.request),
+    ];
+    acl.sort();
+    let mut sequence_acl = vec![
+        format!("{}:SELECT", names.request),
+        format!("{}:USAGE", names.request),
+    ];
+    sequence_acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    format!(
+        "login_requests: enabled=true forced=true policies={policies:?} \
+         tenant_policy_exact=true acl={acl:?} request=[\"SELECT\", \"INSERT\", \"UPDATE\"] \
+         column_access=true sequences=[{:?}]",
+        format!("login_requests_id_seq={sequence_acl:?}")
+    )
+}
+
+/// `login_requests` (Interactive-Login-Requests) is a product genesis tenant
+/// table outside the pinned platform registry. `LoginRequestStore` runs every
+/// operation in the owning org's signed tenant transaction, so ah-migrate
+/// converges it to the forced tenant floor with request SELECT/INSERT/UPDATE
+/// (nothing deletes a login request) and keeps only the request role's
+/// USAGE/SELECT on `login_requests_id_seq`, which its inserts draw from. The
+/// probes run through the actual request login and prove the database, not
+/// the store's own WHERE clause, isolates organizations.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_login_requests() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_login_requests");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_login_requests_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD and sequence
+    // grants reach the table, so only product convergence narrows them.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_login_requests_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate login_requests with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = signed_request_tenant_posture(&inspect, &names, "login_requests").await;
+
+    // Seed the drift an older rollout or a manual repair could leave behind:
+    // RLS off, a stale permissive policy, and direct grants to PUBLIC, an
+    // unknown role, the platform worker and excess request authority, on the
+    // table and on its id sequence.
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE login_requests NO FORCE ROW LEVEL SECURITY; \
+         ALTER TABLE login_requests DISABLE ROW LEVEL SECURITY; \
+         CREATE POLICY stale_permissive_policy ON login_requests \
+           USING (true) WITH CHECK (true); \
+         GRANT ALL ON TABLE login_requests TO {drift_role}; \
+         GRANT SELECT ON TABLE login_requests TO PUBLIC; \
+         GRANT SELECT, INSERT ON TABLE login_requests TO {worker}; \
+         GRANT ALL ON TABLE login_requests TO {request}; \
+         GRANT ALL ON SEQUENCE login_requests_id_seq TO {drift_role}, PUBLIC, {worker}; \
+         GRANT ALL ON SEQUENCE login_requests_id_seq TO {request} WITH GRANT OPTION",
+        worker = names.worker,
+        request = names.request,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed login_requests drift");
+    let drifted = signed_request_tenant_posture(&inspect, &names, "login_requests").await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = signed_request_tenant_posture(&inspect, &names, "login_requests").await;
+    log.record(format!(
+        "migrated={migrated}\ndrifted={drifted}\nreconverged={reconverged:?}\nrepaired={repaired}"
+    ));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, key) in [(&org_a, "a"), (&org_b, "b")] {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO orgs (id, name, slug, status) \
+               VALUES ('{org_id}', 'login-org-{key}', 'login-org-{key}-{suffix}', 'active'); \
+             INSERT INTO login_requests (org_id, provider, profile_path) \
+               VALUES ('{org_id}', 'provider-{key}', '/managed/profiles/{key}')",
+            suffix = uniq(),
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed organization {key} rows: {error}"));
+    }
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed) or with no org context at all, and is rolled back so
+    // later probes see the seeded rows.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let insert = "INSERT INTO login_requests (org_id, provider, profile_path) \
+                  VALUES ($1, 'probe', '/managed/profiles/probe')";
+    let mut observed = Vec::new();
+    for (label, org_id) in [("signed-b", Some(&org_b)), ("unsigned", None)] {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned login probe"),
+        };
+        let visible =
+            sqlx::query_scalar::<_, String>("SELECT provider FROM login_requests ORDER BY 1")
+                .fetch_all(&mut *transaction)
+                .await;
+        transaction.rollback().await.expect("rollback login read probe");
+        observed.push(format!(
+            "login_requests {label} select={}",
+            probe_outcome(visible)
+        ));
+    }
+    let signed_b_writes = [
+        (
+            "update org-a row",
+            "UPDATE login_requests SET status = 'completed' WHERE provider = 'provider-a'",
+            None,
+        ),
+        (
+            "delete org-a row",
+            "DELETE FROM login_requests WHERE provider = 'provider-a'",
+            None,
+        ),
+        ("insert for org-a", insert, Some(&org_a)),
+        (
+            "move own row to org-a",
+            "UPDATE login_requests SET org_id = $1 WHERE provider = 'provider-b'",
+            Some(&org_a),
+        ),
+        ("insert own", insert, Some(&org_b)),
+        (
+            "update own",
+            "UPDATE login_requests SET status = 'completed' WHERE provider = 'provider-b'",
+            None,
+        ),
+        (
+            "delete own",
+            "DELETE FROM login_requests WHERE provider = 'provider-b'",
+            None,
+        ),
+        ("nextval", "SELECT nextval('login_requests_id_seq')", None),
+    ];
+    for (label, statement, bind) in signed_b_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let mut query = sqlx::query(statement);
+        if let Some(org_id) = bind {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *signed_b).await.map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed login write probe");
+        observed.push(format!(
+            "login_requests signed-b {label}={}",
+            probe_outcome(result)
+        ));
+    }
+    let unsigned_writes = [
+        (
+            "update",
+            "UPDATE login_requests SET status = 'completed'",
+            None,
+        ),
+        ("delete", "DELETE FROM login_requests", None),
+        ("insert for org-a", insert, Some(&org_a)),
+    ];
+    for (label, statement, bind) in unsigned_writes {
+        let mut unsigned = request.begin().await.expect("begin unsigned login write probe");
+        let mut query = sqlx::query(statement);
+        if let Some(org_id) = bind {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *unsigned).await.map(|done| done.rows_affected());
+        unsigned.rollback().await.expect("rollback unsigned login write probe");
+        observed.push(format!(
+            "login_requests unsigned {label}={}",
+            probe_outcome(result)
+        ));
+    }
+
+    let select = "SELECT provider FROM login_requests ORDER BY 1";
+    let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+    let closed = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance)
+        .await
+        .expect("enable audited maintenance context");
+    let gated = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+    let write = sqlx::query("UPDATE login_requests SET status = 'expired'")
+        .execute(&mut *maintenance)
+        .await
+        .map(|done| done.rows_affected());
+    maintenance.rollback().await.expect("rollback maintenance probe");
+    let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+    let worker_read =
+        sqlx::query_scalar::<_, String>(select).fetch_all(&mut *platform_worker).await;
+    platform_worker.rollback().await.expect("rollback platform worker probe");
+    let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+    let delivery_read =
+        sqlx::query_scalar::<_, String>(select).fetch_all(&mut *direct_worker).await;
+    direct_worker.rollback().await.expect("rollback delivery worker probe");
+    observed.push(format!(
+        "login_requests maintenance closed={} gated={} update={} worker={} delivery_worker={}",
+        probe_outcome(closed),
+        probe_outcome(gated),
+        probe_outcome(write),
+        probe_outcome(worker_read),
+        probe_outcome(delivery_read),
+    ));
+    let intact: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM login_requests), \
+                (SELECT count(*) FROM login_requests WHERE status = 'pending')",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect seeded rows after probes");
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected_posture = expected_login_requests_posture(&names);
+    assert_eq!(
+        migrated, expected_posture,
+        "full-current must force tenant RLS on login_requests with the exact policies, direct \
+         ACL and sequence ACL"
+    );
+    assert_ne!(
+        drifted, expected_posture,
+        "the seeded drift must actually change the login_requests posture"
+    );
+    reconverged.expect("re-converge login_requests policy, ACL and sequence drift");
+    assert_eq!(
+        repaired, expected_posture,
+        "re-running full-current must repair login_requests RLS, policy, ACL and sequence drift"
+    );
+    let expected_observed = vec![
+        "login_requests signed-b select=ok:[\"provider-b\"]",
+        "login_requests unsigned select=ok:[]",
+        "login_requests signed-b update org-a row=ok:0",
+        "login_requests signed-b delete org-a row=permission-denied",
+        "login_requests signed-b insert for org-a=rls-denied",
+        "login_requests signed-b move own row to org-a=rls-denied",
+        "login_requests signed-b insert own=ok:1",
+        "login_requests signed-b update own=ok:1",
+        "login_requests signed-b delete own=permission-denied",
+        "login_requests signed-b nextval=ok:1",
+        "login_requests unsigned update=ok:0",
+        "login_requests unsigned delete=permission-denied",
+        "login_requests unsigned insert for org-a=rls-denied",
+        "login_requests maintenance closed=ok:[] gated=ok:[\"provider-a\", \"provider-b\"] \
+         update=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "seeded rows after probes=(2, 2)",
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "login_requests must deny cross-tenant and unsigned access at the database, for the \
+         real request login"
+    );
+}
+
 /// One resolver routine: regprocedure signature, SECURITY DEFINER, owner,
 /// pinned configuration, volatility, result shape, body equals the reviewed one.
 type ResolverRoutineRow = (String, bool, String, String, String, String, bool);
@@ -3565,10 +3892,6 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
         "issued_svids",
         "tenant column is named `tenant`; placement authority join, role design pending",
-    ),
-    (
-        "login_requests",
-        "LoginRequestStore runs unsigned from handlers/login.rs; store port pending",
     ),
     (
         "operations",
