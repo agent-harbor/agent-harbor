@@ -843,60 +843,92 @@ impl AgentHarborFsWinFsp {
         Ok(names)
     }
 
-    /// Emit `(name, is_dir, len)` entries into a WinFsp readdir buffer.
-    ///
-    /// The list is sorted by name and resumed from `marker` by strict
-    /// lexicographic comparison, which is the contract WinFsp's
-    /// marker-based continuation requires: a `ReadDirectory` with a marker
-    /// must return only the entries that sort *after* it, so the ordering
-    /// has to be stable across calls.
-    fn emit_dir_entries(
-        entries: Vec<(String, bool, u64)>,
-        marker: &DirMarker,
-        buffer: &mut [u8],
-    ) -> WinFspResult<u32> {
-        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
-        Self::emit_dir_entries_after(entries, marker_str.as_deref(), buffer)
+    /// The resume point of a `ReadDirectory` call, as a plain string: the
+    /// name of the last entry the file-system driver received, or `None`
+    /// when it wants the listing from the beginning.
+    fn marker_name(marker: &DirMarker) -> Option<String> {
+        marker.inner_as_cstr().map(|m| m.to_string_lossy())
     }
 
-    /// Body of [`Self::emit_dir_entries`] with the marker as a plain string,
-    /// so the paging contract can be unit-tested (`DirMarker` cannot be
-    /// constructed outside `winfsp`).
+    /// Emit one `ReadDirectory` reply: the `(name, is_dir, len)` entries of a
+    /// listing that sort after `marker`, as many as fit in `buffer`, followed
+    /// by the end-of-directory marker **only** when the listing is exhausted.
     ///
-    /// # End-of-directory is written only when the listing is complete
+    /// **Every listing this adapter serves goes through here** — virtual
+    /// root, `branches`, control directory, branch/workspace directories,
+    /// ghost directories and pass-through host directories — so the paging
+    /// contract is implemented and tested once.  Callers hand over the whole
+    /// listing each time; nothing here, or in them, keeps a cursor.
     ///
-    /// `DirInfo::finalize_buffer` is `FspFileSystemAddDirInfo(NULL, …)`,
-    /// which the WinFsp header documents as "an EOF marker for a
-    /// ReadDirectory operation" (`winfsp.h`, `FspFileSystemAddDirInfo`); it
-    /// needs only two bytes, and a failed append leaves the cursor where it
-    /// was, so after a buffer-full `break` it nearly always still fits.
-    /// This function used to call it unconditionally, i.e. it told the FSD
-    /// "that was the whole directory" after the first 64 KiB of entries.
-    /// A plain `dir` survived that — every chunk it received had matches,
-    /// so it asked again with a marker — but a query whose pattern matched
-    /// nothing in the first chunk got `STATUS_NO_SUCH_FILE`: in a sandbox,
-    /// `FindFirstFileW("…\include\stdio.h")` failed for every entry of a
-    /// 1 911-entry pass-through directory past roughly the 511th, and
-    /// `GetLongPathNameW`, `cmd`'s `if exist` and every other exact-name
-    /// lookup failed with it (`docs/AgentHarborFS-Overhead-Research-Log.md`,
-    /// 2026-09-23, incidental findings; 2026-09-24).  WinFsp's own `memfs`
-    /// writes the marker only after its enumeration finishes, and its
+    /// # The contract, per WinFsp
+    ///
+    /// `FSP_FILE_SYSTEM_INTERFACE::ReadDirectory` receives a `Marker` —
+    /// "a file name that marks where in the directory to start reading.
+    /// Files with names that are greater than (not equal to) this marker (in
+    /// the directory order determined by the file system) should be returned.
+    /// Can be NULL." — and fills the buffer with `FspFileSystemAddDirInfo`,
+    /// which returns FALSE when an entry does not fit.  Calling
+    /// `FspFileSystemAddDirInfo(NULL, …)` "adds an EOF marker"; WinFsp's own
+    /// `memfs` does so only after its enumeration completes, and
     /// `FspFileSystemReadDirectoryBuffer` returns without one on a full
-    /// buffer — the driver then resumes from the last name it received.
+    /// buffer, after which the driver asks again with the last name it
+    /// received as the marker.
+    /// (<https://github.com/winfsp/winfsp/blob/master/inc/winfsp/winfsp.h>,
+    /// `ReadDirectory` and `FspFileSystemAddDirInfo`;
+    /// <https://github.com/winfsp/winfsp/blob/master/tst/memfs/memfs.cpp>,
+    /// `ReadDirectory`.)
+    ///
+    /// Three properties follow, and each has been violated in this file:
+    ///
+    ///  1. **No end marker on a full buffer.**  `DirInfo::finalize_buffer` is
+    ///     the NULL call; it needs two bytes and a failed append leaves the
+    ///     cursor unmoved, so after a buffer-full `break` it nearly always
+    ///     still fits.  Every listing used to call it unconditionally, which
+    ///     told the driver the directory ended after the first ~64 KiB
+    ///     (~511 entries).  A plain `dir` survived — every chunk it got had
+    ///     matches, so it asked again — but a query whose pattern matched
+    ///     nothing in the first chunk got `STATUS_NO_SUCH_FILE`: in a sandbox,
+    ///     `FindFirstFileW("…\include\stdio.h")` failed for every entry of a
+    ///     1 911-entry pass-through directory past roughly the 511th, and
+    ///     `GetLongPathNameW`, `cmd`'s `if exist` and every other exact-name
+    ///     lookup failed with it (`docs/AgentHarborFS-Overhead-Research-Log.md`,
+    ///     2026-09-23 and 2026-09-24).
+    ///  2. **Resume by name, in one stable order.**  "Greater than the
+    ///     marker" is only meaningful if every reply sorts the same listing
+    ///     the same way, so the listing is sorted here (byte order of the
+    ///     UTF-8 name — any total order works, as long as it is this one
+    ///     every time).  The branch/workspace listing used to walk
+    ///     `FsCore::readdir`'s positional cursor instead: the entry that did
+    ///     not fit had already been consumed, so fixing (1) alone would have
+    ///     dropped one entry per reply, and a restart (`marker == None` on a
+    ///     handle already enumerated, as `FindFirstFile` after a previous
+    ///     enumeration does) returned nothing.  The virtual root listed its
+    ///     fixed entries before the workspace's regardless of order, so a
+    ///     marker that sorted between them re-sent `branches`.
+    ///  3. **One entry per name.**  A repeated name in one enumeration is
+    ///     reported twice by `FindNextFileW`, and the second copy would be
+    ///     skipped by (2) on the next reply anyway; duplicates are dropped
+    ///     here, keeping the first of each name in the caller's order.
+    ///
+    /// Filling the buffer exactly leaves no room for the end marker; that is
+    /// harmless — the next call starts past the last entry, emits nothing,
+    /// and writes the marker then.
     fn emit_dir_entries_after(
-        mut entries: Vec<(String, bool, u64)>,
+        entries: Vec<(String, bool, u64)>,
         marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
         let mut cursor = 0;
+        let mut entries = entries;
+        // Stable, so `dedup_by` keeps the first occurrence in caller order.
         entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.dedup_by(|later, earlier| later.0 == earlier.0);
 
-        for (name, is_dir, len) in entries {
-            if let Some(m) = marker {
-                if name.as_str() <= m {
-                    continue;
-                }
-            }
+        let start = match marker {
+            Some(m) => entries.partition_point(|(name, _, _)| name.as_str() <= m),
+            None => 0,
+        };
+        for (name, is_dir, len) in entries.into_iter().skip(start) {
             let mut dir_info = DirInfo::<255>::new();
             AgentHarborFsWinFsp::set_dir_entry_name(&mut dir_info, name.as_str())?;
             let f = dir_info.file_info_mut();
@@ -913,9 +945,7 @@ impl AgentHarborFsWinFsp {
                 return Ok(cursor);
             }
         }
-        // Every entry emitted.  If the last one filled the buffer exactly the
-        // marker does not fit; that is harmless — the next call starts past
-        // the last entry, emits nothing, and writes the marker then.
+        // Every entry emitted.
         let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
         Ok(cursor)
     }
@@ -923,12 +953,12 @@ impl AgentHarborFsWinFsp {
     /// Enumerate a real host directory for a passthrough handle.
     fn list_passthrough_dir(
         host_path: &Path,
-        marker: &DirMarker,
+        marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
         let entries =
             Self::read_host_dir_entries(host_path).map_err(|e| Self::passthrough_io_error(&e))?;
-        Self::emit_dir_entries(entries, marker, buffer)
+        Self::emit_dir_entries_after(entries, marker, buffer)
     }
 
     fn now_filetime(ts_sec: i64, ts_nsec: u32) -> u64 {
@@ -1605,91 +1635,46 @@ impl AgentHarborFsWinFsp {
         }
     }
 
-    fn list_virtual_root(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
-        let mut cursor = 0;
-        // Fixed virtual entries in sorted order.  When `marker` contains a
-        // name, skip all entries up to and including it (WinFSP resumes
-        // *after* the marker).
-        let virtual_entries: &[&str] = &[".agentharborfs", "branches"];
-        let start = Self::skip_past_marker(virtual_entries, marker);
-
-        for &name in &virtual_entries[start..] {
-            let mut entry = DirInfo::<255>::new();
-            Self::set_dir_entry_name(&mut entry, name)?;
-            entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-            if !entry.append_to_buffer(buffer, &mut cursor) {
-                return Ok(cursor);
-            }
-        }
-
-        // Also enumerate workspace root entries from FsCore.
-        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+    /// The virtual root: the two fixed containers plus the entries of the
+    /// FsCore root (the legacy "workspace at the mount root" layout).
+    fn virtual_root_entries(&self) -> Vec<(String, bool, u64)> {
+        // Fixed virtual entries first, so a workspace entry of the same name
+        // is the duplicate `emit_dir_entries_after` drops.
+        let mut entries: Vec<(String, bool, u64)> = [".agentharborfs", "branches"]
+            .iter()
+            .map(|name| (name.to_string(), true, 0))
+            .collect();
         let pid = self.get_client_pid();
         if let Ok(dir_handle) = self.core.opendir(&pid, Path::new("/")) {
-            loop {
-                match self.core.readdir(&pid, dir_handle) {
-                    Ok(Some(ws_entry)) => {
-                        // Skip entries that duplicate virtual names.
-                        if ws_entry.name == ".agentharborfs" || ws_entry.name == "branches" {
-                            continue;
-                        }
-                        // Respect the marker: skip entries <= marker.
-                        if let Some(ref m) = marker_str {
-                            if ws_entry.name.as_str() <= m.as_ref() as &str {
-                                continue;
-                            }
-                        }
-                        let mut entry = DirInfo::<255>::new();
-                        if Self::set_dir_entry_name(&mut entry, &ws_entry.name).is_err() {
-                            continue;
-                        }
-                        let f = entry.file_info_mut();
-                        f.file_attributes = if ws_entry.is_dir {
-                            FILE_ATTRIBUTE_DIRECTORY
-                        } else {
-                            FILE_ATTRIBUTE_ARCHIVE
-                        };
-                        f.file_size = ws_entry.len;
-                        f.allocation_size = ws_entry.len;
-                        if !entry.append_to_buffer(buffer, &mut cursor) {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(_) => break,
-                }
+            if let Ok(ws_entries) = self.core.readdir_snapshot(&pid, dir_handle) {
+                entries.extend(ws_entries.into_iter().map(|e| (e.name, e.is_dir, e.len)));
             }
             let _ = self.core.close(&pid, dir_handle);
         }
-
-        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
-        Ok(cursor)
+        entries
     }
 
-    fn list_branches(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
-        let mut cursor = 0;
-        let branches = self.core.branch_list();
-        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+    fn list_virtual_root(&self, marker: Option<&str>, buffer: &mut [u8]) -> WinFspResult<u32> {
+        Self::emit_dir_entries_after(self.virtual_root_entries(), marker, buffer)
+    }
 
-        let mut past_marker = marker.is_none();
-        for branch in branches {
-            let name = format!("{:016x}", branch.id.0);
-            if !past_marker {
-                if marker_str.as_deref() == Some(&name) {
-                    past_marker = true;
-                }
-                continue;
-            }
-            let mut entry = DirInfo::<255>::new();
-            Self::set_dir_entry_name(&mut entry, &name)?;
-            entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-            if !entry.append_to_buffer(buffer, &mut cursor) {
-                break;
-            }
-        }
+    /// `\branches`: one directory per branch, named by its 16-digit hex id
+    /// (fixed width, so the name order is the id order).
+    fn branch_entries(&self) -> Vec<(String, bool, u64)> {
+        self.core
+            .branch_list()
+            .into_iter()
+            .map(|branch| (format!("{:016x}", branch.id.0), true, 0))
+            .collect()
+    }
 
-        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
-        Ok(cursor)
+    /// `branch_list` iterates a hash map, so its order is arbitrary and
+    /// changes as branches come and go — resuming "after the marker" by
+    /// position in it (as this used to, and with an unconditional end marker)
+    /// both truncated the listing after the first reply and could skip or
+    /// repeat branches created between replies.
+    fn list_branches(&self, marker: Option<&str>, buffer: &mut [u8]) -> WinFspResult<u32> {
+        Self::emit_dir_entries_after(self.branch_entries(), marker, buffer)
     }
 
     /// Absolute host path of a branch-prefix ghost directory — the first
@@ -1783,7 +1768,7 @@ impl AgentHarborFsWinFsp {
         &self,
         branch_id: BranchId,
         depth: usize,
-        marker: &DirMarker,
+        marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
         let prefix = self.branch_prefix_components(branch_id);
@@ -1794,77 +1779,37 @@ impl AgentHarborFsWinFsp {
             .and_then(|host| Self::read_host_dir_entries(&host).ok())
             .unwrap_or_default();
         let entries = Self::merge_ghost_entries(host_entries, workspace_component);
-        Self::emit_dir_entries(entries, marker, buffer)
+        Self::emit_dir_entries_after(entries, marker, buffer)
     }
 
-    fn list_control_dir(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
-        let mut cursor = 0;
-        // Only one entry: "control".  If the marker already points at it,
-        // we have exhausted the directory.
-        if marker.is_none() {
-            let mut control = DirInfo::<255>::new();
-            Self::set_dir_entry_name(&mut control, "control")?;
-            control.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
-            let _ = control.append_to_buffer(buffer, &mut cursor);
-        }
-        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
-        Ok(cursor)
+    fn list_control_dir(&self, marker: Option<&str>, buffer: &mut [u8]) -> WinFspResult<u32> {
+        // One entry: the control file.
+        Self::emit_dir_entries_after(vec![("control".to_string(), false, 0)], marker, buffer)
     }
 
-    /// Given a sorted list of entry names and a DirMarker, return the index
-    /// of the first entry *after* the marker.  Entries whose name is
-    /// lexicographically <= the marker are skipped.  This handles both exact
-    /// matches and markers that refer to entries outside the virtual list
-    /// (e.g. workspace files that sort after "branches").
-    fn skip_past_marker(entries: &[&str], marker: &DirMarker) -> usize {
-        let name = match marker.inner_as_cstr() {
-            Some(m) => m.to_string_lossy(),
-            None => return 0,
-        };
-        let mut start = 0;
-        for (i, entry) in entries.iter().enumerate() {
-            if *entry <= &*name {
-                start = i + 1;
-            }
-        }
-        start
-    }
-
+    /// A branch or workspace directory, from the listing `opendir` fixed on
+    /// the open handle.
+    ///
+    /// The listing is taken whole with `FsCore::readdir_snapshot` and paged
+    /// by name, never by walking `FsCore::readdir`'s cursor: that cursor had
+    /// already moved past the entry that did not fit in a full reply, so it
+    /// was lost, and a restart from the beginning on the same handle found
+    /// the cursor exhausted.  See [`Self::emit_dir_entries_after`].
     fn list_branch_path(
         &self,
         handle: HandleId,
-        marker: &DirMarker,
+        marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
-        let mut cursor = 0;
         let pid = self.get_client_pid();
-        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
-
-        while let Some(entry) = self.core.readdir(&pid, handle).map_err(Self::map_fs_error)? {
-            // Skip entries up to and including the marker so WinFSP
-            // resumes after the last entry it already returned.
-            if let Some(ref m) = marker_str {
-                if entry.name.as_str() <= m.as_ref() as &str {
-                    continue;
-                }
-            }
-            let mut dir_info = DirInfo::<255>::new();
-            Self::set_dir_entry_name(&mut dir_info, &entry.name)?;
-            let f = dir_info.file_info_mut();
-            f.file_attributes = if entry.is_dir {
-                FILE_ATTRIBUTE_DIRECTORY
-            } else {
-                FILE_ATTRIBUTE_ARCHIVE
-            };
-            f.file_size = entry.len;
-            f.allocation_size = entry.len;
-            if !dir_info.append_to_buffer(buffer, &mut cursor) {
-                break;
-            }
-        }
-
-        let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
-        Ok(cursor)
+        let entries = self
+            .core
+            .readdir_snapshot(&pid, handle)
+            .map_err(Self::map_fs_error)?
+            .into_iter()
+            .map(|entry| (entry.name, entry.is_dir, entry.len))
+            .collect();
+        Self::emit_dir_entries_after(entries, marker, buffer)
     }
 }
 
@@ -2741,19 +2686,21 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // blacklisted directory must fail, and no entries may leak.  We
         // deny before we synthesize any DirInfo bytes into the buffer.
         self.deny_if_blacklisted(&resolved)?;
+        let marker = Self::marker_name(&marker);
+        let marker = marker.as_deref();
         match resolved {
-            ResolvedPath::Root => self.list_virtual_root(&marker, buffer),
-            ResolvedPath::BranchesContainer => self.list_branches(&marker, buffer),
-            ResolvedPath::ControlDir => self.list_control_dir(&marker, buffer),
+            ResolvedPath::Root => self.list_virtual_root(marker, buffer),
+            ResolvedPath::BranchesContainer => self.list_branches(marker, buffer),
+            ResolvedPath::ControlDir => self.list_control_dir(marker, buffer),
             ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
-                self.list_branch_prefix_ghost(branch_id, depth, &marker, buffer)
+                self.list_branch_prefix_ghost(branch_id, depth, marker, buffer)
             }
             ResolvedPath::BranchPassthrough(_, _) => {
                 let pt = context
                     .passthrough
                     .as_ref()
                     .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                Self::list_passthrough_dir(&pt.host_path, &marker, buffer)
+                Self::list_passthrough_dir(&pt.host_path, marker, buffer)
             }
             ResolvedPath::BranchRoot(branch_id) => {
                 // With a non-empty workspace prefix, the branch root is
@@ -2761,21 +2708,21 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 // the drive root's other (read-only passthrough) entries,
                 // and skip the AgentHarborFS readdir.
                 if !self.branch_prefix_components(branch_id).is_empty() {
-                    return self.list_branch_prefix_ghost(branch_id, 0, &marker, buffer);
+                    return self.list_branch_prefix_ghost(branch_id, 0, marker, buffer);
                 }
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                self.list_branch_path(handle, &marker, buffer)
+                self.list_branch_path(handle, marker, buffer)
             }
             ResolvedPath::BranchPath(_, _) => {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                self.list_branch_path(handle, &marker, buffer)
+                self.list_branch_path(handle, marker, buffer)
             }
             ResolvedPath::WorkspacePath(_) => {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                self.list_branch_path(handle, &marker, buffer)
+                self.list_branch_path(handle, marker, buffer)
             }
             _ => Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY)),
         }
@@ -4328,16 +4275,16 @@ mod ghost_listing_tests {
     /// (`fsctl.h`: `UINT16 Size`, the 72-byte `FSP_FSCTL_FILE_INFO` at
     /// offset 8, a 24-byte union).  A record whose `Size` is below it is the
     /// end-of-directory marker.
-    const DIR_INFO_HEADER: usize = 104;
+    pub(super) const DIR_INFO_HEADER: usize = 104;
 
     /// The largest `ReadDirectory` buffer the WinFsp FSD hands user mode
     /// (`FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX`, 64 KiB less the response
     /// header), which is what an exact-name `FindFirstFileW` gets.
-    const FSD_READDIR_BUFFER: usize = 65_520;
+    pub(super) const FSD_READDIR_BUFFER: usize = 65_520;
 
     /// Decode one reply the way the FSD does: the names it carries, and
     /// whether it ended with the end-of-directory marker.
-    fn decode_reply(buf: &[u8], len: usize) -> (Vec<String>, bool) {
+    pub(super) fn decode_reply(buf: &[u8], len: usize) -> (Vec<String>, bool) {
         let mut names = Vec::new();
         let mut off = 0;
         while off + 2 <= len {
@@ -4516,6 +4463,207 @@ mod ghost_listing_tests {
 /// any pattern anchored at the end of the name, which is how Win32 resolves
 /// a single path component through a directory. See
 /// [`AgentHarborFsWinFsp::set_dir_entry_name`] for the measured symptoms.
+/// Paging of the adapter's **own** listings — the virtual root, `\branches`
+/// and branch/workspace directories — through FSD-sized `ReadDirectory`
+/// buffers.
+///
+/// The defect these guard (research log, 2026-09-24): all three appended
+/// WinFsp's end-of-directory marker unconditionally, so the driver took the
+/// first ~64 KiB of entries for the whole directory, exactly as the
+/// pass-through listing did before `321d4ab17`.  Two were also wrong in ways
+/// that fixing the marker alone would have exposed: the branch/workspace
+/// listing resumed by `FsCore::readdir`'s positional cursor, which had
+/// already consumed the entry that did not fit (one lost per reply) and was
+/// exhausted on a restart; the virtual root listed `.agentharborfs` and
+/// `branches` ahead of the workspace's entries whatever their order, so a
+/// reply that ended on a workspace name sorting before `branches` re-sent it.
+/// Each test drives the real listing function against a real `FsCore`,
+/// decodes every reply the way the driver does, and checks the three
+/// properties `emit_dir_entries_after` documents.
+#[cfg(all(test, target_os = "windows"))]
+mod listing_paging_tests {
+    use super::ghost_listing_tests::{FSD_READDIR_BUFFER, decode_reply};
+    use super::*;
+    use agentharborfs_core::{FsConfig, FsLimits};
+
+    /// Entries per listing: at 104 + 2·len bytes per record, rounded to 8,
+    /// this is at least three full 65 520-byte replies for every listing
+    /// below.
+    const MANY: usize = 1_500;
+
+    fn host_with(limits: FsLimits) -> AgentHarborFsWinFsp {
+        let config = FsConfig {
+            limits,
+            ..FsConfig::default()
+        };
+        AgentHarborFsWinFsp::new(Arc::new(FsCore::new(config).expect("FsCore::new")))
+    }
+
+    fn rw_create() -> OpenOptions {
+        OpenOptions {
+            read: true,
+            write: true,
+            create: true,
+            truncate: false,
+            append: false,
+            share: vec![ShareMode::Read, ShareMode::Write, ShareMode::Delete],
+            stream: None,
+        }
+    }
+
+    /// Create `names` as empty files under `dir` (`/` or `/sub`) in the
+    /// default branch.
+    fn create_files(host: &AgentHarborFsWinFsp, dir: &str, names: &[String]) {
+        let pid = host.get_client_pid();
+        for name in names {
+            let path = if dir == "/" {
+                format!("/{name}")
+            } else {
+                format!("{dir}/{name}")
+            };
+            let handle = host
+                .core
+                .create(&pid, Path::new(&path), &rw_create())
+                .unwrap_or_else(|e| panic!("create {path}: {e:?}"));
+            host.core.close(&pid, handle).expect("close");
+        }
+    }
+
+    /// Page a listing to its end the way the driver does: first call with no
+    /// marker, then with the last name received, until a reply carries the
+    /// end-of-directory marker.  Asserts the end marker arrives exactly
+    /// once, in the last reply, and that no reply before it is empty (an
+    /// empty reply without the marker would make the driver spin).  Returns
+    /// every name received, in order, and the number of replies.
+    fn page_through(
+        mut list: impl FnMut(Option<&str>, &mut [u8]) -> WinFspResult<u32>,
+    ) -> (Vec<String>, usize) {
+        let mut received = Vec::new();
+        let mut marker: Option<String> = None;
+        let mut replies = 0;
+        loop {
+            replies += 1;
+            assert!(replies <= 64, "paging did not terminate");
+            let mut buf = vec![0u8; FSD_READDIR_BUFFER];
+            let len = list(marker.as_deref(), &mut buf).expect("listing") as usize;
+            let (names, eof) = decode_reply(&buf, len);
+            assert!(
+                eof || !names.is_empty(),
+                "reply {replies} carried neither entries nor the end marker"
+            );
+            if let Some(last) = names.last() {
+                marker = Some(last.clone());
+            }
+            received.extend(names);
+            if eof {
+                return (received, replies);
+            }
+        }
+    }
+
+    /// The whole-listing checks shared by every test: each expected name
+    /// exactly once, in the order the replies are defined to use, spread over
+    /// at least three replies (so the end marker was not sent early).
+    fn assert_complete(what: &str, received: &[String], replies: usize, mut expected: Vec<String>) {
+        expected.sort();
+        expected.dedup();
+        assert!(
+            replies >= 3,
+            "{what}: {} entries cannot fit in fewer than three {FSD_READDIR_BUFFER}-byte \
+             replies; got {replies} — the end-of-directory marker was sent early",
+            expected.len()
+        );
+        let mut seen = std::collections::HashSet::new();
+        let repeated: Vec<&String> = received.iter().filter(|n| !seen.insert(*n)).collect();
+        assert!(
+            repeated.is_empty(),
+            "{what}: names sent twice: {repeated:?}"
+        );
+        let missing: Vec<&String> = expected.iter().filter(|n| !seen.contains(*n)).collect();
+        assert!(
+            missing.is_empty(),
+            "{what}: {} of {} entries never listed, first: {:?}",
+            missing.len(),
+            expected.len(),
+            missing.iter().take(5).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            received,
+            expected.as_slice(),
+            "{what}: unexpected names or order"
+        );
+    }
+
+    #[test]
+    fn the_branches_container_pages_every_branch_exactly_once() {
+        let host = host_with(FsLimits {
+            max_branches: (MANY + 16) as u32,
+            ..FsLimits::default()
+        });
+        for i in 0..MANY {
+            host.core
+                .branch_create_blank(Some(&format!("paging-{i}")))
+                .expect("branch_create_blank");
+        }
+        let expected: Vec<String> =
+            host.core.branch_list().iter().map(|b| format!("{:016x}", b.id.0)).collect();
+        assert!(expected.len() > MANY);
+        let (received, replies) = page_through(|m, buf| host.list_branches(m, buf));
+        assert_complete("\\branches", &received, replies, expected);
+    }
+
+    #[test]
+    fn the_virtual_root_pages_every_entry_exactly_once() {
+        let host = host_with(FsLimits::default());
+        // Every workspace name sorts BEFORE `branches` (and after
+        // `.agentharborfs`), so replies end on names that the old listing,
+        // which put both fixed entries first, would have answered by
+        // re-sending `branches`.  One workspace entry is itself named
+        // `branches`: the virtual container shadows it, listed once.
+        let mut names: Vec<String> =
+            (0..MANY).map(|i| format!("a-root-entry-{i:05}.txt")).collect();
+        names.push("branches".to_string());
+        create_files(&host, "/", &names);
+
+        let mut expected = names;
+        expected.push(".agentharborfs".to_string());
+        let (received, replies) = page_through(|m, buf| host.list_virtual_root(m, buf));
+        assert_complete("virtual root", &received, replies, expected);
+    }
+
+    #[test]
+    fn a_branch_directory_pages_every_entry_exactly_once_and_can_restart() {
+        let host = host_with(FsLimits::default());
+        let pid = host.get_client_pid();
+        host.core.mkdir(&pid, Path::new("/include"), 0o755).expect("mkdir");
+        let names: Vec<String> = (0..MANY).rev().map(|i| format!("header-{i:05}.h")).collect();
+        create_files(&host, "/include", &names);
+        let handle = host.core.opendir(&pid, Path::new("/include")).expect("opendir");
+
+        let (received, replies) = page_through(|m, buf| host.list_branch_path(handle, m, buf));
+        assert_complete("branch directory", &received, replies, names.clone());
+
+        // A restart on the same handle — `FindFirstFile` after a previous
+        // enumeration, `SL_RESTART_SCAN` — is a call with no marker, and
+        // must list the directory again rather than find a spent cursor.
+        let (again, replies) = page_through(|m, buf| host.list_branch_path(handle, m, buf));
+        assert_complete("branch directory, restarted", &again, replies, names);
+        host.core.close(&pid, handle).expect("closedir");
+    }
+
+    /// The control directory is a one-entry listing, but it goes through the
+    /// same routine: the entry, the end marker, and nothing after the marker.
+    #[test]
+    fn the_control_directory_lists_its_one_entry_then_ends() {
+        let host = host_with(FsLimits::default());
+        let mut buf = vec![0u8; FSD_READDIR_BUFFER];
+        let len = host.list_control_dir(None, &mut buf).expect("list") as usize;
+        assert_eq!(decode_reply(&buf, len), (vec!["control".to_string()], true));
+        let len = host.list_control_dir(Some("control"), &mut buf).expect("list") as usize;
+        assert_eq!(decode_reply(&buf, len), (Vec::new(), true));
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod dir_entry_name_tests {
     use super::*;

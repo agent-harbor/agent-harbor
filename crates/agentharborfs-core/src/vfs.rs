@@ -10010,6 +10010,28 @@ impl FsCore {
         }
     }
 
+    /// Every entry of a directory handle's listing, **without** moving its
+    /// cursor.
+    ///
+    /// `opendir` fixes the listing when the handle is opened; this returns
+    /// that listing whole, whatever [`FsCore::readdir`] /
+    /// [`FsCore::readdir_all`] have consumed from it.  It exists for callers
+    /// whose protocol resumes by *name* rather than by position — the
+    /// WinFsp adapter's `ReadDirectory`, where the file-system driver asks
+    /// for "the entries after `<marker>`" and may restart from the beginning
+    /// on the same handle (`FindFirstFile` after a previous enumeration,
+    /// `SL_RESTART_SCAN`).  Driving such a protocol with the positional
+    /// cursor loses the entry that did not fit in a full reply (the cursor
+    /// has already moved past it) and returns nothing on a restart.
+    pub fn readdir_snapshot(&self, _pid: &PID, handle_id: HandleId) -> FsResult<Vec<DirEntry>> {
+        let handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+        match &handle.kind {
+            HandleType::Directory { entries, .. } => Ok(entries.clone()),
+            HandleType::File { .. } => Err(FsError::InvalidArgument),
+        }
+    }
+
     /// Close a directory handle
     pub fn closedir(&self, _pid: &PID, handle_id: HandleId) -> FsResult<()> {
         let mut handles = self.handles.lock().unwrap();
