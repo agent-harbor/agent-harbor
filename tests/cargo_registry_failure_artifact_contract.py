@@ -145,7 +145,7 @@ def validate_workflow(workflow: str) -> None:
         isinstance(parsed_job, dict)
         and "if" not in parsed_job
         and "continue-on-error" not in parsed_job
-        and parsed_job.get("runs-on") == ["self-hosted", "nixos", "x86-64-v3", "bare-metal"],
+        and parsed_job.get("runs-on") == ["self-hosted", "linux", "x64"],
         f"{SOURCE}: required lint job cannot be disabled or failure-masked",
     )
     steps = parsed_job.get("steps")
@@ -323,7 +323,7 @@ def assert_mutations_rejected(
         job.replace(fast, placeholder, 1).replace(gate, fast, 1).replace(placeholder, gate, 1),
     )
     mutate_job("disabled-lint-job", replace_once(job, "    steps:\n", "    if: false\n    steps:\n", "disabled-lint-job"))
-    mutate_job("wrong-lint-runner", replace_once(job, "runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]", "runs-on: ubuntu-latest", "wrong-lint-runner"))
+    mutate_job("wrong-lint-runner", replace_once(job, "runs-on: [self-hosted, linux, x64]", "runs-on: ubuntu-latest", "wrong-lint-runner"))
     mutate_job(
         "failure-masked-lint-job",
         replace_once(job, "    steps:\n", "    continue-on-error: true\n    steps:\n", "failure-masked-lint-job"),
