@@ -840,6 +840,7 @@ fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
             method: AuthMethod::api_key(key),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     } else if let Some(token) = args
         .bearer_token
@@ -851,18 +852,21 @@ fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
             method: AuthMethod::bearer(token),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     } else if let Some(key) = env_nonempty("AH_REST_TOKEN") {
         AuthConfig {
             method: AuthMethod::api_key(key),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     } else if let Some(token) = env_nonempty("AH_REST_BEARER") {
         AuthConfig {
             method: AuthMethod::bearer(token),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     } else {
         AuthConfig::default()

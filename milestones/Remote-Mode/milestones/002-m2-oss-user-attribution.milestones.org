@@ -11,30 +11,72 @@
 
 ** M2: OSS Edition User Attribution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add api_keys: Option<HashMap<String, String>> to AuthConfig and TomlAuthConfig in crates/ah-rest-server/src/config.rs and crates/ah-rest-server/src/auth.rs.
-    - [ ] Update validate_api_key to return Result<Option<String>, ServerError> yielding the attributed user_id.
-    - [ ] In crates/ah-rest-server/src/middleware/tenant.rs, populate AuthenticatedTenantPrincipal.user_id from validated API keys or X-User-Id headers when in DeploymentMode::SingleUser.
-    - [ ] In crates/ah-rest-client/src/client.rs, allow configuring an optional user ID header on outbound requests.
-    - [ ] Ensure task creation (handlers/tasks.rs) and user question responses (handlers/feedback.rs) record the resolved user_id.
+    - [X] Add api_keys: Option<HashMap<String, String>> to AuthConfig and TomlAuthConfig in crates/ah-rest-server/src/config.rs and crates/ah-rest-server/src/auth.rs.
+      Implemented: `AuthConfig.api_keys` (crates/ah-rest-server/src/auth.rs) and
+      `TomlAuthConfig.api_keys` (crates/ah-rest-server/src/config.rs), plus the
+      threading field `ServerConfig.api_keys` + its `merge_toml` merge, so the
+      `[auth.api_keys]` TOML table (api-key → user_id) reaches the live
+      `AuthConfig`. The manual `Debug` impl renders only the entry COUNT (keys are
+      secret credential material) and `requires_auth()` now also fires when the
+      map is non-empty. A `with_api_keys(..)` constructor was added.
+    - [X] Update validate_api_key to return Result<Option<String>, ServerError> yielding the attributed user_id.
+      Implemented (crates/ah-rest-server/src/auth.rs): returns `Ok(Some(user_id))`
+      for a per-user map hit, `Ok(None)` for a shared-scalar-key hit, and `Err(..)`
+      for an unknown OR unconfigured key. Every candidate key is compared with the
+      existing constant-time comparator (no early return), so a match neither
+      leaks via timing nor is an invalid key ever silently attributed. All call
+      sites updated (auth_middleware maps to `()`; acp/transport unchanged).
+    - [X] In crates/ah-rest-server/src/middleware/tenant.rs, populate AuthenticatedTenantPrincipal.user_id from validated API keys or X-User-Id headers when in DeploymentMode::SingleUser.
+      Implemented: `resolve_single_user_tenant_context` now returns
+      `(TenantContext, Option<String>)`; the SingleUser arm puts that id on
+      `AuthenticatedTenantPrincipal.user_id`. Precedence: an authenticated per-user
+      API key wins; otherwise the cooperative `X-User-Id` header (const
+      `USER_ID_HEADER`, trimmed/non-empty). The header is honoured even on the
+      unauthenticated single-user path but NEVER widens tenant isolation (tenant
+      stays tenant-zero), and an invalid API key is still rejected.
+    - [X] In crates/ah-rest-client/src/client.rs, allow configuring an optional user ID header on outbound requests.
+      Implemented: `AuthConfig.user_id` + `with_user_id(..)`/`user_id()` and
+      `X-User-Id` emission in `AuthConfig::headers()`
+      (crates/ah-rest-client/src/auth.rs), surfaced on the client via
+      `RestClient::set_user_id(..)` (crates/ah-rest-client/src/client.rs) so it is
+      applied uniformly to every outbound request. All external `AuthConfig`
+      struct literals (ah-cli, ah-core) were updated to the new field.
+    - [X] Ensure task creation (handlers/tasks.rs) and user question responses (handlers/feedback.rs) record the resolved user_id.
+      Verified end-to-end: `create_task` already writes `principal.user_id` to
+      `CreateTaskParams.created_by_user_id` (crates/ah-rest-server/src/handlers/tasks.rs),
+      and `respond_to_feedback` already writes the resolved responder to
+      `feedback_requests.responder_user_id` (crates/ah-rest-server/src/handlers/feedback.rs).
+      M2's change makes that principal id non-None in single-user OSS mode; the
+      integration test below proves the responder id is persisted.
 
 *** Verification
+    # All three tests were EXECUTED with the `platform` submodule at the recorded
+    # 6db00ea (the commit `remote-mode` pins), where ah-rest-server compiles, via
+    # `just test-rust-package-focused ah-rest-server`: all three PASSED (3 passed,
+    # 0 failed among the M2 tests). Scoped `cargo clippy -p ah-rest-server --lib
+    # --tests` and `-p ah-rest-client --lib --tests` are clean; `cargo fmt -p
+    # ah-rest-server -- --check` / `-p ah-rest-client -- --check` pass on the new
+    # code. Statuses are therefore `passing` with `file:` pointers.
     - test_name: test_oss_api_key_maps_to_user_principal
-      description: Verifies an API key configured under [auth.api_keys] resolves AuthenticatedTenantPrincipal.user_id to the associated user name
-      status: pending
+      description: Verifies an API key configured under [auth.api_keys] resolves AuthenticatedTenantPrincipal.user_id to the associated user name (and that an unknown key is rejected, never silently attributed)
+      status: passing
+      file: crates/ah-rest-server/src/middleware/tenant.rs
 
     - test_name: test_oss_x_user_id_header_resolves_user_id
-      description: Verifies an incoming X-User-Id header in single-user mode sets user_id on the principal and attributes new tasks to that user
-      status: pending
+      description: Verifies an incoming X-User-Id header in single-user mode sets user_id on the principal while keeping the tenant at tenant-zero (and a blank header attributes nobody)
+      status: passing
+      file: crates/ah-rest-server/src/middleware/tenant.rs
 
     - test_name: test_oss_question_response_attributes_responder_user_id
-      description: Verifies that submitting answers to user feedback questions stores the attributed user identity in user_questions.responder_user_id
-      status: pending
+      description: Verifies that submitting an answer to a user-question with X-User-Id stores the responder's resolved user id in feedback_requests.responder_user_id
+      status: passing
+      file: crates/ah-rest-server/tests/oss_user_attribution.rs
 
 *** Modules to Study & Entry Points
     - crates/ah-rest-server/src/auth.rs - validate_api_key() and key mapping

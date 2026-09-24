@@ -218,6 +218,7 @@ async fn export_slim(base_url: &str, session_id: &str, out: PathBuf) -> anyhow::
                 api_key: None,
                 bearer_token: None,
                 team: None,
+                api_base_url: None,
             },
         },
         &config,

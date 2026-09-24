@@ -15,7 +15,7 @@ use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::EventStoragePolicy;
 use ah_domain_types::AcpLaunchCommand;
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 
 // =============================================================================
 // Deployment Mode Configuration (Multi-Tenant Support)
@@ -399,6 +399,14 @@ pub struct ServerConfig {
 
     /// API key for authentication
     pub api_key: Option<String>,
+
+    /// Per-user API keys (api-key → user_id) for OSS-edition user attribution
+    /// (Remote-Mode M2). Populated from the `[auth.api_keys]` TOML table and
+    /// threaded into [`crate::auth::AuthConfig::api_keys`]. A request presenting a
+    /// key found here is attributed to the mapped user so single-server OSS
+    /// deployments can record `created_by_user_id` / `responder_user_id` without
+    /// a multi-tenant identity provider. See `specs/Remote-Mode.md` §3.1.
+    pub api_keys: Option<HashMap<String, String>>,
 
     /// Additional configuration file to load
     pub config_file: Option<String>,
@@ -862,6 +870,7 @@ impl Default for ServerConfig {
             jwt_issuers: None,
             jwt_audiences: None,
             api_key: None,
+            api_keys: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
@@ -1365,6 +1374,20 @@ pub struct TomlAuthConfig {
 
     /// Expected JWT audience(s). Tokens must contain a matching `aud` claim.
     pub jwt_audiences: Option<Vec<String>>,
+
+    /// Per-user API keys for OSS-edition user attribution (Remote-Mode M2),
+    /// declared as a TOML table mapping each api-key to the `user_id` a request
+    /// presenting it is attributed to:
+    ///
+    /// ```toml
+    /// [auth.api_keys]
+    /// "sk-alice-team-01" = "alice"
+    /// "sk-bob-team-02" = "bob"
+    /// ```
+    ///
+    /// SECURITY: the KEYS are secret credential material. They are threaded into
+    /// [`crate::auth::AuthConfig::api_keys`] and never logged.
+    pub api_keys: Option<HashMap<String, String>>,
 }
 
 /// Execution section of TOML config
@@ -1558,6 +1581,11 @@ impl ServerConfig {
 
         if let Some(audiences) = &toml.auth.jwt_audiences {
             config.jwt_audiences = Some(audiences.clone());
+        }
+
+        // Remote-Mode M2: per-user api-key → user_id attribution map.
+        if let Some(api_keys) = &toml.auth.api_keys {
+            config.api_keys = Some(api_keys.clone());
         }
 
         // Merge event storage policy

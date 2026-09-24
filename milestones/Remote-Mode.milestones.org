@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2: OSS Edition User Attribution
+  :next_steps: Implement M3: Connected Servers Catalog & CLI Management
   :last_updated: 2026-09-24
-  :current_milestone: M1
-  :executive_summary: M1 complete — canonical --api-base-url flag + auto-daemonization bypass, with session attach, REST list/query commands, and ah agent start all dispatching to the DirectRemote server. M2 (OSS user attribution) is next.
+  :current_milestone: M2
+  :executive_summary: M1 complete — canonical --api-base-url flag + auto-daemonization bypass. M2 complete — OSS user attribution: [auth.api_keys] api-key→user_id map + X-User-Id header resolve AuthenticatedTenantPrincipal.user_id in single-user mode; task creation and question responses record the resolved user; rest-client can send an X-User-Id header. M3 (connected servers catalog) is next.
   :status: active
   :END:
 
@@ -36,7 +36,7 @@
 
 ** M2: OSS Edition User Attribution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :milestone_file: ./Remote-Mode/milestones/002-m2-oss-user-attribution.milestones.org
