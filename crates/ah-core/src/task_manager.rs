@@ -57,9 +57,7 @@
 
 use ah_domain_types::McpServerConfig;
 use ah_domain_types::SplitMode;
-use ah_domain_types::{
-    AgentChoice, AgentOutputConfig, TaskExecution, TaskInfo, TaskState,
-};
+use ah_domain_types::{AgentChoice, AgentOutputConfig, TaskExecution, TaskInfo, TaskState};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::models::DraftRecord;
 use async_trait::async_trait;
