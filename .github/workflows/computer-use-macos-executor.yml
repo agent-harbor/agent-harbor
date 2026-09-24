@@ -152,7 +152,7 @@ jobs:
   # --------------------------------------------------------------------------
   definition:
     name: Image definition (no guest)
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 20
 
     steps:

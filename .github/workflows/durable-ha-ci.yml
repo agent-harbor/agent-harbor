@@ -56,7 +56,9 @@ jobs:
   # --------------------------------------------------------------------------
   durable-ha-pg:
     name: Durable-HA Postgres tests
-    runs-on: [self-hosted, nixos, x86-64-v3, microvm]
+    # Ephemeral Postgres from the dev shell; the old `microvm` label is served by no agent-harbor runner.
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 45
     env:
       AH_DEV_MODE: '1'
 
@@ -85,7 +87,9 @@ jobs:
   # --------------------------------------------------------------------------
   oss-vm-checks:
     name: OSS nixosTest VM checks | ${{ matrix.check }}
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `bare-metal`: nixosTest VMs need /dev/kvm; ephemeral runners have no nested KVM.
+    runs-on: [self-hosted, linux, x64, bare-metal]
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -112,7 +116,8 @@ jobs:
   durable-ha:
     name: Durable-HA CI
     needs: [durable-ha-pg, oss-vm-checks]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     if: always()
     steps:
       - name: Check job results
