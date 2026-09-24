@@ -84,6 +84,10 @@ class DriveRelativeKeyTests(LoggedTestCase):
             "\\??\\D:\\blocksense-dev-deps\\mingw-gcc\\bin\\gcc.exe",
             "\\\\?\\D:\\blocksense-dev-deps\\mingw-gcc\\bin\\gcc.exe",
             "D:/blocksense-dev-deps/mingw-gcc/bin/gcc.exe",
+            # A trailing separator names the same object; the adapter never
+            # reports one, callers probing a directory often pass one.
+            "\\??\\D:\\blocksense-dev-deps\\mingw-gcc\\bin\\gcc.exe\\",
+            BRANCH + "\\blocksense-dev-deps\\mingw-gcc\\bin\\gcc.exe\\",
         ]:
             self.assertEqual(ec.drive_relative_key(spelling), expected, spelling)
 
@@ -219,6 +223,23 @@ class ClassificationTests(LoggedTestCase):
         self.assertEqual(
             sorted(status for _, _, status in inv.bind_instances), ["bound", "not-configured"]
         )
+
+    def test_short_name_lookups_attribute_only_when_they_went_through_the_drive(self) -> None:
+        """Since 2026-09-24 the classifier logs one ``shim:short-name-lookup``
+        line per 8.3 lookup, with ``raw`` = the spelling it opened.  Through
+        the host volume's GUID name it cannot have reached the adapter and
+        must attribute nothing; through the drive letter it may have, and
+        its parents are the shim's own I/O like the old
+        ``shim:GetLongPathNameW`` walk."""
+        logs = Path(tempfile.mkdtemp(prefix="escape-census-lookup-"))
+        (logs / "agentharborfs-shim-gcc.exe-91.log").write_text(
+            shim_line(91, "hook=shim:short-name-lookup raw=\\\\?\\Volume{5a3c}\\tools\\AGENT-~1 resolved=agent-harbor|AGENT-~1 req=lookup outcome=ok")
+            + shim_line(91, "hook=shim:short-name-lookup raw=\\\\?\\D:\\ws\\sub\\LONGFI~1.TXT resolved=- req=lookup outcome=error:2"),
+            encoding="utf-8",
+        )
+        inv = ec.harvest_shim_logs(logs)
+        self.assertEqual(inv.canon_ancestors[91], {"\\", "\\ws", "\\ws\\sub"})
+        self.assertFalse(inv.named_anywhere, "a classifier lookup is not a hook naming an object")
 
     def test_the_report_names_the_escape_total(self) -> None:
         census, inv = self._build()

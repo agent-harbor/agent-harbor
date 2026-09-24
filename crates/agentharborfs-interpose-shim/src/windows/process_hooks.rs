@@ -1316,6 +1316,21 @@ const PROPAGATED_ENV_VARS: &[&str] = &[
     // launcher owns every object in it, so a child can use the map it was
     // meant to have and cannot alter it.
     ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY,
+    // Each redirected drive's pre-redirect volume identity.  Same MSYS2
+    // env-strip issue, and two consumers depend on it in every process:
+    // the path classifier's 8.3 short-name lookups (`super::short_names`),
+    // which use it to ask the HOST volume rather than walk through the
+    // device map into the AgentHarborFS adapter; and the § 5.10 volume-GUID
+    // classification (`super::nt_device_path_to_dos_path`), without which a
+    // process cannot recognise `\??\Volume{<workspace volume>}\…` as a
+    // workspace path.  It describes drives; it grants nothing.
+    ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES,
+    // Spec § 5.2 row 2 (`OverlayBackedCache`): the same omission as the
+    // blacklist and carve-out lists above had.  A grandchild that loses it
+    // treats an `--overlay` root as ordinary read-only passthrough: its
+    // writes there are denied and its reads miss the session's own
+    // overlay writes.
+    super::ENV_INTERPOSE_OVERLAY,
 ];
 
 /// Build a UTF-16 environment block (`KEY=VALUE\0KEY=VALUE\0\0`) that
@@ -2092,6 +2107,46 @@ mod tests {
             "{name} was not re-injected into the child's environment: {entries:?}"
         );
         assert!(entries.contains(&"PATH=C:\\Windows"), "{entries:?}");
+    }
+
+    /// The classifier's inputs must survive an MSYS2-built environment
+    /// block like the device-map directory does: without the drive
+    /// identities a grandchild's 8.3 short-name lookups walk through the
+    /// device map into the adapter (the cost the 2026-09-24 research-log
+    /// entry removed), and without the overlay list it misclassifies
+    /// `--overlay` roots.
+    #[test]
+    fn classifier_inputs_are_reinjected_into_a_stripped_child_environment() {
+        let vars = [
+            (
+                ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES,
+                r"D=\\?\Volume{x}|\Device\HarddiskVolume9",
+            ),
+            (super::super::ENV_INTERPOSE_OVERLAY, r"C:\cache"),
+        ];
+        let priors: Vec<_> = vars.iter().map(|(n, _)| std::env::var_os(n)).collect();
+        for (name, value) in vars {
+            // SAFETY: this test process's own environment, restored below;
+            // nextest runs each test in its own process.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let stripped: Vec<u16> = "PATH=C:\\Windows\0\0".encode_utf16().collect();
+        let block = unsafe { build_propagated_env_block(stripped.as_ptr().cast(), true, &[]) }
+            .expect("a unicode environment block is always rebuilt");
+        for ((name, _), prior) in vars.iter().zip(priors) {
+            match prior {
+                Some(v) => unsafe { std::env::set_var(name, v) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+        let text = String::from_utf16_lossy(&block);
+        let entries: Vec<&str> = text.split('\0').filter(|e| !e.is_empty()).collect();
+        for (name, value) in vars {
+            assert!(
+                entries.contains(&format!("{name}={value}").as_str()),
+                "{name} was not re-injected into the child's environment: {entries:?}"
+            );
+        }
     }
 
     #[test]

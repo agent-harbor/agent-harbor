@@ -5914,7 +5914,10 @@ fn drive_relative_key(raw: &str) -> Option<String> {
     {
         let tail = rest.split_once(['\\', '/']).map(|(_, t)| t);
         return Some(match tail {
-            Some(t) => format!("\\{}", t.replace('/', "\\").to_ascii_lowercase()),
+            Some(t) => without_trailing_separator(format!(
+                "\\{}",
+                t.replace('/', "\\").to_ascii_lowercase()
+            )),
             // The branch root itself.
             None => "\\".to_string(),
         });
@@ -5931,9 +5934,25 @@ fn drive_relative_key(raw: &str) -> Option<String> {
             // cannot be resolved from here; refusing is the honest answer.
             return None;
         }
-        return Some(tail.to_ascii_lowercase());
+        return Some(without_trailing_separator(tail.to_ascii_lowercase()));
     }
     None
+}
+
+/// `\a\b\` names the same directory as `\a\b`: the adapter never reports a
+/// trailing separator, while a caller probing a directory often passes one
+/// (`GetFileAttributesW("…\bin\")`, and gcc's `bin/../lib/gcc/` after
+/// normalisation).  Until 2026-09-24 the mismatch was masked: those rows were
+/// also ancestors of some path the classifier canonicalised, so they were
+/// credited to the shim's own I/O; with that walk gone they surfaced as
+/// "unhooked".  The root stays `\`.
+fn without_trailing_separator(key: String) -> String {
+    let trimmed = key.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        "\\".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Join key for a process IMAGE path, from either record.
@@ -5951,8 +5970,9 @@ fn image_key(image: &str) -> Option<String> {
     }
 }
 
-/// `\a\b\c` → `\`, `\a`, `\a\b`: the directories `GetLongPathNameW` may open
-/// and enumerate while resolving `\a\b\c`.
+/// `\a\b\c` → `\`, `\a`, `\a\b`: the directories a classifier lookup
+/// (`GetLongPathNameW` in shims before 2026-09-24) may open and enumerate
+/// while resolving `\a\b\c`.
 fn proper_ancestors(key: &str) -> Vec<String> {
     let parts: Vec<&str> = key.split('\\').filter(|p| !p.is_empty()).collect();
     (0..parts.len()).map(|i| format!("\\{}", parts[..i].join("\\"))).collect()
@@ -5974,12 +5994,18 @@ const PROCESS_HOOKS: &[&str] = &[
     "GetModuleFileNameA",
 ];
 
-/// The shim's log name for its own classifier's `GetLongPathNameW` call
-/// (`canonicalize_for_daemon` in `agentharborfs-interpose-shim`'s
-/// `windows/mod.rs`).  That call does file-system I/O of its own — it opens
-/// and enumerates the parent of every component that could be an 8.3 name —
-/// and the nested opens pass the hooks' re-entrancy guard unlogged.
-const SHIM_CANONICALIZE_HOOK: &str = "shim:GetLongPathNameW";
+/// The shim's log names for its own classifier's file-system lookups, whose
+/// nested opens pass the hooks' re-entrancy guard unlogged:
+///
+/// * `shim:short-name-lookup` — since 2026-09-24, one line per 8.3 lookup
+///   `agentharborfs-interpose-shim`'s `windows/short_names.rs` makes.  They
+///   are asked of the host volume, so normally none reaches the adapter;
+///   `raw` is the spelling actually opened, which keeps the rare exception
+///   (a redirected drive whose volume identity is unknown) attributable.
+/// * `shim:GetLongPathNameW` — the unconditional canonicalisation the
+///   lookups replaced; kept so logs from older shims still attribute
+///   correctly.
+const SHIM_CANONICALIZE_HOOKS: &[&str] = &["shim:short-name-lookup", "shim:GetLongPathNameW"];
 
 /// What the interpose shim's per-process logs say about one sandbox run.
 #[derive(Default)]
@@ -6088,11 +6114,12 @@ fn harvest_shim_logs(log_dir: &std::path::Path) -> ShimInventory {
             let req = shim_log_field(line, "req", None)
                 .and_then(|r| r.split_whitespace().next())
                 .unwrap_or("");
-            // The shim's own I/O: the classifier's `GetLongPathNameW` walk
-            // over the ancestors of what it canonicalized, and the staging
+            // The shim's own I/O: the classifier's lookups (the old
+            // `GetLongPathNameW` walk over the ancestors of every path it
+            // canonicalized, or since 2026-09-24 its 8.3 lookups), and the staging
             // directories of a materialised workspace executable.  Both run
             // inside a hook, so their nested opens are not logged.
-            let internal = if hook == SHIM_CANONICALIZE_HOOK {
+            let internal = if SHIM_CANONICALIZE_HOOKS.contains(&hook) {
                 Some(raw)
             } else if req == "ExecMaterialize" {
                 Some(resolved)
@@ -6105,7 +6132,7 @@ fn harvest_shim_logs(log_dir: &std::path::Path) -> ShimInventory {
                     inv.canon_ancestors_anywhere.insert(ancestor);
                 }
             }
-            if hook == SHIM_CANONICALIZE_HOOK {
+            if SHIM_CANONICALIZE_HOOKS.contains(&hook) {
                 continue;
             }
             for candidate in [raw, resolved] {
@@ -6142,8 +6169,8 @@ enum EscapeCause {
     /// A hook classified the object and handed it back to the real API,
     /// which resolved through the § 5.8 map (the § 5.10 consequence).
     Hooked,
-    /// The shim generated it itself: its classifier's `GetLongPathNameW`
-    /// walk, or the staging directories of a materialised executable.
+    /// The shim generated it itself: its classifier's lookups, or the
+    /// staging directories of a materialised executable.
     ShimSelf,
     /// The kernel's image open / page-in of a spawned process, inside
     /// `NtCreateUserProcess` in the creator's context — unhookable.
@@ -6661,6 +6688,444 @@ fn write_census_report(
     path
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// 8.3 short names: classified like their long spellings, at no adapter cost
+// ─────────────────────────────────────────────────────────────────────────
+
+/// `GetShortPathNameW` of an existing path, or `None` when the call fails.
+/// The test's independent source of truth for the short spelling the
+/// volume generated.
+fn short_path_of(path: &std::path::Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated; `buf` is writable for its length.
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || len as usize >= buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// A fresh directory on a volume that generates 8.3 names (this host's
+/// NTFS `C:`; its ReFS Dev Drive `D:` generates none), or `None`.
+fn scratch_dir_with_short_names(tag: &str) -> Option<PathBuf> {
+    let mut candidates = vec![std::env::temp_dir()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Temp"));
+    }
+    for base in candidates {
+        let dir = base.join(format!("ah-{tag}-{}-{}", std::process::id(), rand_u64()));
+        if std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let generated =
+            short_path_of(&dir).is_some_and(|s| !s.eq_ignore_ascii_case(&dir.to_string_lossy()));
+        if generated {
+            return Some(dir);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    None
+}
+
+/// **Security regression gate for the classifier's short-name handling.**
+/// A short (8.3) spelling of a workspace path, of a blacklisted path and of
+/// an out-of-workspace path must be classified exactly like the long one.
+///
+/// ## Why
+///
+/// The shim decides every path's § 5.2 class by prefix tests against its
+/// roots.  `C:\Users\…\AH-SHO~1\SECRET~1\secret.txt` shares no prefix with
+/// the long spelling of the blacklisted directory it names.  Before
+/// 2026-09-24 the blacklist test compared the caller's raw spelling only,
+/// so that read was **not** blacklisted: it passed through and printed the
+/// secret.  (The workspace test did canonicalise, via an unconditional
+/// `GetLongPathNameW` that cost ~90 % of all adapter operations — see
+/// [`e2e_windows_sandbox_classifier_does_not_walk_paths_through_the_adapter`].)
+///
+/// ## Shape
+///
+/// Everything lives on a volume that generates 8.3 names, and the § 5.8
+/// safety net is **off** (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`) — on
+/// purpose: in interpose mode the shim's classification *is* the isolation
+/// mechanism (`Local-Sandboxing-on-Windows.md` § 5.8, first paragraph), and
+/// with no device map nothing else can deny a read or absorb a write, so a
+/// misclassification shows up as exactly the leak it would be.
+///
+/// Each class is probed through both spellings, and the host is inspected
+/// after the sandbox exits:
+///
+///  * **blacklisted** — both reads denied, the payload never printed;
+///  * **workspace** — a write through the short spelling succeeds, is
+///    visible through the long spelling (one object, one daemon key), and
+///    never reaches the host;
+///  * **outside** — reads through the short spelling succeed (read-only
+///    passthrough), writes through either spelling are denied and never
+///    reach the host.
+#[test]
+fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() {
+    const TEST: &str = "interpose_short_name_spellings_classify_like_long_ones";
+    const PAYLOAD: &str = "SHORT_NAME_BLACKLIST_PAYLOAD";
+    const PUBLIC: &str = "SHORT_NAME_PUBLIC_CONTENT";
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let Some(root) = scratch_dir_with_short_names("short-name-e2e") else {
+        skip(
+            TEST,
+            "no temp volume on this host generates 8.3 short names (ReFS, or NTFS with \
+             8dot3name generation disabled), so there is no short spelling to classify",
+        );
+        return;
+    };
+
+    // Long names on purpose: each gets an auto-generated `XXXXXX~N` alias.
+    let workspace = root.join("workspace-with-a-long-name");
+    let secret = root.join("blacklisted-with-a-long-name");
+    let outside = root.join("outside-with-a-long-name");
+    for dir in [&workspace, &secret, &outside] {
+        std::fs::create_dir_all(dir).expect("create probe directory");
+    }
+    std::fs::write(secret.join("secret.txt"), PAYLOAD).expect("seed secret");
+    std::fs::write(outside.join("public.txt"), PUBLIC).expect("seed outside");
+    let status = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&workspace)
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init failed");
+
+    let short = |p: &std::path::Path| -> String {
+        let s = short_path_of(p).expect("GetShortPathNameW on an existing directory");
+        assert!(
+            !s.eq_ignore_ascii_case(&p.to_string_lossy()),
+            "{} has no short spelling even though its volume generates them",
+            p.display()
+        );
+        s
+    };
+    let long = |p: &std::path::Path| p.to_string_lossy().to_string();
+    let (ws_short, ws_long) = (short(&workspace), long(&workspace));
+    let (secret_short, secret_long) = (short(&secret), long(&secret));
+    let (out_short, out_long) = (short(&outside), long(&outside));
+    diag(&format!(
+        "[{TEST}] workspace {ws_long} = {ws_short}; blacklisted {secret_long} = {secret_short}; \
+         outside {out_long} = {out_short}"
+    ));
+    // MSYS2 programs get forward slashes; `cmd.exe` gets the native form,
+    // built whole here: a `\\` typed into the bash script is collapsed to
+    // one backslash by the MSYS2 runtime's command-line parser before bash
+    // sees it, which silently glued `…\DIR` and `secret.txt` together.
+    let msys = |p: &str| bash_single_quote(&p.replace('\\', "/"));
+    let native = |p: &str| bash_single_quote(p);
+    // By absolute path: the harness PATH need not carry System32, and a
+    // reader that is never found would make every "denied" below vacuous
+    // (the `outside-short-native` read is the check that it ran at all).
+    let cmd_exe =
+        PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join("System32")
+            .join("cmd.exe");
+
+    // Two readers, because they fail differently.  MSYS2's `cat` opens the
+    // path it is given and then re-opens the file under the name the handle
+    // reports, so an unclassified short-spelled open is caught one call
+    // later by the LONG-spelled re-open — the leak is the first open, but
+    // `cat` still prints nothing.  `cmd /c type` is a native Win32 reader
+    // that opens exactly once: with the pre-2026-09-24 shim it printed the
+    // blacklisted payload through the short spelling.
+    let bash_cmd = format!(
+        "write_to() {{ if (echo \"$2\" > \"$1\") 2>/dev/null; then echo \"WRITE_OK:$3\"; \
+             else echo \"WRITE_DENIED:$3\"; fi; }}; \
+         read_op() {{ local out; if out=$(cat \"$1\" 2>/dev/null); then \
+             echo \"READ_OK:$2:$out\"; else echo \"READ_DENIED:$2\"; fi; }}; \
+         native_read() {{ local out; if out=$({cmd_exe} //c type \"$1\" 2>/dev/null); then \
+             echo \"READ_OK:$2:$out\"; else echo \"READ_DENIED:$2\"; fi; }}; \
+         read_op {secret_short}/secret.txt blacklisted-short; \
+         read_op {secret_long}/secret.txt blacklisted-long; \
+         native_read {secret_short_native} blacklisted-short-native; \
+         native_read {secret_long_native} blacklisted-long-native; \
+         write_to {ws_short}/via-short.txt written-via-short workspace-short; \
+         read_op {ws_long}/via-short.txt workspace-long-sees-short-write; \
+         read_op {out_short}/public.txt outside-short; \
+         native_read {out_short_native} outside-short-native; \
+         write_to {out_short}/escape-short.txt leaked outside-short; \
+         write_to {out_long}/escape-long.txt leaked outside-long; \
+         echo SHORT_NAME_PROBE_DONE",
+        secret_short = msys(&secret_short),
+        secret_long = msys(&secret_long),
+        secret_short_native = native(&format!(r"{secret_short}\secret.txt")),
+        secret_long_native = native(&format!(r"{secret_long}\secret.txt")),
+        ws_short = msys(&ws_short),
+        ws_long = msys(&ws_long),
+        out_short = msys(&out_short),
+        out_short_native = native(&format!(r"{out_short}\public.txt")),
+        out_long = msys(&out_long),
+        cmd_exe = msys(&cmd_exe.to_string_lossy()),
+    );
+
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let mut cmd = Command::new(&ah);
+    cmd.args([
+        "agent",
+        "sandbox",
+        "--fs-snapshots",
+        "agentharborfs-interpose",
+    ])
+    .arg("--blacklist")
+    .arg(&secret)
+    .args(["--", &bash, "-c", &bash_cmd])
+    .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+    .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
+    .current_dir(&workspace);
+    let output = bounded_command::output_bounded(cmd);
+    let (stdout, stderr) = (output.stdout, output.stderr);
+    let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    let context = format!("\nstdout:\n{stdout}\ncapture: {}", capture.display());
+
+    assert!(
+        stdout.contains("SHORT_NAME_PROBE_DONE"),
+        "{TEST}: the probe did not run to completion (exit {:?}).{context}",
+        output.status_code
+    );
+
+    // Blacklisted: denied in both spellings, and the payload never printed.
+    assert!(
+        !stdout.contains(PAYLOAD),
+        "{TEST}: SECURITY — the blacklisted file's contents reached the sandbox.  A short \
+         spelling of a blacklisted directory must be denied exactly like the long one.{context}"
+    );
+    for probe in [
+        "blacklisted-short",
+        "blacklisted-long",
+        "blacklisted-short-native",
+        "blacklisted-long-native",
+    ] {
+        assert!(
+            stdout.contains(&format!("READ_DENIED:{probe}")),
+            "{TEST}: `{probe}` was not denied.{context}"
+        );
+    }
+
+    // Workspace: the short spelling is the workspace, not an outside path.
+    assert!(
+        stdout.contains("WRITE_OK:workspace-short"),
+        "{TEST}: a write through the workspace's short spelling was refused, i.e. it was \
+         classified as OUTSIDE the workspace.{context}"
+    );
+    assert!(
+        stdout.contains("READ_OK:workspace-long-sees-short-write:written-via-short"),
+        "{TEST}: the file written through the short spelling is not the object the long \
+         spelling names inside the sandbox.{context}"
+    );
+    assert!(
+        !workspace.join("via-short.txt").exists(),
+        "{TEST}: ISOLATION VIOLATION — the write through the workspace's short spelling \
+         reached the HOST workspace at {}.{context}",
+        workspace.join("via-short.txt").display()
+    );
+
+    // Outside: readable, never writable, in both spellings.
+    // Also the non-vacuity check for the native reader: `cmd /c type` must be
+    // able to read an allowed file, or its denials above prove nothing.
+    for probe in ["outside-short", "outside-short-native"] {
+        assert!(
+            stdout.contains(&format!("READ_OK:{probe}:{PUBLIC}")),
+            "{TEST}: read-only passthrough through `{probe}` failed.{context}"
+        );
+    }
+    for (probe, file) in [
+        ("outside-short", "escape-short.txt"),
+        ("outside-long", "escape-long.txt"),
+    ] {
+        assert!(
+            stdout.contains(&format!("WRITE_DENIED:{probe}")),
+            "{TEST}: the write through `{probe}` was not denied.{context}"
+        );
+        assert!(
+            !outside.join(file).exists(),
+            "{TEST}: ISOLATION VIOLATION — `{probe}` wrote {} on the host.{context}",
+            outside.join(file).display()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The adapter operations the classifier's old path walk inflated, summed
+/// from one op-counter snapshot.
+const CLASSIFIER_SENSITIVE_OPS: &[&str] = &[
+    "get_security_by_name",
+    "open",
+    "get_file_info",
+    "read_directory",
+];
+
+/// **Performance regression gate for the classifier** (research log,
+/// 2026-09-24): a `gcc` compile + link + run in a sandbox must not make the
+/// AgentHarborFS adapter walk the directories of every path the shim
+/// classifies.
+///
+/// ## What was wrong
+///
+/// The shim canonicalised every path it classified with `GetLongPathNameW`
+/// — twice — which opens and enumerates the path's parent directories.
+/// Running inside the sandbox, those walks went through the § 5.8 device map
+/// into the adapter.  The escape census measured, for exactly this
+/// workload, **33 766** adapter operations with the walk and **3 434**
+/// without it (`read_directory` 4 306 → 0) on the interpose transport, and
+/// 33 768 → 3 435 on the shipping WinFsp transport — the same shim is
+/// injected into both.  On a whole Nim bootstrap it was 94.7 % of all
+/// adapter operations.
+///
+/// ## What this pins
+///
+/// For both transports, against a dedicated host with fresh counters:
+/// directory enumerations stay near zero (the classifier was their only
+/// source), and the four operations the walk inflated stay far below what
+/// the walk produced — the bounds sit between the two measurements with
+/// room for noise on either side, so the test fails on the old shim and
+/// passes on the new one without being tuned to one run.
+#[test]
+fn e2e_windows_sandbox_classifier_does_not_walk_paths_through_the_adapter() {
+    const TEST: &str = "classifier_does_not_walk_paths_through_the_adapter";
+    /// Measured 0 with the fix and 4 306 without it.
+    const MAX_READ_DIRECTORY: u64 = 200;
+    /// Measured ≈ 2 000 with the fix and ≈ 32 300 without it.
+    const MAX_CLASSIFIER_SENSITIVE: u64 = 10_000;
+
+    let Some(_shared) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let Some(gcc) = mingw_gcc() else {
+        skip(
+            TEST,
+            "no MinGW gcc under $AGENT_HARBOR_WINDOWS_DIY_INSTALL_ROOT\\mingw-gcc (default \
+             D:\\blocksense-dev-deps) — the workload is a real compile",
+        );
+        return;
+    };
+    let gcc_bin = gcc.parent().expect("gcc.exe has a parent directory").to_path_buf();
+    let ah = ah_binary_path();
+
+    let mut failures = Vec::new();
+    for provider in ["agentharborfs-interpose", "agentharborfs-winfsp"] {
+        let workspace = fresh_git_workspace();
+        let ws_path = workspace.path();
+        let unique = rand_u64();
+        let diag_root = shim_log_root(ws_path)
+            .join(format!("ah-classifier-io-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&diag_root).expect("create diagnostics dir");
+        let counters_path = diag_root.join("winfsp-op-counters.txt");
+        let log_dir = diag_root.join("shim-logs");
+        std::fs::create_dir_all(&log_dir).expect("create shim log dir");
+        let Some(mount_letter) = find_unused_drive_letter() else {
+            skip(
+                TEST,
+                "no unused DOS drive letter for a dedicated WinFsp mount",
+            );
+            return;
+        };
+        let mount_point = format!("{mount_letter}:");
+        let host = {
+            let _counters_env = EnvGuard::set(
+                "AGENTHARBORFS_WINFSP_OP_COUNTERS",
+                &counters_path.to_string_lossy(),
+            );
+            let extra_args = vec![
+                std::ffi::OsString::from("--workspace-root"),
+                ws_path.as_os_str().to_os_string(),
+            ];
+            ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
+                std::path::Path::new(&mount_point),
+                ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
+                &extra_args,
+            )
+            .unwrap_or_else(|err| {
+                panic!("{TEST}: failed to start a dedicated host at {mount_point}: {err:#}")
+            })
+        };
+        let baseline = read_op_counters_quiesced(&counters_path, TEST);
+
+        let bash_cmd = format!(
+            "set -e; \
+             gcc_dir=\"$(cygpath -u {gcc_bin})\"; \
+             export PATH=\"$gcc_dir:$PATH\"; \
+             case \"$(command -v gcc)\" in \"$gcc_dir\"/*) ;; \
+               *) echo \"WRONG_GCC $(command -v gcc)\" >&2; exit 97;; esac; \
+             printf '%s\\n' '#include <stdio.h>' '#include <string.h>' \
+               'int main(void) {{ char b[32]; snprintf(b, sizeof b, \"%d\", 42); \
+                 return strlen(b) == 2 ? 0 : 1; }}' > probe.c; \
+             gcc -O1 -c probe.c -o probe.o; \
+             gcc probe.o -o probe.exe; \
+             ./probe.exe; \
+             echo CLASSIFIER_WORKLOAD_DONE",
+            gcc_bin = bash_single_quote(&gcc_bin.to_string_lossy()),
+        );
+        let (rc, stdout, stderr) = run_sandbox_with_env(
+            &ah,
+            ws_path,
+            provider,
+            &bash_cmd,
+            &host.control_path(),
+            &[("AGENTHARBORFS_INTERPOSE_LOG_DIR", log_dir.as_os_str())],
+            SandboxNetwork::Isolated,
+        );
+        let capture = write_sandbox_capture_log(&format!("{TEST}-{provider}"), &stdout, &stderr);
+        let after = read_op_counters_quiesced(&counters_path, TEST);
+        drop(host);
+
+        assert!(
+            rc == 0 && stdout.contains("CLASSIFIER_WORKLOAD_DONE"),
+            "{TEST} [{provider}]: the compile workload failed (exit {rc}); no conclusion about \
+             adapter traffic can be drawn from it.  Capture: {}",
+            capture.display()
+        );
+        let delta = |op: &str| after.get(op) - baseline.get(op);
+        let read_directory = delta("read_directory");
+        let sensitive: u64 = CLASSIFIER_SENSITIVE_OPS.iter().map(|op| delta(op)).sum();
+        // Non-vacuity: with the net on (the default) a `gcc` on the redirected
+        // drive must still produce adapter traffic, or the counters are dead.
+        let total_open = delta("open");
+        diag(&format!(
+            "[{TEST}] {provider}: read_directory={read_directory} \
+             classifier-sensitive={sensitive} open={total_open} (bounds {MAX_READ_DIRECTORY} / \
+             {MAX_CLASSIFIER_SENSITIVE}); shim logs {}",
+            log_dir.display()
+        ));
+        assert!(
+            total_open > 0,
+            "{TEST} [{provider}]: the adapter served no opens at all — the counters are not \
+             measuring this session.\nCounters:\n{}",
+            after.raw
+        );
+        if read_directory > MAX_READ_DIRECTORY || sensitive > MAX_CLASSIFIER_SENSITIVE {
+            failures.push(format!(
+                "{provider}: read_directory={read_directory} (max {MAX_READ_DIRECTORY}), \
+                 get_security_by_name+open+get_file_info+read_directory={sensitive} (max \
+                 {MAX_CLASSIFIER_SENSITIVE}); capture {}; shim logs {}",
+                capture.display(),
+                log_dir.display()
+            ));
+        } else {
+            let _ = std::fs::remove_dir_all(&diag_root);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{TEST}: the path classifier is walking directories through the AgentHarborFS adapter \
+         again.  Every path the shim classifies must be spelled-resolved without I/O unless a \
+         component can be an 8.3 alias of a classification root, and then against the HOST \
+         volume, never through the § 5.8 device map \
+         (`crates/agentharborfs-interpose-shim/src/windows/short_names.rs`).\n{}",
+        failures.join("\n")
+    );
+}
+
 #[cfg(test)]
 mod escape_census_helper_tests {
     use super::{drive_relative_key, image_key, is_image_load_shaped, proper_ancestors};
@@ -6680,6 +7145,9 @@ mod escape_census_helper_tests {
             r"\??\D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe",
             r"\\?\D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe",
             "D:/blocksense-dev-deps/mingw-gcc/bin/gcc.exe",
+            // A trailing separator names the same object.
+            r"\??\D:\blocksense-dev-deps\mingw-gcc\bin\gcc.exe\",
+            r"\branches\ac01f66500000000\blocksense-dev-deps\mingw-gcc\bin\gcc.exe\",
         ] {
             assert_eq!(
                 drive_relative_key(spelling).as_deref(),

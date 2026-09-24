@@ -29,6 +29,7 @@ pub mod log;
 pub mod nt_hooks;
 pub mod process_hooks;
 pub mod resume_hook;
+pub mod short_names;
 pub mod skiplist;
 
 use once_cell::sync::OnceCell;
@@ -436,14 +437,13 @@ pub fn init() {
 /// Check if a path is under the interposed working directory.
 /// Returns the path relative to the workdir root (using forward slashes), or None.
 ///
-/// IMPORTANT: This function must NOT call any hooked Win32 APIs (CreateFileW, etc.)
-/// to avoid infinite recursion. It uses GetLongPathNameW which is not hooked.
+/// 8.3 short names are resolved by [`classification_spelling`], which asks
+/// the host volume — never through the device map — and only where a
+/// component can alias a classification root.
 pub fn relativize_path(abs_path: &str) -> Option<String> {
     let root = WORKDIR_ROOT.get()?;
 
-    // Resolve short path names (8.3) to long names using GetLongPathNameW.
-    // This API doesn't open files so it won't trigger our hooks.
-    let long_path = get_long_path_name(abs_path).unwrap_or_else(|| abs_path.to_string());
+    let long_path = classification_spelling(abs_path);
 
     let normalized = long_path.replace('\\', "/").to_lowercase();
     // Root already ends with '/'
@@ -667,40 +667,170 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
     };
 
     // Collapse `.` and `..` segments before shipping the path to the daemon.
-    // `GetLongPathNameW` cannot do this — it only resolves 8.3 short names,
-    // and fails outright for non-existent leaves (which is the case for every
-    // fresh CREATE).  Without this pass, a process running in `<ws>/sub` that
-    // opens `../bin/target` ships `<ws>/sub/../bin/target` to the daemon, and
-    // the file materialises at a phantom key that no follow-up lookup
-    // (which will resolve to `<ws>/bin/target`) can reach.  This is the exact
-    // shape gcc's `-o ../bin/nim` link takes from the csources build.
+    // Without this pass, a process running in `<ws>/sub` that opens
+    // `../bin/target` ships `<ws>/sub/../bin/target` to the daemon, and the
+    // file materialises at a phantom key that no follow-up lookup (which
+    // will resolve to `<ws>/bin/target`) can reach.  This is the exact shape
+    // gcc's `-o ../bin/nim` link takes from the csources build.
     let normalized = self::nt_hooks::lexical_normalize_path(std::path::PathBuf::from(&abs))
         .to_string_lossy()
         .to_string();
 
-    // Try GetLongPathNameW to resolve 8.3 names.
-    let long = get_long_path_name(&normalized);
-    // Logged because this call does file-system I/O of its own, and that
-    // I/O is invisible otherwise: `GetLongPathNameW` opens the parent of
-    // every path component that could be an 8.3 name and enumerates it,
-    // and those nested opens re-enter the hooks under the re-entrancy
-    // guard, which passes them through unlogged.  On a device-mapped
-    // drive they are adapter operations, and the escape census
-    // (`bench/escape_census.py`) needs this line to attribute them to the
-    // classifier rather than count them as traffic that never met a hook.
-    log::log_hook_str(
-        "shim:GetLongPathNameW",
-        Some(&normalized),
-        long.as_deref(),
-        "canonicalize",
-        if long.is_some() {
-            log::Outcome::Ok
-        } else {
-            log::Outcome::Error(0)
-        },
-    );
-    let resolved = long.unwrap_or(normalized);
-    Some(resolved)
+    // Resolve the 8.3 short names that could change how the path
+    // classifies (spec § 5.6).  This used to be an unconditional
+    // `GetLongPathNameW` — two of them — on every path, which walked the
+    // path's parents through the § 5.8 device map and was ~90–95 % of all
+    // adapter operations (research log, 2026-09-23).  See `short_names`
+    // for the rule that replaced it and why it is exact.
+    Some(classification_spelling(&normalized))
+}
+
+/// The classification roots — workspace, backstore, overlay caches,
+/// blacklist and carve-outs — in the long spelling the host gives them,
+/// plus the per-class lower-cased forward-slash forms the lexical
+/// predicates compare against.
+struct ClassifierRoots {
+    roots: Vec<short_names::Root>,
+    blacklist: Vec<String>,
+    carveout: Vec<String>,
+    overlay: Vec<String>,
+}
+
+static CLASSIFIER_ROOTS: OnceCell<ClassifierRoots> = OnceCell::new();
+
+/// Answers about root prefixes, memoised for the life of the process
+/// (`short_names::AliasCache`).
+static ROOT_ALIAS_CACHE: once_cell::sync::Lazy<short_names::AliasCache> =
+    once_cell::sync::Lazy::new(short_names::AliasCache::default);
+
+/// Split a `;`-separated root list the way `init` does.
+fn root_list(var: &str) -> Vec<String> {
+    std::env::var(var)
+        .map(|list| {
+            list.split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn classifier_roots() -> Option<&'static ClassifierRoots> {
+    if let Some(roots) = CLASSIFIER_ROOTS.get() {
+        return Some(roots);
+    }
+    let workspace = WORKDIR_ROOT.get();
+    let blacklist = root_list(ENV_INTERPOSE_BLACKLIST);
+    let carveout = root_list(ENV_INTERPOSE_CARVEOUT);
+    let overlay = root_list(ENV_INTERPOSE_OVERLAY);
+    if workspace.is_none() && blacklist.is_empty() && carveout.is_empty() && overlay.is_empty() {
+        // Not configured (yet): nothing to classify against.  Deliberately
+        // not latched, so a root published later is not missed forever.
+        return None;
+    }
+
+    let oracle = short_names::HostOracle {
+        redirected: redirected_drive_identities(),
+    };
+    let mut roots = Vec::new();
+    if let Some(ws) = workspace {
+        // `WORKDIR_ROOT` is lower-cased; prefer the launcher's own spelling
+        // when it is the same path, so a rewritten component keeps its case.
+        let ws = ws.trim_end_matches('/');
+        let spelled = std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR")
+            .ok()
+            .map(|raw| strip_windows_namespace_prefix(&raw).replace('/', "\\"))
+            .filter(|raw| raw.trim_end_matches('\\').replace('\\', "/").to_lowercase() == ws)
+            .unwrap_or_else(|| ws.replace('/', "\\"));
+        roots.extend(short_names::Root::new(
+            short_names::RootKind::Workspace,
+            &spelled,
+            &oracle,
+        ));
+    }
+    if let Ok(backstore) = std::env::var(ENV_INTERPOSE_BACKSTORE) {
+        roots.extend(short_names::Root::new(
+            short_names::RootKind::Backstore,
+            &backstore,
+            &oracle,
+        ));
+    }
+    let mut per_class = |kind, list: &[String]| -> Vec<String> {
+        let mut normalized = Vec::new();
+        for raw in list {
+            if let Some(root) = short_names::Root::new(kind, raw, &oracle) {
+                normalized.push(blacklist_normalized(&root.long_spelling()));
+                roots.push(root);
+            }
+        }
+        normalized
+    };
+    let blacklist = per_class(short_names::RootKind::Blacklist, &blacklist);
+    let carveout = per_class(short_names::RootKind::Carveout, &carveout);
+    let overlay = per_class(short_names::RootKind::Overlay, &overlay);
+    Some(CLASSIFIER_ROOTS.get_or_init(|| ClassifierRoots {
+        roots,
+        blacklist,
+        carveout,
+        overlay,
+    }))
+}
+
+/// `path` — absolute, `.`/`..` already collapsed — with every 8.3 short
+/// name that could alias a classification root replaced by the root's long
+/// spelling (`short_names::resolve_short_names`).  Returns `path` unchanged
+/// when nothing needed resolving, which for ordinary paths involves no
+/// file-system access at all.
+fn classification_spelling(path: &str) -> String {
+    let Some(roots) = classifier_roots() else {
+        return path.to_string();
+    };
+    let oracle = short_names::HostOracle {
+        redirected: redirected_drive_identities(),
+    };
+    short_names::resolve_short_names(path, &roots.roots, &oracle, &ROOT_ALIAS_CACHE)
+}
+
+/// Is `input` at or under one of `roots` (lower-cased, forward-slashed,
+/// no trailing separator), compared lexically and component-safely?
+fn lexically_under_any(input: &str, roots: &[String]) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    let normalized = blacklist_normalized(input);
+    let with_slash = format!("{}/", normalized);
+    roots.iter().any(|root| {
+        let root_slash = format!("{}/", root);
+        // Match either the entry itself (a hook can be called on the
+        // root's own stat / opendir) or anything under it.
+        normalized == *root || with_slash.starts_with(&root_slash)
+    })
+}
+
+/// The class test every root predicate shares: the caller's own spelling
+/// against the roots as published (the historical lexical check, kept so
+/// nothing that matched before stops matching), **or** the classification
+/// spelling of the path against the roots' long spellings — which is what
+/// makes an 8.3 short spelling, a `..` detour or a relative spelling of a
+/// root path land in the root's class.
+fn in_root_class(
+    input: &str,
+    published: Option<&Vec<String>>,
+    long: fn(&ClassifierRoots) -> &[String],
+) -> bool {
+    if published.is_some_and(|roots| lexically_under_any(input, roots)) {
+        return true;
+    }
+    let Some(roots) = classifier_roots() else {
+        return false;
+    };
+    let long_roots = long(roots);
+    if long_roots.is_empty() {
+        return false;
+    }
+    canonicalize_for_daemon(input)
+        .is_some_and(|canonical| lexically_under_any(&canonical, long_roots))
 }
 
 /// If `abs_path` is inside the interposed workspace root, return the
@@ -766,22 +896,15 @@ fn normalize_blacklist_entry(entry: &str) -> String {
 /// via CreateFile / GetFinalPathNameByHandle (would recurse through our
 /// own hooks) and does not follow symlinks (the launcher owns any
 /// realpath resolution it wants).
+///
+/// **Spelling-aware since 2026-09-24.**  Until then this test was purely
+/// lexical on the caller's raw spelling, so an 8.3 short spelling of a
+/// blacklisted directory (`C:\Users\LONGUS~1\SECRET~1\id_rsa`) — or a
+/// relative or `..` spelling reaching the Win32 hooks — was not blacklisted.
+/// It now also tests the path's classification spelling against the roots'
+/// long spellings; see [`in_root_class`] and `short_names`.
 pub fn is_blacklisted(input: &str) -> bool {
-    let roots = match BLACKLIST_ROOTS.get() {
-        Some(r) => r,
-        None => return false,
-    };
-    if input.is_empty() {
-        return false;
-    }
-    let normalized = blacklist_normalized(input);
-    let with_slash = format!("{}/", normalized);
-    roots.iter().any(|root| {
-        let root_slash = format!("{}/", root);
-        // Match either the entry itself (a hook can be called on the
-        // blacklist dir's stat / opendir) or anything under it.
-        normalized == *root || with_slash.starts_with(&root_slash)
-    })
+    in_root_class(input, BLACKLIST_ROOTS.get(), |r| &r.blacklist)
 }
 
 /// Milestone M4 (spec §5.2 row 4, `WritableCarveout`): mirror of
@@ -792,19 +915,7 @@ pub fn is_blacklisted(input: &str) -> bool {
 /// point of a carveout, per the §5.2 "Persistent carve-out (opt-in)"
 /// row).
 pub fn is_carveout(input: &str) -> bool {
-    let roots = match CARVEOUT_ROOTS.get() {
-        Some(r) => r,
-        None => return false,
-    };
-    if input.is_empty() {
-        return false;
-    }
-    let normalized = blacklist_normalized(input);
-    let with_slash = format!("{}/", normalized);
-    roots.iter().any(|root| {
-        let root_slash = format!("{}/", root);
-        normalized == *root || with_slash.starts_with(&root_slash)
-    })
+    in_root_class(input, CARVEOUT_ROOTS.get(), |r| &r.carveout)
 }
 
 /// Spec §5.2 row 2 (`OverlayBackedCache`): mirror of [`is_blacklisted`]
@@ -818,19 +929,7 @@ pub fn is_carveout(input: &str) -> bool {
 /// if present, else the host cache; writes copy-up into the backstore
 /// so the host cache is never mutated.
 pub fn is_overlay_cache(input: &str) -> bool {
-    let roots = match OVERLAY_ROOTS.get() {
-        Some(r) => r,
-        None => return false,
-    };
-    if input.is_empty() {
-        return false;
-    }
-    let normalized = blacklist_normalized(input);
-    let with_slash = format!("{}/", normalized);
-    roots.iter().any(|root| {
-        let root_slash = format!("{}/", root);
-        normalized == *root || with_slash.starts_with(&root_slash)
-    })
+    in_root_class(input, OVERLAY_ROOTS.get(), |r| &r.overlay)
 }
 
 /// Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`): returns true if
@@ -1376,14 +1475,15 @@ fn nt_passthrough_respelling_checked(
     // workspace class is that its I/O goes through the daemon, and of the
     // blacklist class that it is denied outright.
     //
-    // Both checks here are deliberately **lexical**, not authoritative.  The
-    // authoritative gate is the call site's position — it has already run
-    // `workspace_absolute`, which canonicalizes through `GetLongPathNameW`,
-    // and only reaches this function on a `None`.  Re-running that here would
-    // add a second kernel round-trip to the very code path this mechanism
-    // exists to make cheaper, and would make the win self-cancelling.  What
-    // remains is a syscall-free second opinion that still catches the mistake
-    // this guard is for: a future caller wired in *before* the classifier.
+    // Neither check here is the authoritative gate.  That is the call site's
+    // position — it has already run `workspace_absolute` (which resolves 8.3
+    // short names that could alias a root, see `short_names`) and only
+    // reaches this function on a `None`.  The workspace test is lexical so
+    // this stays a syscall-free second opinion; `is_blacklisted` is
+    // spelling-aware but touches the file system only for a component that
+    // could be a root's DOS alias, and then once per root prefix per
+    // process.  Together they still catch the mistake this guard is for: a
+    // future caller wired in *before* the classifier.
     if is_lexically_inside_workspace(input) || is_blacklisted(input) {
         return None;
     }
@@ -1608,40 +1708,6 @@ fn get_current_directory() -> Option<String> {
     if len == 0 || len >= needed {
         return None;
     }
-    use std::os::windows::ffi::OsStringExt;
-    let os_string = std::ffi::OsString::from_wide(&buf[..len as usize]);
-    os_string.into_string().ok()
-}
-
-/// Use GetLongPathNameW to resolve 8.3 short path names.
-/// Returns None if the path doesn't exist or can't be resolved.
-fn get_long_path_name(path: &str) -> Option<String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLongPathNameW(
-            lpszShortPath: *const u16,
-            lpszLongPath: *mut u16,
-            cchBuffer: u32,
-        ) -> u32;
-    }
-
-    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
-
-    // First call to get required buffer size
-    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
-    if needed == 0 {
-        return None;
-    }
-
-    let mut buf = vec![0u16; needed as usize];
-    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
-    if len == 0 || len >= needed {
-        return None;
-    }
-
     use std::os::windows::ffi::OsStringExt;
     let os_string = std::ffi::OsString::from_wide(&buf[..len as usize]);
     os_string.into_string().ok()

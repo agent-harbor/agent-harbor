@@ -114,10 +114,11 @@ any hooked stat of the same file is folded in."""
 
 SHIM_INTERNAL = "shim-internal"
 """A shimmed process touched a proper ancestor directory of a path its own
-shim worked on internally: one it canonicalized with ``GetLongPathNameW`` (the
-``hook=shim:GetLongPathNameW`` log line), or the materialised copy of a
-workspace executable (``req=ExecMaterialize``).  ``GetLongPathNameW`` opens and
-enumerates the parent of every component that could be an 8.3 name, and the
+shim worked on internally: one its classifier looked up (the
+``hook=shim:short-name-lookup`` log line; ``hook=shim:GetLongPathNameW`` from
+shims before 2026-09-24, which canonicalised every path that way), or the
+materialised copy of a workspace executable (``req=ExecMaterialize``).  A
+lookup opens and enumerates the parent of the component it resolves, and the
 materialiser creates its staging directories; both run inside a hook, so their
 nested opens pass the hooks' re-entrancy guard unlogged.  Not an escape: it is
 the shim's own I/O -- traffic the shim *generates*, on the redirected drive."""
@@ -225,15 +226,23 @@ def drive_relative_key(raw: str) -> str | None:
         cut = min((i for i in (rest.find("\\"), rest.find("/")) if i >= 0), default=-1)
         if cut < 0:
             return "\\"
-        return "\\" + rest[cut + 1:].replace("/", "\\").lower()
+        return _without_trailing_separator("\\" + rest[cut + 1:].replace("/", "\\").lower())
     if _DRIVE_RE.match(s):
         tail = s[2:].replace("/", "\\")
         if not tail:
             return "\\"
         if not tail.startswith("\\"):
             return None
-        return tail.lower()
+        return _without_trailing_separator(tail.lower())
     return None
+
+
+def _without_trailing_separator(key: str) -> str:
+    """``\\a\\b\\`` names the same directory as ``\\a\\b`` -- the adapter
+    never reports the trailing separator, while a caller probing a
+    directory (``GetFileAttributesW("…\\bin\\")``, gcc's ``bin/../lib/gcc/``
+    after normalisation) often passes one.  The root stays ``\\``."""
+    return key.rstrip("\\") or "\\"
 
 
 def image_key(image: str) -> str | None:
@@ -253,8 +262,9 @@ def image_key(image: str) -> str | None:
 
 
 def proper_ancestors(key: str) -> list[str]:
-    r"""``\a\b\c`` -> ``[\, \a, \a\b]``: the directories
-    ``GetLongPathNameW`` may open while resolving ``key``."""
+    r"""``\a\b\c`` -> ``[\, \a, \a\b]``: the directories a classifier
+    lookup (``GetLongPathNameW`` in older shims) may open while resolving
+    ``key``."""
     parts = [p for p in key.split("\\") if p]
     return ["\\" + "\\".join(parts[:i]) for i in range(len(parts))]
 
@@ -379,9 +389,15 @@ def parse_counters(path: Path) -> dict[str, int]:
 # The shim's per-process logs.
 # --------------------------------------------------------------------------
 
-SHIM_CANONICALIZE_HOOK = "shim:GetLongPathNameW"
-"""The shim's log name for its own classifier's ``GetLongPathNameW`` call
-(``canonicalize_for_daemon`` in the shim's ``windows/mod.rs``)."""
+SHIM_CANONICALIZE_HOOKS = ("shim:short-name-lookup", "shim:GetLongPathNameW")
+r"""The shim's log names for its own classifier's file-system lookups.
+
+``shim:short-name-lookup`` (since 2026-09-24) is one line per 8.3 short-name
+lookup the shim's ``windows/short_names.rs`` makes; ``raw`` is the spelling it
+opened, which is the host volume's ``\\?\Volume{...}`` name whenever the drive
+is redirected, so those lines normally attribute nothing.
+``shim:GetLongPathNameW`` is the unconditional canonicalisation it replaced,
+kept so logs from older shims still attribute correctly."""
 
 _LOG_NAME_RE = re.compile(r"^agentharborfs-shim-(?P<image>.+)-(?P<pid>\d+)\.log$")
 _LINE_PID_RE = re.compile(r" pid=(\d+) tid=\d+ ")
@@ -411,8 +427,8 @@ class ShimInventory:
     reqs_by_object: dict[tuple[int, str], Counter] = field(default_factory=lambda: defaultdict(Counter))
     # key -> any pid named it through a file hook
     named_anywhere: set[str] = field(default_factory=set)
-    # pid -> proper ancestors of every path that pid's shim canonicalized
-    # through GetLongPathNameW (`hook=shim:GetLongPathNameW`)
+    # pid -> proper ancestors of every path that pid's shim looked up for
+    # classification (`SHIM_CANONICALIZE_HOOKS`)
     canon_ancestors: dict[int, set[str]] = field(default_factory=lambda: defaultdict(set))
     canon_ancestors_anywhere: set[str] = field(default_factory=set)
     # workspace roots from the shims' `init pid= pipe= workdir=` lines
@@ -477,7 +493,7 @@ def harvest_shim_logs(log_dir: Path) -> ShimInventory:
                 resolved = _field(line, "resolved", "req") or ""
                 req_rest = _field(line, "req", None) or ""
                 req = req_rest.split(" ", 1)[0]
-                if hook == SHIM_CANONICALIZE_HOOK:
+                if hook in SHIM_CANONICALIZE_HOOKS:
                     key = drive_relative_key(raw)
                     if key is not None:
                         for anc in proper_ancestors(key):
