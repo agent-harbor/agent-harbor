@@ -780,6 +780,13 @@ where
 /// spends several more seconds flushing recordings and joining loops. A test
 /// that waited for the process to disappear before it started watching the
 /// server would be measuring the drain, not the announcement.
+///
+/// Unix-only because SIGTERM is: `libc` is a `cfg(unix)` dependency of `ah-cli`.
+/// Its callers (the M2 and M3 suites) are unix-only targets already. The gate is
+/// on this one function rather than on every target that includes the harness
+/// so that the portable M13 `RemoteHostConfig` tests still build and run on
+/// Windows.
+#[cfg(unix)]
 pub fn signal_daemon_stop(user: &UserHost) -> Result<u32> {
     let pid = user.daemon_pid().context("the per-user daemon must be running")?;
     // SAFETY: `kill(2)` with a pid this process just read from the daemon's own
