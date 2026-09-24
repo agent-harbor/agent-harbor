@@ -8,6 +8,7 @@
 //! FS Snapshot Provider Selection algorithm as defined in CLI-FS-Snapshot-Provider-Selection.md.
 
 use crate::health::types::FsSnapshotHealthStatus;
+use crate::mount_info::{detect_filesystem_type, detect_mount_point};
 use crate::tui::FsSnapshotsType;
 use ah_fs_snapshots::provider_for;
 use ah_fs_snapshots_traits::FsSnapshotProvider;
@@ -133,99 +134,6 @@ fn explicit_provider(provider_type: &FsSnapshotsType) -> Option<Box<dyn FsSnapsh
     }
 }
 
-/// Detect the filesystem type for a given path.
-///
-/// Uses /proc/mounts on Linux to determine the filesystem type.
-/// Returns None if detection fails or is not supported on the platform.
-fn detect_filesystem_type(path: &Path) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::fs;
-        use std::io::{BufRead, BufReader};
-
-        // Read /proc/mounts to find the mount entry for this path
-        if let Ok(file) = fs::File::open("/proc/mounts") {
-            let reader = BufReader::new(file);
-            let mut best_match: Option<(usize, String)> = None;
-
-            for line in reader.lines().map_while(Result::ok) {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    let mount_point = parts[1];
-                    let fs_type = parts[2];
-
-                    // Check if this mount point is a prefix of our path
-                    if let Ok(canonical_path) = path.canonicalize() {
-                        let path_str = canonical_path.to_string_lossy();
-                        if path_str.starts_with(mount_point) {
-                            let mount_len = mount_point.len();
-                            // Keep the longest matching mount point
-                            if best_match.as_ref().is_none_or(|(len, _)| mount_len > *len) {
-                                best_match = Some((mount_len, fs_type.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-
-            return best_match.map(|(_, fs_type)| fs_type);
-        }
-        None
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        None
-    }
-}
-
-/// Detect the mount point for a given path.
-///
-/// Uses /proc/mounts on Linux to determine the mount point.
-/// Returns None if detection fails or is not supported on the platform.
-fn detect_mount_point(path: &Path) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::fs;
-        use std::io::{BufRead, BufReader};
-
-        // Read /proc/mounts to find the mount entry for this path
-        if let Ok(file) = fs::File::open("/proc/mounts") {
-            let reader = BufReader::new(file);
-            let mut best_match: Option<(usize, String)> = None;
-
-            for line in reader.lines().map_while(Result::ok) {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let mount_point = parts[1];
-
-                    // Check if this mount point is a prefix of our path
-                    if let Ok(canonical_path) = path.canonicalize() {
-                        let path_str = canonical_path.to_string_lossy();
-                        if path_str.starts_with(mount_point) {
-                            let mount_len = mount_point.len();
-                            // Keep the longest matching mount point
-                            if best_match.as_ref().is_none_or(|(len, _)| mount_len > *len) {
-                                best_match = Some((mount_len, mount_point.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-
-            return best_match.map(|(_, mount_point)| mount_point);
-        }
-        None
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,30 +174,44 @@ mod tests {
     }
 
     /// Tests filesystem type detection returns valid type on Linux.
+    ///
+    /// Asserted unconditionally: on Linux `/proc/self/mounts` always describes
+    /// the current directory, so a `None` here is a real detection failure and
+    /// must fail the test rather than pass vacuously.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_detect_filesystem_type() {
         let path = std::env::current_dir().unwrap();
-        let fs_type = detect_filesystem_type(&path);
+        let fs_type =
+            detect_filesystem_type(&path).expect("filesystem type is detectable on Linux");
 
-        // Should detect something on Linux (ext4, zfs, btrfs, etc.)
-        // We can't assert a specific value as it depends on the system
-        if let Some(fs_type) = &fs_type {
-            assert!(!fs_type.is_empty());
-        }
+        // The concrete value depends on the host (ext4, zfs, btrfs, ...), but
+        // it must be a real answer rather than the old "unknown" placeholder.
+        assert!(!fs_type.is_empty(), "filesystem type must not be empty");
+        assert_ne!(
+            fs_type, "unknown",
+            "filesystem type must not be a placeholder"
+        );
     }
 
     /// Tests mount point detection returns valid path on Linux.
+    ///
+    /// Asserted unconditionally for the same reason as the filesystem-type
+    /// test above, and additionally checks the answer is actually an ancestor
+    /// of the queried path — the property a textual prefix match can violate.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_detect_mount_point() {
         let path = std::env::current_dir().unwrap();
-        let mount_point = detect_mount_point(&path);
+        let mount_point = detect_mount_point(&path).expect("mount point is detectable on Linux");
 
-        // Should detect a mount point on Linux
-        if let Some(mount_point) = &mount_point {
-            assert!(!mount_point.is_empty());
-        }
+        assert!(!mount_point.is_empty(), "mount point must not be empty");
+        assert!(
+            path.canonicalize()
+                .expect("current directory canonicalizes")
+                .starts_with(&mount_point),
+            "mount point {mount_point:?} is not an ancestor of {path:?}"
+        );
     }
 
     /// Verifies that provider_data is populated when the Git provider is explicitly selected

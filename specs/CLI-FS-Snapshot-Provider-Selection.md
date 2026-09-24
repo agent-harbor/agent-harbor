@@ -62,6 +62,9 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 ### Error semantics
 
 - Provider detection or selection failures MUST emit actionable errors (e.g., permission issues on mount points, missing datasets/subvolumes, unsupported filesystem). JSON output in CLI should include an `error` field.
+- A provider scoring 0 means "unusable for this path". It MUST NOT be selected, not even when it is the only provider probed; selection fails with "No suitable provider found" instead.
+- An explicitly requested provider (`--fs-snapshots <kind>`) that scores 0 MUST fail with that provider's capability notes. It MUST NOT be silently replaced by a different provider: a caller who asked whether ZFS works and is told "Git" has been given a wrong answer to the question they asked, and a caller who wanted CoW isolation would silently get a provider whose `supports_cow_overlay` is `false`.
+- Commands that report on provider selection SHOULD surface the notes of every probed provider, not only the winner. `provider_for` returns just the winner, so a detected-but-unusable provider (e.g. a ZFS dataset outside the snapshots daemon's allowlist) is otherwise invisible and its fallback looks identical to the provider not existing. `probe_all_providers` exists for this.
 
 ### Notes
 

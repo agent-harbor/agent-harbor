@@ -636,7 +636,7 @@ Parallel development enables faster progress while maintaining clean dependency 
   - **Status Check**: Use `just check-test-filesystems` to verify if test filesystems are already created and properly mounted
 
 - **Implementation Details**:
-  - **Filesystem Detection**: Implemented `ah agent fs status` with JSON and verbose output modes, integrating with `ah_fs_snapshots::provider_for()` logic
+  - **Filesystem Detection**: Implemented `ah agent fs status` with JSON and verbose output modes, integrating with `ah_fs_snapshots::provider_for()` logic; the global `--fs-snapshots` selector is honoured (a named provider is no longer silently replaced by the highest scorer), every probed provider is reported with its detection notes, and the filesystem type and mount point are read from the platform mount table shared with `ah health`
   - **Command Structure**: Complete Clap-based CLI implementation for all agent FS commands with proper help text and argument parsing
   - **Note**: Snapshot metadata is authoritative in the filesystem providers (ZFS/Btrfs/Git/AgentHarborFS). The CLI does not duplicate snapshot state in SQLite.
   - **Task Integration**: Added automatic snapshot creation placeholder in AH task workflow (awaiting AgentHarborFS implementation)
@@ -672,7 +672,6 @@ Parallel development enables faster progress while maintaining clean dependency 
   - Task integration placeholder is positioned correctly in the workflow for automatic snapshot creation
 
 - **Outstanding Tasks**:
-  - Wire `ah agent fs status` to `ah_fs_snapshots::provider_for()` end‑to‑end and surface real filesystem type and mount point (platform‑specific detection).
   - Implement `ah agent snapshot` repository discovery (walk to VCS root), provider selection, and snapshot creation for ZFS/Btrfs/Git/AgentHarborFS.
   - Do not persist snapshot rows in SQLite; rely on provider state. Implement human-friendly text and machine‑readable JSON output formats (`{ provider, ref, path }`).
   - Implement `ah agent fs snapshots <SESSION_ID>` to list snapshots using the correct provider with JSON/text modes.
