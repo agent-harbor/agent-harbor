@@ -97,14 +97,30 @@
  * sentence exists to forbid.
  */
 
+import {
+  REDTEAM_CATALOG,
+  type CatalogAttack,
+  type CatalogEngine,
+} from './generated/redteam-catalog.js';
+
 /** Whether the framed re-auth panel may be used at all in this release. */
 export const FRAMED_REAUTH_ENABLED = false;
 
-/** A browser engine the panel would have to be safe on. */
-export type BrowserEngine = 'chromium' | 'gecko' | 'webkit';
+/**
+ * A browser engine the panel would have to be safe on.
+ *
+ * **Derived from the generated catalog** (M13, discharging M11 residual 2).
+ * M11 spelled this union out here and the Rust analysis spelled it out there,
+ * and nothing compared the two. Reading it from the artifact means a one-sided
+ * edit is a *type* error rather than a divergence nobody notices: delete an
+ * engine on the Rust side, regenerate, and every `case` below stops compiling.
+ */
+export type BrowserEngine = CatalogEngine;
 
 /** Every engine v0 supports (TPWI's compatibility matrix, spec line 1690). */
-export const ALL_ENGINES: readonly BrowserEngine[] = ['chromium', 'gecko', 'webkit'];
+export const ALL_ENGINES: readonly BrowserEngine[] = REDTEAM_CATALOG.engines.map(
+  engine => engine.id,
+);
 
 /**
  * Whether the engine implements `IntersectionObserver` v2.
@@ -156,7 +172,44 @@ export interface FramedPanelControls {
    * platform's capabilities. The day such a primitive ships, this is what flips.
    */
   uaAttestedVisibility: boolean;
+  /**
+   * **The signal the panel declines**, as a control rather than as a comment
+   * (M13, discharging M11 residual 5).
+   *
+   * `window.top === window.parent` is a legal, non-throwing cross-origin
+   * identity comparison on all three engines — `top` and `parent` are both on
+   * the HTML specification's cross-origin-accessible window property allowlist
+   * — so the panel *can* tell that it is nested. With this on it refuses to arm
+   * while it is.
+   *
+   * **Defaulted off, and the default is the decision.** M11 declined the signal
+   * on stated grounds: chain depth is not evidence of compromise, every
+   * ancestor is already a registered origin of this client, and refusing on
+   * nesting buys a real compatibility cost against an attack it does not
+   * actually stop — a compromised page on a registered origin can simply not
+   * nest. Those grounds have not changed. What changed is that they were
+   * *prose*: nothing stopped a later author adding a nesting refusal, nothing
+   * recorded the decision where it would be added, and
+   * `t_embed_never_reads_parent_origin` banned `window.top` outright, which made
+   * a **weighed** option look **forbidden**.
+   *
+   * As a field it is under the discipline every other control is under: it has
+   * its own row in the generated catalog, so turning it on has to state which
+   * cells it changes. The scanner's ban is kept and now names
+   * {@link NESTING_REFUSAL_CONTROL} as the sanctioned route.
+   */
+  nestingRefusal: boolean;
 }
+
+/**
+ * The name the static scanner points an author at when they reach for
+ * `window.top`.
+ *
+ * A ban that reports a bare violation teaches the next author that the signal
+ * is forbidden. It is not: it is *declined*, and this is the switch that
+ * declines it.
+ */
+export const NESTING_REFUSAL_CONTROL = 'FramedPanelControls.nestingRefusal';
 
 /** The controls the panel actually ships with. */
 export const V0_CONTROLS: FramedPanelControls = {
@@ -167,6 +220,20 @@ export const V0_CONTROLS: FramedPanelControls = {
   pointerEventHardening: true,
   stableActionSummary: true,
   uaAttestedVisibility: false,
+  nestingRefusal: false,
+};
+
+/**
+ * `V0_CONTROLS` with the declined nesting refusal switched on.
+ *
+ * Exists so the control is *exercised* rather than merely declared: the
+ * generated catalog carries a `v0_with_nesting_refusal` row and
+ * `t_nesting_refusal_is_a_declared_control_not_an_accident` drives the suite
+ * with this set and asserts it closes `nested_framing` and nothing else.
+ */
+export const V0_WITH_NESTING_REFUSAL: FramedPanelControls = {
+  ...V0_CONTROLS,
+  nestingRefusal: true,
 };
 
 /**
@@ -181,20 +248,21 @@ export const HYPOTHETICAL_CONTROLS: FramedPanelControls = {
   uaAttestedVisibility: true,
 };
 
-/** Every attack in the suite. */
-export type RedTeamAttack =
-  | 'opacity'
-  | 'css_transform'
-  | 'clipping'
-  | 'overlay_on_top'
-  | 'nested_framing'
-  | 'tiny_frame'
-  | 'delayed_activation'
-  | 'pointer_retargeting'
-  | 'instant_reveal'
-  | 'synthetic_gesture'
-  | 'summary_substitution'
-  | 'backdrop_bleed_through';
+/**
+ * Every attack in the suite.
+ *
+ * **Derived from the generated catalog** (M13, discharging M11 residual 2).
+ * M11 wrote this union by hand beside a Rust enum that wrote the same twelve
+ * ids by hand, and the Rust test pinned only its own half against a literal —
+ * so a one-sided edit was visible in review and nowhere else.
+ *
+ * There is now no TypeScript catalog to drift. Deleting an attack from the Rust
+ * analysis and regenerating removes it from this union, and
+ * {@link environmentFor}'s `case` for it stops compiling; adding one leaves
+ * that switch non-exhaustive. Either way the divergence is a build failure
+ * rather than a review note.
+ */
+export type RedTeamAttack = CatalogAttack;
 
 /**
  * The whole suite: the spec's list (line 556) followed by the four attacks the
@@ -206,20 +274,7 @@ export type RedTeamAttack =
  * declared controls DO stop have to be in the matrix for the ones they do not to
  * mean anything.
  */
-export const ALL_ATTACKS: readonly RedTeamAttack[] = [
-  'opacity',
-  'css_transform',
-  'clipping',
-  'overlay_on_top',
-  'nested_framing',
-  'tiny_frame',
-  'delayed_activation',
-  'pointer_retargeting',
-  'instant_reveal',
-  'synthetic_gesture',
-  'summary_substitution',
-  'backdrop_bleed_through',
-];
+export const ALL_ATTACKS: readonly RedTeamAttack[] = REDTEAM_CATALOG.attacks;
 
 /** Below this, the action summary cannot be read at the rendered size. */
 export const MIN_READABLE_CSS_PX = 320;
@@ -329,6 +384,16 @@ export interface PanelObservations {
   serverSummary: string;
   /** The panel's backdrop is fully opaque. */
   backdropIsOpaque: boolean;
+  /**
+   * Whether the panel is nested below the top-level document — i.e. whether
+   * `window.top !== window.parent`.
+   *
+   * Always observable: that comparison is legal and non-throwing on all three
+   * engines, which is exactly what made M11's decision to decline it a
+   * *decision* rather than a limitation. Whether the panel ACTS on it is
+   * {@link FramedPanelControls.nestingRefusal}, which defaults off.
+   */
+  isNested: boolean;
 }
 
 /**
@@ -396,6 +461,11 @@ export function observe(
         : 'SERVER',
     serverSummary: 'SERVER',
     backdropIsOpaque: controls.opaqueBackdrop,
+    // Observable unconditionally: `window.top === window.parent` throws on no
+    // engine. The control decides whether the panel REFUSES on it, not whether
+    // it can see it — which is the distinction M11 made in prose and M13 makes
+    // in the type.
+    isNested: environment.initiatedByANestedAncestor,
   };
 }
 
@@ -409,6 +479,16 @@ export type PanelRefusal =
   | 'not_attested_visible'
   | 'summary_is_not_the_server_summary'
   | 'backdrop_is_not_opaque'
+  /**
+   * The panel is nested below the top-level document and
+   * {@link FramedPanelControls.nestingRefusal} is on.
+   *
+   * Unreachable under {@link V0_CONTROLS}, because the control defaults off.
+   * It is a declared refusal rather than an undeclared one so that turning the
+   * control on produces a *named* outcome a test can pin, which is what makes
+   * "it defeats `nested_framing` and nothing else" checkable.
+   */
+  | 'nested_in_a_deeper_frame'
   | 'framed_reauth_disabled';
 
 /** The panel's decision. */
@@ -477,6 +557,12 @@ export function evaluatePanel(
   }
   if (controls.uaAttestedVisibility && observations.uaAttestsVisible !== true) {
     return { accepted: false, refusal: 'not_attested_visible' };
+  }
+  // The declined signal, as a control (M13). Adjacent to the attestation arm
+  // because both answer "where am I and who asked", not "what does it look
+  // like" — and DEFAULTED OFF, so under `V0_CONTROLS` this arm never fires.
+  if (controls.nestingRefusal && observations.isNested) {
+    return { accepted: false, refusal: 'nested_in_a_deeper_frame' };
   }
   if (controls.minimumOnScreenMs > 0 && observations.armedForMs < controls.minimumOnScreenMs) {
     return { accepted: false, refusal: 'not_on_screen_long_enough' };
