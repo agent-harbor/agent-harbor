@@ -57,7 +57,12 @@ pub async fn tokens_stream(
     // machine with no enrolled executors is a supported configuration, and the
     // tray asking about a fleet it turns out not to have is not a fault.
     let fleet_requested = query.scope.as_deref() == Some("fleet");
-    let stream = build_stream(aggregator, org_id, fleet_requested);
+    // Remote-Mode M4: on a workstation daemon with a connected-server catalog,
+    // a fleet request is answered by merging the local snapshot with every
+    // connected server's stream. Absent a catalog this stays `None` and the
+    // pre-M4 local/fleet behaviour below is unchanged.
+    let multi_server = state.multi_server_tray.clone();
+    let stream = build_stream(aggregator, org_id, fleet_requested, multi_server);
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
 }
@@ -66,6 +71,7 @@ fn build_stream(
     aggregator: Arc<TokenRateAggregator>,
     org_id: Option<String>,
     fleet_requested: bool,
+    multi_server: Option<Arc<crate::tray_metrics::MultiServerSubscriber>>,
 ) -> MetricsSseStream {
     let interval = tokio::time::interval(TRAY_FRAME_INTERVAL);
     let stream = IntervalStream::new(interval).map(move |_| {
@@ -80,9 +86,17 @@ fn build_stream(
         // frame would read as "your fleet is idle" when the truth is "you have
         // no fleet".
         let snap = if fleet_requested {
-            match aggregator.fleet_snapshot(org_id.as_deref()) {
+            // Remote-Mode M4 takes precedence when connected servers exist: the
+            // aggregate across local + every server IS the fleet the tray asked
+            // about. `merged` returns `None` when no server is configured, in
+            // which case we fall back to the M7 single-server roll-up.
+            let multi = multi_server.as_ref().and_then(|m| m.merged(local.clone()));
+            match multi {
                 Some(fleet) => fleet,
-                None => crate::tray_metrics::fleetless_frame(local),
+                None => match aggregator.fleet_snapshot(org_id.as_deref()) {
+                    Some(fleet) => fleet,
+                    None => crate::tray_metrics::fleetless_frame(local),
+                },
             }
         } else {
             local

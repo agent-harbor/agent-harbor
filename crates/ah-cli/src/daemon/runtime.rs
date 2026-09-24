@@ -885,6 +885,45 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         recording_index_pool = Some(state.db.pool().clone());
         state.tray_metrics = Some(tray_metrics.clone());
 
+        // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
+        // Construct the multi-server subscriber, subscribe to every enabled
+        // `[servers.<name>]` entry's metrics stream, and share it through
+        // AppState so the loopback `GET /api/v1/metrics/tokens?scope=fleet`
+        // endpoint merges local + remote activity, and the `servers`
+        // config-reload subsystem can re-reconcile it after `ah servers
+        // add|remove` without a restart.
+        {
+            let subscriber =
+                std::sync::Arc::new(ah_rest_server::tray_metrics::MultiServerSubscriber::new(
+                    ah_rest_server::tray_metrics::LOCAL_DEVICE_NAME,
+                ));
+            let servers_path = std::env::var_os("AH_SERVERS_CONFIG")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| config_core::paths::discover_paths(None).user);
+            if servers_path.exists() {
+                match std::fs::read_to_string(&servers_path) {
+                    Ok(body) => match ah_config_types::server::parse_servers_catalog(&body) {
+                        Ok(catalog) => subscriber.reconcile(&catalog),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                path = %servers_path.display(),
+                                "skipping multi-server tray aggregation: unparseable servers catalog"
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            path = %servers_path.display(),
+                            "skipping multi-server tray aggregation: unreadable servers catalog"
+                        );
+                    }
+                }
+            }
+            state.multi_server_tray = Some(subscriber);
+        }
+
         // Fleet-Connect M6: the onboarding endpoints answer from the shared
         // backend, and this is the only place that can supply one —
         // `ah-rest-server` cannot reach the autostart engine, the enrollment

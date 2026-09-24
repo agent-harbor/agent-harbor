@@ -130,6 +130,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        multi_server_tray: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
         onboarding: None,

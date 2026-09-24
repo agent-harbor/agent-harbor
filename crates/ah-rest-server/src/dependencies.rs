@@ -1457,6 +1457,7 @@ impl DefaultServerDependencies {
             server_port: None,
             ahr_event_writers,
             tray_metrics: None,
+            multi_server_tray: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,

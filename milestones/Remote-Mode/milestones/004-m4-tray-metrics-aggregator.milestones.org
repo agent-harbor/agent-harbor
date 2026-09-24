@@ -11,30 +11,86 @@
 
 ** M4: Local Daemon Multi-Server Desktop Tray Aggregator
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] In crates/ah-rest-server/src/tray_metrics.rs, add multi-server subscriber manager that spawns background tasks for configured remote servers.
-    - [ ] Sum activeAgents and tokensPerSec across local sessions and all connected remote servers.
-    - [ ] Populate TrayActivity.executors with local workstation and remote server entries (deviceName, activeAgents, tokensPerSec, online).
-    - [ ] Handle server disconnections gracefully by marking entries offline while keeping local feed uninterrupted.
-    - [ ] Handle "servers" subsystem reload in crates/ah-rest-server/src/handlers/config_reload.rs.
+    - [X] In crates/ah-rest-server/src/tray_metrics.rs, add multi-server subscriber manager that spawns background tasks for configured remote servers.
+      Implemented: `MultiServerSubscriber` owns one reconnecting SSE subscription
+      per enabled `[servers.<name>]` entry (`subscription_loop`, built on the
+      same `eventsource-client` the `ah-rest-client` session stream uses). It
+      subscribes to each server's `GET /api/v1/metrics/tokens?scope=fleet`,
+      attaching `Authorization: ApiKey <key>` / `X-User-Id` per the entry's
+      `auth_mode` (`server_auth_headers`). `reconcile(catalog)` spawns tasks for
+      newly-added servers and aborts them for removed ones; `Drop` aborts all.
+    - [X] Sum activeAgents and tokensPerSec across local sessions and all connected remote servers.
+      Implemented: `MultiServerAggregator::merge(local_device_name, local)` adds
+      the local snapshot's `active_agents`/`tokens_per_sec` to each online
+      server's latest frame. Store split from the subscriber so the arithmetic
+      is testable without a socket.
+    - [X] Populate TrayActivity.executors with local workstation and remote server entries (deviceName, activeAgents, tokensPerSec, online).
+      Implemented: `merge` emits an `ExecutorActivity` list led by the local
+      workstation (`LOCAL_DEVICE_NAME` = "This Workstation (Local)", always
+      online) followed by one entry per server ("<name> (Remote)"), each carrying
+      deviceName/activeAgents/tokensPerSec/online. The breakdown always sums to
+      the frame totals.
+    - [X] Handle server disconnections gracefully by marking entries offline while keeping local feed uninterrupted.
+      Implemented: `mark_offline(name)` flips one server's `online` to false and
+      stops counting its rate/agents WITHOUT removing the entry (still listed as
+      offline) and WITHOUT touching the local feed or other servers; the merged
+      frame is flagged `degraded` rather than blanked. In the network loop, any
+      SSE connection error/EOF (a dead remote) marks that server offline and
+      backs off (`fleet_feed::backoff_for`) before retrying — the loop never
+      panics or hangs the aggregator.
+    - [X] Handle "servers" subsystem reload in crates/ah-rest-server/src/handlers/config_reload.rs.
+      Implemented: `reload_servers` now takes the optional
+      `MultiServerSubscriber` and, after re-reading + validating the catalog,
+      calls `subscriber.reconcile(&catalog)` so `ah servers add|remove` (which
+      already triggers this reload, M3) re-subscribes the tray without a restart.
+      Wired end-to-end: `config_reload` passes `state.multi_server_tray`; the
+      loopback metrics endpoint (crates/ah-rest-server/src/handlers/metrics.rs)
+      merges via `MultiServerSubscriber::merged` when a catalog is present; and
+      the resident daemon constructs + reconciles the subscriber at startup
+      (crates/ah-cli/src/daemon/runtime.rs).
+
+    Honest scope note: the merge / offline / configure-delta semantics (the
+    behaviour the three named tests assert) are covered by direct unit tests and
+    are wired into the real metrics endpoint, config-reload path, and daemon
+    startup. The network `subscription_loop` itself (live SSE parse + reconnect
+    against a real remote server) is exercised only through compilation, not an
+    end-to-end integration test — a two-daemon live aggregation test is left for
+    a future acceptance gate.
 
 *** Verification
+    # The three named tests live in crates/ah-rest-server/src/tray_metrics.rs
+    # (module `multi_server_tests`) and were EXECUTED via
+    # `just test-rust-package-focused ah-rest-server --lib tray_metrics config_reload`:
+    # 12 tests run, 12 passed, 0 failed — this includes all three below, a
+    # fourth reconcile-delta test (configure_tracks_added_removed_and_disabled_servers),
+    # the pre-existing tray_metrics unit tests, and the M3 config_reload servers
+    # tests (regression: still green). Scoped `cargo clippy -p ah-rest-server
+    # --lib --tests` is clean for the new code (the only remaining warnings are a
+    # pre-existing `useless_conversion` in ah-core and a sqlx-postgres
+    # future-compat note, both untouched here); `cargo fmt -p ah-rest-server` and
+    # `-p ah-cli` pass --check on the changed files. Cargo.lock picked up the
+    # `eventsource-client` edge (already resolved via ah-rest-client), so builds
+    # ran without --locked.
     - test_name: test_tray_metrics_aggregates_local_and_remote_token_rates
       description: Verifies local daemon /api/v1/metrics/tokens SSE stream emits aggregate activeAgents and tokensPerSec summing local sessions and remote server activity
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/tray_metrics.rs
 
     - test_name: test_tray_metrics_reports_per_server_executor_breakdown
       description: Verifies the executors array in TrayActivity includes status entries for local workstation and each connected remote server
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/tray_metrics.rs
 
     - test_name: test_tray_metrics_marks_disconnected_server_offline_without_clearing_local_feed
       description: Verifies that when an upstream server connection drops, its executor entry is marked online: false and the local tray feed continues publishing uninterrupted
-      status: pending
+      status: passing
+      file: crates/ah-rest-server/src/tray_metrics.rs
 
 *** Modules to Study & Entry Points
     - crates/ah-rest-server/src/tray_metrics.rs - TokenRateAggregator struct and aggregation loops

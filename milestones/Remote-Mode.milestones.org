@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M4: Local Daemon Multi-Server Desktop Tray Aggregator
+  :next_steps: Campaign complete (M0–M4). Optional follow-up: a two-daemon live-aggregation acceptance test exercising the M4 SSE subscription loop end-to-end against a real remote server.
   :last_updated: 2026-09-24
-  :current_milestone: M3
-  :executive_summary: M1 complete — canonical --api-base-url flag + auto-daemonization bypass. M2 complete — OSS user attribution: [auth.api_keys] api-key→user_id map + X-User-Id header resolve AuthenticatedTenantPrincipal.user_id in single-user mode; task creation and question responses record the resolved user; rest-client can send an X-User-Id header. M3 complete — connected servers catalog: [servers.<name>] schema in ah-config-types; ah servers add|list|remove (atomic 0600 comment-preserving toml_edit writes); mutations signal POST /api/v1/config/reload subsystem "servers", which the daemon now accepts and re-reads without a restart. M4 (multi-server tray aggregator) is next.
-  :status: active
+  :current_milestone: M4
+  :executive_summary: Remote-Mode campaign COMPLETE (M0–M4). M1 — canonical --api-base-url flag + auto-daemonization bypass. M2 — OSS user attribution: [auth.api_keys] api-key→user_id map + X-User-Id header resolve AuthenticatedTenantPrincipal.user_id in single-user mode; task creation and question responses record the resolved user; rest-client can send an X-User-Id header. M3 — connected servers catalog: [servers.<name>] schema in ah-config-types; ah servers add|list|remove (atomic 0600 comment-preserving toml_edit writes); mutations signal POST /api/v1/config/reload subsystem "servers", which the daemon now accepts and re-reads without a restart. M4 — multi-server tray aggregator: MultiServerAggregator/MultiServerSubscriber in tray_metrics.rs subscribe to each connected server's /api/v1/metrics/tokens SSE stream and merge them with the local snapshot, summing activeAgents + tokensPerSec and emitting a per-server executor breakdown (local + each remote); a dropped server is marked offline (degraded, not blanked) without disturbing the local feed; the servers config-reload subsystem reconciles subscriptions and the resident daemon wires it at startup. Three named tests plus a reconcile-delta test pass; store logic is unit-tested and wired into the real metrics endpoint, config-reload path, and daemon startup (the live SSE loop itself is covered by compilation, not yet an end-to-end integration test).
+  :status: completed
   :END:
 
 * Introduction
@@ -52,7 +52,7 @@
 
 ** M4: Local Daemon Multi-Server Desktop Tray Aggregator
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :complexity: medium
    :milestone_file: ./Remote-Mode/milestones/004-m4-tray-metrics-aggregator.milestones.org

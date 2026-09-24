@@ -185,6 +185,12 @@ fs2 = { workspace = true }
 # SSE streaming
 futures = { workspace = true }
 
+# Remote-Mode M4: the resident daemon's multi-server tray aggregator subscribes
+# to each connected server's `GET /api/v1/metrics/tokens` SSE stream through this
+# reconnecting client (same client the `ah-rest-client` session-event stream
+# uses).
+eventsource-client = "0.13"
+
 # RFC 2616 / IMF-fixdate parsing for the context-files API's
 # `Last-Modified` and `If-Unmodified-Since` headers.
 httpdate = "1.0"
