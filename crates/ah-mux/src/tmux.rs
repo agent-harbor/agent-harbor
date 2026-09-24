@@ -281,6 +281,68 @@ fn redact_tmux_args(args: &[&str]) -> Vec<String> {
 /// See: <https://github.com/tmux/tmux/blob/master/imsg.h> (`MAX_IMSGSIZE`)
 const TMUX_ENV_INLINE_LIMIT: usize = 1536;
 
+/// Environment variable overriding the geometry of detached tmux sessions,
+/// formatted `COLUMNSxROWS` (e.g. `AH_MUX_TMUX_SIZE=200x120`).
+pub const TMUX_DETACHED_SIZE_ENV_VAR: &str = "AH_MUX_TMUX_SIZE";
+
+/// Default geometry for detached tmux sessions.
+///
+/// A detached session has no attached client to take its size from, so tmux
+/// falls back to the `default-size` option — 80x24. That is far too small for
+/// the pane-per-worker layouts this crate creates: at 80x24 the *fifth*
+/// `split-window` already fails with "no space for new pane", so a nine-pane
+/// review cannot start at all.
+///
+/// The size is therefore passed with `-x`/`-y` at creation time. Do NOT try to
+/// fix this with `set-option -g default-size` (or `-g window-size`): on
+/// tmux 3.6a setting either of those on a server with no attached client
+/// terminates the server immediately ("server exited unexpectedly"), taking
+/// every session on that socket with it.
+///
+/// Sizing a detached session larger than any real terminal is harmless: when a
+/// client later attaches, tmux resizes the window to the client unless
+/// `window-size manual` is set.
+const TMUX_DETACHED_DEFAULT_COLUMNS: u16 = 400;
+const TMUX_DETACHED_DEFAULT_ROWS: u16 = 300;
+
+/// Geometry to give a detached session, honouring
+/// [`TMUX_DETACHED_SIZE_ENV_VAR`].
+///
+/// A malformed or zero-valued override falls back to the default rather than
+/// failing: an unusable geometry here would break session creation entirely,
+/// and the default is always workable.
+fn detached_session_size() -> (u16, u16) {
+    let Some(raw) = std::env::var(TMUX_DETACHED_SIZE_ENV_VAR).ok() else {
+        return (TMUX_DETACHED_DEFAULT_COLUMNS, TMUX_DETACHED_DEFAULT_ROWS);
+    };
+    parse_detached_session_size(&raw).unwrap_or_else(|| {
+        warn!(
+            value = %raw,
+            "ignoring malformed {TMUX_DETACHED_SIZE_ENV_VAR}; expected COLUMNSxROWS"
+        );
+        (TMUX_DETACHED_DEFAULT_COLUMNS, TMUX_DETACHED_DEFAULT_ROWS)
+    })
+}
+
+/// Parse a `COLUMNSxROWS` geometry, rejecting zero in either dimension.
+fn parse_detached_session_size(raw: &str) -> Option<(u16, u16)> {
+    let (columns, rows) = raw.trim().split_once(['x', 'X'])?;
+    let columns: u16 = columns.trim().parse().ok()?;
+    let rows: u16 = rows.trim().parse().ok()?;
+    (columns > 0 && rows > 0).then_some((columns, rows))
+}
+
+/// Append the `-x`/`-y` geometry arguments for a detached session.
+fn push_detached_session_size_args(args: &mut Vec<String>) {
+    let (columns, rows) = detached_session_size();
+    args.extend_from_slice(&[
+        "-x".to_string(),
+        columns.to_string(),
+        "-y".to_string(),
+        rows.to_string(),
+    ]);
+}
+
 const TMUX_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn tmux_env_arg_bytes(env_vars: &[(&str, &str)]) -> usize {
@@ -370,6 +432,10 @@ fn build_new_session_args(
         "-s".to_string(),
         session_name.to_string(),
     ];
+
+    // Detached sessions have no client to size them, so state the geometry
+    // explicitly or tmux uses 80x24 and later pane splits fail.
+    push_detached_session_size_args(&mut args);
 
     if let Some(cwd) = cwd {
         args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
@@ -889,10 +955,24 @@ impl TmuxMultiplexer {
                 }
                 Err(MuxError::CommandFailed(_)) => {
                     info!("tmux session does not exist, creating new session");
-                    // Session doesn't exist, create it
+                    // Session doesn't exist, create it. State the geometry
+                    // explicitly: a detached session otherwise gets tmux's
+                    // 80x24 `default-size` and later pane splits fail.
+                    let (size_columns, size_rows) = detached_session_size();
+                    let size_columns = size_columns.to_string();
+                    let size_rows = size_rows.to_string();
+
                     #[cfg(windows)]
-                    let create_args: Vec<&str> =
-                        vec!["new-session", "-d", "-s", &self.session_name];
+                    let create_args: Vec<&str> = vec![
+                        "new-session",
+                        "-d",
+                        "-s",
+                        &self.session_name,
+                        "-x",
+                        &size_columns,
+                        "-y",
+                        &size_rows,
+                    ];
 
                     #[cfg(not(windows))]
                     let cwd_arg =
@@ -903,6 +983,10 @@ impl TmuxMultiplexer {
                         "-d",
                         "-s",
                         &self.session_name,
+                        "-x",
+                        &size_columns,
+                        "-y",
+                        &size_rows,
                         "-c",
                         &cwd_arg,
                     ];
@@ -1533,17 +1617,42 @@ impl TestMultiplexer for TmuxMultiplexer {
         // Give it a moment to clean up
         thread::sleep(Duration::from_millis(100));
 
-        // Create a new detached session using a custom socket
+        // Create a new detached session using a custom socket. As above, the
+        // geometry must be explicit or tmux uses 80x24.
+        let (size_columns, size_rows) = detached_session_size();
+        let size_columns = size_columns.to_string();
+        let size_rows = size_rows.to_string();
+
         #[cfg(not(windows))]
         let create_output = tmux_command_output_with_timeout_on_socket(
             &socket_name,
-            &["new-session", "-d", "-s", name],
+            &[
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-x",
+                &size_columns,
+                "-y",
+                &size_rows,
+            ],
         )
         .ok()?;
 
         #[cfg(windows)]
         let create_output = new_tmux_command()
-            .args(["-L", &socket_name, "new-session", "-d", "-s", name])
+            .args([
+                "-L",
+                &socket_name,
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-x",
+                &size_columns,
+                "-y",
+                &size_rows,
+            ])
             .output()
             .ok()?;
 
@@ -1917,6 +2026,145 @@ mod tests {
     }
 
     /// Restores an environment variable to its previous value on drop.
+    /// A detached session must be created with an explicit geometry.
+    ///
+    /// Without `-x`/`-y` tmux applies `default-size` (80x24), where the fifth
+    /// `split-window` fails with "no space for new pane" — so a review that
+    /// wants one pane per reviewer cannot start with more than four reviewers.
+    #[test]
+    fn detached_sessions_are_created_with_an_explicit_geometry() {
+        let _guard = EnvVarGuard::unset(TMUX_DETACHED_SIZE_ENV_VAR);
+        let args = build_new_session_args("some-session", None, None);
+
+        let x = args.iter().position(|a| a == "-x").expect(
+            "new-session must pass -x; a detached session otherwise gets tmux's 80x24 default",
+        );
+        let y = args.iter().position(|a| a == "-y").expect("new-session must pass -y");
+
+        let columns: u16 = args[x + 1].parse().expect("-x value is a number");
+        let rows: u16 = args[y + 1].parse().expect("-y value is a number");
+
+        // Nine reviewers need nine panes. tmux needs roughly two rows per
+        // stacked pane plus a separator, so anything near 24 rows cannot work.
+        assert!(
+            rows >= 64,
+            "only {rows} rows: too few for a pane-per-reviewer layout"
+        );
+        assert!(columns >= 80, "only {columns} columns");
+    }
+
+    /// The geometry is overridable, so a caller with different needs does not
+    /// have to patch the crate.
+    #[cfg(unix)]
+    #[test]
+    fn the_detached_geometry_can_be_overridden() {
+        let _guard = EnvVarGuard::set(TMUX_DETACHED_SIZE_ENV_VAR, "123x456");
+        assert_eq!(detached_session_size(), (123, 456));
+    }
+
+    /// A malformed override must fall back to the default rather than produce
+    /// an unusable geometry (or a zero, which tmux rejects outright).
+    #[cfg(unix)]
+    #[test]
+    fn a_malformed_detached_geometry_falls_back_to_the_default() {
+        for bad in ["", "nonsense", "80", "0x24", "80x0", "x24", "80x", "-5x10"] {
+            let _guard = EnvVarGuard::set(TMUX_DETACHED_SIZE_ENV_VAR, bad);
+            assert_eq!(
+                detached_session_size(),
+                (TMUX_DETACHED_DEFAULT_COLUMNS, TMUX_DETACHED_DEFAULT_ROWS),
+                "{bad:?} should have fallen back to the default geometry"
+            );
+        }
+    }
+
+    /// Geometry parsing accepts both separators and tolerates surrounding
+    /// whitespace.
+    #[test]
+    fn detached_geometry_parsing_accepts_both_separators() {
+        assert_eq!(parse_detached_session_size("200x120"), Some((200, 120)));
+        assert_eq!(parse_detached_session_size("200X120"), Some((200, 120)));
+        assert_eq!(
+            parse_detached_session_size("  200 x 120  "),
+            Some((200, 120))
+        );
+        assert_eq!(parse_detached_session_size("0x0"), None);
+    }
+
+    /// End-to-end against a real tmux server: nine panes must fit when created
+    /// the way the review coordinator creates them — split the newest pane, then
+    /// rebalance — which is the sequence that aborted with "no space for new
+    /// pane" before the first reviewer ran.
+    ///
+    /// Split-only is deliberately measured alongside it: each split halves the
+    /// pane it splits, so without a rebalance the count is bounded by the window
+    /// geometry, and the assertion below would hold for the wrong reason if the
+    /// rebalance silently stopped happening.
+    #[cfg(unix)]
+    #[test]
+    fn nine_panes_fit_when_split_is_followed_by_a_rebalance() {
+        skip_tmux_runtime_tests_on_windows!();
+        let _guard = EnvVarGuard::unset(TMUX_DETACHED_SIZE_ENV_VAR);
+
+        let session = unique_session_name("ah-mux-geometry");
+        // A socket of our own: never touch a server the user may be attached to.
+        let socket = format!("{session}-sock");
+
+        let mut args = vec!["-L".to_string(), socket.clone()];
+        args.extend(build_new_session_args(&session, None, None));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let created = std::process::Command::new("tmux")
+            .args(&args)
+            .output()
+            .expect("tmux new-session runs");
+        assert!(
+            created.status.success(),
+            "could not create the session: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+
+        // Always tear the private server down, even on assertion failure.
+        struct ServerGuard(String);
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .args(["-L", &self.0, "kill-server"])
+                    .output();
+            }
+        }
+        let _server = ServerGuard(socket.clone());
+
+        // Nine reviewers is one pane plus eight splits, each followed by a
+        // rebalance exactly as `launch_reviewer_panes` does.
+        for pane in 1..9 {
+            let split = std::process::Command::new("tmux")
+                .args(["-L", &socket, "split-window", "-t", &session])
+                .output()
+                .expect("tmux split-window runs");
+            assert!(
+                split.status.success(),
+                "split {pane} failed, so a {}-pane layout is impossible: {}",
+                pane + 1,
+                String::from_utf8_lossy(&split.stderr)
+            );
+            let balance = std::process::Command::new("tmux")
+                .args(["-L", &socket, "select-layout", "-t", &session, "tiled"])
+                .output()
+                .expect("tmux select-layout runs");
+            assert!(
+                balance.status.success(),
+                "rebalance after split {pane} failed: {}",
+                String::from_utf8_lossy(&balance.stderr)
+            );
+        }
+
+        let panes = std::process::Command::new("tmux")
+            .args(["-L", &socket, "list-panes", "-t", &session])
+            .output()
+            .expect("tmux list-panes runs");
+        let count = String::from_utf8_lossy(&panes.stdout).lines().count();
+        assert_eq!(count, 9, "expected nine panes, got {count}");
+    }
+
     struct EnvVarGuard {
         key: &'static str,
         previous: Option<OsString>,
