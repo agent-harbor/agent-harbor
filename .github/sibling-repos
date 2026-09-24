@@ -1,0 +1,34 @@
+# Cross-repo siblings this repository's CI needs checked out beside it
+# (`$GITHUB_WORKSPACE/../<name>`), read by
+# `metacraft-labs/metacraft-github-actions/setup-dev-env` (through its
+# `clone-siblings` step) in EVERY job that uses that action. Listing a sibling
+# here, rather than adding a checkout step to each job, is what keeps the
+# declaration in one place. One entry per line: `[owner/]name[=<40-hex sha>]`;
+# `#` starts a comment.
+#
+# reprobuild-llm-agent-packages
+#   `repro.nim` imports the coding-agent interfaces and vendor packages from
+#   `../reprobuild-llm-agent-packages`, and on Windows every `just` recipe runs
+#   through `repro exec`, which compiles `repro.nim`. Without this sibling each
+#   of those recipes stops at the compile-time error `repro.nim` raises for it.
+#
+#   Before this entry existed the directory was present on Windows runners only
+#   by accident: `reprobuild-provision` clones the catalog at its `dev` TIP for
+#   reprobuild's own build and junctions it next to the workspace. That made
+#   Agent Harbor's CI depend on an internal detail of the `repro` CLI build and
+#   left the catalog unpinned. This entry lands first, so the junction step
+#   finds the path taken and leaves it alone.
+#
+#   WHY AN EXPLICIT SHA AND NOT THE BARE NAME. The bare name means "the revision
+#   the workspace lock pins for the commit under test", which is the preferred
+#   spelling. It cannot work yet: Agent Harbor's workspace locks live in the
+#   private record store `agent-harbor/agent-harbor-manifests`, which this
+#   action is not pointed at and the job token cannot read, and that store
+#   carries no lock for recent `dev` commits. `clone-siblings` would fail every
+#   job with "No workspace lock". Once `dev` commits are locked and the jobs
+#   pass `private-manifests-repo` with an App token that can read it, drop the
+#   `=<sha>` and let the lock pin it.
+#
+#   To bump: set the SHA to a commit on the catalog's `dev` branch that
+#   `repro.nim`'s imports compile against.
+metacraft-labs/reprobuild-llm-agent-packages=3987e1925bd04423652744b4203b58f265c957f6
