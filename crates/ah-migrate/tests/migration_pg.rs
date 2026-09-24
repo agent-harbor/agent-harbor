@@ -1127,6 +1127,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     log.record("restricted migration created and converged the safe delivery role");
     assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
     assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_executor_policy_posture(&bootstrap, &names, &mut log).await;
 
     let creator_edge_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_auth_members membership \
@@ -1198,6 +1199,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     // A re-run replaces the resolver; its ACL must converge identically.
     assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
     assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_executor_policy_posture(&bootstrap, &names, &mut log).await;
     let exact_posture: (bool, bool, i64, i64, i64) = sqlx::query_as(
         "SELECT role.rolcanlogin AND role.rolinherit \
                   AND NOT role.rolsuper AND NOT role.rolcreatedb \
@@ -3187,6 +3189,542 @@ async fn migrator_forces_tenant_isolation_on_login_requests() {
     );
 }
 
+/// Exact converged posture of `org_executor_policies` and
+/// `policy_decision_log` as [`signed_request_tenant_posture`] renders it:
+/// forced RLS with exactly the two tenant policies and maintenance SELECT; the
+/// request role only reads the executor policy (no hosted path writes it) and
+/// only reads and appends the decision chain (never UPDATE or DELETE). Neither
+/// relation owns a sequence.
+fn expected_executor_policy_postures(names: &PgNames) -> Vec<String> {
+    let maintenance_select = format!("{}:SELECT", names.maintenance);
+    let mut policy_acl = vec![
+        maintenance_select.clone(),
+        format!("{}:SELECT", names.request),
+    ];
+    policy_acl.sort();
+    let mut log_acl = vec![
+        maintenance_select,
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+    ];
+    log_acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    vec![
+        format!(
+            "org_executor_policies: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={policy_acl:?} request=[\"SELECT\"] \
+             column_access=true sequences=[]"
+        ),
+        format!(
+            "policy_decision_log: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={log_acl:?} request=[\"SELECT\", \"INSERT\"] \
+             column_access=true sequences=[]"
+        ),
+    ]
+}
+
+/// The user triggers on `policy_decision_log`, as `name enabled definition`.
+/// Convergence must leave the genesis append-only trigger exactly in place.
+async fn policy_decision_log_triggers(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT tgname::text || ' ' || tgenabled::text || ' ' || pg_get_triggerdef(oid) \
+         FROM pg_catalog.pg_trigger \
+         WHERE tgrelid = 'public.policy_decision_log'::regclass AND NOT tgisinternal \
+         ORDER BY tgname",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect policy_decision_log triggers")
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, `org_executor_policies` and
+/// `policy_decision_log` must converge to exactly the posture the superuser
+/// migration produces, with every grant issued by the relation owner. A
+/// REVOKE the login cannot perform would degrade to a WARNING and leave the
+/// platform's request UPDATE/DELETE in place, which this pins.
+async fn assert_restricted_executor_policy_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let mut postures = Vec::new();
+    for table in ["org_executor_policies", "policy_decision_log"] {
+        postures.push(signed_request_tenant_posture(pool, names, table).await);
+    }
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT relation.relname::text || ':' || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid IN ('public.org_executor_policies'::regclass, \
+                                'public.policy_decision_log'::regclass) \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted executor policy grantors");
+    let triggers = policy_decision_log_triggers(pool).await;
+    log.record(format!(
+        "restricted executor policy postures={postures:#?} foreign_grantors={foreign_grantors:?} \
+         triggers={triggers:?}"
+    ));
+    assert_eq!(
+        (postures, foreign_grantors, triggers.len()),
+        (
+            expected_executor_policy_postures(names),
+            Vec::<String>::new(),
+            1
+        ),
+        "restricted migration must leave org_executor_policies and policy_decision_log at the \
+         exact converged posture, with the append-only trigger in place"
+    );
+}
+
+/// `org_executor_policies` and `policy_decision_log` (Executor-Enrollment.md
+/// §2.4.5, §3.4.1) are product genesis tenant tables outside the pinned
+/// platform registry. Their stores run every operation in the owning org's
+/// signed tenant transaction, so ah-migrate converges both to the forced
+/// tenant floor: the request role only reads the executor policy (no hosted
+/// path writes it) and only reads and appends the decision chain (the spec's
+/// INSERT-only grants beside the append-only trigger). The probes run through
+/// the actual request login and prove the database, not the stores' WHERE
+/// clauses, isolates organizations, and that no request, not even for its own
+/// org, can rewrite or delete a recorded decision.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_executor_policy_and_decision_log() {
+    let mut log =
+        TestLog::new("migrator_forces_tenant_isolation_on_executor_policy_and_decision_log");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_executor_policy_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD reaches both
+    // relations, so only product convergence narrows it.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_executor_policy_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+    let tables = ["org_executor_policies", "policy_decision_log"];
+
+    run_migration(migration())
+        .await
+        .expect("migrate org_executor_policies and policy_decision_log with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let mut migrated = Vec::new();
+    for table in tables {
+        migrated.push(signed_request_tenant_posture(&inspect, &names, table).await);
+    }
+    let migrated_triggers = policy_decision_log_triggers(&inspect).await;
+
+    // Seed the drift an older rollout or a manual repair could leave behind:
+    // RLS off, a stale permissive policy, and direct grants to PUBLIC, an
+    // unknown role, the platform worker and excess request authority.
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    for table in tables {
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY; \
+             ALTER TABLE {table} DISABLE ROW LEVEL SECURITY; \
+             CREATE POLICY stale_permissive_policy ON {table} USING (true) WITH CHECK (true); \
+             GRANT ALL ON TABLE {table} TO {drift_role}; \
+             GRANT SELECT ON TABLE {table} TO PUBLIC; \
+             GRANT SELECT, INSERT ON TABLE {table} TO {worker}; \
+             GRANT ALL ON TABLE {table} TO {request} WITH GRANT OPTION",
+            worker = names.worker,
+            request = names.request,
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
+    }
+    let mut drifted = Vec::new();
+    for table in tables {
+        drifted.push(signed_request_tenant_posture(&inspect, &names, table).await);
+    }
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let mut repaired = Vec::new();
+    for table in tables {
+        repaired.push(signed_request_tenant_posture(&inspect, &names, table).await);
+    }
+    let repaired_triggers = policy_decision_log_triggers(&inspect).await;
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}\ntriggers={migrated_triggers:?} -> {repaired_triggers:?}"
+    ));
+
+    // Org A has revoked self-enrollment at epoch 5; org B allows it at epoch 2.
+    // Each org has one recorded decision.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, key, allowed, epoch) in [(&org_a, "a", 0, 5), (&org_b, "b", 1, 2)] {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO orgs (id, name, slug, status) \
+               VALUES ('{org_id}', 'executor-policy-{key}', 'executor-policy-{key}-{suffix}', \
+                       'active'); \
+             INSERT INTO org_executor_policies \
+               (org_id, self_enroll_allowed, policy_name, policy_version, access_epoch) \
+               VALUES ('{org_id}', {allowed}, 'policy-{key}', 'v{epoch}', {epoch}); \
+             INSERT INTO policy_decision_log \
+               (org_id, seq, decision_id, request_id, actor_id_hash, executor_id, verb, \
+                decision, reason_code, policy_version, access_epoch, trace_id, decided_at, \
+                prev_hash, event_hash) \
+               VALUES ('{org_id}', 1, 'decision-{key}', 'request-{key}', 'actor-{key}', NULL, \
+                       'executor.self_enroll', 'allow', 'reason-{key}', 'v{epoch}', {epoch}, \
+                       'trace-{key}', 100, decode(repeat('00', 32), 'hex'), \
+                       decode(repeat('{key}{key}', 32), 'hex'))",
+            suffix = uniq(),
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed organization {key} rows: {error}"));
+    }
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed) or with no org context at all, and is rolled back so
+    // later probes see the seeded rows. `$1`, when bound, is an org id.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let mut observed = Vec::new();
+    let reads = [
+        (
+            "org_executor_policies",
+            "SELECT policy_name || ':' || self_enroll_allowed || ':' || access_epoch \
+             FROM org_executor_policies ORDER BY 1",
+        ),
+        (
+            "policy_decision_log",
+            "SELECT reason_code FROM policy_decision_log ORDER BY 1",
+        ),
+    ];
+    for (table, select) in reads {
+        for (label, org_id) in [("signed-b", Some(&org_b)), ("unsigned", None)] {
+            let mut transaction = match org_id {
+                Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+                None => request.begin().await.expect("begin unsigned read probe"),
+            };
+            let visible =
+                sqlx::query_scalar::<_, String>(select).fetch_all(&mut *transaction).await;
+            transaction.rollback().await.expect("rollback read probe");
+            observed.push(format!("{table} {label} select={}", probe_outcome(visible)));
+        }
+    }
+
+    let policy_insert = "INSERT INTO org_executor_policies (org_id, self_enroll_allowed) \
+                         VALUES ($1, 1)";
+    let decision_insert = "INSERT INTO policy_decision_log \
+         (org_id, seq, decision_id, request_id, actor_id_hash, verb, decision, reason_code, \
+          policy_version, access_epoch, trace_id, decided_at, prev_hash, event_hash) \
+         VALUES ($1, 2, gen_random_uuid()::text, 'probe', 'actor-probe', \
+                 'executor.self_enroll', 'allow', 'probe', 'v0', 0, 'probe', 200, \
+                 decode(repeat('00', 32), 'hex'), decode(repeat('00', 32), 'hex'))";
+    let signed_b_writes: [(&str, &str, Option<&String>); 18] = [
+        (
+            "org_executor_policies update org-a row",
+            "UPDATE org_executor_policies SET self_enroll_allowed = 1 \
+             WHERE policy_name = 'policy-a'",
+            None,
+        ),
+        (
+            "org_executor_policies insert for org-a",
+            policy_insert,
+            Some(&org_a),
+        ),
+        (
+            "org_executor_policies delete org-a row",
+            "DELETE FROM org_executor_policies WHERE policy_name = 'policy-a'",
+            None,
+        ),
+        (
+            "org_executor_policies update own",
+            "UPDATE org_executor_policies SET access_epoch = 0 WHERE policy_name = 'policy-b'",
+            None,
+        ),
+        (
+            "org_executor_policies insert own",
+            policy_insert,
+            Some(&org_b),
+        ),
+        (
+            "org_executor_policies delete own",
+            "DELETE FROM org_executor_policies WHERE policy_name = 'policy-b'",
+            None,
+        ),
+        (
+            "policy_decision_log update org-a row",
+            "UPDATE policy_decision_log SET decision = 'deny' WHERE reason_code = 'reason-a'",
+            None,
+        ),
+        (
+            "policy_decision_log delete org-a row",
+            "DELETE FROM policy_decision_log WHERE reason_code = 'reason-a'",
+            None,
+        ),
+        (
+            "policy_decision_log insert for org-a",
+            decision_insert,
+            Some(&org_a),
+        ),
+        (
+            "policy_decision_log count org-a allows",
+            "SELECT count(*) FROM policy_decision_log WHERE org_id = $1 AND decision = 'allow'",
+            Some(&org_a),
+        ),
+        (
+            "policy_decision_log move own row to org-a",
+            "UPDATE policy_decision_log SET org_id = $1 WHERE reason_code = 'reason-b'",
+            Some(&org_a),
+        ),
+        (
+            "policy_decision_log insert own",
+            decision_insert,
+            Some(&org_b),
+        ),
+        (
+            "policy_decision_log update own",
+            "UPDATE policy_decision_log SET decision = 'deny' WHERE reason_code = 'reason-b'",
+            None,
+        ),
+        (
+            "policy_decision_log delete own",
+            "DELETE FROM policy_decision_log WHERE reason_code = 'reason-b'",
+            None,
+        ),
+        (
+            "policy_decision_log truncate",
+            "TRUNCATE policy_decision_log",
+            None,
+        ),
+        (
+            "policy_decision_log lock own head for update",
+            "SELECT seq FROM policy_decision_log ORDER BY seq DESC LIMIT 1 FOR UPDATE",
+            None,
+        ),
+        (
+            "policy_decision_log append advisory lock",
+            "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))",
+            Some(&org_b),
+        ),
+        (
+            "org_executor_policies lock own row for update",
+            "SELECT org_id FROM org_executor_policies FOR UPDATE",
+            None,
+        ),
+    ];
+    for (label, statement, bind) in signed_b_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let result = if label.contains(" count ") {
+            let mut query = sqlx::query_scalar::<_, i64>(statement);
+            if let Some(org_id) = bind {
+                query = query.bind(org_id);
+            }
+            query.fetch_one(&mut *signed_b).await.map(|count| count as u64)
+        } else {
+            let mut query = sqlx::query(statement);
+            if let Some(org_id) = bind {
+                query = query.bind(org_id);
+            }
+            query.execute(&mut *signed_b).await.map(|done| done.rows_affected())
+        };
+        signed_b.rollback().await.expect("rollback signed write probe");
+        observed.push(format!("signed-b {label}={}", probe_outcome(result)));
+    }
+    let unsigned_writes = [
+        (
+            "org_executor_policies update",
+            "UPDATE org_executor_policies SET self_enroll_allowed = 1",
+            None,
+        ),
+        (
+            "org_executor_policies insert for org-a",
+            policy_insert,
+            Some(&org_a),
+        ),
+        (
+            "policy_decision_log update",
+            "UPDATE policy_decision_log SET decision = 'deny'",
+            None,
+        ),
+        (
+            "policy_decision_log delete",
+            "DELETE FROM policy_decision_log",
+            None,
+        ),
+        (
+            "policy_decision_log insert for org-a",
+            decision_insert,
+            Some(&org_a),
+        ),
+    ];
+    for (label, statement, bind) in unsigned_writes {
+        let mut unsigned = request.begin().await.expect("begin unsigned write probe");
+        let mut query = sqlx::query(statement);
+        if let Some(org_id) = bind {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *unsigned).await.map(|done| done.rows_affected());
+        unsigned.rollback().await.expect("rollback unsigned write probe");
+        observed.push(format!("unsigned {label}={}", probe_outcome(result)));
+    }
+
+    for (table, select) in reads {
+        let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+        let closed = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+        sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+            .execute(&mut *maintenance)
+            .await
+            .expect("enable audited maintenance context");
+        let gated = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+        let write = sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *maintenance)
+            .await
+            .map(|done| done.rows_affected());
+        maintenance.rollback().await.expect("rollback maintenance probe");
+        let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+        let worker_read =
+            sqlx::query_scalar::<_, String>(select).fetch_all(&mut *platform_worker).await;
+        platform_worker.rollback().await.expect("rollback platform worker probe");
+        let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+        let delivery_read =
+            sqlx::query_scalar::<_, String>(select).fetch_all(&mut *direct_worker).await;
+        direct_worker.rollback().await.expect("rollback delivery worker probe");
+        observed.push(format!(
+            "{table} maintenance closed={} gated={} delete={} worker={} delivery_worker={}",
+            probe_outcome(closed),
+            probe_outcome(gated),
+            probe_outcome(write),
+            probe_outcome(worker_read),
+            probe_outcome(delivery_read),
+        ));
+    }
+
+    // The append-only trigger still refuses the owner, who bypasses both RLS
+    // and the privilege floor.
+    let owner_update = sqlx::query("UPDATE policy_decision_log SET decision = 'deny'")
+        .execute(&inspect)
+        .await
+        .map(|done| done.rows_affected());
+    let owner_delete = sqlx::query("DELETE FROM policy_decision_log")
+        .execute(&inspect)
+        .await
+        .map(|done| done.rows_affected());
+    observed.push(format!(
+        "policy_decision_log owner update={} delete={}",
+        probe_outcome(owner_update),
+        probe_outcome(owner_delete)
+    ));
+    let intact: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM org_executor_policies), \
+                (SELECT count(*) FROM org_executor_policies \
+                  WHERE policy_name = 'policy-a' AND self_enroll_allowed = 0 \
+                    AND access_epoch = 5), \
+                (SELECT count(*) FROM policy_decision_log)",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect seeded rows after probes");
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected_posture = expected_executor_policy_postures(&names);
+    assert_eq!(
+        migrated, expected_posture,
+        "full-current must force tenant RLS on org_executor_policies and policy_decision_log \
+         with the exact policies and direct ACL"
+    );
+    assert_ne!(
+        drifted, expected_posture,
+        "the seeded drift must actually change the posture"
+    );
+    reconverged.expect("re-converge executor policy and decision log RLS, policy and ACL drift");
+    assert_eq!(
+        repaired, expected_posture,
+        "re-running full-current must repair executor policy and decision log RLS, policy and \
+         ACL drift"
+    );
+    assert_eq!(
+        migrated_triggers.len(),
+        1,
+        "the genesis append-only trigger must exist after full-current: {migrated_triggers:?}"
+    );
+    assert!(
+        migrated_triggers[0].starts_with("policy_decision_log_no_mutation O ")
+            && migrated_triggers[0].contains("BEFORE DELETE OR UPDATE ON")
+            && migrated_triggers[0].contains("FOR EACH ROW EXECUTE FUNCTION")
+            && migrated_triggers[0].contains("policy_decision_log_append_only()"),
+        "the append-only trigger must stay enabled, row-level, BEFORE UPDATE OR DELETE: \
+         {migrated_triggers:?}"
+    );
+    assert_eq!(
+        repaired_triggers, migrated_triggers,
+        "re-convergence must not touch the append-only trigger"
+    );
+    let append_only = "error:error returned from database: policy_decision_log is append-only";
+    let expected_observed = vec![
+        "org_executor_policies signed-b select=ok:[\"policy-b:1:2\"]".to_string(),
+        "org_executor_policies unsigned select=ok:[]".to_string(),
+        "policy_decision_log signed-b select=ok:[\"reason-b\"]".to_string(),
+        "policy_decision_log unsigned select=ok:[]".to_string(),
+        "signed-b org_executor_policies update org-a row=permission-denied".to_string(),
+        "signed-b org_executor_policies insert for org-a=permission-denied".to_string(),
+        "signed-b org_executor_policies delete org-a row=permission-denied".to_string(),
+        "signed-b org_executor_policies update own=permission-denied".to_string(),
+        "signed-b org_executor_policies insert own=permission-denied".to_string(),
+        "signed-b org_executor_policies delete own=permission-denied".to_string(),
+        "signed-b policy_decision_log update org-a row=permission-denied".to_string(),
+        "signed-b policy_decision_log delete org-a row=permission-denied".to_string(),
+        "signed-b policy_decision_log insert for org-a=rls-denied".to_string(),
+        "signed-b policy_decision_log count org-a allows=ok:0".to_string(),
+        "signed-b policy_decision_log move own row to org-a=permission-denied".to_string(),
+        "signed-b policy_decision_log insert own=ok:1".to_string(),
+        "signed-b policy_decision_log update own=permission-denied".to_string(),
+        "signed-b policy_decision_log delete own=permission-denied".to_string(),
+        "signed-b policy_decision_log truncate=permission-denied".to_string(),
+        "signed-b policy_decision_log lock own head for update=permission-denied".to_string(),
+        "signed-b policy_decision_log append advisory lock=ok:1".to_string(),
+        "signed-b org_executor_policies lock own row for update=permission-denied".to_string(),
+        "unsigned org_executor_policies update=permission-denied".to_string(),
+        "unsigned org_executor_policies insert for org-a=permission-denied".to_string(),
+        "unsigned policy_decision_log update=permission-denied".to_string(),
+        "unsigned policy_decision_log delete=permission-denied".to_string(),
+        "unsigned policy_decision_log insert for org-a=rls-denied".to_string(),
+        "org_executor_policies maintenance closed=ok:[] \
+         gated=ok:[\"policy-a:0:5\", \"policy-b:1:2\"] delete=permission-denied \
+         worker=permission-denied delivery_worker=permission-denied"
+            .to_string(),
+        "policy_decision_log maintenance closed=ok:[] gated=ok:[\"reason-a\", \"reason-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied"
+            .to_string(),
+        format!("policy_decision_log owner update={append_only} delete={append_only}"),
+        "seeded rows after probes=(2, 1, 2)".to_string(),
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "org_executor_policies and policy_decision_log must deny cross-tenant, unsigned and \
+         rewriting access at the database, for the real request login"
+    );
+}
+
 /// One resolver routine: regprocedure signature, SECURITY DEFINER, owner,
 /// pinned configuration, volatility, result shape, body equals the reviewed one.
 type ResolverRoutineRow = (String, bool, String, String, String, String, bool);
@@ -3912,14 +4450,6 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
         "org_deletion_jobs",
         "platform org-deletion saga, deliberately unregistered; cross-org sweeper",
-    ),
-    (
-        "org_executor_policies",
-        "unsigned get_or_default reads would fail open under RLS; port pending",
-    ),
-    (
-        "policy_decision_log",
-        "unsigned append/count path; request grant must narrow to SELECT+INSERT",
     ),
     (
         "resource_intents",

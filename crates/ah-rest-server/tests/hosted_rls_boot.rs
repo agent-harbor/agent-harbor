@@ -803,9 +803,10 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
     );
 }
 
-/// `drafts`, `events` and `login_requests` are forced-RLS by ah-migrate
-/// convergence only, like the ledgers, so the product boot posture check is
-/// the only thing that notices drift. Independent drifts, one at a time:
+/// `drafts`, `events`, `login_requests`, `org_executor_policies` and
+/// `policy_decision_log` are forced-RLS by ah-migrate convergence only, like
+/// the ledgers, so the product boot posture check is the only thing that
+/// notices drift. Independent drifts, one at a time:
 /// `drafts` RLS no longer FORCED, a widened request grant on the read-only
 /// `events` table, and request authority on the `events` id sequence nobody
 /// may use; `login_requests` RLS no longer FORCED, a request DELETE, the
@@ -813,7 +814,12 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
 /// would fail), a widened request UPDATE on that sequence, PUBLIC USAGE on it,
 /// and the request's USAGE/SELECT on it held WITH GRANT OPTION; and that same
 /// USAGE/SELECT on the `events` id sequence, which the `login_requests`
-/// allowance must not extend to. Each must refuse the real hosted boot naming
+/// allowance must not extend to; `org_executor_policies` RLS no longer
+/// FORCED and a request UPDATE or INSERT on it (a tenant request could lift
+/// its own org's self-enroll revocation or reset its `access_epoch`);
+/// `policy_decision_log` RLS no longer FORCED, a request UPDATE or DELETE on
+/// the append-only decision chain, and the request's INSERT taken away (every
+/// decision append would fail). Each must refuse the real hosted boot naming
 /// the relation; the reverted
 /// catalog must boot again, so the refusals are attributable to the drift.
 #[tokio::test]
@@ -913,6 +919,71 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 names.request
             ),
         ),
+        (
+            "org_executor_policies",
+            "ALTER TABLE public.org_executor_policies NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.org_executor_policies FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "org_executor_policies",
+            format!(
+                "GRANT UPDATE ON TABLE public.org_executor_policies TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.org_executor_policies FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "org_executor_policies",
+            format!(
+                "GRANT INSERT ON TABLE public.org_executor_policies TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE INSERT ON TABLE public.org_executor_policies FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "policy_decision_log",
+            "ALTER TABLE public.policy_decision_log NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.policy_decision_log FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "policy_decision_log",
+            format!(
+                "GRANT UPDATE ON TABLE public.policy_decision_log TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.policy_decision_log FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "policy_decision_log",
+            format!(
+                "GRANT DELETE ON TABLE public.policy_decision_log TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.policy_decision_log FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "policy_decision_log",
+            format!(
+                "REVOKE INSERT ON TABLE public.policy_decision_log FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT INSERT ON TABLE public.policy_decision_log TO {}",
+                names.request
+            ),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (
@@ -975,7 +1046,8 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
     }
     assert_eq!(
         restored_error, None,
-        "the undrifted (reverted) drafts/events/login_requests catalog must boot"
+        "the undrifted (reverted) drafts/events/login_requests/org_executor_policies/\
+         policy_decision_log catalog must boot"
     );
 }
 

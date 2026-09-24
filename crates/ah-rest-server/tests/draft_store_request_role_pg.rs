@@ -9,16 +9,28 @@
 //! panics without the canonical ephemeral PostgreSQL instead of turning the
 //! production-constructor proof into an optional test.
 
+use ah_local_db::policy_decision_log::GENESIS_PREV_HASH;
 use ah_local_db::{
     CreateLoginRequestParams, Database, DraftRecord, DraftStore, LoginRequestFilter,
-    LoginRequestStore, LoginStatus, NewSessionSuggestion, NewShareGrant, PoolConfig,
-    ResolvedShareGrant, SessionSuggestionStore, ShareGrantStore, TeamId, TenantContext, TenantId,
-    TenantTransactionContext,
+    LoginRequestStore, LoginStatus, NewSessionSuggestion, NewShareGrant, OrgExecutorPolicy,
+    OrgExecutorPolicyStore, PolicyDecision, PolicyDecisionLogStore, PolicyDecisionOutcome,
+    PoolConfig, ResolvedShareGrant, SessionSuggestionStore, ShareGrantStore, TeamId, TenantContext,
+    TenantId, TenantTransactionContext, hash_actor,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::schema::PgNames;
 use ah_platform_api::security::OrgContextSigner;
+use ah_rest_server::config::ServerConfig;
+use ah_rest_server::handlers::executor_enrollment::{
+    SelfEnrollPlatform, SelfEnrollRequest, self_enroll,
+};
+use ah_rest_server::middleware::tenant::AuthenticatedTenantPrincipal;
+use ah_rest_server::mock_dependencies::MockServerDependencies;
+use ah_rest_server::state::AppState;
 use async_trait::async_trait;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::{Extension, Json};
 use sqlx::any::AnyPoolOptions;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
@@ -909,6 +921,596 @@ async fn login_request_store_uses_signed_request_role_transactions() {
     request_db.pool().close().await;
     owner.close().await;
     cluster_admin.close().await;
+    fixture.release().await;
+}
+
+/// One isolated full-current database whose product request `Database`
+/// connects through the actual non-owner request login with the platform's
+/// signed org context, plus the migration identity for seeding and the two
+/// organizations the executor-policy proofs use.
+struct ExecutorPolicyFixture {
+    guard: RequestRoleFixtureGuard,
+    cluster_admin: sqlx::PgPool,
+    owner: sqlx::AnyPool,
+    request_db: Database,
+    org_a: String,
+    org_b: String,
+}
+
+async fn executor_policy_fixture(label: &str) -> ExecutorPolicyFixture {
+    sqlx::any::install_default_drivers();
+    let admin_url = required_postgres_url();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let database_name = format!("ah{label}_{suffix}");
+    let url = database_url(&admin_url, &database_name);
+    let names = shared_public_names(&suffix);
+
+    let cluster_admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect PostgreSQL cluster admin");
+    sqlx::raw_sql(&format!("CREATE DATABASE {database_name}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("create isolated request-role database");
+    // A failing assertion must not leave this fixture's owner in the shared
+    // crypto executor (every later hosted test in the cluster would fail).
+    let guard = RequestRoleFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database_name.clone(),
+        names: names.clone(),
+        released: false,
+    };
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare product catalog and exact platform security layer");
+
+    let owner = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect migration identity for test seeding");
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    seed_org(&owner, &org_a, &format!("{label}-a-{suffix}")).await;
+    seed_org(&owner, &org_b, &format!("{label}-b-{suffix}")).await;
+    let request_url =
+        ah_platform_api::test_support::prepare_request_login(&owner, &url, &names).await;
+    let signer = ah_platform_api::test_support::org_context_signer_for_names(&names);
+    let request_db = Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+        .await
+        .expect("connect as prepared request login")
+        .with_tenant_transaction_context(Arc::new(PlatformTenantTransactionContext { signer }));
+    let identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(request_db.pool())
+        .await
+        .expect("read serving identity");
+    assert_eq!(identity, names.request);
+    ExecutorPolicyFixture {
+        guard,
+        cluster_admin,
+        owner,
+        request_db,
+        org_a,
+        org_b,
+    }
+}
+
+impl ExecutorPolicyFixture {
+    /// Write an org's executor policy through the migration identity: no
+    /// hosted request path writes the table, and the request role cannot.
+    async fn set_policy(&self, org_id: &str, allowed: bool, name: &str, version: &str, epoch: i64) {
+        sqlx::query(
+            "INSERT INTO org_executor_policies \
+               (org_id, self_enroll_allowed, policy_name, policy_version, access_epoch) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (org_id) DO UPDATE SET \
+               self_enroll_allowed = excluded.self_enroll_allowed, \
+               policy_name = excluded.policy_name, \
+               policy_version = excluded.policy_version, \
+               access_epoch = excluded.access_epoch",
+        )
+        .bind(org_id)
+        .bind(i32::from(allowed))
+        .bind(name)
+        .bind(version)
+        .bind(epoch)
+        .execute(&self.owner)
+        .await
+        .expect("write the org executor policy through the migration identity");
+    }
+
+    async fn stored_decisions(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM policy_decision_log")
+            .fetch_one(&self.owner)
+            .await
+            .expect("count decisions through the migration identity")
+    }
+
+    async fn release(mut self) {
+        self.request_db.pool().close().await;
+        self.owner.close().await;
+        self.cluster_admin.close().await;
+        self.guard.release().await;
+    }
+}
+
+fn decision_for(org_id: &str, actor: &str, allow: bool, decided_at: i64) -> PolicyDecision {
+    PolicyDecision {
+        org_id: org_id.to_string(),
+        decision_id: uuid::Uuid::new_v4().to_string(),
+        request_id: format!("request-{decided_at}"),
+        actor_id_hash: hash_actor(org_id, actor),
+        executor_id: Some("byo-device".to_string()),
+        verb: "executor.self_enroll".to_string(),
+        decision: if allow {
+            PolicyDecisionOutcome::Allow
+        } else {
+            PolicyDecisionOutcome::Deny
+        },
+        reason_code: if allow { "granted" } else { "refused" }.to_string(),
+        policy_version: "v1".to_string(),
+        access_epoch: 3,
+        trace_id: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
+        decided_at,
+    }
+}
+
+/// `OrgExecutorPolicyStore` and `PolicyDecisionLogStore` through the actual
+/// non-owner request login under forced RLS. Each operation runs in the named
+/// org's signed transaction: org A's revocation is read back exactly (an
+/// unsigned read would see no row and fall back to the permissive default);
+/// the policy writers are refused because hosted serving grants the request
+/// role no write on the policy; appends interleaved across two orgs and
+/// concurrent appends within one org each keep one contiguous, verifiable
+/// per-org chain; and neither another org's signed transaction nor an
+/// unsigned one can read, forge into, rewrite or delete org A's decisions.
+#[tokio::test]
+async fn executor_policy_and_decision_log_stores_use_signed_request_role_transactions() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "executor-policy-decision-log-signed-transactions",
+    );
+    let fixture = executor_policy_fixture("executor_policy").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let db = &fixture.request_db;
+    fixture.set_policy(&org_a, false, "acme-no-personal-laptops", "v4", 7).await;
+
+    // The revocation and the pinned epoch are read back exactly; an org with
+    // no row gets the default.
+    let policies = OrgExecutorPolicyStore::new(db);
+    let a_policy = policies.get_or_default(&org_a).await.expect("read org A policy");
+    let b_policy = policies.get_or_default(&org_b).await.expect("read org B policy");
+    let refused_set = policies
+        .set_self_enroll_allowed(&org_a, true, "lifted", "v5", 1)
+        .await
+        .map_err(|error| error.to_string());
+    let refused_bump =
+        policies.bump_access_epoch(&org_a, 1).await.map_err(|error| error.to_string());
+    let unsigned_policies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM org_executor_policies")
+        .fetch_one(db.pool())
+        .await
+        .expect("unsigned request-login policy read");
+    log.record(format_args!(
+        "a_policy={a_policy:?} b_policy={b_policy:?} refused_set={refused_set:?} \
+         refused_bump={refused_bump:?} unsigned_policies={unsigned_policies}"
+    ));
+    assert_eq!(
+        a_policy,
+        OrgExecutorPolicy {
+            org_id: org_a.clone(),
+            self_enroll_allowed: false,
+            policy_name: "acme-no-personal-laptops".to_string(),
+            policy_version: "v4".to_string(),
+            access_epoch: 7,
+        },
+        "org A's revocation and epoch must be read through the signed transaction"
+    );
+    assert_eq!(b_policy, OrgExecutorPolicy::defaults_for(&org_b));
+    for refused in [&refused_set.map(|_| ()), &refused_bump.map(|_| ())] {
+        assert!(
+            refused.as_ref().is_err_and(|error| error.contains("permission denied")),
+            "hosted serving must not let a request write the executor policy: {refused:?}"
+        );
+    }
+    assert_eq!(
+        policies.get_or_default(&org_a).await.expect("re-read org A policy"),
+        a_policy,
+        "the refused writes must leave org A's policy untouched"
+    );
+    assert_eq!(
+        unsigned_policies, 0,
+        "an unsigned request must read no executor policy"
+    );
+
+    // Interleaved appends: each org's chain starts at its own genesis and
+    // links only its own rows.
+    let decisions = PolicyDecisionLogStore::new(db);
+    let mut appended = Vec::new();
+    for (index, org_id) in [&org_a, &org_b, &org_a, &org_b, &org_a].into_iter().enumerate() {
+        let decision = decision_for(org_id, "user-alice", index != 2, 1_000 + index as i64);
+        let row = decisions.append(&decision).await.expect("append in a signed transaction");
+        appended.push((org_id.clone(), row.seq, row.prev_hash, row.event_hash));
+    }
+    let a_rows = decisions.list_for_tenant(&org_a).await.expect("list org A chain");
+    let b_rows = decisions.list_for_tenant(&org_b).await.expect("list org B chain");
+    log.record(format_args!(
+        "appended seqs={:?} a_seqs={:?} b_seqs={:?}",
+        appended
+            .iter()
+            .map(|(org, seq, _, _)| (org == &org_a, *seq))
+            .collect::<Vec<_>>(),
+        a_rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+        b_rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+    ));
+    assert_eq!(
+        appended
+            .iter()
+            .map(|(org, seq, _, _)| (org == &org_a, *seq))
+            .collect::<Vec<_>>(),
+        vec![(true, 1), (false, 1), (true, 2), (false, 2), (true, 3)],
+        "each org allocates its own contiguous seq"
+    );
+    assert_eq!(appended[0].2, GENESIS_PREV_HASH.to_vec());
+    assert_eq!(appended[1].2, GENESIS_PREV_HASH.to_vec());
+    assert_eq!(appended[2].2, appended[0].3, "org A links to its own head");
+    assert_eq!(appended[3].2, appended[1].3, "org B links to its own head");
+    assert_eq!(appended[4].2, appended[2].3);
+    assert!(a_rows.iter().all(|row| row.org_id == org_a) && a_rows.len() == 3);
+    assert!(b_rows.iter().all(|row| row.org_id == org_b) && b_rows.len() == 2);
+    assert_eq!(
+        decisions.verify_chain(&org_a).await.expect("verify A"),
+        Ok(())
+    );
+    assert_eq!(
+        decisions.verify_chain(&org_b).await.expect("verify B"),
+        Ok(())
+    );
+    let alice_a = hash_actor(&org_a, "user-alice");
+    assert_eq!(
+        decisions
+            .count_allows_since(&org_a, &alice_a, "executor.self_enroll", 0)
+            .await
+            .expect("count org A allows"),
+        2,
+        "the rate-limit count sees org A's own allows"
+    );
+
+    // Concurrent appends for one org serialize on the per-org append lock:
+    // every one succeeds and the chain stays contiguous and verifiable. The
+    // pool is warmed first so the appends really overlap instead of queueing
+    // behind connection setup; each round's eight appends then read the head
+    // at the same time unless the lock serializes them.
+    let warm = futures::future::join_all((0..8).map(|_| db.pool().acquire())).await;
+    for connection in warm {
+        drop(connection.expect("warm a request-login connection"));
+    }
+    let mut concurrent_seqs = Vec::new();
+    for round in 0..3 {
+        let concurrent = futures::future::join_all((0..8).map(|index| {
+            let decision = decision_for(&org_a, "user-bob", true, 2_000 + round * 8 + index);
+            let decisions = PolicyDecisionLogStore::new(db);
+            async move { decisions.append(&decision).await.map(|row| row.seq) }
+        }))
+        .await;
+        for result in &concurrent {
+            match result {
+                Ok(seq) => concurrent_seqs.push(*seq),
+                Err(error) => panic!("a concurrent append must wait, not fail: {error}"),
+            }
+        }
+    }
+    concurrent_seqs.sort_unstable();
+    log.record(format_args!("concurrent seqs={concurrent_seqs:?}"));
+    assert_eq!(concurrent_seqs, (4..=27).collect::<Vec<i64>>());
+    assert_eq!(
+        decisions.verify_chain(&org_a).await.expect("verify A after concurrency"),
+        Ok(())
+    );
+
+    // Another org's signed transaction and an unsigned one see nothing of
+    // org A, cannot forge into its chain, and nobody can rewrite or delete a
+    // recorded decision, not even for its own org.
+    let mut signed_b = db.begin_tenant_tx(&org_b).await.expect("begin signed org B tx");
+    let foreign_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM policy_decision_log WHERE org_id = $1")
+            .bind(&org_a)
+            .fetch_one(signed_b.as_mut())
+            .await
+            .expect("count org A decisions as org B");
+    signed_b.rollback().await.expect("rollback org B read");
+    let mut probes = Vec::new();
+    for (label, org, statement) in [
+        (
+            "b forges into a",
+            Some(&org_b),
+            "INSERT INTO policy_decision_log (org_id, seq, decision_id, request_id, \
+             actor_id_hash, verb, decision, reason_code, policy_version, access_epoch, \
+             trace_id, decided_at, prev_hash, event_hash) \
+             SELECT $1, 99, 'forged', 'forged', 'forged', 'executor.self_enroll', 'allow', \
+                    'forged', 'v1', 0, 'forged', 0, event_hash, event_hash \
+             FROM policy_decision_log LIMIT 1",
+        ),
+        (
+            "b rewrites own",
+            Some(&org_b),
+            "UPDATE policy_decision_log SET decision = 'deny' WHERE org_id <> $1",
+        ),
+        (
+            "b deletes own",
+            Some(&org_b),
+            "DELETE FROM policy_decision_log WHERE org_id <> $1",
+        ),
+        (
+            "a rewrites own",
+            Some(&org_a),
+            "UPDATE policy_decision_log SET decision = 'deny' WHERE org_id = $1",
+        ),
+        (
+            "a deletes own",
+            Some(&org_a),
+            "DELETE FROM policy_decision_log WHERE org_id = $1",
+        ),
+        (
+            "unsigned forges into a",
+            None,
+            "INSERT INTO policy_decision_log (org_id, seq, decision_id, request_id, \
+             actor_id_hash, verb, decision, reason_code, policy_version, access_epoch, \
+             trace_id, decided_at, prev_hash, event_hash) \
+             VALUES ($1, 99, 'forged', 'forged', 'forged', 'executor.self_enroll', 'allow', \
+                     'forged', 'v1', 0, 'forged', 0, '\\x00', '\\x00')",
+        ),
+    ] {
+        let mut tx = match org {
+            Some(org) => db.begin_tenant_tx(org).await.expect("begin signed probe tx"),
+            None => db.pool().begin().await.expect("begin unsigned probe tx"),
+        };
+        let outcome = sqlx::query(statement)
+            .bind(&org_a)
+            .execute(tx.as_mut())
+            .await
+            .map(|done| done.rows_affected())
+            .map_err(|error| error.to_string());
+        tx.rollback().await.expect("rollback probe");
+        probes.push((label, outcome));
+    }
+    let unsigned_decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM policy_decision_log")
+        .fetch_one(db.pool())
+        .await
+        .expect("unsigned request-login decision read");
+    let stored = fixture.stored_decisions().await;
+    log.record(format_args!(
+        "foreign_count={foreign_count} probes={probes:?} unsigned={unsigned_decisions} \
+         stored={stored}"
+    ));
+    assert_eq!(foreign_count, 0, "org B must not count org A's decisions");
+    for (label, outcome) in &probes {
+        let expected = if label.contains("forges") {
+            "row-level security"
+        } else {
+            "permission denied"
+        };
+        assert!(
+            outcome.as_ref().is_err_and(|error| error.contains(expected)),
+            "`{label}` must be refused with `{expected}`: {outcome:?}"
+        );
+    }
+    assert_eq!(
+        unsigned_decisions, 0,
+        "an unsigned request must read no decision"
+    );
+    assert_eq!(stored, 29, "every appended decision must be persisted");
+    assert_eq!(
+        decisions.verify_chain(&org_a).await.expect("verify A"),
+        Ok(())
+    );
+    assert_eq!(
+        decisions.verify_chain(&org_b).await.expect("verify B"),
+        Ok(())
+    );
+
+    fixture.release().await;
+}
+
+fn self_enroll_request(device_id: &str) -> SelfEnrollRequest {
+    SelfEnrollRequest {
+        device_id: device_id.to_string(),
+        device_name: Some("alice-laptop".to_string()),
+        platform: Some(SelfEnrollPlatform {
+            os: Some("linux".to_string()),
+            arch: Some("x86_64".to_string()),
+            version: Some("6.8".to_string()),
+        }),
+    }
+}
+
+/// Call the production `POST /executors/self-enroll` handler for `org_id`.
+async fn hosted_self_enroll(
+    state: &AppState,
+    org_id: &str,
+    user_id: &str,
+    device_id: &str,
+) -> (StatusCode, serde_json::Value) {
+    let response = self_enroll(
+        Extension(TenantContext::new(
+            TenantId::new(org_id.to_string()).expect("valid org id"),
+        )),
+        Extension(AuthenticatedTenantPrincipal {
+            user_id: Some(user_id.to_string()),
+            role: Some("viewer".to_string()),
+        }),
+        State(state.clone()),
+        HeaderMap::new(),
+        Json(self_enroll_request(device_id)),
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read self-enroll response body");
+    let body = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        panic!(
+            "decode self-enroll body {}: {error}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, body)
+}
+
+/// Fail-open regressions for the hosted self-enroll decision path, driven
+/// through the production handler with `AppState::db` on the actual
+/// non-owner request login under forced RLS.
+///
+/// 1. Org A has revoked `executor.self_enroll` at `access_epoch` 7. The
+///    handler must refuse with the policy's name, and the denial must pin
+///    epoch 7. An unsigned policy read would see no row, fall back to the
+///    default policy (self-enroll allowed, epoch 0) and mint.
+/// 2. Org A then allows self-enrollment with a budget of two mints per user
+///    per minute. The rate-limit count must see org A's own ALLOW decisions
+///    and refuse the third mint. An unsigned count would read 0 and mint
+///    without limit.
+///
+/// Every decision lands in org A's own chain, which stays verifiable, and
+/// org B's chain is untouched.
+#[tokio::test]
+async fn hosted_self_enroll_fails_closed_on_revocation_and_rate_limit_through_request_role() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "hosted-self-enroll-revocation-and-rate-limit",
+    );
+    let fixture = executor_policy_fixture("self_enroll").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+
+    let mut config = ServerConfig::default();
+    config.platform.byo_executor_enabled = true;
+    config.platform.executor_gateway_url = Some("https://exec.agent-harbor.test:443".to_string());
+    config.platform.self_enroll_mints_per_minute = Some(2);
+    let mut state = MockServerDependencies::new(config)
+        .await
+        .expect("mock dependencies")
+        .into_state();
+    // The decision path's database is the hosted request login: every policy
+    // read, rate-limit count and decision append goes through it.
+    state.db = Arc::new(fixture.request_db.clone());
+
+    // (1) Revocation.
+    fixture.set_policy(&org_a, false, "acme-no-personal-laptops", "v4", 7).await;
+    let (revoked_status, revoked_body) = hosted_self_enroll(
+        &state,
+        &org_a,
+        "user-alice",
+        "0123456789abcdef0123456789abcdef",
+    )
+    .await;
+    log.record(format_args!(
+        "revoked: status={revoked_status} body={revoked_body}"
+    ));
+    assert_eq!(
+        (revoked_status, revoked_body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("self_enroll_forbidden")),
+        "org A's revocation must refuse self-enrollment: {revoked_body}"
+    );
+    assert!(
+        revoked_body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("acme-no-personal-laptops")),
+        "the refusal must name the revoking policy: {revoked_body}"
+    );
+
+    // (2) Rate limit, after an administrator lifts the revocation.
+    fixture.set_policy(&org_a, true, "acme-personal-laptops-ok", "v5", 8).await;
+    let mut minted = Vec::new();
+    for device in [
+        "11111111111111111111111111111111",
+        "22222222222222222222222222222222",
+        "33333333333333333333333333333333",
+    ] {
+        let (status, body) = hosted_self_enroll(&state, &org_a, "user-alice", device).await;
+        log.record(format_args!("mint {device}: status={status} body={body}"));
+        minted.push((status, body["error"].as_str().map(str::to_string)));
+    }
+    assert_eq!(
+        minted,
+        vec![
+            (StatusCode::OK, None),
+            (StatusCode::OK, None),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("self_enroll_rate_limited".to_string())
+            ),
+        ],
+        "org A's own ALLOW decisions must count toward its rate limit"
+    );
+
+    let decisions = PolicyDecisionLogStore::new(&fixture.request_db);
+    let a_rows = decisions.list_for_tenant(&org_a).await.expect("list org A decisions");
+    let recorded: Vec<(i64, String, String, String, i64)> = a_rows
+        .iter()
+        .map(|row| {
+            (
+                row.seq,
+                row.decision.as_str().to_string(),
+                row.reason_code.clone(),
+                row.policy_version.clone(),
+                row.access_epoch,
+            )
+        })
+        .collect();
+    let b_rows = decisions.list_for_tenant(&org_b).await.expect("list org B decisions");
+    log.record(format_args!(
+        "org A decisions={recorded:?} org B rows={}",
+        b_rows.len()
+    ));
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                1,
+                "deny".to_string(),
+                "self_enroll_forbidden".to_string(),
+                "v4".to_string(),
+                7
+            ),
+            (
+                2,
+                "allow".to_string(),
+                "self_enroll_granted".to_string(),
+                "v5".to_string(),
+                8
+            ),
+            (
+                3,
+                "allow".to_string(),
+                "self_enroll_granted".to_string(),
+                "v5".to_string(),
+                8
+            ),
+            (
+                4,
+                "deny".to_string(),
+                "self_enroll_rate_limited".to_string(),
+                "v5".to_string(),
+                8
+            ),
+        ],
+        "every decision must be recorded in org A's chain with the policy actually in force"
+    );
+    assert!(
+        a_rows.iter().all(|row| row.actor_id_hash == hash_actor(&org_a, "user-alice")),
+        "every row must carry the tenant-scoped actor pseudonym"
+    );
+    assert_eq!(
+        decisions.verify_chain(&org_a).await.expect("verify A"),
+        Ok(())
+    );
+    assert!(b_rows.is_empty(), "org B's chain must be untouched");
+
     fixture.release().await;
 }
 

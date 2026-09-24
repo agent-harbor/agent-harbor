@@ -24,9 +24,10 @@
 //! An **absent row is the default policy**, not an error: a tenant that has
 //! never expressed a policy behaves exactly as §2.4.5 specifies.
 
-use sqlx::{AnyPool, Row};
+use sqlx::Row;
 
-use crate::dialect::portable;
+use crate::connection::Database;
+use crate::dialect::portable_conn;
 use crate::{Error, Result};
 
 /// The default policy name, used when a tenant has no row. It is what a
@@ -66,28 +67,36 @@ impl OrgExecutorPolicy {
 }
 
 /// Read/write access to `org_executor_policies`.
+///
+/// Every operation runs in its own [`Database::begin_tenant_tx`] for the org
+/// it names: a signed transaction on hosted PostgreSQL, where the table is
+/// forced-RLS, and an ordinary transaction on SQLite. This is load-bearing for
+/// the read: under forced RLS an unsigned read sees no row, and an absent row
+/// is the *default* policy, so an unsigned [`Self::get_or_default`] would
+/// silently ignore an org-wide revocation and pin `access_epoch` 0.
 pub struct OrgExecutorPolicyStore<'a> {
-    pool: &'a AnyPool,
+    database: &'a Database,
 }
 
 impl<'a> OrgExecutorPolicyStore<'a> {
-    pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+    pub fn new(database: &'a Database) -> Self {
+        Self { database }
     }
 
     /// The policy in force for `org_id`, falling back to
     /// [`OrgExecutorPolicy::defaults_for`] when the tenant has no row.
     pub async fn get_or_default(&self, org_id: &str) -> Result<OrgExecutorPolicy> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.database.begin_tenant_tx(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             SELECT org_id, self_enroll_allowed, policy_name, policy_version, access_epoch
             FROM org_executor_policies
             WHERE org_id = ?
             "#,
-        )
-        .await?;
-        let row = sqlx::query(&sql).bind(org_id).fetch_optional(self.pool).await?;
+        );
+        let row = sqlx::query(&sql).bind(org_id).fetch_optional(tx.as_mut()).await?;
+        tx.commit().await?;
         match row {
             None => Ok(OrgExecutorPolicy::defaults_for(org_id)),
             Some(row) => Ok(OrgExecutorPolicy {
@@ -108,6 +117,14 @@ impl<'a> OrgExecutorPolicyStore<'a> {
     /// Changing the policy bumps `access_epoch`, so a decision recorded under
     /// the old policy is distinguishable from one recorded under the new one
     /// even when the version string is unchanged.
+    ///
+    /// One upsert, the transaction's only statement, computes the new epoch
+    /// from the stored one, so two concurrent writers cannot both claim the
+    /// same epoch, and a SQLite transaction never reads before it writes.
+    ///
+    /// Hosted PostgreSQL grants the request role SELECT only on this table: no
+    /// hosted request path writes it yet, so there this fails with a
+    /// permission error rather than letting a tenant request rewrite policy.
     pub async fn set_self_enroll_allowed(
         &self,
         org_id: &str,
@@ -116,39 +133,40 @@ impl<'a> OrgExecutorPolicyStore<'a> {
         policy_version: &str,
         updated_at_unix: i64,
     ) -> Result<OrgExecutorPolicy> {
-        let current = self.get_or_default(org_id).await?;
-        let next_epoch = current.access_epoch + 1;
-        let sql = portable(
-            self.pool,
+        let mut tx = self.database.begin_tenant_tx(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             INSERT INTO org_executor_policies (
                 org_id, self_enroll_allowed, policy_name, policy_version,
                 access_epoch, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, 1, ?)
             ON CONFLICT(org_id) DO UPDATE SET
                 self_enroll_allowed = excluded.self_enroll_allowed,
                 policy_name = excluded.policy_name,
                 policy_version = excluded.policy_version,
-                access_epoch = excluded.access_epoch,
+                access_epoch = org_executor_policies.access_epoch + 1,
                 updated_at = excluded.updated_at
+            RETURNING access_epoch
             "#,
-        )
-        .await?;
-        sqlx::query(&sql)
+        );
+        let access_epoch: i64 = sqlx::query(&sql)
             .bind(org_id)
             .bind(i64::from(allowed))
             .bind(policy_name)
             .bind(policy_version)
-            .bind(next_epoch)
             .bind(updated_at_unix)
-            .execute(self.pool)
-            .await?;
+            .fetch_one(tx.as_mut())
+            .await?
+            .try_get("access_epoch")
+            .map_err(Error::Database)?;
+        tx.commit().await?;
         Ok(OrgExecutorPolicy {
             org_id: org_id.to_string(),
             self_enroll_allowed: allowed,
             policy_name: policy_name.to_string(),
             policy_version: policy_version.to_string(),
-            access_epoch: next_epoch,
+            access_epoch,
         })
     }
 
@@ -157,34 +175,40 @@ impl<'a> OrgExecutorPolicyStore<'a> {
     ///
     /// This is the hook the membership-mutation path calls when a member's
     /// roles change or they are removed from the org (§3.4.1). Fleet Connect M1
-    /// *reads* the epoch onto every decision; the membership writers that call
-    /// this live in the hosted control plane and are wired up separately.
+    /// *reads* the epoch onto every decision; no production path calls this
+    /// yet (the membership writers are not wired), so hosted PostgreSQL grants
+    /// the request role no write on the table and this fails there with a
+    /// permission error until a writer is designed and granted.
+    ///
+    /// Like [`Self::set_self_enroll_allowed`], one upsert computes the new
+    /// epoch from the stored one. A tenant without a row gets the default
+    /// policy with epoch 1.
     pub async fn bump_access_epoch(&self, org_id: &str, updated_at_unix: i64) -> Result<i64> {
-        let current = self.get_or_default(org_id).await?;
-        let next_epoch = current.access_epoch + 1;
-        let sql = portable(
-            self.pool,
+        let mut tx = self.database.begin_tenant_tx(org_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
             r#"
             INSERT INTO org_executor_policies (
                 org_id, self_enroll_allowed, policy_name, policy_version,
                 access_epoch, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
+            ) VALUES (?, 1, ?, ?, 1, ?)
             ON CONFLICT(org_id) DO UPDATE SET
-                access_epoch = excluded.access_epoch,
+                access_epoch = org_executor_policies.access_epoch + 1,
                 updated_at = excluded.updated_at
+            RETURNING access_epoch
             "#,
-        )
-        .await?;
-        sqlx::query(&sql)
+        );
+        let access_epoch: i64 = sqlx::query(&sql)
             .bind(org_id)
-            .bind(i64::from(current.self_enroll_allowed))
-            .bind(&current.policy_name)
-            .bind(&current.policy_version)
-            .bind(next_epoch)
+            .bind(DEFAULT_SELF_ENROLL_POLICY_NAME)
+            .bind(DEFAULT_POLICY_VERSION)
             .bind(updated_at_unix)
-            .execute(self.pool)
-            .await?;
-        Ok(next_epoch)
+            .fetch_one(tx.as_mut())
+            .await?
+            .try_get("access_epoch")
+            .map_err(Error::Database)?;
+        tx.commit().await?;
+        Ok(access_epoch)
     }
 }
 
@@ -196,7 +220,7 @@ mod tests {
     #[tokio::test]
     async fn an_absent_row_means_self_enroll_is_offered() {
         let db = Database::open_in_memory().await.expect("open db");
-        let store = OrgExecutorPolicyStore::new(db.pool());
+        let store = OrgExecutorPolicyStore::new(&db);
         let policy = store.get_or_default("org-never-configured").await.expect("read");
         assert!(policy.self_enroll_allowed);
         assert_eq!(policy.policy_name, DEFAULT_SELF_ENROLL_POLICY_NAME);
@@ -207,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn revoking_org_wide_persists_and_bumps_the_access_epoch() {
         let db = Database::open_in_memory().await.expect("open db");
-        let store = OrgExecutorPolicyStore::new(db.pool());
+        let store = OrgExecutorPolicyStore::new(&db);
 
         let revoked = store
             .set_self_enroll_allowed("org-a", false, "acme-no-personal-laptops", "v2", 100)
@@ -235,7 +259,7 @@ mod tests {
     #[tokio::test]
     async fn bumping_the_epoch_preserves_the_policy() {
         let db = Database::open_in_memory().await.expect("open db");
-        let store = OrgExecutorPolicyStore::new(db.pool());
+        let store = OrgExecutorPolicyStore::new(&db);
         store
             .set_self_enroll_allowed("org-a", false, "acme-locked", "v2", 100)
             .await

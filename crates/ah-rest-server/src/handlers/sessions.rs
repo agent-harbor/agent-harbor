@@ -9835,10 +9835,22 @@ async fn record_attach_decision(
         Some(user_id) => ah_local_db::hash_actor(org_id, user_id),
         None => ah_local_db::hash_unauthenticated_actor(org_id),
     };
-    let policy = ah_local_db::OrgExecutorPolicyStore::new(state.db.pool())
-        .get_or_default(org_id)
-        .await
-        .unwrap_or_else(|_| ah_local_db::OrgExecutorPolicy::defaults_for(org_id));
+    // The policy only stamps the record; the attach decision above was made
+    // without it. A failed read still records the decision, but under the
+    // default policy's version and epoch, so say so rather than let the
+    // stamp pass for the policy in force.
+    let policy =
+        match ah_local_db::OrgExecutorPolicyStore::new(&state.db).get_or_default(org_id).await {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to read the org executor policy; the attach decision is recorded under \
+                     the default policy version and access epoch"
+                );
+                ah_local_db::OrgExecutorPolicy::defaults_for(org_id)
+            }
+        };
 
     let decision = ah_local_db::PolicyDecision {
         org_id: org_id.to_string(),
@@ -9861,9 +9873,7 @@ async fn record_attach_decision(
         trace_id: String::new(),
         decided_at: chrono::Utc::now().timestamp(),
     };
-    if let Err(error) = ah_local_db::PolicyDecisionLogStore::new(state.db.pool())
-        .append(&decision)
-        .await
+    if let Err(error) = ah_local_db::PolicyDecisionLogStore::new(&state.db).append(&decision).await
     {
         tracing::warn!(error = %error, "failed to record an attach decision");
     }

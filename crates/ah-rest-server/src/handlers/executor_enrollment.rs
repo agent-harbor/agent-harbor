@@ -558,7 +558,7 @@ async fn record_decision(
     state: &AppState,
     decision: &ah_local_db::PolicyDecision,
 ) -> Result<(), ah_local_db::Error> {
-    let store = ah_local_db::PolicyDecisionLogStore::new(state.db.pool());
+    let store = ah_local_db::PolicyDecisionLogStore::new(&state.db);
     if let Err(error) = store.append(decision).await {
         warn!(
             error = %error,
@@ -716,7 +716,7 @@ pub async fn self_enroll(
 
     // ---- Assemble the decision context. The actor is pseudonymized here and
     // the raw principal id never leaves this scope.
-    let policy = match ah_local_db::OrgExecutorPolicyStore::new(state.db.pool())
+    let policy = match ah_local_db::OrgExecutorPolicyStore::new(&state.db)
         .get_or_default(&org_id)
         .await
     {
@@ -832,7 +832,7 @@ pub async fn self_enroll(
     // refused must not be able to extend their own cool-off.
     let budget = state.config.platform.self_enroll_mint_budget();
     let window_start = chrono::Utc::now().timestamp() - SELF_ENROLL_RATE_WINDOW_SECS;
-    let recent = match ah_local_db::PolicyDecisionLogStore::new(state.db.pool())
+    let recent = match ah_local_db::PolicyDecisionLogStore::new(&state.db)
         .count_allows_since(&org_id, &ctx.actor_id_hash, VERB_SELF_ENROLL, window_start)
         .await
     {
@@ -1054,7 +1054,7 @@ pub async fn share_executor(
     // the same gap `self_enroll` closed above.
     let user_id = principal.user_id.as_deref().filter(|id| !id.is_empty());
 
-    let policy = match ah_local_db::OrgExecutorPolicyStore::new(state.db.pool())
+    let policy = match ah_local_db::OrgExecutorPolicyStore::new(&state.db)
         .get_or_default(&org_id)
         .await
     {

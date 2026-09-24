@@ -279,14 +279,30 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   the owning org's signed tenant transaction. A transition or expiry is an
 ///   UPDATE of `status`/`completed_at`, and nothing deletes a login request,
 ///   so the request role gets no DELETE.
+/// * `org_executor_policies`: the per-org executor policy
+///   (Executor-Enrollment.md §2.4.5, §3.4.1). `OrgExecutorPolicyStore` reads
+///   it in the owning org's signed tenant transaction; the read must be
+///   signed, because an absent row is the permissive default policy.
+///   Nothing in hosted serving writes it yet (the revocation and
+///   `access_epoch` writers are not wired), so the request role may only read
+///   it: a tenant request can neither lift its own org's revocation nor lower
+///   its epoch.
+/// * `policy_decision_log`: the per-org tamper-evident decision chain
+///   (Executor-Enrollment.md §3.4.1). `PolicyDecisionLogStore` appends and
+///   counts in the owning org's signed tenant transaction. The spec requires
+///   INSERT-only grants beside the append-only trigger, so the request role
+///   gets SELECT (the chain head and the rate-limit count) and INSERT, and
+///   never UPDATE or DELETE.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 3] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 5] = [
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
     ("events", "SELECT"),
     ("login_requests", "SELECT, INSERT, UPDATE"),
+    ("org_executor_policies", "SELECT"),
+    ("policy_decision_log", "SELECT, INSERT"),
 ];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
