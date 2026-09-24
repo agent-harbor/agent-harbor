@@ -44,6 +44,23 @@ type AuditTablePosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// policy, exact policy count, effective grants, exact direct ACL.
 type SessionSupervisionLedgerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 
+/// Boolean columns returned by the signed-request tenant relation posture
+/// probe: RLS enabled, RLS forced, safe owner, exact tenant policy, exact
+/// maintenance policy, exact policy count, exact effective grants, exact
+/// direct ACL, owned sequences without any non-owner authority.
+type SignedRequestTenantRelationPosture = (bool, bool, bool, bool, bool, bool, bool, bool, bool);
+
+/// Genesis tenant relations outside the pinned platform registry whose every
+/// hosted accessor runs in the signed tenant transaction. ah-migrate converges
+/// them to the forced tenant floor (`REQUEST_SIGNED_TENANT_TABLES` in
+/// `crates/ah-migrate/src/lib.rs`); each entry is the exact effective request
+/// privilege set, sorted and comma-separated. `events` has no hosted writer,
+/// so the request role only reads it.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str); 2] = [
+    ("drafts", "DELETE,INSERT,SELECT,UPDATE"),
+    ("events", "SELECT"),
+];
+
 /// Product request-store adapter for the platform's signed PostgreSQL org
 /// context. The signer arrives through typed server configuration and is never
 /// rediscovered from environment or process-global state.
@@ -870,6 +887,147 @@ async fn validate_real_hosted_session_delivery_posture(
                  refusing production startup"
             );
         }
+    }
+
+    // Nothing else asserts these relations at boot either: a drift back to
+    // unforced RLS or widened authority must refuse startup rather than serve
+    // cross-tenant drafts or session events.
+    for (tenant_table, request_privileges) in REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES {
+        validate_real_hosted_signed_request_tenant_relation(
+            pool,
+            names,
+            delivery_worker_role,
+            tenant_table,
+            request_privileges,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Assert one relation of [`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`] carries
+/// exactly the posture ah-migrate converges: ENABLE+FORCE RLS; exactly the
+/// signed-org `ah_tenant_isolation` policy and the gated, SELECT-only
+/// `ah_maintenance_read` policy; the listed request privileges and nothing
+/// more; maintenance SELECT only; no authority for either worker principal;
+/// no other direct grantee; and no non-owner authority on any sequence the
+/// relation owns.
+async fn validate_real_hosted_signed_request_tenant_relation(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    tenant_table: &str,
+    request_privileges: &str,
+) -> Result<()> {
+    let posture: Option<SignedRequestTenantRelationPosture> = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+           relation_owner.rolname NOT IN ($2, $3, $5, $6), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid \
+               AND policy.polname = 'ah_tenant_isolation' \
+               AND policy.polcmd = '*' AND policy.polpermissive \
+               AND policy.polroles = '{0}'::oid[] \
+               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                   IN (format('org_id::text=%s.current_org_id', $4), \
+                       format('org_id=%s.current_org_id', $4)) \
+               AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                   IN (format('org_id::text=%s.current_org_id', $4), \
+                       format('org_id=%s.current_org_id', $4))), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid \
+               AND policy.polname = 'ah_maintenance_read' \
+               AND policy.polcmd = 'r' AND policy.polpermissive \
+               AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
+               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                   = 'current_setting''ah.maintenance''::text,true=''on''::text' \
+               AND policy.polwithcheck IS NULL), \
+           (SELECT COUNT(*) = 2 FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = relation.oid), \
+           COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
+               FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                 'REFERENCES', 'TRIGGER']) privilege \
+               WHERE has_table_privilege($2, relation.oid, privilege)), '') = $7 \
+             AND COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
+               FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                 'REFERENCES', 'TRIGGER']) privilege \
+               WHERE has_table_privilege($5, relation.oid, privilege)), '') = 'SELECT' \
+             AND NOT has_table_privilege($3, relation.oid, \
+               'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+             AND NOT has_table_privilege($6, relation.oid, \
+               'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'), \
+           (SELECT COUNT(*) = cardinality(string_to_array($7, ',')) + 1 \
+              FROM aclexplode(COALESCE( \
+                relation.relacl, acldefault('r', relation.relowner))) privilege \
+              WHERE privilege.grantee <> relation.relowner) \
+             AND NOT EXISTS (SELECT 1 \
+               FROM aclexplode(COALESCE( \
+                 relation.relacl, acldefault('r', relation.relowner))) privilege \
+               WHERE privilege.grantee <> relation.relowner \
+                 AND (privilege.grantee NOT IN (($2::name)::regrole::oid, \
+                                                ($5::name)::regrole::oid) \
+                      OR privilege.is_grantable)), \
+           NOT EXISTS (SELECT 1 \
+             FROM pg_catalog.pg_depend dependency \
+             JOIN pg_catalog.pg_class sequence ON sequence.oid = dependency.objid \
+             CROSS JOIN LATERAL aclexplode(COALESCE( \
+               sequence.relacl, acldefault('s', sequence.relowner))) privilege \
+             WHERE dependency.classid = 'pg_catalog.pg_class'::regclass \
+               AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+               AND dependency.refobjid = relation.oid \
+               AND dependency.deptype IN ('a', 'i') \
+               AND sequence.relkind = 'S' \
+               AND privilege.grantee <> sequence.relowner) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+         WHERE namespace.nspname = 'public' AND relation.relname = $1 \
+           AND relation.relkind IN ('r', 'p')",
+    )
+    .bind(tenant_table)
+    .bind(&names.request)
+    .bind(delivery_worker_role)
+    .bind(&names.sec_schema)
+    .bind(&names.maintenance)
+    .bind(&names.worker)
+    .bind(request_privileges)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| {
+        format!("inspect signed-request tenant relation posture for {tenant_table}")
+    })?;
+    let Some((
+        rls,
+        forced,
+        owner_safe,
+        tenant_policy,
+        maintenance_policy,
+        exact_policy_set,
+        grants,
+        exact_acl,
+        sequence_acl,
+    )) = posture
+    else {
+        anyhow::bail!(
+            "real-hosted signed-request tenant relation `{tenant_table}` is absent; refusing production startup"
+        );
+    };
+    if !(rls
+        && forced
+        && owner_safe
+        && tenant_policy
+        && maintenance_policy
+        && exact_policy_set
+        && grants
+        && exact_acl
+        && sequence_acl)
+    {
+        anyhow::bail!(
+            "real-hosted signed-request tenant relation `{tenant_table}` lacks exact forced-RLS \
+             policies/grants (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
+             tenant_policy={tenant_policy}, maintenance_policy={maintenance_policy}, \
+             exact_policy_set={exact_policy_set}, grants={grants}, exact_acl={exact_acl}, \
+             sequence_acl={sequence_acl}); refusing production startup"
+        );
     }
     Ok(())
 }

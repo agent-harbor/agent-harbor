@@ -803,6 +803,107 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
     );
 }
 
+/// `drafts` and `events` are forced-RLS by ah-migrate convergence only, like
+/// the ledgers, so the product boot posture check is the only thing that
+/// notices drift. Three independent drifts, one at a time: `drafts` RLS no
+/// longer FORCED, a widened request grant on the read-only `events` table, and
+/// request authority on the `events` id sequence nobody may use. Each must
+/// refuse the real hosted boot naming the relation; the reverted catalog must
+/// boot again, so the refusals are attributable to the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
+    let mut log = FailureLog::new("signed-request-tenant-relation-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_tenant_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // (relation, drift, exact revert)
+    let drifts = [
+        (
+            "drafts",
+            "ALTER TABLE public.drafts NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.drafts FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "events",
+            format!("GRANT INSERT ON TABLE public.events TO {}", names.request),
+            format!(
+                "REVOKE INSERT ON TABLE public.events FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "events",
+            format!(
+                "GRANT USAGE ON SEQUENCE public.events_id_seq TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE USAGE ON SEQUENCE public.events_id_seq FROM {}",
+                names.request
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (table, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift on {table}: {error}"));
+        admin.close().await;
+        refusals.push((*table, drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (table, drift, error) in refusals {
+        let error = error
+            .unwrap_or_else(|| panic!("drift `{drift}` on `{table}` must refuse hosted startup"));
+        assert!(
+            error.contains(&format!("signed-request tenant relation `{table}`"))
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name the drifted relation `{table}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) drafts/events catalog must boot"
+    );
+}
+
 // ============================================================================
 // Regression: an ABORTED fixture in THIS binary must not poison the cluster.
 // ============================================================================

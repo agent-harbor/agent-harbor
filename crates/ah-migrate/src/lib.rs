@@ -265,6 +265,24 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
 const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
     ah_local_db::HOSTED_SESSION_SUPERVISION_LEDGER_TABLES;
 
+/// Product genesis tenant relations absent from the pinned platform registry
+/// whose every hosted accessor already runs in the signed tenant transaction,
+/// with the exact request-role privileges each one needs.
+///
+/// * `drafts`: `DraftStore::for_database` (REST drafts handlers) inserts,
+///   reads, updates (`SELECT ... FOR UPDATE` included) and deletes drafts.
+/// * `events`: the legacy per-session event log. Its only hosted accessor is
+///   the admin usage count inside `begin_tenant_operation`; nothing writes it,
+///   so the request role may only read it.
+///
+/// No worker principal has a consumer, so neither receives authority.
+/// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 2] = [
+    ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
+    ("events", "SELECT"),
+];
+
 /// Converge one product-owned `org_id` relation to the common hosted tenant
 /// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
 /// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
@@ -337,6 +355,47 @@ async fn converge_forced_tenant_isolation(
     sqlx::query(&format!(
         "CREATE POLICY ah_maintenance_read ON {table} FOR SELECT TO {maintenance} \
          USING (current_setting('ah.maintenance', true) = 'on')"
+    ))
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// Own the complete direct ACL of the sequence backing `table.column`: revoke
+/// PUBLIC and every non-owner grantee, including stale ones, the same way
+/// [`converge_forced_tenant_isolation`] owns the relation ACL. Callers grant
+/// back only what their principals need.
+///
+/// `table` must already be a quoted, schema-qualified identifier and `column`
+/// a plain column name.
+async fn converge_owned_sequence_acl(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+    column: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(&format!(
+        "DO $ah_owned_sequence_acl$ \
+         DECLARE sequence_name text; grantee_role name; \
+         BEGIN \
+           sequence_name := pg_catalog.pg_get_serial_sequence('{table}', '{column}'); \
+           IF sequence_name IS NULL THEN \
+             RAISE EXCEPTION '%.% has no owned sequence', '{table}', '{column}'; \
+           END IF; \
+           EXECUTE pg_catalog.format( \
+             'REVOKE ALL ON SEQUENCE %s FROM PUBLIC', sequence_name); \
+           FOR grantee_role IN \
+             SELECT DISTINCT role.rolname \
+             FROM pg_catalog.pg_class sequence \
+             CROSS JOIN LATERAL aclexplode(COALESCE( \
+               sequence.relacl, acldefault('s', sequence.relowner))) privilege \
+             JOIN pg_catalog.pg_roles role ON role.oid = privilege.grantee \
+             WHERE sequence.oid = sequence_name::regclass \
+               AND privilege.grantee <> sequence.relowner \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE ALL ON SEQUENCE %s FROM %I', sequence_name, grantee_role); \
+           END LOOP; \
+         END $ah_owned_sequence_acl$"
     ))
     .execute(&mut *connection)
     .await?;
@@ -684,6 +743,35 @@ async fn converge_session_delivery_policy(
                     .execute(transaction.as_mut())
                     .await?;
                 }
+
+                // Genesis tenant tables whose only hosted accessors already run
+                // inside the signed tenant transaction take the same forced
+                // floor with request-only runtime authority.
+                for (tenant_table, request_privileges) in REQUEST_SIGNED_TENANT_TABLES {
+                    let tenant_table = format!("{schema}.\"{tenant_table}\"");
+                    converge_forced_tenant_isolation(
+                        transaction.as_mut(),
+                        &tenant_table,
+                        &security_schema,
+                        &maintenance,
+                    )
+                    .await?;
+                    sqlx::raw_sql(&format!(
+                        "GRANT {request_privileges} ON TABLE {tenant_table} TO {request}; \
+                         GRANT SELECT ON TABLE {tenant_table} TO {maintenance}"
+                    ))
+                    .execute(transaction.as_mut())
+                    .await?;
+                }
+                // Nothing inserts into `events`, so no principal needs its id
+                // sequence. Own that ACL too, or the platform's schema-wide
+                // request USAGE/SELECT on every sequence would survive.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"events\""),
+                    "id",
+                )
+                .await?;
 
                 // `start_token_uses` is the chat start-token JTI anti-replay
                 // set. The platform keeps it out of org RLS on purpose as a

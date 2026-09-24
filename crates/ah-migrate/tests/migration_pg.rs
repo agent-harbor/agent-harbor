@@ -2223,6 +2223,451 @@ async fn migrator_revokes_request_role_from_start_token_uses() {
     );
 }
 
+/// Posture of one signed-request tenant relation: RLS flags, policy names,
+/// whether `ah_tenant_isolation` is the exact signed-org predicate, the exact
+/// direct ACL, the request login's effective authority, and the direct ACL of
+/// every sequence the relation owns.
+async fn signed_request_tenant_posture(pool: &PgPool, names: &PgNames, table: &str) -> String {
+    let relation = format!("public.{table}");
+    let (enabled, forced, tenant_policy_exact): (bool, bool, bool) = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                  WHERE policy.polrelid = relation.oid \
+                    AND policy.polname = 'ah_tenant_isolation' \
+                    AND policy.polcmd = '*' AND policy.polpermissive \
+                    AND policy.polroles = '{0}'::oid[] \
+                    AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                        = format('org_id::text=%s.current_org_id', $2::text) \
+                    AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), \
+                                  ' ()', '') \
+                        = format('org_id::text=%s.current_org_id', $2::text)) \
+         FROM pg_catalog.pg_class relation WHERE relation.oid = $1::text::regclass",
+    )
+    .bind(&relation)
+    .bind(&names.sec_schema)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect RLS posture of {table}: {error}"));
+    let policies: Vec<String> = sqlx::query_scalar(
+        "SELECT polname::text FROM pg_catalog.pg_policy \
+         WHERE polrelid = $1::text::regclass ORDER BY 1",
+    )
+    .bind(&relation)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect policies of {table}: {error}"));
+    let sequences: Vec<String> = sqlx::query_scalar(
+        "SELECT sequence.oid::regclass::text \
+         FROM pg_catalog.pg_depend dependency \
+         JOIN pg_catalog.pg_class sequence ON sequence.oid = dependency.objid \
+         WHERE dependency.classid = 'pg_catalog.pg_class'::regclass \
+           AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+           AND dependency.refobjid = $1::text::regclass \
+           AND dependency.deptype IN ('a', 'i') AND sequence.relkind = 'S' \
+         ORDER BY 1",
+    )
+    .bind(&relation)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect owned sequences of {table}: {error}"));
+    let mut sequence_acls = Vec::new();
+    for sequence in sequences {
+        let acl = relation_acl(pool, &sequence).await;
+        sequence_acls.push(format!("{sequence}={acl:?}"));
+    }
+    format!(
+        "{table}: enabled={enabled} forced={forced} policies={policies:?} \
+         tenant_policy_exact={tenant_policy_exact} acl={:?} request={} sequences={sequence_acls:?}",
+        relation_acl(pool, &relation).await,
+        effective_table_privileges(pool, &names.request, &relation).await,
+    )
+}
+
+/// `drafts` and the legacy per-session `events` log are product genesis tenant
+/// tables outside the pinned platform registry. Their hosted accessors already
+/// run inside the signed tenant transaction, so ah-migrate converges both to
+/// the forced tenant floor: `drafts` with request CRUD, `events` read-only for
+/// the request login (nothing writes it) and with no authority on its id
+/// sequence. The probes run through the actual request login and prove the
+/// database, not the store's own WHERE clause, isolates organizations.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_drafts_and_events() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_drafts_and_events");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_signed_tenant_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD and sequence
+    // grants reach both relations, so only product convergence narrows them.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_signed_tenant_drift_{}", uniq());
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate drafts and events with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let mut migrated = Vec::new();
+    for table in ["drafts", "events"] {
+        migrated.push(signed_request_tenant_posture(&inspect, &names, table).await);
+    }
+
+    // Seed the drift an older rollout or a manual repair could leave behind:
+    // RLS off, a stale permissive policy, and direct grants to PUBLIC, an
+    // unknown role, the platform worker and excess request authority, plus
+    // sequence authority the platform's schema-wide pass hands out.
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    for table in ["drafts", "events"] {
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY; \
+             ALTER TABLE {table} DISABLE ROW LEVEL SECURITY; \
+             CREATE POLICY stale_permissive_policy ON {table} USING (true) WITH CHECK (true); \
+             GRANT ALL ON TABLE {table} TO {drift_role}; \
+             GRANT SELECT ON TABLE {table} TO PUBLIC; \
+             GRANT SELECT, INSERT ON TABLE {table} TO {worker}; \
+             GRANT ALL ON TABLE {table} TO {request}",
+            worker = names.worker,
+            request = names.request,
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
+    }
+    sqlx::raw_sql(&format!(
+        "GRANT ALL ON SEQUENCE events_id_seq TO {drift_role}, PUBLIC, {worker}, {request}",
+        worker = names.worker,
+        request = names.request,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed events sequence drift");
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let mut repaired = Vec::new();
+    for table in ["drafts", "events"] {
+        repaired.push(signed_request_tenant_posture(&inspect, &names, table).await);
+    }
+    log.record(format!(
+        "migrated={migrated:#?}\nreconverged={reconverged:?}\nrepaired={repaired:#?}"
+    ));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, key) in [(&org_a, "a"), (&org_b, "b")] {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO orgs (id, name, slug, status) \
+               VALUES ('{org_id}', 'signed-tenant-{key}', 'signed-tenant-{key}-{suffix}', 'active'); \
+             INSERT INTO sessions (id, status, started_at, org_id) \
+               VALUES ('session-{key}', 'running', '0', '{org_id}'); \
+             INSERT INTO drafts (id, description, repository, models, org_id) \
+               VALUES ('draft-{key}', 'seeded', '', '{{}}', '{org_id}'); \
+             INSERT INTO events (session_id, type, org_id) \
+               VALUES ('session-{key}', 'event-{key}', '{org_id}')",
+            suffix = uniq(),
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed organization {key} rows: {error}"));
+    }
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed), as org A (signed), or with no org context at all, and is
+    // rolled back so later probes see the seeded rows.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let draft_insert = "INSERT INTO drafts (id, description, repository, models, org_id) \
+                        VALUES ($1, 'probe', '', '{}', $2::uuid)";
+    let mut observed = Vec::new();
+    {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let visible = sqlx::query_scalar::<_, String>("SELECT id FROM drafts ORDER BY id")
+            .fetch_all(&mut *signed_b)
+            .await;
+        signed_b.rollback().await.expect("rollback signed draft read");
+        observed.push(format!("drafts signed-b select={}", probe_outcome(visible)));
+    }
+    let signed_b_draft_writes = [
+        (
+            "update org-a row",
+            "UPDATE drafts SET description = 'probe' WHERE id = 'draft-a'",
+            None,
+        ),
+        (
+            "delete org-a row",
+            "DELETE FROM drafts WHERE id = 'draft-a'",
+            None,
+        ),
+        (
+            "insert for org-a",
+            draft_insert,
+            Some(("draft-forged-a", &org_a)),
+        ),
+        (
+            "move own row to org-a",
+            "UPDATE drafts SET org_id = $2::uuid WHERE id = $1",
+            Some(("draft-b", &org_a)),
+        ),
+        ("insert own", draft_insert, Some(("draft-own-b", &org_b))),
+        (
+            "update own",
+            "UPDATE drafts SET description = 'probe' WHERE id = 'draft-b'",
+            None,
+        ),
+        (
+            "delete own",
+            "DELETE FROM drafts WHERE id = 'draft-b'",
+            None,
+        ),
+    ];
+    for (label, statement, binds) in signed_b_draft_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let mut query = sqlx::query(statement);
+        if let Some((id, org_id)) = binds {
+            query = query.bind(id).bind(org_id);
+        }
+        let result = query.execute(&mut *signed_b).await.map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed draft write probe");
+        observed.push(format!("drafts signed-b {label}={}", probe_outcome(result)));
+    }
+    let unsigned_draft_probes = [
+        ("select", "SELECT count(*) FROM drafts", None),
+        ("update", "UPDATE drafts SET description = 'probe'", None),
+        ("delete", "DELETE FROM drafts", None),
+        (
+            "insert for org-a",
+            draft_insert,
+            Some(("draft-forged-u", &org_a)),
+        ),
+    ];
+    for (label, statement, binds) in unsigned_draft_probes {
+        let mut unsigned = request.begin().await.expect("begin unsigned draft probe");
+        let result = if label == "select" {
+            sqlx::query_scalar::<_, i64>(statement)
+                .fetch_one(&mut *unsigned)
+                .await
+                .map(|count| count as u64)
+        } else {
+            let mut query = sqlx::query(statement);
+            if let Some((id, org_id)) = binds {
+                query = query.bind(id).bind(org_id);
+            }
+            query.execute(&mut *unsigned).await.map(|done| done.rows_affected())
+        };
+        unsigned.rollback().await.expect("rollback unsigned draft probe");
+        observed.push(format!("drafts unsigned {label}={}", probe_outcome(result)));
+    }
+
+    let event_probes = [
+        (
+            "signed-b select",
+            Some(&org_b),
+            "SELECT type FROM events ORDER BY type",
+        ),
+        (
+            "signed-a select",
+            Some(&org_a),
+            "SELECT type FROM events ORDER BY type",
+        ),
+        (
+            "unsigned select",
+            None,
+            "SELECT type FROM events ORDER BY type",
+        ),
+    ];
+    for (label, org_id, statement) in event_probes {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned event probe"),
+        };
+        let result = sqlx::query_scalar::<_, String>(statement).fetch_all(&mut *transaction).await;
+        transaction.rollback().await.expect("rollback event read probe");
+        observed.push(format!("events {label}={}", probe_outcome(result)));
+    }
+    let event_writes = [
+        (
+            "update org-a row",
+            "UPDATE events SET type = 'probe' WHERE session_id = 'session-a'".to_string(),
+        ),
+        (
+            "delete org-a row",
+            "DELETE FROM events WHERE session_id = 'session-a'".to_string(),
+        ),
+        (
+            "insert for org-a",
+            format!(
+                "INSERT INTO events (session_id, type, org_id) \
+                 VALUES ('session-a', 'forged', '{org_a}')"
+            ),
+        ),
+        (
+            "insert own",
+            format!(
+                "INSERT INTO events (session_id, type, org_id) \
+                 VALUES ('session-b', 'forged', '{org_b}')"
+            ),
+        ),
+        ("nextval", "SELECT nextval('events_id_seq')".to_string()),
+    ];
+    for (label, statement) in event_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let result = sqlx::query(&statement)
+            .execute(&mut *signed_b)
+            .await
+            .map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed event write probe");
+        observed.push(format!("events signed-b {label}={}", probe_outcome(result)));
+    }
+
+    // Forced RLS on `events` must not break the session FK cascade: a signed
+    // org-A deletion of its own session still removes that session's events.
+    {
+        let mut signed_a = signed_login_transaction(&request, &inspect, &names, &org_a).await;
+        let deleted = sqlx::query("DELETE FROM sessions WHERE id = 'session-a'")
+            .execute(&mut *signed_a)
+            .await
+            .map(|done| done.rows_affected());
+        let remaining = sqlx::query_scalar::<_, String>("SELECT type FROM events ORDER BY type")
+            .fetch_all(&mut *signed_a)
+            .await;
+        signed_a.rollback().await.expect("rollback session cascade probe");
+        observed.push(format!(
+            "session-a signed-a delete={} then events={}",
+            probe_outcome(deleted),
+            probe_outcome(remaining)
+        ));
+    }
+
+    for table in ["drafts", "events"] {
+        let column = if table == "drafts" { "id" } else { "type" };
+        let select = format!("SELECT {column} FROM {table} ORDER BY 1");
+        let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+        let closed = sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *maintenance).await;
+        sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+            .execute(&mut *maintenance)
+            .await
+            .expect("enable audited maintenance context");
+        let gated = sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *maintenance).await;
+        let write = sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *maintenance)
+            .await
+            .map(|done| done.rows_affected());
+        maintenance.rollback().await.expect("rollback maintenance probe");
+        let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+        let worker_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *platform_worker).await;
+        platform_worker.rollback().await.expect("rollback platform worker probe");
+        let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+        let delivery_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *direct_worker).await;
+        direct_worker.rollback().await.expect("rollback delivery worker probe");
+        observed.push(format!(
+            "{table} maintenance closed={} gated={} delete={} worker={} delivery_worker={}",
+            probe_outcome(closed),
+            probe_outcome(gated),
+            probe_outcome(write),
+            probe_outcome(worker_read),
+            probe_outcome(delivery_read),
+        ));
+    }
+    let intact: (String, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT description FROM drafts WHERE id = 'draft-a'), \
+                (SELECT count(*) FROM drafts), (SELECT count(*) FROM events)",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect seeded rows after probes");
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+    let cluster_admin = admin_pool(&admin_url).await;
+    sqlx::raw_sql(&format!("DROP ROLE {drift_role}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("drop stale grantee");
+    cluster_admin.close().await;
+
+    let maintenance_select = format!("{}:SELECT", names.maintenance);
+    let mut drafts_acl = vec![
+        maintenance_select.clone(),
+        format!("{}:DELETE", names.request),
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+        format!("{}:UPDATE", names.request),
+    ];
+    drafts_acl.sort();
+    let mut events_acl = vec![maintenance_select, format!("{}:SELECT", names.request)];
+    events_acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    let expected_posture = vec![
+        format!(
+            "drafts: enabled=true forced=true policies={policies:?} tenant_policy_exact=true \
+             acl={drafts_acl:?} request=[\"SELECT\", \"INSERT\", \"UPDATE\", \"DELETE\"] \
+             column_access=true sequences=[]"
+        ),
+        format!(
+            "events: enabled=true forced=true policies={policies:?} tenant_policy_exact=true \
+             acl={events_acl:?} request=[\"SELECT\"] column_access=true \
+             sequences=[\"events_id_seq=[]\"]"
+        ),
+    ];
+    assert_eq!(
+        migrated, expected_posture,
+        "full-current must force tenant RLS on drafts and events with the exact policies, \
+         direct ACL and sequence ACL"
+    );
+    reconverged.expect("re-converge drafts and events policy and ACL drift");
+    assert_eq!(
+        repaired, expected_posture,
+        "re-running full-current must repair drafts/events RLS, policy, ACL and sequence drift"
+    );
+    let expected_observed = vec![
+        "drafts signed-b select=ok:[\"draft-b\"]",
+        "drafts signed-b update org-a row=ok:0",
+        "drafts signed-b delete org-a row=ok:0",
+        "drafts signed-b insert for org-a=rls-denied",
+        "drafts signed-b move own row to org-a=rls-denied",
+        "drafts signed-b insert own=ok:1",
+        "drafts signed-b update own=ok:1",
+        "drafts signed-b delete own=ok:1",
+        "drafts unsigned select=ok:0",
+        "drafts unsigned update=ok:0",
+        "drafts unsigned delete=ok:0",
+        "drafts unsigned insert for org-a=rls-denied",
+        "events signed-b select=ok:[\"event-b\"]",
+        "events signed-a select=ok:[\"event-a\"]",
+        "events unsigned select=ok:[]",
+        "events signed-b update org-a row=permission-denied",
+        "events signed-b delete org-a row=permission-denied",
+        "events signed-b insert for org-a=permission-denied",
+        "events signed-b insert own=permission-denied",
+        "events signed-b nextval=permission-denied",
+        "session-a signed-a delete=ok:1 then events=ok:[]",
+        "drafts maintenance closed=ok:[] gated=ok:[\"draft-a\", \"draft-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "events maintenance closed=ok:[] gated=ok:[\"event-a\", \"event-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "seeded rows after probes=(\"seeded\", 2, 2)",
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "drafts and events must deny cross-tenant and unsigned access at the database, for the \
+         real request login"
+    );
+}
+
 /// Column names that make a relation tenant-scoped for the hosted forced-RLS
 /// rule in `specs/State-Persistence.md` ("Hosted forced-RLS /
 /// security-scoped-tables coverage"). `tenant` is included because
@@ -2263,14 +2708,6 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
         "cloud_image_intents",
         "hosted read in handlers/starting_points.rs is unsigned; port before forcing",
-    ),
-    (
-        "drafts",
-        "accessors already use signed begin_tenant_tx; forced RLS not converged yet",
-    ),
-    (
-        "events",
-        "only the signed admin-api usage count reads it; forced RLS not converged yet",
     ),
     (
         "executor_gateways",

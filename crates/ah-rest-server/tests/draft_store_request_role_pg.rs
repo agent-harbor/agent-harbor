@@ -252,6 +252,68 @@ async fn draft_crud_and_ot4_scope_use_signed_request_role_transactions() {
     assert!(team_a_store.delete_existing(&team_a_id).await.expect("delete own"));
     assert!(team_a_store.get_by_id(&team_a_id).await.expect("get deleted").is_none());
 
+    // The org/team denials above are also enforced by the store's own WHERE
+    // clause. Prove the database isolates drafts by itself: `drafts` is
+    // FORCE RLS, and the same request login without a signed org context
+    // sees and changes nothing and cannot plant a draft in any organization.
+    let (rls_enabled, rls_forced): (bool, bool) = sqlx::query_as(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid = 'public.drafts'::regclass",
+    )
+    .fetch_one(&owner)
+    .await
+    .expect("inspect drafts RLS posture");
+    assert!(
+        rls_enabled && rls_forced,
+        "drafts must be ENABLE+FORCE row-level security"
+    );
+    let unsigned_visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drafts")
+        .fetch_one(request_db.pool())
+        .await
+        .expect("unsigned request-login draft count");
+    let unsigned_updated = sqlx::query("UPDATE drafts SET description = 'unsigned-probe'")
+        .execute(request_db.pool())
+        .await
+        .expect("unsigned request-login draft update")
+        .rows_affected();
+    let unsigned_deleted = sqlx::query("DELETE FROM drafts")
+        .execute(request_db.pool())
+        .await
+        .expect("unsigned request-login draft delete")
+        .rows_affected();
+    let unsigned_insert = sqlx::query(
+        "INSERT INTO drafts (id, description, repository, models, org_id) \
+         VALUES ($1, 'unsigned-probe', '', '{}', CAST($2 AS UUID))",
+    )
+    .bind(format!("unsigned-probe-{suffix}"))
+    .bind(&org_a_id)
+    .execute(request_db.pool())
+    .await;
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM drafts")
+        .fetch_one(&owner)
+        .await
+        .expect("count drafts through the migration identity");
+    log.record(format_args!(
+        "unsigned request login: visible={unsigned_visible} updated={unsigned_updated} \
+         deleted={unsigned_deleted} insert={unsigned_insert:?}; stored={stored}"
+    ));
+    assert_eq!(
+        (unsigned_visible, unsigned_updated, unsigned_deleted),
+        (0, 0, 0),
+        "an unsigned request-login transaction must see and change no draft"
+    );
+    let insert_error = unsigned_insert
+        .expect_err("an unsigned request-login transaction must not insert a draft")
+        .to_string();
+    assert!(
+        insert_error.contains("row-level security"),
+        "the unsigned draft insert must be refused by the tenant policy: {insert_error}"
+    );
+    assert_eq!(
+        stored, 3,
+        "the org-level, team-B and foreign drafts must survive the unsigned probes"
+    );
+
     assert!(org_store.delete_existing(&org_id).await.expect("cleanup org"));
     assert!(org_store.delete_existing(&team_b_id).await.expect("cleanup team B"));
     assert!(foreign_store.delete_existing(&foreign_id).await.expect("cleanup foreign"));
