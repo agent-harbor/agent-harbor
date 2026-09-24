@@ -668,9 +668,55 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v5
+      # Every job from here on that runs `yarn install` needs the private
+      # `platform` submodule. Yarn turns on immutable installs whenever `CI`
+      # is set, and yarn.lock lists the `platform` workspace, so without the
+      # submodule the install stops with YN0028 ("The lockfile would have
+      # been modified by this install"). The Linux jobs only got through
+      # because a persistent self-hosted workspace kept a stale `platform`
+      # from an earlier recursive checkout. The ephemeral Windows runners have
+      # no such leftover, so their jobs failed at that step. The default
+      # GITHUB_TOKEN cannot clone a sibling private repository, so each of
+      # these jobs mints the same short-lived, read-only CI Token Provider
+      # installation token as the `lint` and `test` jobs above, scoped to
+      # the three repositories the recursive checkout reads, and checkout
+      # drops it again (`persist-credentials: false`).
+      #
+      # The token step is defined once, here, as the YAML anchor
+      # `private-submodules-token`. The matching checkout step is defined
+      # once in `webui` as `private-submodules-checkout`. Later jobs reuse
+      # both through aliases (`- *name`), so the scope and the credential
+      # handling cannot drift apart. GitHub Actions resolves anchors, but not
+      # `<<:` merge keys, so a job whose checkout differs, such as this one
+      # with its full history, spells its checkout out in full.
+      #
+      # This workflow triggers on `pull_request`, never on
+      # `pull_request_target`, so a fork PR runs without repository secrets.
+      # The token step then fails before any PR code runs, exactly as it
+      # already does in `lint` and `test`.
+      - &private-submodules-token
+        name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # Full history for the commitlint range below. Otherwise this is
+      # `*private-submodules-checkout`.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
@@ -690,7 +736,15 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v4
+      # See `commitlint` for why this job needs the private submodules.
+      - *private-submodules-token
+      - &private-submodules-checkout
+        name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
@@ -734,7 +788,9 @@ jobs:
       PREK_HOME: ${{ github.workspace }}/.tmp/prek-home
 
     steps:
-      - uses: actions/checkout@v5
+      # See `commitlint` for why this job needs the private submodules.
+      - *private-submodules-token
+      - *private-submodules-checkout
 
       # Setup Nix evaluates the dev shell and needs TMPDIR to exist already.
       - name: Prepare repo-local temp dirs
@@ -774,7 +830,12 @@ jobs:
     continue-on-error: true
 
     steps:
-      - uses: actions/checkout@v5
+      # `dev-exec yarn install --immutable` below needs the private `platform`
+      # workspace. See `commitlint` for why and for how the token is scoped.
+      # The Cargo build of the bundled `ah` CLI needs it too: crates such as
+      # ah-rest-server have `path` dependencies into `platform/crates/`.
+      - *private-submodules-token
+      - *private-submodules-checkout
 
       - name: Install required Visual Studio components
         run: |
@@ -871,7 +932,14 @@ jobs:
       AH_DEV_MODE: '1'
 
     steps:
-      - uses: actions/checkout@v5
+      # `dev-exec yarn install --immutable` below needs the private `platform`
+      # workspace. See `commitlint` for why and for how the token is scoped.
+      # The Cargo build needs it too: crates such as ah-rest-server have
+      # `path` dependencies into `platform/crates/`. The shards still run
+      # only this Cargo workspace. `commercial-platform-pg` tests the
+      # platform workspace itself.
+      - *private-submodules-token
+      - *private-submodules-checkout
 
       - name: Install required Visual Studio components
         run: |
@@ -972,7 +1040,9 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v5
+      # See `commitlint` for why this job needs the private submodules.
+      - *private-submodules-token
+      - *private-submodules-checkout
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
