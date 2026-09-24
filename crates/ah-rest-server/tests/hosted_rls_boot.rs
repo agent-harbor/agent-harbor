@@ -697,6 +697,112 @@ async fn hosted_server_refuses_durable_delivery_table_without_tenant_policy() {
     );
 }
 
+/// The four session-supervision ledgers are forced-RLS by ah-migrate
+/// convergence only; the pinned platform registry does not know them, so the
+/// product boot posture check is the only thing that notices drift.
+///
+/// One fixture proves three independent drifts, one at a time: RLS no longer
+/// FORCED, an extra permissive policy that would OR around tenant isolation,
+/// and a widened request grant (DELETE). Each must refuse the real hosted boot
+/// with a message naming the drifted relation. After each drift is reverted
+/// exactly, the same catalog must boot again, so the refusals are attributable
+/// to the drift and not to the fixture.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_session_supervision_ledger() {
+    let mut log = FailureLog::new("session-supervision-ledger-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_ledger_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // (relation, drift, exact revert)
+    let drifts = [
+        (
+            "session_obligations",
+            "ALTER TABLE public.session_obligations NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.session_obligations FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "executor_session_assignments",
+            "CREATE POLICY stale_permissive_ledger_policy \
+               ON public.executor_session_assignments USING (true) WITH CHECK (true)"
+                .to_string(),
+            "DROP POLICY stale_permissive_ledger_policy ON public.executor_session_assignments"
+                .to_string(),
+        ),
+        (
+            "session_recovery_attempts",
+            format!(
+                "GRANT DELETE ON TABLE public.session_recovery_attempts TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.session_recovery_attempts FROM {}",
+                names.request
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (table, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed ledger drift on {table}: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift_table={table} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert ledger drift on {table}: {error}"));
+        admin.close().await;
+        refusals.push((*table, error));
+    }
+
+    // The reverted catalog is the migrated one again and must boot.
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (table, error) in refusals {
+        let error = error.unwrap_or_else(|| {
+            panic!("a drifted session-supervision ledger `{table}` must refuse hosted startup")
+        });
+        assert!(
+            error.contains(&format!("session-supervision ledger `{table}`"))
+                && error.contains("refusing production startup"),
+            "refusal must name the drifted session-supervision ledger `{table}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) ledger catalog must boot"
+    );
+}
+
 // ============================================================================
 // Regression: an ABORTED fixture in THIS binary must not poison the cluster.
 // ============================================================================

@@ -72,6 +72,19 @@ const CONTINUATION_SELECT: &str = "operation_json, approval_json, target_profile
 /// fresh compare-and-swap after expiry rather than holding an unbounded lease.
 pub const MAX_RECOVERY_LEASE_SECONDS: i64 = 3_600;
 
+/// The session-supervision ledger relations this store owns (Agent Session
+/// Supervision §§3, 11). Hosted PostgreSQL forces tenant RLS on each of them.
+/// These relations postdate the pinned platform tenant registry, so two product
+/// components share this one list: `ah-migrate` converges their forced-RLS
+/// posture, and the real-hosted `ah-rest-server` boot refuses to start when
+/// that posture drifts.
+pub const HOSTED_SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] = [
+    "session_obligations",
+    "session_continuation_operations",
+    "session_recovery_attempts",
+    "executor_session_assignments",
+];
+
 const MAX_REDACTION_DOCUMENT_BYTES: usize = 1_048_576;
 const MAX_EMBEDDED_JSON_BYTES: usize = 65_536;
 const MAX_TOTAL_EMBEDDED_JSON_BYTES: usize = 262_144;

@@ -258,12 +258,12 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
 /// worker receives any authority on them. Request traffic creates and
 /// advances ledger rows but has no runtime reason to delete supervision
 /// evidence.
-const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] = [
-    "session_obligations",
-    "session_continuation_operations",
-    "session_recovery_attempts",
-    "executor_session_assignments",
-];
+///
+/// The list is shared with the real-hosted `ah-rest-server` boot posture check
+/// (`crates/ah-rest-server/src/dependencies.rs`), which refuses startup when
+/// any of these relations drifts from the posture converged here.
+const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
+    ah_local_db::HOSTED_SESSION_SUPERVISION_LEDGER_TABLES;
 
 /// Converge one product-owned `org_id` relation to the common hosted tenant
 /// floor: the complete direct ACL revoked, RLS enabled and FORCED, every

@@ -39,6 +39,11 @@ use tokio::sync::broadcast;
 /// Boolean columns returned by the exact audit-table posture probe.
 type AuditTablePosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 
+/// Boolean columns returned by the session-supervision ledger posture probe:
+/// RLS enabled, RLS forced, safe owner, exact tenant policy, exact maintenance
+/// policy, exact policy count, effective grants, exact direct ACL.
+type SessionSupervisionLedgerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
+
 /// Product request-store adapter for the platform's signed PostgreSQL org
 /// context. The signer arrives through typed server configuration and is never
 /// rediscovered from environment or process-global state.
@@ -412,7 +417,9 @@ async fn validate_real_hosted_delivery_worker_role(
 /// Product-owned durable inbox added after the pinned platform registry.
 /// Until the platform submodule advances, the product boot path must validate
 /// this relation explicitly so a dropped policy cannot evade the otherwise
-/// authoritative hosted catalog assertion.
+/// authoritative hosted catalog assertion. The same applies to the other
+/// relations whose forced-RLS posture product convergence owns: the delivery
+/// sources, the approval audit table and the session-supervision ledgers.
 async fn validate_real_hosted_session_delivery_posture(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
@@ -743,6 +750,126 @@ async fn validate_real_hosted_session_delivery_posture(
         anyhow::bail!(
             "real-hosted durable suggestion-audit relation lacks exact write-only worker authority; refusing production startup"
         );
+    }
+
+    // Session-supervision ledgers (Agent Session Supervision §§3, 11) are
+    // converged by ah-migrate to the forced tenant floor with request-only
+    // runtime authority: exactly the signed-org `ah_tenant_isolation` policy
+    // and the gated, SELECT-only `ah_maintenance_read` policy; request
+    // SELECT/INSERT/UPDATE (never DELETE); maintenance SELECT; and no authority
+    // for either worker principal. Nothing else asserts this at boot, so a
+    // ledger drifting back to unforced or widened access must refuse startup
+    // here rather than serve cross-tenant supervision state.
+    for ledger_table in ah_local_db::HOSTED_SESSION_SUPERVISION_LEDGER_TABLES {
+        let ledger: Option<SessionSupervisionLedgerPosture> = sqlx::query_as(
+            "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+               relation_owner.rolname NOT IN ($2, $3, $5, $6), \
+               EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname = 'ah_tenant_isolation' \
+                   AND policy.polcmd = '*' AND policy.polpermissive \
+                   AND policy.polroles = '{0}'::oid[] \
+                   AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                       IN (format('org_id::text=%s.current_org_id', $4), \
+                           format('org_id=%s.current_org_id', $4)) \
+                   AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
+                       IN (format('org_id::text=%s.current_org_id', $4), \
+                           format('org_id=%s.current_org_id', $4))), \
+               EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid \
+                   AND policy.polname = 'ah_maintenance_read' \
+                   AND policy.polcmd = 'r' AND policy.polpermissive \
+                   AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
+                   AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                       = 'current_setting''ah.maintenance''::text,true=''on''::text' \
+                   AND policy.polwithcheck IS NULL), \
+               (SELECT COUNT(*) = 2 FROM pg_catalog.pg_policy policy \
+                 WHERE policy.polrelid = relation.oid), \
+               has_table_privilege($2, relation.oid, 'SELECT') \
+                 AND has_table_privilege($2, relation.oid, 'INSERT') \
+                 AND has_table_privilege($2, relation.oid, 'UPDATE') \
+                 AND NOT has_table_privilege($2, relation.oid, 'DELETE') \
+                 AND NOT has_table_privilege($2, relation.oid, 'TRUNCATE') \
+                 AND NOT has_table_privilege($2, relation.oid, 'REFERENCES') \
+                 AND NOT has_table_privilege($2, relation.oid, 'TRIGGER') \
+                 AND has_table_privilege($5, relation.oid, 'SELECT') \
+                 AND NOT has_table_privilege($5, relation.oid, 'INSERT') \
+                 AND NOT has_table_privilege($5, relation.oid, 'UPDATE') \
+                 AND NOT has_table_privilege($5, relation.oid, 'DELETE') \
+                 AND NOT has_table_privilege($5, relation.oid, 'TRUNCATE') \
+                 AND NOT has_table_privilege($5, relation.oid, 'REFERENCES') \
+                 AND NOT has_table_privilege($5, relation.oid, 'TRIGGER') \
+                 AND NOT has_table_privilege($3, relation.oid, 'SELECT') \
+                 AND NOT has_table_privilege($3, relation.oid, 'INSERT') \
+                 AND NOT has_table_privilege($3, relation.oid, 'UPDATE') \
+                 AND NOT has_table_privilege($3, relation.oid, 'DELETE') \
+                 AND NOT has_table_privilege($3, relation.oid, 'TRUNCATE') \
+                 AND NOT has_table_privilege($3, relation.oid, 'REFERENCES') \
+                 AND NOT has_table_privilege($3, relation.oid, 'TRIGGER') \
+                 AND NOT has_table_privilege($6, relation.oid, 'SELECT') \
+                 AND NOT has_table_privilege($6, relation.oid, 'INSERT') \
+                 AND NOT has_table_privilege($6, relation.oid, 'UPDATE') \
+                 AND NOT has_table_privilege($6, relation.oid, 'DELETE'), \
+               (SELECT COUNT(*) = 4 \
+                  FROM aclexplode(COALESCE( \
+                    relation.relacl, acldefault('r', relation.relowner))) privilege \
+                  WHERE privilege.grantee <> relation.relowner) \
+                 AND NOT EXISTS (SELECT 1 \
+                   FROM aclexplode(COALESCE( \
+                     relation.relacl, acldefault('r', relation.relowner))) privilege \
+                   WHERE privilege.grantee <> relation.relowner \
+                     AND (privilege.grantee NOT IN (($2::name)::regrole::oid, \
+                                                    ($5::name)::regrole::oid) \
+                          OR privilege.is_grantable)) \
+             FROM pg_catalog.pg_class relation \
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+             JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+             WHERE namespace.nspname = 'public' AND relation.relname = $1 \
+               AND relation.relkind IN ('r', 'p')",
+        )
+        .bind(ledger_table)
+        .bind(&names.request)
+        .bind(delivery_worker_role)
+        .bind(&names.sec_schema)
+        .bind(&names.maintenance)
+        .bind(&names.worker)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| {
+            format!("inspect session-supervision ledger posture for {ledger_table}")
+        })?;
+        let Some((
+            rls,
+            forced,
+            owner_safe,
+            tenant_policy,
+            maintenance_policy,
+            exact_policy_set,
+            grants,
+            exact_acl,
+        )) = ledger
+        else {
+            anyhow::bail!(
+                "real-hosted session-supervision ledger `{ledger_table}` is absent; refusing production startup"
+            );
+        };
+        if !(rls
+            && forced
+            && owner_safe
+            && tenant_policy
+            && maintenance_policy
+            && exact_policy_set
+            && grants
+            && exact_acl)
+        {
+            anyhow::bail!(
+                "real-hosted session-supervision ledger `{ledger_table}` lacks exact forced-RLS \
+                 policies/grants (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
+                 tenant_policy={tenant_policy}, maintenance_policy={maintenance_policy}, \
+                 exact_policy_set={exact_policy_set}, grants={grants}, exact_acl={exact_acl}); \
+                 refusing production startup"
+            );
+        }
     }
     Ok(())
 }
