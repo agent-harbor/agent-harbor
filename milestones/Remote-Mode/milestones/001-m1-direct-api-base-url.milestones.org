@@ -11,7 +11,7 @@
 
 ** M1: Direct REST API Base URL Flag
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :complexity: small
    :END:
@@ -38,16 +38,29 @@
       `resolve_target_endpoint`; `ensure_local_daemon_rest_base_url` (the sole
       caller of `ah_server::ensure_daemon_running` on this path) is reachable
       ONLY from the `LocalDaemon` arm, so the bypass is structural.
-    - [ ] Connect ah session attach, ah task list, and ah agent start to TargetEndpoint::DirectRemote.
-      Partial: `ah session attach` routes its terminal WebSocket straight at the
+    - [X] Connect ah session attach, ah task list, and ah agent start to TargetEndpoint::DirectRemote.
+      Done: `ah session attach` routes its terminal WebSocket straight at the
       `--api-base-url` server (crates/ah-cli/src/session_cmd.rs), and ALL REST
       list/query commands (session list, task sessions, feedback, messages,
       scheduled-task, manager, ...) honour the direct-remote bypass via the
       shared resolver. NOTE: there is no `ah task list` command in this checkout
       (`ah task` exposes `sessions`, not `list`); the list/query path is covered.
-      NOT DONE: `ah agent start` still uses its local/VM execution-target model;
-      routing a direct-remote agent-start to a REST dispatch is a separate
-      feature that is not scaffolded here and is deferred.
+      `ah agent start` now dispatches to the DirectRemote server: the FIRST thing
+      `AgentStartArgs::run` does (crates/ah-cli/src/agent/start.rs) is call
+      `direct_remote_base_url()` — which reuses the exact M1 selector
+      `rest_cli::direct_api_base_url_for` that `resolve_target_endpoint`'s
+      `DirectRemote` arm reads — and, when a Direct API base URL is present, it
+      builds a `CreateTaskRequest` from the invocation
+      (`build_direct_remote_task_request`) and POSTs it via the shared
+      `RestTargetArgs::client_for_base_url` → `RestClient::create_task`
+      (`dispatch_direct_remote`), printing the returned task/session ids and
+      returning BEFORE any cgroup delegation, credential/workspace prep,
+      local/VM executor, or auto-daemonization. The daemon-spawning path is
+      unreachable from this arm, so the bypass is structural. Interactive
+      streaming of a remote agent-start session is left to the existing
+      `ah --api-base-url <url> session attach <session-id>` path (the request
+      returns the session id for exactly that); the deliverable's core — remote
+      task/session creation — is done.
 
 *** Verification
     # NOTE: all three tests are genuine tests against production functions in
@@ -71,6 +84,21 @@
       description: Verifies that ah --api-base-url http://... session attach connects its terminal WebSocket directly to the remote server
       status: passing
       file: crates/ah-cli/src/rest_cli.rs
+
+    # Remote agent-start dispatch (deliverable 5, ah agent start). Executed via
+    # `just test-rust-package-focused ah-cli --lib` with the `platform` submodule
+    # at the recorded 6db00ea: both PASSED. Scoped `cargo clippy -p ah-cli --lib
+    # --tests` is clean on the new code and `cargo fmt -p ah-cli -- --check`
+    # passes.
+    - test_name: test_api_base_url_agent_start_dispatches_remotely
+      description: Verifies that ah --api-base-url http://127.0.0.1:PORT agent start creates the task/session on the remote server (POST /api/v1/tasks lands on the --api-base-url host) and does NOT spawn a local daemon (no daemon PID file is written) or run the local/VM executor
+      status: passing
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: direct_remote_task_request_carries_agent_prompt_and_model
+      description: Verifies the remote CreateTaskRequest faithfully carries the invocation's prompt, agent, and (agent-specific) model, and that a missing prompt is refused before any network call
+      status: passing
+      file: crates/ah-cli/src/agent/start.rs
 
 *** Modules to Study & Entry Points
     - crates/ah-cli/src/lib.rs - Entry point for global CLI flags, clap definitions

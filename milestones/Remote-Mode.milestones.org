@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Canonical --api-base-url flag and auto-daemonization bypass
+  :next_steps: Implement M2: OSS Edition User Attribution
   :last_updated: 2026-09-24
-  :current_milestone: M0
-  :executive_summary: Remote Mode architecture and milestone wiki scaffolded with M0 committed; M1 planned.
+  :current_milestone: M1
+  :executive_summary: M1 complete — canonical --api-base-url flag + auto-daemonization bypass, with session attach, REST list/query commands, and ah agent start all dispatching to the DirectRemote server. M2 (OSS user attribution) is next.
   :status: active
   :END:
 
@@ -28,7 +28,7 @@
 
 ** M1: Direct REST API Base URL Flag
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :complexity: small
    :milestone_file: ./Remote-Mode/milestones/001-m1-direct-api-base-url.milestones.org
