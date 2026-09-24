@@ -3691,16 +3691,29 @@ fn e2e_windows_sandbox_interpose_read_only_passthrough_is_respelled_past_the_dev
 /// parent-relative path in a pre-populated overlay dir — is the
 /// minimum repro of the materialisation bug.
 ///
-/// The probe mirrors the bench shape verbatim so a regression here is
-/// the bench's regression, captured in ~3s instead of ~10 minutes per
+/// The probe mirrors the bench shape verbatim — a real `csources_v3`
+/// fetch and the real `build.sh` — so a regression here is the bench's
+/// regression, captured in about a minute instead of ~10 minutes per
 /// matrix cell.
 ///
-/// Uses an inline C source instead of gcc so the test only depends on
-/// what the test binary itself can build — but the actual file-write
-/// shape is identical: `<exe> -o ../bin/<name>` from a subdirectory.
-/// We use bash's `cat > file` redirect for the write (no compiler
-/// toolchain dependency at test time) and bash's `[ -x ]` for the
-/// post-write probe.
+/// # The compiler is pinned, exactly as the bench pins it
+///
+/// `build.sh` compiles with `$CC`, and `CC=gcc` means "the first `gcc` on
+/// PATH".  On this project's Windows hosts that can be FPC's
+/// `…\fpc\3.2.2\bin\i386-Win32\gcc.exe`: a 32-bit gcc **2.95** driver with
+/// no `cc1`, which cannot compile anything even outside the sandbox
+/// (`gcc.exe: installation problem, cannot exec 'cc1'`).  Inside it, it also
+/// cannot be injected with the 64-bit shim, so it runs outside both the
+/// hooks and the § 5.8 device map, sees the host workspace instead of the
+/// overlay, and fails the first compile with
+/// `gcc.exe: c_code/1_2/@psystem@sexceptions.nim.c: No such file or
+/// directory` — `set -e` then ends the script right after the fetch and
+/// checkout.  That was this test's failure from 2026-09-23 on, with every
+/// shim build (research log, 2026-09-24): an environment defect, not the
+/// materialisation bug it exists to catch.  So the script puts the DIY
+/// MinGW `gcc` first on PATH, as `bench-nim-bootstrap.sh` does, and refuses
+/// to run with any other (`WRONG_GCC`, exit 97) rather than report a
+/// compiler problem as a file-system one.
 #[test]
 fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
@@ -3711,6 +3724,19 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
         );
         return;
     };
+
+    // See the doc comment: the bench's toolchain, not whatever `gcc` wins
+    // the PATH race.
+    let Some(gcc) = mingw_gcc() else {
+        skip(
+            "e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises",
+            "no MinGW gcc under $AGENT_HARBOR_WINDOWS_DIY_INSTALL_ROOT\\mingw-gcc (default \
+             D:\\blocksense-dev-deps) — csources_v3's build.sh needs the toolchain the \
+             bench builds with.",
+        );
+        return;
+    };
+    let gcc_bin = gcc.parent().expect("gcc.exe has a parent directory").to_path_buf();
 
     let ah = ah_binary_path();
     let workspace = fresh_git_workspace();
@@ -3783,6 +3809,10 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
     // inside interpose the bug is bigger than the link step.
     let bash_cmd = format!(
         "set -e; \
+         gcc_dir=\"$(cygpath -u {gcc_bin})\"; \
+         export PATH=\"$gcc_dir:$PATH\"; \
+         case \"$(command -v gcc)\" in \"$gcc_dir\"/*) ;; \
+           *) echo \"WRONG_GCC $(command -v gcc)\" >&2; exit 97;; esac; \
          echo \"workspace contents:\"; ls -la; \
          mkdir -p csources_v3; \
          ( \
@@ -3816,6 +3846,9 @@ fn e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises() {
          echo 'PROBE_OK: bin/{name} materialised'",
         name = out_name,
         hash = csources_hash,
+        // Native spelling on purpose; see the escape-census test for why a
+        // `D:/...` PATH entry would be split at its colon by MSYS2.
+        gcc_bin = bash_single_quote(&gcc_bin.to_string_lossy()),
     );
 
     // `--allow-network true`: the probe's subject is the `gcc -o ../bin/nim`
