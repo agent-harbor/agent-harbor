@@ -29,64 +29,31 @@
 //!   `query { viewer { id name email } }` with the access token, insert
 //!   a `chat_user_bindings` row.
 
+use crate::chat_install_state::InstallStateStore;
 use crate::error::ServerError;
 use crate::state::AppState;
 use ah_bot_manager::{
-    CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams, JtiSeenSet,
+    CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams,
     StartTokenError, fresh_jti,
 };
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
+    Extension,
     extract::{Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 const LINEAR_CHANNEL_TYPE: &str = "linear";
 
-/// Per-JTI install context recorded by [`install_redirect`] and
-/// consumed by [`install_callback`].  Carries the tenant id so the
-/// callback knows which tenant to attach the `chat_org_installs` row
-/// to.
-#[derive(Debug, Clone)]
-struct LinearInstallState {
-    org_id: String,
-    inserted_at: Instant,
-}
-
-/// In-memory store of pending install states keyed by the JTI minted
-/// for the OAuth `state` parameter.  Entries TTL after 1 hour.
-#[derive(Debug, Default, Clone)]
-pub struct LinearInstallStateStore {
-    inner: Arc<Mutex<HashMap<String, LinearInstallState>>>,
-}
-
-impl LinearInstallStateStore {
-    /// TTL for in-flight install states.
-    pub const TTL: Duration = Duration::from_secs(60 * 60);
-
-    /// Construct a fresh, empty store.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn insert(&self, jti: String, state: LinearInstallState) {
-        let mut map = self.inner.lock().expect("linear install state lock");
-        // Opportunistic GC of expired entries.
-        let now = Instant::now();
-        map.retain(|_, v| now.duration_since(v.inserted_at) < Self::TTL);
-        map.insert(jti, state);
-    }
-
-    fn take(&self, jti: &str) -> Option<LinearInstallState> {
-        let mut map = self.inner.lock().expect("linear install state lock");
-        map.remove(jti)
-    }
-}
+/// Store of pending Linear install states.  Linear's `code` exchange
+/// uses server-held app credentials, so only the tenant binding has to
+/// survive the redirect.  See [`crate::chat_install_state`] for the
+/// security properties `consume` provides (proof of issuance, tenant
+/// binding, single use, expiry).
+pub type LinearInstallStateStore = InstallStateStore<()>;
 
 // ---------------------------------------------------------------------------
 // /chat/linear/install
@@ -107,11 +74,14 @@ pub struct InstallQuery {
 /// list; absent it, the install is rejected with 400.
 pub async fn install_redirect(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Query(query): Query<InstallQuery>,
 ) -> Result<Redirect, ServerError> {
-    if query.org_id.trim().is_empty() {
-        return Err(ServerError::BadRequest("org_id is required".to_string()));
-    }
+    // The caller must be authenticated for the tenant they name:
+    // whatever tenant this endpoint accepts is the tenant whose DEK will
+    // encrypt the OAuth tokens the callback stores, so an unauthorized
+    // `org_id` here is a cross-tenant write.
+    let org_id = super::chat_install_access::require_org_access(&tenant, &query.org_id)?;
 
     let Some(client_id) = state.config.linear_oauth_client_id.clone() else {
         return Err(ServerError::NotImplemented(
@@ -132,19 +102,11 @@ pub async fn install_redirect(
         ));
     }
 
-    // Mint a fresh JTI for the `state` parameter.  Mark it used up-
-    // front so a replayed `state` from the callback path can be
-    // detected via `start_token_uses.mark_used` (mirrors the GitHub +
-    // GitLab install handler pattern, with a `linear-install-consume:`
-    // sentinel reserved for the callback path).
-    let jti = fresh_jti();
-    state.linear_install_states.insert(
-        jti.clone(),
-        LinearInstallState {
-            org_id: query.org_id.clone(),
-            inserted_at: Instant::now(),
-        },
-    );
+    // Mint an opaque `state` bound server-side to the authorized tenant.
+    // The callback recovers the tenant from the record, so it never
+    // trusts its own query string and cannot be driven by a `state` this
+    // server did not issue.
+    let jti = state.linear_install_states.issue(org_id.as_str(), tenant.org_id().as_str(), ());
 
     let redirect_uri = state.config.linear_oauth_redirect_uri.clone();
     let scope_param = scopes.join(" ");
@@ -196,23 +158,12 @@ pub async fn install_callback(
     State(state): State<AppState>,
     Query(query): Query<InstallCallbackQuery>,
 ) -> Result<Response, ServerError> {
-    // Validate the `state` parameter via a sentinel JTI in
-    // `start_token_uses` so a replayed callback is caught uniformly
-    // with the GitHub + GitLab install handlers.
-    let consume_marker = format!("linear-install-consume:{}", query.state);
-    let fresh = state
-        .start_token_seen
-        .mark_used(&consume_marker)
-        .map_err(|e| ServerError::Internal(format!("start_token_uses.mark_used: {e}")))?;
-    if !fresh {
-        return Err(ServerError::BadRequest(
-            "OAuth install state already consumed (replay)".to_string(),
-        ));
-    }
-
-    let install_state = state.linear_install_states.take(&query.state).ok_or_else(|| {
-        ServerError::BadRequest("OAuth install state not found (expired or unknown)".to_string())
-    })?;
+    // Consume the pending-install record BEFORE exchanging the code.  A
+    // `state` this server did not issue — or that was already consumed,
+    // or has expired — has no record, so the request is refused here and
+    // no token is fetched and no row is written.  The tenant comes from
+    // the record, never from the query string.
+    let install_state = state.linear_install_states.consume(&query.state)?;
 
     let client_id = state.config.linear_oauth_client_id.clone().ok_or_else(|| {
         ServerError::NotImplemented("linear_oauth_client_id not configured".to_string())
@@ -307,10 +258,12 @@ pub async fn install_callback(
 
     // Create the tombstone `channels` row + the `chat_org_installs`
     // row.  Mirrors the GitHub + GitLab handler pattern.
-    let tenant_ctx = TenantContext::new(
-        TenantId::new(&install_state.org_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid org_id in state: {e}")))?,
-    );
+    // The tenant comes from the pending-install record, which only ever
+    // holds a tenant id `require_org_access` already validated, so a
+    // parse failure here is a server-side invariant break, not bad input.
+    let tenant_ctx = TenantContext::new(TenantId::new(&install_state.org_id).map_err(|e| {
+        ServerError::Internal(format!("pending install carried an invalid org_id: {e}"))
+    })?);
 
     // Envelope-encrypt the OAuth access + refresh tokens under the
     // tenant DEK before persisting them in `install_metadata`.

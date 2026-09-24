@@ -6,8 +6,9 @@
 //!
 //! Endpoints:
 //!
-//! - `GET  /api/v1/chat/slack/install?org_id=<uuid>` — mint a `state`
-//!   JTI and redirect to `slack.com/oauth/v2/authorize`.
+//! - `GET  /api/v1/chat/slack/install?org_id=<uuid>` — authorize the
+//!   caller for `org_id`, mint an opaque `state` bound to that tenant
+//!   server-side, and redirect to `slack.com/oauth/v2/authorize`.
 //! - `GET  /api/v1/chat/slack/oauth-callback?code=...&state=...` —
 //!   exchange `code` at `oauth.v2.access`, insert a `chat_org_installs`
 //!   row carrying the bot token (envelope-encrypted), install metadata
@@ -23,8 +24,20 @@
 //!   start-token JWT in its `value` so the click event delivered to the
 //!   webhook can consume the token and bind the user.
 //!
-//! All callbacks use `state` as the JTI anti-replay handle, recorded in
-//! the `start_token_uses` table via [`ah_bot_manager::DbJtiSeenSet`].
+//! ## `state` handling
+//!
+//! The install path binds `state` server-side via
+//! [`crate::chat_install_state::InstallStateStore`]: the redirect mints
+//! an opaque handle recording the authorized tenant, and the callback
+//! consumes it.  That is what proves the callback's `state` was issued
+//! here and fixes the tenant whose DEK encrypts the bot token — the
+//! callback never reads a tenant out of the query string.  See that
+//! module's docs for why a self-describing (`"<jti>:<org_id>"`) or
+//! signed `state` is not used.
+//!
+//! The user-bind and invite-DM paths are unrelated: they carry a signed
+//! start-token JWT whose `jti` is recorded in the `start_token_uses`
+//! table via [`ah_bot_manager::DbJtiSeenSet`].
 //!
 //! ## Token storage
 //!
@@ -34,11 +47,11 @@
 //! stores a length-prefixed `nonce || ciphertext` blob the dispatcher
 //! can decrypt at outbound-call time.
 
+use crate::chat_install_state::InstallStateStore;
 use crate::error::ServerError;
 use crate::state::AppState;
 use ah_bot_manager::{
-    ChannelStore, CreateChannelParams, CreateOrgInstallParams, JtiSeenSet, StartTokenClaims,
-    fresh_jti,
+    ChannelStore, CreateChannelParams, CreateOrgInstallParams, StartTokenClaims, fresh_jti,
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use axum::{
@@ -52,6 +65,11 @@ use std::collections::HashMap;
 
 const SLACK_CHANNEL_TYPE: &str = "slack";
 const SLACK_USER_BIND_TTL_SECS: i64 = 15 * 60;
+
+/// Pending-install store for the Slack workspace install flow.  Slack's
+/// `oauth.v2.access` exchange uses server-held app credentials, so only
+/// the tenant binding has to survive the redirect.
+pub type SlackInstallStateStore = InstallStateStore<()>;
 
 /// OAuth scopes requested for the AH Slack app's workspace install.
 /// Matches the scopes declared in the adapter's `auth_model()`.
@@ -85,29 +103,29 @@ pub struct InstallQuery {
 }
 
 /// `GET /api/v1/chat/slack/install?org_id=...` — redirect to Slack's
-/// OAuth authorize endpoint.  The `state` parameter is a fresh JTI that
-/// is also recorded in `start_token_uses` so a replayed callback can be
-/// rejected.
+/// OAuth authorize endpoint.
+///
+/// The caller must be authenticated for `org_id`: whatever tenant this
+/// endpoint accepts is the tenant whose DEK will encrypt the bot token
+/// the callback stores, so an unauthorized `org_id` here is a
+/// cross-tenant write.  The `state` parameter is an opaque handle to a
+/// server-side record of that authorized tenant, so the callback can
+/// recover it without trusting its own query string.
 pub async fn install_redirect(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Query(query): Query<InstallQuery>,
 ) -> Result<Redirect, ServerError> {
+    let org_id = super::chat_install_access::require_org_access(&tenant, &query.org_id)?;
+
     let Some(client_id) = state.config.slack_client_id.as_deref() else {
         return Err(ServerError::NotImplemented(
             "Slack OAuth is not configured on this server (set slack_client_id)".to_string(),
         ));
     };
 
-    // Mint the JTI and record it via the seen-set so a later callback
-    // replay can be rejected.  Encode the org_id into the state for
-    // the callback to recover (the JTI itself is opaque, so we use a
-    // synthesized `"jti:tenant"` form and split on the colon).
-    let jti = fresh_jti();
-    let state_token = format!("{jti}:{}", query.org_id);
-    state
-        .start_token_seen
-        .mark_used(&jti)
-        .map_err(|e| ServerError::Internal(format!("start_token_uses.mark_used: {e}")))?;
+    let state_token =
+        state.slack_install_states.issue(org_id.as_str(), tenant.org_id().as_str(), ());
 
     let scopes = SLACK_BOT_SCOPES.join(",");
     let user_scopes = SLACK_USER_SCOPES.join(",");
@@ -135,9 +153,9 @@ pub struct InstallCallbackQuery {
     /// the app on `slack.com/oauth/v2/authorize`.  Exchanged for a bot
     /// token at `oauth.v2.access`.
     pub code: String,
-    /// The `state` JTI minted by [`install_redirect`].  Form:
-    /// `"<jti>:<org_id>"`.  The bare JTI half is what's recorded in
-    /// `start_token_uses`.
+    /// Opaque `state` minted by [`install_redirect`].  It is a handle
+    /// into the server-side pending-install store, not a
+    /// self-describing value; the tenant comes from the record.
     pub state: String,
 }
 
@@ -190,30 +208,21 @@ pub async fn install_callback(
     State(state): State<AppState>,
     Query(query): Query<InstallCallbackQuery>,
 ) -> Result<Response, ServerError> {
-    // Parse the state into (jti, org_id) and validate against the
-    // seen-set: the JTI MUST already be present (issued by `install_redirect`)
-    // AND must not have been consumed by an earlier callback.  We treat
-    // "issued but not consumed" as a single bit by trying to mark it
-    // used again — if mark_used returns true, the JTI was never issued
-    // (replay-safe but unexpected for the legitimate flow); if it
-    // returns false, the JTI was issued but is still callable, and we
-    // flip an in-memory "consumed" bit by inserting a sentinel.
+    // Consume the pending-install record BEFORE exchanging the code.  A
+    // `state` this server did not issue — or that was already consumed,
+    // or has expired — has no record, so the request is refused here and
+    // no token is fetched and no row is written.  `org_id` comes from the
+    // record and is never read from the query string: that is what stops
+    // a callback from steering a credential write (and the DEK that
+    // encrypts it) into another tenant.
     //
-    // Concrete implementation: at install time we mark the JTI as used.
-    // At callback time we re-insert a *consume* marker keyed by the JTI
-    // plus a tag.  Both attempts share the same DB-level uniqueness, so
-    // a second callback hits the constraint and surfaces as Replayed.
-    let (jti, org_id) = parse_install_state(&query.state)?;
-    let consume_marker = format!("slack-install-consume:{jti}");
-    let fresh = state
-        .start_token_seen
-        .mark_used(&consume_marker)
-        .map_err(|e| ServerError::Internal(format!("start_token_uses.mark_used: {e}")))?;
-    if !fresh {
-        return Err(ServerError::BadRequest(
-            "OAuth install state already consumed (replay)".to_string(),
-        ));
-    }
+    // Residual, inherent to any OAuth install flow: a caller may start a
+    // legitimate install for their OWN tenant and hand the redirect to
+    // someone else, attaching that person's Slack workspace to the
+    // caller's tenant.  Slack's own consent screen is the control for
+    // that; the tenant is still one the caller was authorized for.
+    let pending = state.slack_install_states.consume(&query.state)?;
+    let org_id = pending.org_id;
 
     // Exchange the code with Slack.
     let client_id =
@@ -267,10 +276,9 @@ pub async fn install_callback(
     // Encrypt the bot token under the tenant's DEK.  The
     // `access_token_enc` column then carries a length-prefixed
     // `nonce || ciphertext` blob.
-    let tenant_ctx = TenantContext::new(
-        ah_local_db::TenantId::new(&org_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid org_id in OAuth state: {e}")))?,
-    );
+    let tenant_ctx = TenantContext::new(ah_local_db::TenantId::new(&org_id).map_err(|e| {
+        ServerError::Internal(format!("pending install carried an invalid org_id: {e}"))
+    })?);
     let access_token_enc = encrypt_token_for_tenant(&state, &tenant_ctx, &access_token).await?;
 
     // Mint a fresh per-install webhook secret.
@@ -612,16 +620,6 @@ pub async fn invite_dm(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn parse_install_state(raw: &str) -> Result<(String, String), ServerError> {
-    let (jti, org_id) = raw
-        .split_once(':')
-        .ok_or_else(|| ServerError::BadRequest("malformed OAuth state".to_string()))?;
-    if jti.is_empty() || org_id.is_empty() {
-        return Err(ServerError::BadRequest("malformed OAuth state".to_string()));
-    }
-    Ok((jti.to_string(), org_id.to_string()))
-}
 
 async fn encrypt_token_for_tenant(
     state: &AppState,

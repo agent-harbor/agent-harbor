@@ -231,7 +231,48 @@ impl Platform {
     }
 }
 
+/// Which addresses the platform binds, and which it tells executors to dial.
+///
+/// These are the same thing for a single-machine suite and necessarily
+/// different for M13's two-machine walk, which is the only reason the
+/// distinction exists.
+///
+/// * `bind_host` is what the listeners bind. `0.0.0.0` when a second machine
+///   must reach them.
+/// * `advertise_host` is what goes into `AH_EXECUTOR_GATEWAY_URL`, i.e. the
+///   address an executor dials. It must be reachable from EVERY host in the
+///   fleet, so for a two-machine run it is the host's LAN address rather than
+///   loopback (which host B cannot reach) or the guest's view of the host
+///   (which host A cannot reach).
+#[derive(Clone, Debug)]
+pub struct PlatformBind {
+    pub bind_host: String,
+    pub advertise_host: String,
+}
+
+impl Default for PlatformBind {
+    /// Loopback: the right answer for every suite whose machines are this one.
+    fn default() -> Self {
+        Self {
+            bind_host: "127.0.0.1".to_string(),
+            advertise_host: "127.0.0.1".to_string(),
+        }
+    }
+}
+
+/// Start the platform on loopback.
+///
+/// Delegates to [`start_platform_bound`] so that the two-machine walk and the
+/// single-machine suites cannot drift in what "a real platform" means.
 pub async fn start_platform(root: &Path, log: &mut TestLog) -> Result<Platform> {
+    start_platform_bound(root, log, &PlatformBind::default()).await
+}
+
+pub async fn start_platform_bound(
+    root: &Path,
+    log: &mut TestLog,
+    bind: &PlatformBind,
+) -> Result<Platform> {
     let home = root.join("server-home");
     let state = root.join("server-state");
     let socket_dir = home.join("sockets");
@@ -251,8 +292,8 @@ pub async fn start_platform(root: &Path, log: &mut TestLog) -> Result<Platform> 
         .context("create server log")?;
 
     let fleet_port = reserve_udp_port()?;
-    let fleet_url = format!("https://127.0.0.1:{fleet_port}");
-    log.record(format!("fleet_url={fleet_url}"));
+    let fleet_url = format!("https://{}:{fleet_port}", bind.advertise_host);
+    log.record(format!("fleet_url={fleet_url} bind={bind:?}"));
 
     let mut cmd = Command::new(ah_bin());
     cmd
@@ -269,7 +310,7 @@ pub async fn start_platform(root: &Path, log: &mut TestLog) -> Result<Platform> 
         .arg("--rest-port")
         .arg("0")
         .arg("--fleet-listen")
-        .arg(format!("127.0.0.1:{fleet_port}"))
+        .arg(format!("{}:{fleet_port}", bind.bind_host))
         // M1's harness note, still load-bearing: the fleet QUIC service only
         // receives a database when one is named on the command line, while the
         // REST side reads `AH_DAEMON_DB_PATH`. Pointing both at the same file
@@ -296,6 +337,9 @@ pub async fn start_platform(root: &Path, log: &mut TestLog) -> Result<Platform> 
         // Executor enrollment is opt-in; the self-enroll route is 503 without it.
         .env("AH_BYO_EXECUTOR_ENABLED", "1")
         .env("AH_EXECUTOR_GATEWAY_URL", &fleet_url)
+        // Where the REST listener binds. Loopback for single-machine suites;
+        // `0.0.0.0` when a second machine has to reach it.
+        .env("AH_REST_HOST", &bind.bind_host)
         .env("AH_PREWARM_ENABLED", "false")
         .env_remove("AH_PLATFORM_BOT_TOKEN")
         .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")

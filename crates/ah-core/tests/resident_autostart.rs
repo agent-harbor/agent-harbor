@@ -1031,3 +1031,43 @@ fn daemon_identity_env_is_partitioned_into_profile_and_healable() {
         log.hint()
     );
 }
+
+/// Regression: the rendered `systemd --user` unit must document a repository
+/// that actually exists.
+///
+/// `render_linux_systemd_unit` bakes a `Documentation=` line into a unit file
+/// that is written onto real user machines, where a dead URL survives every
+/// upgrade until someone hand-edits `~/.config/systemd/user`. The line shipped
+/// `https://github.com/SchellingPoint/agent-harbor` — an organization that does
+/// not exist — and nothing asserted it, so the typo was invisible to the suite.
+///
+/// The canonical home is `https://github.com/agent-harbor/agent-harbor`, which
+/// is also what the checked-in units under `packaging/systemd/` and the
+/// renderer in `crates/ah-cli/src/service/systemd.rs` use; this test pins the
+/// exact line so the three cannot drift apart again.
+///
+/// systemd.unit(5) `Documentation=`: a space-separated list of URIs.
+#[test]
+fn rendered_systemd_unit_documents_a_live_repository() {
+    use ah_core::resident::autostart::render_linux_systemd_unit;
+
+    let mut log = TestLog::create("rendered_systemd_unit_documents_a_live_repository");
+    let spec = AutostartSpec::new(DAEMON_APP, "/usr/bin/ah").with_args(["server", "start"]);
+    let unit = render_linux_systemd_unit(&spec).expect("render unit");
+    log.record(unit.clone());
+
+    assert!(
+        unit.contains("\nDocumentation=https://github.com/agent-harbor/agent-harbor\n"),
+        "the unit must point at the live canonical repository; {}",
+        log.hint()
+    );
+    // Guard the whole class rather than the one typo: any organization segment
+    // other than `agent-harbor` in a github.com URL is a stale-org regression.
+    for line in unit.lines().filter(|line| line.contains("github.com/")) {
+        assert!(
+            line.contains("github.com/agent-harbor/"),
+            "unit references a non-canonical GitHub organization: {line:?}; {}",
+            log.hint()
+        );
+    }
+}

@@ -1,0 +1,201 @@
+#+TITLE: Remote Mode Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Canonical --api-base-url flag and auto-daemonization bypass
+  :last_updated: 2026-09-24
+  :current_milestone: M0
+  :executive_summary: Remote Mode architecture and milestone tracking scaffolded with M0 committed; M1 planned.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Provide direct REST API client execution bypassing local auto-daemonization, OSS edition user attribution, multi-server configuration catalog, and local desktop tray multi-server monitoring aggregation.
+  :related_specs: [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]]
+  :END:
+
+  Implementation tracker for the Remote Mode initiative. Defines milestones, deliverables,
+  and automated test verification criteria for thin-client execution, user attribution,
+  server catalogs, and desktop tray metrics aggregation.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Status doc landed in milestones/2026-09-24-Remote-Mode.milestones.org; milestone scopes locked.
+    - [x] Done with the commit that introduced this file.
+
+*** Verification
+    - test_name: git status
+      description: Verifies milestone files are cleanly committed and tracked in git
+      status: passing
+
+*** Implementation Details
+    Initial planning milestone defining the Remote Mode architecture, canonical CLI flag
+    --api-base-url, OSS user attribution, server catalog, and desktop tray aggregation.
+
+*** Key Source Files
+    - specs/Remote-Mode.md - Authoritative specification for Remote Mode
+    - specs/Auto-Daemonization.md - Specification for auto-daemonization bypass
+
+** M1: Direct REST API Base URL Flag
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Add api_base_url: Option<String> to RestTargetArgs in crates/ah-cli/src/rest_cli.rs and crates/ah-cli/src/lib.rs.
+    - [ ] Ensure AH_API_BASE_URL is automatically recognized via clap's env attribute.
+    - [ ] In resolve_target_endpoint, return TargetEndpoint::DirectRemote(url) when api_base_url is provided.
+    - [ ] Ensure ensure_daemon_running is never called when TargetEndpoint::DirectRemote is selected.
+    - [ ] Connect ah session attach, ah task list, and ah agent start to TargetEndpoint::DirectRemote.
+
+*** Verification
+    - test_name: test_api_base_url_flag_bypasses_autodaemonization
+      description: Verifies that invoking ah --api-base-url http://127.0.0.1:9999 list does not spawn a local daemon and sends HTTP requests directly to port 9999
+      status: pending
+
+    - test_name: test_api_base_url_env_var_honored
+      description: Verifies that setting AH_API_BASE_URL=http://127.0.0.1:9999 selects direct remote execution when the CLI flag is omitted
+      status: pending
+
+    - test_name: test_api_base_url_session_attach_connects_remotely
+      description: Verifies that ah --api-base-url http://... session attach connects its terminal WebSocket directly to the remote server
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/lib.rs - Entry point for global CLI flags, clap definitions
+    - crates/ah-cli/src/rest_cli.rs - TargetEndpoint enum and resolve_target_endpoint()
+    - crates/ah-rest-client/src/client.rs - RestClient initialization and endpoint configuration
+
+*** Key Source Files
+    - crates/ah-cli/src/lib.rs - CLI argument definitions and global flags
+    - crates/ah-cli/src/rest_cli.rs - Endpoint resolution and daemon bypass logic
+    - crates/ah-rest-client/src/client.rs - Direct HTTP REST client
+
+** M2: OSS Edition User Attribution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add api_keys: Option<HashMap<String, String>> to AuthConfig and TomlAuthConfig in crates/ah-rest-server/src/config.rs and crates/ah-rest-server/src/auth.rs.
+    - [ ] Update validate_api_key to return Result<Option<String>, ServerError> yielding the attributed user_id.
+    - [ ] In crates/ah-rest-server/src/middleware/tenant.rs, populate AuthenticatedTenantPrincipal.user_id from validated API keys or X-User-Id headers when in DeploymentMode::SingleUser.
+    - [ ] In crates/ah-rest-client/src/client.rs, allow configuring an optional user ID header on outbound requests.
+    - [ ] Ensure task creation (handlers/tasks.rs) and user question responses (handlers/feedback.rs) record the resolved user_id.
+
+*** Verification
+    - test_name: test_oss_api_key_maps_to_user_principal
+      description: Verifies an API key configured under [auth.api_keys] resolves AuthenticatedTenantPrincipal.user_id to the associated user name
+      status: pending
+
+    - test_name: test_oss_x_user_id_header_resolves_user_id
+      description: Verifies an incoming X-User-Id header in single-user mode sets user_id on the principal and attributes new tasks to that user
+      status: pending
+
+    - test_name: test_oss_question_response_attributes_responder_user_id
+      description: Verifies that submitting answers to user feedback questions stores the attributed user identity in user_questions.responder_user_id
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-rest-server/src/auth.rs - validate_api_key() and key mapping
+    - crates/ah-rest-server/src/config.rs - AuthConfig TOML deserialization
+    - crates/ah-rest-server/src/middleware/tenant.rs - Tenant and user principal resolution middleware
+
+*** Key Source Files
+    - crates/ah-rest-server/src/auth.rs - API key validation and user mapping
+    - crates/ah-rest-server/src/config.rs - Auth TOML configuration schemas
+    - crates/ah-rest-server/src/middleware/tenant.rs - Tenant principal resolution middleware
+    - crates/ah-rest-server/src/handlers/tasks.rs - Task creation attribution
+    - crates/ah-rest-server/src/handlers/feedback.rs - Question response attribution
+
+** M3: Connected Servers Catalog & CLI Management
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add [servers.<name>] schema to ah-config-types (crates/ah-config-types/src/server.rs).
+    - [ ] Add ah servers CLI subcommand structure in crates/ah-cli/src/server_catalog.rs.
+    - [ ] Implement ah servers add, validating URL format and persisting the entry.
+    - [ ] Implement ah servers list, formatting configured servers into a clean terminal table with URL and auth mode.
+    - [ ] Implement ah servers remove, deleting the table entry cleanly.
+    - [ ] Add notification to running local daemon via /api/v1/config/reload with subsystem: "servers".
+
+*** Verification
+    - test_name: test_servers_add_persists_server_entry_atomically
+      description: Verifies ah servers add dev https://dev.harbor.corp --api-key secret writes [servers.dev] with 0600 file permissions and preserves existing comments
+      status: pending
+
+    - test_name: test_servers_list_displays_all_entries
+      description: Verifies ah servers list formats all active server configurations into a structured table
+      status: pending
+
+    - test_name: test_servers_remove_drops_entry
+      description: Verifies ah servers remove dev removes the [servers.dev] section from config.toml
+      status: pending
+
+    - test_name: test_servers_mutations_signal_daemon_reload
+      description: Verifies mutating servers triggers POST /api/v1/config/reload against the local daemon
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-config-types/src/lib.rs - Configuration model definitions
+    - crates/ah-cli/src/config.rs - Config editing helpers using toml_edit
+    - crates/ah-cli/src/server_catalog.rs - CLI command handlers for servers subcommand
+
+*** Key Source Files
+    - crates/ah-config-types/src/server.rs - Server catalog configuration types
+    - crates/ah-cli/src/server_catalog.rs - ah servers subcommand implementation
+    - crates/ah-cli/src/config.rs - TOML config editing and file writing routines
+
+** M4: Local Daemon Multi-Server Desktop Tray Aggregator
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] In crates/ah-rest-server/src/tray_metrics.rs, add multi-server subscriber manager that spawns background tasks for configured remote servers.
+    - [ ] Sum activeAgents and tokensPerSec across local sessions and all connected remote servers.
+    - [ ] Populate TrayActivity.executors with local workstation and remote server entries (deviceName, activeAgents, tokensPerSec, online).
+    - [ ] Handle server disconnections gracefully by marking entries offline while keeping local feed uninterrupted.
+    - [ ] Handle "servers" subsystem reload in crates/ah-rest-server/src/handlers/config_reload.rs.
+
+*** Verification
+    - test_name: test_tray_metrics_aggregates_local_and_remote_token_rates
+      description: Verifies local daemon /api/v1/metrics/tokens SSE stream emits aggregate activeAgents and tokensPerSec summing local sessions and remote server activity
+      status: pending
+
+    - test_name: test_tray_metrics_reports_per_server_executor_breakdown
+      description: Verifies the executors array in TrayActivity includes status entries for local workstation and each connected remote server
+      status: pending
+
+    - test_name: test_tray_metrics_marks_disconnected_server_offline_without_clearing_local_feed
+      description: Verifies that when an upstream server connection drops, its executor entry is marked online: false and the local tray feed continues publishing uninterrupted
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-rest-server/src/tray_metrics.rs - TokenRateAggregator struct and aggregation loops
+    - crates/ah-rest-server/src/handlers/metrics.rs - SSE metrics endpoint implementation
+    - crates/ah-rest-server/src/handlers/config_reload.rs - Dynamic configuration reload dispatch
+
+*** Key Source Files
+    - crates/ah-rest-server/src/tray_metrics.rs - Token rate aggregation and snapshot formatting
+    - crates/ah-rest-server/src/handlers/metrics.rs - Loopback SSE metrics endpoint
+    - crates/ah-rest-server/src/handlers/config_reload.rs - Dynamic configuration reload

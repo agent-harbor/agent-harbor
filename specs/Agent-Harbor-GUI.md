@@ -662,4 +662,4 @@ This specification focuses on GUI-specific concerns and delegates to:
 - **[WebUI PRD.md](WebUI-PRD.md)**: All WebUI functionality and user interface details
 - **[Configuration.md](Configuration.md)**: Configuration system and file formats
 - **[CLI.md](CLI.md)**: CLI command specifications and behavior
-  - **[Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md)**: URL scheme desired behavior. See the `.status.md` sibling for milestones and tests.
+  - **[Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md)**: URL scheme desired behavior. See the `.milestones.org` sibling for milestones and tests.

@@ -27,7 +27,7 @@ use ah_bot_manager::{
     CreateChannelParams, CreateOrgInstallParams, OrgInstall, RealWhatsAppApiClient,
     WhatsAppApiClient,
 };
-use ah_local_db::{TenantContext, TenantId};
+use ah_local_db::TenantContext;
 use axum::{Json, extract::State};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -98,12 +98,22 @@ pub struct InstallResponse {
 /// `POST /api/v1/chat/whatsapp/install`.
 pub async fn install(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Json(req): Json<InstallRequest>,
 ) -> Result<Json<InstallResponse>, ServerError> {
     // 1. Validate request shape.
     if req.org_id.trim().is_empty() {
         return Err(ServerError::BadRequest("org_id is required".to_string()));
     }
+    // `org_id` arrives in an attacker-controlled request body and decides
+    // *both* which tenant's data key encrypts the credentials below and
+    // which tenant owns the resulting `chat_org_installs` row. Authorize it
+    // against the tenant the middleware resolved from the caller's
+    // credential. This happens before the upstream validation probe on
+    // purpose: an unauthorized caller must not be able to use this endpoint
+    // as a credential-checking oracle or as an outbound-connection
+    // primitive either.
+    let org_id = super::chat_install_access::require_org_access(&tenant, &req.org_id)?;
     if req.phone_number_id.trim().is_empty() {
         return Err(ServerError::BadRequest(
             "phone_number_id is required".to_string(),
@@ -181,8 +191,6 @@ pub async fn install(
     }
 
     // 3. Encrypt access_token + app_secret under the tenant's DEK.
-    let org_id = TenantId::new(&req.org_id)
-        .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?;
     let tenant_ctx = TenantContext::new(org_id);
 
     let access_token_wrapped = state
@@ -264,7 +272,9 @@ pub async fn install(
             // path still resolves the bearer at outbound time.  The
             // encrypted nonce/ciphertext pair lives in install_metadata.
             access_token_enc: req.access_token.as_bytes().to_vec(),
-            org_id: req.org_id.clone(),
+            // Store the canonical, authorized tenant id rather than the raw
+            // body string, so the row is one `require_install` can match.
+            org_id: tenant_ctx.org_id().as_str().to_string(),
             installed_by_ah_user_id: req.org_id.clone(),
             install_metadata: Some(metadata),
             enterprise_id: None,
@@ -371,13 +381,25 @@ pub struct MetricsResponse {
 /// per-install observability counters maintained by the M3 production
 /// dispatcher.  Counters are in-memory + reset on AH restart.
 ///
-/// Open to any tenant; the install row is identified by its primary
-/// key.  Production deployments may want to layer tenant-scoping —
-/// for M3 the counters are non-sensitive operational telemetry.
+/// `install_id` is a caller-supplied sequential primary key, so it is
+/// trivially enumerable and cannot itself be the authorization. The
+/// counters describe another tenant's messaging volume, which is not
+/// ours to disclose, so the install is resolved through
+/// [`super::chat_install_access::require_install`] first: an id outside
+/// the caller's tenant, or one belonging to a different network, is
+/// indistinguishable from an id that does not exist.
 pub async fn metrics(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     axum::extract::Query(query): axum::extract::Query<MetricsQuery>,
 ) -> Result<Json<MetricsResponse>, ServerError> {
+    super::chat_install_access::require_install(
+        &state,
+        &tenant,
+        WHATSAPP_CHANNEL_TYPE,
+        query.install_id,
+    )
+    .await?;
     let (session, template, rl) = state.whatsapp_metrics.snapshot(query.install_id);
     Ok(Json(MetricsResponse {
         install_id: query.install_id,

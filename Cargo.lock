@@ -2553,6 +2553,7 @@ dependencies = [
  "hex",
  "hmac",
  "http-body-util",
+ "jsonschema 0.29.1",
  "jsonwebtoken 9.3.1",
  "lettre",
  "p256",

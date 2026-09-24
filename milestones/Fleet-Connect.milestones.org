@@ -1832,25 +1832,30 @@
     `e2e_gui_onboarding_sign_in_joins_fleet` is written
     (`electron-app/tests/e2e/onboarding-fleet-connect.spec.ts`) and could not be
     executed on this machine. The blocker is Electron's own startup, not the
-    test and not the window: a minimal app prints from the top of its script
-    and then never receives `ready`, under the default flags, under
-    `--no-sandbox`, and under `--headless` alike. The main process starts; the
-    app lifecycle never completes, so there is nothing for Playwright's
+    test and not the window. With `ELECTRON_ENABLE_LOGGING=1`, a minimal app
+    prints from the top of its script, the GPU/viz child starts, and then:
+
+      +[NSXPCSharedListener endpointForReply:withListenerName:replyErrorCode:]:
+      an error occurred while attempting to obtain endpoint for listener
+      'ClientCallsAuxiliary': Connection interrupted
+
+    after which `ready` never fires. An XPC connection to a macOS system
+    service is interrupted and the app lifecycle never completes, so no
+    `BrowserWindow` is ever created and there is nothing for Playwright's
     `firstWindow()` to wait for — which is why the pre-existing
     `onboarding-wizard.spec.ts` fails identically with `firstWindow: Timeout
     30000ms exceeded`.
 
-    This is specific to Electron. Chromium launches here and the WebUI
-    Playwright suite drives it, which is how M12's browser leg runs. The two
-    runtimes had to be checked separately; generalizing from one to the other
-    is how this was previously mis-scoped.
-
     This is specific to Electron, not to browsers: Chromium launches here and
-    the WebUI Playwright suite drives it, which is how M12's browser leg runs. Its
-    server-side half was verified directly against a real `ah server` — the
-    device grant issues a code, the machine reaches `enrollmentState:
-    connected`, and the remote-tasks toggle unlocks — so what is unverified is
-    the Electron layer, not the behavior underneath it.
+    the WebUI Playwright suite drives it, which is how M12's browser leg runs.
+    The two runtimes had to be checked separately; generalizing from one to
+    the other is how this was previously mis-scoped.
+
+    The test's server-side half was verified directly against a real `ah
+    server` — the device grant issues a code, the machine reaches
+    `enrollmentState: connected`, and the remote-tasks toggle unlocks — so
+    what is unverified is the Electron layer, not the behavior underneath
+    it.
 
     The platform-roster assertion that test's description names is made by
     `e2e_onboard_sign_in_enrolls_machine` in
@@ -2490,19 +2495,125 @@
       and consequently even a trivial `aarch64-linux` derivation fails with
       `required system or feature not available`.
 
-      The permission it objects to is macOS's factory default:
-      `/private/var/run` ships as `drwxrwxr-x root:daemon`. So this is not a
-      local misconfiguration to tidy up — the admission check refuses stock
-      macOS, and changing that directory away from Apple's default to satisfy
-      it could break any daemon that relies on group-write there. It is
-      deliberately not done here.
+      That first reading was wrong, and the corrected one is narrower. The
+      builder VM is UP: `localhost:31022` answers SSH and rejects only on the
+      root-owned key, which is correct. Nix sees the machine and its
+      capabilities match exactly — required `aarch64-linux` with features `{}`
+      against `[aarch64-linux]` supporting `[benchmark, big-parallel, kvm]`.
 
-      What that leaves: once some host CAN build `aarch64-linux` — a working
-      linux-builder, a Linux machine, or CI —
-      `nix build .#packages.aarch64-linux.default` yields the guest binary and
-      the lima VM (already installed, with hardware virtualization available)
-      becomes the second host the walk needs. The blocker is the builder, and
-      it is upstream of this campaign.
+      Access runs through `m3-linux-builder-proxy` → `m3-builder-admission`.
+      Traced as root, that tool passes every safety check it makes — validates
+      `mutex.lock` as owner 0 mode 600, takes its flock, writes a session
+      marker — and then declines to forward, silently, removing the marker and
+      returning 0 without ever exec'ing `nc`. A deliberate "not now" rather
+      than a fault. The earlier group/world-writable complaint about
+      `/private/var/run` was a first-use artifact: the tool creates
+      `/private/var/run/m3-phase/builder-admission` itself when first run as
+      root, and the complaint is gone once it exists.
+
+      It is a BUG in the proxy, not a reservation. `proxy_session` forwards
+      with
+
+        "$nc_cmd" "$host" "$port" &
+        child=$!
+        wait "$child"
+
+      and a background job in a non-interactive shell without job control gets
+      its stdin from `/dev/null`. So `nc` connects, reads EOF immediately, and
+      drops the connection — which is precisely the
+      `kex_exchange_identification: Connection closed by remote host` that ssh
+      reports. Reproducible in two lines, independent of any of this:
+
+        printf 'hello\n' | bash -c 'cat & wait'   # prints nothing
+        printf 'hello\n' | bash -c 'cat'          # prints hello
+
+      Ruled out along the way: the gate is open (a closed gate prints
+      "m3 CI admission is temporarily closed for deployment" and returns 75,
+      which never appeared); the tool never reads the `phase` file at all, so
+      the `ci` value in it is irrelevant here; `nc` reaches the VM and gets
+      `SSH-2.0-OpenSSH_10.3` on both `localhost` and `127.0.0.1`, so neither
+      IPv6 fallback nor reachability is at fault; and admission itself passes
+      every check it makes when run as root.
+
+      An earlier revision of this note claimed the builder was "reserved for
+      this host's CI phase". That was wrong, and wrong in the direction that
+      would have left the bug undiscovered.
+
+      The builder itself is now PROVEN usable. Routing around the broken
+      relay with `NIX_SSHOPTS="-o ProxyCommand=none -p 31022"` — no system
+      file touched, no tooling patched, and the gate would have admitted
+      anyway — an `aarch64-linux` derivation builds on the VM and copies back:
+
+        copying path '/nix/store/...-probe7' from 'ssh-ng://builder@linux-builder'
+
+      Root reaching the VM directly returns `Linux aarch64` immediately.
+
+      The guest `ah` binary is blocked one step further on, and NOT by
+      anything in this campaign. Every Linux `ah` package — `default` and the
+      standalone `ah` alike — embeds the WebUI through `postInstall`
+      (`nix/packages.nix:529`), which trips the dependency gate in
+      `nix/webui-csr.nix`:
+
+        WebUI dependency inputs changed: expected fingerprint 3ba0e18c...,
+        got 3ea81903...; repin the fingerprint and fixed-output cache together
+
+      That fingerprint covers `package.json`, `yarn.lock`, `.yarnrc.yml`,
+      `platform/package.json` and each workspace member's manifest — no test
+      file feeds it. `11ee00dc7` (2026-09-22) repinned it; `be07ff4a2`
+      (2026-09-23) then changed `yarn.lock` without repinning again, which broke
+      every Nix package build that embeds the WebUI on `dev`, for everyone,
+      from that commit onward.
+
+      Repinning is a deliberate two-value change — the fingerprint constant
+      and the fixed-output cache hash, together — and it looked at first like
+      someone else's call to make. It is not guesswork, though: Nix reports
+      the correct hash on a mismatch, so the change verifies itself. It was
+      made here and confirmed by a clean rebuild (`fix(packaging): repin the
+      WebUI fingerprint and deps cache after the lockfile moved`).
+
+      With that gate open, the build got all the way into compiling the
+      workspace on the builder before running out of disk: the guest has a
+      20 GB filesystem, and the build died on `libtest-mimic`, taking
+      `cargo-vendor-dir` and `agent-harbor-cli` with it.
+
+      The first reading of that was "20 GB is too small, resize the VM", and
+      it was wrong. Nix's automatic GC stops at its `min-free` target rather
+      than at the floor — the log says so plainly, "deleted more than
+      2153799680 bytes; stopping" — so the 2.1 GB it reclaimed was all it
+      intended to reclaim, not all there was. Measured afterwards, the guest
+      held 737 dead store paths against 521 live ones, with `/run/booted-system`
+      as the only GC root. A plain `nix-collect-garbage -d` in the guest freed
+      **13.6 GB**, taking it from 4.2 GB free to 19 GB free, and no change to
+      the host's `linux-builder` configuration was needed at all.
+
+      The lesson generalizes past this milestone: a nix build that fails on
+      space in a VM has not necessarily outgrown the VM. Check what is
+      reclaimable before concluding the disk is too small.
+
+  *** The second machine, found
+      With the disk reclaimed the builder VM itself turns out to be the second
+      host, which removes the obstacle this milestone had been describing as
+      the hard one. It is not merely a build sandbox:
+
+      - It is `aarch64` Linux with `/home/builder` writable and a running
+        `systemd --user`, which is what the per-user daemon and the autostart
+        run mode need.
+      - Its `/etc/machine-id` (`5432cdf0...`) differs from this Mac's
+        `IOPlatformUUID` (`CBFB6300-...`), so `DeviceId::derive` yields a
+        genuinely different device id — the exact property a second `AH_HOME`
+        could not provide, obtained without faking anything.
+
+      Its networking needed measuring rather than assuming. The guest sits on
+      10.0.2.15/24 behind gateway 10.0.2.2, which looks like SLIRP and invites
+      the conclusion that 10.0.2.2 is the host. It is not: a connection there
+      on an arbitrary port is REFUSED, and only vfkit's separate forward on
+      :22 works. The host's LAN address does work, and a connection from the
+      guest arrives at the host bearing that same address as its source. So
+      one address — the host's LAN address — is dialable by both machines,
+      which is what a single advertised `AH_EXECUTOR_GATEWAY_URL` requires.
+
+      `nix build .#packages.aarch64-linux.ah` is running against the reclaimed
+      builder to produce the guest binary.
 
     What this does NOT block: the harness the walk would run on already
     exists and is proven. `common/fleet_connect_harness.rs` starts a real

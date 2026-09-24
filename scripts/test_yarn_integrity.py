@@ -20,6 +20,50 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class YarnIntegrityTests(unittest.TestCase):
+    def test_committed_lockfile_checksums_verify_against_the_cache(self):
+        """The committed lockfile must itself verify, not merely be policed.
+
+        `test_modified_package_cache_is_rejected` proves the POLICY is armed.
+        It cannot notice that a checksum already in `yarn.lock` is wrong,
+        because it writes its own lockfile in an isolated fixture. That is the
+        gap that let `@solidjs/start@1.2.0` carry a checksum matching no
+        archive for nine months, suppressed by `checksumBehavior: ignore`
+        (see bab678af43). `--check-cache` re-hashes every cached archive
+        against the lockfile, which is the assertion that would have caught it.
+        """
+        log_dir = ROOT / "target" / "test-logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".log",
+            prefix="yarn-committed-lock-",
+            dir=log_dir,
+            delete=False,
+        ) as handle:
+            log_path = Path(handle.name)
+            proc = subprocess.run(
+                ["yarn", "install", "--immutable", "--check-cache"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            handle.write(proc.stdout)
+            handle.write(proc.stderr)
+        hint = f"log={log_path} ({log_path.stat().st_size} bytes)"
+        self.assertNotIn(
+            "YN0018",
+            proc.stdout + proc.stderr,
+            f"a committed lockfile checksum does not match its archive; {hint}",
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"`yarn install --immutable --check-cache` failed on the committed "
+            f"lockfile; {hint}",
+        )
+        log_path.unlink(missing_ok=True)
+
     def test_modified_package_cache_is_rejected(self):
         # Retain full subprocess output even after the isolated fixture is removed.
         log_dir = ROOT / "target" / "test-logs"

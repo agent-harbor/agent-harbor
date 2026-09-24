@@ -147,8 +147,9 @@ This is the M3 manual verification the spec refers to.
 ```sh
 curl -X POST https://<ah-instance>/api/v1/chat/email/install \
   -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <ah-api-key>' \
   -d '{
-    "tenant_id": "<tenant-uuid>",
+    "org_id": "<tenant-uuid>",
     "bot_email_address": "agent@<ah-domain>",
     "imap_host": "imap.fastmail.com",
     "imap_port": 993,
@@ -161,6 +162,11 @@ curl -X POST https://<ah-instance>/api/v1/chat/email/install \
     "smtp_plaintext": false
   }'
 ```
+
+The `org_id` in the body must be the tenant the credential in
+`Authorization` is authenticated for; naming another tenant is
+refused with 403. It is that tenant's data-encryption key that wraps
+the secrets above, so the parameter cannot be taken on trust.
 
 Expected response: `200 OK` with a JSON body
 `{"install_id": <id>, "validated_at": "<rfc3339>"}`. AH validated the

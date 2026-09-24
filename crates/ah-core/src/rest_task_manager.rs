@@ -642,7 +642,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             let options = serde_json::from_slice(&event.options_json).unwrap_or_default();
             SessionEvent::AgentQuestion {
                 request: String::from_utf8_lossy(&event.request).into_owned(),
-                kind: event.kind.into(),
+                kind: event.kind,
                 prompt: String::from_utf8_lossy(&event.prompt).into_owned(),
                 options,
                 ts: datetime_ts,

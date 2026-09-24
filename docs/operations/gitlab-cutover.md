@@ -102,8 +102,15 @@ restriction.
    ```sh
    curl -X POST https://<ah-instance>/api/v1/chat/gitlab/install/gat \
      -H "Content-Type: application/json" \
+     -H "Authorization: Bearer <ah-api-key>" \
      -d '{"install_id": <id>, "group_access_token": "<gat>"}'
    ```
+
+   The `install_id` is resolved only inside the tenant the credential in
+   `Authorization` is authenticated for. Install ids are sequential, so
+   they are not a secret and cannot stand in for authorization; an id
+   belonging to another tenant returns 404, indistinguishable from one
+   that does not exist.
 
    On a Free-tier group the request returns 400 with the documented
    "Premium+ required" message — see the PAT workaround in Appendix A.
@@ -350,8 +357,13 @@ state), the rescue procedure is:
 2. POST to the rescue endpoint:
 
    ```sh
-   curl -X POST https://<ah-instance>/api/v1/chat/gitlab/webhook-rescue/<install_id>
+   curl -X POST https://<ah-instance>/api/v1/chat/gitlab/webhook-rescue/<install_id> \
+     -H "Authorization: Bearer <ah-api-key>"
    ```
+
+   The endpoint is operator-invoked, not GitLab-invoked, so it carries
+   the operator's credential and resolves `<install_id>` only within that
+   operator's tenant. Another tenant's id returns 404.
 
    The handler:
    - DELETEs the existing group hook (404 from GitLab is tolerated —

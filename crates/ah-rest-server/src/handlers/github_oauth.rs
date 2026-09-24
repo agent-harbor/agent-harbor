@@ -6,17 +6,19 @@
 //!
 //! Endpoints:
 //!
-//! - `GET /api/v1/chat/github/install?org_id=<uuid>` — mint a `state`
-//!   JTI and redirect to
-//!   `https://github.com/apps/<app-slug>/installations/new?state=<jti>`.
+//! - `GET /api/v1/chat/github/install?org_id=<uuid>` — authorize the
+//!   caller for `org_id`, mint an opaque `state` bound to that tenant
+//!   server-side, and redirect to
+//!   `https://github.com/apps/<app-slug>/installations/new?state=<opaque>`.
 //!   The user lands on GitHub, picks an organization, and authorizes
 //!   the App against one or more repositories.
 //! - `GET /api/v1/chat/github/install-callback?installation_id=...&state=...`
-//!   — GitHub redirects back here.  We validate the `state` JTI, mint a
-//!   fresh installation token (via the App-JWT mint path), fetch the
-//!   installation metadata + accessible repo list, and insert a
-//!   `chat_org_installs` row carrying the per-install webhook secret +
-//!   the app-level signing secret.
+//!   — GitHub redirects back here.  We consume the `state` from the
+//!   server-side store (which proves this server issued it and yields
+//!   the tenant it was issued for), mint a fresh installation token (via
+//!   the App-JWT mint path), fetch the installation metadata +
+//!   accessible repo list, and insert a `chat_org_installs` row carrying
+//!   the per-install webhook secret + the app-level signing secret.
 //! - `GET /api/v1/chat/github/user-oauth-callback?code=...&state=...` —
 //!   verifies the start-token JWT carried in `state`, exchanges `code`
 //!   at `https://github.com/login/oauth/access_token`, fetches the
@@ -24,10 +26,20 @@
 //!   `chat_user_bindings` row.  The `platform_chat_id` for GitHub is
 //!   the user's `login` (GitHub has no separate "DM channel" concept).
 //!
-//! All callbacks use `state` as the JTI anti-replay handle (the bare
-//! JTI is recorded in `start_token_uses` via [`ah_bot_manager::DbJtiSeenSet`]
-//! for the install path; the user-bind path threads its replay defense
-//! through `StartTokenSigner::consume`).
+//! # `state` handling
+//!
+//! The install path binds `state` server-side via
+//! [`crate::chat_install_state::InstallStateStore`]: the redirect mints
+//! an opaque handle recording the authorized tenant, and the callback
+//! consumes it.  That is what proves the callback's `state` was issued
+//! here and fixes the tenant the credential is written under — the
+//! callback never reads a tenant out of the query string.  See that
+//! module's docs for why a self-describing (`"<jti>:<org_id>"`) or
+//! signed `state` is not used.
+//!
+//! The user-bind path is unrelated and keeps threading its replay
+//! defense through `StartTokenSigner::consume` against
+//! [`ah_bot_manager::DbJtiSeenSet`].
 //!
 //! # Token storage
 //!
@@ -38,15 +50,17 @@
 //! We store a placeholder byte so existing `is_active`/binding-lookup
 //! logic stays uniform with Slack's encrypted-token shape.
 
+use crate::chat_install_state::InstallStateStore;
 use crate::error::ServerError;
 use crate::state::AppState;
 use ah_bot_manager::{
     CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams,
-    GitHubApiClient, GitHubInstallationMetadata, GitHubInstallationRepo, JtiSeenSet,
-    RealGitHubApiClient, StartTokenError, adapters::github::auth::mint_app_jwt, fresh_jti,
+    GitHubApiClient, GitHubInstallationMetadata, GitHubInstallationRepo, RealGitHubApiClient,
+    StartTokenError, adapters::github::auth::mint_app_jwt, fresh_jti,
 };
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
+    Extension,
     extract::{Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Redirect, Response},
@@ -56,6 +70,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const GITHUB_CHANNEL_TYPE: &str = "github";
+
+/// Pending-install store for the GitHub App install flow.  GitHub's
+/// callback re-authenticates as the App from on-disk key material, so
+/// nothing but the tenant binding has to survive the redirect.
+pub type GithubInstallStateStore = InstallStateStore<()>;
 
 // ---------------------------------------------------------------------------
 // /chat/github/install
@@ -71,28 +90,29 @@ pub struct InstallQuery {
 }
 
 /// `GET /api/v1/chat/github/install?org_id=...` — redirect to the
-/// GitHub App's installation page.  The `state` parameter is a fresh
-/// JTI recorded in `start_token_uses` so a replayed callback can be
-/// rejected.
+/// GitHub App's installation page.
+///
+/// The caller must be authenticated for `org_id`: whatever tenant this
+/// endpoint accepts is the tenant the callback will write the resulting
+/// installation under, so an unauthorized `org_id` here is a
+/// cross-tenant write.  The `state` parameter is an opaque handle to a
+/// server-side record of that authorized tenant, so the callback can
+/// recover it without trusting its own query string.
 pub async fn install_redirect(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Query(query): Query<InstallQuery>,
 ) -> Result<Redirect, ServerError> {
+    let org_id = super::chat_install_access::require_org_access(&tenant, &query.org_id)?;
+
     let Some(slug) = state.config.github_app_slug.as_deref() else {
         return Err(ServerError::NotImplemented(
             "GitHub App is not configured on this server (set github_app_slug)".to_string(),
         ));
     };
 
-    // Encode the org_id into the state for the callback to recover
-    // (mirrors the Slack install flow's synthesized `<jti>:<tenant>`
-    // form so the same JTI-seen-set codepath catches replays).
-    let jti = fresh_jti();
-    let state_token = format!("{jti}:{}", query.org_id);
-    state
-        .start_token_seen
-        .mark_used(&jti)
-        .map_err(|e| ServerError::Internal(format!("start_token_uses.mark_used: {e}")))?;
+    let state_token =
+        state.github_install_states.issue(org_id.as_str(), tenant.org_id().as_str(), ());
 
     let url = format!(
         "https://github.com/apps/{slug}/installations/new?state={st}",
@@ -116,8 +136,9 @@ pub async fn install_redirect(
 pub struct InstallCallbackQuery {
     /// Numeric installation id GitHub assigned to this install.
     pub installation_id: u64,
-    /// `state` round-tripped from [`install_redirect`].  Form:
-    /// `"<jti>:<org_id>"`.
+    /// Opaque `state` round-tripped from [`install_redirect`].  It is a
+    /// handle into the server-side pending-install store, not a
+    /// self-describing value; the tenant comes from the record.
     pub state: String,
     /// `install` for fresh installs, `update` for permission updates.
     /// Optional on the type; absent for some legacy redirect paths.
@@ -130,20 +151,20 @@ pub async fn install_callback(
     State(state): State<AppState>,
     Query(query): Query<InstallCallbackQuery>,
 ) -> Result<Response, ServerError> {
-    // Validate the state by consuming a sentinel JTI keyed by the bare
-    // jti half: mark_used returns true on first consume, false on
-    // replay.  This mirrors the Slack install handler's pattern.
-    let (jti, org_id) = parse_install_state(&query.state)?;
-    let consume_marker = format!("github-install-consume:{jti}");
-    let fresh = state
-        .start_token_seen
-        .mark_used(&consume_marker)
-        .map_err(|e| ServerError::Internal(format!("start_token_uses.mark_used: {e}")))?;
-    if !fresh {
-        return Err(ServerError::BadRequest(
-            "OAuth install state already consumed (replay)".to_string(),
-        ));
-    }
+    // Consume the pending-install record BEFORE doing any work.  A
+    // `state` this server did not issue — or that was already consumed,
+    // or has expired — has no record, so the request is refused here and
+    // no token is minted and no row is written.  `org_id` comes from the
+    // record and is never read from the query string: that is what stops
+    // a callback from steering a credential write into another tenant.
+    //
+    // Residual, inherent to any OAuth install flow: a caller may start a
+    // legitimate install for their OWN tenant and hand the redirect to
+    // someone else, attaching that person's GitHub organization to the
+    // caller's tenant.  The provider's own consent screen is the control
+    // for that; the tenant is still one the caller was authorized for.
+    let pending = state.github_install_states.consume(&query.state)?;
+    let org_id = pending.org_id;
 
     // Resolve the GitHub API client.  Tests inject a
     // `MockGitHubApiClient` via `AppState::github_api_client` (set by
@@ -204,10 +225,12 @@ pub async fn install_callback(
     // Mirrors the Slack handler — the channel registry expects every
     // install to roll up under a row even when the install carries no
     // bot token of its own.
-    let tenant_ctx = TenantContext::new(
-        TenantId::new(&org_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid org_id in state: {e}")))?,
-    );
+    // `org_id` came out of the pending-install record, which only ever
+    // holds a tenant id `require_org_access` already validated, so a
+    // parse failure here is a server-side invariant break, not bad input.
+    let tenant_ctx = TenantContext::new(TenantId::new(&org_id).map_err(|e| {
+        ServerError::Internal(format!("pending install carried an invalid org_id: {e}"))
+    })?);
     let channel = state
         .channel_store
         .create(
@@ -423,16 +446,6 @@ pub async fn user_oauth_callback(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn parse_install_state(raw: &str) -> Result<(String, String), ServerError> {
-    let (jti, org_id) = raw
-        .split_once(':')
-        .ok_or_else(|| ServerError::BadRequest("malformed OAuth state".to_string()))?;
-    if jti.is_empty() || org_id.is_empty() {
-        return Err(ServerError::BadRequest("malformed OAuth state".to_string()));
-    }
-    Ok((jti.to_string(), org_id.to_string()))
-}
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")

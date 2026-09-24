@@ -160,7 +160,12 @@ repos:
         name: verify Yarn rejects altered package archives
         entry: just test-yarn-integrity
         language: system
-        files: ^(?:\.yarnrc\.yml|\.yarn/releases/.*|scripts/test_yarn_integrity\.py|Justfile|\.pre-commit-config\.yaml)$
+        # `yarn.lock` is in scope deliberately. The one bad checksum this
+        # policy exists to catch (@solidjs/start@1.2.0, suppressed for nine
+        # months by `checksumBehavior: ignore`) was introduced BY a lockfile
+        # regeneration, so a hook that ignores the lockfile cannot catch the
+        # next one. See bab678af43.
+        files: ^(?:\.yarnrc\.yml|\.yarn/releases/.*|scripts/test_yarn_integrity\.py|yarn\.lock|Justfile|\.pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: verify-cargo-lock-refresher

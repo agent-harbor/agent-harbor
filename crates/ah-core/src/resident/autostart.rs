@@ -815,7 +815,7 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
     Ok(format!(
         "[Unit]\n\
          Description={description}\n\
-         Documentation=https://github.com/SchellingPoint/agent-harbor\n\
+         Documentation=https://github.com/agent-harbor/agent-harbor\n\
          After=graphical-session.target\n\
          \n\
          [Service]\n\

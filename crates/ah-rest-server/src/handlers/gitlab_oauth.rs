@@ -39,72 +39,49 @@
 //! flow uses the start-token JWT itself (round-tripped via
 //! `POST /chat/start-tokens` for `network=gitlab`).
 
+use crate::chat_install_state::InstallStateStore;
 use crate::error::ServerError;
 use crate::state::AppState;
 use ah_bot_manager::{
-    CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams, JtiSeenSet,
+    CHAT_USER_BIND_SCOPE, ChannelStore, CreateChannelParams, CreateOrgInstallParams,
     StartTokenError, fresh_jti,
 };
 use ah_local_db::{TenantContext, TenantId};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 const GITLAB_CHANNEL_TYPE: &str = "gitlab";
 
-/// Per-JTI install context recorded by [`install_redirect`] and
-/// consumed by [`install_callback`].  Holds the OAuth credentials the
-/// callback needs to complete the `code` exchange (the install URL
-/// captures them up-front because GitLab's OAuth flow has no
-/// equivalent of GitHub's "installation_id" round-trip — every call
-/// authenticates with the per-tenant client_id/secret).
-#[derive(Debug, Clone)]
-struct GitLabInstallState {
-    org_id: String,
-    platform_base_url: String,
-    client_id: String,
-    client_secret: String,
-    inserted_at: Instant,
+/// Server-side payload recorded by [`install_redirect`] and recovered
+/// by [`install_callback`].  Holds the OAuth credentials the callback
+/// needs to complete the `code` exchange (the install request captures
+/// them up-front because GitLab's OAuth flow has no equivalent of
+/// GitHub's "installation_id" round-trip — every call authenticates
+/// with the per-tenant client_id/secret).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitLabInstallPayload {
+    /// Per-tenant GitLab base URL the callback performs its server-side
+    /// fetches against.  Re-validated on the callback side.
+    pub platform_base_url: String,
+    /// OAuth application client id used for the `code` exchange.
+    pub client_id: String,
+    /// OAuth application client secret used for the `code` exchange.
+    /// Held server-side only — this is why GitLab's `state` must be an
+    /// opaque handle and can never be a signed self-describing token.
+    pub client_secret: String,
 }
 
-/// In-memory store of pending install states.  Keyed by the JTI minted
-/// for the `state` parameter.  Entries TTL after 1 hour (the callback
-/// is expected to land within seconds, but slow OAuth redirects on
-/// shaky networks may take longer).
-#[derive(Debug, Default, Clone)]
-pub struct GitLabInstallStateStore {
-    inner: Arc<Mutex<HashMap<String, GitLabInstallState>>>,
-}
-
-impl GitLabInstallStateStore {
-    /// TTL for in-flight install states.
-    pub const TTL: Duration = Duration::from_secs(60 * 60);
-
-    /// Construct a fresh, empty store.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn insert(&self, jti: String, state: GitLabInstallState) {
-        let mut map = self.inner.lock().expect("gitlab install state lock");
-        // Opportunistic GC of expired entries.
-        let now = Instant::now();
-        map.retain(|_, v| now.duration_since(v.inserted_at) < Self::TTL);
-        map.insert(jti, state);
-    }
-
-    fn take(&self, jti: &str) -> Option<GitLabInstallState> {
-        let mut map = self.inner.lock().expect("gitlab install state lock");
-        map.remove(jti)
-    }
-}
+/// Store of pending GitLab install states.  See
+/// [`crate::chat_install_state`] for the security properties `consume`
+/// provides (proof of issuance, tenant binding, single use, expiry).
+pub type GitLabInstallStateStore = InstallStateStore<GitLabInstallPayload>;
 
 // ---------------------------------------------------------------------------
 // /chat/gitlab/install
@@ -149,6 +126,7 @@ pub async fn install_redirect_get(
 /// `POST /api/v1/chat/gitlab/install`.
 pub async fn install_redirect(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Json(query): Json<InstallRequest>,
 ) -> Result<Redirect, ServerError> {
     if query.org_id.trim().is_empty() {
@@ -168,6 +146,13 @@ pub async fn install_redirect(
         ));
     }
 
+    // The caller must be authenticated for the tenant they name:
+    // whatever tenant this endpoint accepts is the tenant whose DEK will
+    // encrypt the OAuth tokens the callback stores, so an unauthorized
+    // `org_id` here is a cross-tenant write.
+    let org_id = super::chat_install_access::require_org_access(&tenant, &query.org_id)?;
+    let tenant_ctx = TenantContext::new(org_id.clone());
+
     // SSRF guard: the callback will perform server-side fetches against
     // `platform_base_url`.  Reject internal/non-https targets up-front so
     // a mis-scoped admin can't point the install at an internal host.
@@ -176,32 +161,18 @@ pub async fn install_redirect(
         state.config.allow_insecure_platform_urls,
     )?;
 
-    let tenant_ctx = TenantContext::new(
-        TenantId::new(&query.org_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid org_id: {e}")))?,
-    );
-
-    // Mint a fresh JTI used as the `state` parameter.  We mark it as
-    // used BEFORE the redirect so a replay of the same state from the
-    // callback path can be detected via `start_token_seen.mark_used`
-    // (an attacker who replays our redirect can't make the callback
-    // succeed twice — the second `mark_used` returns false).
-    //
-    // Note: we use a separate "consume" marker on the callback side
-    // (`gitlab-install-consume:<jti>`) so the install-redirect itself
-    // doesn't poison its own callback.  This mirrors the Slack +
-    // GitHub install handlers' pattern.
-    let jti = fresh_jti();
-
+    // Mint an opaque `state` bound server-side to the authorized tenant
+    // and to the credentials the callback needs.  The callback recovers
+    // both from the record, so it never trusts its own query string and
+    // cannot be driven by a `state` this server did not issue.
     let base = query.platform_base_url.trim_end_matches('/').to_string();
-    state.gitlab_install_states.insert(
-        jti.clone(),
-        GitLabInstallState {
-            org_id: query.org_id.clone(),
+    let jti = state.gitlab_install_states.issue(
+        org_id.as_str(),
+        tenant.org_id().as_str(),
+        GitLabInstallPayload {
             platform_base_url: base.clone(),
             client_id: query.client_id.clone(),
             client_secret: query.client_secret.clone(),
-            inserted_at: Instant::now(),
         },
     );
     crate::security_audit::SecurityAuditLogger::new(&state.db, &tenant_ctx)
@@ -269,24 +240,15 @@ pub async fn install_callback(
     State(state): State<AppState>,
     Query(query): Query<InstallCallbackQuery>,
 ) -> Result<Response, ServerError> {
-    // Validate the `state` parameter.  We mark a sentinel JTI keyed
-    // by the bare JTI half so the same `start_token_uses` table
-    // catches replays uniformly with the Slack/GitHub install
-    // handlers.
-    let consume_marker = format!("gitlab-install-consume:{}", query.state);
-    let fresh = state
-        .start_token_seen
-        .mark_used(&consume_marker)
-        .map_err(|e| ServerError::Internal(format!("start_token_uses.mark_used: {e}")))?;
-    if !fresh {
-        return Err(ServerError::BadRequest(
-            "OAuth install state already consumed (replay)".to_string(),
-        ));
-    }
-
-    let install_state = state.gitlab_install_states.take(&query.state).ok_or_else(|| {
-        ServerError::BadRequest("OAuth install state not found (expired or unknown)".to_string())
-    })?;
+    // Consume the pending-install record BEFORE exchanging the code.  A
+    // `state` this server did not issue — or that was already consumed,
+    // or has expired — has no record, so the request is refused here and
+    // no token is fetched and no row is written.  The tenant and the
+    // OAuth credentials both come from the record, never from the query
+    // string.
+    let pending = state.gitlab_install_states.consume(&query.state)?;
+    let install_state = pending.payload;
+    let record_org_id = pending.org_id;
 
     // SSRF guard (defence-in-depth): re-validate the base URL
     // immediately before the server-side token + user fetches.
@@ -357,10 +319,12 @@ pub async fn install_callback(
     let signing_secret = fresh_jti();
 
     // Create a tombstone `channels` row + the `chat_org_installs` row.
-    let tenant_ctx = TenantContext::new(
-        TenantId::new(&install_state.org_id)
-            .map_err(|e| ServerError::BadRequest(format!("invalid org_id in state: {e}")))?,
-    );
+    // The tenant comes from the pending-install record, which only ever
+    // holds a tenant id `require_org_access` already validated, so a
+    // parse failure here is a server-side invariant break, not bad input.
+    let tenant_ctx = TenantContext::new(TenantId::new(&record_org_id).map_err(|e| {
+        ServerError::Internal(format!("pending install carried an invalid org_id: {e}"))
+    })?);
 
     // Envelope-encrypt the OAuth tokens + client secret under the
     // tenant DEK before persisting them in `install_metadata` (mirrors
@@ -411,7 +375,7 @@ pub async fn install_callback(
             platform_org_id: user.username.clone(),
             platform_base_url: Some(install_state.platform_base_url.clone()),
             access_token_enc,
-            org_id: install_state.org_id.clone(),
+            org_id: record_org_id.clone(),
             installed_by_ah_user_id: user.username.clone(),
             install_metadata: Some(install_metadata),
             enterprise_id: None,
@@ -483,6 +447,7 @@ pub struct GatResponse {
 /// `POST /api/v1/chat/gitlab/install/gat`.
 pub async fn install_gat(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Json(req): Json<GatRequest>,
 ) -> Result<Json<GatResponse>, ServerError> {
     if req.group_access_token.trim().is_empty() {
@@ -491,18 +456,22 @@ pub async fn install_gat(
         ));
     }
 
-    let install = state
-        .chat_org_installs
-        .get_by_id(req.install_id)
-        .await
-        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_by_id: {e}")))?
-        .ok_or_else(|| ServerError::NotFound(format!("install {} not found", req.install_id)))?;
-    if install.channel_type != GITLAB_CHANNEL_TYPE {
-        return Err(ServerError::BadRequest(format!(
-            "install {} is type '{}', not 'gitlab'",
-            install.id, install.channel_type
-        )));
-    }
+    // This endpoint writes a caller-supplied Group Access Token into the
+    // matched install row, so resolving the row by its bare primary key
+    // was credential *injection* into whichever tenant happened to own
+    // that id. `chat_org_installs.id` is `INTEGER PRIMARY KEY
+    // AUTOINCREMENT` — small and sequential — so the id was never a
+    // secret to begin with. Resolve the install only inside the
+    // authenticated tenant and only for this network; a foreign or
+    // wrong-network id is reported exactly like a missing one, so the
+    // response cannot be used to enumerate other tenants' installs.
+    let install = super::chat_install_access::require_install(
+        &state,
+        &tenant,
+        GITLAB_CHANNEL_TYPE,
+        req.install_id,
+    )
+    .await?;
     let base_url = install
         .platform_base_url
         .clone()
@@ -1088,7 +1057,7 @@ fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
 async fn build_install_metadata(
     state: &AppState,
     tenant: &TenantContext,
-    install_state: &GitLabInstallState,
+    install_state: &GitLabInstallPayload,
     webhook_secret: &str,
     signing_secret: &str,
     oauth_access_token: &str,
@@ -1204,20 +1173,25 @@ pub struct WebhookRescueResponse {
 /// 6. Returns 200 with the rescue summary.
 pub async fn webhook_rescue(
     State(state): State<AppState>,
+    axum::Extension(tenant): axum::Extension<TenantContext>,
     Path(install_id): Path<i64>,
 ) -> Result<Json<WebhookRescueResponse>, ServerError> {
-    let install = state
-        .chat_org_installs
-        .get_by_id(install_id)
-        .await
-        .map_err(|e| ServerError::Internal(format!("chat_org_installs.get_by_id: {e}")))?
-        .ok_or_else(|| ServerError::NotFound(format!("install {install_id} not found")))?;
-    if install.channel_type != GITLAB_CHANNEL_TYPE {
-        return Err(ServerError::BadRequest(format!(
-            "install {install_id} is type '{}', not 'gitlab'",
-            install.channel_type
-        )));
-    }
+    // Despite the route name this endpoint is operator-invoked, not
+    // GitLab-invoked (see the runbook in
+    // `docs/operations/gitlab-cutover.md`), so it can and must carry the
+    // operator's session. It rotates the install's signing and webhook
+    // secrets, which silently breaks inbound delivery for whoever owns
+    // the row, and it spends that row's stored GAT against GitLab — so
+    // the sequential `install_id` in the path cannot be the
+    // authorization. Scope the lookup to the authenticated tenant and
+    // this network.
+    let install = super::chat_install_access::require_install(
+        &state,
+        &tenant,
+        GITLAB_CHANNEL_TYPE,
+        install_id,
+    )
+    .await?;
 
     let metadata = install.metadata_json();
     let scope = metadata.get("webhook_scope").and_then(|v| v.as_str()).unwrap_or("group");

@@ -115,14 +115,20 @@ per-install.
 ```bash
 curl -X POST https://<ah-instance>/api/v1/chat/zulip/install \
   -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <ah-api-key>' \
   -d '{
-    "tenant_id": "<tenant-id>",
+    "org_id": "<tenant-id>",
     "base_url": "https://<realm>",
     "bot_email": "agent-harbor-bot@<realm>",
     "bot_api_key": "<api-key-from-§2.5>",
     "bot_full_name": "Agent Harbor"
   }'
 ```
+
+The `org_id` in the body must be the tenant the credential in
+`Authorization` is authenticated for; naming another tenant is
+refused with 403. It is that tenant's data-encryption key that wraps
+the secrets above, so the parameter cannot be taken on trust.
 
 The handler:
 

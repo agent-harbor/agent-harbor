@@ -205,11 +205,12 @@ pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 pub use session_obligations::{
     ActivationPayloadIdentity, ActivationPayloadSource, AllocatedStart, AllocationFence,
     AllocationFenceAbsenceProof, ContinuationAdmission, ContinuationAdmissionResult,
-    ContinuationApproval, ContinuationEffectIds, ExecutionIdentity, ForkAdmission, LaunchFence,
-    LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
-    NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
-    PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority,
-    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
+    ContinuationApproval, ContinuationEffectIds, ExecutionIdentity, ForkAdmission,
+    HOSTED_SESSION_SUPERVISION_LEDGER_TABLES, LaunchFence, LaunchFenceAbsenceProof,
+    LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdentities,
+    NewSessionObligation, ObligationManagementMode, PayloadPinState, PrerequisiteReadyProof,
+    RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
+    RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
     StartEffects, StartPhase, StoredContinuationOperation,
 };

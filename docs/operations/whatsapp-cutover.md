@@ -155,9 +155,10 @@ With §1-§5 complete, register the install via AH's REST API:
 ```bash
 curl -X POST https://<ah-instance>/api/v1/chat/whatsapp/install \
   -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <ah-api-key>' \
   -d @- <<EOF
 {
-  "tenant_id": "<your-tenant-id>",
+  "org_id": "<your-tenant-id>",
   "phone_number_id": "<phone_number_id from §5>",
   "business_account_id": "<wabai from §5>",
   "access_token": "<token from §4>",
@@ -182,6 +183,12 @@ URL. Copy the webhook URL for §6 step 2.
 Internally AH calls `GET /v18.0/<phone_number_id>` with the bearer
 token to validate the credentials. A 401 / 403 surfaces as a 400
 response with a diagnostic — re-check §4 / §5 if you see that.
+
+The `org_id` in the body must be the tenant the credential in
+`Authorization` is authenticated for; naming another tenant is refused
+with 403, before the Cloud API is contacted at all. It is that tenant's
+data-encryption key that wraps the access token and app secret, so the
+parameter cannot be taken on trust.
 
 ### 6.1 Wire the webhook with Meta
 
@@ -214,7 +221,10 @@ response with a diagnostic — re-check §4 / §5 if you see that.
    `send_unbound_hint` text pointing you to the binding instructions.
 4. Spot-check the
    `GET /api/v1/chat/whatsapp/metrics?install_id=<id>` endpoint —
-   `session_messages_sent` should be ≥ 1.
+   `session_messages_sent` should be ≥ 1. The request needs an
+   `Authorization` credential for the tenant that owns `<id>`; another
+   tenant's install id returns 404, because the counters describe that
+   tenant's messaging volume.
 
 ## 7. Production cutover
 

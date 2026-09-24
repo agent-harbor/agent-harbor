@@ -1515,3 +1515,745 @@ async fn migrator_forces_tenant_isolation_on_durable_session_delivery_operations
     drop_database(&admin_url, &database).await;
     drop_bridge_roles(&admin_url, &names).await;
 }
+
+/// The four session-supervision ledger relations, with the key column each
+/// probe reads back and a minimal row shape accepted by the genesis schema.
+/// `$1` binds the row key and `$2` the owning organization.
+const SESSION_SUPERVISION_LEDGER_TABLES: &[(&str, &str, &str)] = &[
+    (
+        "executor_session_assignments",
+        "assignment_id",
+        "INSERT INTO executor_session_assignments (assignment_id, org_id, session_id, \
+             executor_id, profile_generation, execution_epoch, assignment_state, \
+             resource_intent_ids_json, assignment_json, created_at, updated_at) \
+         VALUES ($1, $2::uuid, $1, 'executor', 0, 0, 'intended', '[]', '{}', '0', '0')",
+    ),
+    (
+        "session_continuation_operations",
+        "operation_id",
+        "INSERT INTO session_continuation_operations (operation_id, org_id, source_session_id, \
+             source_execution_epoch, operation_kind, operation_state, initiator_json, \
+             target_profile_generation, target_profile_json, operation_json, \
+             root_idempotency_key, created_at, updated_at) \
+         VALUES ($1, $2::uuid, $1, 0, 'profile_transition', 'preflight', '{}', 0, '{}', '{}', \
+                 $1, '0', '0')",
+    ),
+    (
+        "session_obligations",
+        "obligation_id",
+        "INSERT INTO session_obligations (obligation_id, org_id, session_id, launch_surface_id, \
+             management_mode, desired_progress, observed_execution, admitted_at, updated_at) \
+         VALUES ($1, $2::uuid, $1, 'test:ledger-rls', 'legacy_unmanaged', 'suspended', \
+                 'absent', '0', '0')",
+    ),
+    (
+        "session_recovery_attempts",
+        "recovery_attempt_id",
+        "INSERT INTO session_recovery_attempts (recovery_attempt_id, org_id, session_id, \
+             execution_epoch, attempt_number, cause, state, effect_idempotency_key, \
+             created_at, updated_at) \
+         VALUES ($1, $2::uuid, $1, 0, 1, 'agent_crash', 'planned', $1, '0', '0')",
+    ),
+];
+
+/// Begin a transaction that acts exactly like a signed hosted request: the
+/// restricted request role with a verified organization context.
+async fn signed_request_transaction(
+    pool: &PgPool,
+    names: &PgNames,
+    org_id: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut transaction = pool.begin().await.expect("begin signed request probe");
+    let mac: Vec<u8> = sqlx::query_scalar(&format!("SELECT {}.context_mac($1)", names.sec_schema))
+        .bind(org_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("derive signed org proof");
+    sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+        .execute(&mut *transaction)
+        .await
+        .expect("assume request role");
+    sqlx::query(&format!(
+        "SELECT {}.set_org_context($1, $2)",
+        names.sec_schema
+    ))
+    .bind(org_id)
+    .bind(mac)
+    .execute(&mut *transaction)
+    .await
+    .expect("install signed request org context");
+    transaction
+}
+
+/// Begin a transaction as one NOLOGIN/LOGIN serving role without org context.
+async fn role_transaction(pool: &PgPool, role: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut transaction = pool.begin().await.expect("begin role probe");
+    sqlx::query(&format!("SET LOCAL ROLE {role}"))
+        .execute(&mut *transaction)
+        .await
+        .expect("assume serving role");
+    transaction
+}
+
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_session_supervision_ledgers() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_session_supervision_ledgers");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_ledger_rls_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_ledger_drift_{}", uniq());
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("migrate session-supervision ledgers with hosted policy convergence");
+    assert_no_migrator_sessions(&url).await;
+
+    // Seed the drift an older rollout or a manual repair could leave behind:
+    // RLS switched off, a stale permissive policy that would OR around tenant
+    // isolation, and direct grants to PUBLIC, an unknown role, the platform
+    // worker and excess request authority.
+    let drift = admin_pool(&url).await;
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&drift)
+        .await
+        .expect("create stale ledger grantee");
+    for (table, _, _) in SESSION_SUPERVISION_LEDGER_TABLES {
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY; \
+             ALTER TABLE {table} DISABLE ROW LEVEL SECURITY; \
+             CREATE POLICY stale_permissive_ledger_policy ON {table} \
+               USING (true) WITH CHECK (true); \
+             GRANT ALL ON TABLE {table} TO {drift_role}; \
+             GRANT SELECT ON TABLE {table} TO PUBLIC; \
+             GRANT SELECT, INSERT ON TABLE {table} TO {worker}; \
+             GRANT DELETE, TRUNCATE ON TABLE {table} TO {request}",
+            worker = names.worker,
+            request = names.request,
+        ))
+        .execute(&drift)
+        .await
+        .unwrap_or_else(|error| panic!("seed ledger drift on {table}: {error}"));
+    }
+    drift.close().await;
+    // Keep the result: when a ledger is missing from the pre-platform pass,
+    // the platform's exact worker-authority audit refuses the drift, and the
+    // posture comparison below names the relation that was not converged.
+    let reconverged = run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await;
+    assert_no_migrator_sessions(&url).await;
+
+    let inspect = admin_pool(&url).await;
+    let mut posture = Vec::new();
+    for (table, _, _) in SESSION_SUPERVISION_LEDGER_TABLES {
+        let (enabled, forced, tenant_policy_exact): (bool, bool, bool) = sqlx::query_as(
+            "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                      WHERE policy.polrelid = relation.oid \
+                        AND policy.polname = 'ah_tenant_isolation' \
+                        AND policy.polcmd = '*' AND policy.polpermissive \
+                        AND policy.polroles = '{0}'::oid[] \
+                        AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                            = format('org_id::text=%s.current_org_id', $2::text) \
+                        AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), \
+                                      ' ()', '') \
+                            = format('org_id::text=%s.current_org_id', $2::text)) \
+             FROM pg_catalog.pg_class relation \
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+             WHERE namespace.nspname = 'public' AND relation.relname = $1",
+        )
+        .bind(table)
+        .bind(&names.sec_schema)
+        .fetch_one(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("inspect ledger RLS posture of {table}: {error}"));
+        let mut policies: Vec<String> = sqlx::query_scalar(
+            "SELECT policy.polname::text FROM pg_catalog.pg_policy policy \
+             WHERE policy.polrelid = format('public.%I', $1::text)::regclass",
+        )
+        .bind(table)
+        .fetch_all(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("inspect ledger policies of {table}: {error}"));
+        policies.sort();
+        let mut acl: Vec<String> = sqlx::query_scalar(
+            "SELECT (CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                          ELSE pg_get_userbyid(privilege.grantee)::text END) \
+                    || ':' || privilege.privilege_type \
+                    || CASE WHEN privilege.is_grantable THEN ':grantable' ELSE '' END \
+             FROM pg_catalog.pg_class relation \
+             CROSS JOIN LATERAL aclexplode(COALESCE( \
+               relation.relacl, acldefault('r', relation.relowner))) privilege \
+             WHERE relation.oid = format('public.%I', $1::text)::regclass \
+               AND privilege.grantee <> relation.relowner",
+        )
+        .bind(table)
+        .fetch_all(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("inspect ledger ACL of {table}: {error}"));
+        acl.sort();
+        posture.push(format!(
+            "{table}: enabled={enabled} forced={forced} policies={policies:?} \
+             tenant_policy_exact={tenant_policy_exact} acl={acl:?}"
+        ));
+    }
+    let mut expected_acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+        format!("{}:UPDATE", names.request),
+    ];
+    expected_acl.sort();
+    let expected_policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    let expected_posture = SESSION_SUPERVISION_LEDGER_TABLES
+        .iter()
+        .map(|(table, _, _)| {
+            format!(
+                "{table}: enabled=true forced=true policies={expected_policies:?} \
+                 tenant_policy_exact=true acl={expected_acl:?}"
+            )
+        })
+        .collect::<Vec<_>>();
+    log.record(format!("reconverged={reconverged:?} posture={posture:#?}"));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, slug) in [(&org_a, "ledger-org-a"), (&org_b, "ledger-org-b")] {
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES ($1::uuid, $2, $2, 'active')",
+        )
+        .bind(org_id)
+        .bind(format!("{slug}-{}", uniq()))
+        .execute(&inspect)
+        .await
+        .expect("seed ledger organization");
+    }
+    for (table, _, insert) in SESSION_SUPERVISION_LEDGER_TABLES {
+        for (key, org_id) in [("ledger-a", &org_a), ("ledger-b", &org_b)] {
+            sqlx::query(insert)
+                .bind(key)
+                .bind(org_id)
+                .execute(&inspect)
+                .await
+                .unwrap_or_else(|error| panic!("seed {key} into {table}: {error}"));
+        }
+    }
+
+    let mut observed = Vec::new();
+    for (table, key_column, insert) in SESSION_SUPERVISION_LEDGER_TABLES {
+        let select = format!("SELECT {key_column} FROM {table} ORDER BY 1");
+
+        let mut request = signed_request_transaction(&inspect, &names, &org_a).await;
+        let request_visible: Vec<String> = sqlx::query_scalar(&select)
+            .fetch_all(&mut *request)
+            .await
+            .unwrap_or_else(|error| panic!("signed request read of {table}: {error}"));
+        let own_insert = sqlx::query(insert)
+            .bind("ledger-a-request")
+            .bind(&org_a)
+            .execute(&mut *request)
+            .await
+            .map(|_| ());
+        request.rollback().await.expect("rollback signed request read probe");
+
+        let mut request = signed_request_transaction(&inspect, &names, &org_a).await;
+        let cross_org_insert = sqlx::query(insert)
+            .bind("ledger-b-request")
+            .bind(&org_b)
+            .execute(&mut *request)
+            .await
+            .map(|_| ());
+        request.rollback().await.expect("rollback cross-org insert probe");
+
+        let mut request = signed_request_transaction(&inspect, &names, &org_a).await;
+        let cross_org_update = sqlx::query(&format!(
+            "UPDATE {table} SET updated_at = 'request-probe' WHERE org_id = $1::uuid"
+        ))
+        .bind(&org_b)
+        .execute(&mut *request)
+        .await
+        .map(|done| done.rows_affected());
+        request.rollback().await.expect("rollback cross-org update probe");
+
+        let mut request = signed_request_transaction(&inspect, &names, &org_a).await;
+        let request_delete = sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *request)
+            .await
+            .map(|done| done.rows_affected());
+        request.rollback().await.expect("rollback request delete probe");
+
+        let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+        let maintenance_without_context: Vec<String> = sqlx::query_scalar(&select)
+            .fetch_all(&mut *maintenance)
+            .await
+            .unwrap_or_else(|error| panic!("closed maintenance read of {table}: {error}"));
+        sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+            .execute(&mut *maintenance)
+            .await
+            .expect("enable audited maintenance context");
+        let maintenance_visible: Vec<String> = sqlx::query_scalar(&select)
+            .fetch_all(&mut *maintenance)
+            .await
+            .unwrap_or_else(|error| panic!("gated maintenance read of {table}: {error}"));
+        let maintenance_insert = sqlx::query(insert)
+            .bind("ledger-maintenance")
+            .bind(&org_b)
+            .execute(&mut *maintenance)
+            .await
+            .map(|_| ());
+        maintenance.rollback().await.expect("rollback maintenance probe");
+
+        let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+        let platform_worker_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *platform_worker).await;
+        platform_worker.rollback().await.expect("rollback platform worker probe");
+
+        let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+        let delivery_worker_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *direct_worker).await;
+        direct_worker.rollback().await.expect("rollback delivery worker probe");
+
+        observed.push(format!(
+            "{table}: request_visible={request_visible:?} own_insert_ok={} \
+             cross_org_insert_denied={} cross_org_update={cross_org_update:?} \
+             request_delete_denied={} maintenance_without_context={maintenance_without_context:?} \
+             maintenance_visible={maintenance_visible:?} maintenance_insert_denied={} \
+             platform_worker_denied={} delivery_worker_denied={}",
+            own_insert.is_ok(),
+            cross_org_insert.is_err(),
+            request_delete.is_err(),
+            maintenance_insert.is_err(),
+            platform_worker_read.is_err(),
+            delivery_worker_read.is_err(),
+        ));
+        log.record(format!(
+            "{table}: own_insert={own_insert:?} cross_org_insert={cross_org_insert:?} \
+             request_delete={request_delete:?} maintenance_insert={maintenance_insert:?} \
+             platform_worker_read={platform_worker_read:?} \
+             delivery_worker_read={delivery_worker_read:?}"
+        ));
+    }
+    let expected_observed = SESSION_SUPERVISION_LEDGER_TABLES
+        .iter()
+        .map(|(table, _, _)| {
+            format!(
+                "{table}: request_visible=[\"ledger-a\"] own_insert_ok=true \
+                 cross_org_insert_denied=true cross_org_update=Ok(0) \
+                 request_delete_denied=true maintenance_without_context=[] \
+                 maintenance_visible=[\"ledger-a\", \"ledger-b\"] maintenance_insert_denied=true \
+                 platform_worker_denied=true delivery_worker_denied=true"
+            )
+        })
+        .collect::<Vec<_>>();
+    log.record(format!("observed={observed:#?}"));
+    inspect.close().await;
+
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+    let cluster_admin = admin_pool(&admin_url).await;
+    sqlx::raw_sql(&format!("DROP ROLE {drift_role}"))
+        .execute(&cluster_admin)
+        .await
+        .expect("drop stale ledger grantee");
+    cluster_admin.close().await;
+
+    assert_eq!(
+        posture, expected_posture,
+        "every session-supervision ledger must converge to forced tenant RLS with exactly \
+         the tenant and gated maintenance policies and the exact direct ACL"
+    );
+    reconverged.expect("re-converge session-supervision ledger policy and ACL drift");
+    assert_eq!(
+        observed, expected_observed,
+        "session-supervision ledgers must deny cross-tenant access at the database"
+    );
+}
+
+/// Column names that make a relation tenant-scoped for the hosted forced-RLS
+/// rule in `specs/State-Persistence.md` ("Hosted forced-RLS /
+/// security-scoped-tables coverage"). `tenant` is included because
+/// `issued_svids` names its tenant column that way.
+const TENANT_SCOPE_COLUMNS: &[&str] = &["org_id", "owner_org_id", "tenant_id", "tenant"];
+
+/// KNOWN-GAP LIST. Every `public` relation with a [`TENANT_SCOPE_COLUMNS`]
+/// column that a `full-current` migration leaves WITHOUT forced tenant RLS.
+///
+/// `specs/State-Persistence.md` requires every tenant-scoped table to be
+/// registered in the hosted forced-RLS set, and says an unregistered one fails
+/// the hosted boot assertion. That catalog-wide assertion does not exist yet:
+/// the platform boot check only walks its own registry. Meanwhile the platform
+/// grants the request login DML on every public table, so each entry below is
+/// cross-tenant reachable through the request login unless its accessor code
+/// says otherwise.
+///
+/// This list is a debt ledger, NOT an allow-list, and it may only SHRINK:
+///
+/// * a listed table that gains ENABLE+FORCE RLS fails
+///   [`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap`] until
+///   its entry is removed here;
+/// * a new tenant-column table that is not forced fails the same test. The fix
+///   is to converge it (the platform registry and `rls.sql`, or ah-migrate's
+///   `converge_forced_tenant_isolation`) and add a product boot posture check
+///   in `crates/ah-rest-server/src/dependencies.rs`. Adding an entry here
+///   instead needs an explicit security review.
+///
+/// Kept sorted by table name; each reason is the one-line blocker.
+const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
+    (
+        "agents",
+        "base-local AgentStore; no hosted accessor yet, forced floor not converged",
+    ),
+    (
+        "cloud_image_intents",
+        "hosted read in handlers/starting_points.rs is unsigned; port before forcing",
+    ),
+    (
+        "drafts",
+        "accessors already use signed begin_tenant_tx; forced RLS not converged yet",
+    ),
+    (
+        "events",
+        "only the signed admin-api usage count reads it; forced RLS not converged yet",
+    ),
+    (
+        "executor_gateways",
+        "nullable org_id and unsigned placement readers; gateway role design pending",
+    ),
+    (
+        "fs_snapshots",
+        "FsSnapshotStore reads/writes on the unsigned request pool; store port pending",
+    ),
+    (
+        "image_gc_reconciliation_runs",
+        "hosted read in handlers/starting_points.rs is unsigned; port before forcing",
+    ),
+    (
+        "instance_leases",
+        "platform orchestrator lease statements are unsigned; platform registry pending",
+    ),
+    (
+        "issued_svids",
+        "tenant column is named `tenant`; placement authority join, role design pending",
+    ),
+    (
+        "login_requests",
+        "LoginRequestStore runs unsigned from handlers/login.rs; store port pending",
+    ),
+    (
+        "operations",
+        "durable-HA outbox with no hosted accessor; forced floor not converged",
+    ),
+    (
+        "org_cell_route_cache",
+        "M9 cell directory with no hosted accessor; forced floor not converged",
+    ),
+    (
+        "org_cell_route_history",
+        "M9 cell directory with no hosted accessor; forced floor not converged",
+    ),
+    (
+        "org_cell_routes",
+        "M9 cell directory with no hosted accessor; forced floor not converged",
+    ),
+    (
+        "org_deletion_jobs",
+        "platform org-deletion saga, deliberately unregistered; cross-org sweeper",
+    ),
+    (
+        "org_executor_policies",
+        "unsigned get_or_default reads would fail open under RLS; port pending",
+    ),
+    (
+        "policy_decision_log",
+        "unsigned append/count path; request grant must narrow to SELECT+INSERT",
+    ),
+    (
+        "resource_intents",
+        "nullable owner_org_id, unsigned ResourceIntentStore, cross-org reaper",
+    ),
+    (
+        "runtimes",
+        "base-local RuntimeStore; no hosted accessor yet, forced floor not converged",
+    ),
+    (
+        "shards",
+        "durable-HA shard ownership with no hosted accessor; forced floor pending",
+    ),
+    (
+        "share_grants",
+        "bearer tokens resolved cross-org by design; definer resolver + store port",
+    ),
+    (
+        "start_token_uses",
+        "worker-direct JTI anti-replay table kept out of org RLS; request grant open",
+    ),
+    (
+        "vault_devices",
+        "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
+    ),
+    (
+        "vault_objects",
+        "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
+    ),
+    (
+        "vault_team_members",
+        "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
+    ),
+    (
+        "workspaces",
+        "platform team-management handlers are unsigned; platform port pending",
+    ),
+];
+
+/// One `public` relation carrying a tenant-scope column, as the catalog shows
+/// it after `full-current`.
+struct TenantRelationPosture {
+    name: String,
+    kind: String,
+    tenant_columns: String,
+    rls: bool,
+    forced: bool,
+    tenant_policy: bool,
+    request_privileges: Vec<String>,
+}
+
+impl TenantRelationPosture {
+    fn describe(&self) -> String {
+        format!(
+            "{} (relkind={} columns={} rls={} forced={} ah_tenant_isolation={} \
+             request_privileges={:?})",
+            self.name,
+            self.kind,
+            self.tenant_columns,
+            self.rls,
+            self.forced,
+            self.tenant_policy,
+            self.request_privileges
+        )
+    }
+}
+
+/// Catalog guardrail for the hosted forced-RLS rule in
+/// `specs/State-Persistence.md`: after `full-current`, every `public` relation
+/// with a tenant-scope column is either ENABLE+FORCE RLS with an
+/// `ah_tenant_isolation` policy, or listed in [`KNOWN_TENANT_RLS_GAPS`]. The
+/// list can only shrink: a listed table that becomes forced fails until its
+/// entry is removed. This test changes no table; it pins today's posture so a
+/// regression, or a new unsecured tenant table, cannot land silently.
+///
+/// It also records, for visibility only, the relations with NO tenant column
+/// on which the request login holds DML without RLS. Session-child tables
+/// such as `event_append_log` are scoped only through their parent's id.
+#[tokio::test]
+async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
+    let mut log = TestLog::new("every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_rls_guard_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform catalog and the product tables share
+    // `public`, so the platform's registry-driven RLS pass reaches the
+    // product relations exactly as it does in a hosted deployment.
+    let names = platform_names_in_product_schema(&uniq());
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("full-current migration for the tenant RLS guardrail");
+    assert_no_migrator_sessions(&url).await;
+
+    let inspect = admin_pool(&url).await;
+    let tenant_columns: Vec<String> =
+        TENANT_SCOPE_COLUMNS.iter().map(|column| (*column).to_string()).collect();
+    type TenantRelationRow = (String, String, String, bool, bool, bool, Vec<String>);
+    let rows: Vec<TenantRelationRow> = sqlx::query_as(
+        "SELECT relation.relname::text, relation.relkind::text, \
+                (SELECT string_agg(attribute.attname::text, ',' ORDER BY attribute.attname) \
+                   FROM pg_catalog.pg_attribute attribute \
+                   WHERE attribute.attrelid = relation.oid AND attribute.attnum > 0 \
+                     AND NOT attribute.attisdropped \
+                     AND attribute.attname = ANY($1::text[])), \
+                relation.relrowsecurity, relation.relforcerowsecurity, \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                  WHERE policy.polrelid = relation.oid \
+                    AND policy.polname = 'ah_tenant_isolation'), \
+                ARRAY(SELECT privilege \
+                  FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']::text[]) privilege \
+                  WHERE has_table_privilege($2, relation.oid, privilege)) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         WHERE namespace.nspname = 'public' AND relation.relkind IN ('r', 'p') \
+           AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute attribute \
+             WHERE attribute.attrelid = relation.oid AND attribute.attnum > 0 \
+               AND NOT attribute.attisdropped \
+               AND attribute.attname = ANY($1::text[])) \
+         ORDER BY relation.relname",
+    )
+    .bind(&tenant_columns)
+    .bind(&names.request)
+    .fetch_all(&inspect)
+    .await
+    .expect("enumerate public tenant-column relations");
+    let relations: Vec<TenantRelationPosture> = rows
+        .into_iter()
+        .map(
+            |(name, kind, tenant_columns, rls, forced, tenant_policy, request_privileges)| {
+                TenantRelationPosture {
+                    name,
+                    kind,
+                    tenant_columns,
+                    rls,
+                    forced,
+                    tenant_policy,
+                    request_privileges,
+                }
+            },
+        )
+        .collect();
+
+    // Visibility only (not enforced): relations without any tenant column
+    // that the request login can modify without RLS. Their tenant scoping is
+    // purely by parent id, so they fall outside the column predicate above.
+    let untenanted_request_dml: Vec<(String, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT relation.relname::text, \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_attribute attribute \
+                  WHERE attribute.attrelid = relation.oid AND attribute.attnum > 0 \
+                    AND NOT attribute.attisdropped AND attribute.attname = 'session_id'), \
+                ARRAY(SELECT privilege \
+                  FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']::text[]) privilege \
+                  WHERE has_table_privilege($2, relation.oid, privilege)) \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         WHERE namespace.nspname = 'public' AND relation.relkind IN ('r', 'p') \
+           AND NOT relation.relrowsecurity \
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute attribute \
+             WHERE attribute.attrelid = relation.oid AND attribute.attnum > 0 \
+               AND NOT attribute.attisdropped \
+               AND attribute.attname = ANY($1::text[])) \
+           AND (has_table_privilege($2, relation.oid, 'INSERT') \
+             OR has_table_privilege($2, relation.oid, 'UPDATE') \
+             OR has_table_privilege($2, relation.oid, 'DELETE')) \
+         ORDER BY relation.relname",
+    )
+    .bind(&tenant_columns)
+    .bind(&names.request)
+    .fetch_all(&inspect)
+    .await
+    .expect("enumerate untenanted relations with request DML");
+    inspect.close().await;
+
+    let mut violations = Vec::new();
+    for pair in KNOWN_TENANT_RLS_GAPS.windows(2) {
+        if pair[0].0 >= pair[1].0 {
+            violations.push(format!(
+                "KNOWN_TENANT_RLS_GAPS must stay sorted and unique: `{}` precedes `{}`",
+                pair[0].0, pair[1].0
+            ));
+        }
+    }
+    for (table, reason) in KNOWN_TENANT_RLS_GAPS {
+        if reason.trim().is_empty() {
+            violations.push(format!(
+                "KNOWN_TENANT_RLS_GAPS entry `{table}` has no reviewed reason"
+            ));
+        }
+        if !relations.iter().any(|relation| relation.name == *table) {
+            violations.push(format!(
+                "STALE GAP `{table}`: no public relation with a tenant column \
+                 {TENANT_SCOPE_COLUMNS:?} has this name any more. Remove the entry from \
+                 KNOWN_TENANT_RLS_GAPS; the known-gap list may only shrink."
+            ));
+        }
+    }
+
+    let mut covered = Vec::new();
+    let mut known_gaps = Vec::new();
+    for relation in &relations {
+        let gap = KNOWN_TENANT_RLS_GAPS.iter().find(|(table, _)| *table == relation.name.as_str());
+        let forced = relation.rls && relation.forced;
+        match gap {
+            Some((_, reason)) if forced => violations.push(format!(
+                "NOW FORCED `{}`: this known gap now has ENABLE+FORCE RLS. Remove it from \
+                 KNOWN_TENANT_RLS_GAPS in crates/ah-migrate/tests/migration_pg.rs (the \
+                 known-gap list may only shrink) and give it a product boot posture check \
+                 in crates/ah-rest-server/src/dependencies.rs. Recorded reason was: {reason}",
+                relation.describe()
+            )),
+            Some((_, reason)) => known_gaps.push(format!("{} -- {reason}", relation.describe())),
+            None if forced && relation.tenant_policy => covered.push(relation.describe()),
+            None => violations.push(format!(
+                "UNCOVERED `{}`: a tenant-column relation that is neither ENABLE+FORCE RLS \
+                 with an `ah_tenant_isolation` policy nor a reviewed known gap. Converge it \
+                 to forced tenant RLS (the platform registry and rls.sql tenant_tables[], or \
+                 ah-migrate's converge_forced_tenant_isolation) and add its boot posture \
+                 check in crates/ah-rest-server/src/dependencies.rs. KNOWN_TENANT_RLS_GAPS \
+                 is a shrinking debt ledger, not an allow-list: adding to it needs explicit \
+                 security review.",
+                relation.describe()
+            )),
+        }
+    }
+
+    log.record(format!(
+        "tenant-column relations={} covered={} known_gaps={} (list size {})",
+        relations.len(),
+        covered.len(),
+        known_gaps.len(),
+        KNOWN_TENANT_RLS_GAPS.len()
+    ));
+    log.record(format!("covered={covered:#?}"));
+    log.record(format!("known_gaps={known_gaps:#?}"));
+    let (session_children, other_untenanted): (Vec<_>, Vec<_>) = untenanted_request_dml
+        .iter()
+        .partition(|(_, has_session_id, _)| *has_session_id);
+    log.record(format!(
+        "REPORT (not enforced): {} relation(s) with no tenant column where the request \
+         login holds DML without RLS; {} of them are session-child tables keyed by \
+         session_id",
+        untenanted_request_dml.len(),
+        session_children.len()
+    ));
+    log.record(format!(
+        "untenanted session-child request privileges={:#?}",
+        session_children
+            .iter()
+            .map(|(name, _, privileges)| format!("{name} request={privileges:?}"))
+            .collect::<Vec<_>>()
+    ));
+    log.record(format!(
+        "untenanted other request privileges={:#?}",
+        other_untenanted
+            .iter()
+            .map(|(name, _, privileges)| format!("{name} request={privileges:?}"))
+            .collect::<Vec<_>>()
+    ));
+    log.record(format!("violations={violations:#?}"));
+
+    drop_database(&admin_url, &database).await;
+    drop_bridge_roles(&admin_url, &names).await;
+
+    assert!(
+        violations.is_empty(),
+        "tenant RLS guardrail failed with {} violation(s). specs/State-Persistence.md \
+         (\"Hosted forced-RLS / security-scoped-tables coverage\") requires every table with \
+         tenant-scoped rows to be registered and enforced under forced RLS; a table absent \
+         from the registry must fail the hosted boot assertion.\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}

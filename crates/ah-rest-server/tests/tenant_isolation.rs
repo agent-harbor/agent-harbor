@@ -14,6 +14,14 @@
 //! - test_api_cross_tenant_by_id_returns_404: Cross-tenant access returns 404
 //! - test_api_list_only_shows_tenant_tasks: List operations are tenant-scoped
 
+// Embedded fixtures shared with the per-network suites. `fake_imap` is a
+// pure-Rust IMAP listener, and `ErgoFixture` spawns the real `ergo` IRC
+// server the devshell provides — both are needed so the same-tenant
+// control below genuinely completes an install rather than merely
+// clearing the authorization gate.
+mod email_fixtures;
+mod irc_fixtures;
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -154,11 +162,22 @@ async fn spawn_server_with_config(config: ServerConfig) -> (String, JoinHandle<(
 }
 
 async fn spawn_server_with_state(config: ServerConfig) -> (String, JoinHandle<()>, AppState) {
+    spawn_server_with_state_mutator(config, |_| {}).await
+}
+
+/// Same as [`spawn_server_with_state`], but lets the caller adjust the
+/// assembled [`AppState`] before the router is built — used to inject a
+/// scripted upstream API client or a short-TTL store.
+async fn spawn_server_with_state_mutator(
+    config: ServerConfig,
+    mutate: impl FnOnce(&mut AppState),
+) -> (String, JoinHandle<()>, AppState) {
     let mut config = config;
     config.bind_addr = "127.0.0.1:0".parse().expect("bind addr");
 
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
-    let state = deps.into_state();
+    let mut state = deps.into_state();
+    mutate(&mut state);
     let server = Server::with_state(config, state.clone()).await.expect("server");
     let bound = server.bind().await.expect("server bind");
     let addr = bound.local_addr();
@@ -6089,4 +6108,1600 @@ async fn irc_install_revocation_is_tenant_scoped() {
 #[tokio::test]
 async fn zulip_install_revocation_is_tenant_scoped() {
     assert_chat_install_revocation_is_scoped("zulip").await;
+}
+
+// ---------------------------------------------------------------------------
+// Chat / forge OAuth install `state` binding
+// ---------------------------------------------------------------------------
+//
+// The install-redirect endpoints take the target tenant as a request
+// parameter and the install callbacks are reached by a browser redirect
+// from the third-party provider, so every value a callback sees is
+// attacker-controlled. Two invariants have to hold, and both are about
+// *which tenant owns the credential that gets stored*, not about status
+// codes:
+//
+// 1. A callback must refuse a `state` this server did not issue. There is
+//    no other point in the flow where the server learns that the install
+//    it is completing is one it started.
+// 2. The tenant a callback writes under must come from the server-side
+//    record made at issue time, never from the callback's own input.
+//
+// The tests below assert the stored row's tenant and, for Slack, which
+// tenant's DEK the token actually decrypts under — a status-code-only
+// assertion would pass even if the write landed in the wrong tenant.
+
+/// Tenant that legitimately starts installs in these tests.
+const INSTALL_ORG_A: &str = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+/// Foreign tenant that must never end up owning A's installation.
+const INSTALL_ORG_B: &str = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+
+const GH_APP_SLUG_FIXTURE: &str = "agent-harbor-test";
+const GH_INSTALLATION_ID: u64 = 4_242;
+const GH_ORG_LOGIN: &str = "acme-inc";
+
+const SLACK_CLIENT_ID_FIXTURE: &str = "slack-client-id";
+const SLACK_CLIENT_SECRET_FIXTURE: &str = "slack-client-secret";
+const SLACK_TEAM_ID_FIXTURE: &str = "T-INSTALL";
+const SLACK_BOT_TOKEN_FIXTURE: &str = "xoxb-install-token";
+
+/// A multi-tenant server config with the GitHub App + Slack OAuth
+/// fixtures wired, so the install endpoints are reachable rather than
+/// short-circuiting on `NotImplemented`.
+fn install_flow_config(slack_oauth_base_url: &str) -> ServerConfig {
+    ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        github_app_slug: Some(GH_APP_SLUG_FIXTURE.to_string()),
+        slack_client_id: Some(SLACK_CLIENT_ID_FIXTURE.to_string()),
+        slack_client_secret: Some(SLACK_CLIENT_SECRET_FIXTURE.to_string()),
+        slack_oauth_base_url: slack_oauth_base_url.to_string(),
+        slack_oauth_redirect_uri: "https://example.test/api/v1/chat/slack/oauth-callback"
+            .to_string(),
+        ..Default::default()
+    }
+}
+
+/// A client that does not follow redirects, so the `Location` header of
+/// an install-redirect is observable.
+fn no_redirect_client() -> Client {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("http client")
+}
+
+/// Extract and percent-decode the `state` query parameter of an install
+/// redirect's `Location` header.
+fn state_from_redirect(response: &reqwest::Response) -> String {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .expect("install redirect carries a Location header")
+        .to_str()
+        .expect("Location is valid UTF-8");
+    let raw = location
+        .split("state=")
+        .nth(1)
+        .and_then(|tail| tail.split('&').next())
+        .expect("Location carries a state parameter");
+    urlencoding::decode(raw).expect("state is percent-decoded").into_owned()
+}
+
+/// Drive `GET /chat/<network>/install?org_id=` as `caller` and return the
+/// raw response, so callers can assert either a redirect or a refusal.
+async fn start_install(
+    http: &Client,
+    base: &str,
+    network: &str,
+    org_id: &str,
+    caller: &str,
+) -> reqwest::Response {
+    http.get(format!(
+        "{base}/api/v1/chat/{network}/install?org_id={org_id}"
+    ))
+    .bearer_auth(create_jwt_token(Some(caller)))
+    .send()
+    .await
+    .expect("install redirect request")
+}
+
+/// `state` values a callback must refuse. Each is shaped like something
+/// the pre-fix handlers would have accepted: a bare random handle, and
+/// the old self-describing `"<jti>:<org_id>"` form that let a caller name
+/// its own tenant. `fresh_jti` is the same generator the server uses, so
+/// these are indistinguishable from a real handle by inspection.
+fn forged_install_states() -> Vec<(&'static str, String)> {
+    let jti = ah_bot_manager::fresh_jti();
+    vec![
+        ("bare-random-handle", ah_bot_manager::fresh_jti()),
+        (
+            "legacy-self-describing-own-org",
+            format!("{jti}:{INSTALL_ORG_B}"),
+        ),
+        (
+            "legacy-self-describing-victim-org",
+            format!("{}:{INSTALL_ORG_A}", ah_bot_manager::fresh_jti()),
+        ),
+        ("empty", String::new()),
+    ]
+}
+
+/// Total `chat_org_installs` rows a network has across both test tenants,
+/// as `(org_a_rows, org_b_rows)`.
+async fn install_counts(state: &AppState, network: &str) -> (usize, usize) {
+    let a = state
+        .chat_org_installs
+        .list_active_for_tenant(network, INSTALL_ORG_A)
+        .await
+        .expect("list installs for org A");
+    let b = state
+        .chat_org_installs
+        .list_active_for_tenant(network, INSTALL_ORG_B)
+        .await
+        .expect("list installs for org B");
+    (a.len(), b.len())
+}
+
+/// Build the scripted GitHub API client the install callback would use,
+/// pre-seeded with the installation metadata and repository list.
+fn scripted_github_client() -> Arc<ah_bot_manager::MockGitHubApiClient> {
+    let client = Arc::new(ah_bot_manager::MockGitHubApiClient::new());
+    client.set_installation(ah_bot_manager::GitHubInstallationMetadata {
+        installation_id: GH_INSTALLATION_ID,
+        account_login: GH_ORG_LOGIN.to_string(),
+        account_id: 9_001,
+        account_type: "Organization".to_string(),
+        repository_selection: "selected".to_string(),
+    });
+    client.set_installation_repositories(
+        format!("ghs_mock_{GH_INSTALLATION_ID}"),
+        vec![ah_bot_manager::GitHubInstallationRepo {
+            id: 555,
+            name: "platform".to_string(),
+            full_name: format!("{GH_ORG_LOGIN}/platform"),
+        }],
+    );
+    client
+}
+
+async fn github_install_callback(
+    http: &Client,
+    base: &str,
+    state_param: &str,
+    caller: &str,
+) -> reqwest::Response {
+    http.get(format!(
+        "{base}/api/v1/chat/github/install-callback?installation_id={GH_INSTALLATION_ID}\
+         &setup_action=install&state={}",
+        urlencoding::encode(state_param)
+    ))
+    .bearer_auth(create_jwt_token(Some(caller)))
+    .send()
+    .await
+    .expect("github install callback request")
+}
+
+async fn slack_install_callback(
+    http: &Client,
+    base: &str,
+    state_param: &str,
+    caller: &str,
+) -> reqwest::Response {
+    http.get(format!(
+        "{base}/api/v1/chat/slack/oauth-callback?code=test-code&state={}",
+        urlencoding::encode(state_param)
+    ))
+    .bearer_auth(create_jwt_token(Some(caller)))
+    .send()
+    .await
+    .expect("slack install callback request")
+}
+
+/// A `state` this server never issued must be refused outright: no
+/// installation row, and — the part a status assertion would miss — no
+/// upstream credential work at all (no App token minted).
+#[tokio::test(flavor = "multi_thread")]
+async fn github_install_callback_rejects_state_the_server_never_issued() {
+    let mut log = TestLog::new("github-install-forged-state");
+    let github = scripted_github_client();
+    let injected = github.clone();
+    let (base, handle, state) = spawn_server_with_state_mutator(
+        install_flow_config("https://slack.invalid"),
+        move |state| {
+            state.github_api_client = Some(injected as Arc<dyn ah_bot_manager::GitHubApiClient>);
+        },
+    )
+    .await;
+    let http = no_redirect_client();
+
+    for (label, forged) in forged_install_states() {
+        let response = github_install_callback(&http, &base, &forged, INSTALL_ORG_B).await;
+        let status = response.status().as_u16();
+        log.record(format!("case={label} state={forged:?} status={status}"));
+        assert_eq!(
+            status, 400,
+            "a state this server never issued must be refused ({label})"
+        );
+    }
+
+    assert_eq!(
+        install_counts(&state, "github").await,
+        (0, 0),
+        "a forged state must not create an installation under any tenant"
+    );
+    assert!(
+        github.minted_tokens().is_empty(),
+        "a forged state must be refused before any installation token is minted"
+    );
+    handle.abort();
+}
+
+/// The tenant an install lands under is fixed at issue time. A callback
+/// cannot re-point it, and the genuine flow still completes — asserted on
+/// the stored row's tenant, not on the status code.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_install_state_issued_for_one_tenant_cannot_write_under_another() {
+    let mut log = TestLog::new("github-install-cross-tenant");
+    let github = scripted_github_client();
+    let injected = github.clone();
+    let (base, handle, state) = spawn_server_with_state_mutator(
+        install_flow_config("https://slack.invalid"),
+        move |state| {
+            state.github_api_client = Some(injected as Arc<dyn ah_bot_manager::GitHubApiClient>);
+        },
+    )
+    .await;
+    let http = no_redirect_client();
+
+    // Tenant A legitimately starts an install for itself.
+    let redirect = start_install(&http, &base, "github", INSTALL_ORG_A, INSTALL_ORG_A).await;
+    assert!(
+        matches!(redirect.status().as_u16(), 302 | 303 | 307),
+        "tenant A's own install must redirect; got {}",
+        redirect.status()
+    );
+    let issued = state_from_redirect(&redirect);
+    log.record(format!("issued_state={issued}"));
+
+    // Tenant B tries to bend A's state into a write under B by appending
+    // its own org, and to invent a state naming B outright.
+    for (label, tampered) in [
+        ("suffix-org-b", format!("{issued}:{INSTALL_ORG_B}")),
+        ("prefix-org-b", format!("{INSTALL_ORG_B}:{issued}")),
+        (
+            "invented-naming-org-b",
+            format!("{}:{INSTALL_ORG_B}", ah_bot_manager::fresh_jti()),
+        ),
+    ] {
+        let response = github_install_callback(&http, &base, &tampered, INSTALL_ORG_B).await;
+        let status = response.status().as_u16();
+        log.record(format!("case={label} status={status}"));
+        assert_eq!(
+            status, 400,
+            "a state cannot be re-pointed at another tenant ({label})"
+        );
+        assert_eq!(
+            install_counts(&state, "github").await,
+            (0, 0),
+            "a rejected callback must not write any installation ({label})"
+        );
+    }
+
+    // The untampered state still completes, and lands under A only.
+    let response = github_install_callback(&http, &base, &issued, INSTALL_ORG_A).await;
+    let status = response.status().as_u16();
+    log.record(format!("legitimate_callback_status={status}"));
+    assert_eq!(
+        status, 200,
+        "the legitimate install flow must still succeed"
+    );
+
+    let rows = state
+        .chat_org_installs
+        .list_active_for_tenant("github", INSTALL_ORG_A)
+        .await
+        .expect("list installs for org A");
+    assert_eq!(rows.len(), 1, "exactly one installation for tenant A");
+    assert_eq!(
+        rows[0].org_id, INSTALL_ORG_A,
+        "the installation must be owned by the tenant the state was issued for"
+    );
+    assert_eq!(
+        install_counts(&state, "github").await.1,
+        0,
+        "tenant B must own no installation"
+    );
+
+    // Secondary property: the handle is opaque, so completing an install
+    // does not tell GitHub which AH tenant it belongs to.
+    assert!(
+        !issued.contains(INSTALL_ORG_A),
+        "the state handle must not disclose the tenant to the provider"
+    );
+    handle.abort();
+}
+
+/// A state is spent by the callback that uses it: a replay is refused and
+/// cannot produce a second installation or a second minted token.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_install_state_is_single_use() {
+    let mut log = TestLog::new("github-install-single-use");
+    let github = scripted_github_client();
+    let injected = github.clone();
+    let (base, handle, state) = spawn_server_with_state_mutator(
+        install_flow_config("https://slack.invalid"),
+        move |state| {
+            state.github_api_client = Some(injected as Arc<dyn ah_bot_manager::GitHubApiClient>);
+        },
+    )
+    .await;
+    let http = no_redirect_client();
+
+    let redirect = start_install(&http, &base, "github", INSTALL_ORG_A, INSTALL_ORG_A).await;
+    let issued = state_from_redirect(&redirect);
+
+    let first = github_install_callback(&http, &base, &issued, INSTALL_ORG_A).await;
+    log.record(format!("first_status={}", first.status()));
+    assert_eq!(first.status().as_u16(), 200, "first callback succeeds");
+
+    let replay = github_install_callback(&http, &base, &issued, INSTALL_ORG_A).await;
+    log.record(format!("replay_status={}", replay.status()));
+    assert_eq!(
+        replay.status().as_u16(),
+        400,
+        "a replayed state must be refused"
+    );
+
+    assert_eq!(
+        install_counts(&state, "github").await,
+        (1, 0),
+        "a replayed callback must not create a second installation"
+    );
+    assert_eq!(
+        github.minted_tokens().len(),
+        1,
+        "a replayed callback must not mint a second installation token"
+    );
+    handle.abort();
+}
+
+/// A state older than the store's TTL is refused, even though no other
+/// install has run to garbage-collect it.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_install_state_expires_after_its_ttl() {
+    let mut log = TestLog::new("github-install-ttl");
+    let github = scripted_github_client();
+    let injected = github.clone();
+    let (base, handle, state) = spawn_server_with_state_mutator(
+        install_flow_config("https://slack.invalid"),
+        move |state| {
+            state.github_api_client = Some(injected as Arc<dyn ah_bot_manager::GitHubApiClient>);
+            state.github_install_states =
+                ah_rest_server::chat_install_state::InstallStateStore::with_ttl(
+                    Duration::from_millis(50),
+                );
+        },
+    )
+    .await;
+    let http = no_redirect_client();
+
+    let redirect = start_install(&http, &base, "github", INSTALL_ORG_A, INSTALL_ORG_A).await;
+    let issued = state_from_redirect(&redirect);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let response = github_install_callback(&http, &base, &issued, INSTALL_ORG_A).await;
+    let status = response.status().as_u16();
+    log.record(format!("expired_callback_status={status}"));
+    assert_eq!(status, 400, "an expired state must be refused");
+    assert_eq!(
+        install_counts(&state, "github").await,
+        (0, 0),
+        "an expired state must not create an installation"
+    );
+    assert!(
+        github.minted_tokens().is_empty(),
+        "an expired state must be refused before any installation token is minted"
+    );
+    handle.abort();
+}
+
+/// Starting an install for a tenant is itself a privileged act: it is
+/// what binds a future credential write to that tenant. A caller must not
+/// be able to start one for a tenant it is not authenticated for.
+#[tokio::test(flavor = "multi_thread")]
+async fn install_redirect_refuses_an_org_the_caller_is_not_authorized_for() {
+    let mut log = TestLog::new("install-redirect-authorization");
+    let slack_upstream = wiremock::MockServer::start().await;
+    let (base, handle, state) =
+        spawn_server_with_state(install_flow_config(&slack_upstream.uri())).await;
+    let http = no_redirect_client();
+
+    for network in ["github", "slack", "linear"] {
+        let response = start_install(&http, &base, network, INSTALL_ORG_B, INSTALL_ORG_A).await;
+        let status = response.status().as_u16();
+        log.record(format!("network={network} foreign_org status={status}"));
+        assert_eq!(
+            status, 403,
+            "{network} install must refuse an org the caller is not authorized for"
+        );
+        assert!(
+            response.headers().get(reqwest::header::LOCATION).is_none(),
+            "{network}: a refused install must not redirect to the provider"
+        );
+    }
+    assert!(
+        state.github_install_states.is_empty(),
+        "a refused install must not leave an issuable state behind"
+    );
+    assert!(
+        state.slack_install_states.is_empty(),
+        "a refused install must not leave an issuable state behind"
+    );
+    assert!(
+        state.linear_install_states.is_empty(),
+        "a refused install must not leave an issuable state behind"
+    );
+
+    // Control: the caller's own tenant is still accepted, so the refusal
+    // above is authorization and not a blanket rejection.
+    for network in ["github", "slack"] {
+        let response = start_install(&http, &base, network, INSTALL_ORG_A, INSTALL_ORG_A).await;
+        let status = response.status().as_u16();
+        log.record(format!("network={network} own_org status={status}"));
+        assert!(
+            matches!(status, 302 | 303 | 307),
+            "{network} install for the caller's own tenant must redirect; got {status}"
+        );
+    }
+    handle.abort();
+}
+
+/// Slack's callback exchanges the code for a bot token, so a forged state
+/// must be refused before the exchange happens at all — otherwise the
+/// server has already pulled a credential it has nowhere safe to put.
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_install_callback_rejects_state_the_server_never_issued() {
+    use wiremock::matchers::{method, path};
+
+    let mut log = TestLog::new("slack-install-forged-state");
+    let slack_upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .and(path("/api/oauth.v2.access"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "access_token": SLACK_BOT_TOKEN_FIXTURE,
+                "scope": "chat:write",
+                "bot_user_id": "B-INSTALL",
+                "team": { "id": SLACK_TEAM_ID_FIXTURE },
+                "authed_user": { "id": "U-ADMIN" },
+            })),
+        )
+        .mount(&slack_upstream)
+        .await;
+
+    let (base, handle, state) =
+        spawn_server_with_state(install_flow_config(&slack_upstream.uri())).await;
+    let http = no_redirect_client();
+
+    for (label, forged) in forged_install_states() {
+        let response = slack_install_callback(&http, &base, &forged, INSTALL_ORG_B).await;
+        let status = response.status().as_u16();
+        log.record(format!("case={label} state={forged:?} status={status}"));
+        assert_eq!(
+            status, 400,
+            "a state this server never issued must be refused ({label})"
+        );
+    }
+
+    assert_eq!(
+        install_counts(&state, "slack").await,
+        (0, 0),
+        "a forged state must not create an installation under any tenant"
+    );
+    assert!(
+        slack_upstream.received_requests().await.unwrap().is_empty(),
+        "a forged state must be refused before the code is exchanged for a bot token"
+    );
+    handle.abort();
+}
+
+/// The decisive assertion: the tenant recorded at issue time is the
+/// tenant whose data key encrypts the stored bot token. A cross-tenant
+/// write would leave the token readable by the wrong tenant even if the
+/// HTTP status looked the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_install_binds_the_tenant_whose_data_key_encrypts_the_token() {
+    use ah_local_db::{TenantContext, TenantId};
+    use wiremock::matchers::{method, path};
+
+    let mut log = TestLog::new("slack-install-tenant-binding");
+    let slack_upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .and(path("/api/oauth.v2.access"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "access_token": SLACK_BOT_TOKEN_FIXTURE,
+                "scope": "chat:write",
+                "bot_user_id": "B-INSTALL",
+                "team": { "id": SLACK_TEAM_ID_FIXTURE },
+                "authed_user": { "id": "U-ADMIN" },
+            })),
+        )
+        .mount(&slack_upstream)
+        .await;
+
+    let (base, handle, state) =
+        spawn_server_with_state(install_flow_config(&slack_upstream.uri())).await;
+    let http = no_redirect_client();
+
+    let redirect = start_install(&http, &base, "slack", INSTALL_ORG_A, INSTALL_ORG_A).await;
+    assert!(
+        matches!(redirect.status().as_u16(), 302 | 303 | 307),
+        "tenant A's own install must redirect; got {}",
+        redirect.status()
+    );
+    let issued = state_from_redirect(&redirect);
+
+    // Tenant B cannot re-point A's state, and the refusal happens before
+    // the code exchange.
+    let tampered = format!("{issued}:{INSTALL_ORG_B}");
+    let response = slack_install_callback(&http, &base, &tampered, INSTALL_ORG_B).await;
+    log.record(format!("tampered_status={}", response.status()));
+    assert_eq!(
+        response.status().as_u16(),
+        400,
+        "a state cannot be re-pointed at another tenant"
+    );
+    assert!(
+        slack_upstream.received_requests().await.unwrap().is_empty(),
+        "a rejected callback must not exchange the code"
+    );
+
+    // The genuine state completes, under tenant A.
+    let response = slack_install_callback(&http, &base, &issued, INSTALL_ORG_A).await;
+    log.record(format!("legitimate_status={}", response.status()));
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "the legitimate install flow must still succeed"
+    );
+
+    let rows = state
+        .chat_org_installs
+        .list_active_for_tenant("slack", INSTALL_ORG_A)
+        .await
+        .expect("list installs for org A");
+    assert_eq!(rows.len(), 1, "exactly one installation for tenant A");
+    assert_eq!(
+        rows[0].org_id, INSTALL_ORG_A,
+        "the installation must be owned by the tenant the state was issued for"
+    );
+    assert_eq!(
+        install_counts(&state, "slack").await.1,
+        0,
+        "tenant B must own no installation"
+    );
+
+    // The stored blob is `len(nonce) || nonce || ciphertext`; decrypt it
+    // under each tenant's DEK to prove which tenant actually holds it.
+    let blob = rows[0].access_token_enc.clone();
+    let nonce_len = usize::from(blob[0]);
+    let wrapped = ah_bot_manager::WrappedSecret {
+        nonce: blob[1..1 + nonce_len].to_vec(),
+        ciphertext: blob[1 + nonce_len..].to_vec(),
+    };
+    let tenant_a = TenantContext::new(TenantId::new(INSTALL_ORG_A).unwrap());
+    let tenant_b = TenantContext::new(TenantId::new(INSTALL_ORG_B).unwrap());
+    let under_a = state
+        .data_key_manager
+        .decrypt_for_tenant(&tenant_a, &wrapped)
+        .await
+        .expect("the issuing tenant's data key must decrypt the stored token");
+    assert_eq!(
+        String::from_utf8(under_a).expect("token is UTF-8"),
+        SLACK_BOT_TOKEN_FIXTURE,
+        "the bot token must be encrypted under the tenant the state was issued for"
+    );
+    let under_b = state.data_key_manager.decrypt_for_tenant(&tenant_b, &wrapped).await;
+    log.record(format!("decrypt_under_org_b_is_err={}", under_b.is_err()));
+    assert!(
+        under_b.is_err(),
+        "the foreign tenant's data key must not decrypt the stored token"
+    );
+
+    // Secondary property: the handle is opaque, so completing an install
+    // does not tell Slack which AH tenant it belongs to.
+    assert!(
+        !issued.contains(INSTALL_ORG_A),
+        "the state handle must not disclose the tenant to Slack"
+    );
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Chat / forge `install` endpoints: the tenant comes from the caller's
+// credential, never from the request
+// ---------------------------------------------------------------------------
+//
+// Every endpoint below used to take the tenant it acts on straight out of
+// an attacker-controlled request — the POST body for the `install`
+// handlers, the `install_id` primary key for the GitLab admin mutations
+// and the WhatsApp metrics read. None of these routes is in
+// `middleware::tenant::is_tenant_exempt_path`, so the middleware had
+// already resolved the caller's real tenant and injected a
+// `TenantContext` the handlers simply did not extract.
+//
+// The consequence is not a leak but a *write*: the named tenant is the
+// one whose data key encrypts the supplied credential and the one whose
+// `chat_org_installs` row is created or mutated. So the assertions here
+// are about stored state — which tenant owns the row, and whose data key
+// can read the secret in it — rather than about status codes. A
+// status-only test would pass even if the write landed in the wrong
+// tenant.
+//
+// Each site also carries an over-refusal control: the same request,
+// issued by a principal authenticated *for* the tenant it names, must
+// still complete. Without it a handler that rejected everything would
+// look secure.
+
+/// Decrypt the `<field>_enc_nonce` / `<field>_enc_ciphertext` base64 pair
+/// that the chat install handlers write into `install_metadata`, under
+/// `org`'s data encryption key.
+///
+/// Returns `Err` when the pair is absent, malformed, or — the case the
+/// tests below turn on — encrypted under a different tenant's key.
+async fn decrypt_metadata_secret(
+    state: &AppState,
+    org: &str,
+    metadata: &serde_json::Value,
+    field: &str,
+) -> Result<String, String> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let read = |key: String| -> Result<Vec<u8>, String> {
+        let raw = metadata
+            .get(&key)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{key} missing from install_metadata"))?;
+        b64.decode(raw).map_err(|e| format!("{key} is not base64: {e}"))
+    };
+    let wrapped = ah_bot_manager::WrappedSecret {
+        nonce: read(format!("{field}_enc_nonce"))?,
+        ciphertext: read(format!("{field}_enc_ciphertext"))?,
+    };
+    let tenant = ah_local_db::TenantContext::new(
+        ah_local_db::TenantId::new(org).map_err(|e| e.to_string())?,
+    );
+    let plaintext = state
+        .data_key_manager
+        .decrypt_for_tenant(&tenant, &wrapped)
+        .await
+        .map_err(|e| format!("decrypt_for_tenant: {e}"))?;
+    String::from_utf8(plaintext).map_err(|e| e.to_string())
+}
+
+/// Seed a `chat_org_installs` row (plus the `channels` row every install
+/// rolls up to) for `org`, so the id-addressed handlers have a victim and
+/// an owner to tell apart.
+async fn seed_chat_install(
+    state: &AppState,
+    org: &str,
+    network: &str,
+    platform_org_id: &str,
+    platform_base_url: Option<String>,
+    metadata: serde_json::Value,
+) -> ah_bot_manager::ChatOrgInstall {
+    use ah_bot_manager::{CreateChannelParams, CreateOrgInstallParams};
+    use ah_local_db::{TenantContext, TenantId};
+
+    let tenant = TenantContext::new(TenantId::new(org).expect("tenant id"));
+    let channel = state
+        .channel_store
+        .create(
+            &tenant,
+            &CreateChannelParams {
+                channel_type: network.to_string(),
+                chat_id: None,
+                token: Some("fixture-token".into()),
+                agent: None,
+                workspace_path: None,
+                model: None,
+                config: HashMap::new(),
+                purpose: None,
+                transport: None,
+                production: false,
+                id: None,
+            },
+        )
+        .await
+        .expect("seed channel");
+    state
+        .chat_org_installs
+        .create(CreateOrgInstallParams {
+            channel_id: channel.record.id,
+            channel_type: network.into(),
+            platform_org_id: platform_org_id.into(),
+            platform_base_url,
+            access_token_enc: b"fixture-token".to_vec(),
+            org_id: org.into(),
+            installed_by_ah_user_id: "installer".into(),
+            install_metadata: Some(metadata),
+            enterprise_id: None,
+        })
+        .await
+        .expect("seed install")
+}
+
+/// A multi-tenant server with JWT auth, which is what makes the two test
+/// tenants distinguishable over HTTP at all.
+fn multi_tenant_config() -> ServerConfig {
+    ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        ..Default::default()
+    }
+}
+
+/// One `install` endpoint that takes its target tenant from the request
+/// body, described as data so the shared regression below can drive it.
+struct InstallSite<'a> {
+    /// Path after `/api/v1/chat/`, e.g. `"email/install"`.
+    path: &'a str,
+    /// The row's `channel_type`.
+    network: &'a str,
+    /// `install_metadata` field holding the envelope-encrypted secret.
+    secret_field: &'a str,
+    /// What that field must decrypt to under the authorized tenant.
+    secret_plaintext: &'a str,
+    /// Build a request body that names `org_id` as its target tenant.
+    /// The *only* difference between the attack and the control is which
+    /// principal sends this body.
+    body_for: &'a dyn Fn(&str) -> serde_json::Value,
+}
+
+/// The shared regression for every `install` handler whose target tenant
+/// arrives in the POST body.
+///
+/// Attack half: tenant B, authenticated for itself, submits its own
+/// credentials naming tenant A. The assertion is that no install row
+/// exists under A afterwards — and none under B either, since the request
+/// is refused rather than silently redirected to the caller's own tenant.
+///
+/// Control half: the identical body from A's own principal must still
+/// create the row, and the secret in it must decrypt under A's data key
+/// and fail under B's. That last pair is what makes the test about
+/// ownership rather than about row counts.
+async fn assert_install_writes_only_under_the_authenticated_tenant(
+    log: &mut TestLog,
+    base: &str,
+    state: &AppState,
+    site: InstallSite<'_>,
+) {
+    let http = Client::new();
+    let url = format!("{base}/api/v1/chat/{}", site.path);
+    let site_path = site.path;
+
+    // --- Attack: B names A ------------------------------------------------
+    let response = http
+        .post(&url)
+        .bearer_auth(create_jwt_token(Some(INSTALL_ORG_B)))
+        .json(&(site.body_for)(INSTALL_ORG_A))
+        .send()
+        .await
+        .expect("cross-tenant install request");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!(
+        "{site_path}: cross-tenant status={status} body={body}"
+    ));
+    assert_eq!(
+        install_counts(state, site.network).await,
+        (0, 0),
+        "{site_path}: an install naming another tenant must not create a row \
+         under that tenant (nor under the caller's own)"
+    );
+    assert_eq!(
+        status, 403,
+        "{site_path}: naming another tenant must be refused; body={body}"
+    );
+    assert!(
+        body.contains("does not match the authenticated tenant"),
+        "{site_path}: the refusal must be the tenant-authorization one rather \
+         than an incidental validation failure; body={body}"
+    );
+
+    // --- Control: A names itself ------------------------------------------
+    let response = http
+        .post(&url)
+        .bearer_auth(create_jwt_token(Some(INSTALL_ORG_A)))
+        .json(&(site.body_for)(INSTALL_ORG_A))
+        .send()
+        .await
+        .expect("same-tenant install request");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!(
+        "{site_path}: same-tenant status={status} body={body}"
+    ));
+    assert_eq!(
+        status, 200,
+        "{site_path}: the tenant's own install must still succeed; body={body}"
+    );
+
+    let rows = state
+        .chat_org_installs
+        .list_active_for_tenant(site.network, INSTALL_ORG_A)
+        .await
+        .expect("list installs for org A");
+    assert_eq!(
+        rows.len(),
+        1,
+        "{site_path}: exactly one install row for the authorized tenant"
+    );
+    assert_eq!(
+        rows[0].org_id, INSTALL_ORG_A,
+        "{site_path}: the row must be owned by the authenticated tenant, and \
+         must carry the canonical tenant id so `require_install` can match it"
+    );
+    assert_eq!(
+        install_counts(state, site.network).await.1,
+        0,
+        "{site_path}: tenant B must own no install"
+    );
+
+    let metadata = rows[0].metadata_json();
+    let under_a = decrypt_metadata_secret(state, INSTALL_ORG_A, &metadata, site.secret_field)
+        .await
+        .unwrap_or_else(|e| {
+            panic!("{site_path}: authorized tenant must decrypt its own secret: {e}")
+        });
+    assert_eq!(
+        under_a, site.secret_plaintext,
+        "{site_path}: the stored secret must be the one submitted, encrypted \
+         under the authenticated tenant's data key"
+    );
+    let under_b = decrypt_metadata_secret(state, INSTALL_ORG_B, &metadata, site.secret_field).await;
+    log.record(format!(
+        "{site_path}: decrypt_under_org_b_is_err={}",
+        under_b.is_err()
+    ));
+    assert!(
+        under_b.is_err(),
+        "{site_path}: the other tenant's data key must not decrypt the stored secret"
+    );
+}
+
+/// Minimal SMTP responder for the email install probe: a `220` greeting
+/// then a `250` for every command line. With `smtp_plaintext: true` in the
+/// body, `AUTH PLAIN` is skipped, so `EHLO` + `NOOP` + `QUIT` is the whole
+/// conversation
+/// `ah_bot_manager::adapters::email::smtp::validate_smtp_credentials`
+/// runs. Keeping it in-process means this security suite does not need the
+/// `mailpit` binary just to prove the legitimate path still works.
+async fn spawn_fake_smtp() -> (u16, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake smtp listener");
+    let port = listener.local_addr().expect("fake smtp local addr").port();
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                if write_half.write_all(b"220 ah-fake-smtp ready\r\n").await.is_err() {
+                    return;
+                }
+                let mut line = String::new();
+                while matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
+                    line.clear();
+                    if write_half.write_all(b"250 ok\r\n").await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+const EMAIL_IMAP_USER: &str = "ah-imap-user";
+const EMAIL_IMAP_PASSWORD: &str = "ah-imap-secret";
+const EMAIL_SMTP_PASSWORD: &str = "ah-smtp-secret";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn email_install_cannot_name_another_tenant() {
+    let mut log = TestLog::new("email-install-tenant-binding");
+    let imap =
+        email_fixtures::fake_imap::FakeImapServer::start(EMAIL_IMAP_USER, EMAIL_IMAP_PASSWORD)
+            .await;
+    let (smtp_port, smtp_handle) = spawn_fake_smtp().await;
+    let (base, handle, state) = spawn_server_with_state(multi_tenant_config()).await;
+
+    let body_for = |org: &str| {
+        serde_json::json!({
+            "org_id": org,
+            "bot_email_address": "ah-bot@acme.test",
+            "imap_host": "127.0.0.1",
+            "imap_port": imap.port,
+            "imap_username": EMAIL_IMAP_USER,
+            "imap_password": EMAIL_IMAP_PASSWORD,
+            "smtp_host": "127.0.0.1",
+            "smtp_port": smtp_port,
+            "smtp_username": "ah-smtp-user",
+            "smtp_password": EMAIL_SMTP_PASSWORD,
+            "smtp_plaintext": true,
+        })
+    };
+    assert_install_writes_only_under_the_authenticated_tenant(
+        &mut log,
+        &base,
+        &state,
+        InstallSite {
+            path: "email/install",
+            network: "email",
+            secret_field: "imap_password",
+            secret_plaintext: EMAIL_IMAP_PASSWORD,
+            body_for: &body_for,
+        },
+    )
+    .await;
+    smtp_handle.abort();
+    handle.abort();
+}
+
+const IRC_BOT_NICK: &str = "ahtenantbot";
+const IRC_BOT_PASSWORD: &str = "ah-irc-secret";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn irc_install_cannot_name_another_tenant() {
+    let mut log = TestLog::new("irc-install-tenant-binding");
+    let ergo = irc_fixtures::ErgoFixture::start().await;
+    ergo.register_account(IRC_BOT_NICK, IRC_BOT_PASSWORD)
+        .await
+        .expect("register irc account");
+    let (base, handle, state) = spawn_server_with_state(multi_tenant_config()).await;
+
+    let body_for = |org: &str| {
+        serde_json::json!({
+            "org_id": org,
+            "server_host": "127.0.0.1",
+            "server_port": ergo.tcp_port(),
+            "use_tls": false,
+            "sasl_username": IRC_BOT_NICK,
+            "sasl_password": IRC_BOT_PASSWORD,
+            "bot_nick": IRC_BOT_NICK,
+            "bot_realname": "Agent Harbor Bot",
+        })
+    };
+    assert_install_writes_only_under_the_authenticated_tenant(
+        &mut log,
+        &base,
+        &state,
+        InstallSite {
+            path: "irc/install",
+            network: "irc",
+            secret_field: "sasl_password",
+            secret_plaintext: IRC_BOT_PASSWORD,
+            body_for: &body_for,
+        },
+    )
+    .await;
+    handle.abort();
+}
+
+const MATRIX_BOT_TOKEN: &str = "syt_matrix_install_token";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_install_cannot_name_another_tenant() {
+    use wiremock::matchers::{method, path};
+
+    let mut log = TestLog::new("matrix-install-tenant-binding");
+    let homeserver = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/login"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id": "@ah-bot:acme.test",
+                "access_token": MATRIX_BOT_TOKEN,
+                "device_id": "AHDEVICE",
+            })),
+        )
+        .mount(&homeserver)
+        .await;
+    let (base, handle, state) = spawn_server_with_state(multi_tenant_config()).await;
+
+    let homeserver_uri = homeserver.uri();
+    let body_for = |org: &str| {
+        serde_json::json!({
+            "org_id": org,
+            "homeserver_url": homeserver_uri,
+            "bot_localpart": "ah-bot",
+            "bot_password": "ah-matrix-secret",
+        })
+    };
+    assert_install_writes_only_under_the_authenticated_tenant(
+        &mut log,
+        &base,
+        &state,
+        InstallSite {
+            path: "matrix/install",
+            network: "matrix",
+            secret_field: "access_token",
+            secret_plaintext: MATRIX_BOT_TOKEN,
+            body_for: &body_for,
+        },
+    )
+    .await;
+    // The refused attempt must not have reached the homeserver: the
+    // `/login` call is what mints the credential the handler would then
+    // have had nowhere safe to put.
+    assert_eq!(
+        homeserver.received_requests().await.unwrap().len(),
+        1,
+        "only the authorized install may log in to the homeserver"
+    );
+    handle.abort();
+}
+
+const MATRIX_APPSERVICE_TOKEN: &str = "as_token_install_fixture";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_appservice_install_cannot_name_another_tenant() {
+    let mut log = TestLog::new("matrix-appservice-install-tenant-binding");
+    let (base, handle, state) = spawn_server_with_state(multi_tenant_config()).await;
+
+    let body_for = |org: &str| {
+        serde_json::json!({
+            "org_id": org,
+            "homeserver_url": "https://matrix.acme.test",
+            "appservice_id": "ah-appservice",
+            "appservice_token": MATRIX_APPSERVICE_TOKEN,
+            "namespace_user_prefix": "@_ah_",
+            "hs_token": "hs-token-fixture",
+        })
+    };
+    assert_install_writes_only_under_the_authenticated_tenant(
+        &mut log,
+        &base,
+        &state,
+        InstallSite {
+            path: "matrix/install/appservice",
+            network: "matrix",
+            secret_field: "appservice_token",
+            secret_plaintext: MATRIX_APPSERVICE_TOKEN,
+            body_for: &body_for,
+        },
+    )
+    .await;
+    handle.abort();
+}
+
+const WHATSAPP_PHONE_NUMBER_ID: &str = "1234567890";
+const WHATSAPP_ACCESS_TOKEN: &str = "EAAG-whatsapp-install-token";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatsapp_install_cannot_name_another_tenant() {
+    use wiremock::matchers::{method, path};
+
+    let mut log = TestLog::new("whatsapp-install-tenant-binding");
+    let cloud_api = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("GET"))
+        .and(path(format!("/{WHATSAPP_PHONE_NUMBER_ID}")))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": WHATSAPP_PHONE_NUMBER_ID,
+                "display_phone_number": "+1 555 0100",
+                "verified_name": "Acme Co.",
+            })),
+        )
+        .mount(&cloud_api)
+        .await;
+    let cloud_api_uri = cloud_api.uri();
+    let (base, handle, state) =
+        spawn_server_with_state_mutator(multi_tenant_config(), move |state| {
+            state.whatsapp_api_per_row = Some(Arc::new(
+                ah_rest_server::whatsapp_inbound::SingleWhatsAppClientResolver {
+                    client: Arc::new(
+                        ah_bot_manager::RealWhatsAppApiClient::new().with_base_url(cloud_api_uri),
+                    ),
+                },
+            ));
+        })
+        .await;
+
+    let body_for = |org: &str| {
+        serde_json::json!({
+            "org_id": org,
+            "phone_number_id": WHATSAPP_PHONE_NUMBER_ID,
+            "business_account_id": "9876543210",
+            "access_token": WHATSAPP_ACCESS_TOKEN,
+            "app_secret": "ah-whatsapp-app-secret",
+            "verify_token": "ah-whatsapp-verify-token",
+            "send_unbound_hint": false,
+        })
+    };
+    assert_install_writes_only_under_the_authenticated_tenant(
+        &mut log,
+        &base,
+        &state,
+        InstallSite {
+            path: "whatsapp/install",
+            network: "whatsapp",
+            secret_field: "access_token",
+            secret_plaintext: WHATSAPP_ACCESS_TOKEN,
+            body_for: &body_for,
+        },
+    )
+    .await;
+    assert_eq!(
+        cloud_api.received_requests().await.unwrap().len(),
+        1,
+        "only the authorized install may probe the Cloud API"
+    );
+    handle.abort();
+}
+
+const ZULIP_BOT_API_KEY: &str = "ZULIPAPIKEYINSTALLFIXTUREXXXXXXXXXXXXX99";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zulip_install_cannot_name_another_tenant() {
+    use wiremock::matchers::{method, path};
+
+    let mut log = TestLog::new("zulip-install-tenant-binding");
+    let realm = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": "success",
+                "msg": "",
+                "user_id": 42,
+                "email": "ah-bot@acme.zulipchat.com",
+                "full_name": "Agent Harbor Bot",
+                "is_bot": true,
+            })),
+        )
+        .mount(&realm)
+        .await;
+    let (base, handle, state) = spawn_server_with_state(multi_tenant_config()).await;
+
+    let realm_uri = realm.uri();
+    let body_for = |org: &str| {
+        serde_json::json!({
+            "org_id": org,
+            "base_url": realm_uri,
+            "bot_email": "ah-bot@acme.zulipchat.com",
+            "bot_api_key": ZULIP_BOT_API_KEY,
+            "allow_per_topic_bindings": false,
+        })
+    };
+    assert_install_writes_only_under_the_authenticated_tenant(
+        &mut log,
+        &base,
+        &state,
+        InstallSite {
+            path: "zulip/install",
+            network: "zulip",
+            secret_field: "bot_api_key",
+            secret_plaintext: ZULIP_BOT_API_KEY,
+            body_for: &body_for,
+        },
+    )
+    .await;
+    assert_eq!(
+        realm.received_requests().await.unwrap().len(),
+        1,
+        "only the authorized install may probe the Zulip realm"
+    );
+    handle.abort();
+}
+
+/// The WhatsApp metrics endpoint is the one site in this group that reads
+/// rather than writes, so the state that must not cross tenants is the
+/// response body itself: the counters describe how much messaging traffic
+/// another tenant pushed through AH. The two tenants' counters are seeded
+/// to distinct values so a cross-tenant read is visible in the assertion
+/// rather than merely in a status code.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatsapp_metrics_are_scoped_to_the_install_owner() {
+    let mut log = TestLog::new("whatsapp-metrics-tenant-scoping");
+    let (base, handle, state) = spawn_server_with_state(multi_tenant_config()).await;
+
+    let owner_install = seed_chat_install(
+        &state,
+        INSTALL_ORG_A,
+        "whatsapp",
+        "owner-phone-id",
+        None,
+        serde_json::json!({ "phone_number_id": "owner-phone-id" }),
+    )
+    .await;
+    let victim_install = seed_chat_install(
+        &state,
+        INSTALL_ORG_B,
+        "whatsapp",
+        "victim-phone-id",
+        None,
+        serde_json::json!({ "phone_number_id": "victim-phone-id" }),
+    )
+    .await;
+
+    // Distinct, recognisable volumes per tenant.
+    for _ in 0..3 {
+        state.whatsapp_metrics.increment_session_messages(owner_install.id);
+    }
+    for _ in 0..97 {
+        state.whatsapp_metrics.increment_session_messages(victim_install.id);
+    }
+    state.whatsapp_metrics.increment_rate_limit_hits(victim_install.id);
+
+    let http = Client::new();
+    let read = |install_id: i64, caller: &'static str| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            http.get(format!(
+                "{base}/api/v1/chat/whatsapp/metrics?install_id={install_id}"
+            ))
+            .bearer_auth(create_jwt_token(Some(caller)))
+            .send()
+            .await
+            .expect("metrics request")
+        }
+    };
+
+    // Attack: tenant A asks for tenant B's counters.
+    let response = read(victim_install.id, INSTALL_ORG_A).await;
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!("cross-tenant metrics status={status} body={body}"));
+    assert!(
+        !body.contains("97"),
+        "a foreign tenant's message volume must not be disclosed; body={body}"
+    );
+    assert_eq!(
+        status, 404,
+        "a foreign install id must be indistinguishable from a missing one; body={body}"
+    );
+
+    // Attack variant: a wrong-network id in the caller's own tenant.
+    let email_install = seed_chat_install(
+        &state,
+        INSTALL_ORG_A,
+        "email",
+        "ah-bot@acme.test",
+        None,
+        serde_json::json!({}),
+    )
+    .await;
+    let response = read(email_install.id, INSTALL_ORG_A).await;
+    let status = response.status().as_u16();
+    log.record(format!("wrong-network metrics status={status}"));
+    assert_eq!(
+        status, 404,
+        "an install of another network must not resolve through the WhatsApp route"
+    );
+
+    // Control: the owner still reads its own counters.
+    let response = read(owner_install.id, INSTALL_ORG_A).await;
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.expect("metrics json");
+    log.record(format!("owner metrics status={status} body={body}"));
+    assert_eq!(
+        status, 200,
+        "the install's owner must still read its metrics"
+    );
+    assert_eq!(
+        body.get("session_messages_sent").and_then(|v| v.as_u64()),
+        Some(3),
+        "the owner must see its own counters; body={body}"
+    );
+    assert_eq!(
+        body.get("install_id").and_then(|v| v.as_i64()),
+        Some(owner_install.id),
+        "the response must describe the requested install; body={body}"
+    );
+    handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// GitLab admin mutations addressed by install id
+// ---------------------------------------------------------------------------
+//
+// `chat_org_installs.id` is `INTEGER PRIMARY KEY AUTOINCREMENT` (see
+// `crates/ah-local-db/migrations/20260921000001_genesis.up.sql`), so ids
+// are small sequential integers shared across every tenant and every
+// network. Enumerating another tenant's install is counting. These two
+// endpoints therefore had no authorization at all, not even a weak one:
+// the tests below seed a victim install and assert its row is untouched.
+
+const GITLAB_VICTIM_GAT: &str = "glpat-victim-fixture";
+const GITLAB_ATTACKER_GAT: &str = "glpat-attacker-injected";
+const GITLAB_OWNER_GAT: &str = "glpat-owner-legitimate";
+
+/// Seed a GitLab install with the metadata both admin endpoints read.
+async fn seed_gitlab_install_for(
+    state: &AppState,
+    org: &str,
+    platform_org_id: &str,
+    base_url: &str,
+) -> ah_bot_manager::ChatOrgInstall {
+    seed_chat_install(
+        state,
+        org,
+        "gitlab",
+        platform_org_id,
+        Some(base_url.to_string()),
+        serde_json::json!({
+            "webhook_secret": format!("wh-{platform_org_id}"),
+            "signing_secret": format!("sign-{platform_org_id}"),
+            "group_access_token": GITLAB_VICTIM_GAT,
+            "bot_handle": "ah-bot",
+            "signature_scheme": "modern",
+            "webhook_scope": "group",
+            "group_webhook_id": 42_u64,
+        }),
+    )
+    .await
+}
+
+/// `POST /chat/gitlab/install/gat` writes a caller-supplied Group Access
+/// Token into the install row it matches, so an unscoped `get_by_id` was
+/// credential *injection* into another tenant: the victim's outbound
+/// GitLab calls would afterwards authenticate with a token the attacker
+/// controls. The decisive assertion is that the victim's row is
+/// byte-identical after the attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn gitlab_install_gat_cannot_inject_into_another_tenants_install() {
+    use wiremock::matchers::{method, path};
+
+    let mut log = TestLog::new("gitlab-install-gat-tenant-scoping");
+    let gitlab = wiremock::MockServer::start().await;
+    // Any bearer validates, so a refusal cannot be mistaken for GitLab
+    // rejecting the attacker's token.
+    wiremock::Mock::given(method("GET"))
+        .and(path("/api/v4/user"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "id": 9001, "username": "ah-bot" })),
+        )
+        .mount(&gitlab)
+        .await;
+    // Free-tier group-hook registration: the handler records
+    // `webhook_scope = "project"` and proceeds.
+    wiremock::Mock::given(method("POST"))
+        .and(path("/api/v4/groups/acme-group/hooks"))
+        .respond_with(wiremock::ResponseTemplate::new(403))
+        .mount(&gitlab)
+        .await;
+
+    let (base, handle, state) = spawn_server_with_state(multi_tenant_config()).await;
+    let owner = seed_gitlab_install_for(&state, INSTALL_ORG_A, "acme-group", &gitlab.uri()).await;
+    let victim =
+        seed_gitlab_install_for(&state, INSTALL_ORG_B, "victim-group", &gitlab.uri()).await;
+
+    let http = Client::new();
+    let url = format!("{base}/api/v1/chat/gitlab/install/gat");
+
+    // --- Attack: A injects its own GAT into B's install -------------------
+    let response = http
+        .post(&url)
+        .bearer_auth(create_jwt_token(Some(INSTALL_ORG_A)))
+        .json(&serde_json::json!({
+            "install_id": victim.id,
+            "group_access_token": GITLAB_ATTACKER_GAT,
+        }))
+        .send()
+        .await
+        .expect("cross-tenant gat request");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!("cross-tenant gat status={status} body={body}"));
+    assert_eq!(
+        state.chat_org_installs.get_by_id(victim.id).await.unwrap(),
+        Some(victim.clone()),
+        "a cross-tenant GAT post must leave the victim's install row untouched"
+    );
+    assert_eq!(
+        status, 404,
+        "a foreign install id must be indistinguishable from a missing one; body={body}"
+    );
+
+    // --- Attack variant: a non-GitLab install in the caller's own tenant --
+    let email_install = seed_chat_install(
+        &state,
+        INSTALL_ORG_A,
+        "email",
+        "ah-bot@acme.test",
+        None,
+        serde_json::json!({}),
+    )
+    .await;
+    let response = http
+        .post(&url)
+        .bearer_auth(create_jwt_token(Some(INSTALL_ORG_A)))
+        .json(&serde_json::json!({
+            "install_id": email_install.id,
+            "group_access_token": GITLAB_ATTACKER_GAT,
+        }))
+        .send()
+        .await
+        .expect("wrong-network gat request");
+    log.record(format!("wrong-network gat status={}", response.status()));
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "an install of another network must not resolve through the GitLab route"
+    );
+    assert_eq!(
+        state.chat_org_installs.get_by_id(email_install.id).await.unwrap(),
+        Some(email_install.clone()),
+        "a wrong-network GAT post must not mutate the row either"
+    );
+
+    // --- Control: A posts a GAT for its own install -----------------------
+    let response = http
+        .post(&url)
+        .bearer_auth(create_jwt_token(Some(INSTALL_ORG_A)))
+        .json(&serde_json::json!({
+            "install_id": owner.id,
+            "group_access_token": GITLAB_OWNER_GAT,
+        }))
+        .send()
+        .await
+        .expect("same-tenant gat request");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!("same-tenant gat status={status} body={body}"));
+    assert_eq!(
+        status, 200,
+        "the install's own tenant must still be able to post a GAT; body={body}"
+    );
+
+    let stored = state
+        .chat_org_installs
+        .get_by_id(owner.id)
+        .await
+        .unwrap()
+        .expect("owner install still present");
+    let metadata = stored.metadata_json();
+    let under_a = decrypt_metadata_secret(&state, INSTALL_ORG_A, &metadata, "group_access_token")
+        .await
+        .expect("the owning tenant's data key must decrypt its GAT");
+    assert_eq!(
+        under_a, GITLAB_OWNER_GAT,
+        "the owner's install must carry the GAT it submitted"
+    );
+    assert!(
+        decrypt_metadata_secret(&state, INSTALL_ORG_B, &metadata, "group_access_token")
+            .await
+            .is_err(),
+        "the other tenant's data key must not decrypt the stored GAT"
+    );
+    // And the victim is still untouched after the legitimate call too.
+    assert_eq!(
+        state.chat_org_installs.get_by_id(victim.id).await.unwrap(),
+        Some(victim),
+        "the legitimate call must only touch its own tenant's row"
+    );
+    handle.abort();
+}
+
+/// `POST /chat/gitlab/webhook-rescue/{install_id}` rotates the install's
+/// signing and webhook secrets and re-registers the group hook using that
+/// row's stored credential. Run against another tenant's id it is both a
+/// denial of service (their in-flight deliveries stop verifying) and a use
+/// of their GitLab credential. The endpoint is operator-invoked, not
+/// GitLab-invoked — the runbook has the operator curl it — so requiring a
+/// session breaks no provider callback.
+#[tokio::test(flavor = "multi_thread")]
+async fn gitlab_webhook_rescue_cannot_rotate_another_tenants_install() {
+    let mut log = TestLog::new("gitlab-webhook-rescue-tenant-scoping");
+    let gitlab_client = Arc::new(ah_bot_manager::MockGitLabApiClient::new());
+    let injected = gitlab_client.clone();
+    let (base, handle, state) =
+        spawn_server_with_state_mutator(multi_tenant_config(), move |state| {
+            state.gitlab_api_per_row = Some(Arc::new(
+                ah_rest_server::gitlab_inbound::SingleGitLabClientResolver { client: injected },
+            ));
+        })
+        .await;
+
+    let owner = seed_gitlab_install_for(
+        &state,
+        INSTALL_ORG_A,
+        "acme-group",
+        "https://gitlab.acme.test",
+    )
+    .await;
+    let victim = seed_gitlab_install_for(
+        &state,
+        INSTALL_ORG_B,
+        "victim-group",
+        "https://gitlab.victim.test",
+    )
+    .await;
+
+    let http = Client::new();
+
+    // --- Attack: A rescues B's install ------------------------------------
+    let response = http
+        .post(format!(
+            "{base}/api/v1/chat/gitlab/webhook-rescue/{}",
+            victim.id
+        ))
+        .bearer_auth(create_jwt_token(Some(INSTALL_ORG_A)))
+        .send()
+        .await
+        .expect("cross-tenant rescue request");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!("cross-tenant rescue status={status} body={body}"));
+    assert_eq!(
+        state.chat_org_installs.get_by_id(victim.id).await.unwrap(),
+        Some(victim.clone()),
+        "a cross-tenant rescue must not rotate the victim's signing or webhook \
+         secret, nor change its group webhook id"
+    );
+    assert!(
+        gitlab_client.deleted_group_hooks().is_empty()
+            && gitlab_client.created_group_hooks().is_empty(),
+        "a cross-tenant rescue must not touch the victim's hooks on GitLab: \
+         deleted={:?} created={:?}",
+        gitlab_client.deleted_group_hooks(),
+        gitlab_client.created_group_hooks()
+    );
+    assert_eq!(
+        status, 404,
+        "a foreign install id must be indistinguishable from a missing one; body={body}"
+    );
+
+    // --- Control: A rescues its own install -------------------------------
+    let response = http
+        .post(format!(
+            "{base}/api/v1/chat/gitlab/webhook-rescue/{}",
+            owner.id
+        ))
+        .bearer_auth(create_jwt_token(Some(INSTALL_ORG_A)))
+        .send()
+        .await
+        .expect("same-tenant rescue request");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    log.record(format!("same-tenant rescue status={status} body={body}"));
+    assert_eq!(
+        status, 200,
+        "the install's own tenant must still be able to rescue it; body={body}"
+    );
+
+    let rescued = state
+        .chat_org_installs
+        .get_by_id(owner.id)
+        .await
+        .unwrap()
+        .expect("owner install still present");
+    let before = owner.metadata_json();
+    let after = rescued.metadata_json();
+    for field in ["signing_secret", "webhook_secret"] {
+        assert_ne!(
+            after.get(field),
+            before.get(field),
+            "the legitimate rescue must rotate {field}"
+        );
+    }
+    assert!(
+        gitlab_client.created_group_hooks().iter().any(|hook| hook.0 == "acme-group"),
+        "the legitimate rescue must re-register the caller's own group hook; got {:?}",
+        gitlab_client.created_group_hooks()
+    );
+    assert_eq!(
+        state.chat_org_installs.get_by_id(victim.id).await.unwrap(),
+        Some(victim),
+        "the legitimate rescue must only touch its own tenant's row"
+    );
+    handle.abort();
 }
