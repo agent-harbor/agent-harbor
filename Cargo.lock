@@ -645,6 +645,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-ipc",
  "ah-win-device-map",
+ "ah-win-image",
  "ah-win-short-names",
  "core-foundation 0.10.1",
  "core-foundation-sys",

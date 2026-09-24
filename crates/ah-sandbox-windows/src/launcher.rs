@@ -463,6 +463,22 @@ impl SandboxSession {
         }
 
         // Step 3: Resume the process
+        // § 5.8 fail-closed architecture gate: the child was created
+        // suspended; refuse (and terminate) it before resuming if it is a
+        // foreign-architecture image the shim cannot be injected into. See
+        // `crate::child_arch`.
+        if let Err(reason) = unsafe { crate::child_arch::confirm_child_is_confinable(pi.hProcess) }
+        {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                windows_sys::Win32::Foundation::CloseHandle(pi.hThread);
+                windows_sys::Win32::Foundation::CloseHandle(pi.hProcess);
+            }
+            return Err(LauncherError::Launch(format!(
+                "refusing to launch an unconfinable process: {reason}"
+            )));
+        }
+
         let resume_result = unsafe { ResumeThread(pi.hThread) };
         if resume_result == u32::MAX {
             tracing::warn!("ResumeThread failed: {}", std::io::Error::last_os_error());
@@ -568,6 +584,22 @@ impl SandboxSession {
         }
 
         // Step 6: Resume the process
+        // § 5.8 fail-closed architecture gate: the child was created
+        // suspended; refuse (and terminate) it before resuming if it is a
+        // foreign-architecture image the shim cannot be injected into. See
+        // `crate::child_arch`.
+        if let Err(reason) = unsafe { crate::child_arch::confirm_child_is_confinable(pi.hProcess) }
+        {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                windows_sys::Win32::Foundation::CloseHandle(pi.hThread);
+                windows_sys::Win32::Foundation::CloseHandle(pi.hProcess);
+            }
+            return Err(LauncherError::Launch(format!(
+                "refusing to launch an unconfinable process: {reason}"
+            )));
+        }
+
         let resume_result = unsafe { ResumeThread(pi.hThread) };
         if resume_result == u32::MAX {
             tracing::warn!("ResumeThread failed: {}", std::io::Error::last_os_error());
@@ -774,6 +806,22 @@ impl SandboxSession {
         }
 
         // Step 7: Resume the process
+        // § 5.8 fail-closed architecture gate: the child was created
+        // suspended; refuse (and terminate) it before resuming if it is a
+        // foreign-architecture image the shim cannot be injected into. See
+        // `crate::child_arch`.
+        if let Err(reason) = unsafe { crate::child_arch::confirm_child_is_confinable(pi.hProcess) }
+        {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                windows_sys::Win32::Foundation::CloseHandle(pi.hThread);
+                windows_sys::Win32::Foundation::CloseHandle(pi.hProcess);
+            }
+            return Err(LauncherError::Launch(format!(
+                "refusing to launch an unconfinable process: {reason}"
+            )));
+        }
+
         let resume_result = unsafe { ResumeThread(pi.hThread) };
         if resume_result == u32::MAX {
             tracing::warn!("ResumeThread failed: {}", std::io::Error::last_os_error());

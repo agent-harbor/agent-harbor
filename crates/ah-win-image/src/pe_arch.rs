@@ -71,6 +71,10 @@ impl ExecutableArch {
 }
 
 // IMAGE_FILE_MACHINE_* constants (winnt.h).
+/// `IMAGE_FILE_MACHINE_UNKNOWN` — what `IsWow64Process2` reports in
+/// `*pProcessMachine` when a process is **not** running under emulation
+/// (i.e. it runs natively as `*pNativeMachine`).
+pub const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0x0000;
 const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
 const IMAGE_FILE_MACHINE_ARM: u16 = 0x01c0;
 const IMAGE_FILE_MACHINE_THUMB: u16 = 0x01c2;
@@ -78,6 +82,100 @@ const IMAGE_FILE_MACHINE_ARMNT: u16 = 0x01c4;
 const IMAGE_FILE_MACHINE_IA64: u16 = 0x0200;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+
+/// The `IMAGE_FILE_MACHINE_*` value this build of the shim/launcher targets.
+///
+/// A shim DLL can only be loaded into a process of the **same machine**:
+/// Windows refuses a cross-bitness load (a 64-bit DLL into a WOW64 x86
+/// process, or vice versa), and it equally refuses a cross-ISA load (an
+/// x64 DLL into a native ARM64 process, even though both are 64-bit). The
+/// confinability decision below is therefore machine-exact, NOT merely
+/// bitness-exact — [`ExecutableArch::accepts_dll_for_host`] collapses ARM64
+/// and AMD64 into `Bits64` and so must not be used for it.
+pub const fn host_machine() -> u16 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        IMAGE_FILE_MACHINE_AMD64
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        IMAGE_FILE_MACHINE_I386
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        IMAGE_FILE_MACHINE_ARM64
+    }
+    // Any other host: report UNKNOWN so every child compares as "foreign"
+    // and is refused — the fail-closed default, never a silent pass.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    {
+        IMAGE_FILE_MACHINE_UNKNOWN
+    }
+}
+
+/// Whether a **running** process can host a shim DLL built for
+/// [`host_machine`], decided from the `(processMachine, nativeMachine)`
+/// pair `IsWow64Process2` reports about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confinability {
+    /// The process executes as this build's own machine, so the shim DLL
+    /// can be injected and the § 5.8 device map bound.
+    Confinable,
+    /// The process executes as a **different** machine — a WOW64 (x86)
+    /// image on x64, an ARM64 / ARM64EC image, or anything else. Windows
+    /// cannot load this build's DLL into it, so it can be neither hooked
+    /// nor device-map-bound and must be refused. `machine` is the effective
+    /// `IMAGE_FILE_MACHINE_*` the process runs as.
+    Foreign { machine: u16 },
+}
+
+/// The machine a process actually executes as, from the pair
+/// `IsWow64Process2` reports: `processMachine` when it is under emulation,
+/// otherwise `nativeMachine`.
+pub fn effective_running_machine(process_machine: u16, native_machine: u16) -> u16 {
+    if process_machine == IMAGE_FILE_MACHINE_UNKNOWN {
+        native_machine
+    } else {
+        process_machine
+    }
+}
+
+/// Classify a running process's confinability against `host_machine`.
+///
+/// This is the security-critical predicate behind the Windows sandbox's
+/// fail-closed process gate (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
+/// § 5.8): a process the shim cannot be injected into escapes both the hooks
+/// and the per-process device map, so it must not be allowed to run. The
+/// comparison is machine-exact so that ARM64 / ARM64EC children are refused
+/// by an x64 build even though they share its bitness.
+pub fn running_process_confinability(
+    process_machine: u16,
+    native_machine: u16,
+    host_machine: u16,
+) -> Confinability {
+    let effective = effective_running_machine(process_machine, native_machine);
+    if effective == host_machine && host_machine != IMAGE_FILE_MACHINE_UNKNOWN {
+        Confinability::Confinable
+    } else {
+        Confinability::Foreign { machine: effective }
+    }
+}
+
+/// A short, stable label for an `IMAGE_FILE_MACHINE_*` value, for log lines
+/// and error messages naming why a child was refused.
+pub fn machine_label(machine: u16) -> &'static str {
+    match machine {
+        IMAGE_FILE_MACHINE_UNKNOWN => "unknown",
+        IMAGE_FILE_MACHINE_I386 => "x86",
+        IMAGE_FILE_MACHINE_ARM => "arm",
+        IMAGE_FILE_MACHINE_THUMB => "thumb",
+        IMAGE_FILE_MACHINE_ARMNT => "armnt",
+        IMAGE_FILE_MACHINE_IA64 => "ia64",
+        IMAGE_FILE_MACHINE_AMD64 => "x64",
+        IMAGE_FILE_MACHINE_ARM64 => "arm64",
+        _ => "other",
+    }
+}
 
 /// Classify a raw `IMAGE_FILE_HEADER.Machine` value.
 pub fn arch_from_machine(machine: u16) -> ExecutableArch {
@@ -272,6 +370,100 @@ mod tests {
             observed, None,
             "the running non-Windows test binary must be rejected as non-PE"
         );
+    }
+
+    /// The running-process gate (§ 5.8): the exact pairs `IsWow64Process2`
+    /// reports must map to the confinability the sandbox enforces. These are
+    /// the values Windows actually returns, so a regression here is a
+    /// regression in the sandbox escape fix.
+    #[test]
+    fn running_process_confinability_is_machine_exact_and_fails_closed() {
+        let x64 = IMAGE_FILE_MACHINE_AMD64;
+        let x86 = IMAGE_FILE_MACHINE_I386;
+        let arm64 = IMAGE_FILE_MACHINE_ARM64;
+        let unknown = IMAGE_FILE_MACHINE_UNKNOWN;
+
+        // Native x64 process on an x64 host: processMachine=UNKNOWN,
+        // nativeMachine=AMD64 → confinable for an x64 build.
+        assert_eq!(
+            running_process_confinability(unknown, x64, x64),
+            Confinability::Confinable
+        );
+
+        // WOW64 (32-bit `SysWOW64\cmd.exe`) on an x64 host:
+        // processMachine=I386 → foreign. THIS is the measured escape.
+        assert_eq!(
+            running_process_confinability(x86, x64, x64),
+            Confinability::Foreign { machine: x86 }
+        );
+
+        // A native ARM64 process is foreign to an x64 build even though both
+        // are 64-bit — a cross-ISA DLL load is refused just like WOW64.
+        assert_eq!(
+            running_process_confinability(unknown, arm64, x64),
+            Confinability::Foreign { machine: arm64 }
+        );
+
+        // x64 running under ARM64 emulation, gated by an x64 build (the shim
+        // is itself the emulated process): processMachine=AMD64 → confinable.
+        assert_eq!(
+            running_process_confinability(x64, arm64, x64),
+            Confinability::Confinable
+        );
+
+        // A native ARM64 child gated by a (hypothetical) ARM64 build is
+        // confinable; a WOW64 x86 child under it is not.
+        assert_eq!(
+            running_process_confinability(unknown, arm64, arm64),
+            Confinability::Confinable
+        );
+        assert_eq!(
+            running_process_confinability(x86, arm64, arm64),
+            Confinability::Foreign { machine: x86 }
+        );
+
+        // Fail closed: if the build's own machine is UNKNOWN (an
+        // unsupported host), every child — even a "matching" UNKNOWN — is
+        // foreign, never a silent pass.
+        assert_eq!(
+            running_process_confinability(unknown, unknown, unknown),
+            Confinability::Foreign { machine: unknown }
+        );
+    }
+
+    #[test]
+    fn effective_machine_prefers_emulated_then_native() {
+        assert_eq!(
+            effective_running_machine(IMAGE_FILE_MACHINE_UNKNOWN, IMAGE_FILE_MACHINE_AMD64),
+            IMAGE_FILE_MACHINE_AMD64
+        );
+        assert_eq!(
+            effective_running_machine(IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_AMD64),
+            IMAGE_FILE_MACHINE_I386
+        );
+    }
+
+    #[test]
+    fn machine_labels_name_the_common_machines() {
+        assert_eq!(machine_label(IMAGE_FILE_MACHINE_I386), "x86");
+        assert_eq!(machine_label(IMAGE_FILE_MACHINE_AMD64), "x64");
+        assert_eq!(machine_label(IMAGE_FILE_MACHINE_ARM64), "arm64");
+        assert_eq!(machine_label(IMAGE_FILE_MACHINE_UNKNOWN), "unknown");
+    }
+
+    /// This build gates against its own machine, and it must be a real one
+    /// (never UNKNOWN) on the platforms the sandbox supports.
+    #[test]
+    fn host_machine_is_a_concrete_machine_on_supported_targets() {
+        let hm = host_machine();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(hm, IMAGE_FILE_MACHINE_AMD64);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(hm, IMAGE_FILE_MACHINE_ARM64);
+        #[cfg(target_arch = "x86")]
+        assert_eq!(hm, IMAGE_FILE_MACHINE_I386);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86"))]
+        assert_ne!(hm, IMAGE_FILE_MACHINE_UNKNOWN);
     }
 
     /// Synthesize a minimal 32-bit PE header and prove it is detected as

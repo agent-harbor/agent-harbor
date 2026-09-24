@@ -3445,3 +3445,170 @@ sandbox_path_classes`: **54/54** in 385 s — including
   It has been stable since NT, and the unit tests compare it against
   `CreateFileW`'s behaviour on the running system, so a change in either
   direction would fail them rather than go unnoticed.
+
+### 2026-09-25 — The 32-bit (WOW64) sandbox escape is closed by failing closed
+
+**Goal.** Close the confirmed escape the previous entry recorded but did not
+fix: a 32-bit process started from inside the sandbox writes to the host
+workspace, because a 64-bit shim cannot be injected into it and the § 5.8
+device map is bound per process **by** the shim, so an un-injected process has
+neither the hooks nor the map.
+
+#### 1. The mechanism, pinned by measurement (not inference)
+
+`PROVED`. The previous entry called this "a process the shim never loads into"
+and left the spawn path unstated. It is now measured. A throw-away repro drove
+the real `ah agent sandbox --fs-snapshots agentharborfs-interpose` with the
+release shim of the current tree, running from the sandboxed `bash`:
+
+```
+C:/Windows/SysWOW64/cmd.exe //c "echo leak> leak32.txt"
+```
+
+With the pre-fix shim: `cmd` exits **0**, `leak32.txt` (6 bytes) appears in the
+**host** workspace, and the sandboxed `ls` sees it too. Crucially, the shim's
+own per-process log shows the spawn **goes through** the shim's
+`agentharborfs_CreateProcessW` hook —
+
+```
+hook=CreateProcessW app="C:\Windows\SysWOW64\cmd.exe" … dlls=1 … req=ChildPropagate outcome=ok
+```
+
+— and Detours then takes its cross-bitness helper path (a `rundll32.exe` child
+appears in the logs). So this is **not** a hook-coverage gap: the hook runs; it
+just handed the 32-bit child to `DetourCreateProcessWithDllsW`, whose 64-bit DLL
+cannot be injected into a WOW64 target, and the child ran anyway, unconfined.
+That single fact is what makes the fix tractable — the enforcement point already
+sees the spawn.
+
+(The FPC `gcc` 2.95 the previous entry hit is the same class: a 32-bit tool.
+After this fix a sandboxed step that accidentally runs it fails with the new
+refusal, which is the correct outcome; the refusal log names the image so it is
+diagnosable rather than a mysterious file-not-found.)
+
+#### 2. The fix: refuse to run what cannot be confined
+
+`PROVED`, fixed. Because a process the shim cannot be injected into can be
+confined by neither mechanism, it is **not allowed to run**. The rule is
+machine-exact and fails closed:
+
+- **Shared predicate** — `ah_win_image::pe_arch::running_process_confinability`
+  (dependency-free, so it links into the cdylib shim under the loader lock;
+  unit-tested on every platform). It maps the `(processMachine, nativeMachine)`
+  pair `IsWow64Process2` reports to `Confinable` / `Foreign{machine}`, comparing
+  against this build's own machine (`host_machine()`). It is **machine-exact,
+  not bitness-exact**: an ARM64 image is foreign to an x64 build even though both
+  are 64-bit (`accepts_dll_for_host`, the launcher-stub predicate, collapses
+  those and must not be used here — a comment says so). An UNKNOWN host, or an
+  UNKNOWN effective machine, is `Foreign` — never a silent pass.
+- **Shim** — `crates/agentharborfs-interpose-shim/src/windows/process_arch.rs`
+  (`IsWow64Process2` FFI + `classify_process`) and the four process-creation
+  hooks in `process_hooks.rs`. `CreateProcessW/A` and `CreateProcessAsUserW/A`
+  now force `CREATE_SUSPENDED` (remembering whether the caller already asked for
+  it), run the spawn, then `enforce_child_arch_gate`: a confinable child is
+  resumed (unless the caller wanted it suspended) and success returned; a
+  foreign / undetermined child — or a spawn Detours already terminated on a
+  cross-bitness injection failure — is terminated, its handles closed, the
+  caller's `PROCESS_INFORMATION` zeroed, and `0` / `ERROR_NOT_SUPPORTED`
+  returned. There is no window in which the child runs: it is created suspended
+  and killed before the first resume.
+- **Launcher** — `crates/ah-sandbox-windows/src/child_arch.rs`
+  (`confirm_child_is_confinable`), applied to the first sandboxed process in
+  `run_in_job_object_with_dlls_and_device_map` (production) and in the three
+  `launcher.rs` methods, after the suspended create and before `ResumeThread`;
+  it returns a rich `Err` the CLI surfaces. `ah-cli` already resolved 32-bit
+  launcher stubs to their 64-bit target and refused a foreign *top-level*
+  program (`resolve_unhookable_launcher_stub`, `sandbox_shim_injection_blocker`);
+  this covers the *descendants*, which is where the escape lived.
+
+With the fixed shim, the same repro now prints `WOW64_REFUSED` / bash exit
+**126**, no `leak32.txt` anywhere (host cwd or workspace), and the shim log
+carries:
+
+```
+process gate: REFUSED image=C:\Windows\SysWOW64\cmd.exe reason=foreign architecture x86 (0x014c) pid=… — … terminating it before it runs
+```
+
+The 64-bit tools in the same probe (`bash`, `ls`, `head`) still spawn, inject
+and run — their per-process shim logs are present — so the gate refuses only
+what it must.
+
+#### 3. Coverage: every creation path, covered or documented
+
+| creation path | in reach of shim/launcher? | status |
+| --- | --- | --- |
+| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked | **gated** (the measured escape) |
+| `CreateProcessAsUserW` / `AsUserA` | yes — hooked (no injection, but gated) | **gated** (terminate foreign; these paths were passthrough before) |
+| First sandboxed process (`run_in_job_object_*`, `launcher.rs`) | yes — launcher | **gated** |
+| Top-level program that is itself foreign / a 32-bit launcher stub | yes — `ah-cli` | already handled (`sandbox_shim_injection_blocker`, stub resolution) |
+| `WinExec` / `ShellExecute[Ex]` | funnels through `CreateProcess*` **in the calling process** | **gated** (via the hooks) |
+| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child) | not by arch — the child is the right machine | **documented gap** (resume_hook; unrelated to bitness) |
+| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`) | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
+| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented |
+
+The gaps are the same direct-`Nt*`/unhooked-code residue § 1–2 of the spec
+already accept for interpose mode; they are recorded precisely in the spec's new
+§ 2.1 threat-model note and in § 5.8.
+
+#### 4. Assessment: the "proper" fix (a 32-bit shim) — effort, risk, verdict
+
+The alternative to failing closed is to actually **confine** 32-bit children: a
+32-bit build of the shim plus a cross-bitness injector, so a WOW64 child is
+hooked and device-map-bound like a 64-bit one. Assessed and **not implemented**;
+fail-closed is the shipped behaviour. Why:
+
+- **A second build target.** The shim would need building for
+  `i686-pc-windows-msvc` as well, and the launcher would pass **both** DLL paths
+  to `DetourCreateProcessWithDllsW`, which already selects the matching-bitness
+  helper (`\syswow64\rundll32.exe` vs `\sysnative\…`). That is a build-system
+  change (two cdylib artifacts, packaged side by side, discovered by
+  `find_agentharborfs_interpose_shim`) and a Detours change: the vendored
+  `detours-rs` must produce a **32-bit** `detours.lib`, which its `build.rs` is
+  not known to do here.
+- **The shim's whole dependency tree must cross-compile to x86.** On Windows the
+  shim depends on `agentharborfs-daemon`, `agentharborfs-client`,
+  `agentharborfs-proto`, `ah-ipc`, `ah-win-device-map`, `ah-win-short-names`,
+  `detours-rs`, `windows-sys`. `agentharborfs-daemon` in particular pulls a large
+  tree; getting all of it to build i686 is a yak-shave with unknown 32-bit
+  incompatibilities.
+- **Cross-bitness FD forwarding is the real risk.** The campaign's central
+  performance property (T4) is that a forwarded handle is a real kernel handle
+  `DuplicateHandle`'d from the **64-bit** daemon into the shim. Doing that into a
+  **32-bit** WOW64 client is supported by the OS (handle values fit in 32 bits)
+  but is exactly the kind of cross-bitness handle plumbing that is easy to get
+  subtly wrong, and every T4/T8 correctness property would need re-proving for
+  it. The § 5.8 device-map bind itself is low-risk (the NT API is available in
+  WOW64 and `ah-win-device-map` is dependency-free), but the daemon IPC and
+  handle duplication are not.
+- **Test matrix doubles.** Every filesystem-isolation e2e would need a 32-bit
+  spawn variant to have any value.
+
+Verdict: multi-day, medium-to-high risk, and it touches the build system and the
+transport's correctness core — not "small and safe". Fail-closed refusal is
+correct, complete for the security property (an unconfinable child cannot run),
+and cheap. If a real workload needs a sandboxed 32-bit tool, the tracked
+follow-up (a 32-bit shim + cross-bitness injection, noted in
+`bench-nim-bootstrap.sh`) is where it belongs; until then the refusal names the
+image so the need is visible.
+
+#### 5. Tests
+
+- **Pure predicate** — `ah_win_image::pe_arch`:
+  `running_process_confinability_is_machine_exact_and_fails_closed` (WOW64 x86 on
+  x64 → foreign; native x64 → confinable; native ARM64 → foreign to x64;
+  x64-under-ARM64-emulation → confinable; UNKNOWN host → foreign),
+  `effective_machine_prefers_emulated_then_native`, `machine_labels_…`,
+  `host_machine_is_a_concrete_machine_on_supported_targets`. `cargo test -p
+  ah-win-image`: 17/17.
+- **Shim** — `windows::process_arch::tests::only_confinable_is_allowed_to_run`
+  passes; the shim lib builds clean (release).
+- **e2e** — `e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked`
+  (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`): runs
+  `SysWOW64\cmd.exe` from inside the sandbox under **both** the net-ON default
+  and net-OFF (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`), and asserts (a) nothing
+  reaches the host workspace and (b) the creation is refused (a non-zero shell
+  exit; `ERROR_NOT_SUPPORTED` underneath). Proven to fail before the fix — the
+  manual repro above reproduced the leak with the pre-fix release shim
+  (`EXITWOW=0`, host `leak32.txt`), and passes it with the fix
+  (`WOW64_REFUSED`, host clean). The test skips (rather than asserts vacuously)
+  if `SysWOW64\cmd.exe` is this host's own architecture.

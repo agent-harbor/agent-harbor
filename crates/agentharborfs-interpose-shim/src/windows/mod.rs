@@ -27,6 +27,7 @@ pub mod hooks;
 pub mod kbp_fallback;
 pub mod log;
 pub mod nt_hooks;
+pub mod process_arch;
 pub mod process_hooks;
 pub mod resume_hook;
 pub mod short_names;

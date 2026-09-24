@@ -340,6 +340,124 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: *mut u16) -> u32;
     fn SetLastError(dwErrCode: u32);
+    fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
+    fn ResumeThread(h_thread: HANDLE) -> u32;
+    fn CloseHandle(h_object: HANDLE) -> i32;
+}
+
+/// `CREATE_SUSPENDED` (winbase.h). The process-creation hooks force this so
+/// the § 5.8 architecture gate ([`super::process_arch`]) can inspect a child
+/// before it runs — there must be no window in which an unconfinable child
+/// executes.
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// The subset of `PROCESS_INFORMATION` (processthreadsapi.h) the gate reads
+/// back after a suspended spawn. Layout-compatible with the caller's buffer,
+/// which every `CreateProcess*` caller must supply.
+#[repr(C)]
+struct ProcessInformation {
+    h_process: HANDLE,
+    h_thread: HANDLE,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+/// Enforce the § 5.8 architecture gate on a child that a `CreateProcess*`
+/// hook created **suspended** (with DLL injection attempted).
+///
+/// `spawn_result` is the raw return of the `DetourCreateProcessWithDlls*`
+/// call; `lp_process_information` is the caller's `PROCESS_INFORMATION*`.
+/// `caller_requested_suspended` records whether the *original* caller asked
+/// for `CREATE_SUSPENDED` (in which case we must leave the child suspended
+/// for it to resume) — the hooks always add the flag themselves for the
+/// gate.
+///
+/// Returns the value the hook must return to its caller:
+///   * a confinable child is resumed (unless the caller wanted it suspended)
+///     and `1` (success) is returned;
+///   * an unconfinable child, an undetermined architecture, or a spawn that
+///     already failed (Detours terminates on a cross-bitness injection
+///     failure) is refused: the process is terminated, its handles closed,
+///     the caller's `PROCESS_INFORMATION` zeroed, `ERROR_NOT_SUPPORTED` set,
+///     and `0` returned.
+///
+/// # Safety
+///
+/// `lp_process_information` must point at the `PROCESS_INFORMATION` buffer
+/// passed to the spawn call.
+unsafe fn enforce_child_arch_gate(
+    spawn_result: i32,
+    lp_process_information: *mut c_void,
+    caller_requested_suspended: bool,
+    image: &str,
+) -> i32 {
+    use super::process_arch::{ChildArch, ERROR_NOT_SUPPORTED, classify_process};
+
+    if spawn_result == 0 {
+        // The child was not created. Two cases funnel here and both are
+        // already fail-closed: a cross-bitness injection failure (Detours
+        // creates the child suspended, fails to inject, TerminateProcess()es
+        // it and returns FALSE), or an ordinary creation failure (bad path,
+        // access denied, …). We do NOT overwrite the error — the caller's
+        // `GetLastError` is the more informative one (e.g. `ERROR_BAD_EXE_FORMAT`
+        // for a mismatched image, `ERROR_FILE_NOT_FOUND` for a missing one) —
+        // and only log so the refusal is diagnosable.
+        let gle = unsafe { GetLastError() };
+        super::log::log_line(&format!(
+            "process gate: child not created image={image} gle={gle} \
+             — if this is a cross-architecture image (e.g. a 32-bit tool on x64) \
+             the shim DLL could not be injected and the child was refused"
+        ));
+        return 0;
+    }
+
+    if lp_process_information.is_null() {
+        // A well-formed CreateProcess* caller always supplies this buffer;
+        // without it we cannot inspect the child. Do not silently pass an
+        // uninspectable child through — but we also cannot terminate what we
+        // cannot name, so leave the (already-created) result as-is and log.
+        super::log::log_line(&format!(
+            "process gate: cannot inspect child (null PROCESS_INFORMATION) image={image}"
+        ));
+        return spawn_result;
+    }
+
+    let pi = unsafe { &mut *(lp_process_information as *mut ProcessInformation) };
+    let verdict = unsafe { classify_process(pi.h_process) };
+    if verdict.is_confinable() {
+        if !caller_requested_suspended {
+            unsafe { ResumeThread(pi.h_thread) };
+        }
+        return spawn_result;
+    }
+
+    let reason = match verdict {
+        ChildArch::Foreign(label, machine) => {
+            format!("foreign architecture {label} (0x{machine:04x})")
+        }
+        ChildArch::Undetermined(gle) => {
+            format!("architecture undetermined (IsWow64Process2 gle={gle})")
+        }
+        ChildArch::Confinable => unreachable!("confinable handled above"),
+    };
+    super::log::log_line(&format!(
+        "process gate: REFUSED image={image} reason={reason} pid={} \
+         — Windows cannot load this build's shim DLL into it, so it would run \
+         with neither the interpose hooks nor the § 5.8 device map and could \
+         write to the host workspace; terminating it before it runs",
+        pi.dw_process_id
+    ));
+    unsafe {
+        TerminateProcess(pi.h_process, ERROR_NOT_SUPPORTED);
+        CloseHandle(pi.h_thread);
+        CloseHandle(pi.h_process);
+    }
+    pi.h_process = std::ptr::null_mut();
+    pi.h_thread = std::ptr::null_mut();
+    pi.dw_process_id = 0;
+    pi.dw_thread_id = 0;
+    unsafe { SetLastError(ERROR_NOT_SUPPORTED) };
+    0
 }
 
 fn win32_current_directory_string() -> Option<String> {
@@ -1757,11 +1875,19 @@ stackable_hooks::hook! {
             Some(blob) => blob.as_ptr() as *const c_void,
             None => lpEnvironment,
         };
+        // Force CREATE_SUSPENDED so the § 5.8 architecture gate can inspect
+        // the child before it runs (`super::process_arch`). A child the shim
+        // cannot be injected into — every WOW64 (x86) image on x64, and every
+        // ARM64/ARM64EC image — must be refused, not started: it would run
+        // with neither the hooks nor the device map and could write to the
+        // host workspace. `caller_requested_suspended` records the caller's
+        // own intent so a legitimately-suspended launch is left suspended.
+        let caller_requested_suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
         let effective_flags = if env_block.is_some() {
             dwCreationFlags | 0x400 // ensure CREATE_UNICODE_ENVIRONMENT for our blob
         } else {
             dwCreationFlags
-        };
+        } | CREATE_SUSPENDED;
 
         let detail = format!(
             "app={:?} cmdline={:?} materialized_app={} cwd_injected={} dlls={} flags=0x{:x} env_injected={}",
@@ -1806,19 +1932,22 @@ stackable_hooks::hook! {
                 cmd_line.as_deref().unwrap_or("<null>"),
             ));
         }
-        // Cygwin/MSYS2 fork-injection gap: see
-        // `crates/agentharborfs-interpose-shim/src/windows/resume_hook.rs`
-        // for the architectural analysis.  An earlier prototype
-        // force-injected here via `try_force_inject_pid` (LoadLibraryW
-        // + unique per-PID DLL copy to dodge the fork-copied PEB
-        // cache) but it timed out the parent on Cygwin-forked
-        // children whose loader was mid-initialization.  The proper
-        // fix needs SuspendThread-coordinated injection, which is
-        // tracked but not yet implemented.  Until then, AgentHarborFS
-        // interpose mode silently loses coverage of any process
-        // spawned by an MSYS2 bash subshell — including all of
-        // bench-nim's gcc/ld/sh/sed descendants.
-        result
+        // § 5.8 architecture gate: refuse (and terminate) any child the shim
+        // cannot be injected into, then either resume a confinable child or
+        // report the refusal to the caller as ERROR_NOT_SUPPORTED.
+        let gate_image = app_name
+            .as_deref()
+            .or(cmd_line.as_deref())
+            .unwrap_or("<null>")
+            .to_string();
+        unsafe {
+            enforce_child_arch_gate(
+                result,
+                lpProcessInformation,
+                caller_requested_suspended,
+                &gate_image,
+            )
+        }
     }
 }
 
@@ -1868,12 +1997,33 @@ stackable_hooks::hook! {
             Outcome::Ok,
         );
         let _ = dlls; // silence unused warning when neither branch fires the lib path
-        stackable_hooks::call_next!(
+        // This path does not inject the shim (Detours exposes no
+        // `AsUser`-with-DLLs helper), but it must still fail closed against
+        // a foreign-architecture child: such a child cannot be confined by
+        // any means and must not run (§ 5.8). Force CREATE_SUSPENDED, let the
+        // real API create the child, then apply the architecture gate.
+        let caller_requested_suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
+        let app_name = unsafe { read_lpcwstr_lossy(lpApplicationName) };
+        let cmd_line = unsafe { read_lpwstr_lossy(lpCommandLine) };
+        let result = stackable_hooks::call_next!(
             hToken, lpApplicationName, lpCommandLine, lpProcessAttributes,
-            lpThreadAttributes, bInheritHandles, dwCreationFlags,
+            lpThreadAttributes, bInheritHandles, dwCreationFlags | CREATE_SUSPENDED,
             lpEnvironment, lpCurrentDirectory, lpStartupInfo,
             lpProcessInformation
-        )
+        );
+        let gate_image = app_name
+            .as_deref()
+            .or(cmd_line.as_deref())
+            .unwrap_or("<as-user>")
+            .to_string();
+        unsafe {
+            enforce_child_arch_gate(
+                result,
+                lpProcessInformation,
+                caller_requested_suspended,
+                &gate_image,
+            )
+        }
     }
 }
 
@@ -1940,14 +2090,16 @@ stackable_hooks::hook! {
             "ChildPropagate",
             Outcome::Ok,
         );
-        unsafe {
+        // § 5.8 architecture gate — same rationale as `CreateProcessW`.
+        let caller_requested_suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
+        let result = unsafe {
             DetourCreateProcessWithDllsA(
                 effective_application_name,
                 lpCommandLine,
                 lpProcessAttributes,
                 lpThreadAttributes,
                 bInheritHandles,
-                dwCreationFlags,
+                dwCreationFlags | CREATE_SUSPENDED,
                 lpEnvironment,
                 effective_current_directory,
                 lpStartupInfo,
@@ -1955,6 +2107,19 @@ stackable_hooks::hook! {
                 dll_ptrs.len() as u32,
                 dll_ptrs.as_mut_ptr(),
                 std::ptr::null(),
+            )
+        };
+        let gate_image = app_name
+            .as_deref()
+            .or(cmd_line.as_deref())
+            .unwrap_or("<null>")
+            .to_string();
+        unsafe {
+            enforce_child_arch_gate(
+                result,
+                lpProcessInformation,
+                caller_requested_suspended,
+                &gate_image,
             )
         }
     }
@@ -1994,12 +2159,29 @@ stackable_hooks::hook! {
             Outcome::Ok,
         );
         let _ = dlls;
-        stackable_hooks::call_next!(
+        // Fail closed against a foreign-architecture child — see the W variant.
+        let caller_requested_suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
+        let app_name = unsafe { read_cstr_lossy(lpApplicationName) };
+        let cmd_line = unsafe { read_cstr_lossy(lpCommandLine) };
+        let result = stackable_hooks::call_next!(
             hToken, lpApplicationName, lpCommandLine, lpProcessAttributes,
-            lpThreadAttributes, bInheritHandles, dwCreationFlags,
+            lpThreadAttributes, bInheritHandles, dwCreationFlags | CREATE_SUSPENDED,
             lpEnvironment, lpCurrentDirectory, lpStartupInfo,
             lpProcessInformation
-        )
+        );
+        let gate_image = app_name
+            .as_deref()
+            .or(cmd_line.as_deref())
+            .unwrap_or("<as-user>")
+            .to_string();
+        unsafe {
+            enforce_child_arch_gate(
+                result,
+                lpProcessInformation,
+                caller_requested_suspended,
+                &gate_image,
+            )
+        }
     }
 }
 

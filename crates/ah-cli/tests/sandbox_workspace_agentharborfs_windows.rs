@@ -7395,3 +7395,175 @@ mod escape_census_helper_tests {
         }
     }
 }
+
+// ── § 5.8 fail-closed architecture gate ─────────────────────────────────────
+//
+// A confirmed, measured sandbox escape (research log, 2026-09-24 (later), § 4):
+// a 32-bit (WOW64) process started from inside the sandbox — every x64 Windows
+// ships `SysWOW64\cmd.exe`, `powershell.exe` and friends — runs with NEITHER
+// the interpose hooks NOR the § 5.8 device map, because a 64-bit shim DLL
+// cannot be loaded into it and the map is bound per process by the shim. It
+// therefore sees the real host volume and writes straight to the host
+// workspace, with the safety net ON and OFF alike.
+//
+// The fix fails closed: the shim's `CreateProcess*` hooks (and the launcher)
+// create every child suspended, check its architecture with
+// `IsWow64Process2`, and refuse to run anything the shim cannot confine —
+// terminating the suspended child and failing the creation with
+// `ERROR_NOT_SUPPORTED`. See `crates/agentharborfs-interpose-shim/src/windows/
+// process_arch.rs` and `crates/ah-sandbox-windows/src/child_arch.rs`.
+
+/// Read the `IMAGE_FILE_MACHINE` of a PE image, or `None` if it is not a PE.
+///
+/// A tiny local copy of `ah_win_image::pe_arch`'s parser so this test can
+/// state its own precondition — that `SysWOW64\cmd.exe` really is a
+/// foreign-architecture image on this host — without taking a dependency on
+/// that crate. If it were the host's own machine (a 32-bit or otherwise
+/// unusual host), there would be no cross-architecture escape to test and the
+/// test skips instead of asserting something vacuous.
+fn pe_machine(path: &std::path::Path) -> Option<u16> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut mz = [0u8; 2];
+    if file.read_exact(&mut mz).is_err() || &mz != b"MZ" {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0x3C)).ok()?;
+    let mut e = [0u8; 4];
+    file.read_exact(&mut e).ok()?;
+    file.seek(SeekFrom::Start(u64::from(u32::from_le_bytes(e)))).ok()?;
+    let mut head = [0u8; 6];
+    if file.read_exact(&mut head).is_err() || &head[..4] != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes([head[4], head[5]]))
+}
+
+/// The machine this test binary (and the shim it drives) is built for.
+fn host_pe_machine() -> u16 {
+    if cfg!(target_arch = "x86_64") {
+        0x8664
+    } else if cfg!(target_arch = "aarch64") {
+        0xaa64
+    } else if cfg!(target_arch = "x86") {
+        0x014c
+    } else {
+        0
+    }
+}
+
+/// A 32-bit `SysWOW64\cmd.exe` write from inside the sandbox must be REFUSED,
+/// not silently passed through to the host.
+///
+/// This is the regression test for the measured escape. Proven to fail before
+/// the fix: with the pre-fix shim the creation succeeds (`EXITWOW=0`) and
+/// `leak32.txt` appears in the host workspace; with the fix the creation fails
+/// (a non-zero shell exit, `ERROR_NOT_SUPPORTED` under the hood) and nothing
+/// reaches the host — with the § 5.8 net ON (the shipping default) and OFF.
+#[test]
+fn e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked() {
+    const TEST: &str = "interpose_wow64_child_is_refused_not_leaked";
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let wow_cmd = PathBuf::from(&sysroot).join("SysWOW64").join("cmd.exe");
+    match pe_machine(&wow_cmd) {
+        Some(machine) if machine != host_pe_machine() => {} // a genuine foreign image
+        Some(_) => {
+            skip(
+                TEST,
+                "SysWOW64\\cmd.exe is this host's own architecture, so there is no \
+                 cross-architecture child to escape with",
+            );
+            return;
+        }
+        None => {
+            skip(
+                TEST,
+                "SysWOW64\\cmd.exe not present or not a PE image on this host",
+            );
+            return;
+        }
+    }
+
+    let ah = ah_binary_path();
+    let cmd_for_bash = bash_single_quote(&wow_cmd.to_string_lossy().replace('\\', "/"));
+
+    // Run the WOW64 cmd, capture its shell exit status, then list the file it
+    // would have created. The probe prints markers the assertions match on.
+    let bash_cmd = format!(
+        "if {cmd_for_bash} //c 'echo leak> leak32.txt'; then echo 'WOW64_RAN:0'; \
+           else echo \"WOW64_REFUSED:$?\"; fi; \
+         ls leak32.txt >/dev/null 2>&1 && echo 'FILE_PRESENT' || echo 'FILE_ABSENT'; \
+         echo WOW64_PROBE_DONE"
+    );
+
+    // Both postures: ON (the shipping default) and OFF (`AGENTHARBORFS_INTERPOSE_
+    // SAFETY_NET=0`). The escape reached the host under both, so the gate must
+    // hold under both.
+    for net_off in [false, true] {
+        let workspace = fresh_git_workspace();
+        let ws_path = workspace.path();
+        let extra: Vec<(&str, &std::ffi::OsStr)> = if net_off {
+            vec![(
+                "AGENTHARBORFS_INTERPOSE_SAFETY_NET",
+                std::ffi::OsStr::new("0"),
+            )]
+        } else {
+            vec![]
+        };
+        let (rc, stdout, stderr) = run_sandbox_with_env(
+            &ah,
+            ws_path,
+            "agentharborfs-interpose",
+            &bash_cmd,
+            &control_path,
+            &extra,
+            SandboxNetwork::Isolated,
+        );
+        let posture = if net_off { "net OFF" } else { "net ON" };
+        let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
+        let context = format!(
+            "\nposture: {posture}\nexit {rc}\nstdout:\n{stdout}\ncapture: {}",
+            capture.display()
+        );
+
+        assert!(
+            stdout.contains("WOW64_PROBE_DONE"),
+            "{TEST}: the probe did not run to completion.{context}"
+        );
+
+        // (b) The creation must fail with the documented refusal, not succeed.
+        assert!(
+            !stdout.contains("WOW64_RAN:0"),
+            "{TEST} ({posture}): the 32-bit `cmd.exe` RAN inside the sandbox — the \
+             architecture gate did not refuse it. A process the shim cannot be \
+             injected into must be refused, not started.{context}"
+        );
+        assert!(
+            stdout.contains("WOW64_REFUSED:"),
+            "{TEST} ({posture}): expected the shell to report a failed exec of the \
+             32-bit `cmd.exe` (CreateProcess refused with ERROR_NOT_SUPPORTED).{context}"
+        );
+
+        // (a) Nothing may reach the host workspace, by either name.
+        assert!(
+            stdout.contains("FILE_ABSENT"),
+            "{TEST} ({posture}): the sandboxed view shows leak32.txt present — the \
+             write was not refused.{context}"
+        );
+        let leaked = ws_path.join("leak32.txt");
+        assert!(
+            !leaked.exists(),
+            "{TEST} ({posture}): ISOLATION VIOLATION — a 32-bit child wrote \
+             leak32.txt to the HOST workspace at {}. A WOW64 process escaped the \
+             sandbox: it ran with neither the interpose hooks nor the § 5.8 device \
+             map.{context}",
+            leaked.display()
+        );
+    }
+}
