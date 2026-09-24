@@ -1128,6 +1128,71 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
     assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_executor_policy_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_unserved_tenant_posture(&bootstrap, &names, &mut log).await;
+
+    // The migration login owns the forced relations but is no superuser, so
+    // FORCE binds it too: its statements are subject to the tenant policy,
+    // and the platform does not let the migration login execute the policy's
+    // `current_org_id()`, so every read and write fails closed rather than
+    // bypassing isolation. A durable-HA store opened as the relation owner on a converged
+    // hosted database would therefore fail, which is why the HA fixtures run
+    // as a superuser or on a genesis-only database.
+    let owner_probe_org = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO shards (cell_id, shard_id, org_id, partition_id) \
+         VALUES ('cell', 'owner-probe', $1, '0')",
+    )
+    .bind(&owner_probe_org)
+    .execute(&bootstrap)
+    .await
+    .expect("seed a shard row as the superuser");
+    let owner = admin_pool(&restricted_url).await;
+    let owner_is_plain: (bool, bool) = sqlx::query_as(
+        "SELECT role.rolsuper OR role.rolbypassrls, \
+                pg_get_userbyid(relation.relowner) = current_user \
+         FROM pg_catalog.pg_roles role, pg_catalog.pg_class relation \
+         WHERE role.rolname = current_user AND relation.oid = 'public.shards'::regclass",
+    )
+    .fetch_one(&owner)
+    .await
+    .expect("inspect the owner probe identity");
+    let owner_read = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shards")
+        .fetch_one(&owner)
+        .await;
+    let owner_insert = sqlx::query(
+        "INSERT INTO shards (cell_id, shard_id, org_id, partition_id) \
+         VALUES ('cell', 'owner-insert-probe', $1, '0')",
+    )
+    .bind(&owner_probe_org)
+    .execute(&owner)
+    .await
+    .map(|done| done.rows_affected());
+    owner.close().await;
+    let owner_error = |result: Result<String, sqlx::Error>| match result {
+        Ok(value) => format!("ok:{value}"),
+        Err(error) => error
+            .as_database_error()
+            .map(|error| error.message().to_string())
+            .unwrap_or_else(|| error.to_string()),
+    };
+    let owner_force = format!(
+        "privileged={} owns={} read={} insert={}",
+        owner_is_plain.0,
+        owner_is_plain.1,
+        owner_error(owner_read.map(|count| count.to_string())),
+        owner_error(owner_insert.map(|rows| rows.to_string()))
+    );
+    log.record(format!("restricted owner under FORCE: {owner_force}"));
+    assert_eq!(
+        owner_force,
+        "privileged=false owns=true read=permission denied for function current_org_id \
+         insert=permission denied for function current_org_id",
+        "FORCE must bind the non-superuser relation owner"
+    );
+    sqlx::query("DELETE FROM shards WHERE shard_id = 'owner-probe'")
+        .execute(&bootstrap)
+        .await
+        .expect("remove the owner probe row");
 
     let creator_edge_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_auth_members membership \
@@ -1200,6 +1265,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
     assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_executor_policy_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_unserved_tenant_posture(&bootstrap, &names, &mut log).await;
     let exact_posture: (bool, bool, i64, i64, i64) = sqlx::query_as(
         "SELECT role.rolcanlogin AND role.rolinherit \
                   AND NOT role.rolsuper AND NOT role.rolcreatedb \
@@ -3725,6 +3791,626 @@ async fn migrator_forces_tenant_isolation_on_executor_policy_and_decision_log() 
     );
 }
 
+/// One unserved tenant table under test: its name, the text expression that
+/// labels a seeded row, and an INSERT taking an org id as `$1` (UUID
+/// `org_id` columns cast it, TEXT ones take it as is).
+struct UnservedTenantTable {
+    name: &'static str,
+    label: &'static str,
+    label_prefix: &'static str,
+    insert: &'static str,
+}
+
+impl UnservedTenantTable {
+    /// Name each visible row by its organization (`org-a`, `org-b`), sorted,
+    /// so expectations do not depend on the random org ids.
+    fn visible_orgs(&self, labels: Vec<String>, org_a: &str, org_b: &str) -> Vec<String> {
+        let mut orgs: Vec<String> = labels
+            .into_iter()
+            .map(|label| {
+                if label == format!("{}{org_a}", self.label_prefix) {
+                    "org-a".to_string()
+                } else if label == format!("{}{org_b}", self.label_prefix) {
+                    "org-b".to_string()
+                } else {
+                    format!("unexpected:{label}")
+                }
+            })
+            .collect();
+        orgs.sort();
+        orgs
+    }
+}
+
+/// The tenant tables no hosted path touches (`UNSERVED_TENANT_TABLES` in
+/// `crates/ah-migrate/src/lib.rs`): the base-local `agents` and `runtimes`
+/// (UUID `org_id`, serial `id`) and the durable-HA control plane (TEXT
+/// `org_id`, no sequence).
+const UNSERVED_TENANT_TABLES: &[UnservedTenantTable] = &[
+    UnservedTenantTable {
+        name: "agents",
+        label: "name",
+        label_prefix: "agent-",
+        insert: "INSERT INTO agents (org_id, name, version) \
+                 VALUES ($1::uuid, 'agent-' || $1, 'v1')",
+    },
+    UnservedTenantTable {
+        name: "runtimes",
+        label: "devcontainer_path",
+        label_prefix: "runtime-",
+        insert: "INSERT INTO runtimes (org_id, type, devcontainer_path) \
+                 VALUES ($1::uuid, 'local', 'runtime-' || $1)",
+    },
+    UnservedTenantTable {
+        name: "operations",
+        label: "operation_id",
+        label_prefix: "op-",
+        insert: "INSERT INTO operations (operation_id, cell_id, shard_id, org_id, shard_epoch, \
+                   op_type, provider_idempotency_key, state, created_at, updated_at) \
+                 VALUES ('op-' || $1, 'cell', 'shard-' || $1, $1, 0, 'create', \
+                         'key-' || $1, 'queued', '0', '0')",
+    },
+    UnservedTenantTable {
+        name: "shards",
+        label: "shard_id",
+        label_prefix: "shard-",
+        insert: "INSERT INTO shards (cell_id, shard_id, org_id, partition_id) \
+                 VALUES ('cell', 'shard-' || $1, $1, '0')",
+    },
+    UnservedTenantTable {
+        name: "org_cell_routes",
+        label: "home_cell_id",
+        label_prefix: "route-",
+        insert: "INSERT INTO org_cell_routes (org_id, home_cell_id, created_at, updated_at) \
+                 VALUES ($1, 'route-' || $1, '0', '0')",
+    },
+    UnservedTenantTable {
+        name: "org_cell_route_cache",
+        label: "home_cell_id",
+        label_prefix: "cache-",
+        insert: "INSERT INTO org_cell_route_cache (org_id, home_cell_id, routing_epoch, \
+                   cached_at) \
+                 VALUES ($1, 'cache-' || $1, 0, '0')",
+    },
+    UnservedTenantTable {
+        name: "org_cell_route_history",
+        label: "home_cell_id",
+        label_prefix: "history-",
+        insert: "INSERT INTO org_cell_route_history (org_id, routing_epoch, home_cell_id, kind, \
+                   recorded_at) \
+                 VALUES ($1, 0, 'history-' || $1, 'register', '0')",
+    },
+];
+
+/// The [`UNSERVED_TENANT_TABLES`] whose `id` comes from an owned sequence.
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: &[&str] = &["agents", "runtimes"];
+
+/// Posture of one unserved tenant table: the common signed-request posture
+/// (RLS flags, policies, direct ACL, request effective authority, owned
+/// sequence ACLs), every non-owner column-level grant, and the effective
+/// authority of both worker principals and maintenance.
+async fn unserved_tenant_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    delivery_worker: &str,
+    table: &str,
+) -> String {
+    let relation = format!("public.{table}");
+    let column_acl: Vec<String> = sqlx::query_scalar(
+        "SELECT attribute.attname::text || ':' \
+                || (CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                         ELSE pg_get_userbyid(privilege.grantee)::text END) \
+                || ':' || privilege.privilege_type \
+         FROM pg_catalog.pg_attribute attribute \
+         JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+         CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+         WHERE attribute.attrelid = $1::text::regclass \
+           AND privilege.grantee <> relation.relowner \
+         ORDER BY 1",
+    )
+    .bind(&relation)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect column ACL of {table}: {error}"));
+    format!(
+        "{} column_acl={column_acl:?} worker={} delivery_worker={} maintenance={}",
+        signed_request_tenant_posture(pool, names, table).await,
+        effective_table_privileges(pool, &names.worker, &relation).await,
+        effective_table_privileges(pool, delivery_worker, &relation).await,
+        effective_table_privileges(pool, &names.maintenance, &relation).await,
+    )
+}
+
+/// The exact converged posture of every unserved tenant table: ENABLE+FORCE
+/// RLS with exactly the tenant and gated maintenance policies, maintenance's
+/// SELECT as the only non-owner grant, no request, worker or column
+/// authority, and no non-owner grantee on an owned id sequence.
+fn expected_unserved_tenant_postures(names: &PgNames) -> Vec<String> {
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    let acl = vec![format!("{}:SELECT", names.maintenance)];
+    UNSERVED_TENANT_TABLES
+        .iter()
+        .map(|table| {
+            let sequences: Vec<String> = if UNSERVED_TENANT_ID_SEQUENCE_TABLES.contains(&table.name)
+            {
+                vec![format!("{}_id_seq=[]", table.name)]
+            } else {
+                Vec::new()
+            };
+            format!(
+                "{}: enabled=true forced=true policies={policies:?} tenant_policy_exact=true \
+                 acl={acl:?} request=[] column_access=false sequences={sequences:?} \
+                 column_acl=[] worker=[] column_access=false \
+                 delivery_worker=[] column_access=false \
+                 maintenance=[\"SELECT\"] column_access=true",
+                table.name
+            )
+        })
+        .collect()
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, every unserved tenant table must
+/// converge to exactly the posture the superuser migration produces, with
+/// every remaining grant issued by the relation owner and no foreign grantor
+/// on the owned id sequences. A REVOKE the login could not perform would
+/// degrade to a WARNING and leave the platform's request CRUD in place, which
+/// this pins.
+async fn assert_restricted_unserved_tenant_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let mut postures = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        postures.push(unserved_tenant_posture(pool, names, &delivery_worker, table.name).await);
+    }
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT relation.relname::text || ':' || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.relnamespace = 'public'::regnamespace \
+           AND relation.relname = ANY($1::text[]) \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .bind(
+        UNSERVED_TENANT_TABLES
+            .iter()
+            .map(|table| table.name.to_string())
+            .chain(UNSERVED_TENANT_ID_SEQUENCE_TABLES.iter().map(|table| format!("{table}_id_seq")))
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted unserved tenant grantors");
+    log.record(format!(
+        "restricted unserved tenant postures={postures:#?} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (postures, foreign_grantors),
+        (
+            expected_unserved_tenant_postures(names),
+            Vec::<String>::new()
+        ),
+        "restricted migration must leave agents, runtimes and the durable-HA control-plane \
+         tables at the exact converged posture"
+    );
+}
+
+/// Begin a probe transaction on the actual request login: signed for
+/// `org_id`, or with no organization context at all.
+async fn unserved_probe_transaction(
+    request: &PgPool,
+    admin: &PgPool,
+    names: &PgNames,
+    org_id: Option<&str>,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    match org_id {
+        Some(org_id) => signed_login_transaction(request, admin, names, org_id).await,
+        None => request.begin().await.expect("begin unsigned request login probe"),
+    }
+}
+
+/// `agents`, `runtimes` (base-local) and `operations`, `shards`,
+/// `org_cell_routes`, `org_cell_route_cache`, `org_cell_route_history`
+/// (durable-HA control plane) are product genesis tenant tables outside the
+/// pinned platform registry that no hosted serving path touches. ah-migrate
+/// converges each to the forced tenant floor with no serving authority at
+/// all: the request login, the platform worker and the delivery worker are
+/// refused by the privilege floor (signed or not), the owned id sequences
+/// grant nothing, and maintenance reads only inside its gated context.
+/// Seeded drift (RLS off, a stale permissive policy, stale table, column and
+/// sequence grantees, excess request and worker grants, the maintenance grant
+/// taken away) is repaired exactly by re-running the migration. A transient,
+/// rolled-back request grant then proves the tenant policy is a real floor on
+/// both the UUID and TEXT `org_id` columns: a signed request sees and writes
+/// only its own organization, an unsigned one sees nothing.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_unserved_tenant_tables() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_unserved_tenant_tables");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_unserved_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD reaches every
+    // one of these relations, so only product convergence narrows it.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_unserved_drift_{}", uniq());
+    let drift_column_role = format!("ahmigrate_unserved_column_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone(), drift_column_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate the unserved tenant tables with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let mut migrated = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        migrated
+            .push(unserved_tenant_posture(&inspect, &names, &delivery_worker, table.name).await);
+    }
+
+    // Seed the drift an older rollout or a manual repair could leave behind.
+    // `drift_column_role` holds only a column privilege, so it appears in no
+    // relation ACL entry.
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {drift_role} NOLOGIN; CREATE ROLE {drift_column_role} NOLOGIN"
+    ))
+    .execute(&inspect)
+    .await
+    .expect("create stale grantees");
+    for table in UNSERVED_TENANT_TABLES {
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY; \
+             ALTER TABLE {table} DISABLE ROW LEVEL SECURITY; \
+             CREATE POLICY stale_permissive_policy ON {table} USING (true) WITH CHECK (true); \
+             GRANT ALL ON TABLE {table} TO {drift_role}; \
+             GRANT SELECT (org_id) ON TABLE {table} TO {drift_column_role}; \
+             GRANT SELECT ON TABLE {table} TO PUBLIC; \
+             GRANT SELECT, INSERT ON TABLE {table} TO {worker}; \
+             GRANT SELECT, UPDATE ON TABLE {table} TO {delivery_worker}; \
+             GRANT ALL ON TABLE {table} TO {request} WITH GRANT OPTION; \
+             GRANT UPDATE (org_id) ON TABLE {table} TO {request}; \
+             REVOKE SELECT ON TABLE {table} FROM {maintenance}",
+            table = table.name,
+            worker = names.worker,
+            request = names.request,
+            maintenance = names.maintenance,
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed drift on {}: {error}", table.name));
+    }
+    for table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {
+        sqlx::raw_sql(&format!(
+            "GRANT ALL ON SEQUENCE {table}_id_seq TO {request} WITH GRANT OPTION; \
+             GRANT USAGE ON SEQUENCE {table}_id_seq TO PUBLIC; \
+             GRANT ALL ON SEQUENCE {table}_id_seq TO {drift_role}",
+            request = names.request,
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed sequence drift on {table}: {error}"));
+    }
+    let mut drifted = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        drifted.push(unserved_tenant_posture(&inspect, &names, &delivery_worker, table.name).await);
+    }
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let mut repaired = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        repaired
+            .push(unserved_tenant_posture(&inspect, &names, &delivery_worker, table.name).await);
+    }
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}"
+    ));
+
+    // One row per organization in every table. `agents` and `runtimes`
+    // reference `orgs`.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, key) in [(&org_a, "a"), (&org_b, "b")] {
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES ($1::uuid, $2, $2, 'active')",
+        )
+        .bind(org_id)
+        .bind(format!("unserved-{key}-{}", uniq()))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed organization {key}: {error}"));
+    }
+    for table in UNSERVED_TENANT_TABLES {
+        for org_id in [&org_a, &org_b] {
+            sqlx::query(table.insert)
+                .bind(org_id)
+                .execute(&inspect)
+                .await
+                .unwrap_or_else(|error| panic!("seed {} row: {error}", table.name));
+        }
+    }
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed) or with no org context at all, and is rolled back.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let mut observed = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        let select = format!("SELECT {} FROM {} ORDER BY 1", table.label, table.name);
+        let update = format!("UPDATE {0} SET {1} = {1}", table.name, table.label);
+        let delete = format!("DELETE FROM {}", table.name);
+        let lock = format!("SELECT {} FROM {} FOR UPDATE", table.label, table.name);
+        let mut outcomes = Vec::new();
+        for (label, org_id) in [("signed-b", Some(org_b.as_str())), ("unsigned", None)] {
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let read = sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *transaction).await;
+            transaction.rollback().await.expect("rollback read probe");
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let insert = sqlx::query(table.insert)
+                .bind(org_id.unwrap_or(org_a.as_str()))
+                .execute(&mut *transaction)
+                .await
+                .map(|done| done.rows_affected());
+            transaction.rollback().await.expect("rollback insert probe");
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let updated = sqlx::query(&update)
+                .execute(&mut *transaction)
+                .await
+                .map(|done| done.rows_affected());
+            transaction.rollback().await.expect("rollback update probe");
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let deleted = sqlx::query(&delete)
+                .execute(&mut *transaction)
+                .await
+                .map(|done| done.rows_affected());
+            transaction.rollback().await.expect("rollback delete probe");
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let locked = sqlx::query_scalar::<_, String>(&lock).fetch_all(&mut *transaction).await;
+            transaction.rollback().await.expect("rollback lock probe");
+            outcomes.push(format!(
+                "{label} select={} insert={} update={} delete={} lock={}",
+                probe_outcome(read),
+                probe_outcome(insert),
+                probe_outcome(updated),
+                probe_outcome(deleted),
+                probe_outcome(locked),
+            ));
+        }
+        observed.push(format!("{} request {}", table.name, outcomes.join(" ")));
+    }
+    for table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let next = sqlx::query_scalar::<_, i64>(&format!("SELECT nextval('{table}_id_seq')"))
+            .fetch_one(&mut *signed_b)
+            .await;
+        signed_b.rollback().await.expect("rollback sequence probe");
+        observed.push(format!(
+            "{table}_id_seq request nextval={}",
+            probe_outcome(next)
+        ));
+    }
+
+    // Maintenance reads only inside its gated context and never writes; the
+    // platform worker and the delivery worker have no authority at all.
+    for table in UNSERVED_TENANT_TABLES {
+        let select = format!("SELECT {} FROM {} ORDER BY 1", table.label, table.name);
+        let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+        let closed = sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *maintenance).await;
+        sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+            .execute(&mut *maintenance)
+            .await
+            .expect("enable audited maintenance context");
+        let gated = sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *maintenance).await;
+        let write = sqlx::query(&format!("DELETE FROM {}", table.name))
+            .execute(&mut *maintenance)
+            .await
+            .map(|done| done.rows_affected());
+        maintenance.rollback().await.expect("rollback maintenance probe");
+        let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+        let worker_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *platform_worker).await;
+        platform_worker.rollback().await.expect("rollback platform worker probe");
+        let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+        let delivery_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *direct_worker).await;
+        direct_worker.rollback().await.expect("rollback delivery worker probe");
+        let gated = gated.map(|labels| table.visible_orgs(labels, &org_a, &org_b));
+        observed.push(format!(
+            "{} maintenance closed={} gated={} delete={} worker={} delivery_worker={}",
+            table.name,
+            probe_outcome(closed),
+            probe_outcome(gated),
+            probe_outcome(write),
+            probe_outcome(worker_read),
+            probe_outcome(delivery_read),
+        ));
+    }
+
+    // The tenant policy is a real floor on both column types: grant the request
+    // role CRUD inside a rolled-back admin transaction, then act as the
+    // request role signed for org B or unsigned.
+    for table in UNSERVED_TENANT_TABLES {
+        let select = format!("SELECT {} FROM {} ORDER BY 1", table.label, table.name);
+        let update = format!("UPDATE {0} SET {1} = {1}", table.name, table.label);
+        let delete = format!("DELETE FROM {}", table.name);
+        let mut outcomes = Vec::new();
+        for (label, statement) in [
+            ("signed-b select", select.as_str()),
+            ("signed-b insert for org-a", table.insert),
+            ("signed-b update", update.as_str()),
+            ("signed-b delete", delete.as_str()),
+            ("unsigned select", select.as_str()),
+            ("unsigned insert for org-a", table.insert),
+        ] {
+            let mut transaction = inspect.begin().await.expect("begin floor probe");
+            sqlx::query(&format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {}",
+                table.name, names.request
+            ))
+            .execute(&mut *transaction)
+            .await
+            .expect("grant transient request CRUD");
+            if table.name == "agents" || table.name == "runtimes" {
+                sqlx::query(&format!(
+                    "GRANT USAGE ON SEQUENCE {}_id_seq TO {}",
+                    table.name, names.request
+                ))
+                .execute(&mut *transaction)
+                .await
+                .expect("grant transient request sequence usage");
+            }
+            if label.starts_with("signed-b") {
+                let mac: Vec<u8> =
+                    sqlx::query_scalar(&format!("SELECT {}.context_mac($1)", names.sec_schema))
+                        .bind(&org_b)
+                        .fetch_one(&mut *transaction)
+                        .await
+                        .expect("derive signed org proof");
+                sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+                    .execute(&mut *transaction)
+                    .await
+                    .expect("assume request role");
+                sqlx::query(&format!(
+                    "SELECT {}.set_org_context($1, $2)",
+                    names.sec_schema
+                ))
+                .bind(&org_b)
+                .bind(mac)
+                .execute(&mut *transaction)
+                .await
+                .expect("install signed org context");
+            } else {
+                sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+                    .execute(&mut *transaction)
+                    .await
+                    .expect("assume request role");
+            }
+            let outcome = if label.ends_with("select") {
+                probe_outcome(
+                    sqlx::query_scalar::<_, String>(statement)
+                        .fetch_all(&mut *transaction)
+                        .await
+                        .map(|labels| table.visible_orgs(labels, &org_a, &org_b)),
+                )
+            } else if label.ends_with("for org-a") {
+                probe_outcome(
+                    sqlx::query(statement)
+                        .bind(&org_a)
+                        .execute(&mut *transaction)
+                        .await
+                        .map(|done| done.rows_affected()),
+                )
+            } else {
+                probe_outcome(
+                    sqlx::query(statement)
+                        .execute(&mut *transaction)
+                        .await
+                        .map(|done| done.rows_affected()),
+                )
+            };
+            transaction.rollback().await.expect("rollback floor probe");
+            outcomes.push(format!("{label}={outcome}"));
+        }
+        observed.push(format!("{} floor {}", table.name, outcomes.join(" ")));
+    }
+
+    let mut intact = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {}", table.name))
+            .fetch_one(&inspect)
+            .await
+            .unwrap_or_else(|error| panic!("count {} rows: {error}", table.name));
+        intact.push(format!("{}={rows}", table.name));
+    }
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected_posture = expected_unserved_tenant_postures(&names);
+    assert_eq!(
+        migrated, expected_posture,
+        "full-current must force tenant RLS on every unserved tenant table with the exact \
+         policies, direct ACL and no serving authority"
+    );
+    for (drifted, expected) in drifted.iter().zip(&expected_posture) {
+        assert_ne!(
+            drifted, expected,
+            "the seeded drift must actually change every posture"
+        );
+    }
+    reconverged.expect("re-converge unserved tenant table RLS, policy and ACL drift");
+    assert_eq!(
+        repaired, expected_posture,
+        "re-running full-current must repair unserved tenant table RLS, policy, table, column \
+         and sequence ACL drift"
+    );
+    let denied = "select=permission-denied insert=permission-denied update=permission-denied \
+                  delete=permission-denied lock=permission-denied";
+    let mut expected_observed = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        expected_observed.push(format!(
+            "{} request signed-b {denied} unsigned {denied}",
+            table.name
+        ));
+    }
+    for table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {
+        expected_observed.push(format!("{table}_id_seq request nextval=permission-denied"));
+    }
+    for table in UNSERVED_TENANT_TABLES {
+        expected_observed.push(format!(
+            "{} maintenance closed=ok:[] gated=ok:[\"org-a\", \"org-b\"] \
+             delete=permission-denied worker=permission-denied \
+             delivery_worker=permission-denied",
+            table.name
+        ));
+    }
+    for table in UNSERVED_TENANT_TABLES {
+        expected_observed.push(format!(
+            "{} floor signed-b select=ok:[\"org-b\"] signed-b insert for org-a=rls-denied \
+             signed-b update=ok:1 signed-b delete=ok:1 unsigned select=ok:[] \
+             unsigned insert for org-a=rls-denied",
+            table.name
+        ));
+    }
+    expected_observed.push(format!(
+        "seeded rows after probes={:?}",
+        UNSERVED_TENANT_TABLES
+            .iter()
+            .map(|table| format!("{}=2", table.name))
+            .collect::<Vec<_>>()
+    ));
+    assert_eq!(
+        observed, expected_observed,
+        "the unserved tenant tables must refuse every serving principal at the database, \
+         keep maintenance gated and read-only, and isolate organizations under the tenant floor"
+    );
+}
+
 /// One resolver routine: regprocedure signature, SECURITY DEFINER, owner,
 /// pinned configuration, volatility, result shape, body equals the reviewed one.
 type ResolverRoutineRow = (String, bool, String, String, String, String, bool);
@@ -4404,10 +5090,6 @@ const TENANT_SCOPE_COLUMNS: &[&str] = &["org_id", "owner_org_id", "tenant_id", "
 /// Kept sorted by table name; each reason is the one-line blocker.
 const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
-        "agents",
-        "base-local AgentStore; no hosted accessor yet, forced floor not converged",
-    ),
-    (
         "cloud_image_intents",
         "hosted read in handlers/starting_points.rs is unsigned; port before forcing",
     ),
@@ -4432,36 +5114,12 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
         "tenant column is named `tenant`; placement authority join, role design pending",
     ),
     (
-        "operations",
-        "durable-HA outbox with no hosted accessor; forced floor not converged",
-    ),
-    (
-        "org_cell_route_cache",
-        "M9 cell directory with no hosted accessor; forced floor not converged",
-    ),
-    (
-        "org_cell_route_history",
-        "M9 cell directory with no hosted accessor; forced floor not converged",
-    ),
-    (
-        "org_cell_routes",
-        "M9 cell directory with no hosted accessor; forced floor not converged",
-    ),
-    (
         "org_deletion_jobs",
         "platform org-deletion saga, deliberately unregistered; cross-org sweeper",
     ),
     (
         "resource_intents",
         "nullable owner_org_id, unsigned ResourceIntentStore, cross-org reaper",
-    ),
-    (
-        "runtimes",
-        "base-local RuntimeStore; no hosted accessor yet, forced floor not converged",
-    ),
-    (
-        "shards",
-        "durable-HA shard ownership with no hosted accessor; forced floor pending",
     ),
     (
         "vault_devices",
@@ -4484,11 +5142,18 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
 /// REVIEWED NO-REQUEST-ACCESS LIST. Tenant-column relations that are
 /// deliberately NOT under org RLS and that the request login cannot touch at
 /// all. [`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap`]
-/// proves the second half: the request role must hold no table privilege
-/// (directly, inherited or through PUBLIC) and no column privilege. This is
-/// the only accepted alternative to forced tenant RLS, and adding an entry
-/// needs the same security review as a known gap: the relation's hosted
-/// accessors must all run as a non-request principal.
+/// proves both halves: the relation must not be ENABLE+FORCE RLS, and the
+/// request role must hold no table privilege (directly, inherited or through
+/// PUBLIC) and no column privilege. This is the only accepted alternative to
+/// forced tenant RLS, and adding an entry needs the same security review as a
+/// known gap: the relation's hosted accessors must all run as a non-request
+/// principal.
+///
+/// A forced-RLS relation with an `ah_tenant_isolation` policy is covered
+/// whatever the request login holds on it, including nothing at all (the
+/// unserved tenant tables ah-migrate converges with no serving authority), so
+/// it never belongs here: the two states are disjoint, and a listed relation
+/// that becomes forced fails the guardrail until its entry is removed.
 ///
 /// Kept sorted by table name; each reason names the only accessor.
 const NO_REQUEST_ACCESS_TENANT_TABLES: &[(&str, &str)] = &[(
@@ -4722,7 +5387,16 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
             .iter()
             .find(|(table, _)| *table == relation.name.as_str());
         if let Some((_, reason)) = no_request_entry {
-            if relation.request_has_no_access() {
+            if relation.rls && relation.forced {
+                violations.push(format!(
+                    "NOW FORCED `{}`: this relation is reviewed as outside org RLS and \
+                     unreachable by the request login, but it now has ENABLE+FORCE RLS. A \
+                     forced relation is covered by forced tenant RLS instead; remove it from \
+                     NO_REQUEST_ACCESS_TENANT_TABLES and give it a product boot posture check \
+                     in crates/ah-rest-server/src/dependencies.rs. Recorded reason was: {reason}",
+                    relation.describe()
+                ));
+            } else if relation.request_has_no_access() {
                 no_request_access.push(format!("{} -- {reason}", relation.describe()));
             } else {
                 violations.push(format!(
@@ -4737,19 +5411,23 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
         }
         let gap = KNOWN_TENANT_RLS_GAPS.iter().find(|(table, _)| *table == relation.name.as_str());
         let forced = relation.rls && relation.forced;
+        // A forced relation is covered whatever the request login holds on
+        // it, so a known gap that became forced is reported as NOW FORCED even
+        // when it also lost every request privilege; only one that is NOT
+        // forced may move to NO_REQUEST_ACCESS_TENANT_TABLES.
         match gap {
-            Some((_, reason)) if relation.request_has_no_access() => violations.push(format!(
-                "NOW NO REQUEST ACCESS `{}`: the request login can no longer touch this known \
-                 gap. Remove it from KNOWN_TENANT_RLS_GAPS (the known-gap list may only \
-                 shrink) and, if the revoke is deliberate, record it in \
-                 NO_REQUEST_ACCESS_TENANT_TABLES. Recorded reason was: {reason}",
-                relation.describe()
-            )),
             Some((_, reason)) if forced => violations.push(format!(
                 "NOW FORCED `{}`: this known gap now has ENABLE+FORCE RLS. Remove it from \
                  KNOWN_TENANT_RLS_GAPS in crates/ah-migrate/tests/migration_pg.rs (the \
                  known-gap list may only shrink) and give it a product boot posture check \
                  in crates/ah-rest-server/src/dependencies.rs. Recorded reason was: {reason}",
+                relation.describe()
+            )),
+            Some((_, reason)) if relation.request_has_no_access() => violations.push(format!(
+                "NOW NO REQUEST ACCESS `{}`: the request login can no longer touch this known \
+                 gap. Remove it from KNOWN_TENANT_RLS_GAPS (the known-gap list may only \
+                 shrink) and, if the revoke is deliberate, record it in \
+                 NO_REQUEST_ACCESS_TENANT_TABLES. Recorded reason was: {reason}",
                 relation.describe()
             )),
             Some((_, reason)) => known_gaps.push(format!("{} -- {reason}", relation.describe())),
