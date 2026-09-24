@@ -82,6 +82,16 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@agent-harbor/embed@workspace:js-libs/embed":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/embed@workspace:js-libs/embed"
+  dependencies:
+    "@types/node": "npm:^24.10.1"
+    typescript: "npm:5.9.3"
+    vitest: "npm:^3.1.4"
+  languageName: unknown
+  linkType: soft
+
 "@agent-harbor/loop-driver@workspace:packages/loop-driver":
   version: 0.0.0-use.local
   resolution: "@agent-harbor/loop-driver@workspace:packages/loop-driver"

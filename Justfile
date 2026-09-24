@@ -5424,6 +5424,23 @@ test-embed-protocol:
     cd js-libs/embed-protocol && node ../../node_modules/vitest/vitest.mjs run
     cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
 
+# Run the @agent-harbor/embed suite (TPWI M13).
+#
+# This package is the SITE-facing embed SDK: the typed state machine and its
+# nine-code error taxonomy, grant restore by client class, and the site-side
+# enforcement layer that freezes the tool manifest. Its named verification entry
+# is `t_sdk_state_machine_contract`.
+#
+# Two runners, for the same reason `test-embed-protocol` has two: vitest for the
+# runtime behaviour, and `tsc -p tsconfig.tests.json` because the tests are
+# outside the build tsconfig's `rootDir` and would otherwise be type-checked by
+# nothing — and because the state machine's contract is partly a TYPE claim
+# (`outcomeFor` is an exhaustive switch, so an error code added without an
+# outcome is a compile error rather than a runtime one).
+test-embed:
+    cd js-libs/embed && node ../../node_modules/vitest/vitest.mjs run
+    cd js-libs/embed && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
+
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
 # the real agent CLI, with only the LLM provider mocked by `llm-api-proxy
 # test-server`. The agents do not share an argv contract — nor even an API
@@ -5492,6 +5509,7 @@ test-milestones-file:
 test-typescript: build-loop-driver
     just test-workflow-sdk
     just test-embed-protocol
+    just test-embed
     just test-sdk
     just test-loop-driver
     just test-ah-lib

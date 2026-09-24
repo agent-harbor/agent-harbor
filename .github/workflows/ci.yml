@@ -549,6 +549,8 @@ jobs:
             target: test-sdk
           - name: embed-protocol
             target: test-embed-protocol
+          - name: embed
+            target: test-embed
           - name: workflow-sdk
             target: test-workflow-sdk
 

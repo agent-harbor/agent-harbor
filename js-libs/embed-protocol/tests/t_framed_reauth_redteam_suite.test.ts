@@ -466,12 +466,18 @@ describe('t_framed_reauth_redteam_suite', () => {
       ['minimumOnScreenMs', { minimumOnScreenMs: 0 }],
       ['pointerEventHardening', { pointerEventHardening: false }],
     ];
-    // Every control the shipped set declares, with NO exemptions: the
-    // `uaAttestedVisibility` field is `false` in V0 and so cannot be "turned
-    // off", and it is covered instead by the PASS-branch test above, which
-    // turns it ON and asserts that doing so changes every remaining outcome.
+    // Every control the shipped set declares, minus the two that are already
+    // `false` in V0 and so cannot be "turned off". Both are covered by tests
+    // that turn them ON instead: `uaAttestedVisibility` by the PASS-branch test
+    // above, and `nestingRefusal` (M13) by
+    // `t_nesting_refusal_is_a_declared_control_not_an_accident`, which asserts
+    // it closes `nested_framing` and nothing else.
+    const alreadyOff: Array<keyof FramedPanelControls> = ['uaAttestedVisibility', 'nestingRefusal'];
+    for (const key of alreadyOff) {
+      expect(V0_CONTROLS[key], `${key} must be off in V0 to be exempt here`).toBe(false);
+    }
     const declared = (Object.keys(V0_CONTROLS) as Array<keyof FramedPanelControls>).filter(
-      key => key !== 'uaAttestedVisibility',
+      key => !alreadyOff.includes(key),
     );
     expect(weakenings.map(([name]) => name).sort()).toEqual(declared.sort());
 
@@ -489,6 +495,7 @@ describe('t_framed_reauth_redteam_suite', () => {
       pointerEventHardening: false,
       stableActionSummary: false,
       uaAttestedVisibility: false,
+      nestingRefusal: false,
     };
     const verdict = runRedTeamSuite(none);
     expect(verdict.passed).toBe(false);
