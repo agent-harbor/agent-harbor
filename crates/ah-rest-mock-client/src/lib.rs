@@ -999,11 +999,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             options,
                             ..
                         } => ah_rest_api_contract::SessionEvent::agent_question(
-                            request,
-                            kind,
-                            prompt,
-                            &options,
-                            timestamp,
+                            request, kind, prompt, &options, timestamp,
                         ),
                     };
 
