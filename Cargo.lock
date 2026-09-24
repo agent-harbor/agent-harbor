@@ -706,6 +706,7 @@ version = "0.6.1"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
+ "ah-win-short-names",
  "anyhow",
  "clap",
  "ethereum_ssz",

@@ -4402,6 +4402,15 @@ impl FsCore {
         self.classify_path(branch_id, path)
     }
 
+    /// The branch whose view `pid` is bound to — the branch
+    /// [`FsCore::classify_path_for_pid`] classifies against.  Public so an
+    /// adapter that must prepare a path before classifying it (the WinFsp
+    /// host resolves 8.3 short names against the policy's roots) can look up
+    /// the same policy the classifier will use.
+    pub fn branch_for_pid(&self, pid: &PID) -> BranchId {
+        self.branch_for_process(pid)
+    }
+
     /// Create a branch with a fresh empty upper-VFS root.
     ///
     /// Unlike `branch_create_from_snapshot` (which clones the snapshot's

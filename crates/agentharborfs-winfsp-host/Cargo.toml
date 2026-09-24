@@ -25,6 +25,10 @@ tempfile = { workspace = true }
 
 # WinFsp dependencies (Windows only)
 [target.'cfg(target_os = "windows")'.dependencies]
+# 8.3 short-name resolution shared with the interpose shim: the adapter's own
+# § 5.2 blacklist / write enforcement resolves short spellings of its roots
+# exactly as the shim does, so a process without the shim cannot use one.
+ah-win-short-names = { workspace = true }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   # `GetFileSecurityW`: read the real owner/group/DACL of a read-only

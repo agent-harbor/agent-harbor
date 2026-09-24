@@ -28,9 +28,11 @@ mod op_counters;
 #[cfg(target_os = "windows")]
 use {
     agentharborfs_core::{
-        BranchId, FsCore, FsError, HandleId, OpenOptions, PID, PathCategory, ShareMode,
+        BranchId, FsCore, FsError, HandleId, OpenOptions, PID, PathCategory, PathPolicyConfig,
+        ShareMode,
     },
     agentharborfs_proto::{BranchInfo, Request, Response, SnapshotInfo, validate_request},
+    ah_win_short_names::{NameOracle, Root as ShortNameRoot, RootKind, resolve_short_names},
     ssz::{Decode, Encode},
     std::{
         ffi::c_void,
@@ -218,6 +220,176 @@ struct PassthroughContext {
 struct AgentHarborFsWinFsp {
     core: Arc<FsCore>,
     volume_label: Mutex<String>,
+    /// Resolves 8.3 spellings before every § 5.2 classification; see
+    /// [`ClassificationSpeller`].
+    speller: ClassificationSpeller,
+}
+
+/// The spelling this adapter classifies a host path in: its 8.3 short
+/// components that could alias a § 5.2 root resolved to the root's own
+/// spelling.
+///
+/// # Why the adapter needs this even though the shim has it
+///
+/// `FsCore::classify_path` is lexical.  NTFS and FAT give most names a
+/// second, DOS ("8.3") spelling that names the same object and shares no
+/// prefix with the long one, so `C:\…\AHBD64~1\BLACKL~1\secret.txt` is not
+/// under a `--blacklist` root spelled `C:\…\ah-blacklist-…\blacklisted-dir`
+/// — yet the open this adapter then performs on the host (a
+/// `BranchPassthrough` re-open, or the overlay's lower-layer read) reaches
+/// exactly that file.  The interpose shim resolves such spellings before its
+/// own checks (`agentharborfs-interpose-shim/src/windows/short_names.rs`,
+/// 2026-09-24, after `cmd /c type` printed a blacklisted file through one),
+/// but the shim is not the only way in: the kernel's image loads, loader
+/// activity before the shim is attached, processes it cannot be injected
+/// into, and any future hook gap reach this adapter through the § 5.8 device
+/// map (or, on the WinFsp transport, directly) with nothing in front of them.
+/// Enforcement here must therefore not depend on the shim having respelled
+/// the path first (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.6:
+/// "The shim and AgentHarborFS server must canonicalize these consistently
+/// before policy lookup").
+///
+/// The rule — which components can alias a root, when the host is asked,
+/// what is cached — is the shim's, from the shared `ah-win-short-names`
+/// crate, so the two layers cannot drift apart.  The adapter asks with
+/// [`ah_win_short_names::win32::DirectHostOracle`]: it runs outside the
+/// sandbox, so its own drive letters are the host's.
+///
+/// Only the **classification** uses this spelling; the path an open is
+/// performed on is never rewritten.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct ClassificationSpeller {
+    /// Answers about root prefixes, for the life of the process.  Roots are
+    /// host objects outside every sandbox's reach, so their aliases are
+    /// stable (see the crate docs for the one re-ask rule).
+    aliases: ah_win_short_names::AliasCache,
+    /// Built root tables, keyed by the policy roots they were built from.
+    /// One host serves many branches but only a handful of distinct
+    /// policies; building a table can itself cost a lookup per root written
+    /// with a short component, so it is done once per policy.
+    tables: Mutex<std::collections::HashMap<RootSpec, RootTable>>,
+}
+
+/// The policy roots a table is built from: each root's class and raw spelling.
+#[cfg(target_os = "windows")]
+type RootSpec = Vec<(RootKind, String)>;
+
+/// A built root table, shared between the cache and its users.
+#[cfg(target_os = "windows")]
+type RootTable = Arc<Vec<ShortNameRoot>>;
+
+#[cfg(target_os = "windows")]
+impl ClassificationSpeller {
+    /// Bound on [`Self::tables`]: past it the cache starts over rather than
+    /// grow with every session a long-lived host has served.
+    const MAX_TABLES: usize = 256;
+
+    /// The roots `policy` classifies against, with `lower_root` standing in
+    /// for the workspace when the policy names none (the same fallback
+    /// `FsCore::classify_path` applies).
+    fn root_spec(policy: &PathPolicyConfig, lower_root: Option<&Path>) -> RootSpec {
+        let mut spec = Vec::new();
+        let mut add = |kind: RootKind, paths: &[PathBuf]| {
+            spec.extend(paths.iter().map(|p| (kind, p.to_string_lossy().into_owned())));
+        };
+        add(RootKind::Blacklist, &policy.blacklisted_paths);
+        add(RootKind::Workspace, &policy.workspace_roots);
+        add(RootKind::Overlay, &policy.overlay_paths);
+        add(RootKind::Carveout, &policy.writable_carveouts);
+        if policy.workspace_roots.is_empty() {
+            if let Some(lower) = lower_root {
+                spec.push((RootKind::Workspace, lower.to_string_lossy().into_owned()));
+            }
+        }
+        spec
+    }
+
+    fn roots(&self, spec: RootSpec, oracle: &dyn NameOracle) -> RootTable {
+        if let Some(hit) = self.tables.lock().ok().and_then(|t| t.get(&spec).cloned()) {
+            return hit;
+        }
+        // A spelling that is not an absolute drive-letter or UNC path (the
+        // zero-config `/` workspace root) can alias nothing; `Root::new`
+        // declines it.
+        let table: RootTable = Arc::new(
+            spec.iter()
+                .filter_map(|(kind, raw)| ShortNameRoot::new(*kind, raw, oracle))
+                .collect(),
+        );
+        if let Ok(mut tables) = self.tables.lock() {
+            if tables.len() >= Self::MAX_TABLES {
+                tables.clear();
+            }
+            tables.insert(spec, Arc::clone(&table));
+        }
+        table
+    }
+
+    /// `path` in the spelling `policy`'s roots use, or `path` itself when
+    /// nothing needed resolving — which for a path that cannot alias a root
+    /// involves no file-system access at all.
+    fn spell(
+        &self,
+        policy: &PathPolicyConfig,
+        lower_root: Option<&Path>,
+        path: &Path,
+        oracle: &dyn NameOracle,
+    ) -> PathBuf {
+        let Some(lexical) = backslash_absolute(path) else {
+            return path.to_path_buf();
+        };
+        let roots = self.roots(Self::root_spec(policy, lower_root), oracle);
+        let spelled = resolve_short_names(&lexical, &roots, oracle, &self.aliases);
+        if spelled == lexical {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(spelled)
+        }
+    }
+}
+
+/// `path` as an absolute backslash-separated drive-letter or UNC path with
+/// `.` dropped and `..` applied — the shape `resolve_short_names` expects —
+/// or `None` for anything else (relative, rooted without a drive, verbatim
+/// device paths), which the resolver would leave alone anyway.
+#[cfg(target_os = "windows")]
+fn backslash_absolute(path: &Path) -> Option<String> {
+    use std::path::Prefix;
+    let mut components = path.components();
+    let prefix = match components.next()? {
+        Component::Prefix(p) => match p.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                format!("{}:", char::from(letter))
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                r"\\{}\{}",
+                server.to_string_lossy(),
+                share.to_string_lossy()
+            ),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for component in components {
+        match component {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(name) => parts.push(name.to_string_lossy().into_owned()),
+        }
+    }
+    let mut out = prefix;
+    for part in &parts {
+        out.push('\\');
+        out.push_str(part);
+    }
+    if parts.is_empty() && out.ends_with(':') {
+        out.push('\\');
+    }
+    Some(out)
 }
 
 /// Strip a branch's workspace-prefix components off the tail of an
@@ -571,7 +743,44 @@ impl AgentHarborFsWinFsp {
         Self {
             core,
             volume_label: Mutex::new("AgentHarborFS".to_string()),
+            speller: ClassificationSpeller::default(),
         }
+    }
+
+    /// The § 5.2 class of the host path `path` under `branch_id`'s policy —
+    /// **the only way this adapter classifies**, so every enforcement point
+    /// (`deny_if_blacklisted`, `deny_if_readonly_write`,
+    /// `passthrough_is_writable_carveout`) sees 8.3 short spellings resolved
+    /// the same way the interpose shim resolves them.  See
+    /// [`ClassificationSpeller`] for why the adapter cannot rely on the shim
+    /// having done it.
+    fn classify_for_branch(&self, branch_id: BranchId, path: &Path) -> PathCategory {
+        self.classify_for_branch_with(
+            branch_id,
+            path,
+            &ah_win_short_names::win32::DirectHostOracle,
+        )
+    }
+
+    /// [`Self::classify_for_branch`] with the oracle injected, for tests.
+    fn classify_for_branch_with(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        oracle: &dyn NameOracle,
+    ) -> PathCategory {
+        let config = self.core.config();
+        let branch_policy = self.core.branch_path_policy(branch_id);
+        let policy = branch_policy.as_ref().unwrap_or(&config.overlay.path_policy);
+        let spelled =
+            self.speller.spell(policy, config.overlay.lower_root.as_deref(), path, oracle);
+        self.core.classify_path_for_branch(branch_id, &spelled)
+    }
+
+    /// [`Self::classify_for_branch`] for the branch `pid` is bound to — the
+    /// same branch `FsCore::classify_path_for_pid` would use.
+    fn classify_for_pid(&self, pid: &PID, path: &Path) -> PathCategory {
+        self.classify_for_branch(self.core.branch_for_pid(pid), path)
     }
 
     /// Components of the workspace prefix recorded for `branch_id`, or
@@ -670,9 +879,7 @@ impl AgentHarborFsWinFsp {
     /// the host volume and never reached this adapter.
     fn passthrough_is_writable_carveout(&self, branch_id: BranchId, rel: &Path) -> bool {
         match self.passthrough_host_path(branch_id, rel) {
-            Some(host) => {
-                passthrough_write_allowed(self.core.classify_path_for_branch(branch_id, &host))
-            }
+            Some(host) => passthrough_write_allowed(self.classify_for_branch(branch_id, &host)),
             None => false,
         }
     }
@@ -1220,12 +1427,12 @@ impl AgentHarborFsWinFsp {
         let category = match resolved {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let logical = self.branch_logical_path(*branch_id, branch_path);
-                self.core.classify_path_for_branch(*branch_id, &logical)
+                self.classify_for_branch(*branch_id, &logical)
             }
             ResolvedPath::WorkspacePath(ws_path) => {
                 let pid = self.get_client_pid();
                 let logical = Self::reconstruct_logical_path(ws_path);
-                self.core.classify_path_for_pid(&pid, &logical)
+                self.classify_for_pid(&pid, &logical)
             }
             // Read-only passthrough targets are classified against the
             // *logical* host path the agent named (the drive-relative
@@ -1236,7 +1443,7 @@ impl AgentHarborFsWinFsp {
                     // The reconstructed host path IS the drive-anchored
                     // shape `--blacklist` entries are stored in, so the
                     // classifier's lexical prefix test fires directly.
-                    Some(host) => self.core.classify_path_for_branch(*branch_id, &host),
+                    Some(host) => self.classify_for_branch(*branch_id, &host),
                     None => return Ok(()),
                 }
             }
@@ -1333,12 +1540,12 @@ impl AgentHarborFsWinFsp {
         let category = match resolved {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let logical = self.branch_logical_path(*branch_id, branch_path);
-                self.core.classify_path_for_branch(*branch_id, &logical)
+                self.classify_for_branch(*branch_id, &logical)
             }
             ResolvedPath::WorkspacePath(ws_path) => {
                 let pid = self.get_client_pid();
                 let logical = Self::reconstruct_logical_path(ws_path);
-                self.core.classify_path_for_pid(&pid, &logical)
+                self.classify_for_pid(&pid, &logical)
             }
             // Handled above, before the zero-config bypass — the early
             // return covers both the allow (row 4 carve-out) and the deny
@@ -4664,6 +4871,214 @@ mod listing_paging_tests {
     }
 }
 
+/// The adapter's own § 5.2 enforcement must not be bypassable with an 8.3
+/// short spelling — **without** the interpose shim in front of it.
+///
+/// The defect these guard (research log, 2026-09-24, "Where I may be
+/// wrong"): `deny_if_blacklisted` / `deny_if_readonly_write` classified the
+/// path they were handed lexically, so `…\BLACKL~1\secret.txt` — a spelling
+/// NTFS resolves to the blacklisted file — was `ReadOnlyPassthrough`, and the
+/// adapter re-opened the host file for any process that reached the volume
+/// without the shim (image loads, pre-shim loader activity, processes the
+/// shim cannot be injected into, a future hook gap).  These tests drive the
+/// adapter directly, with WinFsp-shaped virtual paths, so no shim is
+/// involved at all.
+///
+/// Fixtures must live on a volume that generates 8.3 names; the suite's
+/// `%TEMP%` (`D:`, a ReFS Dev Drive) does not, so `%LOCALAPPDATA%\Temp` is
+/// tried first, and the tests skip loudly when no candidate volume does
+/// (research log hazard 25).
+#[cfg(all(test, target_os = "windows"))]
+mod short_name_enforcement_tests {
+    use super::*;
+    use agentharborfs_core::FsConfig;
+
+    fn short_path_of(path: &Path) -> Option<PathBuf> {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> =
+            path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated; `buf` is writable for its length.
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        (len > 0 && (len as usize) < buf.len())
+            .then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+
+    /// The fixture tree, removed on drop:
+    ///
+    /// ```text
+    /// <scratch>\
+    ///   a-long-workspace-directory\            workspace root
+    ///     README.md
+    ///     secrets-inside-the-workspace\key.txt    blacklisted
+    ///   blacklisted-outside-directory\secret.txt  blacklisted
+    ///   ordinary-outside-directory\notes.txt      read-only passthrough
+    /// ```
+    struct Fixture {
+        scratch: PathBuf,
+        workspace: PathBuf,
+        inside_secret: PathBuf,
+        outside_secret: PathBuf,
+        outside_ordinary: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.scratch);
+        }
+    }
+
+    fn fixture() -> Option<Fixture> {
+        let mut bases = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            bases.push(PathBuf::from(local).join("Temp"));
+        }
+        bases.push(std::env::temp_dir());
+        let unique = format!(
+            "ah-winfsp-short-names-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        for base in bases {
+            let scratch = base.join(&unique);
+            let workspace = scratch.join("a-long-workspace-directory");
+            let fixture = Fixture {
+                inside_secret: workspace.join("secrets-inside-the-workspace").join("key.txt"),
+                outside_secret: scratch.join("blacklisted-outside-directory").join("secret.txt"),
+                outside_ordinary: scratch.join("ordinary-outside-directory").join("notes.txt"),
+                workspace,
+                scratch,
+            };
+            let made = [
+                &fixture.inside_secret,
+                &fixture.outside_secret,
+                &fixture.outside_ordinary,
+            ]
+            .iter()
+            .all(|file| {
+                file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+                    && std::fs::write(file, b"payload").is_ok()
+            }) && std::fs::write(fixture.workspace.join("README.md"), b"readme").is_ok();
+            let generates_short_names = made
+                && short_path_of(&fixture.outside_secret)
+                    .is_some_and(|s| s != fixture.outside_secret);
+            if generates_short_names {
+                return Some(fixture);
+            }
+        }
+        None
+    }
+
+    /// A host serving one branch with the fixture's policy, as the sandbox
+    /// launcher configures it: the workspace as the branch's prefix and
+    /// workspace root, both secret directories blacklisted.
+    fn host_for(f: &Fixture) -> (AgentHarborFsWinFsp, String) {
+        let core = FsCore::new(FsConfig::default()).expect("FsCore::new");
+        let policy = PathPolicyConfig {
+            workspace_roots: vec![f.workspace.clone()],
+            blacklisted_paths: vec![
+                f.outside_secret.parent().expect("parent").to_path_buf(),
+                f.inside_secret.parent().expect("parent").to_path_buf(),
+            ],
+            ..PathPolicyConfig::default()
+        };
+        let snapshot = core.snapshot_create(None).expect("snapshot");
+        let prefix = agentharborfs_core::config::workspace_prefix_for_path(&f.workspace);
+        let branch = core
+            .branch_create_from_snapshot_with_policy(snapshot, None, Some(prefix), Some(policy))
+            .expect("branch");
+        (
+            AgentHarborFsWinFsp::new(Arc::new(core)),
+            format!(r"\branches\{:016x}", branch.0),
+        )
+    }
+
+    /// The WinFsp virtual path the device map turns a host spelling into:
+    /// `C:\x\y` → `\branches\<id>\x\y`.
+    fn virtual_path(branch_dir: &str, host: &Path) -> String {
+        let s = host.to_string_lossy();
+        let (_, rest) = s.split_once(':').expect("drive-letter path");
+        format!("{branch_dir}{rest}")
+    }
+
+    fn denied(result: WinFspResult<()>) -> bool {
+        matches!(result, Err(FspError::NTSTATUS(status)) if status == STATUS_ACCESS_DENIED)
+    }
+
+    /// **Regression gate.**  Every spelling of a blacklisted file is denied
+    /// for reading and for writing — outside the workspace (served as
+    /// `BranchPassthrough`) and inside it (served as `BranchPath`) — and
+    /// short spellings of non-blacklisted paths are not over-denied.
+    #[test]
+    fn short_spellings_of_blacklisted_paths_are_denied_without_the_shim() {
+        let Some(f) = fixture() else {
+            #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+            {
+                eprintln!(
+                    "[skip] no candidate temp volume on this host generates 8.3 names; the \
+                     ah-win-short-names fake-namespace tests still pin the resolver"
+                );
+            }
+            return;
+        };
+        let (host, branch_dir) = host_for(&f);
+
+        let outside_short = short_path_of(&f.outside_secret).expect("short spelling");
+        // Inside the workspace, keep the workspace prefix long (so the
+        // adapter resolves the path as `BranchPath`) and shorten only the
+        // blacklisted directory — the component the lexical test missed.
+        let inside_dir_short = short_path_of(f.inside_secret.parent().expect("parent"))
+            .and_then(|p| p.file_name().map(|n| n.to_owned()))
+            .expect("short name of the inside secret directory");
+        let inside_short = f.workspace.join(&inside_dir_short).join("key.txt");
+        assert_ne!(
+            inside_short, f.inside_secret,
+            "the volume gave the directory a short name"
+        );
+        #[allow(clippy::disallowed_methods)] // test-only diagnostic
+        {
+            eprintln!(
+                "[short-names] outside {} ; inside {}",
+                outside_short.display(),
+                inside_short.display()
+            );
+        }
+
+        for (what, spelled) in [
+            ("outside, long", &f.outside_secret),
+            ("outside, short", &outside_short),
+            ("inside, long", &f.inside_secret),
+            ("inside, short", &inside_short),
+        ] {
+            let path = virtual_path(&branch_dir, spelled);
+            assert!(
+                denied(host.deny_if_blacklisted_by_context_path(&path)),
+                "{what}: reading {path} must be denied — it names a blacklisted file"
+            );
+            assert!(
+                denied(host.deny_if_readonly_write_by_context_path(&path)),
+                "{what}: writing {path} must be denied — it names a blacklisted file"
+            );
+        }
+
+        // Non-vacuity: the same resolution does not deny what it must not.
+        let ordinary_short = short_path_of(&f.outside_ordinary).expect("short spelling");
+        let path = virtual_path(&branch_dir, &ordinary_short);
+        assert!(
+            host.deny_if_blacklisted_by_context_path(&path).is_ok(),
+            "reading a non-blacklisted file through its short spelling ({path}) must be allowed"
+        );
+        let readme = virtual_path(&branch_dir, &f.workspace.join("README.md"));
+        assert!(
+            host.deny_if_readonly_write_by_context_path(&readme).is_ok(),
+            "writing a workspace file ({readme}) must be allowed"
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod dir_entry_name_tests {
     use super::*;
@@ -4686,8 +5101,10 @@ mod dir_entry_name_tests {
         let header = std::mem::size_of::<DirInfo<0>>();
         let name_bytes = size - header;
         let units: Vec<u16> = buffer[header..header + name_bytes]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         (name_bytes, String::from_utf16(&units).expect("utf16 name"))
     }
