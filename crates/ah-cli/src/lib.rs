@@ -76,6 +76,7 @@ pub mod sandbox;
 pub mod scheduled_task;
 pub mod search;
 pub mod server;
+pub mod server_catalog;
 pub mod service;
 pub mod session_attach;
 pub mod session_attach_resolve;
@@ -358,6 +359,8 @@ pub enum Commands {
     /// flat form). `ah server enrollment-agent` (M9) runs the per-host
     /// enrollment-daemon. `ah agent access-point` is a hidden alias.
     Server(server::ServerArgs),
+    /// Manage the connected-servers catalog (`[servers.<name>]`, Remote-Mode M3).
+    Servers(server_catalog::ServersArgs),
     /// Executor management commands
     Executor(executor::ExecutorArgs),
     /// Manage the per-host enrollment-daemon's enrollment registry (M9).
@@ -673,6 +676,7 @@ impl Cli {
             Some(Commands::Feedback(_)) => {}
             Some(Commands::Search(_)) => {}
             Some(Commands::Server(_)) => {}
+            Some(Commands::Servers(_)) => {}
             Some(Commands::Executor(_)) => {}
             Some(Commands::Enroll(_)) => {}
             Some(Commands::Editor(_)) => {}

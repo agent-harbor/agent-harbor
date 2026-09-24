@@ -47,6 +47,13 @@ use crate::state::AppState;
 /// The stable subsystem name for the Marketplace catalog.
 const MARKETPLACE_SUBSYSTEM: &str = "marketplace";
 
+/// The stable subsystem name for the connected-servers catalog (Remote-Mode M3).
+///
+/// `ah servers add|remove` signal `POST /api/v1/config/reload {"subsystems":
+/// ["servers"]}` after mutating `[servers.<name>]` so the running daemon
+/// re-reads the catalog without a restart.
+const SERVERS_SUBSYSTEM: &str = "servers";
+
 /// Whether the authenticated principal may run the admin-gated config reload.
 /// Mirrors the executor-management gate posture: an org owner / admin (or a
 /// platform admin) is authorized; every other role — and an unauthenticated
@@ -72,6 +79,62 @@ fn marketplace_registry_dir() -> ServerResult<PathBuf> {
     let cwd = std::env::current_dir()
         .map_err(|err| ServerError::Internal(format!("failed to resolve workspace root: {err}")))?;
     Ok(cwd.join(".ah/org/extras"))
+}
+
+/// Resolve the config file the connected-servers catalog is read from:
+/// `AH_SERVERS_CONFIG` when set (used by tests and non-standard deployments),
+/// else the standard user-scope config file discovered by `config_core`.
+fn servers_config_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("AH_SERVERS_CONFIG") {
+        return PathBuf::from(path);
+    }
+    config_core::paths::discover_paths(None).user
+}
+
+/// The `servers` subsystem's reload: re-read the `[servers.<name>]` catalog from
+/// the config file (without a restart) and report the resulting entries.
+///
+/// The daemon uses the refreshed catalog to (re)establish its connections to the
+/// enabled servers; here in M3 the reload re-reads the file and returns the
+/// current catalog as evidence. The reported `catalog` carries each server name
+/// with its URL in `title`.
+fn reload_servers() -> ServerResult<ConfigReloadSubsystemEffect> {
+    let path = servers_config_path();
+    let catalog = if path.exists() {
+        let body = std::fs::read_to_string(&path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to read servers config '{}': {err}",
+                path.display()
+            ))
+        })?;
+        ah_config_types::server::parse_servers_catalog(&body).map_err(ServerError::BadRequest)?
+    } else {
+        Default::default()
+    };
+
+    // Validate every entry as part of the reload so a malformed catalog is a
+    // loud reload failure rather than a silently-skipped server.
+    for (name, entry) in &catalog {
+        entry
+            .validate()
+            .map_err(|err| ServerError::BadRequest(format!("server '{name}': {err}")))?;
+    }
+
+    let entries: Vec<ConfigReloadCatalogEntry> = catalog
+        .into_iter()
+        .filter(|(_, entry)| entry.enabled)
+        .map(|(name, entry)| ConfigReloadCatalogEntry {
+            name,
+            version: String::new(),
+            title: Some(entry.url),
+        })
+        .collect();
+
+    Ok(ConfigReloadSubsystemEffect {
+        registry: Some(path.display().to_string()),
+        catalog: entries,
+        ..Default::default()
+    })
 }
 
 /// `POST /api/v1/config/reload`
@@ -135,6 +198,10 @@ pub async fn config_reload(
             MARKETPLACE_SUBSYSTEM => {
                 let effect = reload_marketplace(&state, &tenant_ctx).await?;
                 subsystems.insert(MARKETPLACE_SUBSYSTEM.to_string(), effect);
+            }
+            SERVERS_SUBSYSTEM => {
+                let effect = reload_servers()?;
+                subsystems.insert(SERVERS_SUBSYSTEM.to_string(), effect);
             }
             other => {
                 return Err(ServerError::BadRequest(format!(
@@ -400,4 +467,60 @@ async fn transition_added_clears_disabled(
         .await
         .map_err(|err| ServerError::Internal(format!("failed to write extras fragment: {err}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    /// The `servers` subsystem reload re-reads the `[servers.<name>]` catalog
+    /// from the config file (pointed at via `AH_SERVERS_CONFIG`) and reports the
+    /// enabled entries — no restart, no `400 unknown subsystem`.
+    #[test]
+    #[serial]
+    fn test_servers_subsystem_reload_reads_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+ui = "tui"
+
+[servers.dev]
+url = "https://dev.harbor.corp"
+auth_mode = "api_key"
+api_key = "secret"
+enabled = true
+
+[servers.old]
+url = "https://old.harbor.corp"
+auth_mode = "header"
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        std::env::set_var("AH_SERVERS_CONFIG", &path);
+        let effect = reload_servers().expect("servers reload succeeds");
+        std::env::remove_var("AH_SERVERS_CONFIG");
+
+        // Only the enabled server is reported; the disabled one is filtered out.
+        assert_eq!(effect.catalog.len(), 1);
+        let dev = &effect.catalog[0];
+        assert_eq!(dev.name, "dev");
+        assert_eq!(dev.title.as_deref(), Some("https://dev.harbor.corp"));
+    }
+
+    /// A missing catalog file is a clean empty reload, not an error.
+    #[test]
+    #[serial]
+    fn test_servers_subsystem_reload_missing_file_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("does-not-exist.toml");
+        std::env::set_var("AH_SERVERS_CONFIG", &path);
+        let effect = reload_servers().expect("missing catalog is empty, not an error");
+        std::env::remove_var("AH_SERVERS_CONFIG");
+        assert!(effect.catalog.is_empty());
+    }
 }

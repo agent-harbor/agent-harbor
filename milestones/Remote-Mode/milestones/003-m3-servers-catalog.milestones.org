@@ -11,35 +11,74 @@
 
 ** M3: Connected Servers Catalog & CLI Management
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add [servers.<name>] schema to ah-config-types (crates/ah-config-types/src/server.rs).
-    - [ ] Add ah servers CLI subcommand structure in crates/ah-cli/src/server_catalog.rs.
-    - [ ] Implement ah servers add, validating URL format and persisting the entry.
-    - [ ] Implement ah servers list, formatting configured servers into a clean terminal table with URL and auth mode.
-    - [ ] Implement ah servers remove, deleting the table entry cleanly.
-    - [ ] Add notification to running local daemon via /api/v1/config/reload with subsystem: "servers".
+    - [X] Add [servers.<name>] schema to ah-config-types (crates/ah-config-types/src/server.rs).
+      Implemented: `ServerAuthMode` (api_key/header/oauth2), `ServerEntry`
+      ({url, auth_mode, api_key?, user_id?, enabled=true}) with serde +
+      `validate()` (non-empty http(s) URL; api_key required when
+      auth_mode = api_key), plus `ServersFile` and a pure
+      `parse_servers_catalog(toml_body)` shared by the CLI and the daemon
+      reload. `toml` moved from dev- to normal dependency for the shared parser.
+    - [X] Add ah servers CLI subcommand structure in crates/ah-cli/src/server_catalog.rs.
+      Implemented: `ServersArgs`/`ServersCommand` (Add/List/Remove) wired into
+      the `Commands` tree as `Commands::Servers` (crates/ah-cli/src/lib.rs) and
+      dispatched in crates/ah-cli/src/main.rs.
+    - [X] Implement ah servers add, validating URL format and persisting the entry.
+      Implemented: `run_add` validates the entry (schema `validate()` + a
+      stricter `url::Url::parse`) and persists `[servers.<name>]` via an
+      ATOMIC, comment-preserving `toml_edit` write (sibling temp file →
+      `fsync` → `rename`) at `0600`.
+    - [X] Implement ah servers list, formatting configured servers into a clean terminal table with URL and auth mode.
+      Implemented: `run` List arm reads the catalog (`load_catalog`) and prints
+      `format_servers_table` (NAME/URL/AUTH/ENABLED), or `--json`.
+    - [X] Implement ah servers remove, deleting the table entry cleanly.
+      Implemented: `run_remove`/`remove_server_entry` drops `[servers.<name>]`
+      via the same atomic writer; removing a missing server is an error.
+    - [X] Add notification to running local daemon via /api/v1/config/reload with subsystem: "servers".
+      Implemented BOTH sides: the CLI signals `POST /api/v1/config/reload
+      {"subsystems":["servers"]}` after every add/remove
+      (`signal_servers_reload`, best-effort against the resolved local daemon);
+      and the daemon's `config_reload` handler now accepts the `servers`
+      subsystem (crates/ah-rest-server/src/handlers/config_reload.rs::reload_servers),
+      re-reading the `[servers.*]` catalog from disk without a restart and
+      reporting the enabled entries (previously a `400 unknown subsystem`).
 
 *** Verification
+    # The four named tests live in crates/ah-cli/src/server_catalog.rs and were
+    # EXECUTED via `just test-rust-package-focused ah-cli test_servers`: all four
+    # PASSED (4 passed, 0 failed). Scoped `cargo clippy -p ah-config-types
+    # --lib --tests` and `-p ah-cli --lib --tests` are clean for the new code
+    # (the single remaining warning is a pre-existing `useless_conversion` in
+    # ah-core, untouched here); `cargo fmt` on the changed crates passes
+    # --check. The server-side `servers` subsystem reload is additionally
+    # covered by two unit tests in
+    # crates/ah-rest-server/src/handlers/config_reload.rs
+    # (test_servers_subsystem_reload_reads_catalog,
+    # test_servers_subsystem_reload_missing_file_is_empty).
     - test_name: test_servers_add_persists_server_entry_atomically
-      description: Verifies ah servers add dev https://dev.harbor.corp --api-key secret writes [servers.dev] with 0600 file permissions and preserves existing comments
-      status: pending
+      description: Verifies ah servers add dev https://dev.harbor.corp --api-key secret writes [servers.dev] with 0600 file permissions and preserves existing comments (plus a concurrent-reader assertion that no torn/partial file is ever observed, and no temp files are left behind)
+      status: passing
+      file: crates/ah-cli/src/server_catalog.rs
 
     - test_name: test_servers_list_displays_all_entries
       description: Verifies ah servers list formats all active server configurations into a structured table
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/server_catalog.rs
 
     - test_name: test_servers_remove_drops_entry
-      description: Verifies ah servers remove dev removes the [servers.dev] section from config.toml
-      status: pending
+      description: Verifies ah servers remove dev removes the [servers.dev] section from config.toml while leaving the rest intact
+      status: passing
+      file: crates/ah-cli/src/server_catalog.rs
 
     - test_name: test_servers_mutations_signal_daemon_reload
-      description: Verifies mutating servers triggers POST /api/v1/config/reload against the local daemon
-      status: pending
+      description: Verifies mutating servers (add and remove) triggers POST /api/v1/config/reload with subsystem "servers" against the local daemon
+      status: passing
+      file: crates/ah-cli/src/server_catalog.rs
 
 *** Modules to Study & Entry Points
     - crates/ah-config-types/src/lib.rs - Configuration model definitions

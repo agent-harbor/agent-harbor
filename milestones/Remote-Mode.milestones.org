@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M3: Connected Servers Catalog & CLI Management
+  :next_steps: Implement M4: Local Daemon Multi-Server Desktop Tray Aggregator
   :last_updated: 2026-09-24
-  :current_milestone: M2
-  :executive_summary: M1 complete — canonical --api-base-url flag + auto-daemonization bypass. M2 complete — OSS user attribution: [auth.api_keys] api-key→user_id map + X-User-Id header resolve AuthenticatedTenantPrincipal.user_id in single-user mode; task creation and question responses record the resolved user; rest-client can send an X-User-Id header. M3 (connected servers catalog) is next.
+  :current_milestone: M3
+  :executive_summary: M1 complete — canonical --api-base-url flag + auto-daemonization bypass. M2 complete — OSS user attribution: [auth.api_keys] api-key→user_id map + X-User-Id header resolve AuthenticatedTenantPrincipal.user_id in single-user mode; task creation and question responses record the resolved user; rest-client can send an X-User-Id header. M3 complete — connected servers catalog: [servers.<name>] schema in ah-config-types; ah servers add|list|remove (atomic 0600 comment-preserving toml_edit writes); mutations signal POST /api/v1/config/reload subsystem "servers", which the daemon now accepts and re-reads without a restart. M4 (multi-server tray aggregator) is next.
   :status: active
   :END:
 
@@ -44,7 +44,7 @@
 
 ** M3: Connected Servers Catalog & CLI Management
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :milestone_file: ./Remote-Mode/milestones/003-m3-servers-catalog.milestones.org
