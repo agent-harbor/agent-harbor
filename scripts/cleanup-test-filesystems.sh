@@ -8,6 +8,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+# Prefer NixOS's setuid sudo wrapper over the plain store copy.
+source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 source "$SCRIPT_DIR/lib/zfs-test-cleanup.sh"
 

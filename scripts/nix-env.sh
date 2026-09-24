@@ -14,6 +14,11 @@ set -euo pipefail
 _nix_env_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 _nix_env_repo_root="$(cd "${_nix_env_script_dir}/.." && pwd -P)"
 
+# NixOS puts non-setuid copies of sudo/mount/fusermount3 on PATH alongside the
+# real setuid wrappers; make sure the wrappers win for every recipe. See the
+# helper for the full story.
+source "${_nix_env_script_dir}/lib/suid-wrappers-path.sh"
+
 # A shared CARGO_TARGET_DIR is valid for dependency artifacts, but Cargo can
 # otherwise consider a workspace test binary fresh after moving to another
 # checkout. Such binaries retain compile-time absolute data including
