@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790193150152,
+  "lastUpdate": 1790231439045,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -10317,6 +10317,192 @@ window.BENCHMARK_DATA = {
             "value": 435.32,
             "unit": "ms",
             "extra": "435 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "db60f08b616996786470fd11b09c9ef0e8fef495",
+          "message": "feat(fleet-connect): give M13's walk a second host it cannot fake\n\nM13 has been blocked on \"a second AH_HOME is not a second machine\" —\n`DeviceId::derive` hashes the platform machine id with the OS user id, and\n`platform_machine_id()` reads /usr/sbin/ioreg and /etc/machine-id by\nabsolute path with no override. Two daemons on one machine resolve to the\nsame device id and join as one fleet member. Adding an override was\nrejected: it would let the gate pass while the thing it certifies was\nfaked.\n\nThe second machine turns out to be the nix-darwin linux-builder VM, which\nis a real aarch64 Linux host with a writable home, a running `systemd\n--user`, and an /etc/machine-id genuinely distinct from this Mac's\nIOPlatformUUID. Nothing is faked and no override exists.\n\nWhat lands here is the host abstraction the walk is written against:\n\n* `WalkHost`, implemented by `LocalHost` (wrapping the harness's existing\n  `UserHost`) and `RemoteHost` (a real OS over SSH). The walk is written\n  once against the trait so the sequence under test cannot drift between\n  the two hosts; only the mechanics of reaching a machine differ.\n* `RemoteHostConfig::from_env`, which FAILS rather than skips when no\n  second machine is configured, and names both what is missing and why a\n  second AH_HOME will not do. A gate that skipped would report success for\n  the one-machine composition it exists to disprove.\n* `PlatformBind` on the shared harness, separating the address the\n  listeners bind from the address executors are told to dial. These are\n  the same for single-machine suites, and necessarily different once a\n  second host must reach the gateway. `start_platform` delegates, so the\n  five suites already built on the harness are untouched.\n\nTwo findings are baked into the code because both contradict the obvious\nreading:\n\n* The guest's 10.0.2.2 gateway looks like the host and is not — a\n  connection there on an arbitrary port is refused, while the host's LAN\n  address connects and arrives bearing that same address. Only the LAN\n  address satisfies both hosts at once, so `host_addr` derives it and the\n  test asserts it is never loopback.\n* The remote recording shim was first written with `printf '...%s...'`,\n  where the outer format string consumes the shim's own `%s` and leaves\n  `printf \"\\n\" \"$*\"` — a recorder that writes blank lines. The walk's\n  \"nothing ran `ah enroll`\" assertion is a negative, so it would have\n  passed unconditionally. It is a quoted heredoc now, verified against the\n  real VM to record invocations verbatim.\n\nCo-Authored-By: Claude Opus 5 <noreply@anthropic.com>",
+          "timestamp": "2026-09-24T08:48:15+03:00",
+          "tree_id": "2e7a9fbe49e29bbd10df4882e96ab5016e94a9af",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/db60f08b616996786470fd11b09c9ef0e8fef495"
+        },
+        "date": 1790231436975,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 3063.3,
+            "unit": "ms",
+            "extra": "3063 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 3063.3,
+            "unit": "ms",
+            "extra": "3063 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 6451.43,
+            "unit": "ms",
+            "extra": "6451 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 15.13,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 6410.24,
+            "unit": "ms",
+            "extra": "6410 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 28.68,
+            "unit": "ms",
+            "extra": "29 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 121.47,
+            "unit": "ms",
+            "extra": "121 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 121.47,
+            "unit": "ms",
+            "extra": "121 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 632.03,
+            "unit": "ms",
+            "extra": "632 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 122.69,
+            "unit": "ms",
+            "extra": "123 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 85.38,
+            "unit": "ms",
+            "extra": "85 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 424.95,
+            "unit": "ms",
+            "extra": "425 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 485.38,
+            "unit": "ms",
+            "extra": "485 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 485.38,
+            "unit": "ms",
+            "extra": "485 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 925.73,
+            "unit": "ms",
+            "extra": "926 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 148.64,
+            "unit": "ms",
+            "extra": "149 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 346.31,
+            "unit": "ms",
+            "extra": "346 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.02,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 443.84,
+            "unit": "ms",
+            "extra": "444 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
