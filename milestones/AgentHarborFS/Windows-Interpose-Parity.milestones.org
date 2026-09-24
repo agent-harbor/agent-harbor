@@ -755,8 +755,9 @@
     | API                                | Status   | Notes                                                                          |
     |------------------------------------+----------+--------------------------------------------------------------------------------|
     | =GetFinalPathNameByHandleW=        | ✓        | Landed M3.6.  Rewrites the answer to return the original interpose path (NOT the daemon-side backing-store path) so callers can't bypass the shim by re-opening the resolved path.  M3.8 (2026-05-27) extends the rewrite to honor every documented =dwFlags= combination of volume-form (=DOS=, =GUID=, =NT=, =NONE=) × name-form (=NORMALIZED=, =OPENED=); per-drive volume identifiers are resolved lazily via =GetVolumeNameForVolumeMountPointW= / =QueryDosDeviceW= and cached. |
-    | =GetLongPathNameW=                 | deferred | Optional per spec; the shim uses it INTERNALLY (for path canonicalisation)     |
-    |                                    |          | but does not currently hook it.                                                |
+    | =GetLongPathNameW=                 | deferred | Optional per spec; not hooked.  The shim no longer calls it: since 2026-09-24  |
+    |                                    |          | 8.3 names are resolved by =windows/short_names.rs= (host volume, root-aligned  |
+    |                                    |          | components only) — see the research log's 2026-09-24 entry.                    |
     | =GetShortPathNameW=                | deferred | Same.                                                                          |
 
     Section H — File Mapping & I/O:
