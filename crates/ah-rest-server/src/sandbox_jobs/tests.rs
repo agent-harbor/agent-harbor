@@ -13,7 +13,10 @@
 //! not isolation. The real `ah agent sandbox` launch path is covered
 //! end-to-end by `ah-cli/tests/sandbox_jobs_rest.rs` (`t_ah_rest_direct_launch`).
 
-#![cfg(unix)]
+// Linux only: the tests observe process liveness and pid reuse through
+// `/proc/<pid>/stat` start times, which is also what the cleanup token relies
+// on (other OSes tear down by live handle only).
+#![cfg(target_os = "linux")]
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

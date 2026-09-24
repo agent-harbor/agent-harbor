@@ -305,7 +305,24 @@ fn signal_group(pgid: u32, sig: Signal) {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows has no process groups to signal; `taskkill /T` walks the process
+/// tree from the launcher instead (`/F` for the forced stage). See
+/// <https://learn.microsoft.com/windows-server/administration/windows-commands/taskkill>.
+#[cfg(windows)]
+fn signal_group(pid: u32, sig: Signal) {
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string(), "/T"]);
+    if matches!(sig, Signal::Kill) {
+        cmd.arg("/F");
+    }
+    // Failure (already exited) is the expected idempotent case.
+    let _ = cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
 fn signal_group(_pgid: u32, _sig: Signal) {}
 
 /// Kernel start time of `pid` in clock ticks since boot (Linux only).
