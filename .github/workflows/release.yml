@@ -128,7 +128,7 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
@@ -415,7 +415,7 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
@@ -495,7 +495,7 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
@@ -538,7 +538,7 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
@@ -630,7 +630,7 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
@@ -695,7 +695,7 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
@@ -814,7 +814,7 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
@@ -1672,7 +1672,8 @@ jobs:
   # --------------------------------------------------------------------------
   build-and-upload-repos:
     name: Build and upload package repositories
-    needs: [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
+    needs:
+      [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
     if: ${{ !inputs.dry_run }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 60
@@ -1681,7 +1682,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
@@ -1886,7 +1887,7 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
