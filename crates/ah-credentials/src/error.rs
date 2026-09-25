@@ -62,6 +62,9 @@ pub enum Error {
 
     #[error("Agent profile is not onboarding-safe: {0}")]
     ProfileUnsafe(String),
+
+    #[error("Login-flow automation error: {0}")]
+    LoginFlow(String),
 }
 
 impl Error {
@@ -115,6 +118,7 @@ impl Error {
             Self::Encryption(_) => "encryption error",
             Self::ScopeViolation(_) => "credential scope violation",
             Self::ProfileUnsafe(_) => "agent profile not onboarding-safe",
+            Self::LoginFlow(_) => "login-flow automation error",
         }
     }
 }

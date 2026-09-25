@@ -1640,6 +1640,7 @@ version = "0.6.1"
 dependencies = [
  "aes-gcm",
  "ah-config-types",
+ "ah-cred-test-server",
  "ah-domain-types",
  "anyhow",
  "argon2",
