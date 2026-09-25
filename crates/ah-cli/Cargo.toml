@@ -155,6 +155,22 @@ path = "src/bin/cross_proc_dup_probe.rs"
 name = "backstore_name_probe"
 path = "src/bin/backstore_name_probe.rs"
 
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
+#  e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`.
+# Runs inside the sandbox and attempts to WRITE a workspace (and a
+# blacklisted) file through every NT device / volume-GUID / GLOBALROOT
+# spelling of the workspace volume — the spellings that bypass the § 5.8
+# drive-letter device map. It learns the volume's GUID and NT-device names
+# from GetFinalPathNameByHandleW, then writes through each spelling with
+# both CreateFileW and a direct NtCreateFile (root-less NT path). The test
+# asserts none of those writes reached the host workspace and the blacklist
+# stayed enforced. See `crates/agentharborfs-interpose-shim/src/windows/mod.rs`
+# (`peel_nt_volume_wrappers`, `map_nt_device_path_with_mappings`).
+[[bin]]
+name = "volume_spelling_escape_probe"
+path = "src/bin/volume_spelling_escape_probe.rs"
+
 # Windows-only test helper implementing the T4 "Interpose zero-overhead"
 # acceptance workload from
 # `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 —

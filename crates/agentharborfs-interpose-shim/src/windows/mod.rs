@@ -1178,6 +1178,67 @@ fn query_dos_device(drive: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..first_nul]))
 }
 
+/// The `\??\Volume{…}` GUID name of a drive, read in-process via
+/// `GetVolumeNameForVolumeMountPointW`, prefix-free and without the trailing
+/// volume-root backslash — the shape [`drive_identity_dos_device_mappings`]
+/// registers.
+///
+/// # Only meaningful for an **un-redirected** drive
+///
+/// `GetVolumeNameForVolumeMountPointW` resolves the mount point through the
+/// **calling process's** device map, so inside a § 5.8-redirected sandbox it
+/// either fails (`mountvol D: /L` reports "Incorrect function.") or names the
+/// branch volume — which is why the *launcher* publishes the pre-redirect
+/// identity in [`ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES`] for every
+/// redirected drive (see `resolve_drive_volume_identity` in
+/// `crates/ah-sandbox-windows/src/lib.rs`).  This in-process resolver is used
+/// only by [`interpose_dos_device_mappings`]'s fallback, which runs for the
+/// workspace/backstore drive **only when no launcher identity covers it** —
+/// i.e. the safety net is OFF and the drive is therefore not redirected, so
+/// the caller's device map is the real one and this answer is the host
+/// volume's own GUID.  Closing the volume-GUID spelling of a workspace path
+/// in that posture is the § 5.8 "the hooks are the primary mechanism" property
+/// applied to the volume namespace: the classifier must not depend on the map.
+fn query_volume_guid_form(drive: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeNameForVolumeMountPointW(
+            lpszVolumeMountPoint: *const u16,
+            lpszVolumeName: *mut u16,
+            cchBufferLength: u32,
+        ) -> i32;
+    }
+
+    let letter = drive.chars().next().filter(char::is_ascii_alphabetic)?.to_ascii_uppercase();
+    let mount_point: Vec<u16> = OsStr::new(&format!("{letter}:\\"))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = vec![0u16; 260];
+    // SAFETY: `mount_point` is NUL-terminated and outlives the call; the
+    // output length is passed in wide characters, per the API contract.
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(mount_point.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let first_nul = buf.iter().position(|ch| *ch == 0).unwrap_or(buf.len());
+    let guid = String::from_utf16_lossy(&buf[..first_nul]);
+    // `GetVolumeNameForVolumeMountPointW` yields `\\?\Volume{…}\`; strip the
+    // namespace prefix and the trailing volume-root separator so the shape
+    // matches a launcher-published `guid_form`.
+    let guid = strip_volume_namespace_prefix(&guid).trim_end_matches('\\').to_string();
+    if guid.to_ascii_lowercase().starts_with("volume{") && guid.ends_with('}') {
+        Some(guid)
+    } else {
+        None
+    }
+}
+
 /// The pre-redirect volume identity of every drive letter the sandbox
 /// launcher re-pointed, decoded once from
 /// [`ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES`].
@@ -1309,25 +1370,99 @@ fn interpose_dos_device_mappings() -> &'static [DosDeviceMapping] {
                 }) {
                     continue;
                 }
-                let Some(device_prefix) = query_dos_device(&drive) else {
-                    continue;
-                };
-                mappings.push(DosDeviceMapping {
-                    device_prefix,
-                    drive_prefix: drive,
-                });
+                // The NT device form (`\Device\HarddiskVolumeN`).  This drive
+                // is not launcher-redirected (else it would already be in
+                // `mappings`), so `QueryDosDeviceW` answers with the host
+                // device.
+                if let Some(device_prefix) = query_dos_device(&drive) {
+                    mappings.push(DosDeviceMapping {
+                        device_prefix,
+                        drive_prefix: drive.clone(),
+                    });
+                }
+                // The volume-GUID form (`Volume{…}`).  Registering it closes
+                // the `\??\Volume{…}\<ws-relative>` / `\\?\Volume{…}\…` /
+                // `\\?\GLOBALROOT\…\Volume{…}\…` spelling of a workspace file
+                // in the safety-net-OFF posture, where no launcher identity is
+                // published but the drive is un-redirected so this in-process
+                // resolution names the real host volume.  Under the shipping
+                // (net ON) posture this fallback does not run for a redirected
+                // drive — the launcher-published identity already covers both
+                // forms.
+                if let Some(guid_form) = query_volume_guid_form(&drive) {
+                    mappings.push(DosDeviceMapping {
+                        device_prefix: guid_form,
+                        drive_prefix: drive,
+                    });
+                }
             }
             mappings
         })
         .as_slice()
 }
 
+/// Peel the Win32 / NT namespace wrappers that can be stacked in front of a
+/// volume-device (`Device\HarddiskVolumeN\…`) or volume-GUID (`Volume{…}\…`)
+/// spelling, returning the object-manager-relative core with `/` normalised
+/// to `\`.
+///
+/// # Why this exists (a sandbox-escape class)
+///
+/// The § 5.8 safety-net device map redirects only the workspace's **drive
+/// letter** (`D:`), never the underlying volume.  A sandboxed process can
+/// therefore name a workspace file through a spelling that reaches the volume
+/// *without* the drive letter — bypassing both the map and, before this
+/// peeling, the classifier — so the write lands on the **host** workspace
+/// (`docs/AgentHarborFS-Overhead-Research-Log.md`, 2026-09-25, § 5, and the
+/// 2026-09-25 (later) entry).  The volume GUID a process needs is handed to it
+/// by `GetFinalPathNameByHandleW`'s `VOLUME_NAME_GUID` form, so the escape is
+/// reachable, not theoretical.
+///
+/// The plain `\Device\…` and `\??\Volume{…}` forms were already recognised by
+/// [`drive_identity_dos_device_mappings`] (commit 47f7a9df3).  The remaining
+/// spellings all reduce to those two once the following are peeled:
+///
+///   * one outer prefix — `\??\` (NT DosDevices), `\\?\` (Win32 long-path)
+///     or `\\.\` (Win32 device namespace);
+///   * then any run of the object-manager root symlinks `GLOBALROOT\`,
+///     `GLOBAL??\`, `??\` (each names the object root `\`, so stripping one
+///     is the textual equivalent of the kernel resolving the symlink) — this
+///     is what turns `\\?\GLOBALROOT\Device\HarddiskVolume7\…`, and the NT
+///     form `\??\GLOBALROOT\Device\…` an `NtCreateFile` `OBJECT_ATTRIBUTES`
+///     can carry, into `Device\HarddiskVolume7\…`.
+///
+/// Everything downstream then matches exactly one canonical shape, so a
+/// redirected drive is recognised through *every* spelling of its volume
+/// rather than only through the two the launcher published verbatim.
+fn peel_nt_volume_wrappers(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    let mut rest = normalized.as_str();
+    // One outer namespace prefix.
+    for prefix in [r"\??\", r"\\?\", r"\\.\"] {
+        if let Some(stripped) = rest.strip_prefix(prefix) {
+            rest = stripped;
+            break;
+        }
+    }
+    // Any run of object-manager root symlinks.  A device or volume name
+    // follows.  `??\` is peeled only here — after an outer prefix and/or a
+    // `GLOBALROOT\` — where it can only be the object-manager DosDevices
+    // symlink, never a path component.
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        match [r"globalroot\", r"global??\", r"??\"]
+            .into_iter()
+            .find(|sym| lower.starts_with(sym))
+        {
+            Some(sym) => rest = &rest[sym.len()..],
+            None => break,
+        }
+    }
+    rest.to_string()
+}
+
 fn map_nt_device_path_with_mappings(path: &str, mappings: &[DosDeviceMapping]) -> Option<String> {
-    let raw = path
-        .strip_prefix(r"\??\")
-        .or_else(|| path.strip_prefix(r"\\?\"))
-        .unwrap_or(path)
-        .replace('/', "\\");
+    let raw = peel_nt_volume_wrappers(path);
     let raw = if raw.to_ascii_lowercase().starts_with(r"device\") {
         format!(r"\{raw}")
     } else {
@@ -3486,8 +3621,38 @@ mod tests {
                 r"\??\Device\HarddiskVolume77\ah-temp\run-1\ws\secret",
                 r"D:\ah-temp\run-1\ws\secret",
             ),
+            // ── GLOBALROOT-wrapped NT device forms (the escape this change
+            // closes).  Both the Win32 (`\\?\GLOBALROOT\…`) spelling a
+            // `CreateFileW` caller uses and the NT (`\??\GLOBALROOT\…`)
+            // spelling an `NtCreateFile` `OBJECT_ATTRIBUTES` carries must
+            // reduce to the same drive-letter class as `\Device\…`.
+            (
+                r"\\?\GLOBALROOT\Device\HarddiskVolume77\ah-temp\run-1\ws\secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
+            (
+                r"\??\GLOBALROOT\Device\HarddiskVolume77\ah-temp\run-1\ws\secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
+            // GLOBALROOT wrapping the volume-GUID form via the object-manager
+            // DosDevices symlink.
+            (
+                r"\\?\GLOBALROOT\GLOBAL??\Volume{0f9a1c33-1111-2222-3333-444455556666}\ah-temp\run-1\ws\secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
+            // The Win32 device-namespace (`\\.\`) spelling of the volume GUID.
+            (
+                r"\\.\Volume{0f9a1c33-1111-2222-3333-444455556666}\ah-temp\run-1\ws\secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
+            // Forward-slash separators (some CRTs hand these to the NT layer).
+            (
+                r"\??\Volume{0f9a1c33-1111-2222-3333-444455556666}/ah-temp/run-1/ws/secret",
+                r"D:\ah-temp\run-1\ws\secret",
+            ),
             // The volume root itself.
             (r"\??\Volume{0f9a1c33-1111-2222-3333-444455556666}", "D:"),
+            (r"\\?\GLOBALROOT\Device\HarddiskVolume77", "D:"),
         ] {
             assert_eq!(
                 map_nt_device_path_with_mappings(spelling, &mappings).as_deref(),
@@ -3499,21 +3664,84 @@ mod tests {
         }
 
         // An unrelated volume must NOT be captured by the mapping: that would
-        // relabel arbitrary host paths as workspace-drive paths.
+        // relabel arbitrary host paths as workspace-drive paths.  This holds
+        // for the bare spelling and for a GLOBALROOT-wrapped one alike.
+        for foreign in [
+            r"\Device\HarddiskVolume78\ah-temp\run-1\ws\secret",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume78\ah-temp\run-1\ws\secret",
+            r"\??\Volume{ffffffff-1111-2222-3333-444455556666}\x",
+            r"\\.\Volume{ffffffff-1111-2222-3333-444455556666}\x",
+        ] {
+            assert_eq!(
+                map_nt_device_path_with_mappings(foreign, &mappings),
+                None,
+                "`{foreign}` names a different volume and must not be relabelled \
+                 as the workspace drive"
+            );
+        }
+    }
+
+    #[test]
+    fn peel_nt_volume_wrappers_reduces_every_spelling_to_the_object_core() {
+        // The outer prefixes, alone.
         assert_eq!(
-            map_nt_device_path_with_mappings(
-                r"\Device\HarddiskVolume78\ah-temp\run-1\ws\secret",
-                &mappings
-            ),
-            None
+            peel_nt_volume_wrappers(r"\??\Device\HarddiskVolume7\x"),
+            r"Device\HarddiskVolume7\x"
         );
         assert_eq!(
-            map_nt_device_path_with_mappings(
-                r"\??\Volume{ffffffff-1111-2222-3333-444455556666}\x",
-                &mappings
-            ),
-            None
+            peel_nt_volume_wrappers(r"\\?\Volume{abc}\x"),
+            r"Volume{abc}\x"
         );
+        assert_eq!(
+            peel_nt_volume_wrappers(r"\\.\Volume{abc}\x"),
+            r"Volume{abc}\x"
+        );
+        // GLOBALROOT and the stacked object-manager root symlinks.
+        assert_eq!(
+            peel_nt_volume_wrappers(r"\\?\GLOBALROOT\Device\HarddiskVolume7\x"),
+            r"Device\HarddiskVolume7\x"
+        );
+        assert_eq!(
+            peel_nt_volume_wrappers(r"\??\GLOBALROOT\Device\HarddiskVolume7\x"),
+            r"Device\HarddiskVolume7\x"
+        );
+        assert_eq!(
+            peel_nt_volume_wrappers(r"\\?\GLOBALROOT\GLOBAL??\Volume{abc}\x"),
+            r"Volume{abc}\x"
+        );
+        // Case-insensitive symlink names, forward slashes normalised.
+        assert_eq!(
+            peel_nt_volume_wrappers(r"\??\globalroot/Device/HarddiskVolume7/x"),
+            r"Device\HarddiskVolume7\x"
+        );
+        // A path with no wrapper is returned as-is (only slashes normalised),
+        // so the plain `\Device\…` spelling keeps working.
+        assert_eq!(
+            peel_nt_volume_wrappers(r"\Device\HarddiskVolume7\x"),
+            r"\Device\HarddiskVolume7\x"
+        );
+        // A drive-letter path is untouched — it is classified elsewhere.
+        assert_eq!(peel_nt_volume_wrappers(r"\\?\C:\Windows"), r"C:\Windows");
+    }
+
+    #[test]
+    fn the_in_process_fallback_registers_the_workspace_volume_guid() {
+        // Safety-net-OFF posture: no launcher identity is published, so
+        // `interpose_dos_device_mappings` resolves the workspace/backstore
+        // drive's identity in-process.  This test can only assert the shape
+        // when the running host actually resolves a volume GUID for the
+        // drive under test; it is a smoke test for the wiring, and the
+        // authoritative coverage is the e2e escape test.
+        if let Some(guid) = query_volume_guid_form("C:") {
+            assert!(
+                guid.to_ascii_lowercase().starts_with("volume{") && guid.ends_with('}'),
+                "query_volume_guid_form returned a non-volume name: {guid}"
+            );
+            assert!(
+                !guid.starts_with(r"\\?\") && !guid.starts_with(r"\??\"),
+                "the GUID form must be registered prefix-free, got {guid}"
+            );
+        }
     }
 
     #[test]
