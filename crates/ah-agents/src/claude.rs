@@ -277,17 +277,42 @@ async fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> std::
     Ok(())
 }
 
+/// Turn a credential-refresh failure into the launch preflight's error.
+///
+/// The reason is preserved verbatim. Collapsing every failure into "invalid,
+/// expired, or could not be refreshed" told an operator to re-authenticate,
+/// which is the wrong response — and an actively harmful one — when the refresh
+/// endpoint answered HTTP 429: the credential is fine and the fix is to wait.
+/// Observed on 2026-09-25, when all three stored Claude accounts failed this
+/// preflight at once with 429 while `ah credentials verify` reported the real
+/// cause.
+///
+/// A rate-limited refresh additionally carries the "retry, do not re-auth"
+/// guidance, so the actionable advice matches the actual condition.
+fn claude_credential_preflight_error(reason: &str) -> AgentError {
+    // 429 is the retryable case. Match the status rather than prose so the
+    // classification does not depend on upstream wording.
+    let rate_limited = reason.contains("429");
+    let advice = if rate_limited {
+        " A rate-limited refresh clears on its own: retry later, and do NOT \
+         re-authenticate — re-auth is interactive and hits the same limit."
+    } else {
+        " Re-authenticate Claude and re-import the credential, or select another \
+         Agent Harbor account, then retry."
+    };
+    AgentError::CredentialCopyFailed(format!(
+        "Selected Claude OAuth credential could not be prepared: {reason}.{advice}"
+    ))
+}
+
 async fn projected_claude_auth_token(config: &AgentLaunchConfig) -> AgentResult<Option<String>> {
     let Some(path) = launch_env_value(config, AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV) else {
         return Ok(None);
     };
     let path = PathBuf::from(path);
-    refresh_oauth_token_if_expired(&path).await.map_err(|_| {
-        AgentError::CredentialCopyFailed(
-            "Selected Claude OAuth credential is invalid, expired, or could not be refreshed"
-                .to_string(),
-        )
-    })?;
+    refresh_oauth_token_if_expired(&path)
+        .await
+        .map_err(|error| claude_credential_preflight_error(&error))?;
     let content = fs::read_to_string(&path).await.map_err(|e| {
         AgentError::CredentialCopyFailed(format!(
             "Failed to read projected Claude credentials {:?}: {}",
@@ -1938,6 +1963,79 @@ mod tests {
     #[cfg(unix)]
     fn mode_bits(path: &Path) -> u32 {
         std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    /// The launch preflight must carry the refresh failure's real reason.
+    ///
+    /// It used to `map_err(|_| ...)` the cause away, so a retryable HTTP 429 read
+    /// exactly like a dead credential. That is the difference between "wait" and
+    /// "re-authenticate three accounts interactively", and the latter hits the
+    /// same rate limit again.
+    #[test]
+    fn the_credential_preflight_error_keeps_the_underlying_reason() {
+        let error = claude_credential_preflight_error("Claude OAuth refresh failed with HTTP 429");
+        let message = error.to_string();
+        assert!(
+            message.contains("429"),
+            "the preflight error must keep the status: {message}"
+        );
+        assert!(
+            message.contains("retry later"),
+            "a 429 must advise retrying: {message}"
+        );
+        assert!(
+            !message.to_lowercase().contains("re-authenticate claude"),
+            "a 429 must NOT push the operator toward re-auth: {message}"
+        );
+    }
+
+    /// A genuinely bad credential still gets the re-authenticate advice.
+    #[test]
+    fn a_non_rate_limited_preflight_failure_advises_reauthentication() {
+        let error = claude_credential_preflight_error("refresh token rejected (HTTP 400)");
+        let message = error.to_string();
+        assert!(
+            message.contains("HTTP 400"),
+            "the reason must be preserved: {message}"
+        );
+        assert!(
+            message.contains("Re-authenticate"),
+            "an invalid credential must advise re-authentication: {message}"
+        );
+        assert!(
+            !message.contains("retry later"),
+            "a dead credential must not be described as retryable: {message}"
+        );
+    }
+
+    /// The refresh error must name the HTTP status.
+    ///
+    /// This is the contract `claude_credential_preflight_error` classifies on: it
+    /// decides "retryable" by finding 429 in this string, so if the status ever
+    /// stopped being reported here, a rate-limited refresh would silently be
+    /// described as a dead credential again.
+    #[tokio::test]
+    async fn a_rate_limited_oauth_refresh_is_reported_as_rate_limited() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cred_path = dir.path().join("credentials.json");
+        let expired_ms = 1_000_000u64;
+        tokio::fs::write(
+            &cred_path,
+            make_credentials_json("old", "old-refresh", expired_ms, None, None),
+        )
+        .await
+        .unwrap();
+
+        let (url, server) = start_mock_oauth_server("rate limited", 429).await;
+        let result = refresh_oauth_token_if_expired_at(&cred_path, &url).await;
+        server.await.unwrap();
+
+        let error = result.expect_err("a 429 refresh must fail");
+        assert!(
+            error.contains("429"),
+            "the refresh error must name the status so callers can tell a \
+             retryable rate limit from a dead credential, got: {error}"
+        );
     }
 
     /// The `projects` key we seed must be spelled the way Claude Code spells
