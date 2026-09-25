@@ -15812,6 +15812,7 @@ dependencies = [
  "ah-snapshot-service",
  "anyhow",
  "cgroup-enforcement-tests",
+ "nix 0.27.1",
  "sandbox-core",
  "sandbox-fs",
  "tempfile",

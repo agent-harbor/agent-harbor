@@ -2470,6 +2470,34 @@ build-sandbox-isolation-tests:
     cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
     cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
 
+# Mutation-test the sandbox isolation modules (AH4 part 2). Mutates the
+# filesystem write-policy planner and executor, the mount-API wrappers and the
+# sandbox child's namespace, mount and hardening code; each mutant is
+# judged by the in-process isolation suites (sandbox-fs, sandbox-core,
+# sandbox-integration minus the orchestrator E2Es, which need separately built
+# helper binaries). Out of scope: egress-allowlist code (EX8: nft rules, DNS
+# filter, slirp) and `namespaces::NamespaceManager`, which only the host-side
+# `Sandbox::start()` uses; the sandbox child creates its namespaces in
+# `process/mod.rs`, which is in scope. Results land in target/mutants/mutants.out; the score and
+# threshold are recorded in docs/Sandbox-Isolation-Testing.md.
+# Slow (hours): run on demand or from the scheduled `Sandbox isolation
+# mutants` workflow, not per PR.
+# Runs under scripts/run-test-suite.sh like every other suite (the nextest
+# setup script refuses to run otherwise). CARGO_TARGET_DIR is unset so each of
+# cargo-mutants' scratch copies builds into its own target directory instead
+# of contending for the shared one.
+mutants-sandbox-isolation *args:
+    mkdir -p target/mutants
+    "{{root-dir}}/scripts/run-test-suite.sh" env -u CARGO_TARGET_DIR cargo mutants --test-tool nextest --no-shuffle --output target/mutants \
+        -p sandbox-fs -p sandbox-core \
+        --test-package sandbox-fs --test-package sandbox-core --test-package sandbox-integration \
+        -f crates/sandbox-fs/src/policy.rs \
+        -f crates/sandbox-fs/src/mount_api.rs \
+        -f crates/sandbox-core/src/process/fs_policy.rs \
+        -f crates/sandbox-core/src/process/mod.rs \
+        -E 'raise_net_admin_ambient|spawn_filtering_resolver|setup_egress_firewall|setup_dynamic_egress_firewall|load_nft_ruleset|wire_guest_resolv_conf|hide_nscd_socket|spawn_slirp4netns_with_fd|build_egress_nft_ruleset|default_dns_upstream|exec_command|fork_and_exec' \
+        {{args}} -- -E 'not test(/_enforcement_e2e$/)'
+
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
 # and no residue, via sandbox-core directly and via `ah agent sandbox`. These

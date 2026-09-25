@@ -1,0 +1,115 @@
+# Surviving mutants of `just mutants-sandbox-isolation` that were reviewed and
+# CANNOT break a sandbox isolation invariant (AH4, t_ah_sandbox_isolation_confirmed).
+#
+# One cargo-mutants mutant name per line, exactly as cargo-mutants prints it;
+# `#` starts a comment. Each group carries the reason its members cannot
+# widen what a workload reaches. scripts/check-mutation-score.py fails the
+# scheduled job on any survivor NOT listed here: a new survivor is
+# invariant-breaking until a killing test exists or a reason is recorded here.
+#
+# Line numbers are part of the names, so editing the mutated files shifts
+# them; rerun the job and re-review when that happens.
+
+# --- availability, not isolation: can only make a sandbox fail to start or lose a convenience; it cannot widen what the workload reaches
+crates/sandbox-core/src/process/mod.rs:577:12: delete ! in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:864:60: replace + with - in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:864:60: replace + with * in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1763:61: replace && with || in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1804:24: delete ! in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1825:42: replace | with & in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1889:38: replace | with & in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1845:40: replace | with & in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1998:38: replace || with && in ProcessManager::mount_isolated_tmp
+crates/sandbox-core/src/process/mod.rs:1998:28: replace == with != in ProcessManager::mount_isolated_tmp
+crates/sandbox-core/src/process/mod.rs:2214:9: replace ProcessManager::mount_user_identity_files -> Result<()> with Ok(())
+crates/sandbox-core/src/process/mod.rs:2229:16: delete ! in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2252:64: replace | with & in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2252:42: replace | with & in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2306:9: replace ProcessManager::mount_agentharborfs_overlay -> Result<()> with Ok(())
+crates/sandbox-core/src/process/mod.rs:2329:12: delete ! in ProcessManager::mount_agentharborfs_overlay
+crates/sandbox-core/src/process/mod.rs:2340:12: delete ! in ProcessManager::mount_agentharborfs_overlay
+crates/sandbox-core/src/process/mod.rs:2363:12: delete ! in ProcessManager::mount_agentharborfs_overlay
+crates/sandbox-core/src/process/fs_policy.rs:161:45: replace != with == in ProcessManager::mount_private_tmp_carrying_mounts
+crates/sandbox-core/src/process/fs_policy.rs:161:39: replace && with || in ProcessManager::mount_private_tmp_carrying_mounts
+crates/sandbox-core/src/process/fs_policy.rs:162:20: delete ! in ProcessManager::mount_private_tmp_carrying_mounts
+crates/sandbox-core/src/process/fs_policy.rs:178:66: replace && with || in ProcessManager::mount_private_tmp_carrying_mounts
+crates/sandbox-core/src/process/fs_policy.rs:178:55: replace == with != in ProcessManager::mount_private_tmp_carrying_mounts
+crates/sandbox-core/src/process/fs_policy.rs:178:45: replace || with && in ProcessManager::mount_private_tmp_carrying_mounts
+
+# --- reachable only with allow_internet (explicit egress opt-in, EX8 scope); the default no-egress posture is pinned by test_no_egress_plumbing_without_allow_internet
+crates/sandbox-core/src/process/mod.rs:611:31: delete - in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:611:35: delete - in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:690:48: replace >= with < in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:926:50: replace && with || in ProcessManager::exec_as_pid1
+
+# --- only selects between a warn!/debug! log line or updates a counter used only for logging
+crates/sandbox-core/src/process/mod.rs:1025:31: replace != with == in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1049:36: replace != with == in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1060:41: replace > with == in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1050:46: replace += with -= in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1050:46: replace += with *= in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1060:41: replace > with < in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1060:41: replace > with >= in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1250:31: replace != with == in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1119:35: replace != with == in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:2071:37: replace += with -= in ProcessManager::hide_sensitive_paths
+crates/sandbox-core/src/process/mod.rs:2071:37: replace += with *= in ProcessManager::hide_sensitive_paths
+crates/sandbox-core/src/process/mod.rs:2080:28: replace > with < in ProcessManager::hide_sensitive_paths
+crates/sandbox-core/src/process/mod.rs:2080:28: replace > with == in ProcessManager::hide_sensitive_paths
+crates/sandbox-core/src/process/mod.rs:2080:28: replace > with >= in ProcessManager::hide_sensitive_paths
+crates/sandbox-core/src/process/mod.rs:2183:30: replace += with -= in ProcessManager::hide_prohibited_devices
+crates/sandbox-core/src/process/mod.rs:2183:30: replace += with *= in ProcessManager::hide_prohibited_devices
+crates/sandbox-core/src/process/mod.rs:2187:25: replace > with == in ProcessManager::hide_prohibited_devices
+crates/sandbox-core/src/process/mod.rs:2187:25: replace > with < in ProcessManager::hide_prohibited_devices
+crates/sandbox-core/src/process/mod.rs:2187:25: replace > with >= in ProcessManager::hide_prohibited_devices
+crates/sandbox-core/src/process/mod.rs:2262:35: replace += with *= in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2262:35: replace += with -= in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2274:26: replace > with == in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2274:26: replace > with < in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2274:26: replace > with >= in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2530:12: delete ! in ProcessManager::setup_network_isolation
+
+# --- equivalent: the operands are disjoint single-bit flags, so a ^ b == a | b
+crates/sandbox-core/src/process/mod.rs:1114:21: replace | with ^ in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1112:21: replace | with ^ in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1113:21: replace | with ^ in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1110:21: replace | with ^ in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1111:21: replace | with ^ in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1109:21: replace | with ^ in ProcessManager::exec_as_pid1
+crates/sandbox-core/src/process/mod.rs:1627:29: replace | with ^ in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1653:53: replace | with ^ in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1653:32: replace | with ^ in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1825:42: replace | with ^ in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1845:40: replace | with ^ in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1889:38: replace | with ^ in ProcessManager::mount_proc
+crates/sandbox-core/src/process/mod.rs:1976:32: replace | with ^ in ProcessManager::mount_isolated_tmp
+crates/sandbox-core/src/process/mod.rs:2066:56: replace | with ^ in ProcessManager::hide_sensitive_paths
+crates/sandbox-core/src/process/mod.rs:2066:36: replace | with ^ in ProcessManager::hide_sensitive_paths
+crates/sandbox-core/src/process/mod.rs:2161:64: replace | with ^ in ProcessManager::hide_prohibited_devices
+crates/sandbox-core/src/process/mod.rs:2161:44: replace | with ^ in ProcessManager::hide_prohibited_devices
+crates/sandbox-core/src/process/mod.rs:2252:64: replace | with ^ in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2252:42: replace | with ^ in ProcessManager::mount_user_identity_files
+crates/sandbox-core/src/process/mod.rs:2478:34: replace | with ^ in ProcessManager::setup_filesystem_bind_mounts
+crates/sandbox-fs/src/mount_api.rs:107:49: replace | with ^ in clone_tree
+crates/sandbox-fs/src/mount_api.rs:107:29: replace | with ^ in clone_tree
+crates/sandbox-fs/src/mount_api.rs:166:26: replace | with ^ in bind_onto_itself
+
+# --- selects the identity vs subordinate uid/gid map; the kernel accepts only maps naming the caller's own id or its /etc/subuid range, so no outcome grants host privilege
+crates/sandbox-core/src/process/mod.rs:1312:37: replace || with && in ProcessManager::write_child_mappings
+crates/sandbox-core/src/process/mod.rs:1316:20: delete ! in ProcessManager::write_child_mappings
+crates/sandbox-core/src/process/mod.rs:1392:49: replace && with || in ProcessManager::write_child_mappings
+crates/sandbox-core/src/process/mod.rs:1340:75: replace >= with < in ProcessManager::write_child_mappings
+crates/sandbox-core/src/process/mod.rs:1392:24: replace match guard uid_out.status.success() && gid_out.status.success() with true in ProcessManager::write_child_mappings
+crates/sandbox-core/src/process/mod.rs:1450:16: delete ! in ProcessManager::write_child_mappings
+
+# --- equivalent: mount(2) resolves a symlinked target, so hiding the declared path already covers its real path
+crates/sandbox-core/src/process/mod.rs:2135:26: replace != with == in ProcessManager::hide_prohibited_devices
+
+# --- defense in depth with the invariant enforced elsewhere: the mount is an empty hiding tmpfs that static mode seals read-only, and the workload has no capabilities (test_workload_has_no_capabilities_or_new_privs)
+crates/sandbox-core/src/process/mod.rs:2161:64: replace | with & in ProcessManager::hide_prohibited_devices
+crates/sandbox-core/src/process/mod.rs:2161:44: replace | with & in ProcessManager::hide_prohibited_devices
+
+# --- error-path only: the syscall never returns fd 0 here, and a failed call still fails the next step
+crates/sandbox-fs/src/mount_api.rs:110:11: replace < with == in clone_tree
+crates/sandbox-fs/src/mount_api.rs:110:11: replace < with <= in clone_tree
+

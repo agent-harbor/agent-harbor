@@ -120,3 +120,34 @@ testing isolation. Each is now fail-closed and has a control:
   there is no record of the Windows isolation suites being stable in CI. They
   stay non-blocking until they have a self-hosted Windows lane and a record of
   consecutive green runs.
+
+## Mutation testing (scheduled)
+
+`just mutants-sandbox-isolation` runs [cargo-mutants](https://mutants.rs/)
+over the isolation modules. The scheduled `Sandbox isolation mutants` workflow
+(`.github/workflows/sandbox-mutants.yml`) runs it weekly and on demand; it is
+too slow for pull requests, because every mutant rebuilds sandbox-core and
+reruns the suites.
+
+- **Mutated:** `sandbox-fs` `policy.rs` (the static-mode planner) and
+  `mount_api.rs` (the mount syscalls); `sandbox-core` `process/fs_policy.rs`
+  (the policy executor) and `process/mod.rs` (the sandbox child: namespaces,
+  mounts, hiding, capability hardening, uid maps).
+- **Out of scope:** egress-allowlist code (EX8: nft rules, the DNS filter,
+  slirp4netns) and `namespaces::NamespaceManager`, which only the host-side
+  `Sandbox::start()` uses.
+- **Judged by:** the in-process suites of `sandbox-fs`, `sandbox-core` and
+  `sandbox-integration`. The orchestrator E2Es and the `ah agent sandbox`
+  suite are excluded because they need separately built binaries.
+- **Gate:** `scripts/check-mutation-score.py` computes
+  `(caught + timeout) / (caught + timeout + missed)`; unviable mutants do not
+  count. It fails when the score is below the threshold or when a surviving
+  mutant is not listed in `tests/mutants/sandbox-isolation-survivors.txt`.
+  That file records every reviewed survivor with the reason it cannot break an
+  invariant. So the gate enforces the AH4 rule that no surviving mutant may
+  break an isolation invariant; the threshold only guards against the
+  suites getting weaker.
+
+### Recorded result
+
+RESULT_PLACEHOLDER

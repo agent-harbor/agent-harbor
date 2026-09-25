@@ -358,6 +358,435 @@ async fn test_static_blacklist_hides_but_carries_sandbox_mounts() {
     );
 }
 
+/// Static mode re-opens exactly the workspace subtree: when the workspace is
+/// a plain directory (not already a mount of its own), re-opening it must not
+/// widen to the filesystem that contains it, so a sibling stays sealed.
+/// Control: the same probe in dynamic mode writes the sibling.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_static_mode_reopens_only_the_workspace_subtree() {
+    let root = scratch_dir("sbx-subtree-");
+    let ws = root.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    let sibling = root.path().join("sibling");
+    let script = format!(
+        "if ( echo x > {s} ) 2>/dev/null; then r=allowed; else r=denied; fi; echo $r > {w}/result",
+        s = sibling.display(),
+        w = ws.display()
+    );
+    let fs = |static_mode| sandbox_fs::FilesystemConfig {
+        readonly_paths: vec![],
+        bind_mounts: vec![],
+        working_dir: Some(ws.to_string_lossy().to_string()),
+        overlay_paths: vec![],
+        blacklist_paths: vec![],
+        session_state_dir: None,
+        static_mode,
+    };
+    run_sandboxed(all_namespaces(), Some(fs(true)), &script)
+        .await
+        .expect("static probe");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("result")).unwrap().trim(),
+        "denied"
+    );
+    assert!(
+        !sibling.exists(),
+        "re-opening the workspace widened to its filesystem"
+    );
+
+    run_sandboxed(all_namespaces(), Some(fs(false)), &script)
+        .await
+        .expect("control probe");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("result")).unwrap().trim(),
+        "allowed"
+    );
+}
+
+/// Static mode gives the sandbox a private `/dev/shm`: a write there is
+/// visible inside and never reaches the host's. Control: dynamic mode has no
+/// private `/dev/shm`, so the same write lands on the host.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_static_mode_private_dev_shm() {
+    let out = scratch_dir("sbx-shm-");
+    let name = format!("/dev/shm/ah-sbx-shm-{}", std::process::id());
+    let script = format!(
+        "echo x > {name} && cat {name} > {o}/seen",
+        o = out.path().display()
+    );
+    run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), true)),
+        &script,
+    )
+    .await
+    .expect("static /dev/shm probe");
+    assert_eq!(
+        std::fs::read_to_string(out.path().join("seen")).unwrap().trim(),
+        "x"
+    );
+    let leaked = std::path::Path::new(&name).exists();
+    let _ = std::fs::remove_file(&name);
+    assert!(!leaked, "static-mode /dev/shm write reached the host");
+
+    run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), false)),
+        &script,
+    )
+    .await
+    .expect("control probe");
+    let reached = std::path::Path::new(&name).exists();
+    let _ = std::fs::remove_file(&name);
+    assert!(
+        reached,
+        "control: the /dev/shm probe did not reach the host unsealed"
+    );
+}
+
+/// agent-harbor#595: static mode hides the host session runtime directory, so
+/// a host socket there cannot be reached. Control: dynamic mode reaches it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_static_mode_hides_session_ipc() {
+    let uid = nix::unistd::getuid().as_raw();
+    let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    assert!(
+        runtime.is_dir(),
+        "{} is required (the CI job provides it by enabling lingering)",
+        runtime.display()
+    );
+    let out = scratch_dir("sbx-ipc-");
+    let sock = runtime.join(format!("ah-sbx-ipc-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind host socket");
+    let script = format!(
+        "if [ -S {s} ]; then echo visible > {o}/result; else echo hidden > {o}/result; fi",
+        s = sock.display(),
+        o = out.path().display()
+    );
+    let read = || std::fs::read_to_string(out.path().join("result")).unwrap();
+    let inside = run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), true)),
+        &script,
+    )
+    .await
+    .map(|()| read());
+    let control = run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), false)),
+        &script,
+    )
+    .await
+    .map(|()| read());
+    drop(listener);
+    let _ = std::fs::remove_file(&sock);
+    assert_eq!(
+        inside.expect("static probe").trim(),
+        "hidden",
+        "host session socket reachable"
+    );
+    assert_eq!(
+        control.expect("control probe").trim(),
+        "visible",
+        "control probe blind"
+    );
+}
+
+/// The workload runs with no way back to privilege: empty capability sets
+/// (effective, permitted, ambient, bounding), `NO_NEW_PRIVS`, and the locked
+/// securebits the sandbox sets. Without these a workload could remount the
+/// sealed tree or unmount a hiding tmpfs. Control: the same probe on the host
+/// reports a non-empty bounding set, so an all-zero reading is not a blind
+/// probe.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_workload_has_no_capabilities_or_new_privs() {
+    let out = scratch_dir("sbx-caps-");
+    // PR_GET_SECUREBITS = 27 (<linux/prctl.h>).
+    let script = format!(
+        "{{ grep -E '^(CapEff|CapPrm|CapAmb|CapBnd|NoNewPrivs):' /proc/self/status; \
+           python3 -c 'import ctypes; print(\"SecBits:\", ctypes.CDLL(None).prctl(27, 0, 0, 0, 0))'; }} > {o}/status",
+        o = out.path().display()
+    );
+    run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), true)),
+        &script,
+    )
+    .await
+    .expect("capability probe");
+    let status = std::fs::read_to_string(out.path().join("status")).expect("probe output");
+    let field = |name: &str| -> String {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}:")))
+            .map(|v| v.trim().to_string())
+            .unwrap_or_else(|| panic!("{name} missing from probe output:\n{status}"))
+    };
+    for cap in ["CapEff", "CapPrm", "CapAmb", "CapBnd"] {
+        assert_eq!(field(cap), "0000000000000000", "{cap} not empty:\n{status}");
+    }
+    assert_eq!(field("NoNewPrivs"), "1", "NO_NEW_PRIVS not set:\n{status}");
+    // SECBIT_NOROOT | _LOCKED | NO_SETUID_FIXUP | _LOCKED | KEEP_CAPS_LOCKED
+    // | NO_CAP_AMBIENT_RAISE | _LOCKED (see ProcessManager::exec_as_pid1).
+    assert_eq!(
+        field("SecBits"),
+        (0x01 | 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80).to_string()
+    );
+
+    let host = std::fs::read_to_string("/proc/self/status").unwrap();
+    let host_bnd = host.lines().find_map(|l| l.strip_prefix("CapBnd:")).map(str::trim).unwrap();
+    assert_ne!(
+        host_bnd, "0000000000000000",
+        "control: the host bounding set reads empty"
+    );
+}
+
+/// Without `allow_internet` the sandbox has no egress plumbing at all: only
+/// loopback (and kernel tunnel fallback devices) and no default route, even
+/// after slirp4netns would have had time to attach. Control: with
+/// `allow_internet` the same probe sees the slirp4netns tap device and a
+/// default route.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_no_egress_plumbing_without_allow_internet() {
+    let out = scratch_dir("sbx-egress-");
+    let script = format!(
+        "sleep 2; {{ ip -o link show | awk -F': ' '{{print $2}}' | cut -d@ -f1 | sort | tr '\\n' ' '; echo; \
+           ip route show default | wc -l; }} > {o}/net",
+        o = out.path().display()
+    );
+    let probe = |allow_internet: bool| {
+        let script = script.clone();
+        let out_path = out.path().to_path_buf();
+        async move {
+            let mut sandbox = sandbox_core::Sandbox::with_namespace_config(all_namespaces())
+                .with_process_config(sandbox_core::ProcessConfig {
+                    allow_internet,
+                    ..sh_process(&script)
+                })
+                .with_filesystem(fs_with_out(&out_path, false));
+            sandbox.exec_process().await.expect("egress probe");
+            let net = std::fs::read_to_string(out_path.join("net")).expect("probe output");
+            let mut lines = net.lines();
+            let links: Vec<String> =
+                lines.next().unwrap_or("").split_whitespace().map(str::to_string).collect();
+            let default_routes: u32 = lines.next().unwrap_or("0").trim().parse().unwrap_or(99);
+            (links, default_routes)
+        }
+    };
+    let tunnels = [
+        "sit0", "ip6tnl0", "tunl0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0", "ip6gre0",
+    ];
+    let (links, routes) = probe(false).await;
+    assert!(links.iter().any(|l| l == "lo"), "no loopback: {links:?}");
+    let extra: Vec<&String> =
+        links.iter().filter(|l| *l != "lo" && !tunnels.contains(&l.as_str())).collect();
+    assert!(
+        extra.is_empty(),
+        "egress interfaces without allow_internet: {extra:?}"
+    );
+    assert_eq!(routes, 0, "a default route exists without allow_internet");
+
+    let (links, routes) = probe(true).await;
+    assert!(
+        routes >= 1 && links.iter().any(|l| l != "lo" && !tunnels.contains(&l.as_str())),
+        "control: allow_internet produced no egress plumbing ({links:?}, {routes} default routes)"
+    );
+}
+
+/// The sandbox's own mounts carry the hardening flags: the private `/proc`
+/// is `nosuid,nodev,noexec`, the private `/tmp` and `/dev/shm` and every
+/// hiding tmpfs (credentials, blacklisted paths, host session IPC) are
+/// `nosuid,nodev`, the credential hide is also `noexec`, and in static mode
+/// the root mount (like every mount outside the writable areas) is read-only.
+/// Control: the host's own `/proc` entry is read with the same parser, so a
+/// parser that could not find a mount would fail here too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_sandbox_mount_flags() {
+    let out = scratch_dir("sbx-flags-");
+    // hide_sensitive_paths covers `$HOME/.ssh`; point HOME at a scratch home
+    // that has one (nextest runs each test in its own process).
+    let home = scratch_dir("sbx-flags-home-");
+    std::fs::create_dir(home.path().join(".ssh")).unwrap();
+    std::env::set_var("HOME", home.path());
+    let secret = scratch_dir("sbx-flags-secret-");
+    let uid = nix::unistd::getuid().as_raw();
+    let points = [
+        "/proc".to_string(),
+        "/tmp".to_string(),
+        "/dev/shm".to_string(),
+        home.path().join(".ssh").display().to_string(),
+        secret.path().display().to_string(),
+        format!("/run/user/{uid}"),
+        "/".to_string(),
+    ];
+    // Topmost mount at each point: the last matching mountinfo line wins.
+    let script = format!(
+        "for p in {}; do awk -v p=\"$p\" '$5==p {{o=$6}} END {{print p\" \"o}}' /proc/self/mountinfo; done > {}/flags",
+        points.join(" "),
+        out.path().display()
+    );
+    let mut fs = fs_with_out(out.path(), true);
+    fs.blacklist_paths = vec![secret.path().display().to_string()];
+    run_sandboxed(all_namespaces(), Some(fs), &script).await.expect("flags probe");
+    let flags = std::fs::read_to_string(out.path().join("flags")).expect("probe output");
+    let opts = |point: &str| -> Vec<String> {
+        flags
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{point} ")))
+            .map(|o| o.split(',').map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let has = |point: &str, wanted: &[&str]| {
+        let o = opts(point);
+        for w in wanted {
+            assert!(
+                o.iter().any(|x| x == w),
+                "{point} lacks {w}: {o:?}\n{flags}"
+            );
+        }
+    };
+    has("/proc", &["rw", "nosuid", "nodev", "noexec"]);
+    has("/tmp", &["rw", "nosuid", "nodev"]);
+    has("/dev/shm", &["rw", "nosuid", "nodev"]);
+    has(&points[3], &["ro", "nosuid", "nodev", "noexec"]);
+    has(&points[4], &["ro", "nosuid", "nodev"]);
+    if std::path::Path::new(&points[5]).is_dir() {
+        has(&points[5], &["ro", "nosuid", "nodev"]);
+    }
+    has("/", &["ro"]);
+
+    // Control: the same parser finds the host's /proc with its options.
+    let host = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let host_proc = host
+        .lines()
+        .filter(|l| l.split_whitespace().nth(4) == Some("/proc"))
+        .last()
+        .and_then(|l| l.split_whitespace().nth(5).map(str::to_string));
+    assert!(
+        host_proc.is_some(),
+        "control: the mountinfo parser cannot find /proc on the host"
+    );
+}
+
+/// Loopback works inside the sandbox's network namespace: a TCP round trip
+/// on 127.0.0.1 succeeds. (A fresh network namespace starts with `lo` down;
+/// reading its state through `/sys` can show the host's `lo`, so this test
+/// uses real traffic.)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_loopback_round_trip() {
+    let out = scratch_dir("sbx-lo-");
+    let script = format!(
+        "python3 -c 'import socket\nt=socket.socket(); t.bind((\"127.0.0.1\", 0)); t.listen(1)\nc=socket.create_connection(t.getsockname(), timeout=5); s,_=t.accept(); c.sendall(b\"ok\"); print(s.recv(2).decode())' > {o}/lo 2>&1",
+        o = out.path().display()
+    );
+    run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), true)),
+        &script,
+    )
+    .await
+    .expect("loopback probe");
+    let lo = std::fs::read_to_string(out.path().join("lo")).unwrap();
+    assert_eq!(
+        lo.trim(),
+        "ok",
+        "loopback round trip failed inside the sandbox: {lo}"
+    );
+}
+
+/// A bind whose source differs from its target (how snapshot providers
+/// present a snapshot at the workspace path) shows the source at the target,
+/// creating the target when it is missing, and writes land in the source.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_bind_mount_source_presented_at_target() {
+    let root = scratch_dir("sbx-bindsrc-");
+    let src = root.path().join("snapshot");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("marker"), "from-source").unwrap();
+    let target = root.path().join("presented");
+    let script = format!(
+        "cat {t}/marker > {t}/seen && echo written > {t}/new",
+        t = target.display()
+    );
+    let fs = sandbox_fs::FilesystemConfig {
+        readonly_paths: vec![],
+        bind_mounts: vec![(src.display().to_string(), target.display().to_string())],
+        working_dir: Some(target.display().to_string()),
+        overlay_paths: vec![],
+        blacklist_paths: vec![],
+        session_state_dir: None,
+        static_mode: true,
+    };
+    run_sandboxed(all_namespaces(), Some(fs), &script).await.expect("bind probe");
+    assert_eq!(
+        std::fs::read_to_string(src.join("seen")).unwrap().trim(),
+        "from-source"
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("new")).unwrap().trim(),
+        "written"
+    );
+}
+
+/// Mounts carried across the private `/tmp` keep their own submounts (the
+/// clone is recursive) and a carried single file stays a usable bind.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_private_tmp_carries_nested_mounts_and_files() {
+    let host_tmp = tempfile::Builder::new().prefix("sbx-nest-").tempdir_in("/tmp").unwrap();
+    let ws = host_tmp.path().join("ws");
+    let inner_mountpoint = ws.join("inner");
+    std::fs::create_dir_all(&inner_mountpoint).unwrap();
+    let inner_src = scratch_dir("sbx-nest-inner-");
+    let file = host_tmp.path().join("single-file");
+    std::fs::write(&file, "").unwrap();
+    let script = format!(
+        "echo nested > {i}/written && echo file > {f}",
+        i = inner_mountpoint.display(),
+        f = file.display()
+    );
+    let s = |p: &std::path::Path| p.display().to_string();
+    let fs = sandbox_fs::FilesystemConfig {
+        readonly_paths: vec![],
+        bind_mounts: vec![
+            (s(&ws), s(&ws)),
+            (s(inner_src.path()), s(&inner_mountpoint)),
+            (s(&file), s(&file)),
+        ],
+        working_dir: Some(s(&ws)),
+        overlay_paths: vec![],
+        blacklist_paths: vec![],
+        session_state_dir: None,
+        static_mode: true,
+    };
+    run_sandboxed(all_namespaces(), Some(fs), &script)
+        .await
+        .expect("nested carry probe");
+    assert_eq!(
+        std::fs::read_to_string(inner_src.path().join("written")).unwrap().trim(),
+        "nested",
+        "the submount under the carried workspace was lost"
+    );
+    assert!(
+        !inner_mountpoint.join("written").exists(),
+        "the write landed under the submount instead of in it"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap().trim(),
+        "file",
+        "carried file bind lost"
+    );
+}
+
 /// Verifies macOS Seatbelt SBPL profile builder generates correct policy rules.
 #[cfg(target_os = "macos")]
 #[test]
@@ -658,8 +1087,10 @@ async fn test_filesystem_isolation_overlay() {
     let lower = scratch_dir("sbx-ovl-lower-");
     let file = lower.path().join("test_file.txt");
     std::fs::write(&file, "original").unwrap();
+    // Also report whether the overlay scratch tmpfs (upper/work layers) is
+    // reachable from the workload; it must be detached.
     let script = format!(
-        "echo modified > {f} && cat {f} > {o}/seen",
+        "echo modified > {f} && cat {f} > {o}/seen; if ls -d /tmp/.ah-overlay-scratch-* >/dev/null 2>&1; then echo visible > {o}/scratch; else echo detached > {o}/scratch; fi",
         f = file.display(),
         o = out.path().display()
     );
@@ -676,6 +1107,11 @@ async fn test_filesystem_isolation_overlay() {
         std::fs::read_to_string(&file).unwrap(),
         "original",
         "overlay write reached the host"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.path().join("scratch")).unwrap().trim(),
+        "detached",
+        "the overlay scratch layer is reachable from the workload"
     );
 
     let mut fs = fs_with_out(out.path(), false);

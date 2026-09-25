@@ -1,0 +1,93 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Mutation testing of the sandbox isolation modules (AH4 part 2,
+# `t_ah_sandbox_isolation_confirmed`). Too slow for pull requests — every
+# mutant rebuilds sandbox-core and reruns the isolation suites — so it runs
+# weekly and on demand. It fails when the mutation score drops below the
+# threshold or when a mutant survives that has not been reviewed as unable to
+# break an isolation invariant. Local equivalent:
+#   just mutants-sandbox-isolation --jobs 4
+#   scripts/check-mutation-score.py target/mutants/mutants.out <threshold> \
+#     tests/mutants/sandbox-isolation-survivors.txt
+# See docs/Sandbox-Isolation-Testing.md.
+
+name: Sandbox isolation mutants
+
+on:
+  schedule:
+    - cron: '17 2 * * 6' # Saturdays 02:17 UTC, off-peak for the runner fleet
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mutants:
+    name: Sandbox isolation mutants
+    # Same runner class and reasons as the `sandbox-isolation` job in ci.yml:
+    # the isolation suites judge every mutant, and they need user namespaces,
+    # overlayfs in a userns and a provisionable systemd user manager.
+    runs-on: [self-hosted, linux, x64, ephemeral]
+    timeout-minutes: 720
+    env:
+      AH_DEV_MODE: '1'
+      AH_RUN_CI_SKIPPED_TESTS: '1'
+      # Keep in sync with docs/Sandbox-Isolation-Testing.md.
+      MUTATION_SCORE_THRESHOLD: '85'
+
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          clean: true
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      - name: Provide and check sandbox prerequisites
+        run: scripts/check-sandbox-isolation-prereqs.sh --provision
+
+      # cargo-mutants exits 2 when mutants survive and 3 when some time out;
+      # the next step judges those. Any other failure (1 usage, 4 baseline
+      # failed, 70 internal) fails here.
+      - name: Run cargo-mutants over the isolation modules
+        run: |
+          rc=0
+          just mutants-sandbox-isolation --jobs 4 || rc=$?
+          case "$rc" in 0|2|3) ;; *) exit "$rc" ;; esac
+
+      - name: Check mutation score and reviewed survivors
+        if: always()
+        run: >-
+          python3 scripts/check-mutation-score.py target/mutants/mutants.out
+          "$MUTATION_SCORE_THRESHOLD" tests/mutants/sandbox-isolation-survivors.txt
+
+      - name: Upload mutants report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-isolation-mutants
+          path: target/mutants/mutants.out/
+          if-no-files-found: ignore
