@@ -24,6 +24,9 @@ on:
         required: false
         default: ''
     secrets:
+      ATTIC_TOKEN:
+        description: Attic pull/push token for the private Nix cache (setup-nix attic-token).
+        required: false
       CLOUDFLARE_API_TOKEN:
         required: true
       CLOUDFLARE_ACCOUNT_ID:
