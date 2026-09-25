@@ -5441,8 +5441,21 @@ async fn cleanup_review_run_resources(
         return Ok(());
     }
 
-    cleanup_review_multiplexer_windows(run_dir, dry_run).await?;
-    cleanup_review_workspaces(targets, repo_root, run_dir, false, dry_run).await
+    // Closing the multiplexer windows is cosmetic; releasing the workspaces
+    // frees real substrate resources (ZFS clones and their origin snapshots).
+    // A `?` here used to skip workspace cleanup entirely whenever the tmux step
+    // failed, trading a leaked window for leaked disk. Run both, and report the
+    // window failure only if the workspaces released cleanly.
+    let windows = cleanup_review_multiplexer_windows(run_dir, dry_run).await;
+    let workspaces = cleanup_review_workspaces(targets, repo_root, run_dir, false, dry_run).await;
+    match (windows, workspaces) {
+        (Ok(()), workspaces) => workspaces,
+        (Err(window_error), Ok(())) => Err(window_error),
+        (Err(window_error), Err(workspace_error)) => {
+            tracing::warn!("failed to close review multiplexer windows: {window_error:#}");
+            Err(workspace_error)
+        }
+    }
 }
 
 fn review_window_title(run_dir: &Path) -> String {
@@ -5508,6 +5521,18 @@ async fn cleanup_review_workspaces(
         return Ok(());
     }
 
+    // Every target gets an attempt. A failure to even *launch* a cleanup —
+    // `spawn` returning ENOMEM under memory pressure, a missing run binary, a
+    // git invocation that cannot start — used to propagate with `?` from inside
+    // this loop, which abandoned cleanup for every reviewer after the failing
+    // one and left their snapshots and clones on the substrate. Observed on
+    // 2026-09-24: a nine-reviewer ZFS run was interrupted, cleaned three
+    // workspaces, hit a spawn failure, and left six clones plus six origin
+    // snapshots behind with their intents stuck in `terminating`.
+    //
+    // So: record each target's error and keep going. The aggregated error is
+    // still returned at the end, so nothing is silently swallowed — the caller
+    // reports it — but one unlucky target can no longer strand the others.
     let mut failures = Vec::new();
     for target in targets {
         if let Some(token) = target.cleanup_token.as_deref().filter(|token| !token.is_empty()) {
@@ -5519,29 +5544,39 @@ async fn cleanup_review_workspaces(
                     target.exec_path.display()
                 );
             } else {
-                let output = review_run_ah_command(run_dir)?
-                    .args([
-                        "agent",
-                        "workspace",
-                        "cleanup",
-                        "--cleanup-token",
-                        token,
-                        "--exec-path",
-                    ])
-                    .arg(&target.exec_path)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .await
-                    .with_context(|| {
-                        format!("failed to run workspace cleanup for {}", target.reviewer)
-                    })?;
-                if !output.status.success() {
-                    failures.push(format!(
-                        "{} workspace cleanup failed: {}",
-                        target.reviewer,
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ));
+                match review_run_ah_command(run_dir) {
+                    Ok(mut command) => {
+                        let spawned = command
+                            .args([
+                                "agent",
+                                "workspace",
+                                "cleanup",
+                                "--cleanup-token",
+                                token,
+                                "--exec-path",
+                            ])
+                            .arg(&target.exec_path)
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .output()
+                            .await;
+                        match spawned {
+                            Ok(output) if output.status.success() => {}
+                            Ok(output) => failures.push(format!(
+                                "{} workspace cleanup failed: {}",
+                                target.reviewer,
+                                String::from_utf8_lossy(&output.stderr).trim()
+                            )),
+                            Err(error) => failures.push(format!(
+                                "failed to run workspace cleanup for {}: {error}",
+                                target.reviewer
+                            )),
+                        }
+                    }
+                    Err(error) => failures.push(format!(
+                        "failed to build workspace cleanup command for {}: {error:#}",
+                        target.reviewer
+                    )),
                 }
             }
         }
@@ -5558,10 +5593,15 @@ async fn cleanup_review_workspaces(
                     .args(["show-ref", "--verify", "--quiet"])
                     .arg(format!("refs/heads/{branch}"))
                     .status()
-                    .await
-                    .with_context(|| format!("failed to check review branch {branch}"))?;
-                if !exists.success() {
-                    continue;
+                    .await;
+                match exists {
+                    // Already gone: nothing to delete.
+                    Ok(status) if !status.success() => continue,
+                    Ok(_) => {}
+                    Err(error) => {
+                        failures.push(format!("failed to check review branch {branch}: {error}"));
+                        continue;
+                    }
                 }
                 let output = Command::new("git")
                     .arg("-C")
@@ -5570,13 +5610,16 @@ async fn cleanup_review_workspaces(
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .output()
-                    .await
-                    .with_context(|| format!("failed to delete review branch {branch}"))?;
-                if !output.status.success() {
-                    failures.push(format!(
+                    .await;
+                match output {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => failures.push(format!(
                         "failed to delete review branch {branch}: {}",
                         String::from_utf8_lossy(&output.stderr).trim()
-                    ));
+                    )),
+                    Err(error) => {
+                        failures.push(format!("failed to delete review branch {branch}: {error}"))
+                    }
                 }
             }
         }
@@ -13711,6 +13754,108 @@ mod tests {
             !list_branches(&repo).iter().any(|existing| existing == branch),
             "temporary review branch {branch} should be deleted for non-git providers"
         );
+    }
+
+    /// One reviewer's cleanup failing must not strand the others' resources.
+    ///
+    /// The per-target loop used to propagate a *launch* failure with `?`, so the
+    /// first target that could not even start its cleanup command aborted the
+    /// loop and every later reviewer kept its ZFS clone and origin snapshot.
+    /// Observed for real on 2026-09-24: an interrupted nine-reviewer ZFS run
+    /// released three workspaces and left six clones plus six snapshots behind,
+    /// their intents stuck in `terminating`.
+    ///
+    /// The launch failure is injected deterministically by making the run's
+    /// private `ah` executable a directory, which `review_run_ah_command`
+    /// rejects before it can spawn anything.
+    #[tokio::test]
+    async fn one_targets_cleanup_failure_does_not_strand_the_remaining_targets() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_orphan_repo(&repo);
+
+        // Make the private review executable a directory so building the
+        // cleanup command fails for the target that has a cleanup token.
+        let private_ah = review_recording_ah_binary_path(dir.path());
+        fs::create_dir_all(&private_ah).expect("create bogus private ah directory");
+
+        let doomed = ReviewWorkspaceCleanupTarget {
+            reviewer: "goal-adherence".to_string(),
+            exec_path: dir.path().join("workspace-doomed"),
+            // A token sends this target down the spawn path that used to `?`.
+            cleanup_token: Some("zfs:cow-v2:10:snapshot::clone".to_string()),
+            task_branch: None,
+            base_commit: None,
+        };
+
+        // These two must still be cleaned even though `doomed` failed first.
+        let survivors = ["ah-review-security-survivor", "ah-review-idioms-survivor"];
+        for branch in survivors {
+            run_git_sync(&repo, &["branch", branch]);
+        }
+        let mut targets = vec![doomed];
+        for (index, branch) in survivors.iter().enumerate() {
+            targets.push(ReviewWorkspaceCleanupTarget {
+                reviewer: format!("survivor-{index}"),
+                exec_path: dir.path().join(format!("workspace-{index}")),
+                cleanup_token: None,
+                task_branch: Some((*branch).to_string()),
+                base_commit: None,
+            });
+        }
+
+        let error = cleanup_review_workspaces(&targets, &repo, dir.path(), false, false)
+            .await
+            .expect_err("the failing target must still be reported");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("goal-adherence"),
+            "the aggregated error must name the failing reviewer: {message}"
+        );
+
+        // The point of the fix: the later targets were still processed.
+        let remaining = list_branches(&repo);
+        for branch in survivors {
+            assert!(
+                !remaining.iter().any(|existing| existing == branch),
+                "{branch} was stranded by an earlier target's failure;                  remaining branches: {remaining:?}"
+            );
+        }
+    }
+
+    /// Every target is attempted even when *all* of them fail, and the error
+    /// names each one, so an operator can see the full cleanup backlog in one
+    /// pass instead of discovering it one reviewer at a time.
+    #[tokio::test]
+    async fn every_failing_target_is_reported_not_just_the_first() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("repo");
+        init_orphan_repo(&repo);
+        let private_ah = review_recording_ah_binary_path(dir.path());
+        fs::create_dir_all(&private_ah).expect("create bogus private ah directory");
+
+        let reviewers = ["security", "architecture", "corner-cases"];
+        let targets: Vec<ReviewWorkspaceCleanupTarget> = reviewers
+            .iter()
+            .map(|reviewer| ReviewWorkspaceCleanupTarget {
+                reviewer: (*reviewer).to_string(),
+                exec_path: dir.path().join(format!("workspace-{reviewer}")),
+                cleanup_token: Some("zfs:cow-v2:10:snapshot::clone".to_string()),
+                task_branch: None,
+                base_commit: None,
+            })
+            .collect();
+
+        let error = cleanup_review_workspaces(&targets, &repo, dir.path(), false, false)
+            .await
+            .expect_err("all targets failed");
+        let message = format!("{error:#}");
+        for reviewer in reviewers {
+            assert!(
+                message.contains(reviewer),
+                "{reviewer} missing from the aggregated cleanup error: {message}"
+            );
+        }
     }
 
     #[test]
