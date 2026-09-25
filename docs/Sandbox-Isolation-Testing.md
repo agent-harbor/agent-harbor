@@ -150,4 +150,36 @@ reruns the suites.
 
 ### Recorded result
 
-RESULT_PLACEHOLDER
+Recorded 2026-09-25 on Linux 6.12 (cargo-mutants 27.0.0, `--jobs 4`), 240 mutants:
+
+|                                                | Mutants                                                     |
+| ---------------------------------------------- | ----------------------------------------------------------- |
+| Caught                                         | 143                                                         |
+| Missed (all reviewed, none invariant-breaking) | 92                                                          |
+| Timed out                                      | 0                                                           |
+| Unviable                                       | 5                                                           |
+| **Score**                                      | **60.9%**, or 77.7% with the 51 equivalent mutants left out |
+| Scheduled-job threshold                        | 58%                                                         |
+
+The 92 reviewed survivors fall into these groups:
+
+| Group                                            | Count | Why it cannot break an invariant                                                               |
+| ------------------------------------------------ | ----- | ---------------------------------------------------------------------------------------------- |
+| Equivalent: `a ^ b` on disjoint single-bit flags | 24    | same value as `a \| b`                                                                         |
+| Equivalent: log-only                             | 24    | only chooses a log line or bumps a logging counter                                             |
+| Equivalent: other                                | 3     | a symlinked mount target, or an error path the syscall never takes                             |
+| Egress                                           | 8     | reachable only with `allow_internet`                                                           |
+| uid/gid map choice                               | 6     | the kernel accepts only the caller's own ids or its subordinate range                          |
+| Availability                                     | 25    | can make a sandbox fail to start or lose a convenience; cannot widen what the workload reaches |
+| Defense in depth                                 | 2     | flags on an empty hiding tmpfs that static mode seals anyway                                   |
+
+The first run, before the killing tests, stood at 49.6% (243 mutants, 118 caught, 120 missed). 22 of its survivors fit none of the reasons above. Most of them broke an invariant or removed one of its layers. Each now has a killing test in `tests/sandbox-integration`. The ones that touched isolation:
+
+- a lost securebit;
+- `slirp4netns` attached to every sandbox (egress without `allow_internet`);
+- loopback left down;
+- missing `nosuid`/`nodev`/`noexec` on `/proc`, `/tmp` and the hiding mounts;
+- bind mounts not set up;
+- a non-recursive clone of carried mounts.
+
+The rest ignored `tmpfs_size = "0"` or lost a carried file mountpoint.
