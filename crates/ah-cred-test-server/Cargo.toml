@@ -1,0 +1,37 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-cred-test-server"
+description = "Hermetic mock credential-provider server + live-account secret plumbing for the Credential-Automation test harness (M0)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ah_cred_test_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-cred-test-server"
+path = "src/bin/ah-cred-test-server.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { version = "0.7", features = ["tokio", "macros"] }
+chrono = { workspace = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
