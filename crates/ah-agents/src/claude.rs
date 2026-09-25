@@ -23,18 +23,6 @@ use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
 const AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
-const AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER_ENV: &str = "AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER";
-const AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV: &str = "AH_CLAUDE_AUTH_HELPER_TOKEN_FILE";
-const CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV: &str = "CLAUDE_CODE_API_KEY_HELPER_TTL_MS";
-const AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE: &str = "agent-harbor-auth-token";
-/// The `apiKeyHelper` script Claude Code executes. The extension is load-bearing
-/// on Windows: the file is spawned by Claude Code through the platform shell, so
-/// it must be a batch file there rather than a `#!/bin/sh` script. See
-/// `install_dynamic_claude_auth_helper`.
-#[cfg(not(windows))]
-const AGENT_HARBOR_CLAUDE_AUTH_HELPER: &str = "agent-harbor-auth-helper.sh";
-#[cfg(windows)]
-const AGENT_HARBOR_CLAUDE_AUTH_HELPER: &str = "agent-harbor-auth-helper.cmd";
 
 /// Credential paths for Claude Code and claude-code-acp.
 /// These paths are relative to the HOME directory.
@@ -234,17 +222,6 @@ fn launch_env_value(config: &AgentLaunchConfig, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn launch_env_truthy_or_default(config: &AgentLaunchConfig, key: &str, default: bool) -> bool {
-    let Some(value) = launch_env_value(config, key) else {
-        return default;
-    };
-
-    !matches!(
-        value.to_ascii_lowercase().as_str(),
-        "0" | "false" | "no" | "off"
-    )
-}
-
 async fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -335,146 +312,6 @@ async fn projected_claude_auth_token(config: &AgentLaunchConfig) -> AgentResult<
         return Ok(None);
     }
     Ok(Some(token.to_string()))
-}
-
-#[derive(Debug, Clone)]
-struct ClaudeDynamicCredentialProjection {
-    token_file: PathBuf,
-    helper_path: PathBuf,
-    settings_path: PathBuf,
-}
-
-/// Install a Claude Code `apiKeyHelper` that reads the current Agent Harbor
-/// session token from disk on demand.
-///
-/// Claude Code documents `apiKeyHelper` and
-/// `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` as the supported mechanism for dynamic
-/// credentials. See:
-/// https://docs.anthropic.com/en/docs/claude-code/settings
-/// https://docs.anthropic.com/en/docs/claude-code/llm-gateway
-async fn install_dynamic_claude_auth_helper(
-    home_dir: &Path,
-    token: &str,
-) -> AgentResult<ClaudeDynamicCredentialProjection> {
-    let claude_dir = home_dir.join(".claude");
-    tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to create Claude settings directory {:?}: {}",
-            claude_dir, e
-        ))
-    })?;
-
-    let token_file = claude_dir.join(AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE);
-    let helper_path = claude_dir.join(AGENT_HARBOR_CLAUDE_AUTH_HELPER);
-    let settings_path = claude_dir.join("settings.json");
-
-    write_owner_only_file(&token_file, format!("{}\n", token.trim()))
-        .await
-        .map_err(|e| {
-            AgentError::CredentialCopyFailed(format!(
-                "Failed to write Claude dynamic credential token file {:?}: {}",
-                token_file, e
-            ))
-        })?;
-
-    // The helper is spawned by Claude Code, not by us, so it has to be something
-    // the HOST can execute. A `#!/bin/sh` script is not: Windows has no shebang
-    // handling and no `/bin/sh`, so Claude Code ran the file and got nothing back,
-    // reporting `apiKeyHelper failed: did not return a value` and then exiting 1.
-    // Windows therefore gets a batch file with the same contract.
-    //
-    // Both spellings prefer the env var (which `run_claude` always sets from
-    // `projection.token_file`) and fall back to the token file next to this
-    // helper. The unix fallback is `$HOME/.claude/...`; the Windows one bakes in
-    // the absolute path instead of `%USERPROFILE%`, deliberately -- the projected
-    // home here need not be the OS profile directory, and on Windows those two
-    // genuinely differ.
-    #[cfg(not(windows))]
-    let helper_script = format!(
-        "#!/bin/sh\nset -eu\nTOKEN_FILE=\"${{{}:-$HOME/.claude/{}}}\"\nexec cat \"$TOKEN_FILE\"\n",
-        AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, AGENT_HARBOR_CLAUDE_AUTH_TOKEN_FILE
-    );
-    #[cfg(windows)]
-    let helper_script = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         if defined {env} (set \"TOKEN_FILE=%{env}%\") else (set \"TOKEN_FILE={default}\")\r\n\
-         if not exist \"%TOKEN_FILE%\" exit /b 1\r\n\
-         type \"%TOKEN_FILE%\"\r\n",
-        env = AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV,
-        default = token_file.display()
-    );
-    tokio::fs::write(&helper_path, helper_script).await.map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to write Claude dynamic credential helper {:?}: {}",
-            helper_path, e
-        ))
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        tokio::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o700))
-            .await
-            .map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to mark Claude dynamic credential helper executable {:?}: {}",
-                    helper_path, e
-                ))
-            })?;
-    }
-
-    merge_claude_settings_api_key_helper(&settings_path, &helper_path).await?;
-
-    Ok(ClaudeDynamicCredentialProjection {
-        token_file,
-        helper_path,
-        settings_path,
-    })
-}
-
-async fn merge_claude_settings_api_key_helper(
-    settings_path: &Path,
-    helper_path: &Path,
-) -> AgentResult<()> {
-    let mut settings = match tokio::fs::read_to_string(settings_path).await {
-        Ok(content) => serde_json::from_str::<serde_json::Value>(&content).unwrap_or_else(|e| {
-            warn!(
-                path = ?settings_path,
-                error = %e,
-                "Ignoring invalid Claude settings.json while installing dynamic auth helper"
-            );
-            serde_json::json!({})
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => {
-            return Err(AgentError::ConfigCreationFailed(format!(
-                "Failed to read Claude settings.json {:?}: {}",
-                settings_path, e
-            )));
-        }
-    };
-
-    if !settings.is_object() {
-        settings = serde_json::json!({});
-    }
-    settings["apiKeyHelper"] = serde_json::Value::String(helper_path.to_string_lossy().to_string());
-
-    let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
-        AgentError::ConfigCreationFailed(format!(
-            "Failed to serialize Claude settings.json with dynamic auth helper: {}",
-            e
-        ))
-    })?;
-    tokio::fs::write(settings_path, format!("{settings_json}\n"))
-        .await
-        .map_err(|e| {
-            AgentError::ConfigCreationFailed(format!(
-                "Failed to write Claude settings.json {:?}: {}",
-                settings_path, e
-            ))
-        })
 }
 
 /// Promote valid credential files from session HOME to real HOME when real HOME has none.
@@ -1450,29 +1287,21 @@ impl AgentExecutor for ClaudeAgent {
             &mut cmd,
         );
 
+        // A projected Claude credential is a claude.ai subscription OAuth token
+        // (`sk-ant-oat…`), so it travels as a bearer via `ANTHROPIC_AUTH_TOKEN`.
+        //
+        // It must NOT go through Claude Code's `apiKeyHelper`: that is the
+        // mechanism for supplying an Anthropic **API key**, which Claude Code
+        // sends as `x-api-key`. An OAuth token presented as an API key is
+        // rejected — `401 API key is invalid` — and the launch additionally warns
+        // that "another auth source is set and takes precedence over your
+        // claude.ai login". Because this branch only ever runs when
+        // `config.api_key.is_none()`, and its token always comes from the
+        // projected OAuth credentials, the helper was never handed an API key at
+        // all; it could not have worked for any credential AH projects.
         if config.api_key.is_none() && !has_auth_env_override {
             if let Some(token) = projected_claude_auth_token(&config).await? {
-                if using_custom_home
-                    && launch_env_truthy_or_default(
-                        &config,
-                        AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER_ENV,
-                        true,
-                    )
-                {
-                    let projection =
-                        install_dynamic_claude_auth_helper(&config.home_dir, &token).await?;
-                    cmd.env(AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, &projection.token_file);
-                    if launch_env_value(&config, CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV).is_none() {
-                        cmd.env(CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV, "0");
-                    }
-                    info!(
-                        helper = ?projection.helper_path,
-                        settings = ?projection.settings_path,
-                        "Configured Claude Code dynamic credential helper"
-                    );
-                } else {
-                    cmd.env("ANTHROPIC_AUTH_TOKEN", token);
-                }
+                cmd.env("ANTHROPIC_AUTH_TOKEN", token);
                 has_auth_env_override = true;
             }
         }
@@ -3956,13 +3785,21 @@ mod tests {
         assert!(!home_has_native_claude_config(home.path()).await);
     }
 
-    /// Projected credentials are converted to a Claude Code `apiKeyHelper`
-    /// backed by an Agent Harbor token file so an in-flight credential switch
-    /// can be picked up by Claude's retry path.
+    /// A projected claude.ai OAuth credential must be presented as a bearer via
+    /// `ANTHROPIC_AUTH_TOKEN`, never through Claude Code's `apiKeyHelper`.
+    ///
+    /// `apiKeyHelper` supplies an Anthropic **API key**, which Claude Code sends
+    /// as `x-api-key`. AH only ever projects subscription OAuth tokens
+    /// (`sk-ant-oat…`), so routing them through the helper presented an OAuth
+    /// token as an API key: the API answered `401 API key is invalid` and the
+    /// launch warned that "another auth source is set and takes precedence over
+    /// your claude.ai login". Since the projection path only runs when
+    /// `api_key.is_none()`, the helper could never have received an API key, so
+    /// it was wrong for every credential AH projects.
     #[tokio::test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serial_test::serial(env)]
-    async fn test_projected_credentials_install_dynamic_auth_helper() {
+    async fn projected_oauth_credentials_are_presented_as_a_bearer_token() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
 
@@ -3970,12 +3807,22 @@ mod tests {
         let _anthropic_file_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY_FILE");
         let _anthropic_auth_guard = EnvVarGuard::remove("ANTHROPIC_AUTH_TOKEN");
         let _oauth_guard = EnvVarGuard::remove("CLAUDE_CODE_OAUTH_TOKEN");
-        let _helper_guard = EnvVarGuard::remove(AH_CLAUDE_DYNAMIC_CREDENTIAL_HELPER_ENV);
-        let _ttl_guard = EnvVarGuard::remove(CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV);
 
         let projected = TempDir::new().unwrap();
         let projected_path = projected.path().join("credentials.json");
-        tokio::fs::write(&projected_path, VALID_CREDS).await.unwrap();
+        let far_future_ms = 4_000_000_000_000u64;
+        tokio::fs::write(
+            &projected_path,
+            make_credentials_json(
+                "sk-ant-oat01-projected",
+                "refresh",
+                far_future_ms,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
 
         let agent = ClaudeAgent {
             binary_path: "true".to_string(),
@@ -4000,133 +3847,59 @@ mod tests {
                     AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV.to_string(),
                     projected_path.to_string_lossy().to_string(),
                 )],
+                output_config: AgentOutputConfig::default(),
                 snapshot_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
                 acp_stdio_command: None,
-                output_config: ah_domain_types::AgentOutputConfig::default(),
                 task_manager_socket: None,
                 skill_files: vec![],
             })
             .await
-            .unwrap();
+            .expect("prepare_launch");
 
         let envs: std::collections::HashMap<String, String> = cmd
             .as_std()
             .get_envs()
             .filter_map(|(key, value)| {
-                value.map(|v| {
-                    (
-                        key.to_string_lossy().to_string(),
-                        v.to_string_lossy().to_string(),
-                    )
-                })
+                Some((
+                    key.to_string_lossy().to_string(),
+                    value?.to_string_lossy().to_string(),
+                ))
             })
             .collect();
+
+        assert_eq!(
+            envs.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
+            Some("sk-ant-oat01-projected"),
+            "a projected OAuth credential must be passed as a bearer token"
+        );
         assert!(
-            !envs.contains_key("ANTHROPIC_AUTH_TOKEN"),
-            "projected credentials should use apiKeyHelper instead of a one-shot auth token"
+            !envs.contains_key("CLAUDE_CODE_API_KEY_HELPER_TTL_MS"),
+            "the API-key helper must not be configured for an OAuth credential"
         );
-        assert_eq!(
-            envs.get(CLAUDE_CODE_API_KEY_HELPER_TTL_MS_ENV).map(String::as_str),
-            Some("0")
-        );
-
-        let token_file = envs
-            .get(AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV)
-            .map(PathBuf::from)
-            .expect("helper token file env should be set");
-        assert_eq!(
-            tokio::fs::read_to_string(&token_file).await.unwrap(),
-            "sk-ant-oat01-test\n"
+        assert!(
+            !envs.contains_key("AH_CLAUDE_AUTH_HELPER_TOKEN_FILE"),
+            "no helper token file may be projected for an OAuth credential"
         );
 
+        // Nothing may point Claude Code at an apiKeyHelper.
         let settings_path = temp_home.path().join(".claude/settings.json");
-        let settings: serde_json::Value =
-            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
-                .unwrap();
-        let helper_path = PathBuf::from(settings["apiKeyHelper"].as_str().expect("apiKeyHelper"));
-        assert!(helper_path.exists(), "helper script should exist");
-    }
-
-    /// The helper must actually RUN on the host and print the token.
-    ///
-    /// The sibling tests above only assert the file exists, which is precisely
-    /// why a `#!/bin/sh` helper shipped to Windows unnoticed: the file was there,
-    /// the settings pointed at it, and every assertion passed -- but Claude Code
-    /// could not execute it, so it reported `apiKeyHelper failed: did not return
-    /// a value` and exited 1. This test spawns the helper the way Claude Code
-    /// does and checks what it writes to stdout, so the same defect cannot
-    /// recur silently on any platform.
-    #[tokio::test]
-    async fn dynamic_auth_helper_executes_and_prints_the_token() {
-        use tempfile::TempDir;
-
-        let temp_home = TempDir::new().unwrap();
-        let projection =
-            install_dynamic_claude_auth_helper(temp_home.path(), "sk-ant-oat01-exec-test")
-                .await
-                .unwrap();
-
-        // Spawn it exactly as a shell-less consumer would: the file itself, with
-        // the same environment variable the agent launch path sets.
-        let output = std::process::Command::new(&projection.helper_path)
-            .env(AH_CLAUDE_AUTH_HELPER_TOKEN_FILE_ENV, &projection.token_file)
-            .output()
-            .unwrap_or_else(|error| {
-                panic!(
-                    "apiKeyHelper {:?} must be executable on this host: {error}",
-                    projection.helper_path
-                )
-            });
-
+        if settings_path.exists() {
+            let settings: serde_json::Value =
+                serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                    .unwrap();
+            assert!(
+                settings.get("apiKeyHelper").is_none(),
+                "settings.json must not configure apiKeyHelper: {settings}"
+            );
+        }
         assert!(
-            output.status.success(),
-            "apiKeyHelper exited with {:?}; stderr: {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "sk-ant-oat01-exec-test",
-            "apiKeyHelper must print exactly the projected token"
+            !temp_home.path().join(".claude/agent-harbor-auth-helper.sh").exists(),
+            "no helper script may be installed"
         );
     }
 
-    #[tokio::test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    async fn test_dynamic_auth_helper_preserves_existing_settings() {
-        use tempfile::TempDir;
-
-        let temp_home = TempDir::new().unwrap();
-        let claude_dir = temp_home.path().join(".claude");
-        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
-        let settings_path = claude_dir.join("settings.json");
-        tokio::fs::write(
-            &settings_path,
-            r#"{"hooks":{"PostToolUse":[{"matcher":"Write","hooks":[]}]}}"#,
-        )
-        .await
-        .unwrap();
-
-        let projection = install_dynamic_claude_auth_helper(temp_home.path(), "sk-ant-oat01-test")
-            .await
-            .unwrap();
-
-        let settings: serde_json::Value =
-            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
-                .unwrap();
-        assert_eq!(
-            settings["hooks"]["PostToolUse"][0]["matcher"].as_str(),
-            Some("Write")
-        );
-        assert_eq!(
-            settings["apiKeyHelper"].as_str(),
-            Some(projection.helper_path.to_string_lossy().as_ref())
-        );
-    }
-
-    /// Projected Keychain credentials must replace a session symlink without
     /// writing through to the real HOME credential file.
     #[tokio::test]
     #[cfg(target_os = "macos")]
