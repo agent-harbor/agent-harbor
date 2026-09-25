@@ -1892,9 +1892,30 @@ stackable_hooks::hook! {
                 Outcome::Ok,
             );
         }
-        stackable_hooks::call_next!(
+        let status = stackable_hooks::call_next!(
             FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
-        )
+        );
+        // A daemon handle IS a backstore object, so the name classes would
+        // answer with the backstore's name (`GetFileInformationByHandleEx`
+        // `FileNameInfo` / `FileNormalizedNameInfo` land here too). Rewrite
+        // those to the workspace object's name — for any handle, not only
+        // mapped ones: an inherited or duplicated handle names the same
+        // object. See `backstore_names`.
+        match super::backstore_names::file_name_reply_prefix_len(FileInformationClass) {
+            Some(prefix_len) => unsafe {
+                super::backstore_names::rewrite_file_name_reply(
+                    status,
+                    prefix_len,
+                    IoStatusBlock,
+                    FileInformation,
+                    Length,
+                    &mut |buf, len, iosb| {
+                        stackable_hooks::call_next!(FileHandle, iosb, buf, len, FileInformationClass)
+                    },
+                )
+            },
+            None => status,
+        }
     }
 }
 
