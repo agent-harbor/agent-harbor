@@ -6762,6 +6762,147 @@ fn scratch_dir_with_short_names(tag: &str) -> Option<PathBuf> {
     None
 }
 
+/// **Regression gate: the interpose backstore's path never leaks to a
+/// sandboxed process, through any name-returning API.**
+///
+/// In `agentharborfs-interpose` mode a workspace open is served on a real
+/// kernel handle to the session's *backstore* copy of the file, so every API
+/// that reports a handle's or a mapping's name answered with the backstore
+/// path — `\AgentHarbor\agentharborfs-backstores\interpose-sessions\…\sub\f`
+/// (`docs/AgentHarborFS-Overhead-Research-Log.md`, 2026-09-25). That is an
+/// information leak (the backstore's on-disk layout, location and sibling
+/// sessions are implementation details) and a footgun (a program that
+/// re-opens by that name no longer names the workspace object it thinks it
+/// does). `crates/agentharborfs-interpose-shim/src/windows/backstore_names.rs`
+/// rewrites each answer back to the workspace object's name.
+///
+/// The probe (`backstore_name_probe`) runs inside the sandbox and, for a
+/// lower file, a copied-up file, a new file, a directory and — from a nested
+/// working directory — a relative name, prints what every such API returns.
+/// This test asserts no answer contains a backstore marker, and that each
+/// still names the workspace object. Proven to fail against the pre-fix shim
+/// (point `AGENTHARBORFS_INTERPOSE_SHIM_PATH` at a build before this change:
+/// every `*_NAME`/`GFPNBH_GUID`/`NTQO_NAME`/`GETMAPPED`/`GETCWD` line carries
+/// the backstore path).
+#[test]
+fn e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process() {
+    const TEST: &str = "interpose_backstore_paths_never_leak_to_a_process";
+    const MARKER: &str = "agentharborfs-backstores";
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(
+            TEST,
+            "AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
+             or start `agentharborfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_backstore_name_probe"));
+    assert!(
+        probe.exists(),
+        "backstore_name_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let probe_bash = probe.to_string_lossy().replace('\\', "/");
+
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    // A lower file (committed), and a nested directory whose contents the
+    // probe modifies (copy-up) and adds to (new file) at run time.
+    std::fs::create_dir_all(ws_path.join("sub")).expect("create sub");
+    std::fs::write(ws_path.join("sub").join("lower.txt"), b"lower").expect("seed lower");
+    std::fs::write(ws_path.join("sub").join("upper.txt"), b"seed").expect("seed upper");
+
+    // Exercise every object class: an untouched lower file, a file copied up
+    // by a preceding write, a freshly created file, a directory, and — run
+    // from `sub/inner` — a RELATIVE name (`../upper.txt`), whose current
+    // directory is itself a backstore object.  Each probe prints its own
+    // banner so a failure names the class.
+    let bash_cmd = format!(
+        "set -e; probe='{probe_bash}'; \
+         echo modified >> sub/upper.txt; \
+         printf 'new' > sub/new.txt; \
+         echo '### lower';  \"$probe\" sub/lower.txt; \
+         echo '### upper';  \"$probe\" sub/upper.txt; \
+         echo '### new';    \"$probe\" sub/new.txt; \
+         echo '### dir';    \"$probe\" sub; \
+         mkdir -p sub/inner; cd sub/inner; \
+         echo '### rel';    \"$probe\" ../upper.txt; \
+         echo BACKSTORE_PROBE_DONE"
+    );
+
+    let (rc, stdout, stderr, log_dir) = run_sandbox_with_shim_log_files(
+        &ah,
+        ws_path,
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+        TEST,
+    );
+    let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    assert_eq!(
+        rc, 0,
+        "{TEST}: the probe workload exited {rc}. Capture: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        capture.display()
+    );
+    assert!(
+        stdout.contains("BACKSTORE_PROBE_DONE"),
+        "{TEST}: the workload did not complete. Capture: {}",
+        capture.display()
+    );
+
+    // Every `KEY=VALUE` the probe printed whose VALUE still names the
+    // backstore is a leak.  `_ERR=` lines are per-API failures the probe
+    // reports rather than aborting on; they carry no path and are ignored.
+    let leaks: Vec<&str> = stdout
+        .lines()
+        .filter(|l| {
+            let Some((key, value)) = l.split_once('=') else {
+                return false;
+            };
+            !key.ends_with("_ERR") && value.to_ascii_lowercase().contains(MARKER)
+        })
+        .collect();
+    assert!(
+        leaks.is_empty(),
+        "{TEST}: {} name-API answer(s) named the interpose backstore instead of the \
+         workspace object — an information leak (§ 5.10). A sandboxed process must only \
+         ever see the virtual workspace.\n{}\n\nShim logs: {}\nCapture: {}\nFull stdout:\n{stdout}",
+        leaks.len(),
+        leaks.join("\n"),
+        log_dir.display(),
+        capture.display(),
+    );
+
+    // Non-vacuity: the rewrites really ran (not "no API returned a name").
+    // Each named object must appear as a workspace path in the DOS answer.
+    for (banner, needle) in [
+        ("### lower", "sub\\lower.txt"),
+        ("### upper", "sub\\upper.txt"),
+        ("### new", "sub\\new.txt"),
+        ("### rel", "sub\\upper.txt"),
+    ] {
+        let section: String = stdout
+            .split(banner)
+            .nth(1)
+            .and_then(|rest| rest.split("###").next())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            section.lines().any(|l| {
+                l.starts_with("GFPNBH_DOS=") && l.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+            }),
+            "{TEST}: after {banner}, GetFinalPathNameByHandleW(DOS) did not name the \
+             workspace object {needle:?} — the probe may not have opened it.\nSection:\n{section}\n\
+             Capture: {}",
+            capture.display(),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
 /// **Security regression gate for the classifier's short-name handling.**
 /// A short (8.3) spelling of a workspace path, of a blacklisted path and of
 /// an out-of-workspace path must be classified exactly like the long one.
