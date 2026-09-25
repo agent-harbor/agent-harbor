@@ -369,7 +369,7 @@ fn reconcile_startup_image_artifacts(
         let tenant = ah_local_db::TenantContext::default();
         let starting_point_store = ah_local_db::StartingPointStore::new(db.pool(), &tenant);
         let image_gc_reconciliation_store =
-            ah_local_db::ImageGcReconciliationStore::new(db.pool(), &tenant);
+            ah_local_db::ImageGcReconciliationStore::new(db, &tenant);
         let image_gc_started_at = Utc::now();
         match crate::gc::ProductionImageGcBackend::with_default_backends_async(db, &tenant).await {
             Ok(backend) => {

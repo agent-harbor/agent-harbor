@@ -81,13 +81,20 @@ type ShareGrantResolverPosture = (bool, bool, bool, bool, bool, bool, bool, bool
 /// means no non-owner grantee at all). `events` has no hosted writer, so the
 /// request role only reads it and gets nothing on its id sequence.
 /// `login_requests` is never deleted, and its inserts draw from the owned
-/// `login_requests_id_seq`. No hosted path writes `org_executor_policies`, so
+/// `login_requests_id_seq`. `fs_snapshots` (the REST timeline's snapshot
+/// metadata) is only read and inserted, and its inserts need only USAGE on
+/// `fs_snapshots_id_seq`. Only the local daemon writes `cloud_image_intents`
+/// and `image_gc_reconciliation_runs`; hosted serving only reads them for the
+/// starting-point image-GC status. No hosted path writes `org_executor_policies`, so
 /// the request role only reads it (a tenant request must not lift its own
 /// org's revocation). `policy_decision_log` is an append-only audit chain:
 /// SELECT and INSERT only, never UPDATE or DELETE.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 5] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 8] = [
+    ("cloud_image_intents", "SELECT", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("events", "SELECT", ""),
+    ("fs_snapshots", "INSERT,SELECT", "USAGE"),
+    ("image_gc_reconciliation_runs", "SELECT", ""),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
@@ -950,8 +957,9 @@ async fn validate_real_hosted_session_delivery_posture(
 
     // Nothing else asserts these relations at boot either: a drift back to
     // unforced RLS or widened authority must refuse startup rather than serve
-    // cross-tenant drafts, session events, login requests, executor policy or
-    // policy decisions.
+    // cross-tenant drafts, session events, timeline snapshots, cloud image
+    // intents, image-GC runs, login requests, executor policy or policy
+    // decisions.
     for (tenant_table, request_privileges, request_sequence_privileges) in
         REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES
     {

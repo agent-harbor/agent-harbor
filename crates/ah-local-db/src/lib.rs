@@ -319,10 +319,11 @@ pub use hosted_executor_assignments::{
     HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
 };
 
-/// Durable startup image-GC reconciliation status.
+/// Durable startup image-GC reconciliation status, and the read side of the
+/// daemon's durable cloud image intents.
 pub use image_gc_reconciliation::{
-    ImageGcReconciliationCounters, ImageGcReconciliationRun, ImageGcReconciliationSource,
-    ImageGcReconciliationStatus, ImageGcReconciliationStore,
+    CloudImageIntentStatusStore, ImageGcReconciliationCounters, ImageGcReconciliationRun,
+    ImageGcReconciliationSource, ImageGcReconciliationStatus, ImageGcReconciliationStore,
 };
 
 /// Durable command queue (Durable-Execution-State-and-HA M5 §4): the work queue

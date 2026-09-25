@@ -2414,32 +2414,69 @@ impl<'a> TaskLaunchParamsStore<'a> {
     }
 }
 
-/// Database operations for filesystem snapshots.
+/// Database operations for filesystem snapshots (the REST session timeline's
+/// snapshot metadata).
+///
+/// Every operation runs in its own tenant transaction opened by
+/// [`crate::Database::begin_tenant_tx`] for the context's org. On hosted
+/// PostgreSQL that transaction carries the signed org context, so the forced
+/// `ah_tenant_isolation` policy on `fs_snapshots` binds each statement to that
+/// org in the database, not only in the `WHERE` clause. Local SQLite gets an
+/// ordinary transaction. Each operation is a single statement, so a write is
+/// always the transaction's first statement.
 pub struct FsSnapshotStore<'a> {
-    pool: &'a AnyPool,
+    database: &'a crate::Database,
     tenant: &'a crate::tenant::TenantContext,
 }
 
 impl<'a> FsSnapshotStore<'a> {
-    /// Create a new FsSnapshotStore with the given database pool and tenant context.
+    /// Create a new FsSnapshotStore over the given database and tenant context.
     ///
     /// All operations will be automatically scoped to the tenant in the context.
-    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
-        Self { pool, tenant }
+    pub fn new(database: &'a crate::Database, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self { database, tenant }
+    }
+
+    /// Keep `AnyRow` decoding backend-neutral. sqlx's `Any` driver cannot
+    /// decode PostgreSQL TIMESTAMPTZ or JSONB, so PostgreSQL renders `ts` as
+    /// an ISO-8601 microsecond UTC string (the column's full precision) and
+    /// `metadata` as its JSON text.
+    fn row_projection(is_postgres: bool) -> &'static str {
+        if is_postgres {
+            "id, session_id, \
+             to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS ts, \
+             provider, ref, path, parent_id, CAST(metadata AS TEXT) AS metadata"
+        } else {
+            "id, session_id, ts, provider, ref, path, parent_id, metadata"
+        }
     }
 
     /// Insert a new filesystem snapshot record.
     ///
-    /// The snapshot is automatically assigned to the tenant from the TenantContext.
+    /// The snapshot is automatically assigned to the tenant from the
+    /// TenantContext. On PostgreSQL `ts` must be a timestamp PostgreSQL can
+    /// parse and `metadata`, when present, valid JSON (the columns are
+    /// TIMESTAMPTZ and JSONB); SQLite stores both as given.
     pub async fn insert(&self, record: &FsSnapshotRecord) -> crate::Result<i64> {
-        let sql = portable(
-            self.pool,
-            r#"
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let (org_id, ts, metadata) = if crate::db_time::conn_is_postgres(transaction.as_mut()) {
+            (
+                "CAST(? AS UUID)",
+                "CAST(? AS TIMESTAMPTZ)",
+                "CAST(? AS JSONB)",
+            )
+        } else {
+            ("?", "?", "?")
+        };
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
             INSERT INTO fs_snapshots (org_id, session_id, ts, provider, ref, path, parent_id, metadata)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
-            "#,
-        )
-        .await?;
+            VALUES ({org_id}, ?, {ts}, ?, ?, ?, ?, {metadata}) RETURNING id
+            "#
+            ),
+        );
         let row = sqlx::query(&sql)
             .bind(self.tenant.org_id().as_str())
             .bind(&record.session_id)
@@ -2449,9 +2486,12 @@ impl<'a> FsSnapshotStore<'a> {
             .bind(&record.path)
             .bind(record.parent_id)
             .bind(&record.metadata)
-            .fetch_one(self.pool)
+            .fetch_one(transaction.as_mut())
             .await?;
         let id: i64 = row.try_get(0)?;
+        // The RETURNING row has been read in full; commit before another
+        // pooled connection can look the id up.
+        transaction.commit().await?;
         Ok(id)
     }
 
@@ -2459,18 +2499,29 @@ impl<'a> FsSnapshotStore<'a> {
     ///
     /// Only returns snapshots that belong to the current tenant.
     pub async fn list_by_session(&self, session_id: &str) -> crate::Result<Vec<FsSnapshotRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, session_id, ts, provider, ref, path, parent_id, metadata
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_id = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        // Order by the stored column, not the PostgreSQL text projection that
+        // carries the same name.
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            SELECT {projection}
             FROM fs_snapshots
-            WHERE session_id = ? AND org_id = ?
-            ORDER BY ts ASC
-            "#,
-        )
-        .bind(session_id)
-        .bind(self.tenant.org_id().as_str())
-        .fetch_all(self.pool)
-        .await?;
+            WHERE session_id = ? AND org_id = {org_id}
+            ORDER BY fs_snapshots.ts ASC
+            "#
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
 
         let mut snapshots = Vec::new();
         for row in rows {
@@ -6145,6 +6196,154 @@ mod tests {
                 log.path.display()
             );
         }
+    }
+
+    fn fs_snapshot_record(session_id: &str, ts: &str, reference: &str) -> FsSnapshotRecord {
+        FsSnapshotRecord {
+            id: 0,
+            session_id: session_id.to_string(),
+            ts: ts.to_string(),
+            provider: "agentharborfs".to_string(),
+            ref_: Some(reference.to_string()),
+            path: Some("/workspace".to_string()),
+            parent_id: None,
+            metadata: Some(format!(r#"{{"label":"{reference}"}}"#)),
+        }
+    }
+
+    /// The SQLite path of `FsSnapshotStore` keeps its behaviour: rows are
+    /// stored and returned exactly as given, ordered by `ts`, and scoped to
+    /// the store's tenant.
+    #[tokio::test]
+    async fn fs_snapshot_store_round_trips_per_tenant_on_sqlite() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let other = TenantContext::new(
+            TenantId::new("11111111-1111-4111-8111-111111111111").expect("tenant id"),
+        );
+        sqlx::query("INSERT INTO orgs (id, name, slug, status, created_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(other.org_id().as_str())
+            .bind("other")
+            .bind("other")
+            .bind("active")
+            .bind("2026-09-24T00:00:00Z")
+            .execute(db.pool())
+            .await
+            .expect("insert other tenant");
+        test_insert_minimal_session_row(db.pool(), "session-1", tenant.org_id().as_str())
+            .await
+            .expect("insert session");
+        let store = FsSnapshotStore::new(&db, &tenant);
+        let later = store
+            .insert(&fs_snapshot_record(
+                "session-1",
+                "2026-09-24T10:00:02+00:00",
+                "head",
+            ))
+            .await
+            .expect("insert later snapshot");
+        let earlier = store
+            .insert(&fs_snapshot_record(
+                "session-1",
+                "2026-09-24T10:00:01+00:00",
+                "base",
+            ))
+            .await
+            .expect("insert earlier snapshot");
+        let listed = store.list_by_session("session-1").await.expect("list snapshots");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|record| (
+                    record.id,
+                    record.ts.as_str(),
+                    record.ref_.as_deref(),
+                    record.metadata.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    earlier,
+                    "2026-09-24T10:00:01+00:00",
+                    Some("base"),
+                    Some(r#"{"label":"base"}"#)
+                ),
+                (
+                    later,
+                    "2026-09-24T10:00:02+00:00",
+                    Some("head"),
+                    Some(r#"{"label":"head"}"#)
+                ),
+            ]
+        );
+        let other_listed = FsSnapshotStore::new(&db, &other)
+            .list_by_session("session-1")
+            .await
+            .expect("list as another tenant");
+        assert!(
+            other_listed.is_empty(),
+            "another tenant must not see the rows"
+        );
+    }
+
+    /// `FsSnapshotStore::insert` opens a tenant transaction whose first and
+    /// only statement is the INSERT, so on SQLite it waits for a concurrent
+    /// writer (busy_timeout) instead of failing with "database is locked".
+    #[tokio::test]
+    async fn fs_snapshot_insert_waits_for_a_concurrent_sqlite_writer() {
+        let mut log = TestLog::new("fs-snapshot-insert-sqlite-writer-race");
+        let temp = tempfile::tempdir().expect("create SQLite test directory");
+        let database_url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 2,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed SQLite database");
+        let tenant = TenantContext::default();
+        test_insert_minimal_session_row(db.pool(), "session-1", tenant.org_id().as_str())
+            .await
+            .expect("insert session");
+        let store = FsSnapshotStore::new(&db, &tenant);
+
+        let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("acquire SQLite writer lock");
+        sqlx::query("UPDATE sessions SET status = 'paused' WHERE id = 'session-1'")
+            .execute(&mut *blocker)
+            .await
+            .expect("stage concurrent session update");
+        log.record("held a WAL writer transaction while FsSnapshotStore::insert started");
+
+        let record = fs_snapshot_record("session-1", "2026-09-24T10:00:01+00:00", "base");
+        let insert = store.insert(&record);
+        let release_writer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *blocker)
+                .await
+                .expect("commit concurrent writer");
+        };
+        let (inserted, ()) = tokio::join!(insert, release_writer);
+        let inserted = inserted.unwrap_or_else(|error| {
+            panic!(
+                "the insert must wait for the active writer: {error}; log={}",
+                log.display()
+            )
+        });
+        log.record(format!("insert completed with id {inserted}"));
+        drop(blocker);
+        let listed = store.list_by_session("session-1").await.expect("list snapshots");
+        assert_eq!(
+            listed.iter().map(|record| record.id).collect::<Vec<_>>(),
+            vec![inserted]
+        );
     }
 
     #[tokio::test]

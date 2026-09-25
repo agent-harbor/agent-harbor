@@ -195,7 +195,7 @@ impl DatabaseManager {
         snapshot_record: &FsSnapshotRecord,
     ) -> crate::Result<i64> {
         let tenant = TenantContext::default();
-        let snapshot_store = FsSnapshotStore::new(self.db.pool(), &tenant);
+        let snapshot_store = FsSnapshotStore::new(&self.db, &tenant);
         Ok(snapshot_store.insert(snapshot_record).await?)
     }
 

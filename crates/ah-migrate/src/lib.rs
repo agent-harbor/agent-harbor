@@ -269,11 +269,25 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// whose every hosted accessor already runs in the signed tenant transaction,
 /// with the exact request-role privileges each one needs.
 ///
+/// * `cloud_image_intents`: the local daemon's durable cloud image intents.
+///   Only the daemon's SQLite `SqliteCloudImageIntentStore` writes them; the
+///   hosted starting-point image-GC status reads the org's intents through
+///   `CloudImageIntentStatusStore`, so the request role may only read them.
 /// * `drafts`: `DraftStore::for_database` (REST drafts handlers) inserts,
 ///   reads, updates (`SELECT ... FOR UPDATE` included) and deletes drafts.
 /// * `events`: the legacy per-session event log. Its only hosted accessor is
 ///   the admin usage count inside `begin_tenant_operation`; nothing writes it,
 ///   so the request role may only read it.
+/// * `fs_snapshots`: the REST session timeline's snapshot metadata.
+///   `FsSnapshotStore` inserts a row when a snapshot, moment or checkpoint is
+///   created and lists a session's rows for the timeline. Nothing hosted
+///   updates or deletes one (rows go with their session through the
+///   `session_id` foreign key's cascade), so the request role gets SELECT and
+///   INSERT. Its inserts draw the id from the owned `fs_snapshots_id_seq`.
+/// * `image_gc_reconciliation_runs`: the daemon's startup image-GC
+///   reconciliation outcomes. Only the daemon's SQLite
+///   `ImageGcReconciliationStore` writes them; the hosted image-GC status
+///   reads the org's latest run, so the request role may only read them.
 /// * `login_requests`: `LoginRequestStore` (REST login-request handlers)
 ///   creates, reads, lists and transitions login requests, each operation in
 ///   the owning org's signed tenant transaction. A transition or expiry is an
@@ -297,9 +311,12 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 5] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 8] = [
+    ("cloud_image_intents", "SELECT"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
     ("events", "SELECT"),
+    ("fs_snapshots", "SELECT, INSERT"),
+    ("image_gc_reconciliation_runs", "SELECT"),
     ("login_requests", "SELECT, INSERT, UPDATE"),
     ("org_executor_policies", "SELECT"),
     ("policy_decision_log", "SELECT, INSERT"),
@@ -1026,6 +1043,18 @@ async fn converge_session_delivery_policy(
                     &format!("{schema}.\"login_requests\""),
                     "id",
                     Some(("USAGE, SELECT", request.as_str())),
+                )
+                .await?;
+                // `FsSnapshotStore::insert` draws each id from the owned
+                // `fs_snapshots_id_seq` through the column default, and
+                // nextval needs only USAGE; nothing hosted reads currval or
+                // lastval. The request role keeps exactly USAGE, and every
+                // other grantee (stale, PUBLIC, worker) is stripped.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"fs_snapshots\""),
+                    "id",
+                    Some(("USAGE", request.as_str())),
                 )
                 .await?;
 

@@ -1129,6 +1129,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_executor_policy_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_unserved_tenant_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_snapshot_and_image_gc_posture(&bootstrap, &names, &mut log).await;
 
     // The migration login owns the forced relations but is no superuser, so
     // FORCE binds it too: its statements are subject to the tenant policy,
@@ -1266,6 +1267,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_executor_policy_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_unserved_tenant_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_snapshot_and_image_gc_posture(&bootstrap, &names, &mut log).await;
     let exact_posture: (bool, bool, i64, i64, i64) = sqlx::query_as(
         "SELECT role.rolcanlogin AND role.rolinherit \
                   AND NOT role.rolsuper AND NOT role.rolcreatedb \
@@ -3255,6 +3257,439 @@ async fn migrator_forces_tenant_isolation_on_login_requests() {
     );
 }
 
+/// Exact converged posture of `cloud_image_intents`, `fs_snapshots` and
+/// `image_gc_reconciliation_runs` as [`signed_request_tenant_posture`]
+/// renders it: forced RLS with exactly the two tenant policies and
+/// maintenance SELECT. The request role only reads the two image-GC tables
+/// (their only writers are the local daemon's SQLite stores) and reads and
+/// inserts timeline snapshot rows (nothing hosted updates or deletes one). Its
+/// inserts draw from `fs_snapshots_id_seq`, where it holds USAGE only.
+fn expected_snapshot_and_image_gc_postures(names: &PgNames) -> Vec<String> {
+    let maintenance_select = format!("{}:SELECT", names.maintenance);
+    let mut read_only_acl = vec![
+        maintenance_select.clone(),
+        format!("{}:SELECT", names.request),
+    ];
+    read_only_acl.sort();
+    let mut snapshot_acl = vec![
+        maintenance_select,
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+    ];
+    snapshot_acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    vec![
+        format!(
+            "cloud_image_intents: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={read_only_acl:?} request=[\"SELECT\"] \
+             column_access=true sequences=[]"
+        ),
+        format!(
+            "fs_snapshots: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={snapshot_acl:?} request=[\"SELECT\", \"INSERT\"] \
+             column_access=true sequences=[{:?}]",
+            format!("fs_snapshots_id_seq=[\"{}:USAGE\"]", names.request)
+        ),
+        format!(
+            "image_gc_reconciliation_runs: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={read_only_acl:?} request=[\"SELECT\"] \
+             column_access=true sequences=[]"
+        ),
+    ]
+}
+
+/// The relations [`expected_snapshot_and_image_gc_postures`] describes, in
+/// the same order.
+const SNAPSHOT_AND_IMAGE_GC_TABLES: [&str; 3] = [
+    "cloud_image_intents",
+    "fs_snapshots",
+    "image_gc_reconciliation_runs",
+];
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, the timeline snapshot and image-GC
+/// tables must converge to exactly the posture the superuser migration
+/// produces, with every grant (including the `fs_snapshots_id_seq`
+/// grant-back) issued by the relation owner.
+async fn assert_restricted_snapshot_and_image_gc_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let mut postures = Vec::new();
+    for table in SNAPSHOT_AND_IMAGE_GC_TABLES {
+        postures.push(signed_request_tenant_posture(pool, names, table).await);
+    }
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT relation.relname::text || ':' || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid IN ('public.cloud_image_intents'::regclass, \
+                                'public.fs_snapshots'::regclass, \
+                                'public.fs_snapshots_id_seq'::regclass, \
+                                'public.image_gc_reconciliation_runs'::regclass) \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted snapshot and image-GC grantors");
+    log.record(format!(
+        "restricted snapshot/image-GC postures={postures:#?} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (postures, foreign_grantors),
+        (
+            expected_snapshot_and_image_gc_postures(names),
+            Vec::<String>::new()
+        ),
+        "restricted migration must leave cloud_image_intents, fs_snapshots and \
+         image_gc_reconciliation_runs at the exact converged posture"
+    );
+}
+
+/// `fs_snapshots` (the REST session timeline's snapshot metadata),
+/// `cloud_image_intents` and `image_gc_reconciliation_runs` (the starting-point
+/// image-GC status) are product genesis tenant tables outside the pinned
+/// platform registry. Their hosted accessors now run in the owning org's
+/// signed tenant transaction, so ah-migrate converges all three to the forced
+/// tenant floor: the request role reads and inserts timeline snapshot rows
+/// (drawing ids from `fs_snapshots_id_seq` with USAGE only) and only reads
+/// the two image-GC tables, which only the local daemon writes. Seeded drift
+/// (RLS off or unforced, a stale permissive policy, stale table, column and
+/// sequence grantees, excess request and worker grants) is repaired exactly
+/// by re-running the migration. The probes run through the actual request
+/// login and prove the database, not the stores' WHERE clauses, isolates
+/// organizations.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_fs_snapshots_and_image_gc_tables() {
+    let mut log =
+        TestLog::new("migrator_forces_tenant_isolation_on_fs_snapshots_and_image_gc_tables");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_snapshot_gc_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD and sequence
+    // grants reach all three, so only product convergence narrows them.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_snapshot_gc_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+    let postures = |pool: PgPool| {
+        let names = names.clone();
+        async move {
+            let mut postures = Vec::new();
+            for table in SNAPSHOT_AND_IMAGE_GC_TABLES {
+                postures.push(signed_request_tenant_posture(&pool, &names, table).await);
+            }
+            postures
+        }
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate the snapshot and image-GC tables with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = postures(inspect.clone()).await;
+
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE fs_snapshots NO FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY stale_permissive_policy ON fs_snapshots USING (true) WITH CHECK (true); \
+         GRANT ALL ON TABLE fs_snapshots TO {drift_role}; \
+         GRANT UPDATE, DELETE ON TABLE fs_snapshots TO {request}; \
+         GRANT UPDATE (metadata) ON TABLE fs_snapshots TO {drift_role}; \
+         GRANT ALL ON SEQUENCE fs_snapshots_id_seq TO {drift_role}, PUBLIC, {worker}; \
+         GRANT ALL ON SEQUENCE fs_snapshots_id_seq TO {request} WITH GRANT OPTION; \
+         ALTER TABLE cloud_image_intents DISABLE ROW LEVEL SECURITY; \
+         GRANT SELECT ON TABLE cloud_image_intents TO PUBLIC; \
+         GRANT INSERT, UPDATE, DELETE ON TABLE cloud_image_intents TO {request}; \
+         GRANT SELECT, INSERT ON TABLE cloud_image_intents TO {worker}; \
+         ALTER TABLE image_gc_reconciliation_runs NO FORCE ROW LEVEL SECURITY; \
+         ALTER TABLE image_gc_reconciliation_runs DISABLE ROW LEVEL SECURITY; \
+         DROP POLICY ah_tenant_isolation ON image_gc_reconciliation_runs; \
+         GRANT ALL ON TABLE image_gc_reconciliation_runs TO {request}, {drift_role}; \
+         REVOKE SELECT ON TABLE image_gc_reconciliation_runs FROM {maintenance}",
+        worker = names.worker,
+        request = names.request,
+        maintenance = names.maintenance,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed snapshot and image-GC drift");
+    let drifted = postures(inspect.clone()).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = postures(inspect.clone()).await;
+    let stale_column_grants: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_catalog.pg_attribute \
+         WHERE attrelid = 'public.fs_snapshots'::regclass AND attacl IS NOT NULL",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect fs_snapshots column ACLs");
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}\nstale_column_grants={stale_column_grants}"
+    ));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, key) in [(&org_a, "a"), (&org_b, "b")] {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO orgs (id, name, slug, status) \
+               VALUES ('{org_id}', 'gc-org-{key}', 'gc-org-{key}-{suffix}', 'active'); \
+             INSERT INTO sessions (id, status, started_at, org_id) \
+               VALUES ('session-{key}', 'queued', '2026-09-24T09:00:00Z', '{org_id}'); \
+             INSERT INTO fs_snapshots (org_id, session_id, provider) \
+               VALUES ('{org_id}', 'session-{key}', 'snapshot-{key}'); \
+             INSERT INTO cloud_image_intents (org_id, logical_artifact_id, intent_json, updated_at) \
+               VALUES ('{org_id}', 'intent-{key}', '{{}}', '2026-09-24T10:00:00Z'); \
+             INSERT INTO image_gc_reconciliation_runs \
+               (org_id, run_id, source, status, started_at, finished_at) \
+               VALUES ('{org_id}', 'run-{key}', 'daemon-startup', 'succeeded', \
+                       '2026-09-24T10:00:00Z', '2026-09-24T10:00:01Z')",
+            suffix = uniq(),
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed organization {key} rows: {error}"));
+    }
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed) or with no org context at all, and is rolled back.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let reads = [
+        (
+            "fs_snapshots",
+            "SELECT provider FROM fs_snapshots ORDER BY 1",
+        ),
+        (
+            "cloud_image_intents",
+            "SELECT logical_artifact_id FROM cloud_image_intents ORDER BY 1",
+        ),
+        (
+            "image_gc_reconciliation_runs",
+            "SELECT run_id FROM image_gc_reconciliation_runs ORDER BY 1",
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (label, org_id) in [("signed-b", Some(&org_b)), ("unsigned", None)] {
+        for (table, select) in reads {
+            let mut transaction = match org_id {
+                Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+                None => request.begin().await.expect("begin unsigned read probe"),
+            };
+            let visible =
+                sqlx::query_scalar::<_, String>(select).fetch_all(&mut *transaction).await;
+            transaction.rollback().await.expect("rollback read probe");
+            observed.push(format!("{table} {label} select={}", probe_outcome(visible)));
+        }
+    }
+    let snapshot_insert = "INSERT INTO fs_snapshots (org_id, session_id, provider) \
+                           VALUES ($1::uuid, 'session-b', 'probe')";
+    let intent_insert = "INSERT INTO cloud_image_intents \
+                           (org_id, logical_artifact_id, intent_json, updated_at) \
+                         VALUES ($1::uuid, 'probe', '{}', 'now')";
+    let run_insert = "INSERT INTO image_gc_reconciliation_runs \
+                        (org_id, run_id, source, status, started_at, finished_at) \
+                      VALUES ($1::uuid, 'probe', 'daemon-startup', 'failed', 'a', 'b')";
+    let signed_b_writes = [
+        ("fs_snapshots insert own", snapshot_insert, Some(&org_b)),
+        (
+            "fs_snapshots insert for org-a",
+            snapshot_insert,
+            Some(&org_a),
+        ),
+        (
+            "fs_snapshots update own",
+            "UPDATE fs_snapshots SET metadata = '{}' WHERE provider = 'snapshot-b'",
+            None,
+        ),
+        (
+            "fs_snapshots delete own",
+            "DELETE FROM fs_snapshots WHERE provider = 'snapshot-b'",
+            None,
+        ),
+        (
+            "fs_snapshots nextval",
+            "SELECT nextval('fs_snapshots_id_seq')",
+            None,
+        ),
+        (
+            "fs_snapshots setval",
+            "SELECT setval('fs_snapshots_id_seq', 1)",
+            None,
+        ),
+        (
+            "cloud_image_intents insert own",
+            intent_insert,
+            Some(&org_b),
+        ),
+        (
+            "cloud_image_intents update own",
+            "UPDATE cloud_image_intents SET intent_json = '[]'",
+            None,
+        ),
+        (
+            "cloud_image_intents delete own",
+            "DELETE FROM cloud_image_intents",
+            None,
+        ),
+        (
+            "image_gc_reconciliation_runs insert own",
+            run_insert,
+            Some(&org_b),
+        ),
+        (
+            "image_gc_reconciliation_runs update own",
+            "UPDATE image_gc_reconciliation_runs SET status = 'failed'",
+            None,
+        ),
+        (
+            "image_gc_reconciliation_runs delete own",
+            "DELETE FROM image_gc_reconciliation_runs",
+            None,
+        ),
+    ];
+    for (label, statement, bind) in signed_b_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let mut query = sqlx::query(statement);
+        if let Some(org_id) = bind {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *signed_b).await.map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed write probe");
+        observed.push(format!("{label} signed-b={}", probe_outcome(result)));
+    }
+    let mut unsigned = request.begin().await.expect("begin unsigned write probe");
+    let unsigned_insert = sqlx::query(snapshot_insert)
+        .bind(&org_a)
+        .execute(&mut *unsigned)
+        .await
+        .map(|done| done.rows_affected());
+    unsigned.rollback().await.expect("rollback unsigned write probe");
+    observed.push(format!(
+        "fs_snapshots insert for org-a unsigned={}",
+        probe_outcome(unsigned_insert)
+    ));
+
+    for (table, select) in reads {
+        let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+        let closed = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+        sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+            .execute(&mut *maintenance)
+            .await
+            .expect("enable audited maintenance context");
+        let gated = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+        let write = sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *maintenance)
+            .await
+            .map(|done| done.rows_affected());
+        maintenance.rollback().await.expect("rollback maintenance probe");
+        let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+        let worker_read =
+            sqlx::query_scalar::<_, String>(select).fetch_all(&mut *platform_worker).await;
+        platform_worker.rollback().await.expect("rollback platform worker probe");
+        let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+        let delivery_read =
+            sqlx::query_scalar::<_, String>(select).fetch_all(&mut *direct_worker).await;
+        direct_worker.rollback().await.expect("rollback delivery worker probe");
+        observed.push(format!(
+            "{table} maintenance closed={} gated={} delete={} worker={} delivery_worker={}",
+            probe_outcome(closed),
+            probe_outcome(gated),
+            probe_outcome(write),
+            probe_outcome(worker_read),
+            probe_outcome(delivery_read),
+        ));
+    }
+    let intact: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM fs_snapshots), \
+                (SELECT count(*) FROM cloud_image_intents), \
+                (SELECT count(*) FROM image_gc_reconciliation_runs)",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect seeded rows after probes");
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected_postures = expected_snapshot_and_image_gc_postures(&names);
+    assert_eq!(
+        migrated, expected_postures,
+        "full-current must force tenant RLS on the snapshot and image-GC tables with the exact \
+         policies, direct ACLs and sequence ACL"
+    );
+    for (drifted, expected) in drifted.iter().zip(&expected_postures) {
+        assert_ne!(
+            drifted, expected,
+            "the seeded drift must actually change every table's posture"
+        );
+    }
+    reconverged.expect("re-converge snapshot and image-GC policy, ACL and sequence drift");
+    assert_eq!(
+        (repaired, stale_column_grants),
+        (expected_postures, 0),
+        "re-running full-current must repair the snapshot and image-GC RLS, policy, table, \
+         column and sequence drift"
+    );
+    let expected_observed = vec![
+        "fs_snapshots signed-b select=ok:[\"snapshot-b\"]",
+        "cloud_image_intents signed-b select=ok:[\"intent-b\"]",
+        "image_gc_reconciliation_runs signed-b select=ok:[\"run-b\"]",
+        "fs_snapshots unsigned select=ok:[]",
+        "cloud_image_intents unsigned select=ok:[]",
+        "image_gc_reconciliation_runs unsigned select=ok:[]",
+        "fs_snapshots insert own signed-b=ok:1",
+        "fs_snapshots insert for org-a signed-b=rls-denied",
+        "fs_snapshots update own signed-b=permission-denied",
+        "fs_snapshots delete own signed-b=permission-denied",
+        "fs_snapshots nextval signed-b=ok:1",
+        "fs_snapshots setval signed-b=permission-denied",
+        "cloud_image_intents insert own signed-b=permission-denied",
+        "cloud_image_intents update own signed-b=permission-denied",
+        "cloud_image_intents delete own signed-b=permission-denied",
+        "image_gc_reconciliation_runs insert own signed-b=permission-denied",
+        "image_gc_reconciliation_runs update own signed-b=permission-denied",
+        "image_gc_reconciliation_runs delete own signed-b=permission-denied",
+        "fs_snapshots insert for org-a unsigned=rls-denied",
+        "fs_snapshots maintenance closed=ok:[] gated=ok:[\"snapshot-a\", \"snapshot-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "cloud_image_intents maintenance closed=ok:[] gated=ok:[\"intent-a\", \"intent-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "image_gc_reconciliation_runs maintenance closed=ok:[] gated=ok:[\"run-a\", \"run-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "seeded rows after probes=(2, 2, 2)",
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "the snapshot and image-GC tables must deny cross-tenant and unsigned access at the \
+         database, for the real request login"
+    );
+}
+
 /// Exact converged posture of `org_executor_policies` and
 /// `policy_decision_log` as [`signed_request_tenant_posture`] renders it:
 /// forced RLS with exactly the two tenant policies and maintenance SELECT; the
@@ -5090,20 +5525,8 @@ const TENANT_SCOPE_COLUMNS: &[&str] = &["org_id", "owner_org_id", "tenant_id", "
 /// Kept sorted by table name; each reason is the one-line blocker.
 const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
-        "cloud_image_intents",
-        "hosted read in handlers/starting_points.rs is unsigned; port before forcing",
-    ),
-    (
         "executor_gateways",
         "nullable org_id and unsigned placement readers; gateway role design pending",
-    ),
-    (
-        "fs_snapshots",
-        "FsSnapshotStore reads/writes on the unsigned request pool; store port pending",
-    ),
-    (
-        "image_gc_reconciliation_runs",
-        "hosted read in handlers/starting_points.rs is unsigned; port before forcing",
     ),
     (
         "instance_leases",

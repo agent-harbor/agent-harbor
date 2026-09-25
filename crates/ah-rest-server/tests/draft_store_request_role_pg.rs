@@ -9,26 +9,39 @@
 //! panics without the canonical ephemeral PostgreSQL instead of turning the
 //! production-constructor proof into an optional test.
 
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::policy_decision_log::GENESIS_PREV_HASH;
 use ah_local_db::{
-    CreateLoginRequestParams, Database, DraftRecord, DraftStore, LoginRequestFilter,
-    LoginRequestStore, LoginStatus, NewSessionSuggestion, NewShareGrant, OrgExecutorPolicy,
-    OrgExecutorPolicyStore, PolicyDecision, PolicyDecisionLogStore, PolicyDecisionOutcome,
-    PoolConfig, ResolvedShareGrant, SessionSuggestionStore, ShareGrantStore, TeamId, TenantContext,
-    TenantId, TenantTransactionContext, hash_actor,
+    CloudImageIntentStatusStore, CreateLoginRequestParams, Database, DraftRecord, DraftStore,
+    FsSnapshotRecord, FsSnapshotStore, ImageGcReconciliationSource, ImageGcReconciliationStatus,
+    ImageGcReconciliationStore, LoginRequestFilter, LoginRequestStore, LoginStatus,
+    NewSessionSuggestion, NewShareGrant, OrgExecutorPolicy, OrgExecutorPolicyStore, PolicyDecision,
+    PolicyDecisionLogStore, PolicyDecisionOutcome, PoolConfig, ResolvedShareGrant,
+    SessionSuggestionStore, ShareGrantStore, TeamId, TenantContext, TenantId,
+    TenantTransactionContext, hash_actor,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::schema::PgNames;
 use ah_platform_api::security::OrgContextSigner;
-use ah_rest_server::config::ServerConfig;
+use ah_rest_api_contract::{
+    CreateSessionFsSnapshotRequest, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
+    RuntimeConfig, RuntimeType,
+};
+use ah_rest_server::config::{DeploymentMode, ServerConfig};
 use ah_rest_server::handlers::executor_enrollment::{
     SelfEnrollPlatform, SelfEnrollRequest, self_enroll,
 };
+use ah_rest_server::handlers::sessions::{create_session_fs_snapshot, get_session_timeline};
+use ah_rest_server::handlers::starting_points::image_gc_status;
 use ah_rest_server::middleware::tenant::AuthenticatedTenantPrincipal;
 use ah_rest_server::mock_dependencies::MockServerDependencies;
+use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
 use ah_rest_server::state::AppState;
+use ah_starting_point::{
+    CloudImageCreateRequest, CloudImageIntent, CloudImageIntentStatus, CloudImageSource,
+};
 use async_trait::async_trait;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use sqlx::any::AnyPoolOptions;
@@ -1511,6 +1524,640 @@ async fn hosted_self_enroll_fails_closed_on_revocation_and_rate_limit_through_re
     );
     assert!(b_rows.is_empty(), "org B's chain must be untouched");
 
+    fixture.release().await;
+}
+
+/// Seed one queued session row for `org_id` through the migration identity.
+async fn seed_session(owner: &sqlx::AnyPool, session_id: &str, org_id: &str) {
+    sqlx::query(
+        "INSERT INTO sessions (id, status, started_at, org_id) \
+         VALUES ($1, 'queued', '2026-09-24T09:00:00Z', $2::uuid)",
+    )
+    .bind(session_id)
+    .bind(org_id)
+    .execute(owner)
+    .await
+    .expect("seed a session through the migration identity");
+}
+
+fn fs_snapshot_record(session_id: &str, ts: &str, reference: &str) -> FsSnapshotRecord {
+    FsSnapshotRecord {
+        id: 0,
+        session_id: session_id.to_string(),
+        ts: ts.to_string(),
+        provider: "agentharborfs".to_string(),
+        ref_: Some(reference.to_string()),
+        path: Some(format!("/workspaces/{session_id}")),
+        parent_id: None,
+        metadata: Some(format!(r#"{{"label":"{reference}","kind":"snapshot"}}"#)),
+    }
+}
+
+/// An unfinished cloud image intent for `provider`, as the daemon's
+/// `SqliteCloudImageIntentStore` persists it.
+fn cloud_image_intent_json(artifact: &str, provider: &str) -> String {
+    let mut intent = CloudImageIntent::new(
+        CloudImageCreateRequest {
+            logical_artifact_id: artifact.to_string(),
+            provider: provider.to_string(),
+            source: CloudImageSource::ExistingReference {
+                reference: ah_domain_types::starting_point::ProviderNativeArtifactRef {
+                    provider: "oci".to_string(),
+                    reference: format!("registry.example/{artifact}:main"),
+                    metadata: std::collections::BTreeMap::new(),
+                },
+            },
+            target_name: format!("ah-{artifact}"),
+            primary_region: "us-east-1".to_string(),
+            replica_regions: Vec::new(),
+            architecture: "x86_64".to_string(),
+            idempotency_token: format!("token-{artifact}"),
+            tags: std::collections::BTreeMap::new(),
+            retention_class: ah_domain_types::starting_point::StartingPointRetentionClass::Cache,
+        },
+        chrono::Utc::now(),
+    );
+    intent.status = CloudImageIntentStatus::RemoteCreateInFlight;
+    serde_json::to_string(&intent).expect("serialize cloud image intent")
+}
+
+/// Seed an image-GC reconciliation run for `org_id` through the migration
+/// identity: its only writer is the local daemon's startup pass.
+async fn seed_reconciliation_run(
+    owner: &sqlx::AnyPool,
+    org_id: &str,
+    run_id: &str,
+    status: &str,
+    finished_at: &str,
+    stale_locks_removed: i64,
+) {
+    sqlx::query(
+        "INSERT INTO image_gc_reconciliation_runs \
+           (org_id, run_id, source, status, started_at, finished_at, dry_run, \
+            adopted_in_flight_builds, deleted_orphaned_cloud_images, stale_locks_removed, \
+            partial_finalizations_removed, stale_create_intents_removed, \
+            reclaimed_cloud_storage_cost_micros, error_message) \
+         VALUES ($1::uuid, $2, 'daemon-startup', $3, '2026-09-24T10:00:00+00:00', $4, 0, \
+                 1, 2, $5, 4, 5, 6, NULL)",
+    )
+    .bind(org_id)
+    .bind(run_id)
+    .bind(status)
+    .bind(finished_at)
+    .bind(stale_locks_removed)
+    .execute(owner)
+    .await
+    .expect("seed an image-GC reconciliation run through the migration identity");
+}
+
+async fn seed_cloud_image_intent(
+    owner: &sqlx::AnyPool,
+    org_id: &str,
+    artifact: &str,
+    provider: &str,
+    updated_at: &str,
+) {
+    sqlx::query(
+        "INSERT INTO cloud_image_intents (org_id, logical_artifact_id, intent_json, updated_at) \
+         VALUES ($1::uuid, $2, $3, $4)",
+    )
+    .bind(org_id)
+    .bind(artifact)
+    .bind(cloud_image_intent_json(artifact, provider))
+    .bind(updated_at)
+    .execute(owner)
+    .await
+    .expect("seed a cloud image intent through the migration identity");
+}
+
+/// Count every row of `table` on the request login with no org context.
+async fn unsigned_request_row_count(request_db: &Database, table: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+        .fetch_one(request_db.pool())
+        .await
+        .unwrap_or_else(|error| panic!("unsigned count of {table}: {error}"))
+}
+
+/// `FsSnapshotStore`, `ImageGcReconciliationStore` and
+/// `CloudImageIntentStatusStore` through the actual non-owner request login
+/// under forced RLS. Before this port all three were unusable on PostgreSQL
+/// (raw `?` placeholders, TEXT binds into UUID/TIMESTAMPTZ/JSONB columns, and
+/// row decoding the `Any` driver cannot do), so the first proof is that each
+/// works at all for its own org. Each operation runs in the named org's signed
+/// transaction: org B never sees org A's snapshots, runs or intents, a
+/// snapshot row cannot be written for another org, the daemon-only run writer
+/// is refused, and an unsigned request sees nothing.
+#[tokio::test]
+async fn fs_snapshot_and_image_gc_stores_use_signed_request_role_transactions() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "fs-snapshot-and-image-gc-stores",
+    );
+    let fixture = executor_policy_fixture("fs_gc").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let tenant_a = TenantContext::new(TenantId::new(org_a.clone()).expect("org A id"));
+    let tenant_b = TenantContext::new(TenantId::new(org_b.clone()).expect("org B id"));
+    seed_session(&fixture.owner, "session-a", &org_a).await;
+    seed_session(&fixture.owner, "session-b", &org_b).await;
+
+    // fs_snapshots: insert and list, each in its own org's signed transaction.
+    let store_a = FsSnapshotStore::new(&fixture.request_db, &tenant_a);
+    let store_b = FsSnapshotStore::new(&fixture.request_db, &tenant_b);
+    let later = store_a
+        .insert(&fs_snapshot_record(
+            "session-a",
+            "2026-09-24T10:00:05.5+00:00",
+            "head",
+        ))
+        .await
+        .expect("org A inserts its later snapshot");
+    let earlier = store_a
+        .insert(&fs_snapshot_record(
+            "session-a",
+            "2026-09-24T12:00:01.123456+02:00",
+            "base",
+        ))
+        .await
+        .expect("org A inserts its earlier snapshot");
+    let own_b = store_b
+        .insert(&fs_snapshot_record(
+            "session-b",
+            "2026-09-24T10:00:00Z",
+            "b-base",
+        ))
+        .await
+        .expect("org B inserts its own snapshot");
+    let listed_a: Vec<(i64, String, Option<String>, serde_json::Value)> = store_a
+        .list_by_session("session-a")
+        .await
+        .expect("org A lists its session snapshots")
+        .into_iter()
+        .map(|record| {
+            (
+                record.id,
+                record.ts,
+                record.ref_,
+                serde_json::from_str(record.metadata.as_deref().expect("metadata"))
+                    .expect("metadata is JSON"),
+            )
+        })
+        .collect();
+    let b_reads_a = store_b.list_by_session("session-a").await.expect("org B lists session-a");
+    let a_reads_b = store_a.list_by_session("session-b").await.expect("org A lists session-b");
+    log.record(format_args!(
+        "ids later={later} earlier={earlier} own_b={own_b} listed_a={listed_a:?} \
+         b_reads_a={} a_reads_b={}",
+        b_reads_a.len(),
+        a_reads_b.len()
+    ));
+    assert_eq!(
+        listed_a,
+        vec![
+            (
+                earlier,
+                "2026-09-24T10:00:01.123456Z".to_string(),
+                Some("base".to_string()),
+                serde_json::json!({"label": "base", "kind": "snapshot"}),
+            ),
+            (
+                later,
+                "2026-09-24T10:00:05.500000Z".to_string(),
+                Some("head".to_string()),
+                serde_json::json!({"label": "head", "kind": "snapshot"}),
+            ),
+        ],
+        "org A must read back exactly its own snapshots in timestamp order"
+    );
+    assert!(b_reads_a.is_empty(), "org B must not see org A's snapshots");
+    assert!(a_reads_b.is_empty(), "org A must not see org B's snapshots");
+
+    // A row for another org is refused by the policy's WITH CHECK, signed or
+    // not.
+    let forge = "INSERT INTO fs_snapshots (org_id, session_id, provider) \
+                 VALUES (CAST($1 AS UUID), 'session-a', 'forged')";
+    let mut signed_b = fixture
+        .request_db
+        .begin_tenant_tx(&org_b)
+        .await
+        .expect("begin signed org B transaction");
+    let forged = sqlx::query(forge)
+        .bind(&org_a)
+        .execute(&mut *signed_b)
+        .await
+        .map(|done| done.rows_affected());
+    signed_b.rollback().await.expect("rollback forged insert");
+    let unsigned_forged = sqlx::query(forge)
+        .bind(&org_a)
+        .execute(fixture.request_db.pool())
+        .await
+        .map(|done| done.rows_affected());
+    log.record(format_args!(
+        "forged signed-b={forged:?} unsigned={unsigned_forged:?}"
+    ));
+    for (label, result) in [("signed org B", forged), ("unsigned", unsigned_forged)] {
+        let error = result.expect_err("a snapshot row for another org must be refused");
+        assert!(
+            error.to_string().contains("row-level security"),
+            "{label} insert for org A must fail on the tenant policy: {error}"
+        );
+    }
+
+    // image_gc_reconciliation_runs: the latest run per org, signed.
+    for (org_id, run_id, status, finished_at, stale_locks_removed) in [
+        (&org_a, "a-old", "succeeded", "2026-09-24T10:00:01+00:00", 3),
+        (&org_a, "a-new", "failed", "2026-09-24T10:05:01+00:00", 7),
+        (
+            &org_b,
+            "b-newest",
+            "unavailable",
+            "2026-09-24T11:00:01+00:00",
+            9,
+        ),
+    ] {
+        seed_reconciliation_run(
+            &fixture.owner,
+            org_id,
+            run_id,
+            status,
+            finished_at,
+            stale_locks_removed,
+        )
+        .await;
+    }
+    let runs_a = ImageGcReconciliationStore::new(&fixture.request_db, &tenant_a);
+    let runs_b = ImageGcReconciliationStore::new(&fixture.request_db, &tenant_b);
+    let latest_a = runs_a.latest().await.expect("org A latest run").expect("org A has runs");
+    let latest_b = runs_b.latest().await.expect("org B latest run").expect("org B has runs");
+    // The daemon's startup pass is the only writer; hosted serving may not.
+    let hosted_write = runs_a
+        .record_unavailable(
+            ImageGcReconciliationSource::DaemonStartup,
+            chrono::Utc::now(),
+            chrono::Utc::now(),
+            false,
+            "hosted request must not record runs",
+        )
+        .await;
+    log.record(format_args!(
+        "latest_a={latest_a:?} latest_b={latest_b:?} hosted_write={hosted_write:?}"
+    ));
+    assert_eq!(
+        (
+            latest_a.org_id.as_str(),
+            latest_a.run_id.as_str(),
+            latest_a.status,
+            latest_a.counters.stale_locks_removed,
+            latest_a.counters.reclaimed_cloud_storage_cost_micros,
+        ),
+        (
+            org_a.as_str(),
+            "a-new",
+            ImageGcReconciliationStatus::Failed,
+            7,
+            Some(6)
+        ),
+        "org A's latest run is its own newest, not org B's newer one"
+    );
+    assert_eq!(
+        (latest_b.org_id.as_str(), latest_b.run_id.as_str()),
+        (org_b.as_str(), "b-newest")
+    );
+    let hosted_write = hosted_write.expect_err("the request login may only read runs");
+    assert!(
+        hosted_write.to_string().contains("permission denied"),
+        "a hosted run write must be refused by the privilege floor: {hosted_write}"
+    );
+
+    // cloud_image_intents: the org's own intents, in updated_at order.
+    for (org_id, artifact, provider, updated_at) in [
+        (&org_a, "a-second", "aws-ec2", "2026-09-24T10:00:02Z"),
+        (&org_a, "a-first", "gcp-compute", "2026-09-24T10:00:01Z"),
+        (&org_b, "b-only", "aws-ec2", "2026-09-24T10:00:00Z"),
+    ] {
+        seed_cloud_image_intent(&fixture.owner, org_id, artifact, provider, updated_at).await;
+    }
+    let intents_of = |json: Vec<String>| -> Vec<String> {
+        json.iter()
+            .map(|json| {
+                serde_json::from_str::<CloudImageIntent>(json)
+                    .expect("decode cloud image intent")
+                    .logical_artifact_id
+            })
+            .collect()
+    };
+    let intents_a = intents_of(
+        CloudImageIntentStatusStore::new(&fixture.request_db, &tenant_a)
+            .list_intent_json()
+            .await
+            .expect("org A lists its intents"),
+    );
+    let intents_b = intents_of(
+        CloudImageIntentStatusStore::new(&fixture.request_db, &tenant_b)
+            .list_intent_json()
+            .await
+            .expect("org B lists its intents"),
+    );
+
+    let mut unsigned = Vec::new();
+    for table in [
+        "fs_snapshots",
+        "image_gc_reconciliation_runs",
+        "cloud_image_intents",
+    ] {
+        unsigned.push((
+            table,
+            unsigned_request_row_count(&fixture.request_db, table).await,
+        ));
+    }
+    let stored: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM fs_snapshots), \
+                (SELECT COUNT(*) FROM image_gc_reconciliation_runs), \
+                (SELECT COUNT(*) FROM cloud_image_intents)",
+    )
+    .fetch_one(&fixture.owner)
+    .await
+    .expect("count stored rows through the migration identity");
+    log.record(format_args!(
+        "intents_a={intents_a:?} intents_b={intents_b:?} unsigned={unsigned:?} stored={stored:?}"
+    ));
+    assert_eq!(
+        intents_a,
+        vec!["a-first".to_string(), "a-second".to_string()]
+    );
+    assert_eq!(intents_b, vec!["b-only".to_string()]);
+    assert_eq!(
+        unsigned,
+        vec![
+            ("fs_snapshots", 0),
+            ("image_gc_reconciliation_runs", 0),
+            ("cloud_image_intents", 0)
+        ],
+        "an unsigned request must see no row of any organization"
+    );
+    assert_eq!(
+        stored,
+        (3, 3, 3),
+        "the probes must not have changed stored rows"
+    );
+
+    fixture.release().await;
+}
+
+fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTaskRequest {
+    CreateTaskRequest {
+        budget: None,
+        org_id: Some(org_id.to_string()),
+        project_id: None,
+        prompt: "hosted timeline snapshot proof".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+    }
+}
+
+fn tenant_of(org_id: &str) -> TenantContext {
+    TenantContext::new(TenantId::new(org_id.to_string()).expect("valid org id"))
+}
+
+/// The hosted REST timeline and starting-point GC status read their tenant
+/// tables through the production handlers with `AppState::db` on the actual
+/// non-owner request login under forced RLS.
+///
+/// 1. `POST /sessions/{id}/fs-snapshots` persists the snapshot's timeline
+///    metadata in `fs_snapshots` and `GET /sessions/{id}/timeline` reads it
+///    back for the owning org. Before the store port the insert failed on
+///    PostgreSQL (the handler answered 500); an unsigned list would silently
+///    drop the description and kind, which only that row carries.
+/// 2. `GET /starting-points/gc/status` reports each org's own unfinished cloud
+///    image intents and latest startup reconciliation. Before the port both
+///    reads failed on PostgreSQL ("unavailable"); unsigned, they would
+///    silently report no intents and "not-run".
+#[tokio::test]
+async fn hosted_timeline_snapshots_and_image_gc_status_read_their_own_org_through_request_role() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "hosted-timeline-and-image-gc-status",
+    );
+    let fixture = executor_policy_fixture("timeline_gc").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        ..ServerConfig::default()
+    };
+    let mut state = MockServerDependencies::new(config)
+        .await
+        .expect("mock dependencies")
+        .into_state();
+    state.starting_point_provider = None;
+    state.db = Arc::new(fixture.request_db.clone());
+    let session_store: Arc<dyn SessionStore> =
+        Arc::new(DatabaseSessionStore::new_request(Arc::clone(&state.db)));
+    state.session_store = Arc::clone(&session_store);
+    state.background_session_store = session_store;
+
+    // (1) Timeline snapshot for an org A session.
+    let workspace = tempfile::tempdir().expect("session workspace");
+    std::fs::write(workspace.path().join("story.txt"), "base\n").expect("seed workspace");
+    let session_id = state
+        .session_store
+        .create_session(&timeline_task_request(&org_a, workspace.path()))
+        .await
+        .expect("create an org A session through the request login")
+        .into_iter()
+        .next()
+        .expect("one session");
+    let created = create_session_fs_snapshot(
+        Extension(tenant_of(&org_a)),
+        State(state.clone()),
+        Path(session_id.clone()),
+        Json(CreateSessionFsSnapshotRequest {
+            label: Some("base".to_string()),
+            description: Some("before the scripted edit".to_string()),
+        }),
+    )
+    .await;
+    let created = match created {
+        Ok((status, Json(snapshot))) => (status, snapshot),
+        Err(error) => panic!("org A snapshot creation must succeed: {error:?}"),
+    };
+    let Json(timeline) = get_session_timeline(
+        Extension(tenant_of(&org_a)),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("org A timeline must load: {error:?}"));
+    let timeline_entries: Vec<(String, Option<String>, Option<String>)> = timeline
+        .fs_snapshots
+        .iter()
+        .map(|entry| {
+            (
+                entry.id.clone(),
+                entry.description.clone(),
+                entry.kind.clone(),
+            )
+        })
+        .collect();
+    let b_timeline = get_session_timeline(
+        Extension(tenant_of(&org_b)),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .map(|Json(timeline)| timeline.fs_snapshots.len());
+    let stored: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT CAST(org_id AS TEXT), session_id, CAST(metadata AS TEXT) FROM fs_snapshots",
+    )
+    .fetch_all(&fixture.owner)
+    .await
+    .expect("inspect stored timeline rows through the migration identity");
+    let unsigned_snapshots = unsigned_request_row_count(&fixture.request_db, "fs_snapshots").await;
+    log.record(format_args!(
+        "created={created:?} timeline={timeline_entries:?} b_timeline={b_timeline:?} \
+         stored={stored:?} unsigned={unsigned_snapshots}"
+    ));
+    assert_eq!(created.0, StatusCode::CREATED);
+    assert_eq!(
+        (created.1.description.as_deref(), created.1.kind.as_deref()),
+        (Some("before the scripted edit"), Some("snapshot")),
+        "the created entry must carry the metadata read back from fs_snapshots"
+    );
+    assert_eq!(
+        timeline_entries,
+        vec![(
+            created.1.id.clone(),
+            Some("before the scripted edit".to_string()),
+            Some("snapshot".to_string())
+        )],
+        "org A's timeline must read its own fs_snapshots row"
+    );
+    assert!(
+        b_timeline.is_err(),
+        "org B must not load org A's session timeline: {b_timeline:?}"
+    );
+    assert_eq!(stored.len(), 1, "exactly one timeline row: {stored:?}");
+    assert_eq!(
+        (stored[0].0.as_str(), stored[0].1.as_str()),
+        (org_a.as_str(), session_id.as_str())
+    );
+    assert_eq!(
+        unsigned_snapshots, 0,
+        "an unsigned request must see no snapshot row"
+    );
+
+    // (2) Starting-point image GC status per org.
+    seed_cloud_image_intent(
+        &fixture.owner,
+        &org_a,
+        "a-image",
+        "aws-ec2",
+        "2026-09-24T10:00:01Z",
+    )
+    .await;
+    for (artifact, updated_at) in [
+        ("b-image-1", "2026-09-24T10:00:02Z"),
+        ("b-image-2", "2026-09-24T10:00:03Z"),
+    ] {
+        seed_cloud_image_intent(&fixture.owner, &org_b, artifact, "gcp-compute", updated_at).await;
+    }
+    seed_reconciliation_run(
+        &fixture.owner,
+        &org_a,
+        "a-run",
+        "succeeded",
+        "2026-09-24T10:00:03+00:00",
+        3,
+    )
+    .await;
+    seed_reconciliation_run(
+        &fixture.owner,
+        &org_b,
+        "b-run",
+        "failed",
+        "2026-09-24T11:00:03+00:00",
+        8,
+    )
+    .await;
+    let mut observed = Vec::new();
+    for (label, org_id) in [("org A", &org_a), ("org B", &org_b)] {
+        let Json(status) = image_gc_status(State(state.clone()), Extension(tenant_of(org_id)))
+            .await
+            .unwrap_or_else(|error| panic!("{label} image GC status: {error:?}"));
+        observed.push(format!(
+            "{label}: intents={} count={} providers={:?} reconciliation={} run={:?} \
+             stale_locks={:?}",
+            status.intent_tracking.status,
+            status.intent_tracking.unfinished_count,
+            status
+                .intent_tracking
+                .unfinished_by_provider
+                .iter()
+                .map(|provider| (provider.provider.clone(), provider.count))
+                .collect::<Vec<_>>(),
+            status.last_reconciliation.status,
+            status.last_reconciliation.run_id,
+            status.last_reconciliation.stale_locks_removed,
+        ));
+    }
+    log.record(format_args!("gc status={observed:#?}"));
+    assert_eq!(
+        observed,
+        vec![
+            "org A: intents=available count=1 providers=[(\"aws-ec2\", 1)] \
+             reconciliation=succeeded run=Some(\"a-run\") stale_locks=Some(3)"
+                .to_string(),
+            "org B: intents=available count=2 providers=[(\"gcp-compute\", 2)] \
+             reconciliation=failed run=Some(\"b-run\") stale_locks=Some(8)"
+                .to_string(),
+        ],
+        "each org's GC status must read exactly its own intents and latest run"
+    );
+
+    drop(state);
     fixture.release().await;
 }
 

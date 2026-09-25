@@ -49,7 +49,6 @@ use axum::{
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use std::{collections::BTreeMap, sync::Arc};
 use tracing::{debug, info};
 
@@ -568,17 +567,11 @@ async fn cloud_image_intent_tracking_status(
     state: &AppState,
     tenant_ctx: &TenantContext,
 ) -> StartingPointImageIntentTrackingStatus {
-    let rows = sqlx::query(
-        r#"
-        SELECT intent_json
-        FROM cloud_image_intents
-        WHERE org_id = ?
-        ORDER BY updated_at ASC, logical_artifact_id ASC
-        "#,
-    )
-    .bind(tenant_ctx.org_id().as_str())
-    .fetch_all(state.db.pool())
-    .await;
+    // The read runs in the tenant's signed transaction: under hosted forced
+    // RLS an unsigned read would silently report no intents at all.
+    let rows = ah_local_db::CloudImageIntentStatusStore::new(state.db.as_ref(), tenant_ctx)
+        .list_intent_json()
+        .await;
 
     let rows = match rows {
         Ok(rows) => rows,
@@ -601,12 +594,8 @@ async fn cloud_image_intent_tracking_status(
 
     let mut intents = Vec::new();
     let mut malformed_count = 0;
-    for row in rows {
-        let json: Result<String, _> = row.try_get(0);
-        let intent = json.map_err(|error| error.to_string()).and_then(|json| {
-            serde_json::from_str::<CloudImageIntent>(&json).map_err(|error| error.to_string())
-        });
-        match intent {
+    for json in rows {
+        match serde_json::from_str::<CloudImageIntent>(&json) {
             Ok(intent) => intents.push(intent),
             Err(error) => {
                 malformed_count += 1;
@@ -625,7 +614,9 @@ async fn last_reconciliation_availability(
     state: &AppState,
     tenant_ctx: &TenantContext,
 ) -> StartingPointGcAvailability {
-    let store = ah_local_db::ImageGcReconciliationStore::new(state.db.pool(), tenant_ctx);
+    // Signed for the tenant: an unsigned read under hosted forced RLS would
+    // silently report "not-run".
+    let store = ah_local_db::ImageGcReconciliationStore::new(state.db.as_ref(), tenant_ctx);
     match store.latest().await {
         Ok(Some(run)) => reconciliation_run_availability(run),
         Ok(None) => StartingPointGcAvailability {
@@ -1498,7 +1489,7 @@ mod tests {
         let mut state = deps.into_state();
         state.starting_point_provider = None;
         let tenant = ah_local_db::TenantContext::default();
-        let reconciliation_store = ImageGcReconciliationStore::new(state.db.pool(), &tenant);
+        let reconciliation_store = ImageGcReconciliationStore::new(state.db.as_ref(), &tenant);
         let started_at = DateTime::parse_from_rfc3339("2026-07-05T11:00:00Z").expect("started");
         let finished_at = DateTime::parse_from_rfc3339("2026-07-05T11:00:03Z").expect("finished");
         reconciliation_store
