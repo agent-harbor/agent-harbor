@@ -921,6 +921,14 @@ test-fleet-connect-e2e *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
+# GOSTI2/AH1 gate `t_ah_creates_vm_via_gosti` plus the stub-level crud
+# contract test and the binding's unit tests. Drives GostiOrchestrator (local
+# subprocess AND `vm-harness serve`) against the Nix-pinned gosti binary on its
+# deterministic mock backend. AH_REQUIRE_GOSTI_FIXTURE=1 turns a missing
+# `vm-harness-fixture` into a failure instead of a recorded skip.
+test-gosti-binding *args: clean-ci-skipped-tests
+    AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)" {{args}}'
+
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
 # BuildKit, the preloaded Git-capable base, a build, cache reuse, or cleanup is
