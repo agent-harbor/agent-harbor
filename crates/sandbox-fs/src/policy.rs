@@ -246,7 +246,7 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
 /// back to the `$HOME`-relative default. Existence is not checked here.
 pub fn default_tool_cache_dirs(home: &Path, env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     let dirs = DEFAULT_TOOL_CACHE_DIRS.iter().map(|(var, fallback)| {
-        var.and_then(|v| env(v))
+        var.and_then(&env)
             .map(PathBuf::from)
             .filter(|p| is_normalized_absolute(p))
             .unwrap_or_else(|| home.join(fallback))

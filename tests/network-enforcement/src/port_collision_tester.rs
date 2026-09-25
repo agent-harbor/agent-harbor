@@ -16,7 +16,11 @@ use tracing::error;
 fn run(port: u16, hold: u64) -> std::io::Result<bool> {
     let tcp = TcpListener::bind(("127.0.0.1", port))?;
     let udp = UdpSocket::bind(("127.0.0.1", port))?;
-    println!("bound");
+    // The orchestrator waits for this line before starting the second job.
+    let mut out = std::io::stdout().lock();
+    out.write_all(b"bound\n")?;
+    out.flush()?;
+    drop(out);
     std::thread::sleep(Duration::from_secs(hold));
     let token = format!("tok-{}", std::process::id());
     let mut client = TcpStream::connect(("127.0.0.1", port))?;
