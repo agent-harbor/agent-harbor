@@ -631,6 +631,39 @@ impl ReviewInvocation {
                 self.common.push_policy.as_str()
             );
 
+            // Coordinates for following the run from another process.
+            //
+            // A supervising agent otherwise has to reverse-engineer these, and
+            // until it does it has no way to tell progress from a stall: a
+            // reviewer that dies still leaves its window and processes alive, so
+            // liveness reads as health. Each line below is the shortest command
+            // that answers one question, so the whole run stays observable
+            // without trawling this process's own output.
+            let run_id = run_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("review");
+            println!("\nFollow the run with:");
+            println!("  plan/workspaces  cat {}/parallel-reviewers.json", run_dir.display());
+            println!(
+                "  exit codes       cat {}/ah-review-*.status   (absent until a reviewer exits)",
+                run_dir.display()
+            );
+            println!("  reports          cat {}/ah-review-*.json", run_dir.display());
+            println!(
+                "  agent activity   ah session-file inspect-ahr {}/recording-daemon/*/recordings/*/events.ahr",
+                run_dir.display()
+            );
+            if execution.concurrent_sessions > 1 {
+                println!(
+                    "  live panes       tmux{} capture-pane -p -t ah-review-{}",
+                    std::env::var("AH_TMUX_SOCKET")
+                        .map(|socket| format!(" -L {socket}"))
+                        .unwrap_or_default(),
+                    run_id
+                );
+            }
+
             if execution.uses_prepared_workspaces() && !self.common.dry_run {
                 return self
                     .run_prepared_reviewers(

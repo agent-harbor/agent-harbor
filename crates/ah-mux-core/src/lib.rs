@@ -19,7 +19,7 @@ pub enum SplitDirection {
 
 pub use ah_domain_types::SplitMode;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct WindowOptions<'a> {
     pub title: Option<&'a str>,
     pub cwd: Option<&'a std::path::Path>,
@@ -29,6 +29,55 @@ pub struct WindowOptions<'a> {
     /// Environment variables to inject into the new window.
     /// This is particularly important for PATH to ensure agent binaries are found.
     pub env: Option<&'a [(&'a str, &'a str)]>,
+}
+
+/// `Debug` is written by hand, not derived, because these options are recorded
+/// in tracing spans and error messages.
+///
+/// `init_command` is a full launcher script — for `ah review` it is ~6 KB of
+/// shell per reviewer, and the derived `Debug` reproduced it on every
+/// `open_window` call and again on each retry. A single nine-reviewer run
+/// emitted 166 KB of logs that were almost entirely copies of it, which buries
+/// the one line an operator (or a supervising agent) actually needs.
+///
+/// `env` values are elided for a stronger reason: this struct carries
+/// environment injected into an agent window, so printing values risks writing
+/// credentials into logs. Names are kept because they are useful and are not
+/// secrets; values never are.
+impl std::fmt::Debug for WindowOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Elided(usize);
+        impl std::fmt::Debug for Elided {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "<{} bytes elided>", self.0)
+            }
+        }
+        struct Names<'n>(&'n [(&'n str, &'n str)]);
+        impl std::fmt::Debug for Names<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "<{} vars: ", self.0.len())?;
+                for (index, (key, _)) in self.0.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{key}")?;
+                }
+                write!(f, " (values elided)>")
+            }
+        }
+
+        f.debug_struct("WindowOptions")
+            .field("title", &self.title)
+            .field("cwd", &self.cwd)
+            .field("profile", &self.profile)
+            .field(
+                "init_command",
+                &self.init_command.map(|command| Elided(command.len())),
+            )
+            .field("focus", &self.focus)
+            .field("env", &self.env.map(Names))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -377,5 +426,87 @@ mod tests {
             matches!(result, Err(MuxError::NotAvailable("stub"))),
             "default start_session must return NotAvailable regardless of arguments"
         );
+    }
+}
+
+#[cfg(test)]
+mod window_options_debug_tests {
+    use super::WindowOptions;
+
+    /// The launcher script must never be reproduced in a debug rendering.
+    ///
+    /// These options are recorded in tracing spans, so the derived `Debug` put a
+    /// full ~6 KB init script into the log on every `open_window` and again on
+    /// each retry: one nine-reviewer `ah review` run produced 166 KB of output
+    /// that was almost entirely copies of that script.
+    #[test]
+    fn debug_elides_the_init_command_body() {
+        let script = "unset ANTHROPIC_API_KEY\nexec claude --dangerous-secret-flag\n";
+        let opts = WindowOptions {
+            title: Some("ah-review-run"),
+            init_command: Some(script),
+            focus: true,
+            ..Default::default()
+        };
+
+        let rendered = format!("{opts:?}");
+        assert!(
+            !rendered.contains("dangerous-secret-flag"),
+            "the init command body leaked into Debug: {rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{} bytes elided", script.len())),
+            "Debug should report the elided size: {rendered}"
+        );
+        // The genuinely useful fields survive.
+        assert!(
+            rendered.contains("ah-review-run"),
+            "title must be kept: {rendered}"
+        );
+        assert!(
+            rendered.contains("focus: true"),
+            "focus must be kept: {rendered}"
+        );
+    }
+
+    /// Environment *values* must never be rendered: this struct carries the
+    /// environment injected into an agent window, so a value can be a credential.
+    /// Names are kept because they are diagnostic and are not secrets.
+    #[test]
+    fn debug_keeps_env_names_and_elides_values() {
+        let env = [
+            ("AH_SOCKET_DIR", "/tmp/ahr-1234"),
+            ("ANTHROPIC_AUTH_TOKEN", "sk-ant-oat01-super-secret"),
+        ];
+        let opts = WindowOptions {
+            env: Some(&env),
+            ..Default::default()
+        };
+
+        let rendered = format!("{opts:?}");
+        assert!(
+            !rendered.contains("sk-ant-oat01-super-secret"),
+            "an env value leaked into Debug: {rendered}"
+        );
+        assert!(
+            !rendered.contains("/tmp/ahr-1234"),
+            "every env value must be elided, not just secret-looking ones: {rendered}"
+        );
+        assert!(
+            rendered.contains("ANTHROPIC_AUTH_TOKEN") && rendered.contains("AH_SOCKET_DIR"),
+            "env names are diagnostic and should be kept: {rendered}"
+        );
+        assert!(
+            rendered.contains("2 vars"),
+            "the count should be reported: {rendered}"
+        );
+    }
+
+    /// `None` fields stay readable rather than turning into noise.
+    #[test]
+    fn debug_renders_absent_fields_as_none() {
+        let rendered = format!("{:?}", WindowOptions::default());
+        assert!(rendered.contains("init_command: None"), "{rendered}");
+        assert!(rendered.contains("env: None"), "{rendered}");
     }
 }
