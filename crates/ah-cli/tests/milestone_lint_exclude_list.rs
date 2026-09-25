@@ -588,10 +588,10 @@ fn exclude_decomposition_splits_entries_but_not_filenames() {
     let pattern = |src: &str| Alternative::Pattern(src.to_owned());
 
     // The live shape: one category branch (kept whole, `(milestones|plan)` is
-    // one filename) and one debt branch behind a shared `specs/` prefix.
+    // one filename) and one debt branch behind a shared `milestones/` prefix.
     assert_eq!(
         alternatives(
-            r"^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|specs/(Managed-Agent-Sandbox-Executor\.plan\.org))$"
+            r"^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|milestones/(Managed-Agent-Sandbox-Executor\.plan\.org))$"
         ),
         vec![
             pattern(r"tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org"),
