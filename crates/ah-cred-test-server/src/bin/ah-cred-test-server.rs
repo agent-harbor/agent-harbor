@@ -50,6 +50,11 @@ struct Cli {
     /// Start with usage exhausted (mint returns 429 until reset).
     #[arg(long)]
     usage_exhausted: bool,
+
+    /// Start as an attestation-enforcing relying party (rejects registering a
+    /// non-attested software passkey).
+    #[arg(long)]
+    attestation_required: bool,
 }
 
 #[tokio::main]
@@ -68,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
         drift: cli.drift,
         failure: cli.failure,
         usage_exhausted: cli.usage_exhausted,
+        attestation_required: cli.attestation_required,
     };
 
     let addr = SocketAddr::new(cli.host, cli.port);

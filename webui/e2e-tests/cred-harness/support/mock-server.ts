@@ -25,6 +25,8 @@ export interface MockConfig {
   drift?: boolean;
   failure?: boolean;
   usage_exhausted?: boolean;
+  /** Attestation-enforcing relying party: rejects non-attested soft passkeys. */
+  attestation_required?: boolean;
 }
 
 /** The provider-class login shapes the mock serves. */
@@ -69,6 +71,7 @@ export class CredMockServer {
     if (initial.drift) args.push('--drift');
     if (initial.failure) args.push('--failure');
     if (initial.usage_exhausted) args.push('--usage-exhausted');
+    if (initial.attestation_required) args.push('--attestation-required');
 
     const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -112,6 +115,7 @@ export class CredMockServer {
       drift: false,
       failure: false,
       usage_exhausted: false,
+      attestation_required: false,
       ...config,
     };
     const resp = await fetch(`${this.baseUrl}/api/config`, {

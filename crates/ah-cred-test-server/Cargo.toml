@@ -31,6 +31,17 @@ toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# Real WebAuthn relying-party verification (M3): the mock verifies genuine ES256
+# assertions produced by a CDP virtual authenticator / the soft-token signer, and
+# mints a managed-passkey keypair for the AH-managed-login-passkey ceremony.
+data-encoding = "2"
+# Genuine RFC 6238 TOTP verification against an enrolled seed (M3).
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha1 = "0.10"
+sha2 = { workspace = true }
+
 [dev-dependencies]
 reqwest = { workspace = true }
 tempfile = { workspace = true }

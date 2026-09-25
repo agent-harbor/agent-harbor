@@ -1727,6 +1727,22 @@ test-cred-mock-e2e:
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=cred-harness/playwright.config.ts
 
+# Credential-Automation M3: the AH-managed login-passkey ceremony under real
+# Chromium. Builds the ah-cred-test-server binary, then drives a CDP virtual
+# authenticator through the provider's WebAuthn login against the mock RP (no
+# WebUI servers, no network). Runs under Xvfb like the other browser e2e targets.
+test-cred-passkey-e2e:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cred-test-server --bin ah-cred-test-server
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    bin="$target_dir/debug/ah-cred-test-server"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_CRED_TEST_SERVER_BIN="$bin" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=cred-harness/playwright.config.ts \
+        e2e_ah_managed_login_passkey_unattended_login
+
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
 test-cloud-automation-chat-mock:
