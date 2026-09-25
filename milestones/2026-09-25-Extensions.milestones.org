@@ -56,9 +56,9 @@
 
 *** Deliverables
     - [ ] Rename `crates/ah-config-types/src/extras.rs` -> `src/extensions.rs` and update module exports in `mod.rs` / `lib.rs`.
-    - [ ] Update config structs to `ExtensionsConfig` with `#[serde(alias = "extras")]` so both `[extensions]` and `[extras]` parse cleanly.
-    - [ ] Support manifest discovery for `extension.toml` with fallback to `extra.toml`.
-    - [ ] Update config precedence tests and fixtures to test both canonical and alias names.
+    - [ ] Update config structs to `ExtensionsConfig` for `[extensions]` section without legacy aliases.
+    - [ ] Support manifest discovery for `extension.toml`.
+    - [ ] Update config precedence tests and fixtures to test `[extensions]`.
 
 *** Verification
     - test_name: cargo nextest run -p ah-config-types
@@ -94,7 +94,7 @@
     - crates/ah-extensions/src/lib.rs
     - crates/ah-extensions/tests/
 
-** M4: CLI Interface & Aliasing (`ah extensions` / `ah extras`)
+** M4: CLI Interface (`ah extensions`)
    :PROPERTIES:
    :status: planned
    :depends_on: M3
@@ -102,9 +102,9 @@
    :END:
 
 *** Deliverables
-    - [ ] In `crates/ah-cli/src/lib.rs`, declare `Extensions(extensions::ExtensionsArgs)` with `#[command(alias = "extras")]`.
+    - [ ] In `crates/ah-cli/src/lib.rs`, declare `Extensions(extensions::ExtensionsArgs)`.
     - [ ] Rename `crates/ah-cli/src/extras.rs` (or `crates/ah-cli/src/extras/`) -> `src/extensions/` and update command text/help strings.
-    - [ ] Keep backwards-compatible CLI alias `ah extras` invoking the same logic.
+    - [ ] Establish canonical CLI command `ah extensions` and remove legacy `ah extras` command.
     - [ ] Run CLI test suite.
 
 *** Verification
@@ -124,9 +124,9 @@
    :END:
 
 *** Deliverables
-    - [ ] Update route definitions in `crates/ah-rest-server` to `/api/v1/extensions`, keeping `/api/v1/extras` as an alias route.
+    - [ ] Update route definitions in `crates/ah-rest-server` to `/api/v1/extensions`.
     - [ ] Update cache directory resolution to `~/.agent-harbor/extensions/`.
-    - [ ] Ensure request payloads support both `extensions` and `extras` fields seamlessly.
+    - [ ] Ensure request payloads use `extensions` fields.
     - [ ] Run REST server test suite.
 
 *** Verification
