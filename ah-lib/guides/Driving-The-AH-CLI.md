@@ -22,8 +22,21 @@ alone:
 | agent-level events           | `ah session-file inspect-ahr <run_dir>/…/events.ahr`    |
 | live output                  | `tmux -L <socket> capture-pane -p -t <window>`          |
 
-Filter every read. `capture-pane -S -20 | tail`, `grep -oE` a bounded pattern,
-never a bare `cat` of a coordinator log.
+## Divert the log before you start
+
+Pass `--log-dir <dir>` (or `--log-file`) as a **global** flag, before the
+subcommand: `ah --log-dir /tmp/run-logs review …`. Tracing then goes to
+`<dir>/agent-harbor.log` (mode 0600) and stderr drops to nothing, leaving stdout
+as just the coordinates and results you wanted.
+
+`specs/Logging-Guidelines.md` is the authority: non-TUI binaries log to console by
+default and to file "when file options provided", so a wall of retry traces on
+stderr is the documented default, not a malfunction. Diverting it is one flag,
+and the file is still there when a failure needs reading. `--log-level` and
+`--log-format json` are available on the same struct.
+
+Filter every read regardless. `capture-pane -S -20 | tail`, `grep -oE` a bounded
+pattern, never a bare `cat` of a coordinator log.
 
 ## Liveness is not progress
 
