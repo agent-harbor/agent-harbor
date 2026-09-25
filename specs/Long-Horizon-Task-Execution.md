@@ -23,7 +23,7 @@ This specification defines the architecture and behaviors for:
 
 ## Goals
 
-- Enable agents to work autonomously on multi-day development tasks defined in [`.milestones.org`](../../ah-lib/specs/Milestones-Files.md) files.
+- Enable agents to work autonomously on multi-day development tasks defined in [`.milestones.org`](../ah-lib/specs/Milestones-Files.md) files.
 - Detect and recover from execution halts (deadlocks, interactive prompts, infinite loops, network timeouts).
 - Ensure code quality through multi-perspective automated review before milestone completion.
 - Integrate external research capabilities when implementation agents face difficulties.
@@ -260,7 +260,7 @@ Once the user has reviewed and prioritized the feature catalog:
 
 5. Acceptance criteria from feature files become verification entries in milestone files.
 
-See [Feature-Catalog.md](../../ah-lib/specs/Feature-Catalog.md) for the complete feature catalog format specification.
+See [Feature-Catalog.md](../ah-lib/specs/Feature-Catalog.md) for the complete feature catalog format specification.
 
 #### Research & Feature Discovery Prompts
 
@@ -783,7 +783,7 @@ PLANNING-strategy execution session that implements the milestones.
 See
 [Iterative-Planning.milestones.org](../milestones/Iterative-Planning.milestones.org)
 for the implementation campaign and the
-[Iterative Planning Pattern Guide](../../ah-lib/guides/Iterative-Planning-Pattern.md)
+[Iterative Planning Pattern Guide](../ah-lib/guides/Iterative-Planning-Pattern.md)
 for design rationale.
 
 The literal string `mode = "iterative-planning"` is mentioned here
@@ -1043,7 +1043,7 @@ workflow orchestration exposes the same choices for the phase loop
    (`rigid`) or deciding each step live (`agentic`), the Manager is given the
    automation SDK, the harness workspace (loop-driver code), the workflow
    examples, and the
-   [AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md), and
+   [AI Development Guide](../ah-lib/guides/AI-Development-Guide.md), and
    **authors a deterministic loop program** matched to the task, which then runs.
    This is [Transparent Workspace Mode](#transparent-workspace-mode)'s distinct
    capability — a _prompt-recognition_ step (recognize the task shape, emit a
@@ -1232,7 +1232,7 @@ The Manager Agent receives the full TypeScript workspace containing the
 harness implementations (`packages/cloud-harness/`, `packages/manager-harness/`,
 `packages/loop-driver/`). It can read and modify workflow code to adapt
 execution for the specific task. The agent also receives the
-[AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md)
+[AI Development Guide](../ah-lib/guides/AI-Development-Guide.md)
 for planning and implementation best practices.
 
 **Advantages:**
@@ -1282,7 +1282,7 @@ Both modes work with:
 ### Sub-Agent Milestone Execution
 
 An alternative to the full loop driver is the
-[sub-agent milestone execution](../../ah-lib/workflows/subagent-milestone-execution.md)
+[sub-agent milestone execution](../ah-lib/workflows/subagent-milestone-execution.md)
 pattern, where a supervising agent executes milestones using sub-agents in an
 implement-review-fix cycle. This is lighter-weight than the full harness and
 works well with local agents that support sub-agent spawning.
@@ -2064,7 +2064,7 @@ flowchart TD
 
 ### Milestone File Integration
 
-The loop driver orchestrates work through **milestone files** (`.milestones.org`) that track implementation progress. See [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) for the complete specification.
+The loop driver orchestrates work through **milestone files** (`.milestones.org`) that track implementation progress. See [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md) for the complete specification.
 
 Milestone files may be inline plans, indexed milestone wiki roots, or
 split-only milestone directories. For wiki inputs, the loop driver first
@@ -2783,7 +2783,7 @@ The next iteration addresses these limitations with a TypeScript-based loop driv
 - **Loop State in Files**: Strategy-specific state (iteration count, phase, custom config) stored in `.ah/loop-state/` directory as JSON files—not in the database.
 - **Loop Customization**: Start-Up Agent can modify loop implementation for task-specific patterns. The JSON/filesystem approach offers full flexibility for arbitrary customizations.
 
-See [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestones.org) for the detailed implementation plan.
+See [../milestones/Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon-Loop-Driver.plan.org) for the detailed implementation plan.
 
 ## Security Considerations
 
@@ -2814,15 +2814,15 @@ See [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestone
 
 ## References
 
-- [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) - Milestone file format specification for tracking implementation progress
+- [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md) - Milestone file format specification for tracking implementation progress
 - [Spec-Writing.md](Spec-Writing.md) - Automated specification writing process for SPEC_WRITING strategy
 - [Implementation-Agent.md](Implementation-Agent.md) - Implementation agent prompt specification
 - [Agent-Anti-Halting.md](Agent-Anti-Halting.md) - Anti-halting measures applied by infrastructure
 - [Code-Review-Agents/](Code-Review-Agents/) - Code review agent specifications
 - [Agent-Browsers/Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md) - Browser profile convention for authenticated research
 - [Browser-Automation/](Browser-Automation/) - Playwright automation for external AI services
-- [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestones.org) - Implementation status tracking
+- [../milestones/Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon-Loop-Driver.plan.org) - Implementation status tracking
 - [long-horizon-execution-gaps.milestones.org](../milestones/long-horizon-execution-gaps.milestones.org) - Implementation gaps milestones
 - [REST-Service/API.md](REST-Service/API.md) - REST API specification for session management
-- [AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md) - Planning and implementation best practices for agents
-- [Sub-Agent Milestone Execution](../../ah-lib/workflows/subagent-milestone-execution.md) - Lightweight sub-agent execution pattern
+- [AI Development Guide](../ah-lib/guides/AI-Development-Guide.md) - Planning and implementation best practices for agents
+- [Sub-Agent Milestone Execution](../ah-lib/workflows/subagent-milestone-execution.md) - Lightweight sub-agent execution pattern

@@ -1560,7 +1560,7 @@ resource-intent obligation **before** it allocates the workspace (so an
 interrupted prepare cannot leak — see
 [Task-Resource-Management.md](../Task-Resource-Management.md)), and it runs the
 `[branch]` pre/post-create lifecycle hooks (see
-[Configuration → `[branch]`](Configuration.md#branch-section)).
+[Configuration → `[branch]`](../Configuration.md#branch-section)).
 
 See also: [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md) for
 provider directory layouts and cleanup-token semantics.

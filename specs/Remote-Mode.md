@@ -286,6 +286,6 @@ Implementation tracking and verification criteria for Remote Mode live in:
 - [`CLI/session.md`](CLI/session.md) — Interactive session attach, view, and remote control CLI specification.
 - [`Agent-Harbor-GUI.md`](Agent-Harbor-GUI.md) — Desktop tray icon specification and `TrayActivity` contract.
 - [`Executor-Enrollment.md`](Executor-Enrollment.md) — Protocol for registering and authenticating worker nodes.
-- [`Fleet-Connect.md`](Fleet-Connect.md) — Cross-host networking, relay transports, and routing.
+- [`Fleet-Connect.milestones.org`](../milestones/Fleet-Connect.milestones.org) — Cross-host networking, relay transports, and routing.
 - [`Session-Lifecycle.md`](Session-Lifecycle.md) — Lifecycle events, dormancy, and delivery mechanics.
 - [`REST-Service/API.md`](REST-Service/API.md) — HTTP/REST API endpoints and schemas.

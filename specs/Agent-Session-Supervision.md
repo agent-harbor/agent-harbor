@@ -29,7 +29,7 @@ only need AH to reconnect.
 
 This specification defines the desired behavior. The implementation and
 verification sequence lives in
-[Agent-Session-Supervision.milestones.org](Agent-Session-Supervision.milestones.org).
+[Agent-Session-Supervision.milestones.org](../milestones/Agent-Session-Supervision.milestones.org).
 
 ## Relationship to resource and session lifetime
 
@@ -1227,7 +1227,7 @@ suite plus affected concrete campaigns to run again.
 ## 13. Verification requirements
 
 Tests follow
-[Designing Automated Tests](../../docs/contributors/Designing-Automated-Tests.md):
+[Designing Automated Tests](../docs/contributors/Designing-Automated-Tests.md):
 integration and end-to-end tests run the real AH CLI, daemon, REST server,
 database, recorder, workspace provider, service boundary, third-party agent
 binary, process tree, and filesystem. **Only the LLM API is mocked**, using the

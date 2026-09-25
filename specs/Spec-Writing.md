@@ -2771,7 +2771,7 @@ specs/deepspec-20251216-150000/
 
 ## References
 
-- [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) - Milestone file format specification
+- [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md) - Milestone file format specification
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Supervisor agent orchestration
 - [Scenario-Format.md](Scenario-Format.md) - Test scenario format
 - [Workflows.md](Workflows.md) - Workflow command specification

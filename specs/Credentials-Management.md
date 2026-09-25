@@ -1063,7 +1063,7 @@ Recommendations:
 ### Enterprise Credential Storage (policy override)
 
 Under an enterprise tenant policy (the offline-vault policy of
-[`Enterprise-Control-Plane.md`](../../platform/specs/Enterprise-Control-Plane.md) §2.2), the
+[`Enterprise-Control-Plane.md`](../platform/specs/Enterprise-Control-Plane.md) §2.2), the
 plaintext and persistent-home defaults above are **overridden** — they are the
 convenience posture for individual users, never the enterprise posture. When the
 active tenant enforces enterprise credential storage:

@@ -1221,7 +1221,7 @@ org|team|workspace|repo]` — write the `extensions.<name>.options.<key>` keys i
 
 ## Testing Strategy
 
-Per [Designing-Automated-Tests](../../docs/contributors/Designing-Automated-Tests.md):
+Per [Designing-Automated-Tests](../docs/contributors/Designing-Automated-Tests.md):
 land tests at the lowest meaningful layer, add non-negotiable
 higher-layer coverage, and stay deterministic by mocking **only the
 LLM** — everything else (CLI, launch, materialization, credential

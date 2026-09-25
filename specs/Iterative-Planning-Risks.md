@@ -13,7 +13,7 @@ companion documents are
 (the milestone plan),
 [`Iterative-Planning-Decisions.md`](Iterative-Planning-Decisions.md)
 (the design decisions this risk register assumes), and
-[`../../ah-lib/guides/Iterative-Planning-Pattern.md`](../../ah-lib/guides/Iterative-Planning-Pattern.md)
+[`../ah-lib/guides/Iterative-Planning-Pattern.md`](../ah-lib/guides/Iterative-Planning-Pattern.md)
 (the design rationale behind the mitigations).
 
 ## R1. Reviewer hallucination
@@ -152,6 +152,6 @@ so all three frontends (CLI, TUI, WebUI) report consistently.
 - [`Iterative-Planning.md`](Iterative-Planning.md) — the user-facing
   spec where the exit-code mapping and `--no-final-review` flag are
   documented
-- [`../../ah-lib/guides/Iterative-Planning-Pattern.md`](../../ah-lib/guides/Iterative-Planning-Pattern.md)
+- [`../ah-lib/guides/Iterative-Planning-Pattern.md`](../ah-lib/guides/Iterative-Planning-Pattern.md)
   — the design rationale behind discovery-first, two-reviewer
   parallel review, and trust-but-verify

@@ -679,7 +679,7 @@ The combined design (this doc + REST-Service §"Credential bootstrap"
 ## 11. Execution principal context and epoch threading
 
 The enterprise `access_epoch` barrier defined in
-[Enterprise-Control-Plane.md §1.2](../../platform/specs/Enterprise-Control-Plane.md)
+[Enterprise-Control-Plane.md §1.2](../platform/specs/Enterprise-Control-Plane.md)
 is the keystone of deprovisioning: one monotonic integer per
 `(tenant, principal)` that every token, session, and permit carries
 and that every service compares before honoring a request. That
@@ -741,7 +741,7 @@ ingress even when the epoch still matches.
 ## See also
 
 - [REST-Service/API.md §"Credential bootstrap for cloud VM images"](REST-Service/API.md#credential-bootstrap-for-cloud-vm-images) — server-side contract.
-- [Enterprise-Control-Plane.md §1.2](../../platform/specs/Enterprise-Control-Plane.md) — the `access_epoch` keystone this section threads into the fleet.
+- [Enterprise-Control-Plane.md §1.2](../platform/specs/Enterprise-Control-Plane.md) — the `access_epoch` keystone this section threads into the fleet.
 - [Cloud-VM-Adapters.md §"`provision.bootstrap`"](Cloud-VM-Adapters.md#provisionbootstrap--per-instance-credential-injection) — adapter-protocol-level shape.
 - [Cloud-VM-Adapter-Protocol.md](Cloud-VM-Adapter-Protocol.md) §3.2 and §4.1 — wire-level protocol with new capability bits.
 - [Executor-Enrollment.md](Executor-Enrollment.md) — long-lived QUIC channel after enrollment completes.

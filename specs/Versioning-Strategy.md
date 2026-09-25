@@ -272,4 +272,4 @@ The build number is managed separately and increments with each release:
 - [Semantic Versioning 2.0.0](https://semver.org/)
 - [Conventional Commits](https://www.conventionalcommits.org/)
 - [Apple Version Numbering](https://developer.apple.com/library/archive/technotes/tn2420/_index.html)
-- [Release Checklist](../../docs/Release-Checklist.md)
+- [Release Checklist](../docs/Release-Checklist.md)

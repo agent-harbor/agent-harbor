@@ -251,7 +251,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: An Emacs Org-mode file (`.milestones.org`) that tracks the implementation progress of an Agent Harbor initiative. Contains milestones with deliverables, verification criteria, implementation details, and outstanding tasks.
 - **Code**: Validated by `ah lint` (dispatched by `.milestones.org` extension), also run by the pre-commit hook.
-- **Notes**: See [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md). Formerly called "status files" with the `.status.org` extension.
+- **Notes**: See [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md). Formerly called "status files" with the `.status.org` extension.
 
 ## Workspace & Storage
 

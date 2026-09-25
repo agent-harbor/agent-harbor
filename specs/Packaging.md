@@ -1124,7 +1124,7 @@ onboarding presentation is in [User-Onboarding.md](User-Onboarding.md).
 
 ### Milestones
 
-See Packaging.milestones.org:
+See ../milestones/Packaging.plan.org:
 
 - **M27**: Install Script macOS Daemon Integration
 - **M28**: Centralize Onboarding Logic in ah-core
@@ -1990,7 +1990,7 @@ The host app entitlements include Electron-specific exceptions for the V8 JavaSc
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.
 The `fskit.fsmodule` entitlement may also require approval (FSKit is new as of
-macOS 15.4). See M9 in [Packaging.milestones.org](Packaging.milestones.org) for the approval
+macOS 15.4). See M9 in [../milestones/Packaging.plan.org](../milestones/Packaging.plan.org) for the approval
 process.
 
 **Electron build signing architecture (inside-out, per Apple TN2206):**

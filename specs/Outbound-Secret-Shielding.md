@@ -93,7 +93,7 @@ Shielding behavior is selected by the session's **trust class**, which is fixed 
 launch and (for third-party grants) is part of the non-overridable policy floor
 (see [AHR-Event-Fusion → Monitoring Modes and Capabilities](AHR-Event-Fusion.md#monitoring-modes-and-capabilities)
 and
-[Third-Party-Web-Integration → policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)).
+[Third-Party-Web-Integration → policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)).
 
 | Trust class            | Agent sees cleartext?             | Response rehydration-to-agent | Secret resolution point                             |
 | ---------------------- | --------------------------------- | ----------------------------- | --------------------------------------------------- |

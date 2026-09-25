@@ -82,7 +82,7 @@ mechanism, one composition mechanism, and a short catalog of extension points.
 ## Status and Stability
 
 - **Feature-gated.** The framework is enabled by an experimental
-  [config-core](../../crates/config-core) flag (`experimental.plugins`), off by
+  [config-core](../crates/config-core) flag (`experimental.plugins`), off by
   default. Only opted-in deployments load plugins, so churn never touches the
   default product.
 - **Versioned and negotiated.** The host protocol, every extension-point
@@ -182,7 +182,7 @@ extension may bundle:
 
 Installing an extension installs each part into the right place: plugins into the
 Plugin Host, agent skills/plugins into the agent adapter layer
-([`ah-agents`](../../crates/ah-agents)). So one marketplace entry — say a
+([`ah-agents`](../crates/ah-agents)). So one marketplace entry — say a
 `repo-stats` extension — can ship both the repo-stats UI plugin _and_ a companion
 agent skill that teaches a coding agent to query those stats. This spec covers
 the plugin part; the extension manifest that lists an extension's parts is the unified
@@ -220,7 +220,7 @@ a pure `[[ui_plugins]]` extension is workspace-surface-only.
   the WebUI browser context — the browser only ever receives host-mediated
   frames.
 - **Transport reuse.** WebUI frames and events ride the existing
-  [`js-libs/sse-client`](../../js-libs/sse-client) + `ah-rest-server` WebSocket
+  [`js-libs/sse-client`](../js-libs/sse-client) + `ah-rest-server` WebSocket
   fan-out; a single connection multiplexes all panels, demuxed by contribution
   id. TUI frames feed the existing `ah-tui` ratatui render loop.
 - **Supervision.** The host starts under core supervision, restarts crashed
@@ -262,7 +262,7 @@ The host defines four kinds. They share the frame/compositing model and differ i
   feed** (commercial, platform-gated), a review surface adjacent to the existing
   Prompt Feed. The host owns ordering, virtualization, and accessibility, and
   **sanitizes** item text — extending the existing
-  [`activity_feed_sanitization`](../../crates/ah-tui/tests/activity_feed_sanitization.rs)
+  [`activity_feed_sanitization`](../crates/ah-tui/tests/activity_feed_sanitization.rs)
   discipline to plugin content. A plugin _may_ supply a size-limited per-item
   frame, but never controls where the item sorts.
 - **`slot`** is a tiny box in a host-managed inline location.
@@ -329,8 +329,8 @@ enforced at the boundary.
   hands the consumer a **registry handle** (`forges.detect(repo) → [provider…]`)
   — the same "registry of typed provider adapters with runtime detection"
   idiom the Rust core already uses in
-  [`cloud-providers`](../../crates/cloud-providers) (`ProviderRegistry`) and
-  [`ah-agents`](../../crates/ah-agents) (`AgentExecutor`), lifted into the
+  [`cloud-providers`](../crates/cloud-providers) (`ProviderRegistry`) and
+  [`ah-agents`](../crates/ah-agents) (`AgentExecutor`), lifted into the
   plugin layer.
 - **Brokering + credential ownership.** Cross-plugin calls route through the
   host, never peer-to-peer, so the host enforces capability scoping and rate
@@ -353,7 +353,7 @@ granted at install; "trusted-ish" still means _scoped_.
 
 | Capability   | Grants                                                                                                               | Backed by                                           |
 | ------------ | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `data.read`  | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range | [`ah-analytics`](../../crates/ah-analytics) views   |
+| `data.read`  | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range | [`ah-analytics`](../crates/ah-analytics) views      |
 | `timeseries` | A plugin-namespaced append/query time-series store; host owns retention + rollup                                     | `ah-analytics` substrate (plugin-namespaced series) |
 | `secrets`    | Named secrets from the host secret store (e.g. `github_token`)                                                       | Host secret store                                   |
 | `network`    | Egress to an allow-listed host set                                                                                   | Host egress proxy                                   |

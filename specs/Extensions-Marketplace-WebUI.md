@@ -31,9 +31,9 @@ free and OSS Extensions. The commercial edition additionally unlocks buying paid
 Extensions and administering orgs other than the local one.
 
 Commercial surfaces are wrapped in the existing
-[`PlatformOnly`](../../webui/app/src/components/platform/PlatformOnly.tsx)
+[`PlatformOnly`](../webui/app/src/components/platform/PlatformOnly.tsx)
 guard (`<PlatformOnly feature="…" featureLabel="…">`), which renders its
-children when the named [`PlatformContext`](../../webui/app/src/contexts/PlatformContext.tsx)
+children when the named [`PlatformContext`](../webui/app/src/contexts/PlatformContext.tsx)
 capability flag is `true` and an `UpgradeCTA` otherwise. In the OSS/local
 capability payload every commercial flag defaults to `false`, so the guard
 degrades the commercial surface to an upgrade CTA while the OSS framework
@@ -67,7 +67,7 @@ tenant-zero.
 ### Migration: re-gating `portal/marketplace.tsx`
 
 Today
-[`portal/marketplace.tsx`](../../webui/app/src/routes/portal/marketplace.tsx)
+[`portal/marketplace.tsx`](../webui/app/src/routes/portal/marketplace.tsx)
 wraps the **whole** marketplace route in `<PlatformOnly feature="billing">`,
 so the OSS edition shows only an `UpgradeCTA` for the entire marketplace and
 the real `MarketplacePage` (catalog load, entitlement state, Stripe
@@ -334,12 +334,12 @@ gating primitives:
   owns catalog load, schema-driven form state, scope selection, and default-set
   edits. No surface embeds fetch logic inline.
 - **PlatformContext capability gating.** Commercial surfaces read
-  [`PlatformContext`](../../webui/app/src/contexts/PlatformContext.tsx) via
+  [`PlatformContext`](../webui/app/src/contexts/PlatformContext.tsx) via
   `usePlatform()` and gate on the exact flags named in the boundary table
   (`billing`, `commercialAnalytics` + `experimentalPlugins`). In the OSS/local
   payload these default to `false`.
 - **`PlatformOnly` boundary.** Commercial surfaces are wrapped in
-  [`PlatformOnly`](../../webui/app/src/components/platform/PlatformOnly.tsx),
+  [`PlatformOnly`](../webui/app/src/components/platform/PlatformOnly.tsx),
   which renders the commercial child when the capability is `true` and an
   `UpgradeCTA` otherwise.
 - **OSS framework vs commercial component.** The **OSS framework component +
@@ -350,7 +350,7 @@ gating primitives:
   `PlatformOnly`** for exactly the paid-purchase / entitlement flow, the
   commercial `activity-feed` surface, and the multi-tenant-admin scoping. This
   is the re-gate of today's whole-route `PlatformOnly` in
-  [`portal/marketplace.tsx`](../../webui/app/src/routes/portal/marketplace.tsx):
+  [`portal/marketplace.tsx`](../webui/app/src/routes/portal/marketplace.tsx):
   the OSS framework becomes the always-rendered default, and only the
   commercial bits stay gated.
 

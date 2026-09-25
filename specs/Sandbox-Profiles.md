@@ -35,7 +35,7 @@ Named, versioned confinement profiles (enforceable, conformance‑gated):
   network, or ptrace and are therefore not a sufficient boundary for untrusted-site-driven
   prompts). This is a **named, versioned** profile with **exact per-OS implementations** and
   a **required conformance artifact**; it enforces the concrete minimum profile mandated by
-  [Third-Party-Web-Integration.md → Host-execution confinement for third-party grants](../../platform/specs/Third-Party-Web-Integration.md#host-execution-confinement-for-third-party-grants):
+  [Third-Party-Web-Integration.md → Host-execution confinement for third-party grants](../platform/specs/Third-Party-Web-Integration.md#host-execution-confinement-for-third-party-grants):
   - **No host home / user-profile mount** — `$HOME`, `~/.ssh`, `~/.aws`, keychains and
     other user profiles are not present in the sandbox filesystem view.
   - **Scratch-only filesystem** — fresh ephemeral writable scratch + read-only minimal

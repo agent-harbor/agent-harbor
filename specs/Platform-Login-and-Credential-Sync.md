@@ -53,7 +53,7 @@ that can decrypt a secret.
 - Replacing platform user authentication (email/password, passkey, OAuth, SSO,
   JWT) — that already exists in the `platform/` submodule
   ([Platform-Commercial.md](Platform-Commercial.md),
-  [Platform-Hosted-Front-Door-and-Identity.md](./Platform-Hosted-Front-Door-and-Identity.md)).
+  [Platform-Hosted-Front-Door-and-Identity.md](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md)).
   `ah login` _consumes_ it.
 - Replacing executor enrollment / mTLS identity (`ah enroll`,
   `ah-identity-provider`) — that is machine-to-control-plane PKI, a separate
@@ -96,7 +96,7 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
 
 1. **Authenticate to the platform.** The CLI does not invent a parallel identity
    system — it consumes the platform's existing login options
-   ([Platform-Hosted-Front-Door-and-Identity.md](./Platform-Hosted-Front-Door-and-Identity.md):
+   ([Platform-Hosted-Front-Door-and-Identity.md](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md):
    email/password, passkeys/WebAuthn, social OAuth, enterprise OIDC/SAML SSO, 2FA)
    and obtains a platform access + refresh token stored via `ah-rest-client`'s
    `AuthMethod::Bearer`. Two acquisition modes:
@@ -356,7 +356,7 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   `authenticatorData`, not `clientExtensionResults`; and only a non-replaceable unlock
   root ensures the code that handles the unlocked key is not silently swappable. Domain-
   separated `salt`/`info` labels are not by themselves a boundary. See
-  [Third-Party-Web-Integration.md](../../platform/specs/Third-Party-Web-Integration.md)
+  [Third-Party-Web-Integration.md](../platform/specs/Third-Party-Web-Integration.md)
   (Transport B PRF separation).
   **Passkey-PRF unlock is strictly device-bound and cannot bootstrap a new
   device.** Because the RUK combines the PRF output with a **non-exportable,
@@ -699,7 +699,7 @@ never written in plaintext to config; only wrapped blobs and non-secret metadata
 ### Enterprise credential-storage policy (override)
 
 An enterprise tenant policy — the offline-vault policy of
-[`Enterprise-Control-Plane.md`](../../platform/specs/Enterprise-Control-Plane.md)
+[`Enterprise-Control-Plane.md`](../platform/specs/Enterprise-Control-Plane.md)
 §2.2 — **overrides** the individual-user storage defaults (plaintext registry
 entries and long-lived persistent native credential files are the personal-use
 posture, never the enterprise posture). Under enterprise credential storage:
@@ -716,7 +716,7 @@ posture, never the enterprise posture). Under enterprise credential storage:
   revocation is upstream rotation**: the deprovision cascade eagerly drives the
   `rotation_required` path (see [Membership and rotation](#membership-and-rotation))
   for every cached or team-shared credential. The [ECP erasure
-  inventory](../../platform/specs/Enterprise-Control-Plane.md) §5.2 enumerates the
+  inventory](../platform/specs/Enterprise-Control-Plane.md) §5.2 enumerates the
   per-store erasure obligations these caches carry.
 
 The individual-user defaults in

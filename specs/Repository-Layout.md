@@ -2,7 +2,7 @@
 
 This document is a **comprehensive inventory** of the agent-harbor monorepo as of SC34. It lists every directory at the top level, every crate in the Rust workspace, and the major non-Rust sub-projects (TypeScript packages, packaging trees, test harnesses, the commercial `platform/` submodule). It is intentionally long: the goal is for someone touching the repo for the first time to be able to locate any subsystem from this single file.
 
-Cross-references: see [CLI.md](CLI.md) for the user-facing command surface, [Sandbox-Profiles.md](Sandbox-Profiles.md) for isolation profiles, [Cloud-VM-Bootstrap-Wire.plan.org](../Internal/Cloud-VM-Bootstrap-Wire.plan.org) for the bootstrap pipeline that SC13/BI1 — BI4 implement, [Multi-OS-Testing.md](Multi-OS-Testing.md) for the fleet stack, and `specs/Editor-Support/` for the IDE plugin layer.
+Cross-references: see [CLI.md](CLI.md) for the user-facing command surface, [Sandbox-Profiles.md](Sandbox-Profiles.md) for isolation profiles, [Cloud-VM-Bootstrap-Wire.plan.org](../milestones/Cloud-VM-Bootstrap-Wire.plan.org) for the bootstrap pipeline that SC13/BI1 — BI4 implement, [Multi-OS-Testing.md](Multi-OS-Testing.md) for the fleet stack, and `specs/Editor-Support/` for the IDE plugin layer.
 
 ### Principles
 
@@ -516,7 +516,7 @@ Build/distribution:
 
 ### IDE plugins structure
 
-`ide-plugins/` holds editor extensions. See `specs/Editor-Support/` for per-editor PRDs and the shared overview. Architectural cross-reference: [`docs/Component-Architecture.md` §1.5](../../docs/Component-Architecture.md) enumerates each extension's activation events, module layout, and AHR-event consumption.
+`ide-plugins/` holds editor extensions. See `specs/Editor-Support/` for per-editor PRDs and the shared overview. Architectural cross-reference: [`docs/Component-Architecture.md` §1.5](../docs/Component-Architecture.md) enumerates each extension's activation events, module layout, and AHR-event consumption.
 
 - `ide-plugins/shared/codegen/` — TS schema → Elisp `cl-defstruct` / Lua tables generator. Schemas from `webui/shared/` plus editor-specific ViewModels from `ide-plugins/{emacs,nvim}/viewmodel-src/` are compiled into each plugin's `src-generated/` / `lua-generated/`.
 - `ide-plugins/shared/viewmodel-sidecar/` — Node/Bun runtime hosting editor-specific ViewModel _behaviour_ (not just schemas) for Emacs and Neovim, exposed over JSON-RPC. Neovim/Emacs runtime calls into it for non-hot-path logic.

@@ -81,11 +81,11 @@ existing session event stream and [AHR](Session-Lifecycle.md) recording.
 - The multi-participant delivery/prompt-engineering model — owned by
   [Multi-Participant Sessions](Multi-Participant-Sessions.md).
 - Embedding a session inside a third-party website — owned by [Third-Party Web
-  Integration](../../platform/specs/Third-Party-Web-Integration.md); Session
+  Integration](../platform/specs/Third-Party-Web-Integration.md); Session
   Sharing may reuse its origin-isolation patterns for anonymous viewers but is a
   first-party feature.
 - Org/tenant membership management and SSO — owned by [Platform Hosted Front Door
-  and Identity](../../platform/specs/Platform-Hosted-Front-Door-and-Identity.md).
+  and Identity](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md).
 
 ## Sharing Modes
 
@@ -359,7 +359,7 @@ spawned by a server), and the local daemon owns the authoritative recording
 (`recording.ahr` + `events.ahr`). The leader's viewer holds the full
 [`TerminalState`](ah-agent-record.md) — the `Data` / `Snapshot` / `Resize` event
 stream replayed as in
-[`crates/ah-tui/src/replay.rs`](../../crates/ah-tui/src/replay.rs) — so
+[`crates/ah-tui/src/replay.rs`](../crates/ah-tui/src/replay.rs) — so
 snapshot-moment scrubbing (`navigate_to_previous/next_snapshot` over
 `all_snapshots()`) is a local scroll with no round-trip. The leader only **reports**
 events to the server; it never asks the server to render its own history.
@@ -373,7 +373,7 @@ authoritative or still-live state lives there. Concretely, for the native
 [`ah session view`](CLI.md#ah-session-view) follower and the read-only viewer:
 
 - The **live terminal** rides the low-latency passthrough follower
-  ([`ah_passthrough_protocol`](../../crates/ah-passthrough-protocol/src/lib.rs)):
+  ([`ah_passthrough_protocol`](../crates/ah-passthrough-protocol/src/lib.rs)):
   `PtyData` (live + a backlog window) + `Resize`, forwarded into the grid via
   `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path.
 - The **snapshot-moment index** and **scrubbing** are RPCs, because the passthrough
@@ -583,12 +583,12 @@ top.
   users_; **enabling _Anyone with the link_ is an explicit tenant opt-in**, and
   enterprise tenants may forbid it entirely or require it to carry a mandatory TTL.
   This keeps the strong tenant-isolation posture
-  ([Enterprise-Control-Plane](../../platform/specs/Enterprise-Control-Plane.md))
+  ([Enterprise-Control-Plane](../platform/specs/Enterprise-Control-Plane.md))
   intact: cross-org reach is only ever a deliberate, scoped, auditable grant, never an
   ambient capability. (A single-server OSS deployment has one trust domain, so this
   ceiling is an operator config rather than a multi-tenant boundary.)
 - **Enforced SSO / domain policy.** For `signed_in`/`org_members` scopes the
-  platform's [front-door identity](../../platform/specs/Platform-Hosted-Front-Door-and-Identity.md)
+  platform's [front-door identity](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md)
   and any enforced-SSO gate apply to the grantee's login as usual.
 - **Managed identity + metering.** The platform resolves grantee identity through its
   hosted directory and meters concurrent external viewers/drivers for billing; see
@@ -601,15 +601,15 @@ what a deployment allows is the operator's config. On the hosted platform, read-
 sharing within the org is available on all paid tiers, while **external** (_Anyone
 with the link_) sharing and **collaborative / moderated driving** are gated by the
 commercial tier and per-tenant policy (see
-[Platform-Commercial](../../platform/specs/Platform-Commercial.md) §Pricing Tiers);
+[Platform-Commercial](../platform/specs/Platform-Commercial.md) §Pricing Tiers);
 concurrent external viewers/drivers may be metered.
 
 ## Deployment: OSS Server and the Hosted Platform
 
 Session Sharing follows Agent Harbor's [open-core
-boundary](../../platform/specs/Platform-Commercial.md#server-open-core-boundary-durable-execution--ha)
+boundary](../platform/specs/Platform-Commercial.md#server-open-core-boundary-durable-execution--ha)
 and the WebUI [Feature-Slots
-pattern](../../platform/specs/Platform-Commercial.md#architectural-separation--feature-slots-pattern):
+pattern](../platform/specs/Platform-Commercial.md#architectural-separation--feature-slots-pattern):
 the **mechanism ships in the AGPL server**; the **commercial package adds the
 managed, at-scale, multi-tenant layer**.
 
@@ -707,7 +707,7 @@ filter applied when the caller is a share grantee rather than a member.
 ## Testing
 
 Sharing is validated with scenario-based E2E tests per [Designing Automated
-Tests](../../docs/contributors/Designing-Automated-Tests.md), extending the [Scenario
+Tests](../docs/contributors/Designing-Automated-Tests.md), extending the [Scenario
 Format](Scenario-Format.md#multi-participant-session-events) with `shareCreate` /
 `shareRevoke`, `viewerAttach` / `viewerDetach`, `participantJoin` /
 `participantControl`, and the moderated-driving `suggestPropose` / `suggestResolve`
@@ -734,12 +734,12 @@ stream, approval queue, and audit run under test, and `assert.roster` /
   and the timeline components the viewer reuses.
 - [`Handling-AH-URL-Scheme.md`](Handling-AH-URL-Scheme.md) — the declarative
   permalink/deep-link conventions.
-- [`Platform-Commercial.md`](../../platform/specs/Platform-Commercial.md) — RBAC,
+- [`Platform-Commercial.md`](../platform/specs/Platform-Commercial.md) — RBAC,
   tiers, entitlement, and the portal this ships in.
-- [`Platform-Hosted-Front-Door-and-Identity.md`](../../platform/specs/Platform-Hosted-Front-Door-and-Identity.md),
-  [`Enterprise-Control-Plane.md`](../../platform/specs/Enterprise-Control-Plane.md)
+- [`Platform-Hosted-Front-Door-and-Identity.md`](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md),
+  [`Enterprise-Control-Plane.md`](../platform/specs/Enterprise-Control-Plane.md)
   — identity, enforced SSO, and tenant-isolation the capability grant composes with.
-- [`Third-Party-Web-Integration.md`](../../platform/specs/Third-Party-Web-Integration.md)
+- [`Third-Party-Web-Integration.md`](../platform/specs/Third-Party-Web-Integration.md)
   — the external-origin viewer patterns reused for anonymous read-only views.
 - [`AgentHarborFS/Cross-Machine-Branch-Sharing.md`](AgentHarborFS/Cross-Machine-Branch-Sharing.md)
   — the distinct branch/snapshot share the top-bar menu also surfaces.

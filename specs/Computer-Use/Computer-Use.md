@@ -511,7 +511,7 @@ Appium is session-scoped, supervised by a host-level session manager:
 
 ### Isolated Agent Desktop Sessions
 
-Agents run in **separate desktop sessions** to avoid interfering with the user's normal work. This extends the nested compositor pattern already used for headless browser automation (see [Browser-Automation — Headless Operation](Browser-Automation/README.md#headless-operation--nested-compositors)) to all agent desktop work, including when a display is available.
+Agents run in **separate desktop sessions** to avoid interfering with the user's normal work. This extends the nested compositor pattern already used for headless browser automation (see [Browser-Automation — Headless Operation](../Browser-Automation/README.md#headless-operation--nested-compositors)) to all agent desktop work, including when a display is available.
 
 #### Session Creation Options by Platform
 
@@ -673,7 +673,7 @@ The automation system supports a login-continuation workflow:
 
 Linux may add an optional machine-local automation profile store using `--password-store=basic` for agent-managed automation profiles. This is a convenience feature only and is not part of the required cross-platform contract.
 
-See [Agent-Browser-Profiles](../Agent%20Browsers/Agent-Browser-Profiles.md) for the existing profile convention.
+See [Agent-Browser-Profiles](../Agent-Browsers/Agent-Browser-Profiles.md) for the existing profile convention.
 
 ### Session Recording
 
@@ -753,7 +753,7 @@ VNC/noVNC is downgraded to a **Linux-only diagnostic fallback**. It is no longer
 
 - **Linux**: wayvnc attaches to the agent's wlroots compositor for diagnostic use.
 
-See [Browser-Automation — User Intervention](Browser-Automation/README.md#user-intervention--remote-display) for the existing remote display infrastructure.
+See [Browser-Automation — User Intervention](../Browser-Automation/README.md#user-intervention--remote-display) for the existing remote display infrastructure.
 
 #### Human-attention handoff API
 
@@ -987,7 +987,7 @@ The following questions from earlier drafts have been resolved:
 ### Related Specifications
 
 - [Browser-Automation](../Browser-Automation/README.md) — Web application automation via Playwright
-- [Agent-Browser-Profiles](../Agent%20Browsers/Agent-Browser-Profiles.md) — Profile management for persistent sessions
+- [Agent-Browser-Profiles](../Agent-Browsers/Agent-Browser-Profiles.md) — Profile management for persistent sessions
 - [Cloud-Automation](../../milestones/Cloud-Automation.status.md) — Cloud agent integration status
 - [CLI](../CLI.md) — Command-line interface specification
 - [Configuration](../Configuration.md) — Configuration system

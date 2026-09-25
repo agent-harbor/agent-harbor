@@ -177,4 +177,4 @@ user sees what to do rather than a broken panel.
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
 - [Spec-Writing.md](Spec-Writing.md)
 - [Milestones-Files.md](Milestones-Files.md)
-- [Feature-Catalog.md (agent-facing spec)](../../ah-lib/specs/Feature-Catalog.md)
+- [Feature-Catalog.md (agent-facing spec)](../ah-lib/specs/Feature-Catalog.md)

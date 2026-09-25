@@ -636,7 +636,7 @@ If `fetch-installassistant.py` fails to find version:
 ### Internal Documentation
 
 - [ADR-macOS-Installation-Images.md](./ADR-macOS-Installation-Images.md) - IPSW vs Catalog decision
-- [YAML-AUTOMATION-SCHEMA.md](../../nix/vm-recipes/configs/YAML-AUTOMATION-SCHEMA.md) - Automation format spec
+- `YAML-AUTOMATION-SCHEMA.md` - Automation format spec
 - [VM-Recipes-for-Multi-OS-Testing.status.md](../../milestones/VM-Recipes-for-Multi-OS-Testing.status.md) - Implementation status
 
 ## Changelog

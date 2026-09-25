@@ -16,7 +16,7 @@ The extension targets stock VS Code, VSCodium, Cursor, and Windsurf — anything
 
 - Engineers monitoring or steering agent work never have to leave VS Code to do the routine operations they would otherwise do in the WebUI. [status:proposed]
 - A single source of truth for the activity-timeline UI: the SolidJS components live in `webui/app/src/components/task-details/`, and both the WebUI and the extension consume them. [status:proposed]
-- A single source of truth for the data model: both clients consume `@agent-harbor/rest-client` and `@agent-harbor/sse-client` from [`js-libs/`](../../../js-libs/). [status:proposed]
+- A single source of truth for the data model: both clients consume `@agent-harbor/rest-client` and `@agent-harbor/sse-client` from [`js-libs/`](../../js-libs/). [status:proposed]
 - Switching the focused task gives the user a coherent branch-rooted editor surface for that task, including file explorer, git/SCM state, terminal CWD, and search scope. [status:proposed]
 - Works against a locally running `ah webui` daemon on macOS, Linux, and Windows. [status:proposed]
 
@@ -187,7 +187,7 @@ The extension is split into two processes, joined by VS Code's webview message c
 
 ### Shared code with the WebUI [status:proposed]
 
-The repository will grow a new package `webui/shared/` (already scaffolded — see [webui/shared/](../../../webui/shared/)) that exports:
+The repository will grow a new package `webui/shared/` (already scaffolded — see [webui/shared/](../../webui/shared/)) that exports:
 
 - **ViewModels** — moved from `webui/app/src/viewmodel/` into the shared package. The shared package depends only on SolidJS, `@agent-harbor/rest-client`, `@agent-harbor/sse-client`, and `effect`. No SolidStart, no Vite-server-only modules, no Node-only modules.
 - **Pure-Solid components** — moved from `webui/app/src/components/task-details/` and `webui/app/src/components/task-feed/` into the shared package, _with_ a small carve-out for components that pull in SolidStart-only modules (which stay app-only and are wrapped by the app, not consumed by the extension).
@@ -695,7 +695,7 @@ it('new task appears in the accordion and streams events', async () => {
 Layer-2 tests run in one of two backing modes, chosen per spec file:
 
 - **`webui-mock-server` mode** (fast, used by `specs/smoke/*`): the existing [`webui/mock-server/`](../../webui/mock-server/) is spawned by a WDIO before-all fixture. Suitable for verifying activation, command registration, and "the sidebar mounts and renders three hard-coded tasks" — i.e. tests where the daemon contract is the _only_ thing being exercised and the test does not need realistic agent activity.
-- **Scenario-driven mode** (canonical for `specs/ui/*`, `specs/workspace/*`, `specs/scm/*`, `specs/uri/*`, `specs/deep/*`): mirrors the [Editor Support testing architecture](Editor-Support.md#layer-2--scenario-driven-host-integration-tests-statusproposed) and the project's [Unified E2E pattern](../../../tests/unified-e2e/Unified-E2E-Test-Design.md). The before-all fixture spawns a **real `ah webui` daemon** plus a **real `LlmMockServer`** loaded with a [scenario YAML](../Scenario-Format.md) file from the shared `tests/ide-e2e/scenarios/` library, plus optional fleet executors. The test posts one kick-off prompt via `POST /api/v1/tasks`, then drives the editor and asserts on the rendered surface. All agent activity the sidebar consumes is the result of real production code reacting to the scripted LLM responses.
+- **Scenario-driven mode** (canonical for `specs/ui/*`, `specs/workspace/*`, `specs/scm/*`, `specs/uri/*`, `specs/deep/*`): mirrors the [Editor Support testing architecture](Editor-Support.md#layer-2--scenario-driven-host-integration-tests-statusproposed) and the project's [Unified E2E pattern](../../tests/unified-e2e/Unified-E2E-Test-Design.md). The before-all fixture spawns a **real `ah webui` daemon** plus a **real `LlmMockServer`** loaded with a [scenario YAML](../Scenario-Format.md) file from the shared `tests/ide-e2e/scenarios/` library, plus optional fleet executors. The test posts one kick-off prompt via `POST /api/v1/tasks`, then drives the editor and asserts on the rendered surface. All agent activity the sidebar consumes is the result of real production code reacting to the scripted LLM responses.
 
 The scenario YAML library is **shared across the VS Code, Emacs, and Vim test suites**. Adding a scenario benefits every editor; the WDIO suite consumes it via a small TypeScript wrapper around the same Rust harness the Vim/Emacs suites use (the wrapper spawns the harness as a subprocess and reads the daemon endpoint back over JSON-RPC).
 

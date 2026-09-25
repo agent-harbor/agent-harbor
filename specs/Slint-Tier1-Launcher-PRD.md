@@ -36,7 +36,7 @@ separate transcription or routing implementation.
   [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) - visual
   alignment target.
 - **Visual design iteration**:
-  [Visual-Design-Iteration.md](../../ah-lib/guides/Visual-Design-Iteration.md) -
+  [Visual-Design-Iteration.md](../ah-lib/guides/Visual-Design-Iteration.md) -
   screenshot-driven review loop.
 - **Linux audio/shortcut research**:
   [Linux-Desktop-Audio-Entry.md](../docs/research/Linux-Desktop-Audio-Entry.md) -
@@ -49,10 +49,10 @@ separate transcription or routing implementation.
   [Auto-Daemonization.status.md](../milestones/Auto-Daemonization.status.md) - daemon and M12
   implementation tracker.
 - **Web chat command path**:
-  [Ask-Expert-Command.md](../../docs/Ask-Expert-Command.md) - supported service,
+  [Ask-Expert-Command.md](../docs/Ask-Expert-Command.md) - supported service,
   profile, streaming, and timeout concepts.
 - **Chat adapter capabilities**:
-  [Extending-Chat-Adapters.md](../../docs/Extending-Chat-Adapters.md) - adapter
+  [Extending-Chat-Adapters.md](../docs/Extending-Chat-Adapters.md) - adapter
   feature and capability model.
 - **Prompt input reference**:
   [Task-Entry-TUI-PRD.md](Task-Entry-TUI-PRD.md) - keyboard behavior and
@@ -254,7 +254,7 @@ which services and accounts will receive the prompt before submission.
 - **Service multi-selector**: supports selecting one or more services. The
   initial service set must reflect what the implementation exposes, with the
   current documented baseline of ChatGPT, Claude, Gemini, and Grok from
-  [Ask-Expert-Command.md](../../docs/Ask-Expert-Command.md). Additional
+  [Ask-Expert-Command.md](../docs/Ask-Expert-Command.md). Additional
   services such as DeepSeek, Kimi, or Chat.z.ai appear only after adapters expose
   them.
 - **Browser profile/account selector**: selects the authenticated browser

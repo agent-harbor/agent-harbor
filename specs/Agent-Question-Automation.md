@@ -35,10 +35,10 @@ defines:
    category is not auto-answered.
 
 This is a test-design spec in the spirit of
-[`tests/unified-e2e/Unified-E2E-Test-Design.md`](../../tests/unified-e2e/Unified-E2E-Test-Design.md)
-and [`tests/fleet-e2e/Fleet-E2E-Test-Design.md`](../../tests/fleet-e2e/Fleet-E2E-Test-Design.md),
+[`tests/unified-e2e/Unified-E2E-Test-Design.md`](../tests/unified-e2e/Unified-E2E-Test-Design.md)
+and [`tests/fleet-e2e/Fleet-E2E-Test-Design.md`](../tests/fleet-e2e/Fleet-E2E-Test-Design.md),
 and follows the principles in
-[`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md).
+[`docs/contributors/Designing-Automated-Tests.md`](../docs/contributors/Designing-Automated-Tests.md).
 
 ## Status & Known Gaps (read this first)
 
@@ -598,7 +598,7 @@ agent asks via its TUI.
 
 ## Test Design
 
-Following [`Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md)
+Following [`Designing-Automated-Tests.md`](../docs/contributors/Designing-Automated-Tests.md)
 (lowest layer first, higher-layer coverage non-negotiable, deterministic by default):
 
 ### Layer 1 — scenario-format unit tests
@@ -623,7 +623,7 @@ asserts the agent received the answer and continued. The matrix drives the genui
 **Supported** cells and **SKIPS Invalid cells as inapplicable** (per the validity gate in
 §"Fixture-Grounded Capability Registry & Validity" — no substitution onto `request_permission`,
 no silent shape-collapse). Lives under
-[`tests/e2e-tests/acp-client-runs-scenario/`](../../tests/e2e-tests/acp-client-runs-scenario/)
+[`tests/e2e-tests/acp-client-runs-scenario/`](../tests/e2e-tests/acp-client-runs-scenario/)
 as a new `agent_question_matrix_*.rs` group, reusing the LLM API Proxy (mock **only** the LLM)
 so the real agent binary runs. Per-agent quirks (e.g. agents that only render in the TUI) are
 documented in the matrix like the existing quirks table.
@@ -720,7 +720,7 @@ answer (human path and Manager path with the M8 golden). See
 - [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md) — the metric the integration tests assert.
 - [`ah-agent-record.md`](ah-agent-record.md) — the recorder `inject_message` PTY channel used for TUI-driven answers.
 - [`AHR-Event-Fusion.md`](AHR-Event-Fusion.md) — per-agent transport policy the answer transport mirrors.
-- [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md) — the testing principles and harness map.
+- [`docs/contributors/Designing-Automated-Tests.md`](../docs/contributors/Designing-Automated-Tests.md) — the testing principles and harness map.
 
 ## Implementation
 
