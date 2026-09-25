@@ -22,7 +22,7 @@ The plan spans several milestone files; this is the authoritative sequencing acr
 - [`Agent-Question-Automation.milestones.org`](../milestones/Agent-Question-Automation.milestones.org) (AQA)
 - [`Agent-Request-Fixtures.milestones.org`](../milestones/Agent-Request-Fixtures.milestones.org) (ARF)
 - [`Session-Leadership-Migration.milestones.org`](../milestones/Session-Leadership-Migration.milestones.org)
-- [`Platform-Analytics.milestones.org`](Platform-Analytics.milestones.org) (platform repo)
+- [`Platform-Analytics.milestones.org`](../platform/specs/Platform-Analytics.milestones.org) (platform repo)
 
 ## Two ideas that compress the schedule
 
@@ -99,7 +99,7 @@ disk/UX tracks all deferred behind it.
 This campaign is implemented **strictly one milestone at a time**:
 
 - An **implementation agent** implements a single milestone against its milestone file and the
-  linked spec, follows [`Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md),
+  linked spec, follows [`Designing-Automated-Tests.md`](../docs/contributors/Designing-Automated-Tests.md),
   and updates the milestone status file on completion. It does **not** commit.
 - A **review agent** then verifies the required automated tests are properly implemented and
   passing, that there are no regressions in the full test suite, and that the status update is

@@ -18,7 +18,7 @@ See [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.
 * Introduction
   :PROPERTIES:
   :initiative_goals: Close the gaps between the documented long-horizon task execution architecture and the current CLI implementation, so that =ah plan= can generate coordinated multi-track milestone files, =ah implement= can drive real agent execution, and both manager agent execution modes (transparent workspace and opaque API) work end to end.
-  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files]]
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files]]
   :END:
 
   This initiative tracks the implementation gaps between the long-horizon
@@ -42,7 +42,7 @@ that coordinates cross-track dependencies.
 - [x] =ah plan --parallel-tracks= flag accepted and documented
 - [x] Generates separate =.milestones.org= files per track (naming verified) (e.g. =backend.milestones.org=, =frontend.milestones.org=)
 - [x] Generates a master =plan.milestones.org= with cross-track dependency references
-- [ ] Each track file follows [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] format
+- [ ] Each track file follows [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] format
 - [x] Workflow prompt updated to handle multi-track generation
 
 *** Verification
@@ -89,7 +89,7 @@ the user commits to execution.
 :depends_on: M0
 :END:
 
-Run the format cleanup prompt ([[file:../../ah-lib/workflows/milestone-format-cleanup.md][milestone-format-cleanup.md]]) as a follow-up
+Run the format cleanup prompt ([[file:../ah-lib/workflows/milestone-format-cleanup.md][milestone-format-cleanup.md]]) as a follow-up
 step to fix org-mode structural issues without changing plan substance.
 
 *** Deliverables
@@ -167,7 +167,7 @@ workspace and can modify workflow code to adapt execution for the task.
 - [x] =ah manager run --mode transparent= command exists
 - [x] Manager Agent prompt includes workflow template contents via =ah-lib=
 - [ ] Agent can read and edit workflow files in the copied workspace
-- [x] [[file:../../ah-lib/guides/AI-Development-Guide.md][AI Development Guide]] included in agent context
+- [x] [[file:../ah-lib/guides/AI-Development-Guide.md][AI Development Guide]] included in agent context
 - [ ] Modified workflows are used for subsequent execution steps
 - [ ] Safeguard: original workflow files preserved (edits applied to a working copy)
 

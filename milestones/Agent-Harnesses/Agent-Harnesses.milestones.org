@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Rename harness packages, create proper specifications, extract shared file APIs with AGENTS.md context enrichment, add ContextFiles events for UI tracking
-  :related_specs: [[file:../Milestone-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   The three TypeScript agent harnesses (coding, delegating, workspace-manager) need
@@ -171,9 +171,9 @@
 
 *** Implementation Details
 *** Key Source Files
-    - [[file:../../../webui/app/src/viewmodel/context-files-vm.ts][context-files-vm.ts]] — ViewModel with incremental update logic
-    - [[file:../../../webui/app/src/components/task-details/ContextFilesPanel.tsx][ContextFilesPanel.tsx]] — Collapsible panel component
-    - [[file:../../../webui/app/src/components/task-details/ContextFilesPanel.stories.tsx][ContextFilesPanel.stories.tsx]] — Storybook stories
+    - [[file:../../webui/app/src/viewmodel/context-files-vm.ts][context-files-vm.ts]] — ViewModel with incremental update logic
+    - [[file:../../webui/app/src/components/task-details/ContextFilesPanel.tsx][ContextFilesPanel.tsx]] — Collapsible panel component
+    - [[file:../../webui/app/src/components/task-details/ContextFilesPanel.stories.tsx][ContextFilesPanel.stories.tsx]] — Storybook stories
 *** Outstanding Tasks
 
 ** M6: TUI Context Files Display

@@ -33,6 +33,7 @@ use std::process::Command;
 use ah_cli::agent::extras_launch::{ExtraStore, resolve_launch_extras};
 use ah_cli::agent::extras_remote::{EXTRAS_BUNDLE_ENV, build_remote_extras_bundle, encode_bundle};
 use ah_domain_types::AgentSoftware;
+use ah_extensions as ah_extras;
 use ah_extras::RevocationList;
 use config_core::Scope;
 

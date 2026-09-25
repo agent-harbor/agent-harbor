@@ -14,13 +14,14 @@
 use std::path::Path;
 use std::time::Duration;
 
+use ah_extensions as ah_extras;
 use ah_extras::{PublisherIdentity, Registry, load_extra};
 use ah_rest_api_contract::MarketplaceBrowseResponse;
 use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
 use reqwest::Client;
 use tokio::task::JoinHandle;
 
-#[path = "../../ah-extras/tests/support/active_proxy_fixture.rs"]
+#[path = "../../ah-extensions/tests/support/active_proxy_fixture.rs"]
 mod active_proxy_fixture;
 
 /// Persistent output for the three existing async browse cases. The log owns no

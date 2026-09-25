@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Execute per-scenario trace/fuzz/fix loops for TUI dashboard reliability using real dashboard sessions plus automated regressions.
-  :related_specs: [[file:../specs/TUI-Dashboard-Test-Scenarios.md][TUI-Dashboard-Test-Scenarios.md]], [[file:TUI-Dashboard-UX.plan.org][TUI-Dashboard-UX.plan.org]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:../specs/TUI-Dashboard-Test-Scenarios.md][TUI-Dashboard-Test-Scenarios.md]], [[file:TUI-Dashboard-MVP.status.md][TUI-Dashboard-MVP.status.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
   :END:
 
   This status file tracks long-horizon validation loops for dashboard scenarios.
@@ -454,7 +454,7 @@
 
 *** Key Source Files
     - specs/TUI-Dashboard-Test-Scenarios.md - Scenario source of truth.
-    - specs/TUI-Dashboard-UX.plan.org - UX milestone and verification status.
+    - milestones/TUI-Dashboard-MVP.status.md - UX milestone and verification status.
     - scripts/qa-dashboard-live.sh - Live dashboard driver with agent-matrix and section dispatch fixes.
     - crates/ah-agents/src/binary_resolver.rs - Codex binary selection logic for Nix-shell correctness.
     - crates/ah-core/src/local_task_manager.rs - PTY status classifier and pause-state heuristics.

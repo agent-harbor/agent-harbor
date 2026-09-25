@@ -29,6 +29,7 @@ use ah_agents::{
 };
 use ah_domain_types::AgentSoftware;
 use ah_domain_types::mcp::{McpServersConfig, McpTransportType};
+use ah_extensions as ah_extras;
 use ah_extras::load_extra;
 
 fn figma_fixture_dir() -> PathBuf {

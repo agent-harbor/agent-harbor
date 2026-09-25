@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Add a browser-backend mode to the LLM API Proxy where incoming OpenAI/Anthropic API requests are fulfilled by forwarding them through the existing browser automation infrastructure (Electron + Playwright chat service adapters) instead of direct API calls
-  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
   :END:
 
   The LLM API Proxy currently supports two dispatch paths: Live mode (HTTP to

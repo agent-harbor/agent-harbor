@@ -72,7 +72,7 @@
    | [[file:../specs/Glossary.md][Glossary.md]] | Canonical terminology (Tool Invocation vs Shell Execution vs Process Execution) |
    | [[file:../specs/ACP.md][ACP.md]] | ACP protocol, =terminal/create= handling |
    | [[file:../specs/ah-agent-record.md][ah-agent-record.md]] | Passthrough recorder, session socket, follower attachment |
-   | [[file:../../../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]] | Event emission from =CommandTraceBridge= |
+   | [[file:../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]] | Event emission from =CommandTraceBridge= |
    | =scripts/tui_mockup.py= | *Visual reference*: Python/curses implementation of target UI |
 
 ** Key Risks and Open Questions
@@ -129,7 +129,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement rich activity visualization in TUI and WebUI per Agent-Activity-TUI-PRD.md, integrating command tracing events (CommandStart/Chunk/End) with proper pipeline visualization
-  :related_specs: [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]], [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../specs/Session-Events.md][Session Events]], [[file:../specs/Command-Execution-Tracing.md][Command Execution Tracing]], [[file:../specs/ah-agent-record.md][ah-agent-record]], [[file:../specs/ACP.md][ACP]], [[file:../specs/Glossary.md][Glossary]], [[file:../../../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]]
+  :related_specs: [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]], [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../specs/Session-Events.md][Session Events]], [[file:../specs/Command-Execution-Tracing.md][Command Execution Tracing]], [[file:../specs/ah-agent-record.md][ah-agent-record]], [[file:../specs/ACP.md][ACP]], [[file:../specs/Glossary.md][Glossary]], [[file:../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]]
   :END:
 
   This initiative enhances both the TUI (Rust/Ratatui) and WebUI (React/TypeScript) to
@@ -2502,7 +2502,7 @@
   - [[file:../specs/TUI-Testing-Architecture.md][TUI Testing Architecture]] - Testing approach
   - [[file:../specs/TUI-Color-Theme.md][TUI Color Theme]] - Color definitions
   - [[file:../specs/Task-Entry-TUI-PRD.md][Task Entry TUI PRD]] - Instructions card spec
-  - [[file:../../../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]] - Event flow architecture
+  - [[file:../docs/M4-Command-Tracing-Integration-Design.md][M4 Command Tracing Integration]] - Event flow architecture
   - =scripts/tui_mockup.py= - Reference visual implementation
 
 ** Agent Harbor Website (Visual Design Reference)

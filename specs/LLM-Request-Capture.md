@@ -289,12 +289,12 @@ for each outbound provider request (inference OR non-inference OR unknown):
 ```
 
 - The residency engine is the **Residency-Aware LLM Routing** decision described in
-  [Enterprise-Control-Plane.md §6](../../platform/specs/Enterprise-Control-Plane.md#6-residency-aware-llm-routing-p0);
+  [Enterprise-Control-Plane.md §6](../platform/specs/Enterprise-Control-Plane.md#6-residency-aware-llm-routing-p0);
   the product proxy is one of its mandatory network-enforcement points. The proxy
   does not re-implement the policy; it **calls** the engine and honors its
   fail-closed decision. A disallowed region (or an endpoint with no residency-eligible
   provider contract per
-  [§4.3](../../platform/specs/Enterprise-Control-Plane.md#43-subprocessor-no-training-evidence))
+  [§4.3](../platform/specs/Enterprise-Control-Plane.md#43-subprocessor-no-training-evidence))
   is **blocked at the network layer**, never silently forwarded to the original
   upstream.
 - Every authorized request pins the engine's decision on its `LlmRequest`

@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement the execution loop that drives long-horizon task execution from status files
-  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../ACP.extensions.md][ACP.extensions.md]]
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/ACP.extensions.md][ACP.extensions.md]]
   :END:
 
   The Long-Horizon Loop Driver is the orchestration component that executes the
@@ -1539,8 +1539,8 @@
 
 * References
   - [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] - Main specification
-  - [[file:Implementation-Agent.md][Implementation-Agent.md]] - Implementation agent prompt
-  - [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] - Status file format specification
-  - [[file:../ACP.extensions.md][ACP.extensions.md]] - ACP extension methods
-  - [[file:Code-Review-Agents/Code-Review-Agents-Overview.md][Code-Review-Agents-Overview.md]] - Review agent specifications
+  - [[file:../specs/Implementation-Agent.md][Implementation-Agent.md]] - Implementation agent prompt
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] - Status file format specification
+  - [[file:../specs/ACP.extensions.md][ACP.extensions.md]] - ACP extension methods
+  - [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md][Code-Review-Agents-Overview.md]] - Review agent specifications
   - [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] - Anti-halting measures (applied by infrastructure)

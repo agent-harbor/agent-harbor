@@ -20,12 +20,12 @@ from which we can:
 4. Verify session completeness via E2E tests with the mock LLM server
 
 See [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] for the session graph topology and
-[[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]] for the E2E testing architecture.
+[[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]] for the E2E testing architecture.
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Universal session format, cross-client portability, complete observability
-  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]]
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]]
   :END:
 
 ** Key Architectural Gaps

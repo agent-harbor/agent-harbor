@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use ah_domain_types::{AgentSoftware, ExtraPieceSupport};
+use ah_extensions as ah_extras;
 use ah_extras::{
     Credential, CredentialKind, Extra, InjectTarget, McpServer, Plugin, interpolate_options,
 };

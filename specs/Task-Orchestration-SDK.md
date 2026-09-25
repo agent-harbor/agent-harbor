@@ -1167,7 +1167,7 @@ Manager can choose or author, which is the point of
 ### Program mode and the graph
 
 In `program` mode (see
-[ah-workflow-commands.md](ah-workflow-commands.md)) the Manager does
+[ah-workflow-commands.milestones.org](../milestones/ah-workflow-commands.milestones.org)) the Manager does
 not merely _use_ a graph; it **authors** the loop that produces one,
 having been given a workspace containing the SDK and the shipped loop
 implementations in `ah-lib/loops/` as worked examples.

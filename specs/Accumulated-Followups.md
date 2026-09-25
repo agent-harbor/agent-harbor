@@ -59,7 +59,7 @@ and the milestone or design doc the work slots into.
   `AgentHarborFsSnapshotTrigger` per session and threads it into the
   cmdtrace server's handler so each `Request::FileWrite` shim event
   calls `provider.snapshot_now(...)` before the sidecar AHR append.
-  See [`docs/Component-Architecture.md` §9](../../docs/Component-Architecture.md)
+  See [`docs/Component-Architecture.md` §9](../docs/Component-Architecture.md)
   and [`specs/SC8-In-VM-Recording.md` §"Failure modes & gaps"](SC8-In-VM-Recording.md).
 - **Origin**: SC21 commit `74b3ee7b5`. `EventFusionBuffer` carries
   `SnapshotTriggerSource::Shim`; the SC31 commits wire the shim's

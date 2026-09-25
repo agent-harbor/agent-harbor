@@ -103,7 +103,7 @@ The default idle window is **30 minutes**. Both `ah browser instance new` and `a
 - **Browser** is cheap to recreate (a few seconds of Electron startup) and pricey to keep alive (200–400 MiB per Chromium tab). The 30 min default is aggressive on purpose.
 - **Desktop** is expensive to recreate (a Wayland compositor or RDP session takes 10–60 s to come up) and similarly pricey to keep alive. The 30 min default is generous; for steady-state agent work `--idle-timeout 0` is the right call, and that's exactly what `ah agent start --with-desktop` selects.
 
-The reaper runs in-process inside the entity's host. No daemon and no separate watchdog process is required. This is deliberately separate from the [`ah-background-proc`](../../crates/ah-background-proc) auto-daemonization machinery, which assumes a single anchor process — the two lifecycle models did not share enough to justify a common implementation.
+The reaper runs in-process inside the entity's host. No daemon and no separate watchdog process is required. This is deliberately separate from the [`ah-background-proc`](../crates/ah-background-proc) auto-daemonization machinery, which assumes a single anchor process — the two lifecycle models did not share enough to justify a common implementation.
 
 ### On-disk discovery
 

@@ -237,4 +237,4 @@
 * References
   - [[file:../specs/Interactive-Login-Requests.md][Interactive-Login-Requests.md]] — the design this plan implements.
   - [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]] — the =Session::deliver= park/resume seam reused for the requester wait.
-  - [[file:Milestones-Files.md][Milestones-Files.md]] — the milestone file format this plan conforms to.
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — the milestone file format this plan conforms to.

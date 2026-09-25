@@ -14,7 +14,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make a machine join the user's fleet as a consequence of signing in rather than as a separate ceremony; reduce every remaining choice to two non-privileged resident-mode checkboxes ("Start Agent Harbor automatically when this computer starts" and "Let me start tasks on this computer from anywhere", both on by default); make the tray icon report the whole fleet once connected; and make `ah session attach` reach a live session's terminal on any machine in the fleet, tmux-style, with the server mediating.
-  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/User-Onboarding.md][User-Onboarding.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/CLI.md][CLI.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Session-Sharing.md][Session-Sharing.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint-Tier1-Launcher-PRD.md]], [[file:Milestones-Files.md][Milestones-Files.md]], [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/User-Onboarding.md][User-Onboarding.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/CLI.md][CLI.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Session-Sharing.md][Session-Sharing.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint-Tier1-Launcher-PRD.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
   :END:
 
   Today a user who wants their own machine in their own fleet must have an
@@ -50,7 +50,7 @@
 
 ** Testing posture
 
-  Per [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing
+  Per [[file:../docs/contributors/Designing-Automated-Tests.md][Designing
   Automated Tests]], every milestone below lands a lowest-layer test *and* a
   higher-layer test in which **only the LLM is mocked**. Concretely, the
   integration tests in this plan boot a real `ah server`, a real per-user
@@ -2590,6 +2590,62 @@
       space in a VM has not necessarily outgrown the VM. Check what is
       reclaimable before concluding the disk is too small.
 
+      That correction was itself premature, and the full sequence is worth
+      recording because both readings were half right. The GC was real and it
+      unblocked real progress — the build went from dying in the vendor stage
+      to compiling 1,175 further derivations. But the workspace does not fit
+      in 20 GB either. Run to exhaustion, the build dies unpacking LLVM:
+
+        cp: cannot create directory '/nix/store/...-llvm-tblgen-src-21.1.8/
+        clang-tools-extra/docs': No space left on device
+
+      `llvm-21.1.8` and `llvm-tblgen` are in the "will be built" set rather
+      than the "will be fetched" set — no configured cache has them for this
+      nixpkgs — so the guest has to compile LLVM from source, and an unpacked
+      LLVM source tree alone is several GB against a disk that starts with
+      roughly 10 GB already committed to the seeded closure.
+
+      So the honest statement is narrower than either earlier one: 20 GB is
+      enough to get most of the way and is not enough to finish. Growing the
+      guest disk means changing the host's `linux-builder` configuration
+      (`diskSize`), rebuilding the darwin system and recreating the VM. The
+      host has ~350 GB free, so this costs capacity that exists; it is a
+      host-provisioning change and is deliberately left to the operator.
+
+  *** What it took to get the guest that far
+      Recorded because every one of these was a real obstacle and none of
+      them is discoverable from the failure message alone.
+
+      - The guest has NO DNS (`/etc/resolv.conf` is empty, root-owned, and
+        `builder` has no passwordless sudo), but it does reach the internet by
+        IP. So it cannot fetch or substitute anything by hostname, and every
+        fixed-output derivation has to be seeded from the host.
+      - Enumerating those FODs by `env.outputHash` finds 69 and is WRONG.
+        Crate derivations built with structured attrs carry their hash in
+        `outputs.out.hash` and leave `env` almost empty. The real count is
+        1,857, of which 1,533 are crate tarballs. Select on
+        `outputs | any(.hash != null)`.
+      - `cache.metacraft-labs.com` serves narinfos for ~320 crate tarballs
+        whose NARs are absent (`file 'nar/<hash>.nar' does not exist`), and a
+        present-but-broken narinfo makes nix FAIL rather than fall back to
+        another substituter or to crates.io. `--option substituters` does not
+        help: an untrusted user cannot override the daemon's list. Those
+        crates were fetched from crates.io and inserted with
+        `nix-store --add-fixed sha256`, which reproduces the exact store path
+        from the name and flat hash.
+      - `--store ssh-ng://` builds SERIALLY by default. Measured: 1 derivation
+        in 90 minutes. With `--max-jobs 8 --cores 8`: 136 derivations in 25
+        minutes. The remote-store mode is not inherently slow; it is
+        inherently serial.
+      - `--max-jobs 0` is fast but copies every intermediate output back to
+        the host — ~100 GB for this workspace, on a machine where the shared
+        cargo target directory already holds 365 GB and the sweep's age policy
+        protects all of it. Use `--store ssh-ng://` with explicit parallelism
+        instead.
+      - Seeding the host store and then running `nix store gc` for headroom
+        deletes the seed, because nothing roots it. Seed, copy to the guest,
+        and do not collect in between.
+
   *** The second machine, found
       With the disk reclaimed the builder VM itself turns out to be the second
       host, which removes the obstacle this milestone had been describing as
@@ -2661,5 +2717,5 @@
     extension and rendering rules.
   - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] — `self-enroll`,
     `metrics/tokens?scope=`, `WS /sessions/{id}/terminal`.
-  - [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
     — the "mock only the LLM" rule this plan's integration tests follow.

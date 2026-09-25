@@ -33,7 +33,7 @@ This document is the design spec. Implementation progress is tracked in
 (EG0) realizes the human-in-the-loop egress expansion foreshadowed by
 [Local Sandboxing on Linux](Local-Sandboxing-on-Linux.md) (D5) and the EX8b
 DNS-informed dynamic allowlist in
-[Extras.milestones.org](../../milestones/Extras.milestones.org).
+[Extensions milestones](../../milestones/2026-09-25-Extensions.milestones.org).
 
 ## Goals
 
@@ -178,7 +178,7 @@ that never heard of the egress broker.
 Unlike the sudo knob, `network.allow-dynamic-domains` is **security-critical and
 participates in the monotonic policy floor**
 ([Configuration](../Configuration.md) §"Security-critical keys and the monotonic
-policy floor"), exactly like the egress-carrying Extras in `extras.default`.
+policy floor"), exactly like the egress-carrying Extensions in `extensions.default`.
 Because granting a domain **widens egress**, a lower-trust scope
 (repo / repo-user) may _narrow_ the permission (turn it off) but must **not**
 self-grant a broader dynamic-domain capability than the user/org floor allows. It
@@ -302,11 +302,11 @@ marked upstream DNS, and granted IPs — so on its own it would also block the
 agent's LLM traffic, leaving a sandboxed agent unable to reach its model and
 non-functional.
 
-Therefore, whenever the egress firewall is active — a third-party Extra clamp, OR
+Therefore, whenever the egress firewall is active — a third-party Extension clamp, OR
 `--allow-dynamic-domains`, which forces deny-by-default even with an empty
-Extra-declared host list — the launcher (`agent::start`) **always seeds the base
+Extension-declared host list — the launcher (`agent::start`) **always seeds the base
 egress allowlist (`ProcessConfig::egress_allowlist_hosts`) with the agent's own
-LLM endpoint host**, alongside any Extra-declared MCP hosts. The in-netns
+LLM endpoint host**, alongside any Extension-declared MCP hosts. The in-netns
 filtering resolver then resolves that host and admits its IPs into the nftables
 set exactly as it does for a runtime-granted host — the mechanism is the base
 allowlist, not a special-case IP rule, so it tracks CDN/IP rotation on every
@@ -325,7 +325,7 @@ source wins:
    Claude, `api.openai.com` for Codex, ...).
 
 This stays **minimal and does not weaken confinement**: only the agent's own LLM
-endpoint is always-allowed. Every OTHER host still requires an Extra declaration
+endpoint is always-allowed. Every OTHER host still requires an Extension declaration
 or a runtime domain grant. The LLM host is added **only when the firewall is
 active** — a plain open-network launch is never silently forced onto the
 deny-by-default dynamic path (a non-empty host list is one of the two triggers for
@@ -381,7 +381,7 @@ production uid mapping (not the ns-root `uid_map: None` the other e2e cells use)
   never narrows the allowlist, and a still-non-allowlisted host stays `NXDOMAIN`.
 - **Minimal base allowlist (EG3)**: the only host the base allowlist always adds
   is the agent's OWN LLM endpoint (so a sandboxed agent can function); every other
-  host still requires an Extra declaration or a runtime grant. The LLM host is
+  host still requires an Extension declaration or a runtime grant. The LLM host is
   added only when the firewall is active, and its absence fails closed (egress is
   not opened to a wide-network fallback).
 - **Fail-closed**: any broker/decider/grant/transport error denies the request.
@@ -406,8 +406,8 @@ fails closed when the control channel is not wired.
   session-modification pattern this clones.
 - [Local Sandboxing on Linux](Local-Sandboxing-on-Linux.md) — the D5 egress
   investigation and the sandbox netns model.
-- [Extras](../Extras.md) and [Extras.milestones.org](../../milestones/Extras.milestones.org) —
-  EX8 / EX8b, the DNS-informed dynamic egress allowlist this builds on.
+- [Extensions](../Extensions.md) and [Extensions milestones](../../milestones/2026-09-25-Extensions.milestones.org) —
+  the DNS-informed dynamic egress allowlist this builds on.
 - [Configuration](../Configuration.md) — config precedence and the monotonic
   policy floor for security-critical keys.
 - [Prompt Engineering](../Prompt-Engineering.md) — the preamble injection point.

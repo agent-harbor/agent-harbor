@@ -257,11 +257,12 @@ per-agent evidence in
 
 - **Dynamic HOME-credential switch** — for agents that re-read the credential before each retried
   request, AH rewrites the credential in the agent's **managed HOME** and returns a retry-inducing
-  synthetic fault. **This is the tested, preferred path for Claude Code** (its `apiKeyHelper` at
-  TTL 0 picks up a rewritten backing file mid-retry). It is preferred _because_ proxy-side emulation
-  of Claude is fragile — Claude uses **version-pinned beta/version headers** and actively resists
-  request emulation, so an impersonation profile can break on any version bump. Caveat: one stale
-  retry was observed before the helper re-reads, so the proxy tolerates/buffers one stale retry.
+  synthetic fault. **No agent currently qualifies.** This was previously claimed for Claude Code via
+  `apiKeyHelper` at TTL 0; that was withdrawn on 2026-09-25 because the helper supplies an Anthropic
+  **API key** and AH only projects subscription OAuth credentials, so the switched credential could
+  never authenticate (`401 API key is invalid`). Proxy-side emulation of Claude remains genuinely
+  fragile — Claude uses **version-pinned beta/version headers** and resists request emulation — but a
+  fragile path that works beats an elegant one that cannot authenticate.
 - **Proxy-side auth switching** — for agents that _cache_ the credential for the process (Codex,
   Qwen, Gemini API-key, Grok, Cursor, Copilot). For the closed-source ones this is **fixed-version
   wire impersonation** that must be revalidated on every version bump or downgraded to fail-closed —
@@ -273,8 +274,9 @@ per-agent evidence in
 credential, never the account's _lineage_ credential:**
 
 - proxy-side switching never touches the home;
-- the dynamic path rewrites the `apiKeyHelper` **backing file** (the serving token), distinct from
-  the lineage projection (`.claude/.credentials.json`).
+- a dynamic path, if one is ever proven, would rewrite only a **serving** token, distinct from the
+  lineage projection (`.claude/.credentials.json`). The withdrawn `apiKeyHelper` backing file was
+  such a serving token; no replacement is currently implemented.
 
 So a lineage home `(agent, account, executor)` keeps its own account's rotating credential; the
 served token is a swappable overlay. But the dynamic path writes a _foreign_ account's token into the

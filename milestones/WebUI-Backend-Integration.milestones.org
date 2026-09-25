@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Integrate the Agent Harbor WebUI with the real REST API endpoints for executors, milestones, feedback, semantic search, and task diff. Restyle existing placeholder components (MilestoneProgress, FeedbackBadge, FeedbackResponse) to match the dark-theme Tailwind design system. Wire these components into the task detail page and session cards so users see live executor status, milestone progress, feedback requests, semantic search, and accumulated diffs.
-  :related_specs: [[file:Unified-E2E-Test-Design.md][Unified E2E Test Design]]
+  :related_specs: [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified E2E Test Design]]
   :END:
 
   The Unified E2E Test Design document validates that the server exposes working

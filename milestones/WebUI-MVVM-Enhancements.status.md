@@ -1,6 +1,6 @@
 ### Overview
 
-This document tracks the implementation of ViewModels for the WebUI enhancements specified in [WebUI-Enhancements.md](WebUI-Enhancements.md). These ViewModels support:
+This document tracks the implementation of ViewModels for the WebUI enhancements specified in [WebUI-PRD.md](../specs/WebUI-PRD.md). These ViewModels support:
 
 1. **Task Launch Options Dialog**: Sophisticated task configuration
 2. **Agent Activity Timeline**: Rich timeline for active task monitoring
@@ -29,7 +29,7 @@ The following ViewModels from WebUI-MVVM-Gaps.status.md are prerequisites and ha
 ### M-ENH-1: Task Options Dialog ViewModel
 
 **Priority**: High
-**PRD Reference**: WebUI-Enhancements.md Section 1.2
+**PRD Reference**: WebUI-PRD.md Section 1.2
 **Status**: Pending
 
 **Rationale**: Coordinates the task launch dialog, managing form state, validation, and submission across multiple selector components.
@@ -67,7 +67,7 @@ just webui-test-unit -- --grep "Task Options Dialog"
 ### M-ENH-2: Advanced Options ViewModel
 
 **Priority**: High
-**PRD Reference**: WebUI-Enhancements.md Section 1.2.5
+**PRD Reference**: WebUI-PRD.md Section 1.2.5
 **Status**: Pending
 
 **Rationale**: Manages the advanced options modal for task launch configuration including execution strategy, review settings, and delivery options.
@@ -104,7 +104,7 @@ just webui-test-unit -- --grep "Advanced Options"
 ### M-ENH-3: Autocomplete ViewModel
 
 **Priority**: Medium
-**PRD Reference**: WebUI-Enhancements.md Section 1.3
+**PRD Reference**: WebUI-PRD.md Section 1.3
 **Status**: Pending
 
 **Rationale**: Manages file/workflow autocomplete state for the task description text area.
@@ -143,7 +143,7 @@ just webui-test-unit -- --grep "Autocomplete"
 ### M-ENH-4: Activity Timeline ViewModel
 
 **Priority**: High
-**PRD Reference**: WebUI-Enhancements.md Section 2.1
+**PRD Reference**: WebUI-PRD.md Section 2.1
 **Status**: Pending
 
 **Rationale**: Container ViewModel for the activity timeline, managing scroll behavior, auto-follow, and card list state.
@@ -179,7 +179,7 @@ just webui-test-unit -- --grep "Activity Timeline"
 ### M-ENH-5: Activity Card ViewModel
 
 **Priority**: High
-**PRD Reference**: WebUI-Enhancements.md Section 2.2
+**PRD Reference**: WebUI-PRD.md Section 2.2
 **Status**: Pending
 
 **Rationale**: Individual activity card state management including type-specific content and control box state.
@@ -217,7 +217,7 @@ just webui-test-unit -- --grep "Activity Card"
 ### M-ENH-6: Hero Card ViewModel
 
 **Priority**: Medium
-**PRD Reference**: WebUI-Enhancements.md Section 2.3
+**PRD Reference**: WebUI-PRD.md Section 2.3
 **Status**: Pending
 
 **Rationale**: Specialized ViewModel for the currently active action with docking behavior and elapsed time tracking.
@@ -251,7 +251,7 @@ just webui-test-unit -- --grep "Hero Card"
 ### M-ENH-7: Instructions Card ViewModel
 
 **Priority**: High
-**PRD Reference**: WebUI-Enhancements.md Section 2.4
+**PRD Reference**: WebUI-PRD.md Section 2.4
 **Status**: Pending
 
 **Rationale**: Manages user input card state including text, forking position, and submission.
@@ -286,7 +286,7 @@ just webui-test-unit -- --grep "Instructions Card"
 ### M-ENH-8: Timeline Search ViewModel
 
 **Priority**: Low
-**PRD Reference**: WebUI-Enhancements.md Section 2.7
+**PRD Reference**: WebUI-PRD.md Section 2.7
 **Status**: Pending
 
 **Rationale**: Manages incremental search state within the activity timeline.
@@ -321,7 +321,7 @@ just webui-test-unit -- --grep "Timeline Search"
 ### M-ENH-9: Task Header ViewModel
 
 **Priority**: High
-**PRD Reference**: WebUI-Enhancements.md Section 3.2
+**PRD Reference**: WebUI-PRD.md Section 3.2
 **Status**: Pending
 
 **Rationale**: Task-level status display with session summary and feedback indicator.
@@ -358,7 +358,7 @@ just webui-test-unit -- --grep "Task Header"
 ### M-ENH-10: Session Tabs ViewModel
 
 **Priority**: Medium
-**PRD Reference**: WebUI-Enhancements.md Section 3.3
+**PRD Reference**: WebUI-PRD.md Section 3.3
 **Status**: Pending
 
 **Rationale**: Manages session list navigation for multi-session tasks.
@@ -393,7 +393,7 @@ just webui-test-unit -- --grep "Session Tabs"
 ### M-ENH-11: Feedback Panel ViewModel
 
 **Priority**: High
-**PRD Reference**: WebUI-Enhancements.md Section 3.4
+**PRD Reference**: WebUI-PRD.md Section 3.4
 **Status**: Pending
 
 **Rationale**: Handles active feedback request display and response submission.
@@ -435,7 +435,7 @@ just webui-test-unit -- --grep "Feedback Panel"
 ### M-ENH-12: Feedback Queue ViewModel
 
 **Priority**: Medium
-**PRD Reference**: WebUI-Enhancements.md Section 3.4.4
+**PRD Reference**: WebUI-PRD.md Section 3.4.4
 **Status**: Pending
 
 **Rationale**: Manages list of pending feedback requests across tasks.

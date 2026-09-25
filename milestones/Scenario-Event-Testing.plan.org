@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Comprehensive test coverage of all Scenario-Format event types across all harness implementations (AcpClient, LocalTask, RestTask)
-  :related_specs: [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
   :END:
 
   This initiative ensures that all event types defined in the Scenario-Format specification
@@ -231,5 +231,5 @@
 
 * References
   - [[file:../specs/Scenario-Format.md][Scenario-Format.md]] - Event type definitions
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs][harness_matrix.rs]] - Matrix test infrastructure
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/src/test_event_matcher.rs][test_event_matcher.rs]] - Event validation
+  - [[file:../tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs][harness_matrix.rs]] - Matrix test infrastructure
+  - [[file:../tests/e2e-tests/acp-client-runs-scenario/src/test_event_matcher.rs][test_event_matcher.rs]] - Event validation

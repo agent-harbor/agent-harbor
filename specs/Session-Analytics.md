@@ -22,7 +22,7 @@ from_, _how often it is sampled_, and _how it rolls up_. The metrics surface in 
 
 This spec covers the open-source product. Commercial-platform-only metrics (tokens spent per
 user, equivalent API-rate cost per subscription/credentials account) layer on top of this
-model and are specified in [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md).
+model and are specified in [`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md).
 
 ## Goals
 
@@ -40,7 +40,7 @@ model and are specified in [`Platform-Analytics.md`](../../platform/specs/Platfo
 - UI layout and keybindings for the indicators, the snapshot management modal, and the
   Analytics screen — those are specified in the PRDs listed above.
 - The prevented-halts counting rule (a derivation over objective events) — specified in [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md).
-- Commercial metrics — specified in [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md).
+- Commercial metrics — specified in [`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md).
 
 ## Aggregation Tiers
 
@@ -154,7 +154,7 @@ feedback API.
 - **Unit.** Seconds (mean per session).
 - **Rollup.** Averaged across the sessions in a **project** and **globally**. Per-**user**
   breakdown is commercial-platform-only — see
-  [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md).
+  [`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md).
 
 ### Average turn time
 
@@ -167,7 +167,7 @@ feedback API.
 - **Unit.** Seconds (mean per turn).
 - **Rollup.** Averaged over turns within a session, a **project**, and **globally**.
   Per-**user** breakdown is commercial-platform-only — see
-  [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md).
+  [`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md).
 
 ### Average idle time
 
@@ -181,7 +181,7 @@ feedback API.
 - **Unit.** Seconds (mean per session, and optionally mean per idle interval).
 - **Rollup.** Averaged across the sessions in a **project** and **globally**. Per-**user**
   breakdown is commercial-platform-only — see
-  [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md).
+  [`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md).
 
 ### Average human response time to feedback requests
 
@@ -206,7 +206,7 @@ feedback API.
   alongside so a low average isn't read as good when many requests went unanswered.
 - **Rollup.** Averaged over feedback requests within a session, a **project**, and
   **globally**. Per-**user** breakdown (the responding human) is commercial-platform-only —
-  see [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md).
+  see [`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md).
 
 ### Context-size heatmap per project and per agent role
 
@@ -325,7 +325,7 @@ data_ each tier shows; placement, navigation, and styling are in the PRDs.
   this view also hosts the per-user token metric, the per-subscription equivalent API-rate
   cost, the per-user activity breakdowns (including human response time), and average
   concurrent sessions per user from
-  [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md).
+  [`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md).
 
 ## Commercial Platform Extension
 
@@ -334,7 +334,7 @@ data: **overall tokens spent per user**, **equivalent API-rate cost per subscrip
 (credentials account)**, **per-user breakdowns** of average session non-idle time, average
 turn time, average idle time, and average human response time to feedback requests, and
 **average concurrent sessions per user**. Their methodology and rollup are specified in
-[`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md), layered on the tiers,
+[`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md), layered on the tiers,
 the [Session Activity Model](#session-activity-model-idle-non-idle-turn), and the data
 sources defined here.
 
@@ -377,7 +377,7 @@ bespoke event type); (5) the **`manager_reply`** behavior
 abstraction (the Manager answering a parked question and resuming the session). Per-user/
 commercial prerequisites (the `created_by_user_id` join, a token meter, a price table,
 per-request account stamping) are tracked in
-[`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md). The Session abstraction
+[`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md). The Session abstraction
 itself ([Session Lifecycle](Session-Lifecycle.md)) is the cross-cutting foundation for the
 lifecycle events, `manager_reply`, and session-leadership migration.
 
@@ -393,7 +393,7 @@ lifecycle events, `manager_reply`, and session-leadership migration.
 - [`ah-agent-record.md`](ah-agent-record.md), [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md),
   [`TUI-PRD.md`](TUI-PRD.md), [`WebUI-PRD.md`](WebUI-PRD.md) — indicators, snapshot modal,
   and Analytics screen UX.
-- [`Platform-Analytics.md`](../../platform/specs/Platform-Analytics.md) — commercial metrics.
+- [`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md) — commercial metrics.
 
 ## Implementation
 

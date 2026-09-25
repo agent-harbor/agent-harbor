@@ -126,7 +126,7 @@ ah branch exec new-feature -- ah claude --resume
 
 See [Iterative-Planning.md](Iterative-Planning.md) for the full
 CLI/REST surface and
-[Iterative Planning Pattern Guide](../../ah-lib/guides/Iterative-Planning-Pattern.md)
+[Iterative Planning Pattern Guide](../ah-lib/guides/Iterative-Planning-Pattern.md)
 for design rationale.
 
 ## Task Executor Integration

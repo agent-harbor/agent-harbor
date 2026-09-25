@@ -150,7 +150,7 @@ named `third_party_native_minimal_v1` profile), `allow-network` brokered-only,
 `debug = false`, secret shielding `!= off`, plaintext writers unreachable, and monitoring
 pinned to `third_party_no_store`. A merged config that would violate the floor causes the
 launch to be **refused**, never silently downgraded. The normative floor lives in
-[Third-Party-Web-Integration.md → Third-party-grant policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable).
+[Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable).
 
 **`ah config --explain-security`.** In addition to `ah config <key> --explain` (which
 shows scope resolution and admin-enforcement for a single key), `ah config
@@ -637,94 +637,94 @@ Bundle sections participate in the normal precedence layering: a repo-scope
 may add or override bundles by name. `repomix` (or an equivalent) is the packer
 backend — an implementation detail behind the named-bundle contract.
 
-### `[extras]` Section
+### `[extensions]` Section
 
-[Extras](Extras.md) enablement and options are ordinary configuration, expressed
-as **per-extra keys** rather than an array and sourced from the `extras` named
+[Extensions](Extensions.md) enablement and options are ordinary configuration, expressed
+as **per-extension keys** rather than an array and sourced from the `extensions` named
 [fragment](#named-fragments) across the database scopes and the config-file
 layers, merged by the general source-agnostic engine:
 
 ```toml
 # .agents/config.toml (repo scope) — applies to every workspace including this repo
-[extras.figma-wireframing]
+[extensions.figma-wireframing]
 enabled = true
-[extras.spec-review]
+[extensions.spec-review]
 enabled = true
 
-[extras.repo-stats.options]
+[extensions.repo-stats.options]
 project = "storefront"
 window  = "90d"
 ```
 
-- `extras.<name>.enabled` (`true` | `false`): enablement of one Extra. An Extra
+- `extensions.<name>.enabled` (`true` | `false`): enablement of one Extension. An Extension
   bundles skill files, MCP servers, plugins, the credentials those pieces require,
   and workspace UI surfaces (`[[ui_plugins]]`), translated to each agent's native
   format at launch.
-- `extras.<name>.options.<key>`: a user-settable option value for one Extra,
-  interpolated into the Extra's pieces via `${options.<key>}`. A `secret-ref`
+- `extensions.<name>.options.<key>`: a user-settable option value for one Extension,
+  interpolated into the Extension's pieces via `${options.<key>}`. A `secret-ref`
   option resolves through the **vault**, never a plaintext value.
-- `extras.<name>.disabled` (`true`): the admin disabled marker — set when an
-  admin removes an offered Extra, with `extras.<name>.disabled-reason` and the
-  remediation keys `extras.<name>.remediation` / `extras.<name>.remediation-file`
+- `extensions.<name>.disabled` (`true`): the admin disabled marker — set when an
+  admin removes an offered Extension, with `extensions.<name>.disabled-reason` and the
+  remediation keys `extensions.<name>.remediation` / `extensions.<name>.remediation-file`
   carrying the human context (see below).
-- `extras.<name>.remediation`: an inline remediation **message string** the admin
-  attaches at removal time (for example, "install the replacement Extra from
+- `extensions.<name>.remediation`: an inline remediation **message string** the admin
+  attaches at removal time (for example, "install the replacement Extension from
   `<URL>`").
-- `extras.<name>.remediation-file`: a **file reference** the admin may set instead
+- `extensions.<name>.remediation-file`: a **file reference** the admin may set instead
   of (or alongside) the inline string — an `ah-db://$org|$team/<name>` virtual
   file, an `ah-lib://<path>` asset, or a plain repo-relative path
   ([File references and virtual files](#file-references-and-virtual-files)). When
   set, the consumer renders that file's markdown; otherwise it renders the inline
-  `extras.<name>.remediation` string. Both may be set — the file is the richer
+  `extensions.<name>.remediation` string. Both may be set — the file is the richer
   form, the string a fallback summary.
 
-**Sourced from the `extras` fragment across scopes.** The same keys live in the
-[database configuration source](#database-configuration-source) as the `extras`
+**Sourced from the `extensions` fragment across scopes.** The same keys live in the
+[database configuration source](#database-configuration-source) as the `extensions`
 fragment at each scope (`tenant` | `team` | `workspace` | `repo`) and in the
-config-file layers. The general engine merges them with no Extras-specific merge
+config-file layers. The general engine merges them with no Extensions-specific merge
 logic:
 
-- Because the keys are **per-extra** and namespace-disjoint, the effective
-  default set is the UNION of every scope's enabled Extras **by construction** —
-  different scopes enabling different Extras simply accumulate under the standard
+- Because the keys are **per-extension** and namespace-disjoint, the effective
+  default set is the UNION of every scope's enabled Extensions **by construction** —
+  different scopes enabling different Extensions simply accumulate under the standard
   merge; there is no bespoke union-of-three pass.
-- A conflict on the **same** Extra (one scope `true`, another `false`) resolves by
+- A conflict on the **same** Extension (one scope `true`, another `false`) resolves by
   the normal [layer precedence](#configuration-layers-and-precedence). A database
-  repo `extras` fragment sits above the in-tree repo scope, so a database-repo vs
+  repo `extensions` fragment sits above the in-tree repo scope, so a database-repo vs
   in-tree disagreement resolves database-wins and is surfaced as a
   [warning](#conflict-warnings-database-repo-vs-in-tree-repo) in `ah config
 <key> --explain`.
 
-**Grants via pins.** Extra grants carry code execution, network egress, and
+**Grants via pins.** Extension grants carry code execution, network egress, and
 secret access, so they are **security-critical**. A tenant/team admin **mandates**
-an Extra by pinning `extras.<name>.enabled = true` (or **forbids** it with a
-pinned `false`) via the `extras` fragment's `enforced` array
+an Extension by pinning `extensions.<name>.enabled = true` (or **forbids** it with a
+pinned `false`) via the `extensions` fragment's `enforced` array
 ([Non-overridable pins](#non-overridable-pins-generalized)); the pin cannot be
 overridden by a higher-precedence layer. A developer pin can constrain their own
 agents. This replaces the former bespoke monotonic-floor reconciliation for
-Extras — the general merge engine plus pins subsume it. Per-task
+Extensions — the general merge engine plus pins subsume it. Per-task
 `--with`/`--without` (and their REST/per-role equivalents) apply **after** the
 config layers merge, exactly as `manager.auto-answer` resolves after merge.
 
-**Disabled state is configuration too.** An Extra's disabled/remediation state is
-also expressed as `extras` fragment keys — `extras.<name>.disabled = true` with
-`extras.<name>.disabled-reason` and the remediation pair `extras.<name>.remediation`
-(inline message string) / `extras.<name>.remediation-file` (a file reference). An admin's
-removal of an offered Extra is a configuration act that drives the server's
+**Disabled state is configuration too.** An Extension's disabled/remediation state is
+also expressed as `extensions` fragment keys — `extensions.<name>.disabled = true` with
+`extensions.<name>.disabled-reason` and the remediation pair `extensions.<name>.remediation`
+(inline message string) / `extensions.<name>.remediation-file` (a file reference). An admin's
+removal of an offered Extension is a configuration act that drives the server's
 in-memory state and the end-user surface, so it belongs in the same merge, not a
-bespoke table. Removal sets `extras.<name>.disabled = true` at the tenant/team
+bespoke table. Removal sets `extensions.<name>.disabled = true` at the tenant/team
 scope and **pins** it, so no higher-precedence layer (a workspace/repo fragment or
-a per-task `--with`) can resurrect a removed Extra — the pin is the fail-safe. The
-resolver excludes any Extra whose merged `extras.<name>.disabled` is `true` and
+a per-task `--with`) can resurrect a removed Extension — the pin is the fail-safe. The
+resolver excludes any Extension whose merged `extensions.<name>.disabled` is `true` and
 surfaces its remediation (see
-[Extras.md → Removal → Disabled State](Extras.md)); `ah config
-extras.<name>.disabled --explain` reports the owning fragment and pin state like
+[Extensions.md → Removal → Disabled State](Extensions.md)); `ah config
+extensions.<name>.disabled --explain` reports the owning fragment and pin state like
 any other key.
 
-Review roles carry their own Extra sets via the `extras` / `with` / `without`
+Review roles carry their own Extension sets via the `extensions` / `with` / `without`
 fields on a `[[review_agents]]` entry; a role's effective set is `UNION(task
 session-affecting set, role set)` minus the role's `without`. Only
-`affects_sessions = true` Extras are eligible per-role.
+`affects_sessions = true` Extensions are eligible per-role.
 
 ### `[manager]` Section
 
@@ -1053,11 +1053,13 @@ ah config schema --json > specs/config.schema.expected.json
 #### Mutual Coverage Gate (Spec ↔ Implementation)
 
 To ensure the specification and implementation stay synchronized without manual duplication:
+
 - **Implementation → Spec**: Every top-level section and property generated in `specs/config.schema.expected.json` MUST be documented in `specs/Configuration.md`.
 - **Spec → Implementation**: Every configuration section or key defined in `specs/Configuration.md` MUST exist in the code-generated schema.
 - **Verification**: `ah lint` and CI gates assert bidirectional coverage between this specification and the generated schema artifact.
 
 Tools in the dev shell:
+
 - `taplo` (taplo-cli): TOML validation with JSON Schema mapping
 - `ajv` (ajv-cli): JSON Schema `validator` for JSON instances
 - `docson` (via shell function): local schema viewer using `yarn dlx` (no global install)
@@ -1065,6 +1067,7 @@ Tools in the dev shell:
 ### Servers, Fleets, and Sandboxes
 
 Agent Harbor distinguishes between two separate remote concepts:
+
 1. **Connected REST Servers (`[servers.<name>]`)**: Upstream Agent Harbor REST API endpoints enrolled with the local daemon for multi-server fleet execution, session forwarding, and centralized desktop tray metrics aggregation.
 2. **Direct SSH/WinRM Workers (`[remote]`)**: Default connection and credential parameters used by `ah task --remote` or `ah ssh` when targeting remote machines directly over SSH or WinRM rather than the Agent Harbor REST API.
 
@@ -1610,7 +1613,7 @@ Behavior:
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
-- **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
+- **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
 
 ### `[sudo]` Section
 

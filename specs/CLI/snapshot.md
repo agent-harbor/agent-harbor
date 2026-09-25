@@ -71,7 +71,7 @@ something inside it):
 post-create` runs **inside** the new branch **after** allocation to bootstrap
   it. Because these can come from untrusted repo scope they are trust-tiered
   and consent-gated — see
-  [Configuration → `[branch]`](Configuration.md#branch-section).
+  [Configuration → `[branch]`](../Configuration.md#branch-section).
 - **Resource obligation** — a durable cleanup obligation is recorded in the
   resource-intent ledger **before** the resource is allocated (R1), so an
   interrupted create never leaks; `ah branch delete` discharges it only after

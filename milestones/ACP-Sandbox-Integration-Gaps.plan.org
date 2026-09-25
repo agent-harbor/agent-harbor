@@ -203,7 +203,7 @@
     Reference implementation: ah-cli/src/agent/start.rs:249-378
 
 * References
-  - [[file:../../../crates/ah-config-types/src/sandbox.rs][SandboxConfig type definition]]
-  - [[file:../../../crates/sandbox-core/src/lib.rs][Sandbox implementation]]
-  - [[file:../../../crates/ah-agents/src/terminal_executor.rs][TerminalCommandExecutor]]
-  - [[file:../../../crates/loop-driver-poc/README.md][loop-driver-poc documentation]]
+  - [[file:../crates/ah-config-types/src/sandbox.rs][SandboxConfig type definition]]
+  - [[file:../crates/sandbox-core/src/lib.rs][Sandbox implementation]]
+  - [[file:../crates/ah-agents/src/terminal_executor.rs][TerminalCommandExecutor]]
+  - [[file:../crates/loop-driver-poc/README.md][loop-driver-poc documentation]]

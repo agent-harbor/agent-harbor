@@ -1,0 +1,272 @@
+#+TITLE: Federated Remote Daemon Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Persistent Upstream Connection Pool in Local Daemon
+  :last_updated: 2026-09-25
+  :current_milestone: M0
+  :executive_summary: Architecture and milestone tracking for the Federated Remote Daemon initiative, enabling single persistent upstream connections, adaptive traffic throttling, federated multi-dashboard support, transparent CLI brokering, and federated search.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Establish the local resident daemon as the central fleet broker that maintains persistent upstream connections to configured servers, adaptively streams telemetry based on active UI surfaces, transparently brokers CLI session commands, aggregates multi-server tasks in concurrent local dashboards, and federates search queries across connected servers.
+  :related_specs: [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/TUI-PRD.md][TUI-PRD.md]], [[file:../specs/CLI/session.md][CLI/session.md]]
+  :END:
+
+  Implementation tracker for the Federated Remote Daemon architecture. Under this model, the local
+  resident daemon serves as the central orchestration point on the developer's workstation:
+  it maintains a single persistent authenticated connection per configured upstream server,
+  throttles network telemetry adaptively based on active local UI viewers, transparently brokers
+  CLI session operations across the fleet, renders a unified multi-server task feed across
+  concurrent TUI dashboards, and federates search queries across all connected servers.
+
+* Milestones
+
+** M0: Plan and Specifications Committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Specification updates landed in [[file:../specs/Remote-Mode.md][specs/Remote-Mode.md]] detailing persistent upstream connection pooling, adaptive throttling, transparent CLI brokering, and federated search.
+    - [x] Auto-daemonization specification updated in [[file:../specs/Auto-Daemonization.md][specs/Auto-Daemonization.md]] to define daemon role as local fleet broker and proxy.
+    - [x] TUI PRD updated in [[file:../specs/TUI-PRD.md][specs/TUI-PRD.md]] specifying multi-dashboard concurrency, federated task cards with origin badges, multiplexer awareness vs. remote attach, and federated search.
+    - [x] CLI session spec updated in [[file:../specs/CLI/session.md][specs/CLI/session.md]] documenting transparent daemon routing.
+    - [x] Milestone tracker committed to milestones/2026-09-25-Federated-Remote-Daemon.milestones.org.
+
+*** Verification
+    - test_name: spec_verification
+      description: Verifies specifications and milestone tracker are committed and conform to documentation conventions.
+      status: passing
+
+*** Implementation Details
+    Initial planning milestone defining the federated daemon runtime topology, message flows,
+    adaptive subscription mechanics, and UI integration patterns.
+
+*** Key Source Files
+    - specs/Remote-Mode.md - Authoritative Remote Mode specification
+    - specs/Auto-Daemonization.md - Daemon lifecycle, discovery, and upstream connection proxying
+    - specs/TUI-PRD.md - Terminal UI dashboard specification
+    - specs/CLI/session.md - CLI session inspection and control specification
+
+** M1: Persistent Upstream Connection Pool in Local Daemon
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Introduce ServerConnectionPool inside ah-server to manage long-lived connections for each enabled entry in [servers.<name>].
+    - [ ] Maintain exactly one persistent authenticated connection per server (using RestClient, HTTP/2, or SSE).
+    - [ ] Implement connection health probing, exponential-backoff reconnects, and online/offline presence notifications.
+    - [ ] Expose connection status via daemon IPC to local clients and desktop tray metrics.
+
+*** Verification
+    - test_name: test_server_connection_pool_maintains_single_persistent_connection
+      description: Verifies that multiple local requests targeting a configured server reuse the daemon's pooled connection without spawning new TCP/TLS connections.
+      status: pending
+
+    - test_name: test_server_connection_pool_reconnects_with_backoff
+      description: Verifies that when an upstream server connection drops, the daemon retries with exponential backoff and recovers automatically upon server restart.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-server/src/ - Daemon runtime and client management
+    - crates/ah-cli/src/daemon/runtime.rs - Unified daemon startup and listener wiring
+    - crates/ah-rest-client/src/client.rs - Outbound HTTP/REST client implementation
+
+*** Key Source Files
+    - crates/ah-server/src/server_pool.rs - Persistent upstream server connection pool
+    - crates/ah-cli/src/daemon/runtime.rs - Daemon background service initialization
+
+** M2: Coarse Lifecycle Sync & Adaptive Event Streaming
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement coarse background subscription: local daemon subscribes to high-level lifecycle events (SessionCreated, SessionStatusChanged, SessionCompleted) from all connected servers.
+    - [ ] Maintain local in-memory session index mapping session_id to originating server, current status, agent, repo, and timestamps.
+    - [ ] Implement dynamic elevation: when a local UI consumer requests session events (SubscribeSessionEvents), daemon opens fine-grained PTY and event streams from the remote server.
+    - [ ] Implement automatic downgrade: when the local subscriber count for a session reaches zero, daemon unsubscribes from the high-rate stream and resumes coarse tracking.
+
+*** Verification
+    - test_name: test_coarse_lifecycle_sync_receives_new_remote_sessions
+      description: Verifies that when a session is launched on an upstream server, the local daemon receives the creation event and updates its in-memory index.
+      status: pending
+
+    - test_name: test_adaptive_streaming_elevates_and_downgrades_on_demand
+      description: Verifies that fine-grained PTY frames are only requested from the remote server while a local consumer is subscribed, and stops immediately upon detachment.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-server/src/recorder.rs - RecordingAggregator and event fan-out
+    - crates/ah-server/src/uploader.rs - Upstream event pipeline
+    - crates/ah-rest-server/src/handlers/recording.rs - Server-side recording ingestion
+
+*** Key Source Files
+    - crates/ah-server/src/adaptive_stream.rs - Dynamic telemetry elevation and subscription manager
+    - crates/ah-core/src/local_task_manager.rs - Session event dispatch and subscription tracking
+
+** M3: Daemon Session Routing Table & Transparent CLI Brokering
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Implement SessionRoutingTable in the daemon mapping session_id to Locality::Local or Locality::Remote(server_name).
+    - [ ] Update daemon control socket handlers to accept session inspection and control RPCs: GetSession, StopSession, SendPrompt, GetSessionDiff, GetSessionTimeline.
+    - [ ] When a request targets a remote session, the daemon proxies the call over the persistent connection to the corresponding upstream server.
+    - [ ] Update ah-cli session commands (ah session view, ah session stop, ah session prompt, ah session diff) to route through the local daemon without requiring --server or --api-base-url.
+
+*** Verification
+    - test_name: test_cli_brokering_stops_remote_session_transparently
+      description: Verifies that running ah session stop <remote-id> locally issues an RPC to the local daemon, which proxies the stop request to the correct remote server.
+      status: pending
+
+    - test_name: test_cli_brokering_fetches_remote_session_diff
+      description: Verifies that ah session diff <remote-id> queries the daemon, which fetches and prints the diff from the upstream server.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/session.rs - Session CLI commands
+    - crates/ah-server/src/rpc/ - Daemon RPC protocol and server handlers
+    - crates/ah-core/src/control_plane_wire.rs - Control plane message serialization
+
+*** Key Source Files
+    - crates/ah-server/src/session_router.rs - Session routing and proxy handler
+    - crates/ah-cli/src/session.rs - CLI session command dispatch
+
+** M4: Federated Multi-Server TUI Dashboard & Concurrency
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Update LocalTaskManager and RpcTaskManager to merge task records across local database and all connected upstream servers on get_initial_tasks().
+    - [ ] Extend TaskExecution and TaskExecutionViewModel to carry origin_server: Option<String> metadata.
+    - [ ] Render origin badges ([local], [work-server], etc.) on task cards in the "Existing Tasks" feed.
+    - [ ] Support concurrent dashboard instances: ensure multiple ah tui windows can connect to the daemon simultaneously without race conditions or duplicated streams.
+
+*** Verification
+    - test_name: test_federated_dashboard_displays_local_and_remote_tasks
+      description: Verifies that get_initial_tasks() returns a combined list of local draft tasks and remote execution cards with origin identifiers.
+      status: pending
+
+    - test_name: test_concurrent_dashboards_receive_synchronized_updates
+      description: Verifies that two concurrent ah tui instances connected to the local daemon both receive real-time updates when a task status changes.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/dashboard_loop.rs - Main dashboard loop and dependency injection
+    - crates/ah-tui/src/view_model/dashboard_model.rs - Task cards, focus state, and task loading
+    - crates/ah-core/src/local_task_manager.rs - Task manager implementation
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/dashboard_model.rs - Dashboard card presentation and origin badges
+    - crates/ah-core/src/federated_task_manager.rs - Multi-server task aggregation
+
+** M5: Multiplexer Awareness & Remote Session Attach in TUI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] In dashboard_model.rs, inspect whether a selected task card is locally spawned or remote/external.
+    - [ ] For locally spawned tasks: continue driving the local terminal multiplexer (split/focus tmux pane).
+    - [ ] For remote/external tasks: embed or launch the remote attach viewer widget (leveraging ah session attach PTY streaming over the daemon proxy).
+    - [ ] Provide seamless detachment (Esc / Ctrl-B d) returning to the main dashboard feed without killing the remote session.
+
+*** Verification
+    - test_name: test_dashboard_attaches_to_remote_session_view
+      description: Verifies that pressing Enter on a remote task card activates the remote attach view streaming PTY frames over the daemon proxy.
+      status: pending
+
+    - test_name: test_dashboard_switches_multiplexer_pane_for_local_task
+      description: Verifies that selecting a locally spawned task card focuses the local multiplexer pane rather than opening an attach stream.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui-multiplexer/src/session_launcher.rs - Multiplexer session driver
+    - crates/ah-tui/src/viewer.rs - Session viewer and terminal emulator widget
+    - crates/ah-cli/src/session.rs - session attach implementation
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/task_view_router.rs - Decision router between local multiplexer and remote attach
+    - crates/ah-tui/src/remote_attach_widget.rs - Embedded remote terminal attach widget
+
+** M6: Federated Search Across Connected Servers & Enrolled Executors
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement SearchFederator in ah-server that fans out queries to local SQLite full-text search and remote GET /api/v1/tasks?search=<query> and GET /api/v1/search/sessions endpoints in parallel.
+    - [ ] Local node symmetry: treat local workstation as a contributing node, sweeping local SQLite and local agent-native session stores with full parity offline.
+    - [ ] Implement Tier 2 server-to-executor fan-out: ah-server broadcasts SearchNativeSessionsRequest to enrolled executors to scan non-Agent-Harbor agent-native sessions (Claude Code, OpenAI Codex, OpenCode, Goose, Gemini, etc.).
+    - [ ] Deliver search hits classified with session_kind: "agent_native" carrying origin_server, origin_executor, and has_filesystem_snapshots: false.
+    - [ ] Implement on-the-fly native-format-to-AHR conversion streaming: when an agent_native session is selected, the executor streams SessionEvents dynamically via SessionFileWatcher without persistent DB ingestion.
+    - [ ] Support resuming and snapshotless forking of discovered native sessions, enforcing mandatory disclaimer banners that historical workspace state cannot be restored.
+    - [ ] Wire the TUI filter bar search input and ah search --sessions / ah session search CLI commands to display federated results.
+    - [ ] See full milestone breakdown in [[file:2026-09-25-Federated-Session-Search.milestones.org][2026-09-25-Federated-Session-Search.milestones.org]].
+
+*** Verification
+    - test_name: test_federated_search_returns_merged_results_from_all_servers_and_executors
+      description: Verifies that searching for a term matching tasks across local workstation, remote servers, and executor-hosted native sessions returns a merged, ranked result list.
+      status: pending
+
+    - test_name: test_federated_search_handles_slow_or_unreachable_server_gracefully
+      description: Verifies that if one remote server or executor times out during a search, results from healthy nodes and local storage are returned without failure.
+      status: pending
+
+    - test_name: test_native_session_hit_streams_events_on_the_fly_and_forks_with_disclaimer
+      description: Verifies that an agent_native search hit streams converted SessionEvents to the TUI/CLI viewer and prompts with the snapshotless warning when forked.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-local-db/src/tasks.rs - Local task search and SQLite queries
+    - crates/ah-agents/src/session_watchers/ - Native agent session discovery and parsing
+    - crates/ah-server/src/search_federator.rs - Parallel search fan-out across servers and executors
+    - crates/ah-tui/src/view_model/dashboard_model.rs - Filter bar and search input processing
+    - crates/ah-cli/src/task.rs - CLI task listing and search
+
+*** Key Source Files
+    - crates/ah-server/src/search_federator.rs - Parallel search fan-out and result merger
+    - crates/ah-server/src/enrollment_agent/native_session_scanner.rs - Executor native session scanner
+    - crates/ah-tui/src/view_model/search_filter.rs - TUI federated search integration
+
+** M7: End-to-End Verification & Integration Suite
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5, M6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] End-to-end integration test exercising multi-server connection pooling, coarse-to-fine adaptive streaming, and automatic downgrade against mock servers.
+    - [ ] End-to-end test running two concurrent TUI dashboards receiving live updates from a remote task.
+    - [ ] Verification of CLI transparent brokering for ah session attach and ah session stop against remote tasks.
+    - [ ] Verification of federated search across local and remote repositories.
+
+*** Verification
+    - test_name: test_e2e_federated_remote_daemon_lifecycle
+      description: End-to-end test verifying multi-server persistent pooling, adaptive streaming, CLI brokering, and federated search in a unified test scenario.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/tests/federated_daemon_e2e.rs - Unified end-to-end test suite

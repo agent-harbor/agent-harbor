@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Enable GUI tests (terminal multiplexers) to run in isolated Linux sessions without disrupting developer workflow
-  :related_specs: [[file:../specs/Repository-Layout.md][Repository-Layout.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:Headless-GUI-Testing-macOS.plan.org][Headless-GUI-Testing-macOS.plan.org]]
+  :related_specs: [[file:../specs/Repository-Layout.md][Repository-Layout.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:Headless-GUI-Testing-macOS.plan.org][Headless-GUI-Testing-macOS.plan.org]]
   :END:
 
   This initiative addresses the problem of GUI tests creating windows that pop up and steal

@@ -171,7 +171,7 @@ Useful environment variables:
   `--out-dir/plaintext/` path fails before launch), **asserted absent at boot** (a
   registered plaintext writer aborts a `third_party_no_store` launch, fail-closed), and
   covered by **sentinel scans** over the filesystem, support bundle, logs, traces, and crash
-  dumps. See [Third-Party-Web-Integration.md → Data handling, no-store, and redaction](../../platform/specs/Third-Party-Web-Integration.md#data-handling-no-store-and-redaction).
+  dumps. See [Third-Party-Web-Integration.md → Data handling, no-store, and redaction](../platform/specs/Third-Party-Web-Integration.md#data-handling-no-store-and-redaction).
   A conformance test that reuses a plaintext-writing smoke preset under a third-party grant
   MUST fail at config-validation or boot and MUST NOT write any `plaintext/` artifact.
 - **Plaintext writer byte semantics: export-safe (post-policy, post-shielding) bytes by

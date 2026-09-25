@@ -317,9 +317,9 @@ ah-enroll-config = { workspace = true }
 # M15 — executor-resident pull-RPC protocol (wire types for the dispatcher
 # inside `server::pull_rpc_dispatcher`).
 ah-executor-control-proto = { workspace = true }
-# EX3: Extra model (`ExtraRef` parsing + privilege classification) for the
+# EX3: Extension model (`ExtensionRef` parsing + privilege classification) for the
 # layered-defaults resolver and the monotonic policy floor.
-ah-extras = { workspace = true }
+ah-extensions = { workspace = true }
 ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }

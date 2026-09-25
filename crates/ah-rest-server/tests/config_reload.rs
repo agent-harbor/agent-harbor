@@ -21,6 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_extensions as ah_extras;
 use ah_extras::fragment::{self, ExtrasFragment};
 use ah_extras::{PublisherIdentity, Registry, load_extra};
 use ah_local_db::{

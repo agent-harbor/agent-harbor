@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Deliver cross-platform desktop automation with Appium-based accessibility-first interaction, JS/TS script execution, CLI and MCP surfaces, recording, remote intervention, and screen-reader assertions, while resolving the existing session-creation, remote-view, profile-portability, and permission-management unknowns before feature development.
-  :related_specs: [[file:specs/Computer-Use/Computer-Use.md][Computer-Use.md]], [[file:specs/Computer-Use/Accessibility-Testing.md][Accessibility-Testing.md]], [[file:specs/Browser-Automation/README.md][Browser-Automation/README.md]], [[file:specs/Multi-OS-Testing.md][Multi-OS-Testing.md]], [[file:specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:../../specs/Computer-Use/Computer-Use.md][Computer-Use.md]], [[file:../../specs/Computer-Use/Accessibility-Testing.md][Accessibility-Testing.md]], [[file:../../specs/Browser-Automation/README.md][Browser-Automation/README.md]], [[file:../../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]], [[file:../../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
   :END:
 
   This plan supersedes the earlier Linux-first-only sequencing by moving the major unknowns to the front of the schedule.
@@ -5042,9 +5042,9 @@
 
 *** Deliverables
     - [X] Session metadata schema extension (backward compatible) —
-      [[file:../../../crates/ah-domain-types/src/desktop_session.rs][crates/ah-domain-types/src/desktop_session.rs]].
+      [[file:../../crates/ah-domain-types/src/desktop_session.rs][crates/ah-domain-types/src/desktop_session.rs]].
     - [X] CLI helper: =ah desktop session bind --platform <name>
-      --account <id>= — [[file:../../../crates/ah-cli/src/use_cmd/desktop/session.rs][crates/ah-cli/src/use_cmd/desktop/session.rs]].
+      --account <id>= — [[file:../../crates/ah-cli/src/use_cmd/desktop/session.rs][crates/ah-cli/src/use_cmd/desktop/session.rs]].
     - [X] Read API surfaced through =ah desktop session show=.
     - [X] Migration for existing in-flight sessions (synthesize empty)
       via the bind fallback path in
@@ -5074,11 +5074,11 @@
 
 * References
 
-- [[file:specs/Computer-Use/Computer-Use.md][Computer-Use.md]]
-- [[file:specs/Computer-Use/Accessibility-Testing.md][Accessibility-Testing.md]]
-- [[file:specs/Browser-Automation/README.md][Browser-Automation/README.md]]
-- [[file:milestones/Browser-Automation/AH-Browser.milestones.org][AH-Browser.milestones.org]] — mirrors M8/M9 for browser side
-- [[file:specs/Notification-Routing.md][Notification-Routing.md]] — the router and inbox the M9 handoff publishes into
-- [[file:specs/Multi-OS-Testing.md][Multi-OS-Testing.md]]
-- [[file:specs/Executor-Enrollment.md][Executor-Enrollment.md]]
-- [[file:../../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
+- [[file:../../specs/Computer-Use/Computer-Use.md][Computer-Use.md]]
+- [[file:../../specs/Computer-Use/Accessibility-Testing.md][Accessibility-Testing.md]]
+- [[file:../../specs/Browser-Automation/README.md][Browser-Automation/README.md]]
+- [[file:../Browser-Automation/AH-Browser.milestones.org][AH-Browser.milestones.org]] — mirrors M8/M9 for browser side
+- [[file:../../specs/Notification-Routing.md][Notification-Routing.md]] — the router and inbox the M9 handoff publishes into
+- [[file:../../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]]
+- [[file:../../specs/Executor-Enrollment.md][Executor-Enrollment.md]]
+- [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]

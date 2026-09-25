@@ -466,7 +466,7 @@ share; it applies uniformly whether the proposer is a human suggester or an advi
 ## Testing
 
 This is validated with scenario-based E2E tests per [Designing Automated
-Tests](../../docs/contributors/Designing-Automated-Tests.md): only the LLM (and any
+Tests](../docs/contributors/Designing-Automated-Tests.md): only the LLM (and any
 external platform) is mocked; the real `Session::deliver`, roster, and attribution
 rendering run under test. The [Scenario Format](Scenario-Format.md#multi-participant-session-events)
 is extended with a `participants` roster and an `as:` actor on user-action events, so

@@ -140,7 +140,7 @@ that the draft did not name.
 
 Request shape (TypeScript-style; the canonical machine-readable JSON
 Schema is the wire-type battery in
-[`crates/ah-cloud-adapter-proto/`](../../crates/ah-cloud-adapter-proto/),
+[`crates/ah-cloud-adapter-proto/`](../crates/ah-cloud-adapter-proto/),
 not Appendix A — §A is the op↔research-item mapping, not a schema):
 
 ```ts
@@ -1405,7 +1405,7 @@ first-class home in protocol_version 1.
   whose 55 numbered items this protocol synthesises.
 - [Dev-VM-Sessions.md](Dev-VM-Sessions.md) — host-daemon lifecycle
   the in-VM callback contract (§8) extends.
-- [`crates/ah-cloud-adapter-proto/`](../../crates/ah-cloud-adapter-proto/) —
+- [`crates/ah-cloud-adapter-proto/`](../crates/ah-cloud-adapter-proto/) —
   Rust implementation of the wire types + contract-test battery.
-- [`crates/ah-cloud-adapter-noop/`](../../crates/ah-cloud-adapter-noop/) —
+- [`crates/ah-cloud-adapter-noop/`](../crates/ah-cloud-adapter-noop/) —
   reference adapter exercising the battery.

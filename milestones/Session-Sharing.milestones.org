@@ -47,7 +47,7 @@
   answering policy rather than adding a parallel one.
 
   *Validation.* Each milestone is validated by scenario-based E2E tests per
-  [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests]],
+  [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests]],
   extending the [[file:../specs/Scenario-Format.md][Scenario Format]] with multi-participant
   events — a =participants= roster, an =as:= actor on user actions, and
   =shareCreate= / =participantJoin= / =suggestPropose= / =suggestResolve= /
@@ -1193,7 +1193,7 @@
       RPC (aligned to the passthrough byte stream by anchor / timestamp), so the
       Ctrl+Shift+Up/Down moment navigation is populated for a followed session.
       Delivered via the =MomentSource= seam
-      ([[file:../../crates/ah-tui/src/view_model/moment_source.rs][moment_source.rs]]):
+      ([[file:../crates/ah-tui/src/view_model/moment_source.rs][moment_source.rs]]):
       the =RpcMomentSource= maps each =RecordingMoment= (=anchor_byte= /
       =terminal_line=) into the viewer's =Snapshot= list that
       =navigate_to_previous/next_snapshot= reads. The =ah session view= launch
@@ -1645,6 +1645,6 @@
   - [[file:../specs/Notification-Routing.md][Notification Routing]]
   - [[file:../specs/Delegated-Agent-Layer.md][Delegated Agent Layer]]
   - [[file:../specs/Scenario-Format.md][Scenario Format]]
-  - [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing Automated Tests]]
+  - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing Automated Tests]]
   - [[file:../specs/WebUI-PRD.md][WebUI PRD]]
   - [[file:../../platform/specs/Platform-Commercial.md][Platform Commercial]]

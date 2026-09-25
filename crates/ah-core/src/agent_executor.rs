@@ -2468,11 +2468,21 @@ else:
             .parse()
             .expect("parse grandchild pid");
 
-        assert!(
-            wait_until_process_exits(parent_pid, std::time::Duration::from_secs(2)).await,
-            "fake launcher should exit before cancellation; log={}",
-            log_path.display()
-        );
+        // The owner retains the exited root's PID until retirement so group
+        // signalling cannot target a recycled PID. Observe root exit, not reap:
+        // kill(pid, 0) only becomes false after the drain timeout has finished.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while handle.phase() != 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "fake launcher should exit before cancellation; log={}",
+                log_path.display()
+            )
+        });
         assert!(
             !handle.is_finished(),
             "grandchild should keep the inherited output pipe open; log={}",

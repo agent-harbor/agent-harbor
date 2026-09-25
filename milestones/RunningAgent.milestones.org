@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the RunningAgent trait a durable, replayable, exactly-once control surface: a reconnecting recorder/UI proves it has a gap-free prefix of the session's events, and the mutating endpoints (input, model, permissions) apply at most once under a client-supplied idempotency key with deterministic ordering.
-  :related_specs: [[file:../specs/RunningAgent.md][RunningAgent.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/RunningAgent.md][RunningAgent.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   These milestones replace the best-effort broadcast with a sequence-numbered,
@@ -131,4 +131,4 @@
 
   - [[file:../specs/RunningAgent.md][RunningAgent.md]] — canonical trait spec (durable event stream, input idempotency, REST wire schema).
   - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — the complete-prefix requirement backing full monitoring claims.
-  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

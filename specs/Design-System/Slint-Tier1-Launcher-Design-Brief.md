@@ -98,5 +98,5 @@ mode and control location. End with the top 3 fixes and rate 1-10.
 - [Slint-Tier1-Launcher-PRD.md](../Slint-Tier1-Launcher-PRD.md) - product and
   interaction requirements.
 - [WebUI-PRD.md](../WebUI-PRD.md) - task creation and WebUI alignment source.
-- [Visual-Design-Iteration.md](../../../ah-lib/guides/Visual-Design-Iteration.md)
+- [Visual-Design-Iteration.md](../../ah-lib/guides/Visual-Design-Iteration.md)
   - screenshot-driven review workflow.

@@ -2,7 +2,7 @@
 
 This document tracks the implementation of browser automation for **OpenAI Codex**, a cloud coding agent accessible at chatgpt.com/codex.
 
-**Note:** For ChatGPT's regular chat interface automation (used for research queries), see [ChatGPT.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md).
+**Note:** For ChatGPT's regular chat interface automation (used for research queries), see [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md).
 
 **Parent Document**: [Cloud-Automation.status.md](../Cloud-Automation.status.md)
 
@@ -353,7 +353,7 @@ Users need to create a browser profile with ChatGPT login expectations:
 ### References
 
 - [Cloud-Automation.status.md](../Cloud-Automation.status.md) — Parent status file
-- [ChatGPT.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) — ChatGPT chat interface (for research queries)
+- [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) — ChatGPT chat interface (for research queries)
 - [Agent-Browser-Profiles.md](../../specs/Agent-Browsers/Agent-Browser-Profiles.md) — Profile specification
 - [Codex Quickstart](https://developers.openai.com/codex/quickstart/) — Official getting started guide
 - [Codex Web Documentation](https://developers.openai.com/codex/cloud/) — Cloud interface docs

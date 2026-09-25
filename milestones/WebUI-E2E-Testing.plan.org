@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement comprehensive MVVM testing architecture for WebUI with 300+ tests covering all PRD features using class-based stores, Effect.ts services, and scenario-driven testing
-  :related_specs: [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Tests DESIGN.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
+  :related_specs: [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]], [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Tests DESIGN.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
   :END:
 
   This initiative brings comprehensive test coverage to the WebUI, mirroring the TUI's proven
@@ -2074,9 +2074,9 @@
     None. M16 complete and WebUI E2E Testing Architecture 100% implemented!
 
 * References
-  - Plan file v2: [[file:../../.claude/plans/jolly-plotting-rainbow-v2.md][jolly-plotting-rainbow-v2.md]]
+  - Plan file v2: ~jolly-plotting-rainbow-v2.md~ (historical)
   - TUI Testing Architecture: [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]]
-  - E2E Tests Design: [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Tests DESIGN.md]]
+  - E2E Tests Design: [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Tests DESIGN.md]]
   - WebUI PRD: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
   - Effect.ts Testing: https://effect.website/docs/testing/introduction
   - SolidJS Testing: https://docs.solidjs.com/guides/testing

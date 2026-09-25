@@ -3376,7 +3376,7 @@
      - [X] Add implementation notes for partially completed milestones
      - [X] Split any milestone that mixes already-shipped and missing behavior
      - [X] Update [[file:../specs/Session-Starting-Points.md][Session-Starting-Points.md]] implementation status
-     - [X] Update [[file:../../docs/starting-points.md][docs/starting-points.md]] if user-facing CLI behavior changed
+     - [X] Update [[file:../docs/starting-points.md][docs/starting-points.md]] if user-facing CLI behavior changed
      - [X] Ensure every remaining unchecked deliverable has an owner milestone
 
 *** Verification
@@ -3393,7 +3393,7 @@
      for shipped/missing splits.
 
      No user-facing CLI behavior changed during this milestone, so
-     [[file:../../docs/starting-points.md][docs/starting-points.md]] did not need
+     [[file:../docs/starting-points.md][docs/starting-points.md]] did not need
      updates. [[file:../specs/Session-Starting-Points.md][Session-Starting-Points.md]]
      already carries the 2026-06-30 "Draft, Partially Implemented" implementation
      status and points readers to this plan for milestone progress; this file is
@@ -3683,8 +3683,8 @@
 
 *** Outstanding Tasks
     None for M60. Final implementation completed in
-    [[file:../../crates/ah-cli/src/vm/recipe.rs][crates/ah-cli/src/vm/recipe.rs]]
-    and [[file:../../crates/ah-local-db/src/models.rs][crates/ah-local-db/src/models.rs]]:
+    [[file:../crates/ah-cli/src/vm/recipe.rs][crates/ah-cli/src/vm/recipe.rs]]
+    and [[file:../crates/ah-local-db/src/models.rs][crates/ah-local-db/src/models.rs]]:
     `ah vm starting-point` resolves immutable refs, selects reusable Layer-4
     ancestors when safe, forces Layer-3 parent selection with `--rebuild`,
     carries tracked-source dirty deltas into the target environment, and records
@@ -3775,12 +3775,12 @@
 
 *** Outstanding Tasks
     None for M61. Final implementation completed in
-    [[file:../../crates/ah-starting-point/src/branch_maintenance.rs][crates/ah-starting-point/src/branch_maintenance.rs]],
-    [[file:../../crates/ah-config-types/src/starting_point.rs][crates/ah-config-types/src/starting_point.rs]],
-    [[file:../../crates/ah-cli/src/starting_points.rs][crates/ah-cli/src/starting_points.rs]], and
-    [[file:../../crates/ah-rest-server/src/handlers/starting_points.rs][crates/ah-rest-server/src/handlers/starting_points.rs]]
+    [[file:../crates/ah-starting-point/src/branch_maintenance.rs][crates/ah-starting-point/src/branch_maintenance.rs]],
+    [[file:../crates/ah-config-types/src/starting_point.rs][crates/ah-config-types/src/starting_point.rs]],
+    [[file:../crates/ah-cli/src/starting_points.rs][crates/ah-cli/src/starting_points.rs]], and
+    [[file:../crates/ah-rest-server/src/handlers/starting_points.rs][crates/ah-rest-server/src/handlers/starting_points.rs]]
     with server startup/shutdown wiring in
-    [[file:../../crates/ah-rest-server/src/server.rs][crates/ah-rest-server/src/server.rs]].
+    [[file:../crates/ah-rest-server/src/server.rs][crates/ah-rest-server/src/server.rs]].
     The reusable maintenance service accepts injected ref resolvers, Layer-4
     catalogs, and Layer-4 builders; coalesces refreshes per `(project,
     environment, ref)` key; records in-flight, last-result, previous-artifact,
@@ -3843,7 +3843,7 @@
 
 *** Outstanding Tasks
     None for M62. Final implementation completed in
-    [[file:../../crates/ah-starting-point/src/local_image_adapter.rs][crates/ah-starting-point/src/local_image_adapter.rs]]:
+    [[file:../crates/ah-starting-point/src/local_image_adapter.rs][crates/ah-starting-point/src/local_image_adapter.rs]]:
     it defines the provider-neutral `StartingPointImageAdapter` contract, a
     filesystem-backed QCOW2 adapter with crash-reconcile cleanup for stale locks
     and interrupted finalization temps, and command-backed OCI, Tart, and Lima
@@ -3909,7 +3909,7 @@
 
 *** Outstanding Tasks
     None for M63. Final implementation completed in
-    [[file:../../crates/ah-starting-point/src/cloud_image_adapter.rs][crates/ah-starting-point/src/cloud_image_adapter.rs]]:
+    [[file:../crates/ah-starting-point/src/cloud_image_adapter.rs][crates/ah-starting-point/src/cloud_image_adapter.rs]]:
     it defines a provider-neutral cloud image adapter with injected durable
     intent persistence and cloud image operations, provider capability profiles
     for AWS AMI, GCP custom image/family, Azure Compute Gallery/managed image,
@@ -7008,4 +7008,4 @@
 - [[file:../specs/Nix-Devcontainer/Devcontainer-Test-Suite.md][Devcontainer-Test-Suite.md]] - Devcontainer test scenarios
 - [[file:../specs/Nix-Devcontainer/Devcontainer-User-Setup.md][Devcontainer-User-Setup.md]] - Healthcheck contract and env setup
 - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] - REST server task execution
-- [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] - Status file format specification
+- [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] - Status file format specification

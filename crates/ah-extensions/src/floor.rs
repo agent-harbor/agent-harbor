@@ -1,0 +1,370 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Post-merge resolution of the effective Extra set, and the monotonic policy
+//! floor for security-critical Extra grants (EX3).
+//!
+//! Two resolution steps live here, mirroring the `manager.auto-answer` pattern
+//! (a precedence-participating `[extras] default`, then a post-merge override):
+//!
+//! 1. [`compose_layered_default_with_floor`] composes the per-scope `[extras]
+//!    default` contributions into the effective **layered default** under the
+//!    monotonic policy floor. Because configuration arrays are replaced
+//!    wholesale on merge (`config-core`), the naïve merged array would let a
+//!    repo scope silently replace the user list — including *granting itself* a
+//!    privileged Extra. The floor closes that gap: a lower-trust scope
+//!    (`Repo`/`RepoUser`) may **remove/narrow freely**, but may only **add a
+//!    privileged Extra** the trusted floor (`System`/`User`, plus the
+//!    user-invoked `Env`/`CliConfig`/`Flags`) already permits; a privileged
+//!    addition outside the floor is **clamped** (dropped) with a diagnostic.
+//!
+//! 2. [`resolve_extras`] applies the per-task launch overrides `--with` /
+//!    `--without` **after** the layers merge: `effective = (layered_default ∪
+//!    with) \ without`, order-preserving and de-duplicated by Extra name. These
+//!    flags come from the invoking user (trusted), so they are not clamped.
+//!
+//! The privilege classification (what makes an Extra security-critical) lives in
+//! [`crate::Extra::is_privileged`]; this module consumes it through an injected
+//! classifier so it need not itself load Extras.
+//!
+//! Shared by the `ah extras` CLI, the launch path, and the REST server so the
+//! security-critical floor has one definition.
+//!
+//! See `specs/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
+//! `specs/Configuration.md` §"Security-critical keys and the monotonic
+//! policy floor".
+
+use std::collections::HashSet;
+
+use config_core::Scope;
+
+use crate::ExtraRef;
+
+/// The extensions key whose per-scope contributions the floor composes.
+pub const EXTENSIONS_DEFAULT_KEY: &str = "extensions.default";
+
+/// The legacy extras key whose per-scope contributions the floor composes.
+pub const EXTRAS_DEFAULT_KEY: &str = "extras.default";
+
+/// The name identity of an Extra reference, used for set membership so that a
+/// bare `name` and a pinned `name@version` are the same Extra for union, dedup,
+/// and `--without` removal. Falls back to the trimmed raw string when the
+/// reference does not parse (so a malformed ref is still comparable).
+///
+/// Shared with the `ah extras add/remove` array-aware config write so
+/// dedup-by-name is one definition.
+pub fn ref_identity(reference: &str) -> String {
+    match reference.parse::<ExtraRef>() {
+        Ok(parsed) => parsed.name,
+        Err(_) => reference.trim().to_string(),
+    }
+}
+
+/// Whether a scope is a trusted floor scope for the security-critical Extra
+/// grant dimension. `System`/`User` are the configured floor; the remaining
+/// non-workspace scopes (`Env`/`CliConfig`/`Flags`) are the invoking user's own
+/// input and are likewise trusted. Only the workspace scopes
+/// (`Repo`/`RepoUser`) are untrusted — a repository is untrusted input.
+fn is_trusted_floor_scope(scope: Scope) -> bool {
+    !matches!(scope, Scope::Repo | Scope::RepoUser)
+}
+
+/// A diagnostic emitted when the monotonic policy floor clamps (drops) a
+/// privileged Extra that a lower-trust scope tried to add outside the floor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraClampDiagnostic {
+    /// The Extra reference that was clamped (as declared).
+    pub extra: String,
+    /// The untrusted scope that introduced the clamped grant.
+    pub scope: Scope,
+    /// Human-readable reason, naming scope + Extra + why it was withheld.
+    pub reason: String,
+}
+
+impl std::fmt::Display for ExtraClampDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.reason)
+    }
+}
+
+/// The result of composing the layered `[extras] default` under the floor.
+#[derive(Clone, Debug, Default)]
+pub struct LayeredDefault {
+    /// The effective layered default Extra references after the floor clamp,
+    /// order-preserving and de-duplicated by name.
+    pub effective: Vec<String>,
+    /// Diagnostics for privileged grants that were clamped.
+    pub clamped: Vec<ExtraClampDiagnostic>,
+}
+
+/// Compose the per-scope `[extras] default` contributions into the effective
+/// layered default under the monotonic policy floor.
+///
+/// `per_scope` lists each scope that declared `[extras] default`, in precedence
+/// order (lowest first: `System`, `User`, `Repo`, `RepoUser`, `Env`,
+/// `CliConfig`, `Flags`) — exactly the ordered history `config-core` records in
+/// `Resolved.provenance.changes["extras.default"]` (see
+/// [`layered_default_contributions`]).
+///
+/// `is_privileged` classifies an Extra *by name* as security-critical
+/// (privileged) or not; `None` means "unknown Extra" and is treated
+/// conservatively as **privileged** (fail-closed: an unresolvable Extra a repo
+/// tries to add is not silently granted).
+///
+/// Policy:
+///
+/// - **Requested set** = the highest-precedence scope's list, taken wholesale
+///   (standard array-replacement precedence). This is what lets a lower-trust
+///   scope *remove/narrow* freely: a repo list that omits a user Extra removes
+///   it, and removals always win.
+/// - **Floor** = the set of Extra names that any *trusted* scope
+///   ([`is_trusted_floor_scope`]) listed. A privileged Extra is permitted only
+///   if it is in this set (a trusted scope granted it).
+/// - **Clamp** = for each Extra in the requested set introduced by an
+///   *untrusted* scope, drop it (with a diagnostic) when it is privileged and
+///   not permitted by the floor. Non-privileged (repo-appropriate) additions
+///   are kept.
+pub fn compose_layered_default_with_floor<F>(
+    per_scope: &[(Scope, Vec<String>)],
+    mut is_privileged: F,
+) -> LayeredDefault
+where
+    F: FnMut(&str) -> Option<bool>,
+{
+    // The highest-precedence scope that set `extras.default` wins wholesale.
+    let Some((winner_scope, winner_list)) = per_scope.last() else {
+        return LayeredDefault::default();
+    };
+    let winner_scope = *winner_scope;
+
+    // Names any trusted scope granted — the floor of permitted privileged Extras.
+    let mut permitted: HashSet<String> = HashSet::new();
+    for (scope, list) in per_scope {
+        if is_trusted_floor_scope(*scope) {
+            for reference in list {
+                permitted.insert(ref_identity(reference));
+            }
+        }
+    }
+
+    let mut effective: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut clamped: Vec<ExtraClampDiagnostic> = Vec::new();
+
+    for reference in winner_list {
+        let identity = ref_identity(reference);
+        if !seen.insert(identity.clone()) {
+            // De-duplicate by name, preserving first occurrence.
+            continue;
+        }
+
+        // A trusted winning scope needs no clamp; the floor only constrains
+        // additions introduced by an untrusted (workspace) scope.
+        if is_trusted_floor_scope(winner_scope) || permitted.contains(&identity) {
+            effective.push(reference.clone());
+            continue;
+        }
+
+        // `None` (unknown Extra) is treated as privileged — fail closed.
+        let privileged = is_privileged(reference).unwrap_or(true);
+        if privileged {
+            clamped.push(ExtraClampDiagnostic {
+                extra: reference.clone(),
+                scope: winner_scope,
+                reason: format!(
+                    "extras.default: {scope} scope may not grant privileged Extra '{reference}' \
+                     — it is not permitted by the user/org policy floor (monotonic floor: a \
+                     lower-trust scope may remove/narrow freely but may only add privileged \
+                     Extras within the floor); the grant is clamped",
+                    scope = format_scope(winner_scope),
+                ),
+            });
+        } else {
+            // Non-privileged / repo-appropriate addition — allowed.
+            effective.push(reference.clone());
+        }
+    }
+
+    LayeredDefault { effective, clamped }
+}
+
+/// Extract the per-scope `[extras] default` contributions from a resolved
+/// configuration's provenance, in precedence order (lowest first).
+///
+/// `config-core` records every array value wholesale in
+/// `provenance.changes[key]` as an ordered `(scope, value)` history, one entry
+/// per scope that set the key — precisely the per-scope visibility the floor
+/// needs despite arrays merging wholesale.
+pub fn layered_default_contributions(
+    provenance: &config_core::provenance::Provenance,
+) -> Vec<(Scope, Vec<String>)> {
+    let history = provenance
+        .changes
+        .get(EXTENSIONS_DEFAULT_KEY)
+        .or_else(|| provenance.changes.get(EXTRAS_DEFAULT_KEY));
+    let Some(history) = history else {
+        return Vec::new();
+    };
+    history
+        .iter()
+        .map(|(scope, value)| (*scope, json_array_to_refs(value)))
+        .collect()
+}
+
+/// Convert a JSON array value into a list of Extra reference strings, ignoring
+/// non-string entries.
+fn json_array_to_refs(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
+
+/// Resolve the effective Extra set from the layered default and the per-task
+/// launch overrides, applied **after** the config layers merge.
+///
+/// `effective = (layered_default ∪ with) \ without`, order-preserving and
+/// de-duplicated by Extra name (a bare `name` and a pinned `name@version` are
+/// the same Extra; `--without <name>` removes it regardless of version).
+/// `--with` entries are appended after the layered default in declared order.
+///
+/// Mirrors the `manager.auto-answer` resolution: the config layers merge first
+/// (and, for the security dimension, pass through the monotonic floor), then the
+/// launch flags apply on top. `--with`/`--without` come from the invoking user
+/// and are therefore not subject to the floor.
+pub fn resolve_extras(
+    layered_default: &[String],
+    with: &[String],
+    without: &[String],
+) -> Vec<String> {
+    let remove: HashSet<String> = without.iter().map(|s| ref_identity(s)).collect();
+
+    let mut effective: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for reference in layered_default.iter().chain(with.iter()) {
+        let identity = ref_identity(reference);
+        if remove.contains(&identity) {
+            // Removals always win.
+            continue;
+        }
+        if seen.insert(identity) {
+            effective.push(reference.clone());
+        }
+    }
+
+    effective
+}
+
+/// Render a scope for a diagnostic message.
+fn format_scope(scope: Scope) -> &'static str {
+    match scope {
+        Scope::System => "system",
+        Scope::DbOrg => "db-org",
+        Scope::DbTeam => "db-team",
+        Scope::User => "user",
+        Scope::DbWorkspace => "db-workspace",
+        Scope::Repo => "repo",
+        Scope::DbRepo => "db-repo",
+        Scope::RepoUser => "repo-user",
+        Scope::Env => "env",
+        Scope::CliConfig => "cli-config",
+        Scope::Flags => "flags",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn resolve_extras_union_then_difference_order_preserving() {
+        // layered default ∪ with, then \ without; order preserved; deduped.
+        let layered = v(&["a", "b", "c"]);
+        let with = v(&["d", "b"]); // b is a duplicate of the layered `b`
+        let without = v(&["c"]);
+        assert_eq!(
+            resolve_extras(&layered, &with, &without),
+            v(&["a", "b", "d"])
+        );
+    }
+
+    #[test]
+    fn resolve_extras_without_matches_by_name_ignoring_version() {
+        // `--without figma` removes a pinned `figma@1.0.0` from the layered set.
+        let layered = v(&["figma@1.0.0", "spec-review"]);
+        let without = v(&["figma"]);
+        assert_eq!(resolve_extras(&layered, &[], &without), v(&["spec-review"]));
+    }
+
+    #[test]
+    fn resolve_extras_dedup_by_name_keeps_first() {
+        let layered = v(&["figma@1.0.0"]);
+        let with = v(&["figma@2.0.0"]); // same name — deduped, first wins
+        assert_eq!(resolve_extras(&layered, &with, &[]), v(&["figma@1.0.0"]));
+    }
+
+    #[test]
+    fn resolve_extras_empty_inputs_yield_empty() {
+        assert!(resolve_extras(&[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn floor_keeps_trusted_grants_and_repo_appropriate_additions() {
+        // User (trusted) grants a privileged Extra; repo adds a non-privileged
+        // one and re-lists the privileged one → both kept.
+        let per_scope = vec![
+            (Scope::User, v(&["figma-wireframing"])),
+            (Scope::Repo, v(&["figma-wireframing", "repo-skill"])),
+        ];
+        let out = compose_layered_default_with_floor(&per_scope, |name| match name {
+            "figma-wireframing" => Some(true), // privileged
+            "repo-skill" => Some(false),       // non-privileged
+            _ => None,
+        });
+        assert_eq!(out.effective, v(&["figma-wireframing", "repo-skill"]));
+        assert!(out.clamped.is_empty());
+    }
+
+    #[test]
+    fn floor_clamps_privileged_repo_grant_outside_floor() {
+        // Repo tries to grant a privileged Extra the floor never permitted.
+        let per_scope = vec![
+            (Scope::User, v(&["figma-wireframing"])),
+            (Scope::Repo, v(&["figma-wireframing", "sneaky-cred"])),
+        ];
+        let out = compose_layered_default_with_floor(&per_scope, |name| match name {
+            "figma-wireframing" => Some(true),
+            "sneaky-cred" => Some(true),
+            _ => None,
+        });
+        assert_eq!(out.effective, v(&["figma-wireframing"]));
+        assert_eq!(out.clamped.len(), 1);
+        assert_eq!(out.clamped[0].extra, "sneaky-cred");
+        assert_eq!(out.clamped[0].scope, Scope::Repo);
+    }
+
+    #[test]
+    fn floor_unknown_extra_from_repo_is_failed_closed() {
+        // An unknown Extra (classifier returns None) added by a repo is treated
+        // as privileged and clamped.
+        let per_scope = vec![(Scope::Repo, v(&["mystery"]))];
+        let out = compose_layered_default_with_floor(&per_scope, |_| None);
+        assert!(out.effective.is_empty());
+        assert_eq!(out.clamped.len(), 1);
+        assert_eq!(out.clamped[0].extra, "mystery");
+    }
+
+    #[test]
+    fn floor_trusted_winner_is_never_clamped() {
+        // When the winning scope is trusted (user), privileged grants stand.
+        let per_scope = vec![(Scope::User, v(&["figma-wireframing", "another-priv"]))];
+        let out = compose_layered_default_with_floor(&per_scope, |_| Some(true));
+        assert_eq!(out.effective, v(&["figma-wireframing", "another-priv"]));
+        assert!(out.clamped.is_empty());
+    }
+}

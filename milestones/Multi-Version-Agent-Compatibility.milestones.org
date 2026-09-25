@@ -13,7 +13,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Every release of `claude-code` and `codex` from the last two months must have working `session_file_agreement` coverage.  A newer CLI on developer or CI runners must NOT skip the test suite silently — every installed version runs to completion against its resolved `agent-requests/<tool>/<ver>/` change-point archive, and an unresolvable version fails LOUDLY with actionable guidance.
-  :related_specs: [[file:Agent-Request-Fixtures.milestones.org][Agent-Request-Fixtures.milestones.org]], [[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]], [[file:Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org][Windows-Sandbox-Path-Class-Enforcement.milestones.org]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:Agent-Request-Fixtures.milestones.org][Agent-Request-Fixtures.milestones.org]], [[file:AH-Lib-and-Packaging.milestones.org][AH-Lib-and-Packaging.milestones.org]], [[file:Sandboxing/Windows-Sandbox-Path-Class-Enforcement.milestones.org][Windows-Sandbox-Path-Class-Enforcement.milestones.org]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   *ADDENDUM (change-point corpus redesign).* The =agent-requests/<tool>/<version>/tools.json=

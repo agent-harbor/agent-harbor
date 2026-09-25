@@ -24,15 +24,15 @@ This infrastructure supports automation of two categories of AI services:
 
 Used by the research agent in [Long-Horizon Task Execution](../specs/Long-Horizon-Task-Execution.md) for external AI queries.
 
-| Service           | Domain            | Status File                                                                                           |
-| ----------------- | ----------------- | ----------------------------------------------------------------------------------------------------- |
-| **ChatGPT**       | chatgpt.com       | [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md)   |
-| **Claude.ai**     | claude.ai         | [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md)     |
-| **Google Gemini** | gemini.google.com | [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md)     |
-| **xAI Grok**      | grok.com          | [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md)         |
-| **DeepSeek**      | chat.deepseek.com | [DeepSeek.status.md](../../electron-app/src/main/browser-automation/adapters/docs/DeepSeek.status.md) |
-| **Kimi**          | kimi.moonshot.cn  | [Kimi.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Kimi.status.md)         |
-| **chat.z.ai**     | chat.z.ai         | [ChatZAI.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatZAI.status.md)   |
+| Service           | Domain            | Status File                                                                                        |
+| ----------------- | ----------------- | -------------------------------------------------------------------------------------------------- |
+| **ChatGPT**       | chatgpt.com       | [ChatGPT.status.md](../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md)   |
+| **Claude.ai**     | claude.ai         | [Claude.status.md](../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md)     |
+| **Google Gemini** | gemini.google.com | [Gemini.status.md](../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md)     |
+| **xAI Grok**      | grok.com          | [Grok.status.md](../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md)         |
+| **DeepSeek**      | chat.deepseek.com | [DeepSeek.status.md](../electron-app/src/main/browser-automation/adapters/docs/DeepSeek.status.md) |
+| **Kimi**          | kimi.moonshot.cn  | [Kimi.status.md](../electron-app/src/main/browser-automation/adapters/docs/Kimi.status.md)         |
+| **chat.z.ai**     | chat.z.ai         | [ChatZAI.status.md](../electron-app/src/main/browser-automation/adapters/docs/ChatZAI.status.md)   |
 
 #### Coding Agents (for task execution)
 
@@ -143,19 +143,19 @@ Each milestone is designed so that:
 
 **TypeScript Implementation** - `electron-app/src/main/browser-automation/adapters/docs/`:
 
-- [ChatServiceAdapter.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md) - Shared interfaces and abstract base class
-- [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) - ChatGPT implementation
-- [Claude.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md) - Claude.ai implementation
-- [Gemini.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md) - Gemini implementation
-- [Grok.status.md](../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md) - Grok implementation
+- [ChatServiceAdapter.status.md](../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md) - Shared interfaces and abstract base class
+- [ChatGPT.status.md](../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) - ChatGPT implementation
+- [Claude.status.md](../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md) - Claude.ai implementation
+- [Gemini.status.md](../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md) - Gemini implementation
+- [Grok.status.md](../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md) - Grok implementation
 
 **Rust Design Documents** - `crates/cloud-providers/docs/`:
 
-- [ChatInterface-Design.md](../../crates/cloud-providers/docs/ChatInterface-Design.md) - Core trait design
-- [ChatGPT-Adapter.md](../../crates/cloud-providers/docs/ChatGPT-Adapter.md) - ChatGPT implementation spec
-- [Claude-Adapter.md](../../crates/cloud-providers/docs/Claude-Adapter.md) - Claude.ai implementation spec
-- [Gemini-Adapter.md](../../crates/cloud-providers/docs/Gemini-Adapter.md) - Gemini implementation spec
-- [Grok-Adapter.md](../../crates/cloud-providers/docs/Grok-Adapter.md) - Grok implementation spec
+- [ChatInterface-Design.md](../crates/cloud-providers/docs/ChatInterface-Design.md) - Core trait design
+- [ChatGPT-Adapter.md](../crates/cloud-providers/docs/ChatGPT-Adapter.md) - ChatGPT implementation spec
+- [Claude-Adapter.md](../crates/cloud-providers/docs/Claude-Adapter.md) - Claude.ai implementation spec
+- [Gemini-Adapter.md](../crates/cloud-providers/docs/Gemini-Adapter.md) - Gemini implementation spec
+- [Grok-Adapter.md](../crates/cloud-providers/docs/Grok-Adapter.md) - Grok implementation spec
 
 Each adapter has incremental milestones with automated tests. See design documents for details.
 
@@ -740,7 +740,7 @@ npx ts-node scripts/download-chats.ts chatgpt --limit 10 --debug --visible
 
 **Prerequisites**: M0.L (Manual Login Setup) must be completed first to create authenticated browser profiles.
 
-**Development Guide**: See [Browser-Automation-Development-Guide.md](../../docs/Browser-Automation-Development-Guide.md) for:
+**Development Guide**: See [Browser-Automation-Development-Guide.md](../docs/Browser-Automation-Development-Guide.md) for:
 
 - Interactive exploration workflow using Playwright MCP
 - Selector discovery via accessibility tree snapshots
@@ -885,7 +885,7 @@ just test-rust-single env_override_base_dir
 - [x] Install and configure Microsoft Playwright MCP
 - [x] Test `--user-data-dir` integration with Agent Browser Profiles
 - [x] Verify profile path: `<AGENT_BROWSER_PROFILES_DIR>/<profile>/browsers/chromium`
-- [x] Document working configuration in [Playwright-MCP-Guide.md](../../docs/Playwright-MCP-Guide.md)
+- [x] Document working configuration in [Playwright-MCP-Guide.md](../docs/Playwright-MCP-Guide.md)
 - [ ] Evaluate Playwright Skill for complex automation tasks (deferred)
 
 **Working Configuration (for Claude Code in Nix environment):**
@@ -947,7 +947,7 @@ claude mcp add-json playwright "{
 - [x] Profile directory is created/used correctly
 - [x] Can navigate to a test URL via MCP commands
 
-**Guide:** See [Playwright-MCP-Guide.md](../../docs/Playwright-MCP-Guide.md) for complete setup instructions, troubleshooting, and usage examples.
+**Guide:** See [Playwright-MCP-Guide.md](../docs/Playwright-MCP-Guide.md) for complete setup instructions, troubleshooting, and usage examples.
 
 **References:**
 
@@ -984,7 +984,7 @@ mkdir -p ~/.local/share/agent-browser-profiles/dev-all-services/browsers/chromiu
 
 **Step-by-Step Setup (using Playwright MCP):**
 
-1. Configure Playwright MCP with the profile path (see [Playwright-MCP-Guide.md](../../docs/Playwright-MCP-Guide.md))
+1. Configure Playwright MCP with the profile path (see [Playwright-MCP-Guide.md](../docs/Playwright-MCP-Guide.md))
 2. Restart Claude Code to load the MCP config
 3. Use `browser_navigate` to open each service
 4. User completes login in the visible browser
@@ -1036,7 +1036,7 @@ Create `metadata.json` in the profile directory:
 
 - Always restart Claude Code after changing MCP config
 - Navigate to another page after login to flush cookies
-- See [Browser-Automation-Development-Guide.md](../../docs/Browser-Automation-Development-Guide.md) for troubleshooting
+- See [Browser-Automation-Development-Guide.md](../docs/Browser-Automation-Development-Guide.md) for troubleshooting
 
 ---
 
@@ -1115,8 +1115,8 @@ For services where automated verification is unreliable, use Playwright MCP:
 
 **References:**
 
-- [Browser-Automation-Development-Guide.md](../../docs/Browser-Automation-Development-Guide.md) - Development workflow and troubleshooting
-- [Playwright-MCP-Guide.md](../../docs/Playwright-MCP-Guide.md) - MCP configuration
+- [Browser-Automation-Development-Guide.md](../docs/Browser-Automation-Development-Guide.md) - Development workflow and troubleshooting
+- [Playwright-MCP-Guide.md](../docs/Playwright-MCP-Guide.md) - MCP configuration
   | **Claude** | Settings → Privacy → Export | Sends zip to email |
   | **Gemini** | No native export | Use extension or verify via sidebar |
   | **Grok** | Check profile settings | Limited export options |
@@ -1161,9 +1161,9 @@ ah profile verify chatgpt-main
 
 **Goal**: Define abstractions for chat-based AI services that handle prompt submission, response extraction, chat history management, and service-specific features.
 
-**TypeScript Implementation**: [ChatServiceAdapter.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md)
+**TypeScript Implementation**: [ChatServiceAdapter.status.md](../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md)
 
-**Rust Design**: [ChatInterface-Design.md](../../crates/cloud-providers/docs/ChatInterface-Design.md)
+**Rust Design**: [ChatInterface-Design.md](../crates/cloud-providers/docs/ChatInterface-Design.md)
 
 **Core Abstractions:**
 
@@ -1346,7 +1346,7 @@ Each service adapter is tracked in its own status file under `specs/Cloud-Provid
 - [ ] `ChatGptChatAdapter` passes interface tests
 - [ ] Response text is correctly extracted from mock
 
-**See**: [ChatGPT.status.md](../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) for full details.
+**See**: [ChatGPT.status.md](../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) for full details.
 
 ---
 

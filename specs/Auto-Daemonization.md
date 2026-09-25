@@ -476,13 +476,18 @@ To eliminate ambiguity across commands and daemon behavior, the system discrimin
 1. **Connected Server(s)** (`[servers.<name>]` in `config.toml`): One or more remote servers (OSS, Commercial Platform, or mixed) that the **local daemon** connects to as part of a fleet. The daemon auto-spawns locally, establishes persistent channels, registers as an executor, forwards telemetry, and aggregates multi-server metrics for the desktop tray icon.
 2. **Direct API Base URL** (`--api-base-url <url>`): Replaces the local daemon entirely for the scope of a single command. It signifies that the command communicates directly with that particular Agent Harbor REST API server base URL (env: `AH_API_BASE_URL`). Auto-daemonization is bypassed, no local daemon is spawned, and the CLI acts as an ephemeral thin client.
 
-### Daemon as local proxy and executor for Connected Server(s)
+### Daemon as local proxy and fleet connection broker for Connected Server(s)
 
 When the user has one or more remote servers configured under `[servers]`:
 
-1. Constructs a client connection for each server (using `RestClient::from_url`, [`crates/ah-rest-client`](../crates/ah-rest-client/)).
-2. Serves CLI control RPCs by translating to remote REST calls or dispatching across configured servers.
-3. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then re-emits their events to the appropriate remote server. This is critical because:
+1. **Single Persistent Upstream Connection Per Server**: The daemon constructs and manages exactly **one persistent authenticated connection** for each enabled server (using `RestClient::from_url`, persistent SSE, or QUIC).
+2. **Adaptive Traffic Throttling (Smart Subscriptions)**:
+   - **Coarse baseline**: In the ambient state, the daemon subscribes only to high-level lifecycle events (`SessionCreated`, `SessionStatusChanged`, `SessionCompleted`, token rates).
+   - **Dynamic elevation**: When a local UI surface (TUI dashboard, WebUI tab, or `ah session attach` CLI process) focuses or inspects a remote session, the daemon dynamically elevates the subscription for that session to receive fine-grained PTY frames and telemetry.
+   - **Automatic downgrade**: As soon as the last local viewer detaches, the daemon drops the granular stream, reducing network traffic and remote egress overhead to the absolute minimum.
+3. **Transparent CLI Brokering**: CLI commands for inspecting or manipulating sessions (`ah session list`, `ah session view`, `ah session attach`, `ah session stop`, `ah session prompt`, `ah tasks`) talk strictly to the local daemon over `control_sock`. The daemon checks its session routing table and transparently brokers operations to the appropriate upstream server.
+4. **Multi-Dashboard Coordination**: Multiple local dashboards (`ah tui`) or WebUI clients can run concurrently on the workstation. All connect to the single local daemon, which serves a unified federated task feed and manages subscription fan-out without duplicate remote network requests.
+5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then re-emits their events to the appropriate remote server. This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
 
@@ -743,12 +748,12 @@ unified daemon:
 
 Which sessions the tray numbers cover depends on whether this machine is connected to remote servers:
 
-| Condition                                                  | `scope` | What the tray shows                                                                                |
-| ---------------------------------------------------------- | ------- | -------------------------------------------------------------------------------------------------- |
-| No remote servers configured                               | `local` | Sessions on **this workstation** only — today's behavior, unchanged.                              |
-| One or more remote servers connected ($N \ge 1$)           | `fleet` | **Aggregate across all my sessions on all connected servers**, this workstation included.          |
-| Some servers connected, but one or more unreachable        | `fleet` | Aggregate of active servers + local, with `degraded: true` and offline servers marked in breakdown.|
-| All remote servers unreachable                             | `local` | Falls back to local workstation sessions, with `degraded: true`.                                   |
+| Condition                                           | `scope` | What the tray shows                                                                                 |
+| --------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------- |
+| No remote servers configured                        | `local` | Sessions on **this workstation** only — today's behavior, unchanged.                                |
+| One or more remote servers connected ($N \ge 1$)    | `fleet` | **Aggregate across all my sessions on all connected servers**, this workstation included.           |
+| Some servers connected, but one or more unreachable | `fleet` | Aggregate of active servers + local, with `degraded: true` and offline servers marked in breakdown. |
+| All remote servers unreachable                      | `local` | Falls back to local workstation sessions, with `degraded: true`.                                    |
 
 This is the behavior the user asks for when they connect a machine to their fleet: the menu-bar icon stops being a per-laptop gauge and becomes a **fleet** gauge across all servers they participate in. A user running three agents on their workstation, four agents on an OSS team server, and five on a cloud cluster will see `12` active agents in their menu bar.
 
@@ -765,6 +770,7 @@ Because a user can be connected to multiple independent servers simultaneously (
 4. **Resilience & Graceful Degradation**: If a server connection drops, the local daemon does not discard the feed or fail. It marks that server as `online: false` in the breakdown, continues displaying data from all other sources, and attempts reconnection with exponential backoff.
 
 `TrayActivity` carries `scope`, an optional `degraded` flag, and an `executors` breakdown (`[{ deviceName, activeAgents, tokensPerSec, online }]`) that the GUI uses for the tooltip and the tray menu:
+
 - `deviceName` identifies each source (e.g. `"This Workstation (Local)"`, `"Work OSS (harbor.internal.corp)"`, `"Personal Lab"`).
 - Older GUI clients reading only the top-level numbers continue to work without modification. Full shape details are in [`Agent-Harbor-GUI.md`](Agent-Harbor-GUI.md) §_Data source_.
 

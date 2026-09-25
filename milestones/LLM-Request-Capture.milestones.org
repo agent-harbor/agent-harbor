@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make transparent LLM request capture a hard security boundary: no provider traffic egresses uncaptured or unauthorized, every request is residency-authorized and budget-reserved before it leaves, all provider-host bodies (inference and non-inference) are scanned, and each captured exchange is a versioned, exactly-once-accountable observation.
-  :related_specs: [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:LLM-API-Proxy-MITM.status.md][LLM-API-Proxy-MITM.status.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:LLM-API-Proxy-MITM.status.md][LLM-API-Proxy-MITM.status.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   These milestones harden the request-capture path so a session that reports
@@ -194,4 +194,4 @@
   - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] — canonical capture spec (egress gate, all-host scanning, capture guard, budget gate, ProviderObservation).
   - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — how captured LlmRequest events reconcile against the usage ledger and feed monitoring capabilities.
   - [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]] — the outbound scan applied to every provider-host body.
-  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

@@ -704,7 +704,7 @@ This milestone implements the overlay materialization policies described in [Age
 
 **F16. `ah agent sandbox` Integration with AgentHarborFS** (4–5d) ⚠️ HARNESS COMPLETE
 
-- **Prerequisites**: The AgentHarborFS daemon must be running before executing these tests. Start it with `just start-ah-fs-snapshots-daemon` (requires sudo privileges). See [AgentHarborFS Harness Runbook](../../../docs/AgentHarborFS-Harness-Runbook.md) and [legacy/ruby/test/AGENTS.md](../../../legacy/ruby/test/AGENTS.md) for daemon startup documentation.
+- **Prerequisites**: The AgentHarborFS daemon must be running before executing these tests. Start it with `just start-ah-fs-snapshots-daemon` (requires sudo privileges). See [AgentHarborFS Harness Runbook](../../docs/AgentHarborFS-Harness-Runbook.md) and [legacy/ruby/test/AGENTS.md](../../legacy/ruby/test/AGENTS.md) for daemon startup documentation.
 
 - **Deliverables**:
   - Update the `ah agent sandbox` CLI runtime selection logic (see `specs/CLI.md`) so when `--fs-snapshots agentharborfs` (or the auto detector chooses AgentHarborFS) the command discovers the already-running daemon, reuses its mount, and manages per-process branches through the control plane. In dev environments the daemon is started via `just start-ah-fs-snapshots-daemon`; in production environments, the daemon is installed as a system service and its socket is managed through the [configuration system](../../specs/Configuration.md)).
@@ -914,7 +914,7 @@ This milestone implements the overlay materialization policies described in [Age
 
 **F17. `ah agent start` Integration with AgentHarborFS** (3–4d)
 
-- **Prerequisites**: The AgentHarborFS daemon must be running before executing these tests. Start it with `just start-ah-fs-snapshots-daemon` (requires sudo privileges). See [AgentHarborFS Harness Runbook](../../../docs/AgentHarborFS-Harness-Runbook.md) for daemon startup documentation.
+- **Prerequisites**: The AgentHarborFS daemon must be running before executing these tests. Start it with `just start-ah-fs-snapshots-daemon` (requires sudo privileges). See [AgentHarborFS Harness Runbook](../../docs/AgentHarborFS-Harness-Runbook.md) for daemon startup documentation.
 
 - **Deliverables**:
   - Update the `ah agent start` CLI runtime selection logic so when `--fs-snapshots agentharborfs` (or the auto detector chooses AgentHarborFS) the command discovers the already-running daemon, reuses its mount, and manages per-process branches through the control plane.

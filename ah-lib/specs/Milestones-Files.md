@@ -438,7 +438,7 @@ Some work cannot run just anywhere. An MSI must be built on Windows, a Metal
 shader test needs a GPU that has Metal, a desktop-automation check needs a
 display. `:requires:` lets a milestone say so, in the vocabulary the executor
 fleet already advertises
-([Executor-Enrollment.md §Capability advertisement](../../specs/Executor-Enrollment.md)):
+([Executor-Enrollment.md §Capability advertisement](../specs/Executor-Enrollment.md)):
 
 ```org
 ** M7: ship the Windows installer
@@ -493,7 +493,7 @@ large = "heavy"
 The mapping is operator-configured rather than built in because which agent
 `heavy` means is already the user's decision — that is the whole point of the
 tier indirection ([Task-Orchestration-SDK.md §Requirements, not
-resources](../../specs/Task-Orchestration-SDK.md)). A built-in table
+resources](../specs/Task-Orchestration-SDK.md)). A built-in table
 would leave the operator choosing what `heavy` costs but not whether their own
 `large` milestones are worth it.
 

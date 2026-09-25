@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Track and resolve failing tests across the repository, starting from leaf components and moving to higher-level integrations, while preserving behavior across operating systems.
-  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Repository-Layout.md][Repository-Layout.md]], [[file:../../docs/Component-Architecture.md][Component-Architecture.md]]
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Repository-Layout.md][Repository-Layout.md]], [[file:../docs/Component-Architecture.md][Component-Architecture.md]]
   :END:
 
   This status file replaces the markdown test fix tracker and follows the status file specification.

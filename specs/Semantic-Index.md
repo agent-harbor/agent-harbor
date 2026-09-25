@@ -369,6 +369,9 @@ The `ah search` command provides unified access to the Semantic Index:
 # Search across all indexed content (specs, docs, memory, code docs)
 ah search "how does session forking work"
 
+# Search across agent sessions (federated across servers and executors)
+ah search --sessions "database migration retry"
+
 # Limit search scope
 ah search --specs "ACP bridge configuration"
 ah search --docs "tokio spawn task"
@@ -394,7 +397,7 @@ ah search refs specs/ACP.md
 ah search orphans
 ```
 
-These commands delegate to `ah-core` APIs. The same search infrastructure is used by the Manager Agent's task routing logic, ensuring consistency between interactive CLI use and autonomous agent operation.
+These commands delegate to `ah-core` APIs. The same search infrastructure is used by the Manager Agent's task routing logic, ensuring consistency between interactive CLI use and autonomous agent operation. For live agent session discovery across upstream servers and executors, see [Federated Session Search](Federated-Session-Search.md).
 
 ### Crate Dependency Graph
 
@@ -410,6 +413,8 @@ ah-cli                    (user-facing: `ah search` subcommands)
 
 ## Cross-References
 
+- [Federated Session Search](Federated-Session-Search.md) — fleet-wide session search across servers and executors, with on-the-fly native session conversion
+- [Remote Mode](Remote-Mode.md) — connected servers mode and persistent daemon architecture
 - [Manager Agent](Manager-Agent.md) — primary consumer; uses the index for task routing and context assembly
 - [Agent Memory](Agent-Memory.md) — stores experiential knowledge; uses the index for semantic recall
 - [Voice Channel](Voice-Channel.md) — uses domain vocabulary for transcription error correction

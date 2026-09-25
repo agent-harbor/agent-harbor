@@ -12,7 +12,7 @@ execution identities.
 The model is not by itself a proof of the Rust implementation. Conformance also
 requires the refinement map, production-event trace checker, integration fault
 campaigns, and release gates required by the governing specification and
-[milestone plan](../../Agent-Session-Supervision.milestones.org).
+[milestone plan](../../../milestones/Agent-Session-Supervision.milestones.org).
 
 ## Checked properties
 

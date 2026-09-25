@@ -358,7 +358,7 @@ All keys follow the standard configuration precedence and origin tracking in
 
 ## Testing
 
-Follow [Designing-Automated-Tests.md](../../docs/contributors/Designing-Automated-Tests.md)
+Follow [Designing-Automated-Tests.md](../docs/contributors/Designing-Automated-Tests.md)
 (lowest layer first, plus a higher-layer test at the user boundary):
 
 - **Resolver / eager-filter unit tests** (server): absolute-in-workspace,

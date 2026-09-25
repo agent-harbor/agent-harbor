@@ -59,7 +59,7 @@ RIDES it rather than reinventing it.
 - **`ah gc` reconcile + reaper** — a DB-backed ledger swept against reality:
   reconcile → tombstone → orphan → stale-by-max-age → LRU/quota eviction.
 - **Resource pooling lifecycle** —
-  [AgentFS Backing Storage Lifecycle](AgentFS/AgentFS-Backing-Storage-Lifecycle.md).
+  [AgentHarborFS Backing Storage Lifecycle](AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md).
 - **Deadlines / TTL + idle auto-stop + temporary-VM auto-delete** —
   [Executor Enrollment](Executor-Enrollment.md).
 - **Crash-safe state rebuilt from the persistent DB on startup** —
@@ -102,7 +102,7 @@ examine every job in the ledger and, per job, choose exactly one:
 
 - **(a) RESUME** — _iff_ full connection to the job can be re-established **without
   data loss**: the job's process/sandbox/VM is still alive, AND its workspace/state
-  (AgentFS / DB) is intact, AND the runner's GitHub connection can be re-attached.
+  (AgentHarborFS / DB) is intact, AND the runner's GitHub connection can be re-attached.
   Then reattach and let the job continue.
 - **(b) FREE** — otherwise: tear down all resources associated with the job
   (`cleanup_token`; terminate any cloud instance; release ports/snapshots). The

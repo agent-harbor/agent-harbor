@@ -522,5 +522,5 @@ Given the complexity of this testing infrastructure, we recommend iterative deve
 
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Main specification
 - [Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon-Loop-Driver.plan.org) - Implementation status
-- [acp-client-runs-scenario/E2E-Test-Design.md](../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md) - E2E test infrastructure design
+- [acp-client-runs-scenario/ACP-Scenario-Test-Design.md](../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md) - E2E test infrastructure design
 - [Task-Executor-Integration.plan.org](../milestones/Task-Executor-Integration.plan.org) - Integration milestones

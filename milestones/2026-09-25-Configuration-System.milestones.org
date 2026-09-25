@@ -1,0 +1,205 @@
+#+TITLE: Configuration System Evolution Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Code-First Schema Export in ah-config-types
+  :last_updated: 2026-09-25
+  :current_milestone: M0
+  :executive_summary: Architecture and milestone tracking for the Configuration System Evolution initiative, introducing code-generated schemas, automated CI drift detection, configuration validation CLI, schema evolution tracking, and server catalog disambiguation.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Establish a single source of truth for the Agent Harbor configuration surface by deriving machine-readable schemas directly from Rust domain types, preventing specification drift with automated CI tests, providing user-facing configuration validation, tracking schema evolution and deprecations, and formalizing the multi-server catalog structure.
+  :related_specs: [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Spec-Writing.md][Spec-Writing.md]]
+  :END:
+
+  Implementation tracker for the Configuration System Evolution initiative. Rather than maintaining
+  a handwritten schema that inevitably drifts from implementation code, this initiative establishes
+  Rust configuration types in `ah-config-types` as the single canonical source of truth. From these
+  types, a complete JSON/TOML Schema is automatically exported to `specs/schemas/config.schema.json`.
+  A zero-drift CI test guarantees that any change to configuration flags or defaults must update
+  the exported schema. The system adds user-facing validation (`ah config validate`), evolution
+  tracking (deprecation notices with replacement suggestions), and disambiguates the multi-server
+  catalog from legacy single-server targets.
+
+* Milestones
+
+** M0: Specification Alignment & Architecture Review
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Modernized [[file:../specs/Configuration.md][specs/Configuration.md]] to codify the code-generated schema model, schema generation pipeline, CI verification gate, and server catalog disambiguation.
+    - [x] Defined schema evolution and deprecation strategy in documentation conventions.
+    - [x] Landed milestone tracker in milestones/2026-09-25-Configuration-System.milestones.org.
+
+*** Verification
+    - test_name: spec_verification
+      description: Verifies specifications and milestone tracker are committed and conform to documentation conventions.
+      status: passing
+
+*** Implementation Details
+    Initial planning milestone defining the code-first schema architecture, eliminating manual
+    schema maintenance, and setting up automated drift protection.
+
+*** Key Source Files
+    - specs/Configuration.md - Authoritative configuration specification
+    - specs/Remote-Mode.md - Multi-server configuration catalog specification
+
+** M1: Code-First Schema Export in ah-config-types
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add schemars dependency to crates/ah-config-types/Cargo.toml with derive feature.
+    - [ ] Add #[derive(schemars::JsonSchema)] to all top-level and nested configuration structs (Config, ExecutionConfig, ExtensionsConfig, ServersConfig, SecretShieldingConfig, etc.).
+    - [ ] Add custom descriptions and field docstrings so the generated schema carries rich, human- and agent-readable documentation.
+    - [ ] Implement an export utility (binary or test harness) that writes the generated schema to specs/schemas/config.schema.json.
+
+*** Verification
+    - test_name: test_export_config_schema_succeeds
+      description: Verifies that schemars successfully generates a valid draft-07 or 2020-12 JSON Schema covering all configuration fields and types without panicking.
+      status: pending
+
+    - test_name: test_exported_schema_is_valid_json
+      description: Verifies that the exported config.schema.json is valid JSON and parses against the JSON Schema meta-schema.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-config-types/src/lib.rs - Configuration struct definitions
+    - crates/ah-config-types/src/servers.rs - Server catalog configuration types
+    - crates/ah-config-types/src/extensions.rs - Extension configuration types
+
+*** Key Source Files
+    - crates/ah-config-types/src/schema.rs - Schema export helper functions
+    - specs/schemas/config.schema.json - Generated authoritative schema artifact
+
+** M2: Zero-Drift CI Gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Implement automated regression test test_config_schema_drift in crates/ah-config-types/tests/.
+    - [ ] Test compares the on-disk specs/schemas/config.schema.json against the in-memory schemars::schema_for!(Config).
+    - [ ] If differences are detected, test fails with a clear, actionable error message instructing the developer to run cargo run -p ah-config-types --bin export-schema.
+    - [ ] Add the schema verification test to the required PR CI suite in .github/workflows/ci.yml.
+
+*** Verification
+    - test_name: test_config_schema_drift
+      description: Fails if specs/schemas/config.schema.json differs in any way from the current Rust configuration types in crates/ah-config-types.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-config-types/tests/config_schema_drift.rs - Zero-drift regression test
+    - .github/workflows/ci.yml - CI workflow definition
+
+** M3: Configuration Validation CLI (ah config validate)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Implement ah config validate [PATH] subcommand in crates/ah-cli/src/config.rs.
+    - [ ] When invoked without arguments, validates the active configuration file at ~/.config/agent-harbor/config.toml (or $AH_CONFIG).
+    - [ ] Uses both ah-config-types TOML deserializer and jsonschema crate to validate types, constraints, and unknown keys.
+    - [ ] Emits clear, formatted diagnostics: line/column numbers, invalid key names, expected types, and allowed enum values.
+    - [ ] Exits with code 0 on valid configuration, non-zero on validation errors.
+
+*** Verification
+    - test_name: test_config_validate_accepts_valid_config
+      description: Verifies that ah config validate reports Success on a fully compliant config.toml.
+      status: pending
+
+    - test_name: test_config_validate_reports_unknown_keys
+      description: Verifies that ah config validate highlights unrecognized configuration keys with warning diagnostics and line numbers.
+      status: pending
+
+    - test_name: test_config_validate_reports_type_mismatches
+      description: Verifies that passing a string for an integer port or boolean flag produces a descriptive type mismatch error.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/config.rs - CLI config command implementations
+    - crates/ah-config-types/src/lib.rs - Configuration loader and error types
+
+*** Key Source Files
+    - crates/ah-cli/src/config/validate.rs - ah config validate implementation
+    - crates/ah-cli/src/lib.rs - CLI command wiring
+
+** M4: Schema Evolution & Deprecation Annotations
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Add deprecation metadata to configuration schema for obsolete options (e.g., deprecated scalar remote-server, legacy [extras] section).
+    - [ ] In ah config validate, surface deprecation warnings that specify the replacement option and the release when the deprecated field will be removed.
+    - [ ] Maintain serde aliases on all renamed structs/fields to preserve backward compatibility for existing user configuration files.
+
+*** Verification
+    - test_name: test_config_validate_warns_on_deprecated_keys
+      description: Verifies that using remote-server = "..." triggers a deprecation warning recommending [servers.<name>] without failing validation.
+      status: pending
+
+    - test_name: test_backward_compatibility_serde_aliases
+      description: Verifies that legacy configuration files containing [extras] or remote-server continue to parse into modern typed structs.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-config-types/src/lib.rs - Struct definitions and serde aliases
+    - crates/ah-cli/src/config/validate.rs - Diagnostic formatter for deprecations
+
+** M5: Server Catalog Disambiguation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Fully type the [servers.<name>] table in ah-config-types: url (url::Url), auth_mode (enum: ApiKey, Header, OAuth2), api_key (Option<String>), user_id (Option<String>), enabled (bool, default true), timeout_seconds (Option<u64>).
+    - [ ] Document the schema in config.schema.json with examples of OSS per-user keys and Commercial SSO configurations.
+    - [ ] Disambiguate from [remote]: define [servers.<name>] as the persistent fleet catalog used by the local daemon, and document --api-base-url as the per-invocation thin client override.
+
+*** Verification
+    - test_name: test_servers_catalog_schema_validation
+      description: Verifies that [servers.<name>] entries validate correctly against the schema with required url and valid auth_mode.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-config-types/src/servers.rs - Server catalog types and schema definitions
+    - specs/Configuration.md - Detailed schema documentation
+
+** M6: End-to-End Configuration Verification Suite
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3, M4, M5
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Comprehensive nextest integration suite in crates/ah-config-types/tests/ exercising schema generation, validation, deprecation warnings, and drift detection.
+    - [ ] CLI integration tests verifying ah config validate output formatting and exit codes.
+
+*** Verification
+    - test_name: test_e2e_configuration_lifecycle
+      description: Exercises full configuration lifecycle: schema export, drift verification, validation of valid/invalid/deprecated configs, and backward-compatible parsing.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-config-types/tests/configuration_e2e.rs - Unified configuration test suite

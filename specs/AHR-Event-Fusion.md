@@ -615,7 +615,7 @@ its **own key**, so the key lifecycle is part of the evidence guarantee:
 
 - **Provisioning.** A component key is issued per component instance and bound to the
   component identity; the key inventory (see
-  [Enterprise-Control-Plane.md §10 `key_inventory`](../../platform/specs/Enterprise-Control-Plane.md))
+  [Enterprise-Control-Plane.md §10 `key_inventory`](../platform/specs/Enterprise-Control-Plane.md))
   records the public key, component, validity window, and the epoch it was issued
   under. A record is only valid if its signing key was **active for that component at
   the record's sequence position**.
@@ -967,8 +967,8 @@ profile, any monitoring profile other than `third_party_no_store`, or with
 degraded; an individual request that degrades mid-session (unscannable body, capture
 bypass, budget-reservation failure) is **blocked** with its typed error rather than
 forwarded. This mirrors the third-party spec's floor (see
-[Third-Party-Web-Integration.md → Data handling, no-store, and redaction](../../platform/specs/Third-Party-Web-Integration.md#data-handling-no-store-and-redaction)
-and its [policy floor](../../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable))
+[Third-Party-Web-Integration.md → Data handling, no-store, and redaction](../platform/specs/Third-Party-Web-Integration.md#data-handling-no-store-and-redaction)
+and its [policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable))
 and the Outbound-Secret-Shielding rule that `strict` mode is incompatible with
 `--no-monitoring`. Conformance: a third-party grant with `--no-monitoring` or a degraded
 monitoring profile fails launch; a non-third-party session is unaffected.

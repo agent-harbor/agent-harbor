@@ -7,7 +7,7 @@
 
 ## 2026-05-31 Update — Tart for macOS-on-macOS-host; three-audience scope
 
-This architecture was originally designed assuming a single Nix-centric pipeline could serve all VM-provisioning use cases. The [Tart research](../Research/Tart-Based-macOS-VM-Provisioning.md) (2026-05-31) identified three distinct audiences (reprobuild driver validation, AH production users with no Nix dep, Nix desktop performance tuning) and concluded that **[Tart](https://tart.run) is the right macOS-on-macOS-host backend** for the first two audiences — supplanting the Lume/Apple-Vision/YAML-keystroke-automation path _for that specific case_.
+This architecture was originally designed assuming a single Nix-centric pipeline could serve all VM-provisioning use cases. The Tart research (2026-05-31) identified three distinct audiences (reprobuild driver validation, AH production users with no Nix dep, Nix desktop performance tuning) and concluded that **[Tart](https://tart.run) is the right macOS-on-macOS-host backend** for the first two audiences — supplanting the Lume/Apple-Vision/YAML-keystroke-automation path _for that specific case_.
 
 **What this changes in this document:**
 
@@ -16,7 +16,7 @@ This architecture was originally designed assuming a single Nix-centric pipeline
 - The "Two Runtime Modes" (Headless CI vs Desktop workstation) framing is still useful, but Desktop-workstation now means specifically _Linux desktop with libvirt_ — the macOS-on-Mac-desktop case uses Tart (Audience 1) or libvirt's macOS-on-Linux-host counterpart (Audience 3 Nix users with Linux desktops who want a macOS guest — rare).
 - All Ubuntu and Windows guidance in this document remains valid across all three audiences.
 
-The campaign tracking the Tart adoption + Nix-desktop-tuning split lives at [Multi-OS-VM-Automation-Campaign.milestones.org](../Public/Multi-OS-VM-Automation-Campaign.milestones.org).
+The campaign tracking the Tart adoption + Nix-desktop-tuning split lives at `reprobuild-specs/Multi-OS-VM-Automation-Campaign.milestones.org`.
 
 ## Executive Summary
 
@@ -958,7 +958,7 @@ pkgs.writeShellScriptBin "run-unattended-setup" ''
 - Saves debug screenshots with red crosshairs + OCR JSON tree
 - Runs SSH health checks with configurable retries
 
-**Complete implementation details**: See [`vendor/vm-research/cua/IMPLEMENTATION_GUIDE.md`](../../vendor/vm-research/cua/IMPLEMENTATION_GUIDE.md) which extracts all key patterns from Lume's Swift sources.
+**Complete implementation details**: See `vendor/vm-research/cua/IMPLEMENTATION_GUIDE.md` which extracts all key patterns from Lume's Swift sources.
 
 **Key Benefits**:
 

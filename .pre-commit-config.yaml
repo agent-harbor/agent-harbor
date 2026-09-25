@@ -535,18 +535,9 @@ repos:
         #      every debt entry to genuinely fail plain `ah lint` today. That
         #      is what stops this list from silently regrowing, which is how it
         #      previously reached thirty-four entries.
-        #
-        # The thirty-three other debt entries were removed once ace997b49
-        # normalized them; each was verified to exit 0 under plain `ah lint`
-        # first. One remains:
-        #
-        #   Managed-Agent-Sandbox-Executor.plan.org — 2 errors. It has no
-        #   `* Milestones` / `* Milestone Index` / `* Milestone Groups`
-        #   section at all, and its line-7 `:current_milestone:` property names
-        #   `MS-PoC (discovery substate)`, which is not a milestone id (ids look
-        #   like M0, F.13, S.2, IP-M1). Both are structural: normalizing it
-        #   means giving the plan a milestones section and renaming its
-        #   substates to real ids, not touching statuses.
+        # All thirty-four former debt entries have been normalized and removed
+        # (most recently Managed-Agent-Sandbox-Executor.plan.org); all milestone
+        # files now pass plain `ah lint` with 0 errors.
         #
         # Note that `:status: pending` cannot be used to buy a passing lint
         # here. Plain `ah lint` (what this hook runs) gates on structure and
@@ -586,7 +577,7 @@ repos:
         language: system
         files: \.(milestones|plan)\.org$
         exclude: >-
-          ^(tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org|milestones/(Managed-Agent-Sandbox-Executor\.plan\.org))$
+          ^tests/unified-e2e/fixtures/.*\.(milestones|plan)\.org$
         types: [file]
 
       - id: milestone-status-gate

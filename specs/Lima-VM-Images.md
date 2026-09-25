@@ -9,7 +9,7 @@
 >
 > **Scope note (2026-05-31)**: Lima remains the recommended backend for
 > _Linux guests on macOS hosts_. For _macOS guests on macOS hosts_ Agent
-> Harbor uses [Tart](../Research/Tart-Based-macOS-VM-Provisioning.md)
+> Harbor uses [Tart](https://tart.run)
 > instead — Lima's v2.1 macOS-guest mode is still experimental, whereas
 > Tart has mature upstream golden images, OCI-based distribution, and no
 > Nix dependency on the user side. Tart and Lima are complementary on
@@ -51,7 +51,7 @@ All images include:
 - Common provisioning scripts (reused from Docker container setup)
 - Nix flake for agent-harbor tools
 
-Implementation Plan: See [Lima-VM-Images.milestones.org](../milestones/Lima-VM-Images.milestones.org) for milestones, success criteria, and CI strategy.
+Implementation Plan: See `Lima-VM-Images.milestones.org` for milestones, success criteria, and CI strategy (superseded by VM Orchestration).
 
 ### Deliverables
 

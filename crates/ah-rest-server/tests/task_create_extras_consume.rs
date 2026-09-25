@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_domain_types::AgentSoftware;
+use ah_extensions as ah_extras;
 use ah_extras::InMemoryEntitlementSource;
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};
 use ah_rest_api_contract::{ExtrasRequest, ExtrasWithEntry, RoleExtrasRequest};

@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Validate the harness event pipeline end-to-end (REST → SSE → fan-out) with deterministic mock scenarios, then build WebUI components to render sub-agent trees, delegation activity, and orchestration cards with unit tests and Storybook stories
-  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]]
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]], [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]]
   :END:
 
   This initiative validates the harness types feature end-to-end and builds

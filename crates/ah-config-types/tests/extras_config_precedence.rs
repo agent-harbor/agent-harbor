@@ -158,3 +158,68 @@ default = ["figma-wireframing", "user-fav"]
         Some(&Scope::User)
     );
 }
+
+/// Verification that canonical `[extensions] default` resolves across scopes identically.
+#[test]
+fn verify_repo_default_extensions_apply_across_workspaces() {
+    use ah_config_types::extensions::ExtensionsConfig;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let repo_root = temp_dir.path().join("repo");
+    fs::create_dir(&repo_root).unwrap();
+
+    let system_config_path = temp_dir.path().join("system_config.toml");
+    fs::write(
+        &system_config_path,
+        r#"
+[extensions]
+default = ["org-baseline"]
+"#,
+    )
+    .unwrap();
+
+    let user_config_path = temp_dir.path().join("user_config.toml");
+    fs::write(
+        &user_config_path,
+        r#"
+[extensions]
+default = ["figma-wireframing", "user-fav"]
+"#,
+    )
+    .unwrap();
+
+    let repo_config_path = repo_root.join(".agents").join("config.toml");
+    fs::create_dir_all(repo_config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &repo_config_path,
+        r#"
+[extensions]
+default = ["figma-wireframing", "spec-review"]
+"#,
+    )
+    .unwrap();
+
+    let paths = Paths {
+        system: system_config_path,
+        user: user_config_path,
+        repo: Some(repo_config_path),
+        repo_user: None,
+        cli_config: None,
+    };
+
+    let resolved = load_all(&paths, None).unwrap();
+    let extensions: ExtensionsConfig =
+        config_core::extract::get_at(&resolved.json, "extensions").unwrap();
+    assert_eq!(
+        extensions.default,
+        Some(vec![
+            "figma-wireframing".to_string(),
+            "spec-review".to_string()
+        ]),
+        "repo-scope [extensions] default should be the inherited effective set"
+    );
+    assert_eq!(
+        resolved.provenance.winner.get("extensions.default"),
+        Some(&Scope::Repo)
+    );
+}

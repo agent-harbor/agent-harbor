@@ -975,7 +975,7 @@ production shapes. This is the same principle the existing
 it to the conversational-channel surface.
 
 See [Designing-Automated-Tests.md §"Mocking Third-Party External
-Services"](../../docs/contributors/Designing-Automated-Tests.md#mocking-third-party-external-services)
+Services"](../docs/contributors/Designing-Automated-Tests.md#mocking-third-party-external-services)
 for the canonical test-shape and per-platform mock-surface table.
 
 ### Test-shape recap

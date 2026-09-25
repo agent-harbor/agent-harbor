@@ -24,7 +24,7 @@
 * Testing Approach
 
   All milestones follow the repo testing policy in
-  [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]:
+  [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]:
 
   - **Mock only the LLM provider; everything else runs for real.** The renames and
     the subcommand-shape restructure are pure CLI-surface changes: clap parsing,

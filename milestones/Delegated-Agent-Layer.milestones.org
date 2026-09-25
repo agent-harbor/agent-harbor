@@ -546,7 +546,7 @@
    spawning a session.  Layer 7 of the security architecture
    alongside the audit log for forensic traceability.
 
-   Ships [[file:../../crates/ah-delegated-agent-session/src/engagement.rs][=EngagementGateway=]] (configured from
+   Ships [[file:../crates/ah-delegated-agent-session/src/engagement.rs][=EngagementGateway=]] (configured from
    =DelegatedAgent.engagement_filter=) + extends the F.6
    =AuditWriter= trait with =record_engagement_reject= +
    =SessionManager::handle_inbound= as the canonical inbound
@@ -676,7 +676,7 @@
    Verifies the happy path before F.9 layers the approval gate on
    top.
 
-   F.8 ships [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][crates/ah-delegated-agent-session/src/outbound.rs]]:
+   F.8 ships [[file:../crates/ah-delegated-agent-session/src/outbound.rs][crates/ah-delegated-agent-session/src/outbound.rs]]:
    =OutboundDispatcher= with identity-boundary checks
    (=cannot_impersonate= regex first cut), per-install allowlist
    enforcement, =OutboundPolicy::Autonomous= + the
@@ -689,7 +689,7 @@
    path without re-shaping the rejection contract.
 
 *** Deliverables
-    - [x] [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][crates/ah-delegated-agent-session/src/outbound.rs]] with ~OutboundDispatcher~ enforcing identity-boundary checks (~cannot_impersonate~ regex first cut) and per-install allowlist.
+    - [x] [[file:../crates/ah-delegated-agent-session/src/outbound.rs][crates/ah-delegated-agent-session/src/outbound.rs]] with ~OutboundDispatcher~ enforcing identity-boundary checks (~cannot_impersonate~ regex first cut) and per-install allowlist.
     - [x] =OutboundPolicy::Autonomous= and the =Hybrid.autonomous_kinds= subset routed through =OutboundTransport= after output filters apply.
     - [x] =StoreBackedOutboundAuditWriter= writing =outbound= and =policy_violation= rows; =StubProductionOutboundTransport= holding the F.10 wiring slot.
     - [x] =DraftForApproval= / non-autonomous Hybrid kinds rejected with =KindNotAllowedInAutonomousMode= + =f9_pending=true= as a stable contract for F.9.
@@ -1014,7 +1014,7 @@
    (PiiPattern, InternalUrlBlocklist, ApiKeyShape, KeywordBlocklist,
    ClassifierThreshold, Regex) gets its own evaluator.
 
-   F.11 ships [[file:../../crates/ah-delegated-agent-session/src/output_filter.rs][crates/ah-delegated-agent-session/src/output_filter.rs]]:
+   F.11 ships [[file:../crates/ah-delegated-agent-session/src/output_filter.rs][crates/ah-delegated-agent-session/src/output_filter.rs]]:
    the =OutputFilterChain= type, compiled per-dispatch from a
    =DelegatedAgent= snapshot, with built-in regex sets for PII
    (US SSN, US credit card, email) + API-key shapes (OpenAI =sk-=,
@@ -1024,7 +1024,7 @@
    filter cannot bypass the identity boundary.  The
    =OutboundDispatcher= integrates the chain between the existing
    F.8 identity-boundary check and the F.8/F.9 policy branch, and
-   surfaces a new [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][OutboundRejectReason::OutputFilterBlocked]] +
+   surfaces a new [[file:../crates/ah-delegated-agent-session/src/outbound.rs][OutboundRejectReason::OutputFilterBlocked]] +
    =OutputFilterCompileFailed= variant.  Redact-mode mutations are
    persisted in the =outbound= / =draft= audit-row payload as
    =output_filter_mutations= so an auditor can replay what was
@@ -1261,7 +1261,7 @@
 
 *** Verification
     - test_name: rate_outbound_per_hour_caps_with_quota_exceeded
-      description: Over-cap outbound rejected with =OutboundRejectReason::QuotaExceeded(HourlyOutboundExceeded { limit=2, current=2 })=; the audit-log writer records a =quota_exceeded= entry (production [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][StoreBackedOutboundAuditWriter]] uses kind=quota_exceeded; the F.8 [[file:../../crates/ah-delegated-agent-session/src/outbound.rs][TestOutboundAuditWriter]] falls back to the policy_violation stream via the trait default).  (Spec verification point 35.)  Proven by =rate_outbound_per_hour_caps_with_quota_exceeded= (integration: =quota_gate_integration=).
+      description: Over-cap outbound rejected with =OutboundRejectReason::QuotaExceeded(HourlyOutboundExceeded { limit=2, current=2 })=; the audit-log writer records a =quota_exceeded= entry (production [[file:../crates/ah-delegated-agent-session/src/outbound.rs][StoreBackedOutboundAuditWriter]] uses kind=quota_exceeded; the F.8 [[file:../crates/ah-delegated-agent-session/src/outbound.rs][TestOutboundAuditWriter]] falls back to the policy_violation stream via the trait default).  (Spec verification point 35.)  Proven by =rate_outbound_per_hour_caps_with_quota_exceeded= (integration: =quota_gate_integration=).
       status: passing
       file: crates/ah-delegated-agent-session/tests/quota_gate_integration.rs
 
@@ -1297,16 +1297,16 @@
       description: A session cannot reach origins outside its =network_egress= allowlist (HTTP request to non-allowlisted domain fails).  (Spec verification point 38.)
       status: passing
       file: crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
-      note: Closed by Wave F of the Phase F follow-on (June 2026) [SHIPPED]: the new production [[file:../../crates/ah-delegated-agent-session/src/sandbox.rs][=LinuxBwrapSandboxProvisioner=]] wraps the new [[file:../../crates/ah-sandbox-linux/src/lib.rs][=BwrapSandboxProvider=]] (Bubblewrap-backed user-namespace sandbox).  When a sandbox profile carries a non-empty network egress allowlist, the provider runs the child inside =--unshare-net= with a synthesized =/etc/hosts= that maps every allowlisted name to loopback and an empty =/etc/resolv.conf= / files-only =/etc/nsswitch.conf=.  =getaddrinfo()= therefore succeeds only for allowlisted names.  The Wave F "mastodon-egress" profile (allowlist = =["mastodon.social"]=) is exercised end-to-end by =sandbox_network_egress_allowlist_enforced= (integration: =sandbox_boundary_integration= in =ah-delegated-agent-session/tests/sandbox_boundary_integration.rs=): the test runs =getent hosts mastodon.social= and =getent hosts example.com= inside the sandbox and asserts the first succeeds while the second fails.  This is intentionally a structural enforcement test (=getaddrinfo= resolution gate) rather than packet-level firewalling, which would require =CAP_NET_ADMIN= / iptables / nftables / eBPF; a v2 firewall-backed mode can layer onto the same trait surface without changing callers.
+      note: Closed by Wave F of the Phase F follow-on (June 2026) [SHIPPED]: the new production [[file:../crates/ah-delegated-agent-session/src/sandbox.rs][=LinuxBwrapSandboxProvisioner=]] wraps the new [[file:../crates/ah-sandbox-linux/src/lib.rs][=BwrapSandboxProvider=]] (Bubblewrap-backed user-namespace sandbox).  When a sandbox profile carries a non-empty network egress allowlist, the provider runs the child inside =--unshare-net= with a synthesized =/etc/hosts= that maps every allowlisted name to loopback and an empty =/etc/resolv.conf= / files-only =/etc/nsswitch.conf=.  =getaddrinfo()= therefore succeeds only for allowlisted names.  The Wave F "mastodon-egress" profile (allowlist = =["mastodon.social"]=) is exercised end-to-end by =sandbox_network_egress_allowlist_enforced= (integration: =sandbox_boundary_integration= in =ah-delegated-agent-session/tests/sandbox_boundary_integration.rs=): the test runs =getent hosts mastodon.social= and =getent hosts example.com= inside the sandbox and asserts the first succeeds while the second fails.  This is intentionally a structural enforcement test (=getaddrinfo= resolution gate) rather than packet-level firewalling, which would require =CAP_NET_ADMIN= / iptables / nftables / eBPF; a v2 firewall-backed mode can layer onto the same trait surface without changing callers.
 
     - test_name: sandbox_filesystem_isolation_enforced
       description: The session process cannot read files outside =workspace_path= (=/etc/passwd= read fails).  (Spec verification point 39.)
       status: passing
       file: crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
-      note: Closed by Wave F of the Phase F follow-on (June 2026) [SHIPPED]: the production [[file:../../crates/ah-delegated-agent-session/src/sandbox.rs][=LinuxBwrapSandboxProvisioner=]] + [[file:../../crates/ah-sandbox-linux/src/lib.rs][=BwrapSandboxProvider=]] mount the per-session workspace as the only writeable bind and bind every other host path read-only.  Implementation deviation from the spec wording: the bwrap-enforced boundary is *write* escalation, not read enumeration -- libc still needs functional reads of =/etc/passwd=, =/etc/nsswitch.conf=, etc. to resolve uids and run the standard nsswitch chain, so blocking the read would break the agent's libc.  The verification test =sandbox_filesystem_isolation_enforced= therefore attempts to write a marker file into =/nix/escape-marker= (a path bind-mounted strictly read-only on every profile) and asserts the write fails with a diagnostic on stderr, the in-sandbox shell aborts before the post-write echo, and the host =/nix/escape-marker= path remains absent.  Workspace writes are positively asserted to succeed.  The test is in =sandbox_boundary_integration= alongside the egress test.
+      note: Closed by Wave F of the Phase F follow-on (June 2026) [SHIPPED]: the production [[file:../crates/ah-delegated-agent-session/src/sandbox.rs][=LinuxBwrapSandboxProvisioner=]] + [[file:../crates/ah-sandbox-linux/src/lib.rs][=BwrapSandboxProvider=]] mount the per-session workspace as the only writeable bind and bind every other host path read-only.  Implementation deviation from the spec wording: the bwrap-enforced boundary is *write* escalation, not read enumeration -- libc still needs functional reads of =/etc/passwd=, =/etc/nsswitch.conf=, etc. to resolve uids and run the standard nsswitch chain, so blocking the read would break the agent's libc.  The verification test =sandbox_filesystem_isolation_enforced= therefore attempts to write a marker file into =/nix/escape-marker= (a path bind-mounted strictly read-only on every profile) and asserts the write fails with a diagnostic on stderr, the in-sandbox shell aborts before the post-write echo, and the host =/nix/escape-marker= path remains absent.  Workspace writes are positively asserted to succeed.  The test is in =sandbox_boundary_integration= alongside the egress test.
 
     - test_name: audit_log_retention_reaped
-      description: =DelegatedAgentsStore::prune_audit_log_for_retention= prunes rows past =audit_retention_days=; =FullTrace= and =Detailed= drop the row; =Summary= replaces the payload with ={"redacted": true}= keeping the event-metadata fingerprint.  Two integration tests cover both branches: =audit_log_retention_reaped_full_trace_drops_old_rows= and =audit_log_retention_reaped_summary_redacts_old_payload= (integration: =quota_gate_integration=).  (Spec verification point 42.)  The daily cron wiring was closed by Wave D of the Phase F + Phase S follow-on (June 2026) [SHIPPED]: a Phase S scheduled task with payload ={"kind": "system.audit_log_reap", "retention_days": 90}= is seeded at REST-server startup ([[file:../../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][ensure_audit_log_reap_seeded]]) and routed in-process via the new [[file:../../crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs][SystemTaskHandler]] trait that the [[file:../../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][AuditLogReapHandler]] implements; the handler calls [[file:../../crates/ah-delegated-agent-session/src/audit_log_reaper.rs][audit_log_reap_run_for_tenant]] which loops the tenant's agents and invokes [[file:../../crates/ah-local-db/src/delegated_agents.rs][DelegatedAgentsStore::prune_audit_log_for_retention]].  Seeding is idempotent on restart -- the canonical row id =system-audit-log-reap-daily= prevents duplication.  Coverage: =audit_log_reaper_idempotent_on_restart=, =audit_log_reaper_handler_recognises_sentinel_payload=, =audit_log_reaper_handler_passes_through_non_sentinel_payload= (unit: =ah-rest-server::scheduled_task_system_handlers=); =audit_log_reaper_sentinel_dispatches_to_in_process_reaper_not_rest=, =non_sentinel_task_payload_falls_through_to_rest= (unit: =ah-scheduled-tasks-runtime::fire_dispatcher=).
+      description: =DelegatedAgentsStore::prune_audit_log_for_retention= prunes rows past =audit_retention_days=; =FullTrace= and =Detailed= drop the row; =Summary= replaces the payload with ={"redacted": true}= keeping the event-metadata fingerprint.  Two integration tests cover both branches: =audit_log_retention_reaped_full_trace_drops_old_rows= and =audit_log_retention_reaped_summary_redacts_old_payload= (integration: =quota_gate_integration=).  (Spec verification point 42.)  The daily cron wiring was closed by Wave D of the Phase F + Phase S follow-on (June 2026) [SHIPPED]: a Phase S scheduled task with payload ={"kind": "system.audit_log_reap", "retention_days": 90}= is seeded at REST-server startup ([[file:../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][ensure_audit_log_reap_seeded]]) and routed in-process via the new [[file:../crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs][SystemTaskHandler]] trait that the [[file:../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][AuditLogReapHandler]] implements; the handler calls [[file:../crates/ah-delegated-agent-session/src/audit_log_reaper.rs][audit_log_reap_run_for_tenant]] which loops the tenant's agents and invokes [[file:../crates/ah-local-db/src/delegated_agents.rs][DelegatedAgentsStore::prune_audit_log_for_retention]].  Seeding is idempotent on restart -- the canonical row id =system-audit-log-reap-daily= prevents duplication.  Coverage: =audit_log_reaper_idempotent_on_restart=, =audit_log_reaper_handler_recognises_sentinel_payload=, =audit_log_reaper_handler_passes_through_non_sentinel_payload= (unit: =ah-rest-server::scheduled_task_system_handlers=); =audit_log_reaper_sentinel_dispatches_to_in_process_reaper_not_rest=, =non_sentinel_task_payload_falls_through_to_rest= (unit: =ah-scheduled-tasks-runtime::fire_dispatcher=).
       status: passing
 
     - test_name: health_endpoint_returns_consolidated_status
@@ -1351,14 +1351,14 @@
 
    Ships:
 
-   - F.14 idle-reaper entry point [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][reap_idle_sessions]] +
-     [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::reap_idle_sessions_at]] returning the ids of
-     newly-expired sessions (the existing [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::reap_expired]]
+   - F.14 idle-reaper entry point [[file:../crates/ah-delegated-agent-session/src/reaper.rs][reap_idle_sessions]] +
+     [[file:../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::reap_idle_sessions_at]] returning the ids of
+     newly-expired sessions (the existing [[file:../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::reap_expired]]
      is preserved on top of it for legacy callers).  Idempotent at the
-     store layer: the [[file:../../crates/ah-local-db/src/delegated_agents.rs][find_expired_sessions]] state filter excludes
+     store layer: the [[file:../crates/ah-local-db/src/delegated_agents.rs][find_expired_sessions]] state filter excludes
      already-Expired rows.
    - Fresh-session-on-expired-scope-key path in
-     [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::get_or_create_session]].  When no Active session
+     [[file:../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::get_or_create_session]].  When no Active session
      exists for =(agent_id, scope_key)= but a prior session row does
      (typically Expired), the manager (a) records a
      =session_recreated_after_expiry= audit row linking the new
@@ -1367,16 +1367,16 @@
      =SessionHandle::prior_sessions_on_scope= so downstream callers
      can surface continuity to the agent.
    - Continuity-priming hint on the trusted system prompt.  A new
-     [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][ContinuityHint { prior_scope_key, prior_session_id_count }]]
+     [[file:../crates/ah-delegated-agent-session/src/system_prompt.rs][ContinuityHint { prior_scope_key, prior_session_id_count }]]
      struct + the builder method
-     [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][SystemPromptAssembler::with_continuity_hint]] render an additional
+     [[file:../crates/ah-delegated-agent-session/src/system_prompt.rs][SystemPromptAssembler::with_continuity_hint]] render an additional
      paragraph after the AGENTS.md block instructing the agent to call
      =delegated_agent_thread_history(scope_key=X)= before replying.
      The renderer produces no paragraph when =prior_session_id_count
-     == 0=.  [[file:../../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::bootstrap_runtime]] wires the hint by
+     == 0=.  [[file:../crates/ah-delegated-agent-session/src/manager.rs][SessionManager::bootstrap_runtime]] wires the hint by
      counting prior session rows on the current scope_key via
-     [[file:../../crates/ah-local-db/src/delegated_agents.rs][DelegatedAgentsStore::count_sessions_for_scope]].
-   - Two new store helpers in [[file:../../crates/ah-local-db/src/delegated_agents.rs][ah-local-db]]:
+     [[file:../crates/ah-local-db/src/delegated_agents.rs][DelegatedAgentsStore::count_sessions_for_scope]].
+   - Two new store helpers in [[file:../crates/ah-local-db/src/delegated_agents.rs][ah-local-db]]:
      =find_latest_session_by_scope_any_state= (the most recent row
      regardless of state) and =count_sessions_for_scope= (any-state
      count).
@@ -1384,25 +1384,25 @@
      carries =scope_key=, =prior_session_id=, =prior_session_state=,
      =prior_session_count=.
 
-   The cron wiring that drives [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][reap_idle_sessions]] on a periodic
+   The cron wiring that drives [[file:../crates/ah-delegated-agent-session/src/reaper.rs][reap_idle_sessions]] on a periodic
    interval lives in Phase S; F.14 ships the reaper function plus
    exhaustive integration coverage that exercises it directly.
 
 *** Deliverables
-    - [[file:../../crates/ah-delegated-agent-session/src/reaper.rs][crates/ah-delegated-agent-session/src/reaper.rs]] —
+    - [[file:../crates/ah-delegated-agent-session/src/reaper.rs][crates/ah-delegated-agent-session/src/reaper.rs]] —
       =pub async fn reap_idle_sessions(manager, now) -> Result<Vec<DelegatedAgentSessionId>, SessionError>=.
-    - [[file:../../crates/ah-delegated-agent-session/src/manager.rs][crates/ah-delegated-agent-session/src/manager.rs]] —
+    - [[file:../crates/ah-delegated-agent-session/src/manager.rs][crates/ah-delegated-agent-session/src/manager.rs]] —
       =SessionManager::reap_idle_sessions_at= (returns ids),
       =SessionHandle::prior_sessions_on_scope=, recreate-after-expiry
       audit-row emission in =get_or_create_session=, continuity-hint
       wiring in =bootstrap_runtime=.
-    - [[file:../../crates/ah-delegated-agent-session/src/system_prompt.rs][crates/ah-delegated-agent-session/src/system_prompt.rs]] —
+    - [[file:../crates/ah-delegated-agent-session/src/system_prompt.rs][crates/ah-delegated-agent-session/src/system_prompt.rs]] —
       =ContinuityHint=, =SystemPromptAssembler::with_continuity_hint=,
       =CONTINUITY_HINT_HEADER= const.
-    - [[file:../../crates/ah-local-db/src/delegated_agents.rs][crates/ah-local-db/src/delegated_agents.rs]] —
+    - [[file:../crates/ah-local-db/src/delegated_agents.rs][crates/ah-local-db/src/delegated_agents.rs]] —
       =DelegatedAgentsStore::find_latest_session_by_scope_any_state=,
       =DelegatedAgentsStore::count_sessions_for_scope=.
-    - [[file:../../crates/ah-delegated-agent-session/tests/session_expiry_integration.rs][crates/ah-delegated-agent-session/tests/session_expiry_integration.rs]] —
+    - [[file:../crates/ah-delegated-agent-session/tests/session_expiry_integration.rs][crates/ah-delegated-agent-session/tests/session_expiry_integration.rs]] —
       the six F.14 integration tests.
 
 *** Verification

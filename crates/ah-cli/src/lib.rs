@@ -1,6 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub extern crate ah_extensions as ah_extras;
+pub use ah_extensions;
+
 use ah_domain_types::ExperimentalFeature;
 use ah_domain_types::StaticSyscallInterceptionMethod;
 use ah_logging::CliLoggingArgs;

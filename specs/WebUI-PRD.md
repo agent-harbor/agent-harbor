@@ -23,8 +23,8 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 - **Design system**: [Design-System.md](Design-System/Design-System.md) — semantic tokens, typography, spacing, component patterns
 - **Design brief**: [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) — visual review criteria for this product
-- **Implementation guide**: [How to Add WebUI Features](../../docs/contributors/how-to-add-webui-features.md) — 7-layer development process
-- **Visual design iteration**: [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md) — screenshot-driven design review workflow
+- **Implementation guide**: [How to Add WebUI Features](../docs/contributors/how-to-add-webui-features.md) — 7-layer development process
+- **Visual design iteration**: [How to Iterate on Visual Designs](../docs/contributors/how-to-iterate-on-visual-designs.md) — screenshot-driven design review workflow
 - **Commercial platform**: [Platform-Commercial.md](Platform-Commercial.md) — auth, billing, team management features built on top of this dashboard
 
 ### User Roles
@@ -103,7 +103,7 @@ a simple, task-focused design with two main areas:
     project, tokens per workspace, and snapshot storage). On the commercial platform the
     global view also hosts per-user token totals and the equivalent API-rate cost per
     subscription/credentials account (see
-    [Platform-Analytics.md](../../platform/specs/Platform-Analytics.md)). The view scope
+    [Platform-Analytics.md](../platform/specs/Platform-Analytics.md)). The view scope
     follows the current context (a selected session/project, or global). On the commercial
     platform, scoping the screen to a user **may** open that user's **Prompt Feed** — a review
     surface that prominently displays only that employee's messages (with agent responses and
@@ -113,9 +113,9 @@ a simple, task-focused design with two main areas:
     exposes only aggregate, k-anonymized metrics and **no** per-user prompt content. It appears
     only when the tenant has explicitly opted in to a prompt-review privacy tier (recorded policy
     acknowledgement + audit, per
-    [`Enterprise-Control-Plane.md` §5.1](../../platform/specs/Enterprise-Control-Plane.md)) and
+    [`Enterprise-Control-Plane.md` §5.1](../platform/specs/Enterprise-Control-Plane.md)) and
     the viewer holds the authorized role (see
-    [Platform-Analytics.md](../../platform/specs/Platform-Analytics.md) §Per-User Prompt
+    [Platform-Analytics.md](../platform/specs/Platform-Analytics.md) §Per-User Prompt
     Feed).
   - **Account Menu** (upper-right corner):
     - **Platform version**: User avatar/name dropdown with team and executor info
@@ -1013,10 +1013,10 @@ A compact filter bar sits between draft cards and existing task cards:
   - **Enterprise Admin Console (`/settings/enterprise`):** the customer-facing enterprise
     controls — SSO, SCIM, members & roles, access policies, audit/SIEM, Customer Lockbox,
     residency/privacy, quota policy, SLA/DR — specified in
-    [`Enterprise-Admin-Console.md`](../../platform/specs/Enterprise-Admin-Console.md).
+    [`Enterprise-Admin-Console.md`](../platform/specs/Enterprise-Admin-Console.md).
   - **Operator-only (absent from the customer WebUI entirely):** tenant lifecycle
     (create/suspend/offboard/erase), fleet/capacity, and host/runtime-pool management live in the
-    back-office [`Operator-Console-PRD.md`](../../platform/specs/Operator-Console-PRD.md) on the
+    back-office [`Operator-Console-PRD.md`](../platform/specs/Operator-Console-PRD.md) on the
     separate operator origin; a self-hosted deployment's own operators use that operator surface,
     not a customer panel.
 
