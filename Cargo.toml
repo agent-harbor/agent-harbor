@@ -79,6 +79,7 @@ members = [
   "crates/ah-container-runtime",
   "crates/ah-core",
   # Credentials management
+  "crates/ah-cred-test-server",
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
   # Shared schema-migration runner (normalized-SQL checksums, forward-only
