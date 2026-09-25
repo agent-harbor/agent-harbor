@@ -57,6 +57,7 @@
 
 import std/[os, osproc, strutils]
 import repro_project_dsl
+import repro_dsl_stdlib/foreign_env
 
 # Every package this recipe names in ``uses:`` is imported here, one module
 # per package, BEFORE the ``package`` macro fires below.
@@ -307,6 +308,9 @@ package agentHarbor:
     "codex-acp >=0.14"
 
   devEnv:
+    when not defined(windows):
+      useFlakeDevShell()
+
     ## ---------------------------------------------------------------
     ## Repository-local PATH entries.
     ## ---------------------------------------------------------------

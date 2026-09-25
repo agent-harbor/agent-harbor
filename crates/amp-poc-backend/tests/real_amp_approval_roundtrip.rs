@@ -10,7 +10,7 @@
 //! (via `crates/amp-poc-backend/drive_amp.py`); run it explicitly:
 //!
 //! ```text
-//! direnv exec . scripts/run-test-suite.sh cargo nextest run \
+//! repro exec . -- scripts/run-test-suite.sh cargo nextest run \
 //!     -p amp-poc-backend --run-ignored all -E 'test(real_amp_approval_roundtrip)'
 //! ```
 //!
