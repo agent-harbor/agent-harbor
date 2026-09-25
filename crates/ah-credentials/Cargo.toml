@@ -58,7 +58,8 @@ tracing = { workspace = true }
 zeroize = { version = "1.6", features = ["zeroize_derive"] }
 
 [dev-dependencies]
+ah-cred-test-server = { path = "../ah-cred-test-server" }
 config-core = { path = "../config-core" }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 wiremock = "0.6"
