@@ -58,7 +58,7 @@ agent-harbor/
 │  ├─ agent-task                 # ah agent-task launcher
 │  ├─ ah-fs-snapshots-daemon     # Wrapper exec'ing the Rust ah-fs-snapshots-daemon
 │  ├─ download-internet-resources
-│  ├─ get-task, install-extras, mock-agent, start-work
+│  ├─ get-task, install-extensions, install-extras, mock-agent, start-work
 ├─ dev-bin/                      # Per-developer convenience binaries (cargo, local wrappers, …)
 ├─ src/                          # Top-level main.rs stub (kept minimal; real binaries live in crates/)
 ├─ public-repo/                  # Mirror staging directory used by repo-publication tooling

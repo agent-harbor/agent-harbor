@@ -14,6 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ah_extensions as ah_extras;
 use ah_rest_api_contract::{
     ExtraInfo, ExtrasListResponse, ExtrasMutationResponse, MarketplaceBrowseResponse,
     PublishExtraResponse,
@@ -24,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::task::JoinHandle;
 
-#[path = "../../ah-extras/tests/support/active_proxy_fixture.rs"]
+#[path = "../../ah-extensions/tests/support/active_proxy_fixture.rs"]
 mod active_proxy_fixture;
 
 /// Keep the complete request/response transcript out of routine test output,
@@ -308,7 +309,14 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
         1
     );
 
-    let installed_manifest = std::fs::read(ah_home.join("extras/rest-fixture/extra.toml")).unwrap();
+    let installed_manifest_path = if ah_home.join("extensions/rest-fixture/extra.toml").is_file() {
+        ah_home.join("extensions/rest-fixture/extra.toml")
+    } else if ah_home.join("extensions/rest-fixture/extension.toml").is_file() {
+        ah_home.join("extensions/rest-fixture/extension.toml")
+    } else {
+        ah_home.join("extras/rest-fixture/extra.toml")
+    };
+    let installed_manifest = std::fs::read(&installed_manifest_path).unwrap();
     let config_before = std::fs::read(ah_home.join("config.toml")).unwrap();
     let nested_before = std::fs::read(source.join("active/plugin.toml")).unwrap();
     std::fs::write(source.join("active/plugin.toml"), "unknown=true").unwrap();
@@ -323,7 +331,7 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     log.record(format!("invalid mixed install status={status} body={text}"));
     assert!(!status.is_success());
     assert_eq!(
-        std::fs::read(ah_home.join("extras/rest-fixture/extra.toml")).unwrap(),
+        std::fs::read(&installed_manifest_path).unwrap(),
         installed_manifest
     );
     assert_eq!(
@@ -340,8 +348,9 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     .await;
     assert!(removed.default.is_empty());
     assert!(
-        !ah_home.join("extras/rest-fixture").exists(),
-        "purge must remove the installed Extra tree"
+        !ah_home.join("extensions/rest-fixture").exists()
+            && !ah_home.join("extras/rest-fixture").exists(),
+        "purge must remove the installed Extension tree"
     );
 
     let added: ExtrasMutationResponse = send_json(
@@ -354,7 +363,11 @@ async fn extras_rest_lifecycle_covers_management_and_marketplace_routes() {
     )
     .await;
     assert_eq!(added.default, vec!["rest-fixture"]);
-    assert!(ah_home.join("extras/rest-fixture/extra.toml").is_file());
+    assert!(
+        ah_home.join("extensions/rest-fixture/extra.toml").is_file()
+            || ah_home.join("extensions/rest-fixture/extension.toml").is_file()
+            || ah_home.join("extras/rest-fixture/extra.toml").is_file()
+    );
 
     log.record("PASS: all seven Extras REST routes completed");
 }

@@ -529,7 +529,7 @@ DESCRIPTION
   the agent-launch commands (`ah <agent>`, `ah agent start`). Extra grants are
   security-critical and enforced by the fragment's `enforced` **pins**
   (`ah config <key> --explain` shows the owning `extras` fragment + any pin). See
-  Extras.md.
+  Extensions.md.
 
 SUBCOMMANDS
   list                          List available and default-enabled Extras (by

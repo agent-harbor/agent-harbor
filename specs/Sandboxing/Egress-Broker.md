@@ -406,7 +406,7 @@ fails closed when the control channel is not wired.
   session-modification pattern this clones.
 - [Local Sandboxing on Linux](Local-Sandboxing-on-Linux.md) — the D5 egress
   investigation and the sandbox netns model.
-- [Extras](../Extras.md) and [Extras.milestones.org](../../milestones/Extras.milestones.org) —
+- [Extras](../Extensions.md) and [Extras.milestones.org](../../milestones/Extras.milestones.org) —
   EX8 / EX8b, the DNS-informed dynamic egress allowlist this builds on.
 - [Configuration](../Configuration.md) — config precedence and the monotonic
   policy floor for security-critical keys.

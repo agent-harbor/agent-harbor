@@ -48,7 +48,7 @@ Named, versioned confinement profiles (enforceable, conformance‑gated):
     session network namespace: an in-netns filtering DNS resolver admits only the Extra's
     declared MCP hosts and populates an nftables deny-by-default `output` chain's dynamic
     timeout sets on each resolution (tracking CDN IP rotation) — the `toFQDN` / `dns+nft`
-    pattern; see [Extras.md](Extras.md) §"Network egress for third-party Extras" and EX8b
+    pattern; see [Extensions.md](Extensions.md) §"Network egress for third-party Extras" and EX8b
     in [Extras.milestones.org](../milestones/Extras.milestones.org). The full brokered-egress tier
     remains the transparent **SNI-inspecting proxy** in the netns, which closes the residual
     (DNS-based filtering does not verify the TLS SNI actually sent).

@@ -106,7 +106,7 @@ COMMON OPTIONS
   --teams                 Microsoft Teams messaging
 
   Extras (named bundles of skills + MCP servers + plugins + credentials + UI
-  surfaces — see Extras.md):
+  surfaces — see Extensions.md):
   --with <EXTRA>[:KEY=VALUE]
                           Add a named session-affecting Extra for this launch
                           (repeatable), on top of the union of the tenant / team /

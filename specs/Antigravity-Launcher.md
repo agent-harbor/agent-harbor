@@ -323,7 +323,7 @@ must therefore:
   desktop automation (`ah desktop`) used for window verification and
   UI fallbacks.
 - [CLI-Direct-Launchers.milestones.org](../milestones/CLI-Direct-Launchers.milestones.org)
-- [Extras.md](Extras.md) — per-agent MCP/skill translation.
+- [Extensions.md](Extensions.md) — per-agent MCP/skill translation.
 - [LLM-Request-Capture.md](LLM-Request-Capture.md) — proxy vs MITM.
 - [3rd-Party-Agents/Gemini-CLI.md](3rd-Party-Agents/Gemini-CLI.md),
   [3rd-Party-Agents/Gemini-Recording-Notes.md](3rd-Party-Agents/Gemini-Recording-Notes.md) — the

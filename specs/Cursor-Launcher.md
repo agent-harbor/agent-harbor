@@ -228,4 +228,4 @@ create --exec`, `ah agent fs branch exec`, `ah session prompt`.
   `ah desktop` desktop automation (accessibility-first).
 - [LLM-Request-Capture.md](LLM-Request-Capture.md) — observe-only
   capture vs proxy mocking.
-- [Extras.md](Extras.md) — per-agent MCP/skill translation.
+- [Extensions.md](Extensions.md) — per-agent MCP/skill translation.

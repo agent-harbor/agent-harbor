@@ -357,7 +357,7 @@ When buttons are activated (`keys:move-to-next-field`/`keys:activate-current-ite
 #### 6.3.4 Extras Selector
 
 Opened from the Advanced Launch Options modal, this dialog selects the
-[Extras](Extras.md) applied to the task. It is the previously-open EX5 launch
+[Extras](Extensions.md) applied to the task. It is the previously-open EX5 launch
 surface, now over the unified Extra model.
 
 - **Session Extras Checklist**: Fuzzy-searchable list of the session-affecting

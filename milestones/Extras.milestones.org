@@ -2,11 +2,18 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Stop at completed EX18e as requested; EX18 itself remains open. Independent review, mutations, focused tests, standalone platform, lint and normal hooks pass at merge1c952/platform42e3; root regression failed/incomplete and full-spec qualification failed. At review completion, diagnostic bd089 is published and current integration/feature are local. Publication/latest-dev, macOS lock-open ENOENT, persisted grants, atomic installation, runtime integration and Unix/CI acceptance remain open.
-  :last_updated: 2026-09-17
-  :current_milestone: EX18
-  :executive_summary: EX18e packaging/inspection completed with parent acceptance; focused/mutation, platform, lint and normal hooks pass at 1c952. Root failed/incomplete; full-spec, Unix/CI, publication and EX18 install/runtime acceptance remain open.
+  :status: retired
+  :superseded_by: [[file:2026-09-25-Extensions.milestones.org][2026-09-25-Extensions.milestones.org]]
+  :last_updated: 2026-09-25
+  :current_milestone: EX18 (retired)
+  :next_steps: None (retired; see 2026-09-25-Extensions.milestones.org)
+  :executive_summary: Retired and superseded by 2026-09-25-Extensions.milestones.org as part of the comprehensive Extras to Extensions rebranding.
   :END:
+
+#+BEGIN_QUOTE
+*NOTICE:* This milestone document has been RETIRED. All ongoing and future work on the capability bundle system is tracked under [[file:2026-09-25-Extensions.milestones.org][2026-09-25-Extensions.milestones.org]] ("Extensions").
+#+END_QUOTE
+
 
 * Introduction
   :PROPERTIES:

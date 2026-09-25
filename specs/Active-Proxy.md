@@ -35,7 +35,7 @@ This feature builds on the response interception already required by
 by [Outbound Secret Shielding](Outbound-Secret-Shielding.md), and the
 complete-tool-call gate specified by
 [Proxy-Driven Command Routing](Proxy-Driven-Command-Routing.md). Programmable
-rules use the existing [Extras](Extras.md) installation and enablement model,
+rules use the existing [Extras](Extensions.md) installation and enablement model,
 but have a dedicated response-correction protocol rather than extending the
 UI-focused [Plugin Framework](Plugin-Framework.md) wire contract.
 
@@ -394,7 +394,7 @@ is only an install-time warning and lower-trust enablement clamp; it grants no
 authority. The installer records explicit scopes for provider-item inspection,
 declared response fields, mutation targets, brokered facilities, and process
 execution. The plugin receives only their effective intersection under the
-shared [Extras capability model](Extras.md#capability-bearing-parts-and-grants).
+shared [Extras capability model](Extensions.md#capability-bearing-parts-and-grants).
 An explicit `affects_sessions = false` declaration on an Extra containing one
 is invalid, not an override. A single Extra may contain UI, agent-native, and
 Active Proxy parts; the one enablement record applies to the package, while each
@@ -1580,7 +1580,7 @@ derived from those captures.
 - [Proxy-Driven Command Routing](Proxy-Driven-Command-Routing.md)
 - [AHR Event Fusion](AHR-Event-Fusion.md)
 - [Configuration](Configuration.md)
-- [Extras](Extras.md)
+- [Extras](Extensions.md)
 - [Plugin Framework](Plugin-Framework.md)
 - [Agent Messaging and Presence Adapters](Agent-Messaging-and-Presence-Adapters.md)
 - [JSON-RPC 2.0](https://www.jsonrpc.org/specification)

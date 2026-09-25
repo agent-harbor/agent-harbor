@@ -32,7 +32,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-egress-broker",
- "ah-extras",
+ "ah-extensions",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-ipc",
@@ -823,7 +823,7 @@ dependencies = [
  "ah-core",
  "ah-credentials",
  "ah-domain-types",
- "ah-extras",
+ "ah-extensions",
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-logging",
@@ -1147,7 +1147,7 @@ dependencies = [
  "ah-egress-broker",
  "ah-enroll-config",
  "ah-executor-control-proto",
- "ah-extras",
+ "ah-extensions",
  "ah-fleetctl",
  "ah-followerd",
  "ah-fs-snapshots",
@@ -1839,7 +1839,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-extras"
+name = "ah-extensions"
 version = "0.6.1"
 dependencies = [
  "ah-core",
@@ -2899,7 +2899,7 @@ dependencies = [
  "ah-domain-types",
  "ah-egress-broker",
  "ah-executor-control-proto",
- "ah-extras",
+ "ah-extensions",
  "ah-followerd",
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",

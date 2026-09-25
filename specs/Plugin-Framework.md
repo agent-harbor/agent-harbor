@@ -186,7 +186,7 @@ Plugin Host, agent skills/plugins into the agent adapter layer
 `repo-stats` extra — can ship both the repo-stats UI plugin _and_ a companion
 agent skill that teaches a coding agent to query those stats. This spec covers
 the plugin part; the extra manifest that lists an extra's parts is the unified
-`extra.toml` superset defined in [Extras](Extras.md), which references a UI
+`extra.toml` superset defined in [Extras](Extensions.md), which references a UI
 plugin via a `[[ui_plugins]]` entry (`path = "<dir with ah-plugin.json>"`)
 alongside its `[[skills]]` / `[[mcp_servers]]` / `[[credentials]]`. The
 standalone `ah-extra.json` envelope is retired into that superset, so a plugin
@@ -413,7 +413,7 @@ over real `worker_threads`, per tenant:
 
 - **Per-`(tenant, plugin)` enablement.** Enabling a plugin is scoped to a tenant.
   The authoritative enablement is **configuration** — the `extras.<name>.enabled`
-  keys of the `extras` config fragment specified in [Extras](Extras.md)
+  keys of the `extras` config fragment specified in [Extras](Extensions.md)
   "Configuration-Backed Enablement" — not an ephemeral, rewritten-on-change file. The
   enablement file the supervised host reads on (re)spawn
   (`AH_PLUGIN_HOST_ENABLEMENT_FILE`) is now a **read-only projection regenerated
@@ -742,13 +742,13 @@ item is called out at the end.
    all layout — `Rect` allocation, tabs, the scope strip, focus — the plugin owns
    only its box's content.
 3. **Extra packaging / manifest location.** _Resolved (superseded):_ the extra
-   manifest is the unified `extra.toml` superset defined in [Extras](Extras.md),
+   manifest is the unified `extra.toml` superset defined in [Extras](Extensions.md),
    which lists the extra's parts — `[[skills]]` / `[[mcp_servers]]` /
    `[[credentials]]` / `[[plugins]]` and `[[ui_plugins]]` (each referencing a
    per-plugin `ah-plugin.json` directory). The earlier standalone `ah-extra.json`
    envelope is folded into that superset, so a plugin and its agent pieces share
    ONE install/enable path; enablement is the `extras` config fragment model in
-   [Extras](Extras.md) (`extras.<name>.enabled` keys across scopes), not a bare
+   [Extras](Extensions.md) (`extras.<name>.enabled` keys across scopes), not a bare
    npm package and not a second manifest format.
 4. **Time-series store ownership.** _Resolved:_ the **unified `ah-analytics`
    substrate with plugin-namespaced series** — one retention policy, and panels

@@ -1,0 +1,177 @@
+#+TITLE: Extensions Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Execute 7-phase rebranding of Extras to Extensions across specs, crates, CLI, REST API, UI, and CI.
+  :last_updated: 2026-09-25
+  :current_milestone: M1
+  :executive_summary: Comprehensive rebranding of Extras to Extensions across Agent Harbor with strict backwards-compatibility aliases.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Rebrand "Extras" to "Extensions" across the Agent Harbor codebase (clean transition to [extensions], extension.toml, ah extensions, and /api/v1/extensions; backwards compatibility for [extras] is explicitly not required).
+  :related_specs: [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/CLI/extensions.md][CLI/extensions.md]], [[file:../specs/Configuration.md][Configuration.md]]
+  :END:
+
+  Implementation tracker for the Extensions rebranding campaign. Defines the milestones,
+  deliverables, and test verification gates across all subsystems: specifications, config types,
+  core engine crate migration, CLI commands, REST server handlers, TUI/WebUI interfaces,
+  bundled assets, and CI automation.
+
+* Milestones
+
+** M1: Specifications & Milestones
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [x] Move `specs/Extras.md` -> `specs/Extensions.md` and update terminology to "Extension" / "Extensions", `extension.toml`, and `[extensions]`.
+    - [x] Move `specs/CLI/extras.md` -> `specs/CLI/extensions.md` documenting `ah extensions` with `ah extras` alias.
+    - [x] Update `specs/Configuration.md` (`### [extras] Section` -> `### [extensions] Section`), `specs/CLI.md`, `specs/Repository-Layout.md`, and related spec cross-references.
+    - [x] Create `milestones/2026-09-25-Extensions.milestones.org` capturing the deliverables and test verification gates.
+    - [x] Retire `milestones/Extras.milestones.org` with superseding link.
+
+*** Verification
+    - test_name: git_spec_files_exist_and_consistent
+      description: Verifies specs/Extensions.md and specs/CLI/extensions.md exist and cross-references are valid.
+      status: passing
+
+*** Key Source Files
+    - specs/Extensions.md - Authoritative domain specification for Extensions
+    - specs/CLI/extensions.md - CLI command specification for Extensions
+    - specs/Configuration.md - Configuration format and layer precedence
+    - milestones/Extras.milestones.org - Retired historical tracker
+
+** M2: Configuration & Manifest Types (`ah-config-types`)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Rename `crates/ah-config-types/src/extras.rs` -> `src/extensions.rs` and update module exports in `mod.rs` / `lib.rs`.
+    - [ ] Update config structs to `ExtensionsConfig` with `#[serde(alias = "extras")]` so both `[extensions]` and `[extras]` parse cleanly.
+    - [ ] Support manifest discovery for `extension.toml` with fallback to `extra.toml`.
+    - [ ] Update config precedence tests and fixtures to test both canonical and alias names.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-config-types
+      description: Runs all configuration parsing, serde serialization, and precedence tests.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-config-types/src/extensions.rs
+    - crates/ah-config-types/src/lib.rs
+    - crates/ah-config-types/tests/extras_config_precedence.rs
+
+** M3: Core Engine & Crate Migration (`crates/ah-extras` -> `crates/ah-extensions`)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Rename directory `crates/ah-extras` -> `crates/ah-extensions`.
+    - [ ] Update crate `name = "ah-extensions"` in `crates/ah-extensions/Cargo.toml` and root `Cargo.toml` workspace members and dependencies.
+    - [ ] Rename internal types (`ExtraManifest` -> `ExtensionManifest`, `ExtraId` -> `ExtensionId`, `RoleExtras` -> `RoleExtensions`, etc.).
+    - [ ] Update consuming crates (`ah-cli`, `ah-agents`, `ah-rest-server`, and integration tests).
+    - [ ] Verify crate compilation and all unit/integration tests pass.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-extensions
+      description: Runs all core extension engine unit and integration tests.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-extensions/Cargo.toml
+    - crates/ah-extensions/src/lib.rs
+    - crates/ah-extensions/tests/
+
+** M4: CLI Interface & Aliasing (`ah extensions` / `ah extras`)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] In `crates/ah-cli/src/lib.rs`, declare `Extensions(extensions::ExtensionsArgs)` with `#[command(alias = "extras")]`.
+    - [ ] Rename `crates/ah-cli/src/extras.rs` (or `crates/ah-cli/src/extras/`) -> `src/extensions/` and update command text/help strings.
+    - [ ] Keep backwards-compatible CLI alias `ah extras` invoking the same logic.
+    - [ ] Run CLI test suite.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-cli
+      description: Runs all CLI parsing, options, and subcommand tests.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/lib.rs
+    - crates/ah-cli/src/extensions/
+
+** M5: REST API, Server Handlers & Storage Paths
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Update route definitions in `crates/ah-rest-server` to `/api/v1/extensions`, keeping `/api/v1/extras` as an alias route.
+    - [ ] Update cache directory resolution to `~/.agent-harbor/extensions/`.
+    - [ ] Ensure request payloads support both `extensions` and `extras` fields seamlessly.
+    - [ ] Run REST server test suite.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-rest-server
+      description: Runs all REST server routes and lifecycle tests.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/extensions.rs
+    - crates/ah-rest-server/src/lib.rs
+
+** M6: UI Rebranding (TUI & WebUI)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4, M5
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] In `crates/ah-tui`, update settings dialog labels, launch options modal, and status views from "Extras" to "Extensions".
+    - [ ] In `webui/app/src/`, update routes, launch options modals, settings tabs, and stories (`ExtensionsDefaultEditors.stories.tsx`, etc.).
+    - [ ] Run TUI tests and WebUI story/component checks.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-tui
+      description: Runs TUI unit and view-model tests.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-tui/
+    - webui/app/src/
+
+** M7: Assets, CI Gates & Verification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Rename `ah-lib/extras/` -> `ah-lib/extensions/` and update manifest to `extension.toml`.
+    - [ ] Update CI scripts (`.github/workflows/ci.yml`, `Justfile`, `nextest.toml`).
+    - [ ] Run full test suite for modified crates to ensure clean build and passing tests.
+
+*** Verification
+    - test_name: full_test_suite_verification
+      description: Runs nextest across ah-config-types, ah-extensions, ah-cli, ah-rest-server, ah-tui.
+      status: pending

@@ -591,13 +591,13 @@ CREATE INDEX idx_executors_os ON executors(tenant_id, os);
 
 #### 12. Extras: no bespoke tables (all state is configuration)
 
-The [Extras](Extras.md) subsystem adds **no tables of its own**. Enablement,
+The [Extras](Extensions.md) subsystem adds **no tables of its own**. Enablement,
 per-extra options, **and** the admin disabled/remediation state all live in the
 reform's `config_fragments` table as the `extras` fragment
 (`(tenant_id, scope, scope_key, fragment_name = "extras")` at the
 `tenant` | `team` | `workspace` | `repo` scopes; see
 [Configuration.md → Database Configuration Source](Configuration.md#database-configuration-source)
-and [Extras.md → Configuration-Backed Enablement](Extras.md)):
+and [Extensions.md → Configuration-Backed Enablement](Extensions.md)):
 
 - **Enablement** — `extras.<name>.enabled = true | false`.
 - **Options** — `extras.<name>.options.<key> = <value>`.

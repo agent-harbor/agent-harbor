@@ -758,7 +758,7 @@ Notes:
 
 - `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
 
-- `extras` is an optional `ExtrasRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extras](../Extras.md) selection:
+- `extras` is an optional `ExtrasRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extras](../Extensions.md) selection:
 
   ```json
   "extras": {
@@ -4399,7 +4399,7 @@ The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** th
 
 #### Extras
 
-Manage [Extras](../Extras.md) — the unified add-on unit bundling agent-affecting
+Manage [Extras](../Extensions.md) — the unified add-on unit bundling agent-affecting
 pieces (skills / MCP servers / credentials / agent plugins) and workspace UI
 surfaces (`[[ui_plugins]]`). Enablement and per-extra options are ordinary
 configuration — the `extras.<name>.enabled` and `extras.<name>.options.<key>` keys

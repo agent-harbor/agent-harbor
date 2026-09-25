@@ -18,11 +18,12 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use ah_extensions as ah_extras;
 use serde_json::Value;
 
-#[path = "../../ah-extras/tests/support/active_proxy_fixture.rs"]
+#[path = "../../ah-extensions/tests/support/active_proxy_fixture.rs"]
 mod active_proxy_fixture;
-#[path = "../../ah-extras/tests/support/mod.rs"]
+#[path = "../../ah-extensions/tests/support/mod.rs"]
 mod active_proxy_log;
 
 fn is_git_variable(name: &std::ffi::OsStr) -> bool {
@@ -247,7 +248,16 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         assert!(!out.contains("response-mutation"));
         assert!(!marker.exists(), "observer install/info executed plugin");
 
-        let stored_before = fs::read(ah_home.join("extras/proxy-cli/extra.toml"))?;
+        let stored_proxy = if ah_home.join("extensions/proxy-cli/extra.toml").exists() {
+            ah_home.join("extensions/proxy-cli/extra.toml")
+        } else if ah_home.join("extensions/proxy-cli/extension.toml").exists() {
+            ah_home.join("extensions/proxy-cli/extension.toml")
+        } else if ah_home.join("extras/proxy-cli/extra.toml").exists() {
+            ah_home.join("extras/proxy-cli/extra.toml")
+        } else {
+            ah_home.join("extras/proxy-cli/extension.toml")
+        };
+        let stored_before = fs::read(&stored_proxy)?;
         let config_before = fs::read(ah_home.join("config.toml"))?;
         let good_nested = toml::to_string(&manifest)?;
         let mut incompatible = manifest.clone();
@@ -287,10 +297,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
             )?;
             assert!(!ok);
             assert!(!marker.exists());
-            assert_eq!(
-                fs::read(ah_home.join("extras/proxy-cli/extra.toml"))?,
-                stored_before
-            );
+            assert_eq!(fs::read(&stored_proxy)?, stored_before);
             assert_eq!(fs::read(ah_home.join("config.toml"))?, config_before);
         }
         // A valid signed source remains available after every negative control.
@@ -341,7 +348,8 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
         return Vec::new();
     }
     let doc: toml::Value = fs::read_to_string(&path).unwrap().parse().unwrap();
-    doc.get("extras")
+    doc.get("extensions")
+        .or_else(|| doc.get("extras"))
         .and_then(|e| e.get("default"))
         .and_then(|d| d.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -371,9 +379,13 @@ fn verify_ah_extras_subcommands() {
         ],
     );
     assert!(ok, "add --from should succeed; stderr: {err}");
-    let stored = ah_home.join("extras").join("my-extra");
+    let stored = if ah_home.join("extensions/my-extra").exists() {
+        ah_home.join("extensions/my-extra")
+    } else {
+        ah_home.join("extras/my-extra")
+    };
     assert!(
-        stored.join("extra.toml").is_file(),
+        stored.join("extra.toml").is_file() || stored.join("extension.toml").is_file(),
         "the Extra tree must land in the store at {}",
         stored.display()
     );
@@ -601,9 +613,13 @@ fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
     );
 
     // The Extra tree (manifest + skill payload) lands in the store.
-    let stored = ah_home.join("extras").join("figma-wireframing");
+    let stored = if ah_home.join("extensions/figma-wireframing").exists() {
+        ah_home.join("extensions/figma-wireframing")
+    } else {
+        ah_home.join("extras/figma-wireframing")
+    };
     assert!(
-        stored.join("extra.toml").is_file(),
+        stored.join("extra.toml").is_file() || stored.join("extension.toml").is_file(),
         "the shipped Extra must land in the store at {}",
         stored.display()
     );

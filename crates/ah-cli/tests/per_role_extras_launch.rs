@@ -20,6 +20,7 @@ use ah_cli::role_extras::{
     collect_role_extras, resolve_launch_role_extras, review_agents_from_json,
     session_loop_roles_from_json,
 };
+use ah_extensions as ah_extras;
 use ah_extras::Extra;
 use ah_extras::enablement::ExtraFacts;
 

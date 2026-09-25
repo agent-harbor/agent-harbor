@@ -31,22 +31,22 @@ Agent Harbor's runtime architecture unifies local and remote execution around a 
 └─────────────────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ 2. CONNECTED SERVERS MODE (Local Daemon + Multiple Servers)                 │
+│ 2. CONNECTED SERVERS MODE (Local Daemon + Multiple Upstream Servers)        │
 │                                                                             │
-│     System Tray / Menu Bar                                                  │
-│       ▲ [ Aggregate: 4 active agents | 1,420 tokens/sec across all servers] │
-│       │ GET /api/v1/metrics/tokens                                          │
-│     Local Daemon (`ah-server`) ──────────────────────────▶ Local Sandboxed  │
-│       │  ▲ (Polls & Streams SSE)                            Agent Execution │
-│       │  │                                                                  │
-│       ├─-┼───────────────▶ Server A (OSS: Work / Team Server)                │
-│       │  │                 (Auth: per-user API key / X-User-Id)             │
-│       │  │                                                                  │
-│       └──┼───────────────▶ Server B (OSS: Lab / Personal Server)            │
-│          │                 (Auth: per-user API key / X-User-Id)             │
-│          │                                                                  │
-│          └───────────────▶ Server C (Commercial: Cloud Hub)                 │
-│                            (Auth: OIDC / OAuth2 Bearer)                     │
+│     Local UI Surfaces (Dashboards, WebUI, Desktop Tray) & CLI Invocations   │
+│     [ Multiple concurrent local UIs: ah tui, ah session attach/view/stop ]  │
+│       │                                                                     │
+│       ▼ (Local IPC / Domain Socket / Loopback REST)                         │
+│     Local Resident Daemon (`ah-server`)                                     │
+│       │                                                                     │
+│       ├─- Single persistent connection ──▶ Server A (Team Server)           │
+│       │   (Adaptive SSE/gRPC Stream)       (Auth: ApiKey / OIDC)            │
+│       │                                                                     │
+│       ├─- Single persistent connection ──▶ Server B (Lab / Personal)        │
+│       │   (Adaptive SSE/gRPC Stream)       (Auth: ApiKey / Header)          │
+│       │                                                                     │
+│       └─- Local Workstation Execution ───▶ Local Sandboxed Agent Tasks      │
+│           (Managed via Local Mux/DB)       (ah claude, ah codex, etc.)      │
 └─────────────────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -62,82 +62,107 @@ Agent Harbor's runtime architecture unifies local and remote execution around a 
 
 ## 2. Operating Modes & Taxonomy
 
-| Operating Mode | Invocation | Local Daemon Status | Target / Authority | Agent Execution Location | Fleet & Tray Monitoring |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Local Mode** | `ah agent start ...` | Auto-spawned locally | Local `ah-server` & SQLite | Local workstation | Reports local sessions only (`scope: local`) |
-| **Connected Servers Mode** | `ah servers add ...` or `ah login ...` | Running locally; connected to 1..N servers | Connected Server(s) dispatch & sync; local daemon manages execution | Local workstation (as executor) and/or remote fleet nodes | **Unified aggregate**: Tray shows sum of active agents & token rates across all connected servers + local sessions |
-| **Direct API Server Mode** | `ah --api-base-url <url> ...` | Not started (thin client) | Target Remote API Server | Remote cluster or enrolled remote executors | None (CLI interacts directly with target endpoint; does not touch local tray feed) |
+| Operating Mode             | Invocation                             | Local Daemon Status                                       | Target / Authority                                                         | Agent Execution Location                                  | Fleet & UI Experience                                                                                                                                         |
+| :------------------------- | :------------------------------------- | :-------------------------------------------------------- | :------------------------------------------------------------------------- | :-------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Local Mode**             | `ah agent start ...`                   | Auto-spawned locally                                      | Local `ah-server` & SQLite                                                 | Local workstation                                         | Reports local sessions only (`scope: local`).                                                                                                                 |
+| **Connected Servers Mode** | `ah servers add ...` or `ah login ...` | Running locally; holds 1 persistent connection per server | Connected Server(s) dispatch & sync; local daemon brokers all UI & CLI ops | Local workstation (as executor) and/or remote fleet nodes | **Unified Federation**: Live multi-server dashboard feed, transparent CLI brokering, adaptive event streaming, federated search, and aggregated tray metrics. |
+| **Direct API Server Mode** | `ah --api-base-url <url> ...`          | Not started (thin client)                                 | Target Remote API Server                                                   | Remote cluster or enrolled remote executors               | Thin client (CLI interacts directly with target endpoint; does not touch local daemon, tray feed, or local multiplexer).                                      |
 
 ---
 
-## 3. Connected Servers Mode: Multi-Server Fleet & Executor
+## 3. Connected Servers Mode: Federated Architecture
 
-### 3.1 Authentication & Server Configuration
-Connecting a local workstation to one or more remote servers can be performed through two paths depending on the server edition:
+Connected Servers Mode turns the developer's workstation into a first-class participant in a multi-server environment while preserving local responsiveness and workstation sovereignty.
 
-#### A. Open Source Edition Servers (`ah servers add`)
-In the Open Source edition, servers do not require enterprise SSO or OIDC providers. Remote servers are added locally using **per-user API keys** and/or cooperative user identities:
-```bash
-# Add an OSS team server with a user-scoped API key
-ah servers add work-server https://harbor.internal.corp --api-key sk-alice-team-01 --user alice
+### 3.1 Daemon Upstream Connection Management (Single Persistent Connection)
 
-# Add a personal lab server with self-identification
-ah servers add home-lab http://192.168.1.100:4000 --user alice
-```
-This writes to the workstation's `~/.config/agent-harbor/config.toml`:
-```toml
-[servers.work-server]
-url = "https://harbor.internal.corp"
-auth_mode = "api_key"
-api_key = "sk-alice-team-01"
-user_id = "alice"
-enabled = true
+The **local resident daemon** (`ah-server`) owns all network transport between the workstation and remote servers:
 
-[servers.home-lab]
-url = "http://192.168.1.100:4000"
-auth_mode = "header"
-user_id = "alice"
-enabled = true
-```
+- **One Connection Per Server**: For each configured server in `[servers.<name>]`, the local daemon establishes and maintains exactly **one persistent authenticated multiplexed connection** (using HTTP/2, SSE, WebSocket, or QUIC).
+- **No Per-Command Connection Storms**: Individual CLI commands (`ah session view`, `ah session stop`), local TUI dashboards, and background workers never open independent connections to remote servers. They connect strictly to the local daemon over the local IPC socket (`control_sock`).
+- **Resilience & Reconnection**: If an upstream connection drops, the local daemon manages exponential-backoff retries and diff-recovery replays. Local UI surfaces and CLI commands continue operating against cached state and receive seamless reconnection events.
 
-#### B. Commercial Platform Servers (`ah login`)
-For commercial platform deployments, workstations authenticate via corporate SSO, passkeys, or OAuth2:
-```bash
-# Authenticate workstation with corporate Harbor cloud
-ah login https://hub.agentharbor.com
-```
-When `ah login` completes:
-1. The tokens (refresh token, access token, tenant scope) are persisted in the local credentials vault (`crates/ah-credentials`).
-2. A server entry is registered automatically under `[servers.<name>]` with `auth_mode = "oauth2"`.
+### 3.2 Adaptive Traffic Throttling (Smart Subscriptions)
 
-#### C. Server Connection & Registration
-Regardless of auth mode, when the local daemon runs or starts up:
-1. The daemon reads all enabled `[servers.*]` configurations.
-2. It establishes persistent authenticated control connections (`POST /api/v1/fleet/enroll` or persistent SSE channels).
-3. In the OSS edition, request headers carry `Authorization: ApiKey <key>` and/or `X-User-Id: <user_id>`, ensuring all tasks created and feedback submitted on the remote server are attributed to `tasks.created_by_user_id` and `user_questions.responder_user_id`.
+To prevent network saturation, cloud egress charges, and excessive local CPU load across large fleets, the daemon employs an **adaptive subscription model**:
 
-### 3.2 Multi-Server Operation
-The local daemon is designed from the ground up for **multi-server operation**:
-- A single workstation daemon maintains concurrent, independent connections to $N$ remote servers (`Server A`, `Server B`, etc.).
-- The daemon tags each task and session with its originating server authority (`origin_server`).
-- Sandbox isolation and credentials isolation ensure that tasks dispatched from `Server A` cannot access tokens, workspaces, or state from `Server B`.
-- Host resource controls (concurrency caps, memory limits, CPU quotas) are managed globally by the local daemon across all enrolled servers to avoid host exhaustion.
+1. **Coarse Lifecycle Subscription (Default / Ambient)**:
+   - When no local UI is actively inspecting a remote session, the daemon subscribes only to high-level lifecycle events:
+     - `SessionCreated`, `SessionStatusChanged`, `SessionCompleted`, `SessionFailed`
+     - Per-server token rate snapshots (for system tray rollup)
+   - Bandwidth consumption in this state is negligible (~few bytes/sec per server).
+2. **Granular Telemetry Elevation (On-Demand / Active View)**:
+   - When a local UI surface (TUI dashboard, WebUI tab, or `ah session attach` CLI process) focuses, opens, or attaches to a remote session:
+     - The UI informs the local daemon (`SubscribeSessionEvents(session_id)`).
+     - The daemon dynamically elevates its upstream subscription for that `session_id` to stream fine-grained events: PTY output chunks, tool invocation payloads, and diff snapshots.
+     - Keystrokes or prompts from the local UI are relayed over the existing upstream connection (`POST /api/v1/sessions/{id}/prompt`).
+3. **Automatic Downgrade**:
+   - When the user detaches, closes the tab, or scrolls away from the session in the dashboard, the local daemon detects that zero local subscribers remain.
+   - It signals the upstream server to stop streaming fine-grained frames, returning to the coarse ambient subscription.
 
-### 3.3 Task Execution & Telemetry Streaming
-When an enrolled remote server dispatches a task to the local daemon:
-1. **Task Provisioning**: The local daemon receives a `CreateTaskRequest` payload over the enrollment channel or task assignment queue.
-2. **Workspace Preparation**: The local daemon materializes the repository and snapshot via AgentHarborFS ([`specs/AgentHarborFS.md`](AgentHarborFS.md)).
-3. **Execution**: The local daemon launches the sandboxed agent (`PtyRunningAgent` or `AcpAgentSession`).
-4. **Telemetry & Event Fan-Out**:
-   - The local daemon persists the recording in `<recordings_dir>/<session_id>/events.ahr`.
-   - The daemon streams [`SessionEvent`](Session-Events.md) updates upstream to the remote server via SSE or multiplexed gRPC/WebSocket.
-   - Remote users viewing the server's WebUI observe real-time progress as if the agent were running directly on the server.
-5. **Human Fallback & Question Routing**:
-   - If the agent emits a blocking question (`SessionEvent::AgentQuestion`), the local daemon forwards the park event to the remote server.
-   - The remote user or Manager Agent submits an answer via `POST /api/v1/sessions/{id}/prompt` or `POST /api/v1/sessions/{id}/deliver`.
-   - The local daemon injects the keystrokes or ACP reply and resumes execution seamlessly.
+### 3.3 Federated Multi-Server TUI Dashboard & Concurrency
 
-### 3.4 Multi-Server Tray Icon & Fleet Activity Aggregation
+The local TUI dashboard (`ah tui` / `ah dashboard`) provides ambient awareness of the developer's entire working estate:
+
+- **Universal Task Feed**: When `ah tui` launches, it queries the local daemon (`TaskManager::get_initial_tasks()`). The daemon returns a merged list of all tasks across:
+  - Local workstation draft tasks and local executor runs
+  - Tasks and sessions running on `Server A` (e.g. corporate cluster)
+  - Tasks and sessions running on `Server B` (e.g. personal lab)
+- **Origin Badges**: Each card in the "Existing Tasks" feed displays an origin indicator: `[local]`, `[work-server]`, `[home-lab]`.
+- **Multiple Concurrent Dashboards**: Users can launch multiple `ah tui` instances simultaneously across different terminal windows or tmux sessions. Every dashboard instance connects to the local daemon via loopback IPC; state and event subscriptions are multiplexed by the daemon with zero redundant remote network calls.
+
+### 3.4 Multiplexer Awareness: Local Panes vs. Remote Session Views
+
+The local dashboard seamlessly bridges local process multiplexing and remote session interaction:
+
+- **Local Dashboard-Spawned Sessions**: If a session was initiated locally via the dashboard's task launcher ("Go" button), the dashboard drives the configured local terminal multiplexer (e.g. tmux panes, native panes). Switching to the session focuses or splits the local multiplexer pane.
+- **Remote & External Sessions**: For sessions executing remotely on an upstream server or another computer:
+  - The dashboard recognizes that the task is external/remote.
+  - Clicking "View" or pressing Enter embeds the **remote attach viewer** (powered by the same machinery as `ah session attach`).
+  - The local daemon streams PTY frames from the upstream server into the dashboard's viewer widget and routes local input back to the remote session. No local git checkout or local agent process is required.
+
+### 3.5 Transparent CLI Brokering
+
+All session inspection and control commands (`ah session list`, `ah session view <id>`, `ah session attach <id>`, `ah session stop <id>`, `ah session prompt <id>`, `ah tasks`) follow the auto-daemonization protocol:
+
+1. The CLI command connects to the local resident daemon on `control_sock`.
+2. The daemon consults its in-memory **Session Routing Table**:
+   - If `<id>` belongs to a local session, the daemon handles it directly against local storage and local processes.
+   - If `<id>` belongs to a remote server (`Server A`), the daemon transparently proxies the command over its persistent connection to `Server A`.
+3. **Zero Locality Friction**: The user does not need to know which server or machine is running a session. Running `ah session attach session-xyz` or `ah session stop session-xyz` works immediately from any terminal on the workstation.
+
+### 3.6 Federated Search Across Upstream Servers & Enrolled Executors
+
+The search function across all UI surfaces (the TUI filter bar search input, WebUI search bar, `ah tasks --search <query>`, `ah search --sessions <query>`, and `ah session search <query>`) is federated across a two-tier topology:
+
+1. **Tier 1 (Client / Local Daemon → Local Node & Upstream Servers)**:
+   - The client sends the search query to the local daemon.
+   - The local daemon treats the **local workstation symmetrically as a contributing node**, executing concurrent searches across:
+     - Local SQLite full-text search across local tasks, drafts, and local Agent Harbor sessions.
+     - Local native scanner sweeping workstation agent stores (`~/.claude/projects/`, `~/.codex/sessions/`, OpenCode, etc.).
+     - Parallel HTTP/gRPC search requests to all connected upstream servers: `GET /api/v1/search/sessions?q=<query>` (and `GET /api/v1/tasks?search=<query>`).
+   - If no upstream servers are connected (or the workstation is offline), local search continues to discover and serve both local Agent Harbor and local agent-native sessions with full feature parity.
+
+2. **Tier 2 (Upstream Servers → Enrolled Executors)**:
+   - Upon receiving the search request, each upstream server queries its central database for Agent Harbor sessions.
+   - Concurrently, the server **fans out the query to all actively enrolled executors** via the control-plane RPC: `SearchNativeSessionsRequest(query)`.
+   - Each executor scans its local filesystem for **non-Agent-Harbor agent-native sessions** (Claude Code `~/.claude/projects/`, OpenAI Codex `~/.codex/sessions/`, OpenCode, Gemini, Goose, Grok, etc.).
+
+3. **Hit Classification (`session_kind`)**:
+   - Hits returned from executors explicitly indicate that they are **not Agent Harbor sessions** (`session_kind: "agent_native"`, `is_agent_harbor: false`, `has_filesystem_snapshots: false`).
+   - The local daemon collects, deduplicates, and ranks the results by relevance and recency, returning a single merged list tagged with server and executor origin badges (`[local]`, `[server:work]`, `[native:claude]`).
+
+4. **On-the-Fly Conversion & Inspection**:
+   - Selecting an `agent_native` session hit does not require prior database ingestion. The executor executes a **native-format-to-AHR converter on the fly** (using `SessionFileWatcher` and `events_to_timeline`), streaming standard `SessionEvent` records to the server and UI to populate the session viewer.
+
+5. **Resuming & Snapshotless Forking**:
+   - Developers can resume the session on the executor or fork it into an Agent Harbor supervised session.
+   - Because native sessions ran outside Agent Harbor without historical filesystem copy-on-write snapshots, forking is treated as a session without filesystem snapshots. The CLI, TUI, and WebUI enforce an **explicit disclaimer banner** informing the developer that past workspace files cannot be restored to intermediate turns.
+
+For complete wire schemas, scanner mechanics, and conversion pipelines, see the authoritative specification in [`Federated-Session-Search.md`](Federated-Session-Search.md) and [`milestones/2026-09-25-Federated-Session-Search.milestones.org`](../milestones/2026-09-25-Federated-Session-Search.milestones.org).
+
+### 3.7 Multi-Server Tray Icon & Fleet Activity Aggregation
+
 A primary responsibility of the local daemon on the developer's workstation is acting as the **central monitoring aggregator** for desktop UI components, specifically the **System Tray / Menu Bar icon** ([`Agent-Harbor-GUI.md`](Agent-Harbor-GUI.md)):
 
 ```
@@ -162,9 +187,24 @@ A primary responsibility of the local daemon on the developer's workstation is a
      "tokensPerSec": 1420.5,
      "scope": "fleet",
      "executors": [
-       { "deviceName": "This Workstation (Local)", "activeAgents": 1, "tokensPerSec": 320.0, "online": true },
-       { "deviceName": "Work OSS Server (Remote)", "activeAgents": 2, "tokensPerSec": 850.5, "online": true },
-       { "deviceName": "Lab Server (Remote)", "activeAgents": 1, "tokensPerSec": 250.0, "online": true }
+       {
+         "deviceName": "This Workstation (Local)",
+         "activeAgents": 1,
+         "tokensPerSec": 320.0,
+         "online": true
+       },
+       {
+         "deviceName": "Work OSS Server (Remote)",
+         "activeAgents": 2,
+         "tokensPerSec": 850.5,
+         "online": true
+       },
+       {
+         "deviceName": "Lab Server (Remote)",
+         "activeAgents": 1,
+         "tokensPerSec": 250.0,
+         "online": true
+       }
      ]
    }
    ```
@@ -192,6 +232,7 @@ ah --api-base-url https://harbor.internal.corp session attach <session-id>
 > **Note on Flags & Environment Variables**: `--api-base-url <url>` is the canonical flag for this mode (matching the `AH_API_BASE_URL` environment variable, as the CLI framework automatically prepends `AH_` to options). It makes explicit that the specified endpoint is the base URL for the Agent Harbor REST API for this command. No legacy flags (`--remote-server`) are retained.
 
 ### 4.1 Thin Client Behaviors
+
 1. **Auto-Daemonization Bypass**: The CLI detects the explicit `--api-base-url` flag. It **bypasses auto-daemonization completely**:
    - It does not search for or read `server.port` or `server.pid`.
    - It does not spawn a local `ah-server` background process.
@@ -219,16 +260,21 @@ ah --api-base-url https://harbor.internal.corp session attach <session-id>
 
 ## 6. Planned Changes & Implementation Roadmap
 
-Implementation tracking and verification criteria for Remote Mode live in [2026-09-24-Remote-Mode.milestones.org](../milestones/2026-09-24-Remote-Mode.milestones.org).
+Implementation tracking and verification criteria for Remote Mode live in:
 
-| Feature / Component | Status | Description |
-| :--- | :---: | :--- |
-| **Direct API Base URL Flag (`--api-base-url`)** | 🚧 | Implement canonical `--api-base-url` (bypass local daemon; env: `AH_API_BASE_URL`). |
-| **`[servers]` Configuration** | ☐ | Add multi-server TOML schema (`[servers.<name>]`) to `config.toml`, deprecating scalar `remote-server`. |
-| **CLI Server Catalog Management** | ☐ | Introduce `ah servers add`, `ah servers list`, `ah servers remove` commands. |
-| **OSS User Attribution** | ☐ | Support per-user API keys and `user_id` mapping in `ah-rest-server` and `ah-local-db` in single-user mode. |
-| **Multi-Server Tray Aggregator** | ☐ | Update `TokenRateAggregator` in `tray_metrics.rs` to subscribe to $N$ connected servers and merge activity snapshots for the desktop tray. |
-| **Tray Tooltip Breakdown** | ☐ | Extend `TrayActivity.executors` in the Electron / Tier-1 launcher to render per-server status. |
+- [`milestones/2026-09-24-Remote-Mode.milestones.org`](../milestones/2026-09-24-Remote-Mode.milestones.org) (Core CLI flags & tray rollup)
+- [`milestones/2026-09-25-Federated-Remote-Daemon.milestones.org`](../milestones/2026-09-25-Federated-Remote-Daemon.milestones.org) (Persistent connection pool, adaptive throttling, federated dashboard, CLI brokering, federated search)
+
+| Feature / Component                             | Status | Description                                                                                                           |
+| :---------------------------------------------- | :----: | :-------------------------------------------------------------------------------------------------------------------- |
+| **Direct API Base URL Flag (`--api-base-url`)** |   🚧   | Implement canonical `--api-base-url` (bypass local daemon; env: `AH_API_BASE_URL`).                                   |
+| **`[servers]` Configuration**                   |   ☐    | Add multi-server TOML schema (`[servers.<name>]`) to `config.toml`, deprecating scalar `remote-server`.               |
+| **Persistent Upstream Connection Pool**         |   ☐    | Local daemon maintains 1 persistent connection per server with auto-reconnect and diff recovery.                      |
+| **Adaptive Event Streaming**                    |   ☐    | Coarse lifecycle subscriptions by default; elevate to granular PTY/events only when local UI views session.           |
+| **Federated TUI Dashboard**                     |   ☐    | Multi-dashboard support; unified task card list with origin badges; multiplexer-aware local vs remote attach.         |
+| **Transparent CLI Brokering**                   |   ☐    | Route `ah session view/attach/stop/prompt` through local daemon to correct remote server via session routing table.   |
+| **Federated Search**                            |   ☐    | Parallel search broadcast across connected upstream servers and local database with merged results.                   |
+| **Multi-Server Tray Aggregator**                |   ☐    | Update `TokenRateAggregator` in `tray_metrics.rs` to subscribe to $N$ connected servers and merge activity snapshots. |
 
 ---
 
@@ -236,9 +282,10 @@ Implementation tracking and verification criteria for Remote Mode live in [2026-
 
 - [`Local-Mode.md`](Local-Mode.md) — Base autonomous local architecture.
 - [`Auto-Daemonization.md`](Auto-Daemonization.md) — Background daemon lifecycle, socket activation, and tray data feed.
+- [`TUI-PRD.md`](TUI-PRD.md) — Terminal User Interface specification and federated dashboard layout.
+- [`CLI/session.md`](CLI/session.md) — Interactive session attach, view, and remote control CLI specification.
 - [`Agent-Harbor-GUI.md`](Agent-Harbor-GUI.md) — Desktop tray icon specification and `TrayActivity` contract.
 - [`Executor-Enrollment.md`](Executor-Enrollment.md) — Protocol for registering and authenticating worker nodes.
 - [`Fleet-Connect.md`](Fleet-Connect.md) — Cross-host networking, relay transports, and routing.
 - [`Session-Lifecycle.md`](Session-Lifecycle.md) — Lifecycle events, dormancy, and delivery mechanics.
 - [`REST-Service/API.md`](REST-Service/API.md) — HTTP/REST API endpoints and schemas.
-

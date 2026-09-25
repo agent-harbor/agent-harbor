@@ -3,7 +3,7 @@
 # Extras Marketplace — WebUI
 
 > **Status:** Design draft, 2026-07-22. Plans an unbuilt surface over the
-> unified [Extras](Extras.md) model; the implementation plan is
+> unified [Extras](Extensions.md) model; the implementation plan is
 > [Extras.milestones.org](../milestones/Extras.milestones.org) (EX13/EX15/EX16/EX17).
 
 ## Summary
@@ -16,7 +16,7 @@ model renders into, the MVVM/state architecture the surfaces follow, and —
 the load-bearing decision — the **OSS/commercial gating boundary** that
 splits the free framework from the paid-purchase and multi-tenant-admin
 flows. Field, table, endpoint, and flag names here match
-[Extras.md](Extras.md) and [API.md](REST-Service/API.md) exactly; where a
+[Extensions.md](Extensions.md) and [API.md](REST-Service/API.md) exactly; where a
 name is introduced only for the commercial edition it is called out in
 [Reconciliation notes](#reconciliation-notes).
 
@@ -374,7 +374,7 @@ gating primitives:
 
 ## Reconciliation Notes
 
-- **`extra_entitlements`** is not defined in [Extras.md](Extras.md) or
+- **`extra_entitlements`** is not defined in [Extensions.md](Extensions.md) or
   [API.md](REST-Service/API.md); those specs model the paid-Extra gate as a
   client-side `EntitlementSource` (EX9) and defer the server-side SKU catalog +
   per-SKU entitlement to the cross-repo `platform/` (PM1, tracked as D11).
@@ -385,16 +385,16 @@ gating primitives:
   enable/disable verb; enablement is recorded by adding/removing an Extra from
   a scope's enabled set (`PUT /api/v1/extras/defaults`), which sets/clears the
   `extras.<name>.enabled` key in the `extras` config fragment, consistent with
-  Extras.md's fragment-backed enablement. The install POST lands the artifacts;
+  Extensions.md's fragment-backed enablement. The install POST lands the artifacts;
   the default-set PUT writes the enablement key.
 - **`affects_sessions` vs `affectsSessions`.** The manifest field is
-  `affects_sessions` (Extras.md); its REST projection is `affectsSessions`
+  `affects_sessions` (Extensions.md); its REST projection is `affectsSessions`
   (API.md). Both spellings are used above in their respective contexts and are
   the same classification.
 
 ## Cross-References
 
-- [Extras.md](Extras.md) — the unified Extra model (superset `extra.toml`,
+- [Extensions.md](Extensions.md) — the unified Extra model (superset `extra.toml`,
   the `extras` config fragment for enablement/options, union-by-construction
   resolution, disabled + remediation).
 - [Plugin-Framework.md](Plugin-Framework.md) — the UI plugins bundled via

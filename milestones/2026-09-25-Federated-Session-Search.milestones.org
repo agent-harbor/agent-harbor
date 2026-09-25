@@ -1,0 +1,322 @@
+#+TITLE: Federated Session Search & Native Ingestion Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Server-to-Executor Search RPC & Control Plane Protocol
+  :last_updated: 2026-09-25
+  :current_milestone: M0
+  :executive_summary: Milestone tracking for the Federated Session Search and Native Ingestion initiative, providing two-tier search fan-out across upstream servers and enrolled executors, native session discovery, on-the-fly AHR conversion, and snapshotless forking with disclaimers.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement a two-tier federated session search across Agent Harbor servers and enrolled executors. When a search reaches a server, it fans out to executors to search non-Agent-Harbor agent-native sessions (Claude Code, OpenAI Codex, OpenCode, Goose, Gemini, etc.). Search hits explicitly indicate they are not Agent Harbor sessions. On selection, executors convert native logs on the fly into AHR / SessionEvents to populate UIs without database ingestion. Developers can resume or fork these sessions, with forking enforcing an explicit disclaimer that past filesystem state cannot be restored.
+  :related_specs: [[file:../specs/Federated-Session-Search.md][Federated-Session-Search.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/CLI/search.md][CLI/search.md]], [[file:../specs/CLI/session.md][CLI/session.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]]
+  :END:
+
+  Implementation roadmap for Federated Session Search and Native Ingestion.
+  Developers frequently run third-party agents directly on workstation and remote development boxes.
+  This initiative enables discovering those sessions anywhere in the fleet from a single query,
+  dynamically converting their logs into standard Agent Harbor timelines, and resuming or branching
+  them with full visibility into filesystem snapshot limitations.
+
+* Milestones
+
+** M0: Plan and Specifications Committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Author authoritative specification [[file:../specs/Federated-Session-Search.md][specs/Federated-Session-Search.md]] covering two-tier fan-out, executor scanner, hit classification, on-the-fly conversion, and snapshotless forking.
+    - [x] Update [[file:../specs/Remote-Mode.md][specs/Remote-Mode.md]] § 3.6 to specify executor fan-out for agent-native session discovery.
+    - [x] Update [[file:../specs/CLI/search.md][specs/CLI/search.md]] documenting `ah search --sessions` and filtering options.
+    - [x] Update [[file:../specs/CLI/session.md][specs/CLI/session.md]] documenting `ah session search` and disclaimer requirements on `ah session fork`.
+    - [x] Commit milestone roadmap to milestones/2026-09-25-Federated-Session-Search.milestones.org.
+
+*** Verification
+    - test_name: spec_verification
+      description: Verifies specifications and milestone tracker are committed and adhere to Metacraft documentation conventions.
+      status: passing
+
+*** Implementation Details
+    Initial specification milestone formalizing wire protocols, hit classification, lazy conversion pipeline,
+    and developer-facing warning messages for un-snapshotted native sessions.
+
+*** Key Source Files
+    - specs/Federated-Session-Search.md - Authoritative federated search and native ingestion spec
+    - specs/Remote-Mode.md - Federated daemon and upstream server integration
+    - specs/CLI/search.md - CLI search command specification
+    - specs/CLI/session.md - CLI session command specification
+
+** M1: Server-to-Executor Search RPC & Control Plane Protocol
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Define `SearchNativeSessionsRequest` and `SearchNativeSessionsResponse` in `ah-core::control_plane_wire` and protobuf schemas.
+    - [ ] Implement executor RPC multiplexer in `ah-server` allowing parallel broadcast across all actively enrolled executor connections.
+    - [ ] Implement per-executor timeout enforcement (default 3000 ms) and graceful partial response aggregation.
+
+*** Verification
+    - test_name: test_server_to_executor_search_broadcast_aggregates_responses
+      description: Verifies that an incoming search request on ah-server fans out concurrently to multiple connected mock executors and collects all returned hits.
+      status: pending
+
+    - test_name: test_server_search_gracefully_handles_slow_or_failing_executor
+      description: Verifies that if one executor times out or drops connection during search, the server still returns results from healthy executors within deadline.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-server/src/executor_pool.rs - Enrolled executor management and multiplexing
+    - crates/ah-core/src/control_plane_wire.rs - Control plane wire protocol serialization
+    - crates/ah-server/src/rpc/ - RPC message handlers
+
+*** Key Source Files
+    - crates/ah-core/src/control_plane_wire.rs - Message definitions for SearchNativeSessions
+    - crates/ah-server/src/executor_search_multiplexer.rs - Parallel broadcast and aggregation logic
+
+** M2: Unified Node Agent-Native Session Scanner & Format-Optimized Search
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement reusable native session directory scanner in `ah-agents::session_scanner` usable by both the local resident daemon (local node) and `ah-server::enrollment_agent` (remote executors).
+    - [ ] Tailor scanning strategies to native formats:
+      - **Goose**: Direct read-only SQLite/WAL queries against `<goose-dir>/sessions.db` (leveraging SQLite FTS when available).
+      - **OpenCode**: Query `opencode.db` SQLite or scan `storage/session/` + `storage/part/` multi-file hierarchy.
+      - **Claude Code & Codex**: Stream JSONL files with memory-mapped buffer scans matching `"text"`, `"content"`, `"name"`, `"prompt"` fields.
+      - **AntiGravity**: Parse `brain/*/transcript.jsonl` matching turns with on-demand snippet expansion.
+      - **Gemini, Copilot, Cursor**: Target message structures in JSON files.
+    - [ ] AH Native Search Acceleration: Leverage optional search indices (SQLite FTS5 full-text index and `ah-semantic-index` vector embeddings) when available for sub-millisecond local AH session retrieval, with graceful fallback to SQLite scans.
+    - [ ] Extract session header metadata: initial user prompt (title), working directory (`cwd`), timestamps, and total event counts.
+    - [ ] Ensure non-destructive, strictly read-only file access respecting node filesystem permissions.
+    - [ ] Support local offline search: local resident daemon uses this scanner directly to discover workstation native sessions even with no remote servers enrolled.
+
+*** Verification
+    - test_name: test_node_scanner_discovers_claude_and_codex_sessions_locally
+      description: Verifies that placing mock Claude Code and Codex session files in workstation standard paths produces expected search hits with snippets and correct metadata without network calls.
+      status: pending
+
+    - test_name: test_node_scanner_goose_sqlite_direct_query
+      description: Verifies that Goose sessions in sessions.db are queried directly via SQLite without unindexed file reading.
+      status: pending
+
+    - test_name: test_node_scanner_respects_limits_and_ignores_irrelevant_files
+      description: Verifies that scanner skips files beyond depth limits, non-session JSON files, and enforces the requested result limit.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-agents/src/session_watchers/ - Existing native format discovery and parsing
+    - crates/ah-cli/src/session_file_cmd.rs - Path detection and listing logic
+    - crates/ah-server/src/enrollment_agent/ - Executor agent background service
+
+*** Key Source Files
+    - crates/ah-agents/src/session_scanner/mod.rs - Unified node native session scanner
+    - crates/ah-server/src/enrollment_agent/native_session_scanner.rs - Executor adapter for scanner
+    - crates/ah-server/src/local_daemon/local_session_scanner.rs - Local resident daemon adapter for scanner
+
+** M3: Search Hit Classification & Streaming Wire Schema
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Define `SessionSearchHit` enum in `ah-rest-api-contract` with `session_kind` tag (`agent_harbor` vs `agent_native`).
+    - [ ] Include explicit fields in `AgentNative`: `is_agent_harbor: false`, `has_filesystem_snapshots: false`, `source_agent`, `origin_executor`, `native_file_path`, `resumable: true`, `forkable: true`.
+    - [ ] Asynchronous Streaming Protocol: Implement SSE (`text/event-stream`) and NDJSON streaming on `GET /api/v1/search/sessions` in `ah-rest-server`.
+    - [ ] Emit search hits immediately as they arrive (`event: hit`) from local node scanners, local indices, or remote executors, followed by completion summary (`event: done`).
+    - [ ] Ensure UI surfaces can progressively populate search results without blocking on the slowest node.
+
+*** Verification
+    - test_name: test_session_search_hit_serialization_distinguishes_native_from_harbor
+      description: Verifies that serializing and deserializing SessionSearchHit produces expected session_kind tag and snapshot availability flags.
+      status: pending
+
+    - test_name: test_rest_search_sessions_streams_hits_asynchronously
+      description: Verifies that GET /api/v1/search/sessions?stream=true streams SSE hit events immediately as individual nodes report back.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-rest-api-contract/src/search.rs - REST API contract search models
+    - crates/ah-rest-server/src/handlers/search.rs - REST search handler
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/search.rs - SessionSearchHit and query parameters
+    - crates/ah-rest-server/src/search_service.rs - Aggregation and ranking service
+
+** M4: On-The-Fly Native-to-AHR Conversion Pipeline
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement executor streaming RPC `StreamNativeSessionEvents` that reads a target native session file on demand.
+    - [ ] Dynamic conversion bridge: reuse existing `create_watcher_for_path` (`crates/ah-agents/src/session_watchers/`) and `events_to_timeline` (`crates/ah-cli/src/session_file_cmd.rs`) to produce standard `ObservedEvent` records without database persistence.
+    - [ ] Serialize converted events into standard `SessionEvent` stream over QUIC stream to server.
+    - [ ] Wire `GET /api/v1/sessions/{id}/events` on `ah-server` to route to the executor when `{id}` corresponds to an `agent_native` session hit.
+
+*** Verification
+    - test_name: test_on_the_fly_conversion_streams_session_events_for_native_claude_session
+      description: Verifies that requesting events for a discovered Claude Code session file streams valid SessionEvents (user turn, assistant turn, tool execution) matching the native content.
+      status: pending
+
+    - test_name: test_on_the_fly_conversion_streams_events_for_native_codex_session
+      description: Verifies that requesting events for a Codex session file streams valid SessionEvents.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/session_file_cmd.rs - `read_native_session`, `events_to_timeline`, `write_timeline_to_ahr`
+    - crates/ah-agents/src/session_watchers/ - Native session parsers (Claude, Codex, Goose, OpenCode, Grok, Gemini, Qwen, Copilot, AGY)
+    - tests/e2e-tests/acp-client-runs-scenario/tests/session_format_roundtrip.rs - Verified round-trip conversion patterns
+    - crates/ah-rest-server/src/handlers/session_events.rs - Event streaming endpoint
+
+*** Key Source Files
+    - crates/ah-server/src/enrollment_agent/native_event_streamer.rs - On-the-fly streaming converter
+    - crates/ah-rest-server/src/native_session_proxy.rs - Server proxy for native session events
+
+** M5: Snapshotless Session Resumption & Forking with Disclaimers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement `ah session resume <id>` for native sessions: route to executor, locate native session file, and spawn native CLI or supervised runner.
+    - [ ] Implement `ah session fork <id>` for native sessions: convert history up to fork point, initialize new Agent Harbor session with imported events.
+    - [ ] Implement mandatory disclaimer enforcement:
+      - Prompt developer with clear warning banner regarding lack of historical filesystem snapshots.
+      - Require explicit confirmation in interactive mode.
+      - Support non-interactive bypass via `--yes` / `-y` or `--no-snapshot-warning`.
+    - [ ] Start new AHR recording and initialize new AgentHarborFS snapshot for subsequent actions from the fork point onward.
+
+*** Verification
+    - test_name: test_fork_native_session_displays_snapshotless_disclaimer
+      description: Verifies that forking an agent_native session prints the mandatory warning banner and requires confirmation before creating the child session.
+      status: pending
+
+    - test_name: test_fork_native_session_succeeds_with_no_snapshot_warning_flag
+      description: Verifies that passing --no-snapshot-warning or --yes forks the native session without interactive prompts, seeding the new session with prior conversation history.
+      status: pending
+
+    - test_name: test_resumed_native_session_starts_under_ah_supervision
+      description: Verifies that resuming a discovered native session attaches or launches the agent under ah supervision while preserving the original context.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-core/src/session_forker.rs - Session forking and history trimming
+    - crates/ah-cli/src/session_cmd.rs - CLI session fork and resume handlers
+    - crates/ah-rest-server/src/resume_machinery.rs - Session resumption coordinator
+
+*** Key Source Files
+    - crates/ah-core/src/native_session_forker.rs - Fork coordinator for snapshotless sessions
+    - crates/ah-cli/src/session_fork_cmd.rs - CLI confirmation and warning display
+
+** M6: CLI Interface & Resident Daemon Brokering
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M5
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Wire `ah search --sessions <query>` and `ah session search <query>` to route through local resident daemon.
+    - [ ] Support filters: `--agent`, `--server`, `--executor`, `--include-native`, `--limit`, `--format json|text`.
+    - [ ] Ensure offline local search parity: when no remote servers are enrolled (or workstation is offline), commands discover local native agent sessions seamlessly.
+    - [ ] Format terminal output with clear visual distinctions between first-class Agent Harbor sessions and external native sessions.
+    - [ ] Display snapshot availability status in session list and inspection outputs.
+
+*** Verification
+    - test_name: test_cli_search_sessions_renders_federated_table
+      description: Verifies that running `ah search --sessions` outputs a formatted table with KIND, SERVER, EXECUTOR, TITLE, and SNAPSHOTS columns.
+      status: pending
+
+    - test_name: test_cli_search_sessions_works_offline_with_local_native_sessions
+      description: Verifies that running `ah search --sessions` in offline/local-only mode discovers local Claude and Codex sessions and formats them correctly.
+      status: pending
+
+    - test_name: test_cli_search_sessions_json_output_includes_native_metadata
+      description: Verifies that `ah search --sessions --format json` produces valid JSON conforming to SessionSearchHit schema.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-cli/src/search.rs - CLI search command
+    - crates/ah-cli/src/session_cmd.rs - CLI session command
+    - crates/ah-server/src/rpc/daemon_client.rs - Local daemon RPC client
+
+*** Key Source Files
+    - crates/ah-cli/src/search_sessions_cmd.rs - CLI session search presentation
+    - crates/ah-cli/src/session_cmd.rs - `ah session search` alias
+
+** M7: UI Integration (TUI & WebUI)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4, M6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Wire TUI filter bar search input to query federated session search when searching in session view.
+    - [ ] Render origin badges (`[local]`, `[server:work]`, `[native:claude]`) in TUI task cards and search hit lists.
+    - [ ] Add snapshotless disclaimer modal dialog in TUI when developer presses `F` (Fork) on a native session card.
+    - [ ] WebUI: Add federated search bar with native badge indicators and snapshotless fork confirmation modal.
+
+*** Verification
+    - test_name: test_tui_displays_native_session_search_hits_with_badges
+      description: Verifies that searching in TUI renders native hits with distinct badge styling and displays the session timeline upon selection.
+      status: pending
+
+    - test_name: test_tui_fork_modal_displays_disclaimer_for_native_session
+      description: Verifies that pressing Fork on a native session opens the confirmation modal with the snapshotless warning banner.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - crates/ah-tui/src/view_model/dashboard_model.rs - Dashboard search filtering
+    - crates/ah-tui/src/viewer.rs - Session viewer
+    - crates/ah-tui/src/dialogs/ - Modal dialogs
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/federated_search_model.rs - Search result view model
+    - crates/ah-tui/src/dialogs/snapshotless_fork_dialog.rs - Warning and confirmation dialog
+
+** M8: End-to-End Fleet Verification & Integration Suite
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6, M7
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Comprehensive integration test suite simulating 1 local daemon, 2 upstream servers, and 3 remote executors.
+    - [ ] Seed test executors with native Claude Code JSONL logs, Codex session logs, and Agent Harbor AHR recordings.
+    - [ ] Verify query fan-out, deduplication, ranking, on-the-fly event streaming, and disclaimer-enforced forking in automated end-to-end runs.
+
+*** Verification
+    - test_name: test_e2e_federated_session_search_and_lazy_conversion
+      description: End-to-end integration test querying multi-node fleet, streaming native events on the fly, and verifying complete timeline parity.
+      status: pending
+
+    - test_name: test_e2e_native_session_fork_with_disclaimer_lifecycle
+      description: End-to-end integration test executing a snapshotless fork, creating child session, and validating subsequent snapshot creation.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - tests/e2e/ - End-to-end test infrastructure
+    - crates/mock-agent/ - Test mocks and agent harnesses
+
+*** Key Source Files
+    - tests/e2e/federated_session_search_test.rs - Full end-to-end verification suite

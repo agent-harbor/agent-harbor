@@ -27,9 +27,11 @@ The TUI properly manages terminal state to ensure clean restoration:
 - **Panic Safety**: Implements panic hooks and signal handlers to restore terminal state on crashes
 - **Graceful Exit**: Ensures terminal returns to normal state regardless of exit method (ESC, Ctrl+C, panic). All calls to process:exit calls must be wrapped in a helper that performs the necessary state restoration.
 
-### Auto-Attach and Window Model
+### Auto-Attach, Multi-Dashboard Concurrency, and Window Model
 
-- On start, `ah tui` auto-attaches to the configured multiplexer session (creating one if needed) and launches the TUI dashboard in a single window initially. Existing task windows are left intact.
+- On start, `ah tui` connects to the local resident daemon over local IPC/UDS (triggering auto-daemonization if the daemon is not already running).
+- **Multiple Concurrent Dashboards**: Users can launch multiple independent TUI dashboard windows (`ah tui`) across terminal windows, tabs, or tmux sessions. Every instance connects to the local daemon, receiving live events without redundant upstream polling or state divergence.
+- The TUI auto-attaches to the configured multiplexer session (creating one if needed) and launches the TUI dashboard in a single window initially. Existing task windows are left intact.
 - The TUI dashboard (`ah tui dashboard`) is the main interface for task management and runs inside a multiplexer window.
 - Launching a new task from the dashboard creates a new multiplexer window with split panes:
   - Right pane = agent activity and logs, left pane = terminal or configured editor in the workspace.
@@ -56,10 +58,14 @@ The dashboard screen has the following elements:
 - **Tasks**: Chronological list of recent tasks (completed/merged, active, draft) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
   - Uses 1 character of padding between screen edges and cards for clean visual spacing.
   - **Scrollable Viewport**: When the number of task cards exceeds available screen space, the task list becomes scrollable with a visible scrollbar indicator. Users can scroll through cards using mouse wheel, arrow keys, or Page Up/Page Down.
+  - **Federated Multi-Server Feed**: In Connected Servers Mode, the task feed seamlessly merges tasks across the local workstation and all connected upstream servers (`[servers.<name>]`). Each card displays an origin badge: `[local]`, `[work-server]`, `[lab-server]`.
+  - **Multiplexer-Aware Task Inspection vs. Remote Attach**:
+    - **Local Sessions**: For tasks spawned locally through the dashboard's multiplexer, pressing Enter or clicking switches to or splits the local terminal multiplexer pane (tmux/zellij).
+    - **Remote / External Sessions**: For tasks running on a remote server or external workstation, pressing Enter activates the embedded **remote attach viewer** (powered by `ah session attach` / PTY stream proxied by the local daemon), providing real-time terminal output, prompt submission, and log tailing without requiring a local workspace or process.
   - **Existing Tasks Section**: Below draft tasks, a horizontal line separator with "Existing Tasks" label and filter controls:
     - **Inline Selection Dialogs**: Filter controls use embedded dropdown/selection interface
       - **Filter Controls**: Inline filter buttons for task status (All, Active, Completed, Merged) and time range (Today, Week, Month, All Time)
-      - **Search Box**: Inline text input for filtering tasks by title, repository, or description
+      - **Search Box**: Inline text input for filtering tasks by title, repository, or description. In Connected Servers Mode, search queries are federated by the local daemon across all connected upstream servers and local storage in parallel, aggregating ranked results.
       - **Sort Options**: Inline dropdown for sorting by date, status, repository, or agent
       - **Characteristics**: No overlay, expand in-place, arrow keys to navigate, Enter/Space to toggle
 
@@ -385,7 +391,7 @@ The settings dialog uses tabs to organize configuration options:
   - **Database Access**: SQL query execution for supported databases
   - **Tool Enable/Disable**: Toggle individual MCP tools on/off
 
-- **Extras Management** (see [Extras.md](Extras.md)): the persistent per-scope
+- **Extras Management** (see [Extensions.md](Extensions.md)): the persistent per-scope
   Extra configuration (distinct from the per-task toggles in the Advanced Launch
   Options modal):
   - **Default Set Editor with Scope Picker**: A `tenant` / `team` / `workspace` /
@@ -596,19 +602,18 @@ When running in local mode with SQLite database:
 4. **Session Monitoring**: Task card in dashboard shows real-time updates via local state and SSE streams
 5. **Window Management**: Multiplexer provides windowing environment; TUI coordinates task creation and monitoring across windows
 
-##### Remote Mode (REST API)
+##### Connected Servers Mode (Federated via Local Resident Daemon)
 
-When running in remote mode with REST service:
+When running in Connected Servers Mode (with one or more servers configured under `[servers.<name>]`):
 
-1. **Task Creation**: Dashboard collects repository, branch, agent, and task description from draft card
-2. **REST API Call**: Creates task via `POST /api/v1/tasks` with collected parameters
-3. **Multiplexer Integration**: Upon successful task creation, TUI may create local multiplexer windows or attach to remote sessions:
-   - For local execution: Creates split-pane windows as in local mode
-   - For remote execution: May attach to remote multiplexer sessions via SSH
-4. **Session Monitoring**: Task card in dashboard shows real-time updates via SSE streams from remote server
-5. **Window Management**: Multiplexer provides windowing environment; TUI coordinates task creation and monitoring across local/remote windows
-
-This dual-mode architecture enables the TUI to work seamlessly with both local SQLite-based workflows and remote REST service deployments, while providing a unified dashboard experience that leverages the existing `ah agent start` command infrastructure.
+1. **Daemon-Brokered Task Creation**: Draft cards allow selecting the target server authority (or local workstation). Submitting a task on a remote server calls the local daemon, which dispatches `POST /api/v1/tasks` to the designated upstream server.
+2. **Unified Task Feed**: The dashboard queries `TaskManager::get_initial_tasks()` from the local daemon, which aggregates tasks from all connected servers into a single chronological feed tagged with origin badges (`[local]`, `[work-server]`, etc.).
+3. **Multiplexer vs. Remote Attach Viewer**:
+   - For locally executed tasks: Creates split-pane multiplexer windows (workspace terminal/editor + agent activity).
+   - For remote tasks: Attaches to the remote session using the embedded remote attach viewer (`ah session attach <id>` / PTY stream proxied by the local daemon). Keystrokes are relayed back upstream, allowing full interactive terminal control without local checkout.
+4. **Adaptive Session Monitoring**:
+   - The dashboard relies on the local daemon's adaptive event streaming. While viewing the task feed, only coarse status updates are consumed.
+5. **Federated Search & Native Ingestion**: Searching in the filter bar queries the local daemon, which broadcasts the search across connected servers and fans out to enrolled executors ([`Federated-Session-Search.md`](Federated-Session-Search.md)). Search hits distinguish Agent Harbor sessions from third-party native sessions (`[native:claude]`, `[native:codex]`). Selecting a native session streams converted events on the fly, and pressing `F` (Fork) presents a modal with a disclaimer explaining that filesystem snapshots are not available for past turns.
 
 ### Commands and Hotkeys
 
@@ -738,7 +743,7 @@ The left column contains grouped configuration options organized by category and
 
 ###### Extras
 
-Per-task selection of [Extras](Extras.md) — the unified add-on unit bundling
+Per-task selection of [Extras](Extensions.md) — the unified add-on unit bundling
 skills, MCP servers, plugins, credentials, and workspace UI surfaces. This is the
 previously-open EX5 launch surface, now over the unified model.
 

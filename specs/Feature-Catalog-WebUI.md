@@ -92,7 +92,7 @@ Once the user has reviewed and prioritized features:
 
 ## Extras & Marketplace (WebUI)
 
-The WebUI surfaces [Extras](Extras.md) — the unified add-on unit bundling
+The WebUI surfaces [Extras](Extensions.md) — the unified add-on unit bundling
 agent-affecting pieces (skills / MCP servers / credentials / agent plugins) and
 workspace UI surfaces (`[[ui_plugins]]`) — through an in-app Marketplace and
 per-scope configuration editors. These close the open EX5 GUI items over the
@@ -173,7 +173,7 @@ user sees what to do rather than a broken panel.
 
 ## References
 
-- [Extras.md](Extras.md)
+- [Extensions.md](Extensions.md)
 - [Extras-Marketplace-WebUI.md](Extras-Marketplace-WebUI.md)
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
 - [Spec-Writing.md](Spec-Writing.md)

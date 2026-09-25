@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_domain_types::AgentSoftware;
+use ah_extensions as ah_extras;
 use ah_extras::InMemoryEntitlementSource;
 use ah_extras::entitlement::{EntitlementDecision, EntitlementSource};
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};

@@ -45,7 +45,7 @@ rust-proxy-tests = []
 [dependencies]
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
-ah-extras = { workspace = true }
+ah-extensions = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-plugin-protocol = { workspace = true }
 ah-rest-api-contract = { workspace = true }
