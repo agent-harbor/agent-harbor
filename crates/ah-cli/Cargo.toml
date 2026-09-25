@@ -124,6 +124,10 @@ windows-sys = { version = "0.60", features = [
   # Windows that is `CreateFileMappingW` + `MapViewOfFile`, which live in
   # `Win32_System_Memory`.  See `src/bin/t4_zero_overhead_probe.rs`.
   "Win32_System_Memory",
+  # `backstore_name_probe` calls `GetMappedFileNameW` (the Win32 wrapper
+  # over `NtQueryVirtualMemory(MemoryMappedFilenameInformation)`) to prove
+  # a mapped section's name is rewritten off the backstore too.
+  "Win32_System_ProcessStatus",
 ] }
 
 # Windows-only test helper used by
@@ -137,6 +141,19 @@ windows-sys = { version = "0.60", features = [
 [[bin]]
 name = "cross_proc_dup_probe"
 path = "src/bin/cross_proc_dup_probe.rs"
+
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
+#  e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process`.
+# Runs inside the sandbox and prints, for one workspace path, what every
+# name-returning API answers (GetFinalPathNameByHandleW, the two
+# GetFileInformationByHandleEx name classes, three NtQueryInformationFile
+# name classes, NtQueryObject and GetMappedFileNameW, plus
+# GetCurrentDirectoryW). The test asserts none of them names the session
+# backstore. See `crates/agentharborfs-interpose-shim/src/windows/backstore_names.rs`.
+[[bin]]
+name = "backstore_name_probe"
+path = "src/bin/backstore_name_probe.rs"
 
 # Windows-only test helper implementing the T4 "Interpose zero-overhead"
 # acceptance workload from

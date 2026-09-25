@@ -19,6 +19,7 @@
 //! 2. **Lazy init phase** (first hook call): Connects to the daemon pipe,
 //!    performs the handshake, and activates hooks.
 
+pub mod backstore_names;
 pub mod connection;
 pub mod error_map;
 pub mod handle_hooks;
@@ -818,6 +819,26 @@ fn lexically_under_any(input: &str, roots: &[String]) -> bool {
         // root's own stat / opendir) or anything under it.
         normalized == *root || with_slash.starts_with(&root_slash)
     })
+}
+
+/// The long spellings of every classifier root of `kind` (see
+/// [`classifier_roots`]); empty when none is configured.
+pub(crate) fn root_long_spellings(kind: short_names::RootKind) -> Vec<String> {
+    classifier_roots()
+        .map(|roots| {
+            roots
+                .roots
+                .iter()
+                .filter(|root| root.kind == kind)
+                .map(short_names::Root::long_spelling)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The long spelling of the (single) classifier root of `kind`, if any.
+pub(crate) fn root_long_spelling(kind: short_names::RootKind) -> Option<String> {
+    root_long_spellings(kind).into_iter().next()
 }
 
 /// The class test every root predicate shares: the caller's own spelling

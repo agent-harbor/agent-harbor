@@ -565,7 +565,34 @@ fn inherited_logical_current_directory(
     }
 }
 
+/// Whether a child must be started in the **backstore** copy of its logical
+/// current directory, rather than in the logical (workspace) directory.
+///
+/// Only when this process is not covered by the § 5.8 device map. Without
+/// the map, a directory that exists only in the overlay does not exist on
+/// the host, so `CreateProcess` could not start the child there at all; the
+/// backstore copy is a real directory that stands for it (and
+/// `backstore_names` answers `GetCurrentDirectory` with the logical path).
+///
+/// With the map bound, the child inherits the map at creation (a process's
+/// device map is copied from its creator), so the logical spelling resolves
+/// into the branch and is the right directory — and the backstore spelling
+/// is actively wrong: through the map it is a read-only view of an outside
+/// directory, so creating it failed with `ERROR_ACCESS_DENIED` on every
+/// spawn (7 adapter operations each — 5 005 of a Nim bootstrap's,
+/// attributed by the escape census to "unhooked" traffic), and when it
+/// existed the child's current directory — which `GetCurrentDirectoryW`,
+/// relative opens and every `getcwd` report — was a backstore path (the
+/// 2026-09-23 census's `.git\config` / `tmp_pack_*` / `*.gch` rows, from
+/// children of MSYS2 processes that had not bound the map).
+fn child_needs_backstore_cwd(bind_status: super::DeviceMapBindStatus) -> bool {
+    bind_status != super::DeviceMapBindStatus::Bound
+}
+
 fn backstore_current_directory_for_child(logical_cwd: &str) -> Option<String> {
+    if !child_needs_backstore_cwd(super::device_map_bind_status()) {
+        return None;
+    }
     let physical = super::workspace_to_backstore_path(logical_cwd)?;
     if physical.eq_ignore_ascii_case(logical_cwd) {
         return None;
@@ -2499,6 +2526,19 @@ mod tests {
         assert!(should_inject_current_directory(true, true));
         assert!(!should_inject_current_directory(false, true));
         assert!(!should_inject_current_directory(true, false));
+    }
+
+    /// Regression gate for the backstore current-directory leak (research
+    /// log 2026-09-25): a process covered by the § 5.8 device map must start
+    /// its children in the logical directory, never in the backstore.
+    #[test]
+    fn children_of_a_device_mapped_process_never_start_in_the_backstore() {
+        use super::super::DeviceMapBindStatus;
+        assert!(!child_needs_backstore_cwd(DeviceMapBindStatus::Bound));
+        // Without the map a sandbox-only directory does not exist on the
+        // host; the backstore copy is the only directory that stands for it.
+        assert!(child_needs_backstore_cwd(DeviceMapBindStatus::NotConfigured));
+        assert!(child_needs_backstore_cwd(DeviceMapBindStatus::Failed));
     }
 
     #[test]

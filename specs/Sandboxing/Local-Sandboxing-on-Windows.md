@@ -261,7 +261,7 @@ The Windows local sandbox tightens the generic AgentHarborFS capabilities into f
   - `CreateFileW`, `CreateFile2`, `NtCreateFile`, `NtOpenFile`
   - attribute and enumeration APIs
   - rename/delete/metadata APIs
-  - path reporting APIs such as `GetFinalPathNameByHandleW`
+  - path reporting APIs such as `GetFinalPathNameByHandleW` (and the wider name surface those rewrites must cover — see § 5.11)
 
 - On first access to a non-allowed path:
   1. the calling thread blocks in the shim
@@ -628,6 +628,89 @@ pinned by
 real `csources_v3` fetch and MinGW build inside the sandbox against a fixed
 budget in `.config/nextest.toml`.
 
+### 5.11 The backstore path is never exposed to a sandboxed process
+
+In `agentharborfs-interpose` mode a workspace open is served on a real kernel
+handle to the session's **backstore** copy of the file (a read clones or
+copies the lower file up first, so even an unmodified file is a backstore
+object). The backstore — its on-disk layout, its location, and the fact that
+every session's backstore is a sibling under one `interpose-sessions\`
+directory — is an implementation detail (§ 5.1: "the sandbox must never expose
+the real backstore or hidden fallback mounts in user-visible path reporting").
+A sandboxed process must only ever see the virtual workspace.
+
+The kernel names a handle by the object it actually opened, so **every** API
+that reports a handle's or a mapped section's name answers with the backstore
+path unless the shim rewrites it. `GetFinalPathNameByHandleW` was rewritten in
+2026-05-27 (M3.6); the handle-based and object-manager APIs were not, and
+measured (research log, 2026-09-25) returning
+`\AgentHarbor\agentharborfs-backstores\interpose-sessions\…\<rel>` (or its
+`\Device\…` form) from inside the sandbox. The shim
+(`crates/agentharborfs-interpose-shim/src/windows/backstore_names.rs`) now
+rewrites every such answer back to the host object the backstore file stands
+for — a workspace object (`<backstore>\rel` → `<workspace>\rel`) or an
+`--overlay` cache object (`<backstore>\cache\rel` → `X:\cache\rel`, the
+daemon's own layout) — across the full name surface:
+
+- `GetFinalPathNameByHandleW` (all volume/name forms) — the original M3.6
+  rewrite;
+- `NtQueryInformationFile` `FileNameInformation`,
+  `FileNormalizedNameInformation` and the `NameInformation` member of
+  `FileAllInformation` — which is also the lower half of
+  `GetFileInformationByHandleEx` `FileNameInfo` / `FileNormalizedNameInfo`;
+- `NtQueryObject` `ObjectNameInformation`;
+- `NtQueryVirtualMemory` `MemoryMappedFilenameInformation` — the API under
+  `GetMappedFileNameW` — so a mapped section's name is covered too.
+
+A kernel answer truncated by a small caller buffer is re-queried in full before
+it is judged, so a short buffer cannot hide a backstore name; a translated name
+that no longer fits its `UNICODE_STRING` fails closed rather than returning the
+backstore name. The drive→device resolution for the `\Device\…` forms uses the
+launcher-published § 5.10 volume identity (the kernel cannot answer it from
+inside the redirected device map).
+
+A process's **current directory** is the same concern: a child whose logical
+working directory exists only in the overlay is started in the backstore copy
+of that directory when — and only when — this process is **not** covered by the
+§ 5.8 device map (net OFF, or an unbound child), because then the logical
+spelling names nothing on the host. For a map-covered process the child is
+started in the logical (workspace) directory, which the inherited map resolves;
+starting it in the backstore was both an isolation leak (`GetCurrentDirectoryW`
+and every relative open then reported a backstore path) and, through the map, a
+per-spawn `ERROR_ACCESS_DENIED` cost. Where the backstore cwd is still used
+(net OFF), `RtlGetCurrentDirectory_U` — under `GetCurrentDirectoryW/A` and every
+CRT `getcwd` — is rewritten to report the logical path.
+
+A sandboxed process can still *name* the backstore through the
+`AGENTHARBORFS_INTERPOSE_BACKSTORE` environment variable propagated to children.
+This is safe against **writes**: `workspace_absolute` translates any backstore
+spelling (DOS, `\\?\`, `\\?\GLOBALROOT\Device\…`, `\\?\Volume{…}\` or MSYS
+`/d/…`) back to its workspace path via `backstore_to_workspace_path` before the
+open reaches the real syscall, so a write through a backstore spelling is
+**mediated** into the overlay (routed through the daemon, host workspace
+unchanged), never a direct write to the physical backstore that would bypass the
+overlay's accounting. A change that stops routing backstore spellings through
+that translation would reopen this as a real write bypass.
+
+Regression coverage: pure unit tests in `backstore_names.rs` (the translator
+and the three reply-buffer writers) and the child-cwd predicate; end-to-end,
+`e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process`
+(`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe
+`backstore_name_probe`) runs every name API in the sandbox over a lower file, a
+copied-up file, a new file, a directory and a relative name, and asserts no
+answer names the backstore — proven to fail against a pre-fix shim.
+
+> **Known gap, distinct from the above (tracked, not yet fixed).** A write to a
+> **workspace** path spelled through its NT **device** or **volume-GUID** name
+> (`\\?\GLOBALROOT\Device\HarddiskVolumeN\…`, `\\?\Volume{…}\…`) reaches the
+> **host** workspace, bypassing the overlay, because `canonicalize_for_daemon`
+> does not recognise those spellings of the workspace volume and the § 5.8 map
+> redirects only the drive letter, not the underlying device. The volume GUID is
+> obtainable from `GetFinalPathNameByHandleW`'s GUID form, so this is reachable.
+> It is the same class as the § 5.10 "re-entry is classified" requirement and
+> belongs in `canonicalize_for_daemon`'s classification; it is a separate change
+> from the backstore-name rewrite above.
+
 ---
 
 ## 6) Process & debugging requirements
@@ -921,7 +1004,7 @@ Notes:
 
 - If forwarding is declined for a particular file, the only acceptable fallback is a **hidden AgentHarborFS/WinFsp mount** ACL'd to the session AppContainer SID. (Interpose transport only — see [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport).)
 
-- `GetFinalPathNameByHandleW` and related reporting APIs must map handles back to the **overlay path**, never the hidden mount or backstore path.
+- `GetFinalPathNameByHandleW` and related reporting APIs must map handles back to the **overlay path**, never the hidden mount or backstore path. "Related" is the full name surface, not just this one call: `NtQueryInformationFile` (`FileNameInformation` / `FileNormalizedNameInformation` / `FileAllInformation`), `GetFileInformationByHandleEx` (`FileNameInfo` / `FileNormalizedNameInfo`), `NtQueryObject` (`ObjectNameInformation`), `NtQueryVirtualMemory` (`MemoryMappedFilenameInformation`, under `GetMappedFileNameW`), and the current-directory reporters (`RtlGetCurrentDirectory_U` / `GetCurrentDirectoryW`). See § 5.11.
 
 ---
 
