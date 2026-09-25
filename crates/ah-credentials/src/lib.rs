@@ -15,6 +15,9 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod health;
+pub mod kind;
+pub mod lineage;
+pub mod profile_safe;
 pub mod references;
 pub mod registry;
 pub mod rotation;
@@ -35,6 +38,9 @@ pub use health::{
     ProviderProbeConfig, check_account_health, check_health_status, get_verify_interval,
     should_verify_on_start,
 };
+pub use kind::{CredentialKind, CredentialScope, ExecutorId};
+pub use lineage::{HomeStrategy, LineageKey, managed_agent_home, resolve_agent_home};
+pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
 pub use references::{AccountCredentialReference, CredentialReferenceError};
 pub use registry::AccountRegistry;
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};

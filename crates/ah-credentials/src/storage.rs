@@ -353,6 +353,110 @@ pub fn credential_file_path(
     Ok(keys_dir.join(account_name).join(format!("{}.{}", agent_filename, extension)))
 }
 
+/// Path to a credential vault object, honoring its credential-kind scope (M1).
+///
+/// This is the enforcement point for the shareable-vs-per-executor rule:
+///
+/// * **Shared** kinds ([`CredentialKind::StaticKey`],
+///   [`CredentialKind::LongLivedIssuedToken`]) resolve to a single fleet-wide
+///   object at `keys/{account}/{agent}.{ext}` — the *same* path for every
+///   executor, so there is exactly one object. Any `executor` argument is
+///   deliberately ignored: a shared object is one-per-fleet by definition.
+/// * **Executor-scoped** kinds ([`CredentialKind::RotatingToken`],
+///   [`CredentialKind::BrowserSession`]) resolve to
+///   `keys/{account}/executors/{executor}/{agent}.{ext}`. Because the executor
+///   id is part of the path, one executor can never *name* another executor's
+///   file, and omitting the executor is a hard error rather than a silent
+///   fall back to a shared path (which would let a rotating token leak).
+///
+/// [`CredentialKind`]: crate::kind::CredentialKind
+/// [`CredentialKind::StaticKey`]: crate::kind::CredentialKind::StaticKey
+/// [`CredentialKind::LongLivedIssuedToken`]: crate::kind::CredentialKind::LongLivedIssuedToken
+/// [`CredentialKind::RotatingToken`]: crate::kind::CredentialKind::RotatingToken
+/// [`CredentialKind::BrowserSession`]: crate::kind::CredentialKind::BrowserSession
+pub fn scoped_credential_file_path(
+    config: &CredentialsConfig,
+    account_name: &str,
+    agent: &crate::types::AgentSoftware,
+    kind: crate::kind::CredentialKind,
+    executor: Option<&crate::kind::ExecutorId>,
+    encrypted: bool,
+) -> Result<std::path::PathBuf> {
+    validate_account_name(account_name)?;
+    validate_agent_type(agent)?;
+
+    let keys_dir = config.keys_dir()?;
+    let extension = if encrypted { "enc" } else { "json" };
+    let agent_filename = agent.cli_arg();
+    let file = format!("{}.{}", agent_filename, extension);
+
+    if kind.requires_executor_scope() {
+        // A rotating token / browser session is owned by exactly one executor.
+        // Refuse to compute a path without one — never fall back to the shared
+        // object, which is the leak this rule exists to prevent.
+        let executor = executor.ok_or_else(|| {
+            Error::ScopeViolation(format!(
+                "credential kind {} is executor-scoped and requires an executor id",
+                kind.as_str()
+            ))
+        })?;
+        Ok(keys_dir.join(account_name).join("executors").join(executor.as_str()).join(file))
+    } else {
+        // Shared object: one per fleet, identical path for every executor.
+        Ok(keys_dir.join(account_name).join(file))
+    }
+}
+
+/// Write a credential vault object at its kind-scoped path (M1).
+///
+/// Enforces the same scope rule as [`scoped_credential_file_path`]. The data is
+/// written with strict `0600` permissions via the shared atomic-write path.
+pub async fn write_scoped_credential(
+    config: &CredentialsConfig,
+    account_name: &str,
+    agent: &crate::types::AgentSoftware,
+    kind: crate::kind::CredentialKind,
+    executor: Option<&crate::kind::ExecutorId>,
+    encrypted: bool,
+    data: &[u8],
+) -> Result<std::path::PathBuf> {
+    ensure_credentials_dirs(config).await?;
+    let path = scoped_credential_file_path(config, account_name, agent, kind, executor, encrypted)?;
+    if let Some(parent) = path.parent() {
+        create_dir_with_permissions(parent, 0o700).await?;
+    }
+    let _lock = lock_credential_file(&path).await?;
+    atomic_write_private_file(&path, data).await?;
+    Ok(path)
+}
+
+/// Read a credential vault object from its kind-scoped path (M1).
+///
+/// For an executor-scoped kind this only ever reads the requested executor's
+/// object — there is no path by which executor B's read resolves executor A's
+/// file. A missing object is reported as [`Error::AccountNotFound`] so callers
+/// can distinguish "no credential for this executor yet" from a corrupt file.
+pub async fn read_scoped_credential(
+    config: &CredentialsConfig,
+    account_name: &str,
+    agent: &crate::types::AgentSoftware,
+    kind: crate::kind::CredentialKind,
+    executor: Option<&crate::kind::ExecutorId>,
+    encrypted: bool,
+) -> Result<Vec<u8>> {
+    let path = scoped_credential_file_path(config, account_name, agent, kind, executor, encrypted)?;
+    match async_fs::read(&path).await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::AccountNotFound(format!(
+            "no {} credential for account {:?}{}",
+            kind.as_str(),
+            account_name,
+            executor.map(|id| format!(" on executor {:?}", id.as_str())).unwrap_or_default()
+        ))),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
 /// Write credentials for an account respecting the account's encryption flag.
 pub async fn write_account_credentials(
     config: &CredentialsConfig,

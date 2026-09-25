@@ -56,6 +56,12 @@ pub enum Error {
 
     #[error("Encryption error: {0}")]
     Encryption(String),
+
+    #[error("Credential scope violation: {0}")]
+    ScopeViolation(String),
+
+    #[error("Agent profile is not onboarding-safe: {0}")]
+    ProfileUnsafe(String),
 }
 
 impl Error {
@@ -107,6 +113,8 @@ impl Error {
             Self::DirectoryNotAccessible(_) => "directory not accessible",
             Self::FileCorruption(_) => "file corruption detected",
             Self::Encryption(_) => "encryption error",
+            Self::ScopeViolation(_) => "credential scope violation",
+            Self::ProfileUnsafe(_) => "agent profile not onboarding-safe",
         }
     }
 }
