@@ -62,6 +62,7 @@ jobs:
       - name: Setup Nix without a development shell
         uses: metacraft-labs/devops-modules/.github/setup-nix@962ba91df7dc0acf7edefd031a3a3a45f26888cb
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           # The locked historical bridge inputs use private git+https; keep
