@@ -303,6 +303,13 @@ pub struct Account {
     /// Health telemetry data (verification results, rate limits, expiry info)
     #[serde(default)]
     pub telemetry: HealthTelemetry,
+
+    /// The credential-kind classification for this account's stored credential
+    /// (M1). Drives the shareable-vs-per-executor scope rule. When `None`, the
+    /// kind is classified on demand from the decrypted payload via
+    /// [`crate::kind::CredentialKind::classify`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_kind: Option<crate::kind::CredentialKind>,
 }
 
 impl Account {
@@ -319,7 +326,23 @@ impl Account {
             last_used: now,
             status: AccountStatus::Active,
             telemetry: HealthTelemetry::default(),
+            credential_kind: None,
         }
+    }
+
+    /// Set this account's credential-kind classification (builder style).
+    pub fn with_credential_kind(mut self, kind: crate::kind::CredentialKind) -> Self {
+        self.credential_kind = Some(kind);
+        self
+    }
+
+    /// The credential-kind scope for this account, if a kind has been recorded.
+    ///
+    /// Returns `None` when the kind has not been classified yet (callers then
+    /// classify from the decrypted payload). A recorded kind maps directly to
+    /// its [`crate::kind::CredentialScope`].
+    pub fn credential_scope(&self) -> Option<crate::kind::CredentialScope> {
+        self.credential_kind.map(|kind| kind.scope())
     }
 
     /// Add an alias to this account
