@@ -1,66 +1,30 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Program to test overlay filesystem persistence
-//! Creates files in overlay paths and verifies they persist
+//! Overlay probe: `overlay_writer <file> <content>`.
+//!
+//! Writes `<content>` to `<file>` and reads it back. Exit 0 when the write
+//! succeeded and reads back unchanged; exit 1 when the write is refused (for
+//! example on a sealed read-only path) or reads back differently.
 
-use std::fs;
-use std::path::Path;
-use std::process;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 fn main() {
     tracing_subscriber::fmt::init();
-    info!("Overlay writer starting");
-
-    // Test paths that should be overlaid
-    let test_cases = vec![
-        ("/tmp/overlay_test1.txt", "Content for overlay test 1"),
-        ("/tmp/overlay_test2.txt", "Content for overlay test 2"),
-        ("/var/tmp/overlay_test3.txt", "Content for overlay test 3"),
-    ];
-
-    for (path, content) in test_cases {
-        info!(path, "Creating file in overlay path");
-
-        // Ensure parent directory exists
-        if let Some(parent) = Path::new(path).parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                error!(dir = %parent.display(), error = %e, "Failed to create parent directory");
-                continue;
-            }
-        }
-
-        match fs::write(path, content) {
-            Ok(_) => {
-                info!(path, "Successfully wrote file");
-
-                // Verify the content
-                match fs::read_to_string(path) {
-                    Ok(read_content) => {
-                        if read_content == content {
-                            info!(path, "Content verification passed");
-                        } else {
-                            error!(
-                                path,
-                                expected = content,
-                                got = read_content,
-                                "Content mismatch"
-                            );
-                            process::exit(1);
-                        }
-                    }
-                    Err(e) => {
-                        error!(path, error = %e, "Failed to read back content");
-                        process::exit(1);
-                    }
-                }
-            }
-            Err(e) => {
-                error!(path, error = %e, "Failed to write file");
-                warn!("Continuing test despite write failure (may be expected in test env)");
-            }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [file, content] = args.as_slice() else {
+        error!("usage: overlay_writer <file> <content>");
+        std::process::exit(64);
+    };
+    if let Err(e) = std::fs::write(file, content) {
+        info!(%file, error = %e, "write refused");
+        std::process::exit(1);
+    }
+    match std::fs::read_to_string(file) {
+        Ok(read) if read == *content => info!(%file, "write visible to the writer"),
+        other => {
+            error!(%file, ?other, "write did not read back");
+            std::process::exit(1);
         }
     }
-    info!("Overlay writer completed - files processed");
 }

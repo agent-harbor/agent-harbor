@@ -1,210 +1,177 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Test orchestrator for overlay filesystem E2E tests
-//! Tests overlay functionality and static mode enforcement
+//! Static-mode overlay and blacklist E2E tests, driven through `sbx-helper`.
+//!
+//! Every check is fail-closed (a sandbox that cannot start is a failure, not
+//! a skip) and paired with a host control that proves the probe observes the
+//! breach when there is no sandbox:
+//!
+//! 1. `--blacklist <dir>` hides a directory's contents, and `--blacklist
+//!    <file>` a single file (control: the host reads the secret);
+//! 2. `--overlay <dir>` makes the directory writable for the sandbox while the
+//!    host copy stays unchanged (control: the same write on the host lands);
+//! 3. without an overlay the same directory is sealed read-only in static
+//!    mode (agent-harbor#589).
+//!
+//! Spec: `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1. Scratch data
+//! lives under `<target>/tmp`, not `/tmp`: the sandbox mounts a private `/tmp`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
-/// Directory containing the built test binaries (`<target>/debug`).
-///
-/// This orchestrator is itself built into that directory, so its own
-/// executable's parent is the authoritative location and is inherently
-/// correct even when `CARGO_TARGET_DIR` relocates the build directory out of
-/// the worktree. Falls back to `CARGO_TARGET_DIR` (or the legacy
-/// current-dir-relative `target/debug`) when the executable path is
-/// unavailable.
-fn test_binaries_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.to_path_buf();
-        }
-    }
-    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
-        return PathBuf::from(dir).join("debug");
-    }
-    let project_root = std::env::current_dir()
-        .unwrap_or_default()
-        .parent() // tests/<name> -> tests/
-        .and_then(|p| p.parent()) // tests/ -> workspace root
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_default();
-    project_root.join("target/debug")
+struct Bins {
+    helper: PathBuf,
+    blacklist_tester: PathBuf,
+    overlay_writer: PathBuf,
 }
 
-#[derive(Debug)]
-enum OverlayTestType {
-    BlacklistEnforcement,
-    OverlayPersistence,
-    OverlayCleanup,
+fn sibling(name: &str) -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let path = exe.parent().map(|d| d.join(name)).unwrap_or_else(|| PathBuf::from(name));
+    anyhow::ensure!(
+        path.is_file(),
+        "required helper binary missing: {}",
+        path.display()
+    );
+    Ok(path)
 }
 
-impl OverlayTestType {
-    fn binary_name(&self) -> &'static str {
-        match self {
-            OverlayTestType::BlacklistEnforcement => "blacklist_tester",
-            OverlayTestType::OverlayPersistence => "overlay_writer",
-            OverlayTestType::OverlayCleanup => "overlay_writer", // Same binary, different config
-        }
-    }
-
-    fn description(&self) -> &'static str {
-        match self {
-            OverlayTestType::BlacklistEnforcement => "blacklist enforcement test",
-            OverlayTestType::OverlayPersistence => "overlay persistence test",
-            OverlayTestType::OverlayCleanup => "overlay cleanup test",
-        }
-    }
-
-    fn get_sbx_args(&self) -> Vec<String> {
-        match self {
-            OverlayTestType::BlacklistEnforcement => {
-                // Static mode with blacklist
-                vec![
-                    "--static".to_string(),
-                    "--blacklist".to_string(),
-                    "/home".to_string(),
-                    "--blacklist".to_string(),
-                    "/etc/passwd".to_string(),
-                    "--blacklist".to_string(),
-                    "/var/log".to_string(),
-                ]
-            }
-            OverlayTestType::OverlayPersistence => {
-                // Dynamic mode with overlays
-                vec![
-                    "--overlay".to_string(),
-                    "/tmp".to_string(),
-                    "--overlay".to_string(),
-                    "/var/tmp".to_string(),
-                ]
-            }
-            OverlayTestType::OverlayCleanup => {
-                // Same as persistence but we'll check cleanup
-                vec!["--overlay".to_string(), "/tmp".to_string()]
-            }
-        }
-    }
+fn scratch() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let target = exe.parent().and_then(Path::parent).unwrap_or(Path::new("."));
+    let dir = target.join("tmp").join(format!("overlay-enforcement-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
-fn run_overlay_test(
-    test_type: OverlayTestType,
-    sbx_helper_path: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    info!(
-        test = test_type.description(),
-        binary = test_type.binary_name(),
-        "Starting overlay test"
+fn sbx_static(
+    bins: &Bins,
+    flags: &[&str],
+    program: &Path,
+    args: &[&str],
+) -> anyhow::Result<std::process::ExitStatus> {
+    Ok(Command::new(&bins.helper)
+        .arg("--static-mode")
+        .args(flags)
+        .arg("--")
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .status()?)
+}
+
+fn blacklist_hides(bins: &Bins, root: &Path) -> anyhow::Result<()> {
+    let dir = root.join("secret-dir");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("key");
+    let lone = root.join("secret-file");
+    let secret = format!("secret-{}", std::process::id());
+    std::fs::write(&file, &secret)?;
+    std::fs::write(&lone, &secret)?;
+    for (target, blacklist) in [(&file, &dir), (&lone, &lone)] {
+        let t = target.to_string_lossy().to_string();
+        let control = Command::new(&bins.blacklist_tester)
+            .args([t.as_str(), secret.as_str()])
+            .status()?;
+        anyhow::ensure!(
+            control.code() == Some(1),
+            "control: the host cannot read {t}"
+        );
+        let b = blacklist.to_string_lossy().to_string();
+        let status = sbx_static(
+            bins,
+            &["--blacklist", &b],
+            &bins.blacklist_tester,
+            &[&t, &secret],
+        )?;
+        anyhow::ensure!(
+            status.success(),
+            "blacklisted {b} still exposes {t}: {status}"
+        );
+    }
+    anyhow::ensure!(
+        std::fs::read_to_string(&file)? == secret,
+        "blacklisted file modified on the host"
+    );
+    Ok(())
+}
+
+fn overlay_isolates_writes(bins: &Bins, root: &Path) -> anyhow::Result<()> {
+    let dir = root.join("overlay-dir");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("data");
+    std::fs::write(&file, "original")?;
+    let f = file.to_string_lossy().to_string();
+    let d = dir.to_string_lossy().to_string();
+
+    let status = sbx_static(
+        bins,
+        &["--overlay", &d],
+        &bins.overlay_writer,
+        &[&f, "sandboxed"],
+    )?;
+    anyhow::ensure!(
+        status.success(),
+        "overlay write not visible inside the sandbox: {status}"
+    );
+    anyhow::ensure!(
+        std::fs::read_to_string(&file)? == "original",
+        "overlay write reached the host"
     );
 
-    let binary_path = sbx_helper_path.parent().unwrap().join(test_type.binary_name());
+    let sealed = sbx_static(bins, &[], &bins.overlay_writer, &[&f, "sealed"])?;
+    anyhow::ensure!(
+        sealed.code() == Some(1),
+        "static mode left {d} writable without an overlay: {sealed}"
+    );
+    anyhow::ensure!(
+        std::fs::read_to_string(&file)? == "original",
+        "sealed write reached the host"
+    );
 
-    if !binary_path.exists() {
-        error!(path = %binary_path.display(), "Test binary not found");
-        return Err(format!("Test binary {} not found", binary_path.display()).into());
-    }
-
-    // Build sbx-helper command with test-specific arguments
-    let mut cmd = Command::new(sbx_helper_path);
-    cmd.arg("run")
-        .args(test_type.get_sbx_args())
-        .arg("--") // Separator before target command
-        .arg(binary_path)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    info!(?cmd, "Spawn sandbox helper command");
-
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn sbx-helper: {}", e))?;
-
-    // Wait for completion with timeout
-    let _timeout = Duration::from_secs(30); // reserved for future explicit timeout handling
-    thread::sleep(Duration::from_millis(100)); // Brief pause
-
-    match child.wait() {
-        Ok(status) => {
-            if status.success() {
-                info!(test = test_type.description(), "Test passed");
-                Ok(())
-            } else {
-                // Check if this is a permission error (expected in non-privileged environments)
-                if let Some(1) = status.code() {
-                    // This might be a permission error - check stderr for EPERM
-                    // For now, we'll treat exit code 1 as potentially a permission issue
-                    // and report it as a skip rather than a failure
-                    warn!(test = test_type.description(), code = ?status.code(), "Test skipped - likely insufficient privileges (requires namespace/mount capabilities)");
-                    Ok(()) // Treat as success (skipped)
-                } else {
-                    error!(test = test_type.description(), code = ?status.code(), "Test failed with unexpected exit code");
-                    Err(format!(
-                        "Test {} failed with exit code {:?}",
-                        test_type.description(),
-                        status.code()
-                    )
-                    .into())
-                }
-            }
-        }
-        Err(e) => {
-            error!(test = test_type.description(), error = %e, "Test failed waiting for process");
-            Err(format!("Test {} failed: {}", test_type.description(), e).into())
-        }
-    }
+    let control = Command::new(&bins.overlay_writer).args([f.as_str(), "host"]).status()?;
+    anyhow::ensure!(
+        control.success(),
+        "control: the writer cannot write on the host"
+    );
+    anyhow::ensure!(
+        std::fs::read_to_string(&file)? == "host",
+        "control write did not land"
+    );
+    Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
-    info!("Starting Overlay Filesystem E2E Tests");
-
-    // Get paths
-    let test_binaries_dir = test_binaries_dir();
-    let sbx_helper_path = test_binaries_dir.join("sbx-helper");
-
-    info!(test_binaries_dir = %test_binaries_dir.display(), sbx_helper = %sbx_helper_path.display(), "Resolved paths");
-
-    if !sbx_helper_path.exists() {
-        error!(path = %sbx_helper_path.display(), "sbx-helper binary not found; build with `cargo build --bin sbx-helper`");
-        std::process::exit(1);
-    }
-
-    // Change to test binaries directory so relative paths work
-    std::env::set_current_dir(&test_binaries_dir)?;
-
-    let tests = vec![
-        OverlayTestType::BlacklistEnforcement,
-        OverlayTestType::OverlayPersistence,
-        OverlayTestType::OverlayCleanup,
+    let bins = Bins {
+        helper: sibling("sbx-helper")?,
+        blacklist_tester: sibling("blacklist_tester")?,
+        overlay_writer: sibling("overlay_writer")?,
+    };
+    let root = scratch()?;
+    let results = [
+        ("blacklist_hides", blacklist_hides(&bins, &root)),
+        (
+            "overlay_isolates_writes",
+            overlay_isolates_writes(&bins, &root),
+        ),
     ];
-
-    let mut passed = 0;
+    let _ = std::fs::remove_dir_all(&root);
     let mut failed = 0;
-
-    for test_type in tests {
-        match run_overlay_test(test_type, &sbx_helper_path) {
-            Ok(_) => passed += 1,
+    for (name, result) in &results {
+        match result {
+            Ok(()) => info!(test = name, "PASS"),
             Err(e) => {
-                error!(error = %e, "Overlay test failed");
+                error!(test = name, error = %e, "FAIL");
                 failed += 1;
             }
         }
     }
-
-    info!(
-        passed,
-        failed,
-        total = passed + failed,
-        "Overlay test results summary"
-    );
-
-    if failed == 0 {
-        info!("All overlay E2E tests passed");
-        Ok(())
-    } else {
-        error!(failed, "Some overlay E2E tests failed");
+    if failed > 0 {
         std::process::exit(1);
     }
+    info!("all overlay enforcement tests passed");
+    Ok(())
 }
