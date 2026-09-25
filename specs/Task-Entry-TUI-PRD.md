@@ -354,19 +354,19 @@ When buttons are activated (`keys:move-to-next-field`/`keys:activate-current-ite
 - **Filter with Pinned Non-Zero Items**: When typing a search filter, models that don't match the filter but have non-zero counts are displayed below the matching models, ensuring selected agents remain visible.
 - **Persistence**: Selections are saved per-draft and restored.
 
-#### 6.3.4 Extras Selector
+#### 6.3.4 Extensions Selector
 
 Opened from the Advanced Launch Options modal, this dialog selects the
-[Extras](Extensions.md) applied to the task. It is the previously-open EX5 launch
-surface, now over the unified Extra model.
+[Extensions](Extensions.md) applied to the task. It is the previously-open EX5 launch
+surface, now over the unified Extension model.
 
-- **Session Extras Checklist**: Fuzzy-searchable list of the session-affecting
-  Extras (`affects_sessions = true`) available in scope, each toggled on/off for
+- **Session Extensions Checklist**: Fuzzy-searchable list of the session-affecting
+  Extensions (`affects_sessions = true`) available in scope, each toggled on/off for
   this task. The initial state reflects the resolved `UNION(tenant, workspace,
 repo)` default set; toggling maps to per-task `--with` / `--without` (removals
   always win).
-- **Per-Extra Options Form**: A **schema-driven form** generated from the
-  selected Extra's `[[options]]` schema — one control per option, typed
+- **Per-Extension Options Form**: A **schema-driven form** generated from the
+  selected Extension's `[[options]]` schema — one control per option, typed
   (`string` / `bool` / `int` / `enum` / `secret-ref`), enforcing `required` and
   `enum` constraints. Values are per-task overrides; a `secret-ref` option picks
   a vault credential, never a plaintext value.
@@ -374,10 +374,10 @@ repo)` default set; toggling maps to per-task `--with` / `--without` (removals
   the persistent per-scope default set + options (writing the database default
   rows) instead of a per-task override.
 - **Per-Role Selection**: Each session-loop role (`planning` / `implementation` /
-  `reviewer` / …) and review role carries its own Extra checklist, mapping to
-  `--role-with <role>:<extra>`; only `affects_sessions = true` Extras are
+  `reviewer` / …) and review role carries its own Extension checklist, mapping to
+  `--role-with <role>:<extension>`; only `affects_sessions = true` Extensions are
   eligible per-role.
-- **Disabled-Extra Surfacing**: A removed-from-catalog Extra appears greyed with
+- **Disabled-Extension Surfacing**: A removed-from-catalog Extension appears greyed with
   its remediation text and cannot be toggled on.
 - **Persistence**: Per-task selections are saved per-draft and restored;
   per-scope default edits persist to the database.

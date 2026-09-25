@@ -6,7 +6,7 @@
 
 ## Desktop Automation (`ah desktop ...`)
 
-CLI subcommands for inspecting host desktop UI accessibility trees, window matching, OCR captures, and synthetic input injection for GUI-class agent sessions.
+CLI subcommands for inspecting host desktop UI accessibility trees, window matching, OCR captures, synthetic input injection for GUI-class agent sessions, and interactive agent browser login sessions.
 
 Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal arguments, options, and streaming outputs. For OS accessibility backend integration, display virtualization, and computer-use sandboxing, see the domain specification: [Computer-Use/Computer-Use.md](../Computer-Use/Computer-Use.md).
 
@@ -15,23 +15,82 @@ Under the **CLI Specifications vs. Domain Specifications Principle**, this docum
 ```text
 ah desktop <SUBCOMMAND> [OPTIONS]
 
+DESCRIPTION
+  Accepted desktop automation command family for diagnostics, accessibility tree inspection,
+  UI actions, screenshots/recordings, OCR, speech capture, remote-view sessions, agent-owned
+  browser profiles, and MCP server mode.
+
 SUBCOMMANDS
+  doctor                       Check desktop automation prerequisites and display server status
   tree                         Dump the accessibility tree of active windows
   windows                      List open GUI application windows with titles and process IDs
+  find                         Search accessibility elements matching query
+  element                      Inspect a specific accessibility element
   focus <WINDOW_ID>            Bring a specific application window to the foreground
-  screenshot [PATH]            Capture a display or window screenshot
+  action <NAME>                Perform an accessibility action on an element
   click <X> <Y>                Inject a synthetic mouse click at coordinate
   type <TEXT>                  Inject keystrokes into the currently focused window
+  key <KEY>                    Send synthetic key combinations
+  scroll <DX> <DY>             Inject synthetic scroll wheel events
+  drag <X1> <Y1> <X2> <Y2>     Inject synthetic drag-and-drop gesture
+  screenshot [PATH]            Capture a display or window screenshot
+  record                       Record desktop screen session
+  record-start / record-stop   Begin or end asynchronous screen recording
+  remote-view-start / stop     Manage nested compositor remote-view streams
+  login-session                Open managed interactive login session for an agent profile
+  mcp-server                   Run local desktop automation as an MCP server
+  ocr                          Extract text from current display via optical character recognition
 
 OPTIONS
   --app <NAME>                 Filter window tree by application name (e.g. "Cursor", "Antigravity")
   --format <FORMAT>            Output format for tree dump (text, json, xml; default: text)
   --display <ID>               Target display index for multi-monitor setups
+  --json                       Output machine-readable JSON
 ```
 
-BEHAVIOR:
-- **GUI-Class Agent Binding**: Used by `ah cursor-gui` and `ah antigravity` to verify window creation, focus target windows, and pre-fill prompts via synthetic accessibility actions.
-- **Security Floor**: Enforces operator visibility; headless execution without an active desktop session returns an error.
+### ah desktop login-session
+
+```text
+ah desktop login-session [--profile <NAME>] [--service <chatgpt|claude|gemini|grok>] [--novnc <HOST:PORT>] [--vnc <HOST:PORT>]
+
+DESCRIPTION
+  Open an interactive login session for an agent-owned browser profile on Linux.
+  The command reuses the managed Chromium profile under the selected Agent Browser
+  Profile, waits until login is detected, and then exits. The login window is surfaced
+  either as a real top-level desktop window or through the WebUI `/remote-view` flow,
+  depending on where AH is running.
+
+  Current browser selection is provider-driven:
+  - `gemini`: launches a real Chromium-family browser with `--password-store=basic` so
+    Google-backed login can complete in a non-Electron browser while still writing cookies
+    into the managed profile.
+  - `chatgpt`, `claude`, and `grok`: use the Electron automation host for the interactive
+    login window.
+
+SURFACE SELECTION
+  - Local desktop: chosen only when AH is running locally, a display server is available
+    (`$WAYLAND_DISPLAY` or `$DISPLAY`), no REST/remote-command environment is active,
+    and the CLI is attached to an interactive TTY.
+  - Remote/headless: if AH is REST-backed or remote-managed, if no display is available,
+    or if stdin/stdout is non-interactive, AH uses the nested compositor + wayvnc + noVNC
+    path, and the user completes login through the WebUI `/remote-view` page.
+
+OPTIONS
+  --profile <NAME>             Agent-owned browser profile to update (default: "default")
+  --service <SERVICE>          Service whose login page to open (chatgpt, claude, gemini, grok; default: chatgpt)
+  --novnc <HOST:PORT>          noVNC bind address for remote-view mode (default: 127.0.0.1:6080)
+  --vnc <HOST:PORT>            VNC bind address for remote-view mode (default: 127.0.0.1:5900)
+
+EXAMPLES
+  # Open a local desktop login window for the default profile
+  ah desktop login-session --service chatgpt
+
+  # Launch the real Chromium login path for Gemini in a named profile
+  ah desktop login-session --profile work --service gemini
+
+  # Bind a remote-view login session with a 15-minute timeout
+  AH_LOGIN_TIMEOUT_SECS=900 ah desktop login-session --service gemini
+```
 
 ---
 

@@ -36,7 +36,7 @@ commit/rollback, action registration, and provider-shaped encoding. A plugin
 returns typed decisions and replacements; it cannot write downstream wire
 frames directly.
 
-Packages use the existing Extras/Marketplace catalog, install, enablement,
+Packages use the existing Extensions/Marketplace catalog, install, enablement,
 grant, update, revocation, and notification plane. After that management plane
 resolves an immutable session launch plan, response items travel on one direct,
 bounded channel between the foreground proxy and each selected plugin child.

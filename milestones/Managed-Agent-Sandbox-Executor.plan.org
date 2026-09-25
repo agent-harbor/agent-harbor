@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: MS-PoC sub-tickets are the gating items for the whole track. No MS1–MS6 work ships user-visible features until at least one MS-PoC.<provider> proves the injection model works end-to-end.
+  :next_steps: MS0 sub-tickets are the gating items for the whole track. No MS1–MS6 work ships user-visible features until at least one provider PoC proves the injection model works end-to-end.
   :last_updated: 2026-06-10
-  :current_milestone: MS-PoC (discovery substate)
+  :current_milestone: MS0 (discovery substate)
   :status: discovery-substate
   :END:
 
@@ -18,7 +18,7 @@
   campaign in [[file:../specs/REST-Service/API.md][REST-Service/API.md]] §"Implementation
   campaign", currently in the =discovery= substate.
 
-  The track gates on per-provider proof-of-concept work (=MS-PoC=
+  The track gates on per-provider proof-of-concept work (=MS0=
   sub-tickets below). Until at least one PoC succeeds, no MS1–MS6
   milestone ships user-visible feature work — every command shipped
   by this track is hidden behind =--experimental-features
@@ -32,39 +32,38 @@
   channel for AHR push + pull RPCs) being live: Class-3 reuses the
   same transport, only the IdentityProvider differs.
 
-* Phase 0 — PoC discovery (gating)
+* Milestones
 
-  Every per-provider PoC must measure the five dimensions in
-  Managed-Agent-Sandbox-Executor.md §10:
-
-  1. Achievable injection level (=ptrace= / =LD_PRELOAD= re-exec /
-     PATH-shim / =injection_blocked=).
-  2. MITM compatibility — does the agent's HTTPS client honor
-     =HTTPS_PROXY=?
-  3. Setup-script lifecycle — what the provider's "environment
-     setup" can do.
-  4. Persistence semantics — what survives across task invocations.
-  5. TOS / acceptable-use posture.
-
-  Each PoC is a manual investigation that produces a written
-  PoC-report committed to =docs/research/Managed-Sandbox-PoC-<provider>.md=
-  with the matrix filled in. Only a PoC report with a verified
-  =ptrace= or =LD_PRELOAD= level (or, at minimum, PATH-shim with
-  MITM working) unlocks the corresponding MS sub-tickets.
-
-** MS-PoC.codex — Codex Cloud (ChatGPT Codex) — **not started**
+** MS0: Discovery substate and per-provider PoCs
    :PROPERTIES:
    :status: planned
    :priority: highest — reference provider for the track
    :END:
 
+   Every per-provider PoC must measure the five dimensions in
+   Managed-Agent-Sandbox-Executor.md §10:
+
+   1. Achievable injection level (=ptrace= / =LD_PRELOAD= re-exec /
+      PATH-shim / =injection_blocked=).
+   2. MITM compatibility — does the agent's HTTPS client honor
+      =HTTPS_PROXY=?
+   3. Setup-script lifecycle — what the provider's "environment
+      setup" can do.
+   4. Persistence semantics — what survives across task invocations.
+   5. TOS / acceptable-use posture.
+
+   Each PoC is a manual investigation that produces a written
+   PoC-report committed to =docs/research/Managed-Sandbox-PoC-<provider>.md=
+   with the matrix filled in. Only a PoC report with a verified
+   =ptrace= or =LD_PRELOAD= level (or, at minimum, PATH-shim with
+   MITM working) unlocks the corresponding MS sub-tickets.
+
 *** Deliverables
-    - [ ] Provision a Codex Cloud project; install the AH CLI +
-      managed-sandbox config via the project's setup script.
-    - [ ] Run a smoke task with the AH preamble; observe whether
-      =ah agent inject-into-parent= can attach.
-    - [ ] Measure each of the five dimensions above; write
-      =docs/research/Managed-Sandbox-PoC-codex.md=.
+    - [ ] MS0.codex: Provision a Codex Cloud project, test preamble injection, and write =docs/research/Managed-Sandbox-PoC-codex.md=.
+    - [ ] MS0.jules: Run PoC discovery on Google Jules and document injection posture.
+    - [ ] MS0.gh-coding-agent: Investigate GitHub Coding Agent Actions-runner sandbox injection.
+    - [ ] MS0.claude-code: Investigate Claude.ai Code (hosted) Node-based CLI and =HTTPS_PROXY= support.
+    - [ ] MS0.cursor: Investigate Cursor hosted agent sandbox primitives.
 
 *** Verification
     - test_name: codex_cloud_e2e_smoke
@@ -74,43 +73,11 @@
         the user's Codex Cloud project with the AH preamble.
         Asserts: a session row appears at the AH server, AHR
         records flow in, the session ends within 5 min.
-      status: not-yet-run
-
-** MS-PoC.jules — Google Jules — **not started**
-   :PROPERTIES:
-   :status: planned
-   :END:
-
-   Same shape as MS-PoC.codex, against Jules.
-
-** MS-PoC.gh-coding-agent — GitHub Coding Agent — **not started**
-   :PROPERTIES:
-   :status: planned
-   :END:
-
-   Same shape; Actions-runner sandbox is unprivileged so the most
-   likely landing site is PATH-shim only.
-
-** MS-PoC.claude-code — Claude.ai Code (hosted) — **not started**
-   :PROPERTIES:
-   :status: planned
-   :END:
-
-   Same shape; key risk is whether the Node-based Claude-Code CLI
-   honors =LD_PRELOAD= and =HTTPS_PROXY=.
-
-** MS-PoC.cursor — Cursor hosted agents — **not started**
-   :PROPERTIES:
-   :status: planned
-   :END:
-
-   Same shape; sandbox primitives undocumented at time of writing.
-
-* Phase 1 — Feature implementation (gated by ≥1 successful PoC)
+      status: pending
 
 ** MS1: Attach-token mint / list / revoke / rotate REST endpoints
    :PROPERTIES:
-   :status: planned-blocked-on-poc
+   :status: planned
    :spec_anchor: Managed-Agent-Sandbox-Executor.md §5.2
    :END:
 
@@ -136,7 +103,7 @@
         INTEGRATION TEST. POST to mint; capture token from
         response. GET /list; assert the list entry exists but the
         token material is NOT in the response.
-      status: not-yet-run
+      status: pending
 
     - test_name: attach_token_rotation_overlap_window
       file: crates/ah-rest-server/tests/managed_sandbox_tokens.rs (NEW)
@@ -146,7 +113,7 @@
         ~3 s for the test). Use token A at =/sandbox-attach=;
         succeeds within the window. After window, A fails (=401=)
         but B still succeeds.
-      status: not-yet-run
+      status: pending
 
     - test_name: attach_token_revoke_immediate_on_next_attach
       file: crates/ah-rest-server/tests/managed_sandbox_tokens.rs (NEW)
@@ -155,7 +122,7 @@
         In-flight session continues (still has =per_task_token=);
         new =/sandbox-attach= call with the revoked attach token
         gets =401=.
-      status: not-yet-run
+      status: pending
 
 *** Key Source Files
     - crates/ah-rest-server/src/handlers/managed_sandbox.rs (NEW)
@@ -163,7 +130,7 @@
 
 ** MS2: `POST /api/v1/executors/sandbox-attach` + anomaly review queue
    :PROPERTIES:
-   :status: planned-blocked-on-poc
+   :status: planned
    :spec_anchor: Managed-Agent-Sandbox-Executor.md §§3,5.1,5.3
    :END:
 
@@ -189,7 +156,7 @@
         with valid request body. Assert =200= + response has
         =session_id=, =per_task_token=, =mitm_ca_chain=,
         =ahr_stream_url= matching expected shape.
-      status: not-yet-run
+      status: pending
 
     - test_name: sandbox_attach_rate_limited_per_token
       file: crates/ah-rest-server/tests/managed_sandbox_attach.rs (NEW)
@@ -197,7 +164,7 @@
         INTEGRATION TEST. Configure rate-limit to N attaches / min.
         Issue N+1 attach calls with the same token. Assert =429=
         on the (N+1)th with =Retry-After= header.
-      status: not-yet-run
+      status: pending
 
     - test_name: sandbox_attach_unfamiliar_fingerprint_queued
       file: crates/ah-rest-server/tests/managed_sandbox_attach.rs (NEW)
@@ -208,7 +175,7 @@
         Assert =202 Accepted= + a queued review entry visible via
         an admin endpoint; AHR stream is NOT started until the
         review is approved.
-      status: not-yet-run
+      status: pending
 
 *** Key Source Files
     - crates/ah-rest-server/src/handlers/managed_sandbox.rs (extend)
@@ -216,7 +183,7 @@
 
 ** MS3: `crates/ah-managed-sandbox/` runtime + `ah agent inject-into-parent`
    :PROPERTIES:
-   :status: planned-blocked-on-poc
+   :status: planned
    :spec_anchor: Managed-Agent-Sandbox-Executor.md §§4,8
    :END:
 
@@ -250,7 +217,7 @@
         assert =LD_PRELOAD= re-exec level used; (3) both denied →
         assert PATH-shim level used. =ah managed-sandbox probe=
         reports the same level after each.
-      status: not-yet-run
+      status: pending
 
     - test_name: mitm_proxy_captures_llm_api_calls
       file: crates/ah-managed-sandbox/tests/mitm_proxy.rs (NEW)
@@ -262,7 +229,7 @@
         =llm_api_call= record with the matching (method, url,
         status, body-sha256), (3) the upstream's response body is
         delivered to the parent's HTTPS client intact.
-      status: not-yet-run
+      status: pending
 
     - test_name: mitm_proxy_records_body_hash_not_plaintext_by_default
       file: crates/ah-managed-sandbox/tests/mitm_proxy.rs (NEW)
@@ -270,7 +237,7 @@
         INTEGRATION TEST. Default policy (=record_llm_bodies = false=).
         Capture an LLM call with a known body. Assert the AHR record
         contains the body's sha256 hex but NOT the body bytes.
-      status: not-yet-run
+      status: pending
 
     - test_name: injection_blocked_exits_with_code_2
       file: crates/ah-managed-sandbox/tests/injection_fallback.rs (NEW)
@@ -280,7 +247,7 @@
         shell-shim opportunity). Run =ah agent inject-into-parent=;
         assert exit code 2 and stderr message identifying the
         failed mechanism chain.
-      status: not-yet-run
+      status: pending
 
 *** Key Source Files
     - crates/ah-managed-sandbox/   (NEW crate)
@@ -290,7 +257,7 @@
 
 ** MS4: Per-provider setup-snippet templates served by WebUI
    :PROPERTIES:
-   :status: planned-blocked-on-poc
+   :status: planned
    :spec_anchor: Managed-Agent-Sandbox-Executor.md §6
    :END:
 
@@ -312,7 +279,7 @@
         assert the rendered shell script contains the user's
         attach token at the right spot and the
         =provider_hint = "codex-cloud"= line is present.
-      status: not-yet-run
+      status: pending
 
 *** Key Source Files
     - crates/ah-webui/src/routes/managed_sandbox.rs (NEW)
@@ -320,7 +287,7 @@
 
 ** MS5: WebUI coverage banner + injection-level surfacing
    :PROPERTIES:
-   :status: planned-blocked-on-poc
+   :status: planned
    :spec_anchor: Managed-Agent-Sandbox-Executor.md §7
    :END:
 
@@ -342,14 +309,14 @@
         Open the session view; assert the banner shows ✗ for
         "in-process file I/O" and "LLM API calls", ✔ for shell
         commands. Repeat with =ptrace=; assert all four marks ✔.
-      status: not-yet-run
+      status: pending
 
 *** Key Source Files
     - crates/ah-webui/src/components/session_coverage_banner.rs (NEW)
 
 ** MS6: Real-provider integration test (gates Class-3 launch)
    :PROPERTIES:
-   :status: planned-blocked-on-poc
+   :status: planned
    :spec_anchor: Managed-Agent-Sandbox-Executor.md §9 (MS6 entry)
    :END:
 
@@ -375,7 +342,7 @@
         within 30 s, the session ends within 5 min, the recorded
         shell-command list matches a known prefix of the task's
         expected actions.
-      status: not-yet-run
+      status: pending
 
 *** Key Source Files
     - crates/ah-managed-sandbox/tests/codex_cloud_real.rs (NEW)

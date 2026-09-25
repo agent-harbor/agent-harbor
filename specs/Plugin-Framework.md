@@ -26,10 +26,10 @@ with the [Analytics](Session-Analytics.md) screen — by shipping installable
 Harbor owns the surface layout and where each box goes; the plugin owns the box's
 content in the surface-native format.
 
-A plugin is distributed as an **extra**, the packaging unit of the **Extras
-marketplace**. An extra may bundle a plugin together with skills and plugin files
+A plugin is distributed as an **extension**, the packaging unit of the **Extensions
+marketplace**. An extension may bundle a plugin together with skills and plugin files
 for the third-party coding agents (see
-[Packaging](#packaging-plugins-and-extras)).
+[Packaging](#packaging-plugins-and-extensions)).
 
 The design deliberately borrows the proven shape of VS Code's extension model —
 a static `contributes` manifest, an out-of-process **extension host**, and
@@ -77,7 +77,7 @@ mechanism, one composition mechanism, and a short catalog of extension points.
 - **Not** the environment-setup component installer (the `EXTRAS="nix,direnv"`
   mechanism, now documented as [Cloud Setup Mixins](Cloud-Setup-Mixins.md)).
   That is an unrelated build/provisioning subsystem that formerly held the
-  "Extras" name; see [Naming](#naming-extras-plugins-and-cloud-setup-mixins).
+  "Extras" name; see [Naming](#naming-extensions-plugins-and-cloud-setup-mixins).
 
 ## Status and Stability
 
@@ -168,31 +168,31 @@ Two supporting mechanisms round these out: **Capabilities** (the resource-access
 layer — data read, time series, secrets, network, webhook) and the **Manifest**
 (the static declaration that ties it all together).
 
-## Packaging: Plugins and Extras
+## Packaging: Plugins and Extensions
 
-A **plugin** is the technical artifact this spec defines. An **extra** is the
-_distribution_ unit of the Extras marketplace, and it is the larger concept. An
-extra may bundle:
+A **plugin** is the technical artifact this spec defines. An **extension** is the
+_distribution_ unit of the Extensions marketplace, and it is the larger concept. An
+extension may bundle:
 
 - one or more **plugins** — UI contributions, services, capabilities (this spec);
 - **skills and plugin files for the third-party coding agents** (e.g. a Claude
   Code skill or an agent plugin) that Agent Harbor installs into the relevant
-  agent when the extra is installed;
+  agent when the extension is installed;
 - supporting assets (icons, docs, default config).
 
-Installing an extra installs each part into the right place: plugins into the
+Installing an extension installs each part into the right place: plugins into the
 Plugin Host, agent skills/plugins into the agent adapter layer
 ([`ah-agents`](../../crates/ah-agents)). So one marketplace entry — say a
-`repo-stats` extra — can ship both the repo-stats UI plugin _and_ a companion
+`repo-stats` extension — can ship both the repo-stats UI plugin _and_ a companion
 agent skill that teaches a coding agent to query those stats. This spec covers
-the plugin part; the extra manifest that lists an extra's parts is the unified
-`extra.toml` superset defined in [Extras](Extensions.md), which references a UI
+the plugin part; the extension manifest that lists an extension's parts is the unified
+`extension.toml` superset defined in [Extensions](Extensions.md), which references a UI
 plugin via a `[[ui_plugins]]` entry (`path = "<dir with ah-plugin.json>"`)
 alongside its `[[skills]]` / `[[mcp_servers]]` / `[[credentials]]`. The
 standalone `ah-extra.json` envelope is retired into that superset, so a plugin
-and its agent pieces install and enable under **one** path. Whether the extra
-_affects agent sessions_ is the `extra.toml` `affects_sessions` classification;
-a pure `[[ui_plugins]]` extra is workspace-surface-only.
+and its agent pieces install and enable under **one** path. Whether the extension
+_affects agent sessions_ is the `extension.toml` `affects_sessions` classification;
+a pure `[[ui_plugins]]` extension is workspace-surface-only.
 
 ## Architecture
 
@@ -272,7 +272,7 @@ plugin's **manifest makes plain what it targets** — and a plugin that contribu
 to _any_ commercial-tier point is a commercial plugin: on an OSS deployment those
 contributions are never loaded, fetched, or rendered (the same way the
 `commercialAnalytics` / `promptFeed` capabilities gate today). The marketplace
-surfaces each extra's targets and tier so install-time expectations are legible.
+surfaces each extension's targets and tier so install-time expectations are legible.
 
 ## The Frame Protocol
 
@@ -357,7 +357,7 @@ granted at install; "trusted-ish" still means _scoped_.
 | `timeseries` | A plugin-namespaced append/query time-series store; host owns retention + rollup                                     | `ah-analytics` substrate (plugin-namespaced series) |
 | `secrets`    | Named secrets from the host secret store (e.g. `github_token`)                                                       | Host secret store                                   |
 | `network`    | Egress to an allow-listed host set                                                                                   | Host egress proxy                                   |
-| `webhook`    | An inbound, signature-verified route `POST /extras/{plugin}/webhook`                                                 | `ah-rest-server`                                    |
+| `webhook`    | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                             | `ah-rest-server`                                    |
 | `poll`       | A managed poll scheduler with durable cursors (watermark resume)                                                     | Host scheduler                                      |
 
 The `timeseries` capability is the one that makes "time series for X" cheap for
@@ -412,8 +412,8 @@ the off-by-default `experimental.plugins` gate.
 over real `worker_threads`, per tenant:
 
 - **Per-`(tenant, plugin)` enablement.** Enabling a plugin is scoped to a tenant.
-  The authoritative enablement is **configuration** — the `extras.<name>.enabled`
-  keys of the `extras` config fragment specified in [Extras](Extensions.md)
+  The authoritative enablement is **configuration** — the `extensions.<name>.enabled`
+  keys of the `extensions` config fragment specified in [Extensions](Extensions.md)
   "Configuration-Backed Enablement" — not an ephemeral, rewritten-on-change file. The
   enablement file the supervised host reads on (re)spawn
   (`AH_PLUGIN_HOST_ENABLEMENT_FILE`) is now a **read-only projection regenerated
@@ -421,7 +421,7 @@ over real `worker_threads`, per tenant:
   rather than being lost to an in-memory map that boot does not rehydrate; absent
   ⇒ the single-tenant default (every discovered plugin enabled for the default
   tenant `t1`). `POST /api/v1/plugin/enable` and `.../disable` (`{tenant, plugin}`)
-  set the `extras.<name>.enabled` key in the tenant's `extras` fragment and reload
+  set the `extensions.<name>.enabled` key in the tenant's `extensions` fragment and reload
   the running host, so a change goes live without a caller-seeded restart.
   Enabling for tenant A never enables for tenant B — it is a distinct
   `(tenant, plugin)` enablement key in that tenant's fragment.
@@ -714,11 +714,11 @@ The goal is thorough golden coverage **without ballooning the git repo**.
 - **config-core** — the `experimental.plugins` flag and per-plugin capability
   grants are layered config.
 
-### Naming: Extras, plugins, and Cloud Setup Mixins
+### Naming: Extensions, plugins, and Cloud Setup Mixins
 
-**Extras** is the user-facing **marketplace**; an **extra** is its packaging unit
-(see [Packaging](#packaging-plugins-and-extras)). The **Plugin Framework** (this
-spec) is the technical contract for the plugin part of an extra. The former
+**Extensions** is the user-facing **marketplace**; an **extension** is its packaging unit
+(see [Packaging](#packaging-plugins-and-extensions)). The **Plugin Framework** (this
+spec) is the technical contract for the plugin part of an extension. The former
 "Extras Framework" document — the `EXTRAS="nix,direnv"` environment installer —
 has been renamed to [Cloud Setup Mixins](Cloud-Setup-Mixins.md) to free the name,
 and the stale [Notification Routing](Notification-Routing.md) reference to it as
@@ -741,14 +741,14 @@ item is called out at the end.
    structured **cell buffer** is an equivalent wire alternative. Agent Harbor owns
    all layout — `Rect` allocation, tabs, the scope strip, focus — the plugin owns
    only its box's content.
-3. **Extra packaging / manifest location.** _Resolved (superseded):_ the extra
-   manifest is the unified `extra.toml` superset defined in [Extras](Extensions.md),
-   which lists the extra's parts — `[[skills]]` / `[[mcp_servers]]` /
+3. **Extension packaging / manifest location.** _Resolved (superseded):_ the extension
+   manifest is the unified `extension.toml` superset defined in [Extensions](Extensions.md),
+   which lists the extension's parts — `[[skills]]` / `[[mcp_servers]]` /
    `[[credentials]]` / `[[plugins]]` and `[[ui_plugins]]` (each referencing a
    per-plugin `ah-plugin.json` directory). The earlier standalone `ah-extra.json`
    envelope is folded into that superset, so a plugin and its agent pieces share
-   ONE install/enable path; enablement is the `extras` config fragment model in
-   [Extras](Extensions.md) (`extras.<name>.enabled` keys across scopes), not a bare
+   ONE install/enable path; enablement is the `extensions` config fragment model in
+   [Extensions](Extensions.md) (`extensions.<name>.enabled` keys across scopes), not a bare
    npm package and not a second manifest format.
 4. **Time-series store ownership.** _Resolved:_ the **unified `ah-analytics`
    substrate with plugin-namespaced series** — one retention policy, and panels
@@ -762,9 +762,9 @@ item is called out at the end.
    an issue"), delivered by commercial-tier plugins; `inbox-item` targets the
    **OSS dashboard Input-Required inbox** as _actionable_ items alongside agent
    tasks.
-7. **Naming.** _Resolved:_ "Extras" is the marketplace; the old installer doc is
+7. **Naming.** _Resolved:_ "Extensions" is the marketplace; the old installer doc is
    now [Cloud Setup Mixins](Cloud-Setup-Mixins.md); this spec is the Plugin
-   Framework. See [Naming](#naming-extras-plugins-and-cloud-setup-mixins).
+   Framework. See [Naming](#naming-extensions-plugins-and-cloud-setup-mixins).
 
 **Resolved in X3 (was the last open item — the `inbox-item` UX design).**
 

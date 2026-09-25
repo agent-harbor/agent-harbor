@@ -66,7 +66,7 @@ JS-hosted), but the contract is the serialized shape, not the language.
 A provider with `capabilities.events` receives live changes as **signed inbound
 webhooks**, not polling. The delivery path (F3), end to end:
 
-1. **Verify + route (server).** A forge POSTs to `POST /extras/{plugin}/webhook`.
+1. **Verify + route (server).** A forge POSTs to `POST /extensions/{plugin}/webhook`.
    The server HMAC-SHA256-verifies the raw body and — the security-critical step —
    resolves the _single tenant_ whose webhook secret signed it, then forwards the
    raw payload + the forge event-type header (e.g. `X-GitHub-Event`) to the running
@@ -108,7 +108,7 @@ webhooks:
   `requested`/`in_progress` → `run.started`) and `workflow_job` (`completed` →
   `job.completed`), `X-GitHub-Event`, into the frozen `CiEvent`. The provider
   distinguishes CI events from forge events by its own plugin id in the webhook URL
-  (`/extras/github-actions/webhook`) and by only normalizing the `workflow_*`
+  (`/extensions/github-actions/webhook`) and by only normalizing the `workflow_*`
   events; the same `X-GitHub-Event` header carries both.
 
 The server's event-type forwarding is forge-agnostic — it extracts whichever of

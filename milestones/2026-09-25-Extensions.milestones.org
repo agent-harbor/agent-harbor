@@ -4,8 +4,8 @@
   :PROPERTIES:
   :next_steps: Execute 7-phase rebranding of Extras to Extensions across specs, crates, CLI, REST API, UI, and CI.
   :last_updated: 2026-09-25
-  :current_milestone: M1
-  :executive_summary: Comprehensive rebranding of Extras to Extensions across Agent Harbor with strict backwards-compatibility aliases.
+  :current_milestone: M2
+  :executive_summary: Comprehensive rebranding of Extras to Extensions across Agent Harbor (clean transition without backwards-compatibility requirements for extras).
   :status: active
   :END:
 
@@ -24,7 +24,7 @@
 
 ** M1: Specifications & Milestones
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:

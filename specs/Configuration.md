@@ -642,8 +642,7 @@ backend — an implementation detail behind the named-bundle contract.
 [Extensions](Extensions.md) enablement and options are ordinary configuration, expressed
 as **per-extension keys** rather than an array and sourced from the `extensions` named
 [fragment](#named-fragments) across the database scopes and the config-file
-layers, merged by the general source-agnostic engine (`[extras]` is fully supported
-as a backwards-compatible alias):
+layers, merged by the general source-agnostic engine:
 
 ```toml
 # .agents/config.toml (repo scope) — applies to every workspace including this repo
@@ -681,7 +680,7 @@ window  = "90d"
 
 **Sourced from the `extensions` fragment across scopes.** The same keys live in the
 [database configuration source](#database-configuration-source) as the `extensions`
-fragment (or legacy `extras` fragment) at each scope (`tenant` | `team` | `workspace` | `repo`) and in the
+fragment at each scope (`tenant` | `team` | `workspace` | `repo`) and in the
 config-file layers. The general engine merges them with no Extensions-specific merge
 logic:
 
@@ -722,7 +721,7 @@ surfaces its remediation (see
 extensions.<name>.disabled --explain` reports the owning fragment and pin state like
 any other key.
 
-Review roles carry their own Extension sets via the `extensions` / `extras` / `with` / `without`
+Review roles carry their own Extension sets via the `extensions` / `with` / `without`
 fields on a `[[review_agents]]` entry; a role's effective set is `UNION(task
 session-affecting set, role set)` minus the role's `without`. Only
 `affects_sessions = true` Extensions are eligible per-role.

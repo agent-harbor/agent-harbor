@@ -391,18 +391,18 @@ The settings dialog uses tabs to organize configuration options:
   - **Database Access**: SQL query execution for supported databases
   - **Tool Enable/Disable**: Toggle individual MCP tools on/off
 
-- **Extras Management** (see [Extensions.md](Extensions.md)): the persistent per-scope
-  Extra configuration (distinct from the per-task toggles in the Advanced Launch
+- **Extensions Management** (see [Extensions.md](Extensions.md)): the persistent per-scope
+  Extension configuration (distinct from the per-task toggles in the Advanced Launch
   Options modal):
   - **Default Set Editor with Scope Picker**: A `tenant` / `team` / `workspace` /
-    `repo` scope picker plus a checklist of the offered Extras enabled at that
-    scope. Edits write the `extras.<name>.enabled` keys of the `extras` config
+    `repo` scope picker plus a checklist of the offered Extensions enabled at that
+    scope. Edits write the `extensions.<name>.enabled` keys of the `extensions` config
     fragment; repo-scope enablement propagates to every workspace including the
     repo.
-  - **Per-Extra Options Editor**: A **schema-driven form** rendered from the
-    selected Extra's `[[options]]` schema, writing the stored option values at
+  - **Per-Extension Options Editor**: A **schema-driven form** rendered from the
+    selected Extension's `[[options]]` schema, writing the stored option values at
     the chosen scope; a `secret-ref` option resolves to a vault credential.
-  - **Disabled-Extra Surfacing**: An Extra whose offered catalog entry was
+  - **Disabled-Extension Surfacing**: An Extension whose offered catalog entry was
     removed shows a **disabled badge** with its `disabled_reason` and the
     admin-supplied remediation markdown, never silently dropped.
 
@@ -741,20 +741,20 @@ The left column contains grouped configuration options organized by category and
   - API key files should have restricted permissions (chmod 600)
 - **Environment Variables**: Key-value pairs for agent environment
 
-###### Extras
+###### Extensions
 
-Per-task selection of [Extras](Extensions.md) — the unified add-on unit bundling
+Per-task selection of [Extensions](Extensions.md) — the unified add-on unit bundling
 skills, MCP servers, plugins, credentials, and workspace UI surfaces. This is the
 previously-open EX5 launch surface, now over the unified model.
 
-- **Session Extras Toggle**: A checklist of the session-affecting Extras
+- **Session Extensions Toggle**: A checklist of the session-affecting Extensions
   (`affects_sessions = true`) available in scope, each toggled on/off for **this
   task only**. The initial state reflects the resolved default set — the
   `UNION(tenant, workspace, repo)` defaults. Toggling on maps to `--with
-<extra>`, toggling off a defaulted Extra maps to `--without <extra>`; removals
-  always win. A `disabled` Extra appears greyed with its remediation text and
+<extension>`, toggling off a defaulted Extension maps to `--without <extension>`; removals
+  always win. A `disabled` Extension appears greyed with its remediation text and
   cannot be toggled on.
-- **Per-Extra Options Form**: Selecting an enabled Extra expands a
+- **Per-Extension Options Form**: Selecting an enabled Extension expands a
   **schema-driven options form** generated from its `[[options]]` schema (one
   control per option, typed `string` / `bool` / `int` / `enum` / `secret-ref`,
   honoring `required` and `enum` constraints). Values entered here are **per-task
@@ -765,11 +765,11 @@ previously-open EX5 launch surface, now over the unified model.
   per-task override) — writing the corresponding database default rows. The
   picker makes clear whether an edit affects only this task or the persistent
   per-scope default.
-- **Per-Role Extra Selection**: For a multi-role launch, each session-loop role
+- **Per-Role Extension Selection**: For a multi-role launch, each session-loop role
   (`planning` / `implementation` / `reviewer` / …) and review role exposes its
-  own Extra checklist, mapping to `--role-with <role>:<extra>` /
+  own Extension checklist, mapping to `--role-with <role>:<extension>` /
   `--role-without`. A role's effective set is `UNION(task session-affecting set,
-role set)`; only `affects_sessions = true` Extras are selectable per-role.
+role set)`; only `affects_sessions = true` Extensions are selectable per-role.
 
 ###### Task Management
 

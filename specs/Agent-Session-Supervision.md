@@ -866,7 +866,7 @@ joined. Lower-layer fixtures alone are not shared-service integration proof.
 The production AH installation starts the supervising daemon automatically at
 user login or system startup, as appropriate to the installation mode. Linux
 systemd units and macOS launch agents restart it after failure. Windows uses a
-service or scheduled/background mechanism that supervises `ah daemon serve`,
+service or scheduled/background mechanism that supervises `ah server serve`,
 not merely executor enrollment. Native packages, Home Manager/NixOS, macOS,
 Windows, containers, and hosted deployments must all declare who owns daemon
 startup and restart.

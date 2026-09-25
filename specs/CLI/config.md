@@ -117,10 +117,10 @@ DESCRIPTION
   per-subsystem effects. Reduces to `POST /api/v1/config/reload`.
 
   Reloadable subsystems include `marketplace` (re-scan the signed filesystem
-  registry `--marketplace <DIR>` / `AH_EXTRAS_MARKETPLACE` + re-read the
+  registry `--marketplace <DIR>` / `AH_EXTENSIONS_MARKETPLACE` + re-read the
   server's offered set) among others. The `marketplace` subsystem's contribution
   to the result is the offered-catalog `added` / `removed` diff versus the
-  previous snapshot; a `removed` in-use Extra transitions its enablement rows to
+  previous snapshot; a `removed` in-use Extension transitions its enablement rows to
   `disabled` (with remediation) rather than deleting them, and those transitions
   are reported too.
 

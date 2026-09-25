@@ -48,7 +48,7 @@ Two distinct applications ship under the Antigravity brand on macOS:
   to the user profile").
 
 The launcher integration targets the agent-manager app; the IDE is
-relevant mainly for Extras/MCP translation and as a secondary editor
+relevant mainly for Extensions/MCP translation and as a secondary editor
 surface.
 
 ## Shared GUI-IDE launcher concerns
