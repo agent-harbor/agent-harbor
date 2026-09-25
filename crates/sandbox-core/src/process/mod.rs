@@ -40,6 +40,7 @@ use crate::namespaces::NamespaceConfig;
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
+mod fs_policy;
 
 /// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
 ///
@@ -426,15 +427,6 @@ pub struct AgentHarborFsOverlayConfig {
     pub branch_view_path: String,
     /// Branch/snapshot ID for logging and troubleshooting
     pub branch_id: Option<String>,
-}
-
-fn path_is_under_tmp(path: &str) -> bool {
-    path == "/tmp" || path.starts_with("/tmp/")
-}
-
-fn agentharborfs_overlay_target_is_under_tmp(config: &ProcessConfig) -> bool {
-    config.agentharborfs_overlay.is_some()
-        && config.working_dir.as_deref().is_some_and(path_is_under_tmp)
 }
 
 impl Default for ProcessConfig {
@@ -1674,55 +1666,26 @@ impl ProcessManager {
         // /tmp tmpfs.
         self.mount_agentharborfs_overlay()?;
 
-        // Mount a fresh tmpfs over /tmp to isolate temporary files from the host.
-        // CRITICAL: Skip this if any sandbox-visible bind mount target is under
-        // /tmp, because the tmpfs would shadow that target. Source paths under
-        // /tmp are safe after the bind mount has been established above.
-        let has_tmp_bind_mounts = self
-            .filesystem_config
-            .as_ref()
-            .map(|fs| fs.bind_mounts.iter().any(|(_, target)| target.starts_with("/tmp/")))
-            .unwrap_or(false);
+        // Decide the write policy up front so invalid inputs abort the launch
+        // before any further mount is made (fail closed).
+        let plan = self.write_plan()?;
 
-        let has_tmp_agentharborfs_target = agentharborfs_overlay_target_is_under_tmp(&self.config);
-
-        let tmp_interpose_preserve = if has_tmp_bind_mounts || has_tmp_agentharborfs_target {
-            None
+        // Mount the private /tmp. The sandbox's own mounts under the host /tmp
+        // (workspace bind, snapshot mounts, AgentHarborFS branch view,
+        // interpose runtime) are carried across it, so a workspace under /tmp
+        // no longer costs the sandbox its private /tmp (agent-harbor#589).
+        if self.private_tmp_enabled() {
+            self.mount_private_tmp_carrying_mounts()?;
         } else {
-            self.preserve_tmp_agentharborfs_interpose_runtime()?
-        };
-
-        if has_tmp_bind_mounts || has_tmp_agentharborfs_target {
-            if has_tmp_agentharborfs_target {
-                debug!(
-                    "Skipping tmpfs mount on /tmp because AgentHarborFS overlay target is under /tmp: {}",
-                    self.config.working_dir.as_deref().unwrap_or("<unset>")
-                );
-            } else {
-                debug!("Skipping tmpfs mount on /tmp because bind mount targets exist under /tmp");
-            }
-        } else {
-            // Normal case: mount tmpfs to isolate /tmp
-            self.mount_isolated_tmp()?;
-            if let Some((rescue, original)) = tmp_interpose_preserve {
-                self.restore_preserved_path_after_tmpfs(&rescue, &original)?;
-            }
-
-            // Override TMPDIR-related environment variables to point to the fresh /tmp.
-            // The inherited TMPDIR (e.g. from nix dev shells) may reference a subdirectory
-            // under /tmp/ that no longer exists after mounting fresh tmpfs. If left stale,
-            // any code using std::env::temp_dir() or TempDir::new() will fail with ENOENT.
-            // See: https://doc.rust-lang.org/std/env/fn.temp_dir.html (uses TMPDIR on Unix)
-            if let Ok(tmpdir) = std::env::var("TMPDIR") {
-                if tmpdir.starts_with("/tmp/") || tmpdir == "/tmp" {
-                    debug!(
-                        "Resetting TMPDIR from '{}' to '/tmp' after mounting isolated tmpfs",
-                        tmpdir
-                    );
-                    std::env::set_var("TMPDIR", "/tmp");
-                }
-            }
+            debug!("Private /tmp disabled (tmpfs_size=0); host /tmp stays visible");
         }
+
+        // Static mode: private /dev/shm, then the ephemeral copy-on-write
+        // overlays. Overlays go BEFORE anything below is hidden: an overlay's
+        // lower layer ignores submounts, so mounting one over an ancestor of a
+        // hidden path afterwards would re-expose that path.
+        self.mount_private_dev_shm(&plan)?;
+        let mounted_overlays = self.mount_ephemeral_overlays(&plan)?;
 
         // Hide sensitive directories (SSH keys, credentials, etc.) by mounting
         // empty tmpfs filesystems over them. This prevents processes inside the
@@ -1953,124 +1916,35 @@ impl ProcessManager {
                     warn!("Failed to write init file {}: {}", path, e);
                 }
             }
-        }
-
-        Ok(())
-    }
-
-    /// Preserve an AgentHarborFS interpose runtime under `/tmp` across the isolated
-    /// `/tmp` tmpfs mount.
-    ///
-    /// The interpose daemon exposes a Unix socket from its runtime directory.
-    /// If that directory lives under host `/tmp`, mounting the sandbox's fresh
-    /// `/tmp` would hide the socket from the LD_PRELOAD shim.  Rescue the
-    /// runtime with a recursive bind before `/tmp` is shadowed; the caller
-    /// moves it back to the same path after the tmpfs is mounted.
-    fn preserve_tmp_agentharborfs_interpose_runtime(
-        &self,
-    ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
-        let Some(runtime_dir) = self
-            .config
-            .agentharborfs_interpose_runtime_dir
-            .as_deref()
-            .map(std::path::PathBuf::from)
-        else {
-            return Ok(None);
-        };
-
-        if runtime_dir == std::path::Path::new("/tmp") || !runtime_dir.starts_with("/tmp/") {
-            return Ok(None);
-        }
-        if !runtime_dir.exists() {
-            return Err(Error::Execution(format!(
-                "AgentHarborFS interpose runtime directory does not exist: {}",
-                runtime_dir.display()
-            )));
-        }
-
-        let basename = runtime_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("agentharborfs-interpose");
-        let rescue = self
-            .tmp_preserve_rescue_root()?
-            .join(format!(".ah-preserve-{basename}-{}", std::process::id()));
-        if rescue.exists() {
-            std::fs::remove_dir_all(&rescue).map_err(|err| {
-                Error::Execution(format!(
-                    "Failed to clear stale AgentHarborFS interpose preserve dir {}: {}",
-                    rescue.display(),
-                    err
-                ))
-            })?;
-        }
-        std::fs::create_dir_all(&rescue).map_err(|err| {
-            Error::Execution(format!(
-                "Failed to create AgentHarborFS interpose preserve dir {}: {}",
-                rescue.display(),
-                err
-            ))
-        })?;
-
-        mount(
-            Some(runtime_dir.as_path()),
-            rescue.as_path(),
-            None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REC,
-            None::<&str>,
-        )
-        .map_err(|err| {
-            let _ = std::fs::remove_dir_all(&rescue);
-            Error::Execution(format!(
-                "Failed to preserve AgentHarborFS interpose runtime {} before mounting isolated /tmp: {}",
-                runtime_dir.display(),
-                err
-            ))
-        })?;
-
-        Ok(Some((rescue, runtime_dir)))
-    }
-
-    fn tmp_preserve_rescue_root(&self) -> Result<std::path::PathBuf> {
-        for candidate in ["/var/tmp", "/dev/shm", "/run"] {
-            let path = std::path::PathBuf::from(candidate);
-            if path.is_dir() {
-                return Ok(path);
+            // Detach the rescue copies under the private /tmp: they are
+            // recursive binds of the host's `/run` entries, so leaving them
+            // would give the workload a second path to everything under
+            // `/run` — including the session IPC directories hidden below.
+            // The restored binds at the original paths are independent mounts
+            // (the tree is private), so detaching the rescue source is safe.
+            for (rescue, _) in &preserve_binds {
+                if let Err(e) =
+                    nix::mount::umount2(rescue.as_path(), nix::mount::MntFlags::MNT_DETACH)
+                {
+                    warn!(
+                        "Failed to detach preserve rescue {}: {}",
+                        rescue.display(),
+                        e
+                    );
+                } else {
+                    let _ = std::fs::remove_dir(rescue);
+                }
             }
         }
-        Err(Error::Execution(
-            "No usable non-/tmp directory is available to preserve AgentHarborFS interpose runtime"
-                .to_string(),
-        ))
-    }
 
-    fn restore_preserved_path_after_tmpfs(
-        &self,
-        rescue: &std::path::Path,
-        original: &std::path::Path,
-    ) -> Result<()> {
-        std::fs::create_dir_all(original).map_err(|err| {
-            Error::Execution(format!(
-                "Failed to recreate AgentHarborFS interpose runtime mountpoint {} after isolated /tmp: {}",
-                original.display(),
-                err
-            ))
-        })?;
-        mount(
-            Some(rescue),
-            original,
-            None::<&str>,
-            MsFlags::MS_MOVE,
-            None::<&str>,
-        )
-        .map_err(|err| {
-            Error::Execution(format!(
-                "Failed to restore AgentHarborFS interpose runtime {} after isolated /tmp: {}",
-                original.display(),
-                err
-            ))
-        })?;
-        let _ = std::fs::remove_dir(rescue);
+        // Static mode: hide blacklisted paths and the host session IPC
+        // directories (user bus, ssh-agent, ...), then seal the whole tree
+        // read-only and re-open exactly the planned writable areas. Dynamic
+        // mode seals only its configured read-only paths. This must be the
+        // last mount step: anything mounted after sealing would be writable.
+        self.hide_planned_paths(&plan, &mounted_overlays)?;
+        self.apply_sealing(&plan, &mounted_overlays)?;
+
         Ok(())
     }
 
@@ -3311,14 +3185,20 @@ mod tests {
             resolver_control_fd: None,
         };
 
+        let manager = ProcessManager::with_config(config);
         assert!(
-            !agentharborfs_overlay_target_is_under_tmp(&config),
-            "host-side AgentHarborFS source paths under /tmp are safe after the bind mount is established"
+            manager.private_tmp_enabled(),
+            "a source under /tmp keeps the private /tmp"
+        );
+        assert_eq!(
+            manager.sandbox_mount_targets(),
+            vec![std::path::PathBuf::from("/home/user/repo")],
+            "only the bind target is a sandbox mount; the host-side source under /tmp is not carried"
         );
     }
 
     #[test]
-    fn agentharborfs_target_under_tmp_disables_tmp_isolation() {
+    fn agentharborfs_target_under_tmp_is_carried_across_private_tmp() {
         let config = ProcessConfig {
             command: vec!["echo".to_string(), "test".to_string()],
             working_dir: Some("/tmp/repo".to_string()),
@@ -3341,9 +3221,13 @@ mod tests {
             resolver_control_fd: None,
         };
 
-        assert!(
-            agentharborfs_overlay_target_is_under_tmp(&config),
-            "mounting tmpfs on /tmp would hide a sandbox working directory under /tmp"
+        // agent-harbor#589: a working directory under /tmp no longer disables
+        // the private /tmp; the branch view mounted there is carried across it.
+        let manager = ProcessManager::with_config(config);
+        assert!(manager.private_tmp_enabled());
+        assert_eq!(
+            manager.sandbox_mount_targets(),
+            vec![std::path::PathBuf::from("/tmp/repo")]
         );
     }
 
