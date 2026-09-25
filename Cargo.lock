@@ -3637,6 +3637,7 @@ version = "0.6.1"
 dependencies = [
  "ah-cloud-bootstrap",
  "chrono",
+ "ci-skip-tracker",
  "fs2",
  "libc",
  "scopeguard",
@@ -3649,6 +3650,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+ "ureq 2.12.1",
  "which 7.0.3",
 ]
 
