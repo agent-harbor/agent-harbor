@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
@@ -88,7 +88,7 @@ jobs:
       - name: Test passwordless `sudo`
         run: sudo true
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main
@@ -114,7 +114,7 @@ jobs:
 
       - name: Upload pjdfstest logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pjdfstest-full
           path: ${{ env.PJDFS_LOG_DIR }}
