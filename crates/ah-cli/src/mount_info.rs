@@ -27,10 +27,15 @@ pub(crate) struct MountEntry {
     pub(crate) fs_type: String,
 }
 
+// Consumed only by the Linux arm of `detect_mount` (every other platform
+// returns `None`) and by this module's tests. Gated to match, so a macOS or
+// Windows build does not carry it as dead code, while the parsing and
+// selection tests below still run on every host.
 /// Decode the octal escapes the kernel applies to mount-table fields.
 ///
 /// `/proc/self/mounts` is whitespace-separated, so the kernel escapes any byte
 /// that would break that framing as `\` followed by three octal digits.
+#[cfg(any(target_os = "linux", test))]
 fn unescape_mount_field(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = String::with_capacity(field.len());
@@ -52,10 +57,12 @@ fn unescape_mount_field(field: &str) -> String {
     out
 }
 
+// Linux-only outside tests; see `unescape_mount_field`.
 /// Parse a Linux-style mount table.
 ///
 /// Split out from the file read so the selection logic can be unit-tested
 /// without depending on the host's real mount layout.
+#[cfg(any(target_os = "linux", test))]
 fn parse_mount_table(contents: &str) -> Vec<MountEntry> {
     contents
         .lines()
@@ -73,6 +80,7 @@ fn parse_mount_table(contents: &str) -> Vec<MountEntry> {
         .collect()
 }
 
+// Linux-only outside tests; see `unescape_mount_field`.
 /// Pick the entry whose mount point is the closest ancestor of `path`.
 ///
 /// The comparison is per path *component*, not textual. A textual prefix test
@@ -83,6 +91,7 @@ fn parse_mount_table(contents: &str) -> Vec<MountEntry> {
 ///
 /// `path` must already be canonical; symlinked or relative input cannot be
 /// attributed to a mount point reliably.
+#[cfg(any(target_os = "linux", test))]
 fn select_mount<'a>(entries: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
     entries
         .iter()
