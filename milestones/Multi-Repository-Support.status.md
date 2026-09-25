@@ -1,6 +1,6 @@
 # Multi-Repository Support — Implementation Status
 
-**Spec**: [Multi-Repository-Support.md](Multi-Repository-Support.md)
+**Spec**: [CLI-Repository-Selection.md](../specs/CLI-Repository-Selection.md)
 **Status**: � In Progress
 **Target**: R3 (Release 3)
 **Owner**: TBD
@@ -1570,7 +1570,7 @@ This status document tracks the implementation of multi-repository support in Ag
   - `ah-repo`: Low-level VCS operations (VcsRepo, VcsType, VcsError)
   - `ah-repo-providers`: Repository discovery + re-exports from `ah-repo`
   - Consumers use `ah-repo-providers` as a single dependency for all repository operations
-- **Documentation**: See [docs/ah-repo-consolidation-plan.md](../../docs/ah-repo-consolidation-plan.md) for full analysis
+- **Documentation**: See [docs/ah-repo-consolidation-plan.md](../docs/ah-repo-consolidation-plan.md) for full analysis
 - **Date**: 2026-01-26
 
 ### Future Enhancements (Post-Phase 8)

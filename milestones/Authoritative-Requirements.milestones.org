@@ -11,11 +11,11 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement the spec-driven capture of the developer's authoritative requirements: the SPEC_WRITING / quickspec / deepspec process emits Authoritative-Requirements.md (the developer's certain intent, verbatim or explicitly confirmed) and sets :origin: developer|agent provenance on features, per Spec-Writing.md §Provenance and Feature-Catalog.md. This is what the Manager Agent reads (not injected content) and treats with the authority of a direct developer instruction.
-  :related_specs: [[file:../specs/Spec-Writing.md][Spec Writing]], [[file:Feature-Catalog.md][Feature Catalog]], [[file:../specs/Glossary.md][Glossary]], [[file:../specs/Manager-Agent.md][Manager Agent]], [[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]]
+  :related_specs: [[file:../specs/Spec-Writing.md][Spec Writing]], [[file:../specs/Feature-Catalog.md][Feature Catalog]], [[file:../specs/Glossary.md][Glossary]], [[file:../specs/Manager-Agent.md][Manager Agent]], [[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]], [[file:Manager-Decision-Making.milestones.org][Manager Decision-Making Milestones]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]]
   :END:
 
   The specs for this already exist ([[file:../specs/Spec-Writing.md][Spec Writing]] §Provenance and the
-  =:origin:= property in [[file:Feature-Catalog.md][Feature Catalog]]); this initiative is the
+  =:origin:= property in [[file:../specs/Feature-Catalog.md][Feature Catalog]]); this initiative is the
   implementation in the spec-generation workflows. The Manager Decision-Making initiative
   depends on it (the Manager reads these files).
 

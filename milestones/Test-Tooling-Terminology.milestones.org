@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Disambiguate test tooling terminology across specs, code, and CLI. Split the mock-agent binary into two purpose-specific binaries. Rename LLM proxy modes clearly. Establish greppable code-style references for all test tools.
-  :related_specs: [[file:../specs/Glossary.md][Glossary.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]], [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]]
+  :related_specs: [[file:../specs/Glossary.md][Glossary.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]], [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]], [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]]
   :END:
 
   The current test tooling uses ambiguous names that conflate different modes of
@@ -207,6 +207,6 @@
 * References
   - [[file:../specs/Glossary.md][Glossary.md]] — Canonical terminology definitions
   - [[file:../specs/Scenario-Format.md][Scenario-Format.md]] — Scenario format spec with component architecture
-  - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — Unified E2E test design
+  - [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — Unified E2E test design
   - [[file:../specs/E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]] — Long-horizon E2E test design
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]] — ACP scenario test design
+  - [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP-Scenario-Test-Design.md]] — ACP scenario test design

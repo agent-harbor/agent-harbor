@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Fix remaining release workflow issues: AppImage, webui embedding, repo verification, tarball tooling, and repository index pages
-  :related_specs: [[file:Packaging.plan.org][Packaging.plan.org]], [[file:../../docs/Linux-Repository-Setup.md][Linux-Repository-Setup.md]]
+  :related_specs: [[file:Packaging.plan.org][Packaging.plan.org]], [[file:../docs/Linux-Repository-Setup.md][Linux-Repository-Setup.md]]
   :END:
 
   After the initial v0.2.0 release pipeline stabilization, several workarounds

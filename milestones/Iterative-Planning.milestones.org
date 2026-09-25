@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Replace the single-pass milestone generation in the current =ah plan= command with the iterative pattern documented in =ah-lib/guides/Iterative-Planning-Pattern.md=. Land the CLI flags, editor flow, workflow-command integration, REST contract extension, Loop-Driver execution mode, and frontend affordances that the spec at =specs/Iterative-Planning.md= defines. Eat our own dog food: this milestone file itself is produced and reviewed through the very pipeline it specifies.
-  :related_specs: [[file:../specs/Iterative-Planning.md][Iterative Planning CLI/REST Spec]], [[file:../../ah-lib/guides/Iterative-Planning-Pattern.md][Iterative Planning Pattern Guide]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone Files Format Spec]], [[file:../specs/Workflows.md][Workflow Commands Spec]], [[file:../specs/REST-Service/API.md][REST API Spec]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:../specs/Composable-Branch-Agent-Workflow.md][Composable Branch Agent Workflow]]
+  :related_specs: [[file:../specs/Iterative-Planning.md][Iterative Planning CLI/REST Spec]], [[file:../ah-lib/guides/Iterative-Planning-Pattern.md][Iterative Planning Pattern Guide]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files Format Spec]], [[file:../specs/Workflows.md][Workflow Commands Spec]], [[file:../specs/REST-Service/API.md][REST API Spec]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon Task Execution]], [[file:../specs/Composable-Branch-Agent-Workflow.md][Composable Branch Agent Workflow]]
   :END:
 
   This file plans the implementation of the iterative planning feature
@@ -1203,9 +1203,9 @@
 
   - [[file:../specs/Iterative-Planning.md][Iterative Planning CLI/REST Spec]]
     — the user-facing surface this implementation realises
-  - [[file:../../ah-lib/guides/Iterative-Planning-Pattern.md][Iterative Planning Pattern Guide]]
+  - [[file:../ah-lib/guides/Iterative-Planning-Pattern.md][Iterative Planning Pattern Guide]]
     — design rationale and operating principles
-  - [[file:../../ah-lib/specs/Milestones-Files.md][Milestone Files Format Spec]]
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files Format Spec]]
     — the output format =ah plan= produces and =ah lint= validates
   - [[file:../specs/Workflows.md][Workflow Commands Spec]] — the resolution
     rules =/plan= follows

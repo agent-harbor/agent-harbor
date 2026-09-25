@@ -13,7 +13,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Deliver an opt-in Active Proxy that can replace one complete technically invalid LLM output item with one deterministic authority-preserving correction before execution, while preserving coherent provider-shaped streams, agent/provider worldview convergence, prompt-cache economics, auditability, and the byte-identical off path; expose corrections through a language-neutral plugin ABI without putting arbitrary extension code in the proxy process.
-  :related_specs: [[file:../specs/Active-Proxy.md][Active-Proxy.md]], [[file:../specs/Active-Proxy-Subprocess-ADR.md][Active Proxy Subprocess ABI ADR]], [[file:LLM-API-Proxy-MITM.milestones.org][LLM-API-Proxy-MITM.milestones.org]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:../specs/Proxy-Driven-Command-Routing.md][Proxy-Driven-Command-Routing.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Extras.md][Extras.md]], [[file:../specs/Plugin-Framework.md][Plugin-Framework.md]], [[file:../specs/Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/Active-Proxy.md][Active-Proxy.md]], [[file:../specs/Active-Proxy-Subprocess-ADR.md][Active Proxy Subprocess ABI ADR]], [[file:LLM-API-Proxy-MITM.milestones.org][LLM-API-Proxy-MITM.milestones.org]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:../specs/Proxy-Driven-Command-Routing.md][Proxy-Driven-Command-Routing.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/Plugin-Framework.md][Plugin-Framework.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   The campaign makes one architectural choice up front: the stable external ABI
@@ -1125,7 +1125,7 @@
       and unchanged test bodies/deadlines. Both crates pass strict all-target
       clippy and package formatting. Detailed identities, restoration/harness
       qualifications, native evidence and final reference/closure checks are in
-      [[file:D:/ah/repro-support/active-proxy-m0-gate-logs/codex-agreement-review-20260911/review-report.org][the independent bounded review]].
+      the independent bounded review (=D:/ah/repro-support/active-proxy-m0-gate-logs/codex-agreement-review-20260911/review-report.org=).
     - All nine author hashes matched before review and after mutations; only
       this status changes permanently. Earlier accepted work remains intact.
       This does not qualify other Codex modes, actual Cargo fixture reports,
@@ -9340,7 +9340,7 @@
 
   - [[file:../specs/Active-Proxy-Subprocess-ADR.md][Active Proxy Subprocess ABI ADR]] — accepted M0 subprocess boundary, alternatives, threat model, cost envelope, and reopening criteria.
   - [[file:../specs/Active-Proxy.md][Active-Proxy.md]] — normative behavior, safety invariants, provider evidence, and acceptance criteria.
-  - [[file:../specs/Extras.md][Extras.md]] — unified package, provenance, enablement, options, and session-affecting classification.
+  - [[file:../specs/Extensions.md][Extensions.md]] — unified package, provenance, enablement, options, and session-affecting classification.
   - [[file:../specs/Plugin-Framework.md][Plugin-Framework.md]] — existing UI plugin protocol and process-host precedent; Active Proxy does not overload its frozen wire contract.
   - [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][Agent-Messaging-and-Presence-Adapters.md]] — any-language manifest, negotiation, transport, and sandbox discipline reused conceptually.
   - [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]] — placeholder boundary and trusted rehydration ordering.

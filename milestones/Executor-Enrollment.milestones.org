@@ -14,7 +14,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make executor enrollment a single per-host multiplexing daemon and make user→executor→verb authorization normative — a fixed named-verb permission set enforced on every executor-facing entry point against current DB membership, with every privileged decision pinned in a durable policy_decision_log.
-  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   Implementation plan for the round-3 [[file:../specs/Executor-Enrollment.md][Executor

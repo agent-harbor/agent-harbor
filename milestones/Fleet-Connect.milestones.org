@@ -14,7 +14,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make a machine join the user's fleet as a consequence of signing in rather than as a separate ceremony; reduce every remaining choice to two non-privileged resident-mode checkboxes ("Start Agent Harbor automatically when this computer starts" and "Let me start tasks on this computer from anywhere", both on by default); make the tray icon report the whole fleet once connected; and make `ah session attach` reach a live session's terminal on any machine in the fleet, tmux-style, with the server mediating.
-  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/User-Onboarding.md][User-Onboarding.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/CLI.md][CLI.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Session-Sharing.md][Session-Sharing.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint-Tier1-Launcher-PRD.md]], [[file:Milestones-Files.md][Milestones-Files.md]], [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/User-Onboarding.md][User-Onboarding.md]], [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]], [[file:../specs/CLI.md][CLI.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Session-Sharing.md][Session-Sharing.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Slint-Tier1-Launcher-PRD.md][Slint-Tier1-Launcher-PRD.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
   :END:
 
   Today a user who wants their own machine in their own fleet must have an
@@ -50,7 +50,7 @@
 
 ** Testing posture
 
-  Per [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing
+  Per [[file:../docs/contributors/Designing-Automated-Tests.md][Designing
   Automated Tests]], every milestone below lands a lowest-layer test *and* a
   higher-layer test in which **only the LLM is mocked**. Concretely, the
   integration tests in this plan boot a real `ah server`, a real per-user
@@ -2661,5 +2661,5 @@
     extension and rendering rules.
   - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] — `self-enroll`,
     `metrics/tokens?scope=`, `WS /sessions/{id}/terminal`.
-  - [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
     — the "mock only the LLM" rule this plan's integration tests follow.

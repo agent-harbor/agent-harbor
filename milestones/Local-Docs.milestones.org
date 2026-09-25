@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Build a comprehensive semantic documentation search tool that indexes all project dependencies from the Nix flake, supports incremental updates, and integrates with Zeal/Dash for CLI-based concept-to-API search
-  :related_specs: [[file:../../../flake.nix][flake.nix]], [[file:../../../Cargo.toml][Cargo.toml]], [[file:../../../package.json][package.json]]
+  :related_specs: [[file:../../flake.nix][flake.nix]], [[file:../Cargo.toml][Cargo.toml]], [[file:../package.json][package.json]]
   :END:
 
   Local-Docs aims to provide semantic search over ALL project documentation, with
@@ -524,7 +524,7 @@
     #+end_src
 
 *** Key Source Files
-    - [[file:../../../nix/devshell.nix][nix/devshell.nix]] - Development shell definition
+    - [[file:../nix/devshell.nix][nix/devshell.nix]] - Development shell definition
 
 *** References
     - [[https://github.com/sunaku/dasht][dasht GitHub]] - CLI for searching docsets
@@ -616,7 +616,7 @@
     Register in flake by adding to ~nix/packages.nix~ or similar.
 
 *** Key Source Files
-    - [[file:../../../nix/packages.nix][nix/packages.nix]] - Package derivations (doc2dash defined inline in perSystem let block)
+    - [[file:../nix/packages.nix][nix/packages.nix]] - Package derivations (doc2dash defined inline in perSystem let block)
 
 *** References
     - [[https://doc2dash.hynek.me/][doc2dash official documentation]]
@@ -705,7 +705,7 @@
     #+end_src
 
 *** Key Source Files
-    - [[file:../../../Cargo.toml][Cargo.toml]] - Workspace definition
+    - [[file:../Cargo.toml][Cargo.toml]] - Workspace definition
     - scripts/local-docs/build-rust-workspace-docset (to be created)
 
 *** References

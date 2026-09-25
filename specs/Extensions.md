@@ -65,11 +65,10 @@ website.
 
 An Extension is a manifest plus its payload. The manifest is
 source-format-neutral; the payload is whatever the pieces need.
-`extension.toml` is the canonical manifest filename, with automatic
-fallback discovery to `extra.toml` for backwards compatibility.
+`extension.toml` is the manifest filename.
 
 ```toml
-# extension.toml (or extra.toml)
+# extension.toml
 name = "figma-wireframing"
 version = "1.0.0"
 description = "Wireframe websites in Figma from a Website-IA."

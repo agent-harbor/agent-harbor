@@ -15,7 +15,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Build the commercial SaaS layer: user authentication, team/org management, Stripe billing (per-seat subscriptions + per-hour executor metering), invoice management, and managed executor provisioning — all cleanly separated from the open-source dashboard. The authoritative milestone content lives in the platform submodule.
-  :related_specs: [[file:../specs/Platform-Commercial.md][Platform-Commercial.md]], [[file:Platform-Hosted-Front-Door-and-Identity.md][Platform-Hosted-Front-Door-and-Identity.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]]
+  :related_specs: [[file:../specs/Platform-Commercial.md][Platform-Commercial.md]], [[file:../platform/specs/Platform-Hosted-Front-Door-and-Identity.md][Platform-Hosted-Front-Door-and-Identity.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]]
   :END:
 
   The authoritative milestone tracking for the Platform Commercial Features

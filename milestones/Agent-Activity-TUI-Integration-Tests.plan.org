@@ -824,4 +824,4 @@
   - [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] - Product requirements
   - [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]] - Command tracing design
   - [[file:../specs/Scenario-Format.md][Scenario-Format.md]] - Scenario file format specification
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][acp-client-runs-scenario/ACP-Scenario-Test-Design.md]] - E2E test infrastructure design
+  - [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][acp-client-runs-scenario/ACP-Scenario-Test-Design.md]] - E2E test infrastructure design

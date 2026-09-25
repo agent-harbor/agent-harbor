@@ -1025,7 +1025,7 @@ M11 (Unified CLI)  ────────┤       │
 
 **Motivation**: Validate the complete multi-OS fleet testing flow end-to-end, from REST API task creation through leader execution and follower synchronization to aggregated results. This test exercises all components together: access point, executor enrollment, REST API, Mutagen sync, SSH-over-CONNECT, and run-everywhere command dispatch.
 
-**Design Document**: See [`tests/fleet-e2e/Fleet-E2E-Test-Design.md`](../../tests/fleet-e2e/Fleet-E2E-Test-Design.md) for detailed architecture.
+**Design Document**: See [`tests/fleet-e2e/Fleet-E2E-Test-Design.md`](../tests/fleet-e2e/Fleet-E2E-Test-Design.md) for detailed architecture.
 
 **Prerequisites**:
 

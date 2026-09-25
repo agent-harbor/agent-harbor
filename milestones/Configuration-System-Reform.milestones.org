@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make orgs/people/grants definable through the standard configuration system; add a database configuration source that mirrors the layered model at org/team, workspace, and repository scopes with named per-subsystem fragments; generalize non-overridable "pins" so any layer can constrain the layers above it; and expose a commercial-WebUI projection for editing the org-level org/people/grants fragment. Remove the standalone .ah/org/org.toml document.
-  :related_specs: [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Organizational-Context.md][Organizational-Context.md]], [[file:Platform-Commercial.milestones.org][Platform-Commercial.milestones.org]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Organizational-Context.md][Organizational-Context.md]], [[file:Platform-Commercial.milestones.org][Platform-Commercial.milestones.org]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   This initiative reforms the configuration system in two connected ways.
@@ -477,4 +477,4 @@
 * References
   - [[file:../specs/Configuration.md][Configuration.md]] — normative configuration model (precedence, generalized pins, database source, file-reference schemes, org sections)
   - [[file:../specs/Organizational-Context.md][Organizational-Context.md]] — authority model consuming the org configuration
-  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone file format
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — milestone file format

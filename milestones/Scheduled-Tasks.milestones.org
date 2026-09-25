@@ -779,7 +779,7 @@
 
 *** Notes / deferrals
     - The daily-cron wiring that triggers
-      [[file:../../crates/ah-scheduled-tasks-runtime/src/retention.rs][=reap_history=]]
+      [[file:../crates/ah-scheduled-tasks-runtime/src/retention.rs][=reap_history=]]
       once per day is NOT part of S.5; the function is exercised
       directly by tests + a unit test for the
       =HistoryReaperStats= record.  S.6 / S.7 wires the cron.
@@ -962,7 +962,7 @@
 
 *** Deliverables
     - New crate =ah-scheduled-tasks-tools= exposing
-      [[file:../../crates/ah-scheduled-tasks-tools/src/lib.rs][=ScheduledTaskTools=]],
+      [[file:../crates/ah-scheduled-tasks-tools/src/lib.rs][=ScheduledTaskTools=]],
       a typed Rust API the manager agent invokes in-process.  Each
       method maps 1:1 to the matching =manager.scheduled_task.*= tool
       and the REST surface's request / response shapes (so a future
@@ -978,7 +978,7 @@
       - =manager.scheduled_task.show_runs= → =ScheduledTaskTools::show_runs=
       - =manager.scheduled_task.cancel_run= → =ScheduledTaskTools::cancel_run=
       - =manager.scheduled_task.parse_natural= → =ScheduledTaskTools::parse_natural=
-    - New module [[file:../../crates/ah-scheduled-tasks-parser/src/natural.rs][=ah_scheduled_tasks_parser::natural::parse_natural=]]
+    - New module [[file:../crates/ah-scheduled-tasks-parser/src/natural.rs][=ah_scheduled_tasks_parser::natural::parse_natural=]]
       implementing the natural-language grammar.  Recognised forms:
       - Preset aliases: =@hourly=, =@daily= (and =@midnight=),
         =@weekly=, =@monthly=, =@yearly= (and =@annually=).
@@ -1001,7 +1001,7 @@
       echoed in =natural_language_hint=.
     - =ScheduledTaskTools::parse_natural= adds the next 5 fires
       preview and the human-readable echo
-      ([[file:../../crates/ah-scheduled-tasks-tools/src/lib.rs][=describe_spec=]])
+      ([[file:../crates/ah-scheduled-tasks-tools/src/lib.rs][=describe_spec=]])
       the spec calls for ("e.g. Runs every weekday at 9:00 AM
       Berlin time").
     - =ScheduledTaskTools::show= bundles the configuration + next
@@ -1131,16 +1131,16 @@
       post-Phase-S follow-on (June 2026) closed this entry.  The
       missing piece was the manager-agent tool runtime crate itself;
       that crate now lives at
-      [[file:../../crates/ah-manager-agent/src/lib.rs][=ah-manager-agent=]]
-      (carrying the [[file:../../crates/ah-manager-agent/src/lib.rs][=Tool= trait, =ToolContext=,
+      [[file:../crates/ah-manager-agent/src/lib.rs][=ah-manager-agent=]]
+      (carrying the [[file:../crates/ah-manager-agent/src/lib.rs][=Tool= trait, =ToolContext=,
       =ManagerAgentToolRegistry=]] surface).  The companion shim that
       registers every =manager.scheduled_task.*= tool against a
-      [[file:../../crates/ah-manager-agent/src/lib.rs][=ManagerAgentToolRegistry=]]
+      [[file:../crates/ah-manager-agent/src/lib.rs][=ManagerAgentToolRegistry=]]
       lives at
-      [[file:../../crates/ah-scheduled-tasks-tools/src/manager_shim.rs][=ah-scheduled-tasks-tools::manager_shim=]].
-      The shim exposes one [[file:../../crates/ah-manager-agent/src/lib.rs][=Tool=]] implementation per
-      method on [[file:../../crates/ah-scheduled-tasks-tools/src/lib.rs][=ScheduledTaskTools=]] plus a
-      [[file:../../crates/ah-scheduled-tasks-tools/src/manager_shim.rs][=register_all=]] helper that wires every tool into the registry
+      [[file:../crates/ah-scheduled-tasks-tools/src/manager_shim.rs][=ah-scheduled-tasks-tools::manager_shim=]].
+      The shim exposes one [[file:../crates/ah-manager-agent/src/lib.rs][=Tool=]] implementation per
+      method on [[file:../crates/ah-scheduled-tasks-tools/src/lib.rs][=ScheduledTaskTools=]] plus a
+      [[file:../crates/ah-scheduled-tasks-tools/src/manager_shim.rs][=register_all=]] helper that wires every tool into the registry
       in one call; the shim contains no business logic (parameter +
       return marshalling only).  Verification:
       =registry_dispatch_routes_by_name=,
@@ -1149,7 +1149,7 @@
       =registry_context_carries_optional_fields=,
       =registry_propagates_tool_errors=,
       =registry_context_accepts_notification_router=
-      ([[file:../../crates/ah-manager-agent/tests/registry_integration.rs][=crates/ah-manager-agent/tests/registry_integration.rs=]]);
+      ([[file:../crates/ah-manager-agent/tests/registry_integration.rs][=crates/ah-manager-agent/tests/registry_integration.rs=]]);
       =manager_create_tool_dispatches_to_underlying_api=,
       =manager_list_tool_returns_descriptors_after_create=,
       =manager_show_tool_bundles_config_and_recent_runs=,
@@ -1164,7 +1164,7 @@
       =tools_registered_via_register_all_have_correct_names=,
       =manager_show_unknown_id_returns_not_found=,
       =manager_create_with_empty_name_returns_invalid_input=
-      ([[file:../../crates/ah-scheduled-tasks-tools/tests/manager_shim_integration.rs][=crates/ah-scheduled-tasks-tools/tests/manager_shim_integration.rs=]]).
+      ([[file:../crates/ah-scheduled-tasks-tools/tests/manager_shim_integration.rs][=crates/ah-scheduled-tasks-tools/tests/manager_shim_integration.rs=]]).
 
 ** S.8: WebUI + TUI integration
    :PROPERTIES:
@@ -1303,15 +1303,15 @@
       Wave D of S.8 (June 2026) closed this entry.  The list page
       lives at =/scheduled-tasks= and the detail page at
       =/scheduled-tasks/:id=; both are driven by pure ViewModels
-      ([[file:../../webui/shared/src/viewmodel/scheduled-tasks-list-vm.ts][ScheduledTasksListVM]],
-      [[file:../../webui/shared/src/viewmodel/scheduled-task-detail-vm.ts][ScheduledTaskDetailVM]])
+      ([[file:../webui/shared/src/viewmodel/scheduled-tasks-list-vm.ts][ScheduledTasksListVM]],
+      [[file:../webui/shared/src/viewmodel/scheduled-task-detail-vm.ts][ScheduledTaskDetailVM]])
       that wrap the extended
-      [[file:../../webui/shared/src/services/scheduled-tasks-client.ts][ScheduledTasksClient]]
+      [[file:../webui/shared/src/services/scheduled-tasks-client.ts][ScheduledTasksClient]]
       surface (=listScheduledTasks=, =getScheduledTask=, =listRuns=,
       =pauseScheduledTask=, =resumeScheduledTask=,
       =triggerScheduledTask=, =deleteScheduledTask=, =cancelRun=).
-      Components ([[file:../../webui/shared/src/components/scheduled-tasks/ScheduledTasksList.tsx][ScheduledTasksList]],
-      [[file:../../webui/shared/src/components/scheduled-tasks/ScheduledTaskDetail.tsx][ScheduledTaskDetail]])
+      Components ([[file:../webui/shared/src/components/scheduled-tasks/ScheduledTasksList.tsx][ScheduledTasksList]],
+      [[file:../webui/shared/src/components/scheduled-tasks/ScheduledTaskDetail.tsx][ScheduledTaskDetail]])
       carry the =data-testid= attributes the Playwright pass keys
       on (=scheduled-tasks-list=, =scheduled-task-row-{id}=,
       =pause-button-{id}=, =resume-button-{id}=,
@@ -1323,7 +1323,7 @@
       end-to-end against a mocked client.
       Playwright pass for the dashboard page [SHIPPED]: Wave G of
       S.8 (June 2026) added
-      [[file:../../webui/e2e-tests/tests/scheduled-tasks-dashboard.spec.ts][scheduled-tasks-dashboard.spec.ts]] with seven cases that
+      [[file:../webui/e2e-tests/tests/scheduled-tasks-dashboard.spec.ts][scheduled-tasks-dashboard.spec.ts]] with seven cases that
       drive the list + detail pages end-to-end through =page.route=
       interception:
       =e2e_scheduled_tasks_list_renders_seeded_rows=,
@@ -1351,12 +1351,12 @@
       main menu [SHIPPED]: Wave D of S.8 (June 2026) closed this
       entry.  The =ModalState= enum gained a =ScheduledTasks=
       variant; the dashboard ViewModel
-      ([[file:../../crates/ah-tui/src/view_model/agents_selector_model.rs][open_scheduled_tasks / set_scheduled_tasks_rows /
+      ([[file:../crates/ah-tui/src/view_model/agents_selector_model.rs][open_scheduled_tasks / set_scheduled_tasks_rows /
       scheduled_tasks_key_to_action / scheduled_tasks_select_delta]])
       exposes a small Wave-D-specific surface that delegates to the
-      existing [[file:../../crates/ah-tui/src/scheduled_tasks.rs][scheduled_tasks]] module's pure render helpers + key
+      existing [[file:../crates/ah-tui/src/scheduled_tasks.rs][scheduled_tasks]] module's pure render helpers + key
       mapper.  The modal renderer in
-      [[file:../../crates/ah-tui/src/view/modals.rs][view/modals.rs]] paints the list + help footer when
+      [[file:../crates/ah-tui/src/view/modals.rs][view/modals.rs]] paints the list + help footer when
       =ModalState::ScheduledTasks= is active; the dashboard's
       footer-shortcut catalog gained an entry surfacing
       DismissOverlay + navigation keys for the view.  Coverage:
@@ -1374,15 +1374,15 @@
       task whose =task_payload_json= carries a sentinel
       ={"kind": "system.audit_log_reap", "retention_days": 90}=.
       The Phase S
-      [[file:../../crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs][RestFireDispatcher]] grew a new
+      [[file:../crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs][RestFireDispatcher]] grew a new
       =SystemTaskHandler= trait + =with_system_task_handler=
       attachment point; the REST server installs an
-      [[file:../../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][AuditLogReapHandler]] that recognises the sentinel and
+      [[file:../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][AuditLogReapHandler]] that recognises the sentinel and
       runs the reaper in-process via
-      [[file:../../crates/ah-delegated-agent-session/src/audit_log_reaper.rs][audit_log_reap_run_for_tenant]] (which loops the
+      [[file:../crates/ah-delegated-agent-session/src/audit_log_reaper.rs][audit_log_reap_run_for_tenant]] (which loops the
       tenant's agents and calls the F.13 store-layer helper).
       The canonical row is seeded at server startup via
-      [[file:../../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][ensure_audit_log_reap_seeded]]; idempotent on restart
+      [[file:../crates/ah-rest-server/src/scheduled_task_system_handlers.rs][ensure_audit_log_reap_seeded]]; idempotent on restart
       via the fixed id =system-audit-log-reap-daily=.  This
       convention is open-ended: future system tasks register the
       same way (sentinel payload kind + handler match), avoiding

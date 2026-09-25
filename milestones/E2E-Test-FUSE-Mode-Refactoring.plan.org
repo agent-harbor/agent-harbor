@@ -831,7 +831,7 @@
    - [[file:../specs/Repository-Layout.md][Repository-Layout.md]] - Crate organization and naming
 
 ** Current Implementation (to be refactored)
-   - [[file:../../crates/agentharborfs-interpose-e2e-tests/src/mac/test_helper_macos.rs][test_helper_macos.rs]] - Current test helper with ~50 commands
-   - [[file:../../crates/agentharborfs-interpose-e2e-tests/src/lib.rs][agentharborfs-interpose-e2e-tests/lib.rs]] - Current interpose test infrastructure
-   - [[file:../../tests/fs-snapshots-test-harness/src/agentharborfs.rs][fs-snapshots-test-harness/agentharborfs.rs]] - Existing FuseHarness implementation
-   - [[file:../../crates/agentharborfs-fuse-host/src/main.rs][agentharborfs-fuse-host/main.rs]] - FUSE host binary (for standalone mode)
+   - [[file:../crates/agentharborfs-test-helper/src/file_ops.rs][file_ops.rs]] - Current test helper with ~50 commands
+   - [[file:../crates/agentharborfs-e2e-tests/src/lib.rs][agentharborfs-e2e-tests/lib.rs]] - Current interpose test infrastructure
+   - [[file:../tests/fs-snapshots-test-harness/src/agentharborfs.rs][fs-snapshots-test-harness/agentharborfs.rs]] - Existing FuseHarness implementation
+   - [[file:../crates/agentharborfs-fuse-host/src/main.rs][agentharborfs-fuse-host/main.rs]] - FUSE host binary (for standalone mode)

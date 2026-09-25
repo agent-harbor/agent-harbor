@@ -12,7 +12,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Achieve full Grok Build CLI (`grok`) support in every Agent Harbor integration surface at parity with tier-1 agents (Claude Code, Codex, Gemini, Cursor) and tier-2 agents (OpenCode, Goose): core adapter, credentials management (add/import/reauth/reload/fault switching), monitoring/MITM/AHR fusion, session forking/time-travel, all E2E matrices, REST/TUI/WebUI catalog, health/models CLI, Nix packaging, and documentation.
-  :related_specs: [[file:../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]], [[file:LLM-API-Proxy-MITM.status.md][LLM API Proxy MITM Status]], [[file:../specs/Credentials-Management.md][Credentials Management]], [[file:../specs/Credentials-Integration-Guide.md][Credentials Integration Guide]], [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection and Credential Switching]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]], [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:../specs/CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]], [[file:OpenCode-Integration.plan.org][OpenCode Integration (reference campaign)]], [[file:ACP-Test-Matrix-Refactor.plan.org][ACP Test Matrix Refactor]], [[file:Outbound-Secret-Shielding.milestones.org][Outbound Secret Shielding]], [[file:agent-harbor-public/ah-lib/specs/Milestones-Files.md][Milestones Files Specification]]
+  :related_specs: [[file:../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]], [[file:LLM-API-Proxy-MITM.status.md][LLM API Proxy MITM Status]], [[file:../specs/Credentials-Management.md][Credentials Management]], [[file:../specs/Credentials-Integration-Guide.md][Credentials Integration Guide]], [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection and Credential Switching]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]], [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:../specs/CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]], [[file:OpenCode-Integration.plan.org][OpenCode Integration (reference campaign)]], [[file:ACP-Test-Matrix-Refactor.plan.org][ACP Test Matrix Refactor]], [[file:Outbound-Secret-Shielding.milestones.org][Outbound Secret Shielding]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones Files Specification]]
   :END:
 
   Grok Build CLI is xAI's terminal coding agent (`grok`, currently v0.2.x). It is
@@ -966,7 +966,7 @@
    campaign sign-off.
 
 *** Deliverables
-    - [X] Update [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] tables (execution modes, matchers, session paths)
+    - [X] Update [[file:../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] tables (execution modes, matchers, session paths)
     - [X] Update agent integration architecture "Agents using Native TUI Mode" list
     - [X] Finalize =specs/3rd-Party-Agents/Grok-Build.md= with implementation findings
     - [X] Update [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]] agent-specific table with Grok session format and timing
@@ -1091,7 +1091,7 @@
 
 * References
 
-  - [[file:../../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]] — contributor onboarding guide (sections 1–17 + Appendix 1 parity checklist); Appendix 3 milestone template aligns with this campaign's M0–M20 numbering
+  - [[file:../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]] — contributor onboarding guide (sections 1–17 + Appendix 1 parity checklist); Appendix 3 milestone template aligns with this campaign's M0–M20 numbering
   - [[file:OpenCode-Integration.plan.org][OpenCode Integration]] — closest completed reference campaign (ACP-first + Native TUI matrix)
   - [[file:ACP-Test-Matrix-Refactor.plan.org][ACP Test Matrix Refactor]] — matrix infrastructure Grok will plug into
   - [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]] — =ah grok= launcher test patterns

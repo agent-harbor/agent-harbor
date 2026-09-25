@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement the full multi-phase unified E2E test where the test orchestrator sends ONE prompt and the production code (access point, loop driver, agents, fleet) handles everything else — mocking only the LLM via the proxy
-  :related_specs: [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]], [[file:../specs/CLI.md][CLI.md]]
+  :related_specs: [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]], [[file:../specs/CLI.md][CLI.md]]
   :END:
 
   The test sends a single prompt via the REST API with =taskExecutor: "agent-harbor"=
@@ -630,9 +630,9 @@
     - tests/unified-e2e/tests/milestone_api.rs (integration tests)
 
 * References
-  - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — Overall E2E test design
+  - [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — Overall E2E test design
   - [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — Loop driver architecture
   - [[file:../specs/E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]] — Existing E2E test patterns
-  - [[file:../../crates/ah-core/src/task_executor.rs][task_executor.rs]] — AgentHarborExecutor
-  - [[file:../../crates/ah-core/src/nodejs_interpreter.rs][nodejs_interpreter.rs]] — Node.js/Electron resolution
-  - [[file:../../packages/loop-driver/src/index.ts][loop-driver/index.ts]] — TypeScript loop driver entry point
+  - [[file:../crates/ah-core/src/task_executor.rs][task_executor.rs]] — AgentHarborExecutor
+  - [[file:../crates/ah-core/src/nodejs_interpreter.rs][nodejs_interpreter.rs]] — Node.js/Electron resolution
+  - [[file:../packages/loop-driver/src/index.ts][loop-driver/index.ts]] — TypeScript loop driver entry point

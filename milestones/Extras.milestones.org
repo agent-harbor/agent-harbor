@@ -18,7 +18,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let a user define a named "Extra" once and reuse it across machines, workspaces, and agents. An Extra bundles any of: skill files, MCP servers, plugins/extensions, and the credentials those pieces require. Agent Harbor translates one source-format-neutral Extra into each agent's native format (Claude Code `.claude/skills` + `.mcp.json`, Cursor `.cursor/mcp.json`, Goose `--with-extension`, Codex `config.toml`), consulting the Agent-Capability-Model for feasibility and surfacing honest "unsupported" results rather than silently dropping pieces. Store Extra credentials as sealed vault objects (per-secret DEK; syncs, shares, rotates) — the Figma PAT/OAuth is the first credential type beyond agent logins. Let users set a default Extra set per workspace and per repository (repo defaults inherited by every workspace including that repo) and add/remove Extras per task via `--with`/`--without` launch flags, resolved after the config layers merge; because Extras carry code execution, network egress, and secret access, classify Extra grants as security-critical and clamp privileged additions under the monotonic policy floor while letting removals/narrowing always win. Resolve the effective Extra set and inject its artifacts + credentials at agent launch. Distribute and discover Extras through an Extras Marketplace on the website — signed, versioned, capability-audited, gated by `publication.approve` for outward publishing.
-  :related_specs: [[file:../specs/Extras.md][Extras — Design]], [[file:../specs/Credentials-Management.md][Credentials Management]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Agent-Capability-Model.md][Agent Capability Model]], [[file:../specs/Organizational-Context.md][Organizational Context]], [[file:../specs/Inbound-Agent-Policies.md][Inbound Agent Policies]], [[file:Milestones-Files.md][Milestone Files Specification]]
+  :related_specs: [[file:../specs/Extensions.md][Extras — Design]], [[file:../specs/Credentials-Management.md][Credentials Management]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Agent-Capability-Model.md][Agent Capability Model]], [[file:../specs/Organizational-Context.md][Organizational Context]], [[file:../specs/Inbound-Agent-Policies.md][Inbound Agent Policies]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files Specification]]
   :END:
 
   An "Extra" is deliberately distinct from the Agent-Capability-Model
@@ -2378,7 +2378,7 @@
       Plugin-Framework install/enable reduces to the one `extra.toml`
       install path (cross-referenced from `Plugin-Framework.milestones.org`).
     - [X] Keep the system specs in sync: the superset manifest end-state is
-      defined in [[file:../specs/Extras.md][Extras.md]] §"The superset manifest — one
+      defined in [[file:../specs/Extensions.md][Extras.md]] §"The superset manifest — one
       workspace add-on unit" and §"One Extra, agent pieces + workspace
       surfaces".
 
@@ -2472,7 +2472,7 @@
     - [X] Keep the system specs in sync: the `extras` fragment usage +
       per-extra keys (enablement, options, disabled state) are defined in
       [[file:../specs/Configuration.md][Configuration.md]] §"`[extras]` Section" and
-      [[file:../specs/Extras.md][Extras.md]] §"Configuration-Backed Enablement"; the
+      [[file:../specs/Extensions.md][Extras.md]] §"Configuration-Backed Enablement"; the
       no-bespoke-tables note in
       [[file:../specs/Proposed-Database-Schema.md][Proposed-Database-Schema.md]] §12.
 
@@ -2544,7 +2544,7 @@
       Extras resolve per-`(org, workspace)` and are always-on for that
       workspace's surfaces. `affects_sessions` is manifest-derived, not config.
     - [X] Keep the system specs in sync: the resolution end-state is defined in
-      [[file:../specs/Extras.md][Extras.md]] §"Enablement Resolution" and the config
+      [[file:../specs/Extensions.md][Extras.md]] §"Enablement Resolution" and the config
       model in [[file:../specs/Configuration.md][Configuration.md]] §"`[extras]`
       Section" (per-extra keys, pins, disabled-state as pinned fragment keys).
 
@@ -2699,7 +2699,7 @@
       (`CreateTaskRequest.extras.roles`), and
       [[file:../specs/Configuration.md][Configuration.md]] §"`[extras]` Section"
       (review-role Extra sets) + §"Per-Role & Sub-Agent Extras" in
-      [[file:../specs/Extras.md][Extras.md]].
+      [[file:../specs/Extensions.md][Extras.md]].
 
 *** Verification
     - test_name: verify_review_agent_carries_own_extras
@@ -2768,7 +2768,7 @@
       defined in [[file:../specs/REST-Service/API.md][API.md]] §"Config Reload"
       (`POST /api/v1/config/reload`, per-subsystem effects incl. the
       marketplace added/removed diff), [[file:../specs/CLI.md][CLI.md]] §"`ah admin
-      reload`", and [[file:../specs/Extras.md][Extras.md]] §"Catalog management via the
+      reload`", and [[file:../specs/Extensions.md][Extras.md]] §"Catalog management via the
       general config reload".
 
 *** Verification
@@ -2834,7 +2834,7 @@
       [[file:../specs/REST-Service/API.md][API.md]] §Extras (disabled state +
       `remediation` / `remediationFile` in the enablement response),
       [[file:../specs/Feature-Catalog-WebUI.md][Feature-Catalog-WebUI.md]]
-      §"Disabled-Extra Card & Remediation", and [[file:../specs/Extras.md][Extras.md]]
+      §"Disabled-Extra Card & Remediation", and [[file:../specs/Extensions.md][Extras.md]]
       §"Removal → Disabled State & Remediation".
 
 *** Verification
@@ -2878,7 +2878,7 @@
    supersedes the EX5 per-task toggle deliverable that stayed
    `partially_completed`. The definitive WebUI surface, endpoint, and
    OSS/commercial gating spec is
-   [[file:../specs/Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]].
+   [[file:../specs/Extensions-Marketplace-WebUI.md][../specs/Extensions-Marketplace-WebUI.md]].
 
 *** Deliverables
     - [X] WebUI Marketplace-install: browse the reloadable catalog (EX15)
@@ -2901,7 +2901,7 @@
       `routes/(app)/settings.tsx`.)
     - [X] RE-GATE `portal/marketplace.tsx` per the OSS/commercial boundary
       defined in
-      [[file:../specs/Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]]: the
+      [[file:../specs/Extensions-Marketplace-WebUI.md][../specs/Extensions-Marketplace-WebUI.md]]: the
       OSS marketplace framework (browse / install / enable-disable of free &
       OSS Extras, options + default editors, launch toggle, disabled card,
       self-hosted-admin catalog management) renders in the OSS edition, and
@@ -2914,7 +2914,7 @@
       `setExtraOptions`/`browseMarketplace` mirrored onto the Effect client);
       the TUI mirrors the default editors
       (`crates/ah-tui/src/view_model/extras_defaults.rs`).
-    - [X] Keep [[file:../specs/Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]]
+    - [X] Keep [[file:../specs/Extensions-Marketplace-WebUI.md][../specs/Extensions-Marketplace-WebUI.md]]
       in sync as the definitive WebUI Marketplace spec (screens, endpoints,
       schema-driven forms, and the OSS/commercial boundary) whenever the
       surfaces or their gating change.
@@ -3548,13 +3548,13 @@
 
 *** Implementation Details
     The definitive screen contract is
-    [[file:Extras-Marketplace-WebUI.md][Extras-Marketplace-WebUI.md]] and the
-    tabbed Inbox behavior is mirrored in [[file:WebUI-PRD.md][WebUI-PRD.md]].
+    [[file:../specs/Extensions-Marketplace-WebUI.md][../specs/Extensions-Marketplace-WebUI.md]] and the
+    tabbed Inbox behavior is mirrored in [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]].
     Use the shared REST client and Notification Routing state; do not fork update
     state into component-local storage.
 
 * References
-  - [[file:../specs/Extras.md][Extras — Design]] — the design this plan implements.
+  - [[file:../specs/Extensions.md][Extras — Design]] — the design this plan implements.
   - [[file:../specs/Credentials-Management.md][Credentials Management]] and [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform Login and Credential Sync]] — the encrypted vault EX1 extends (no new crypto).
   - [[file:../specs/Configuration.md][Configuration]] — the layering + monotonic policy floor EX3 builds on ([[file:../specs/configuration-keys-inventory.md][configuration keys inventory]]).
   - [[file:../specs/Agent-Capability-Model.md][Agent Capability Model]] — consumed by EX2 for per-agent feasibility (distinct registry; same word).

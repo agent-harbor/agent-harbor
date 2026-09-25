@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Integrate OpenCode into Agent Harbor with full ACP mode support and Native TUI mode fallback
-  :related_specs: [[file:../specs/3rd-Party-Agents/OpenCode.md][Agent Spec]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../specs/Credentials-Management.md][Credentials Management]]
+  :related_specs: [[file:../specs/3rd-Party-Agents/OpenCode.md][Agent Spec]], [[file:../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../specs/Credentials-Management.md][Credentials Management]]
   :END:
 
   This initiative tracks the integration of OpenCode into Agent Harbor.
@@ -679,9 +679,9 @@
 * Cross-Spec Dependencies
 
   - [[file:../specs/Credentials-Management.md][Credentials-Management.md]]: Credential storage architecture and CLI commands
-  - [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]]: Native TUI mode event capture pipeline (M7-M8)
+  - [[file:../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]]: Native TUI mode event capture pipeline (M7-M8)
   - [[file:../specs/Scenario-Format.md][Scenario-Format.md]]: YAML scenario format for E2E tests
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]]: "Mock only the LLM" testing approach
+  - [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]]: "Mock only the LLM" testing approach
   - [[file:../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]]: Template for agent spec documents
 
 * Key Implementation References
