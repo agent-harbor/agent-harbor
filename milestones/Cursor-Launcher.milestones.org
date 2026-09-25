@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Let users run Cursor from Agent Harbor exactly like other agents while honouring the three GUI-IDE requirements specced in Antigravity-Launcher.md (Shared GUI-IDE launcher concerns) - (1) launch composes through `ah branch create --exec` / `ah agent fs branch exec` so the launcher inherits the branch workspace instead of re-implementing cwd handling; (2) the session must never land in a pre-existing IDE window: force a new window (`cursor -n`, optionally a dedicated `--user-data-dir` instance), then VERIFY via desktop-automation accessibility queries that the focused window belongs to the branch workspace before any prompt delivery, treating the deeplink's undocumented workspace= routing (basename match, silent fallback to current window) as an optimization only; (3) because Cursor deeplinks deliberately only pre-fill the prompt, automate the final submit through `ah desktop` after reading back the composer content. Add the headless cursor-agent adapter as the fully programmable path (initial prompt as argv, stream-json event capture, --resume follow-ups, GUI pickup later). Translate Extras into Cursor's native MCP config (~/.cursor/mcp.json global, .cursor/mcp.json per-project, `cursor --add-mcp`) and investigate skills via ~/.cursor/skills-cursor and .cursor/rules. Pin tested versions and keep all private-surface touchpoints (deeplink handler behaviour, cursor-agent output) in one module guarded by fixtures.
-  :related_specs: [[file:../specs/Cursor-Launcher.md][Cursor Launcher — Research & Design]], [[file:../specs/Antigravity-Launcher.md][Antigravity Launcher — Shared GUI-IDE Launcher Concerns]], [[file:../specs/CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers Milestones]], [[file:../specs/Computer-Use/Computer-Use.md][Computer Use Automation]], [[file:../specs/Extras.md][Extras — Design]], [[file:../specs/Agent-Capability-Model.md][Agent Capability Model]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:Milestones-Files.md][Milestone Files Specification]]
+  :related_specs: [[file:../specs/Cursor-Launcher.md][Cursor Launcher — Research & Design]], [[file:../specs/Antigravity-Launcher.md][Antigravity Launcher — Shared GUI-IDE Launcher Concerns]], [[file:../specs/CLI.md][CLI]], [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers Milestones]], [[file:../specs/Computer-Use/Computer-Use.md][Computer Use Automation]], [[file:../specs/Extensions.md][Extensions — Design]], [[file:../specs/Agent-Capability-Model.md][Agent Capability Model]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files Specification]]
   :END:
 
 * Corrections (2026-08-01)
@@ -273,20 +273,20 @@
    :complexity: medium
    :END:
 
-   Extend the Extras translation layer (Extras.md) with Cursor
+   Extend the Extensions translation layer (Extensions.md) with Cursor
    targets: MCP servers into `.cursor/mcp.json` (per-project, the
    AH-preferred scope since it lands inside the branch workspace) or
    `~/.cursor/mcp.json`/`cursor --add-mcp` for user scope; rules into
    `.cursor/rules`; investigate skills via the observed
    `~/.cursor/skills-cursor/` directory and report honestly if the
-   format is closed. `--with`/`--without` behave per Extras
+   format is closed. `--with`/`--without` behave per Extensions
    conventions on both the GUI and headless paths (`--approve-mcps`
    for headless runs).
 
 *** Deliverables
     - [x] MCP writer for `.cursor/mcp.json` (merge-not-clobber) +
       user-scope path via `--add-mcp`; translation-table row for
-      Cursor in Extras.md.
+      Cursor in Extensions.md.
     - [x] Rules translation into `.cursor/rules` where an Extra
       carries agent instructions.
     - [x] Skills feasibility verdict for skills-cursor; capability
@@ -343,6 +343,6 @@
   - [[file:../specs/Antigravity-Launcher.md][Antigravity Launcher]] — Shared GUI-IDE launcher concerns (branch exec, window isolation, desktop-automation submit)
   - [[file:../specs/CLI.md][CLI]] — Direct Agent Launchers (section 20), `ah branch create --exec`, `ah agent fs branch exec`, `ah session prompt`
   - [[file:../specs/Computer-Use/Computer-Use.md][Computer Use Automation]] (`ah desktop`) and [[file:Computer-Use/Computer-Use.milestones.org][its milestones]]
-  - [[file:../specs/Extras.md][Extras — Design]] and [[file:Extras.milestones.org][Extras Milestones]]
+  - [[file:../specs/Extensions.md][Extensions — Design]] and [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones]]
   - [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]] — observe-only capture rationale
-  - [[file:Milestones-Files.md][Milestone Files Specification]]
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files Specification]]

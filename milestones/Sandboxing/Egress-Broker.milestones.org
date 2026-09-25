@@ -11,13 +11,13 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Give agents scoped, auditable, human-approved, on-the-fly access to network domains via a per-session broker that reuses the sudo broker's approval plumbing and the EX8b in-netns filtering resolver as its enforcement point, preserving deny-by-default egress and the monotonic policy floor.
-  :related_specs: [[file:../../specs/Sandboxing/Egress-Broker.md][Egress-Broker.md]], [[file:../../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker.md]], [[file:../../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../../specs/Extras.md][Extras.md]], [[file:../Extras.milestones.org][Extras.milestones.org]], [[file:../../specs/Configuration.md][Configuration.md]], [[file:../../specs/Prompt-Engineering.md][Prompt-Engineering.md]]
+  :related_specs: [[file:../../specs/Sandboxing/Egress-Broker.md][Egress-Broker.md]], [[file:../../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker.md]], [[file:../../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../../specs/Extensions.md][Extensions.md]], [[file:../2026-09-25-Extensions.milestones.org][Extensions.milestones.org]], [[file:../../specs/Configuration.md][Configuration.md]], [[file:../../specs/Prompt-Engineering.md][Prompt-Engineering.md]]
   :END:
 
   This initiative implements the design in [[file:../../specs/Sandboxing/Egress-Broker.md][Egress-Broker.md]].
   It is the egress analog of [[file:../../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker.md]] and the
   human-in-the-loop follow-up to the EX8b DNS-informed dynamic egress allowlist in
-  [[file:../Extras.milestones.org][Extras.milestones.org]] (and the D5 egress
+  [[file:../2026-09-25-Extensions.milestones.org][Extensions.milestones.org]] (and the D5 egress
   investigation in [[file:../../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]]).
   When armed by `--allow-dynamic-domains`, a per-session broker lets the agent
   request a network domain; the request routes to the same human approval bus as
@@ -795,4 +795,4 @@
     - crates/sandbox-core/src/process/dns_filter.rs — `pre_exec` wiring on the resolver's `nft add element` (`add_elements`) dynamic-set population.
     - crates/sandbox-core/tests/egress_allowlist_e2e.rs — `verify_egress_firewall_installs_under_nonroot_uid_map` + `verify_dynamic_egress_firewall_installs_under_nonroot_uid_map` + the `production_nonroot_uid_gid_map` / `read_self_real_id` helpers.
     - tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs — corrected the misattributed-root-cause comments.
-    - specs/Sandboxing/Egress-Broker.md, specs/Extras.md — document the ambient-CAP_NET_ADMIN mechanism under the non-root uid_map.
+    - specs/Sandboxing/Egress-Broker.md, specs/Extensions.md — document the ambient-CAP_NET_ADMIN mechanism under the non-root uid_map.

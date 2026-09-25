@@ -3848,7 +3848,7 @@ requirement, so none of it is reachable by a plan:
 2. =POST /tasks/{id}/sub-sessions= inherits infrastructure wholesale, so
    a sub-session cannot differ from its parent in placement.
 3. A milestone cannot declare a platform at all —
-   [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+   [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
    supports =:status:=, =:depends_on:=, =:external_prereqs:= and
    =:complexity:=, and nothing else.
 

@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make `just test-rust` execute the full workspace test suite on Windows and reach parity with macOS/Linux.
-  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files]], [[file:../../docs/contributors/getting-started-on-windows.md][Getting Started on Windows]], [[file:../../.config/nextest.toml][Nextest Config]]
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files]], [[file:../docs/contributors/getting-started-on-windows.md][Getting Started on Windows]], [[file:../.config/nextest.toml][Nextest Config]]
   :END:
 
   Windows currently runs a reduced test selection. This initiative expands coverage to full workspace tests and fixes Windows-specific build and test failures until parity is achieved.
@@ -96,4 +96,4 @@
       status: pending
 
 * References
-  - [[file:../../ah-lib/specs/Milestones-Files.md][Milestone Files Specification]]
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files Specification]]

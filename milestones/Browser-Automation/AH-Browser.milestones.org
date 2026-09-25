@@ -730,7 +730,7 @@
    optional transient typo-and-correct. Backed by a small JS module
    that wraps =Locator.pressSequentially= with per-character delay
    sampling. See
-   [[file:README.md#human-like-interaction-primitives][Browser Automation §
+   [[file:../../specs/Browser-Automation/README.md#human-like-interaction-primitives][Browser Automation §
    Human-like Interaction Primitives]] for the API surface.
 
    M7 landed the Rust sampler in =crates/ah-automation-pacing= (named

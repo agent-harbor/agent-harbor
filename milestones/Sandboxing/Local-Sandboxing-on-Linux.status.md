@@ -373,7 +373,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
 
 - **Unit Test Strategy:** The E2E tests in `tests/debugging-enforcement/` require kernel privileges to create sandboxes and are expected to skip in CI. The unit tests in `crates/sandbox-seccomp/src/filter.rs` verify the seccomp filter configuration is correct by using libseccomp's PFC (Pseudo Filter Code) export feature. This allows verifying the filter rules without actually installing them in the kernel.
 
-- **Detailed Issue Analysis:** [Debugging-Enforcement-Implementation-Issues.md](../Research/Debugging-Enforcement-Implementation-Issues.md) (guru's fork solution implemented, user namespace CAP_SYS_ADMIN limitations resolved with proper mapping)
+- **Detailed Issue Analysis:** [Debugging-Enforcement-Implementation-Issues.md](../../docs/research/Debugging-Enforcement-Implementation-Issues.md) (guru's fork solution implemented, user namespace CAP_SYS_ADMIN limitations resolved with proper mapping)
 
 - **Root Cause Resolved:** User namespace mapping was incorrectly implemented (current_uid -> current_uid instead of current_uid -> 0). With correct `--map-root-user` equivalent mapping, CAP_SYS_ADMIN works properly for PID namespace operations.
 

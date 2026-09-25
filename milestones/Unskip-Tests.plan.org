@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Re-enable skipped tests by replacing #[ignore] with runtime capability probes, removing AH_TEST_REAL_AGENT gating, and fixing small bugs that keep tests disabled
-  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
   :END:
 
   The codebase has accumulated tests that are skipped via =#[ignore]= or

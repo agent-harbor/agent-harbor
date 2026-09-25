@@ -108,7 +108,7 @@ important constraint for proxy-based testing (below).
 
 `~/.cursor/` holds `agents/`, `projects/` (per-window workspace
 state), `extensions/`, `plugins/`, `skills-cursor/` (bundled skills —
-relevant to Extras), and `cli-config.json` (cursor-agent permissions
+relevant to Extensions), and `cli-config.json` (cursor-agent permissions
 allowlist, `approvalMode`, `sandbox.mode`, network settings). MCP
 config locations per Cursor's docs: `~/.cursor/mcp.json` (global) and
 `.cursor/mcp.json` (per-project); neither exists until configured

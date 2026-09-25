@@ -1888,7 +1888,7 @@ is unset.
 
 1. Build NSIS + MSI via `just build-electron-windows-x64`.
 2. Sign the bundled CLI binaries (`resources/cli/*.exe`) — electron-builder
-   only signs the host `.exe` and the installer itself, so the extras need a
+   only signs the host `.exe` and the installer itself, so the bundled helper binaries need a
    separate pass.
 3. Verify Authenticode signatures with `Get-AuthenticodeSignature`.
 

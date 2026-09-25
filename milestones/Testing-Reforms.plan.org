@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Build a comprehensive test catalog system that discovers all Rust tests via rustdoc JSON, supports external YAML-defined tests, integrates with nextest for execution and sharding, and enforces authoring standards through linting
-  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
   :END:
 
   This initiative delivers three primary components:
