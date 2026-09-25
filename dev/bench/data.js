@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790244970249,
+  "lastUpdate": 1790340469107,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -10689,6 +10689,192 @@ window.BENCHMARK_DATA = {
             "value": 425.9,
             "unit": "ms",
             "extra": "426 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "5ff13de227d4f58e92edf9441a1a03935dbc94d1",
+          "message": "feat(extensions): rebrand extras to extensions and align federated session search specs\n\n- Rebrand extras subsystem to extensions across crates, specifications, and configurations:\n  - Migrate ah-extras crate to ah-extensions with backward-compatible facade exports.\n  - Update ah-config-types with [extensions] configuration table, schemas, and precedence.\n  - Modernize specs/Extensions.md and specs/CLI/extensions.md CLI subcommands.\n  - Reconcile extension store paths to $AH_HOME/extensions/ with fallback to extras/.\n  - Verify full test suite across ah-extensions, ah-config-types, ah-cli, ah-rest-server, and ah-agents.\n- Expand federated session search architecture and milestones:\n  - Codify asynchronous streaming delivery via SSE/NDJSON for real-time progressive UI population.\n  - Detail format-optimized search adapters for Goose, OpenCode, Claude Code, Codex, and AntiGravity.\n  - Document Agent Harbor native session search powered by SQLite FTS5 and vector indices.\n  - Document reuse of existing session watchers and converters (ah-agents and ah-cli).\n  - Add snapshotless session forking contracts and disclaimers.",
+          "timestamp": "2026-09-25T14:57:02+03:00",
+          "tree_id": "b3b4c69897b4064c778393a2b36be3cf1d7f9aef",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/5ff13de227d4f58e92edf9441a1a03935dbc94d1"
+        },
+        "date": 1790340467047,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 4754.69,
+            "unit": "ms",
+            "extra": "4755 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 4754.69,
+            "unit": "ms",
+            "extra": "4755 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 2885.95,
+            "unit": "ms",
+            "extra": "2886 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.32,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 2861.85,
+            "unit": "ms",
+            "extra": "2862 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 15.3,
+            "unit": "ms",
+            "extra": "15 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 364.64,
+            "unit": "ms",
+            "extra": "365 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 364.64,
+            "unit": "ms",
+            "extra": "365 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 559.14,
+            "unit": "ms",
+            "extra": "559 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 101.06,
+            "unit": "ms",
+            "extra": "101 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 143.6,
+            "unit": "ms",
+            "extra": "144 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 317.62,
+            "unit": "ms",
+            "extra": "318 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 370.09,
+            "unit": "ms",
+            "extra": "370 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 370.09,
+            "unit": "ms",
+            "extra": "370 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 713.19,
+            "unit": "ms",
+            "extra": "713 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 149.52,
+            "unit": "ms",
+            "extra": "150 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 207.44,
+            "unit": "ms",
+            "extra": "207 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 343.22,
+            "unit": "ms",
+            "extra": "343 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
