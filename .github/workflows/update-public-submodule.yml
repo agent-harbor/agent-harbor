@@ -30,7 +30,8 @@ concurrency:
 jobs:
   update:
     name: Update agent-harbor-public submodule
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
     if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
     permissions:
       contents: write

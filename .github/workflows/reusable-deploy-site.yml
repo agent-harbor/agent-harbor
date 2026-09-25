@@ -34,6 +34,12 @@ on:
         required: true
       NEXT_PUBLIC_GA_ID:
         required: false
+      # The CI Token Provider App credentials that mint the read-only token
+      # for the private submodules. See the first step of `deploy-site`.
+      CI_TOKEN_PROVIDER_APP_ID:
+        required: true
+      CI_TOKEN_PROVIDER_PRIVATE_KEY:
+        required: true
     outputs:
       deployment-url:
         description: 'The URL of the deployed site'
@@ -50,7 +56,7 @@ on:
 
 jobs:
   deploy-site:
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
@@ -59,7 +65,42 @@ jobs:
       pages-environment: ${{ steps.deploy-site.outputs.pages-environment }}
 
     steps:
-      - uses: actions/checkout@v5
+      # `yarn install` below needs the private `platform` submodule. Yarn turns
+      # on immutable installs whenever `CI` is set, and yarn.lock lists the
+      # `platform` workspace, so without the submodule the install stops with
+      # YN0028. These jobs got through only because the persistent
+      # self-hosted workspace kept a stale `platform` from an earlier
+      # recursive checkout, at whatever revision that job had, not the one
+      # this commit pins. A fresh runner fails. The default GITHUB_TOKEN
+      # cannot clone a sibling private repository, so this step mints the
+      # same short-lived, read-only CI Token Provider installation token as
+      # the jobs in ci.yml, scoped to the three repositories the recursive
+      # checkout reads. Checkout then drops it (`persist-credentials: false`),
+      # so the build steps never see it.
+      #
+      # Every caller in deploy-sites.yml runs on `pull_request`, `workflow_run`
+      # or `workflow_dispatch`, never on `pull_request_target`. A fork PR
+      # therefore runs without secrets and fails here, before any PR code
+      # runs. Without this step it would fail later, at the Cloudflare deploy.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main

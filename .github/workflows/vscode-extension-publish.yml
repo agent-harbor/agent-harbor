@@ -40,7 +40,8 @@ jobs:
     # marketplace CLIs with `--help`, without publishing anything, which is
     # what makes an environment change here checkable before a release tag
     # depends on it.
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -48,7 +49,36 @@ jobs:
       OVSX_PAT: ${{ secrets.OVSX_PAT }}
 
     steps:
-      - uses: actions/checkout@v5
+      # `yarn install --immutable` below needs the private `platform`
+      # submodule: yarn.lock lists the `platform` workspace, so without it the
+      # install stops with YN0028. This job got through only because the
+      # persistent self-hosted workspace kept a stale `platform` from an
+      # earlier recursive checkout. A fresh runner fails. The default
+      # GITHUB_TOKEN cannot clone a sibling private repository, so this step
+      # mints the same short-lived, read-only CI Token Provider installation
+      # token as the jobs in ci.yml, scoped to the three repositories the
+      # recursive checkout reads. Checkout then drops it
+      # (`persist-credentials: false`). This workflow runs only on release
+      # tag pushes and manual dispatch, so no fork code ever sees a secret.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@main

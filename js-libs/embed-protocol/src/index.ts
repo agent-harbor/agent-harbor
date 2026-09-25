@@ -15,3 +15,8 @@ export * from './origin-policy.js';
 export * from './embed.js';
 export * from './sdk.js';
 export * from './framed-reauth.js';
+// The generated red-team catalog (TPWI M13, discharging M11 residual 2). It is
+// exported rather than kept internal because both the browser suite and the
+// site-side SDK assert against it, and an artifact only one consumer can read is
+// an artifact with one consumer.
+export * from './generated/redteam-catalog.js';

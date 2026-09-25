@@ -38,7 +38,8 @@ jobs:
       matrix:
         include:
           - name: x86_64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, x86-64-v3]
+            # Any Linux x64 runner: Setup Nix provides Nix; no host NixOS state is used.
+            runner: [self-hosted, linux, x64]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
             runner: [self-hosted, nix-darwin, aarch64-darwin]
@@ -173,7 +174,8 @@ jobs:
       matrix:
         include:
           - name: x86_64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, x86-64-v3, bare-metal]
+            # Any Linux x64 runner: Setup Nix provides Nix; no host NixOS state is used.
+            runner: [self-hosted, linux, x64]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
             runner: [self-hosted, nix-darwin, aarch64-darwin]
@@ -346,7 +348,7 @@ jobs:
     name: Build install script
     needs:
       - build-package
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
@@ -557,7 +559,8 @@ jobs:
       - build-package
       - build-install-script
       - test-distro
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 

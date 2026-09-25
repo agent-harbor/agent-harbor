@@ -56,6 +56,27 @@ CONSUMED_AUTHORIZATIONS = (
 )
 UPLOAD_ARTIFACT = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 WRANGLER_ACTION = "cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd"
+SUBMODULE_TOKEN_STEP = {
+    "name": "Generate token for internal submodules",
+    "id": "submodule-token",
+    "uses": "actions/create-github-app-token@v3",
+    "with": {
+        "app-id": "${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}",
+        "private-key": "${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}",
+        "owner": "${{ github.repository_owner }}",
+        "repositories": "agent-harbor\nagent-harbor-public\nplatform\n",
+        "permission-contents": "read",
+    },
+}
+SUBMODULE_CHECKOUT_STEP = {
+    "name": "Checkout code with internal submodules",
+    "uses": "actions/checkout@v5",
+    "with": {
+        "submodules": "recursive",
+        "token": "${{ steps.submodule-token.outputs.token }}",
+        "persist-credentials": "false",
+    },
+}
 REJECT_IF = """${{ github.event_name == 'workflow_dispatch' &&
     (inputs.recover_production_webui_evidence ||
      inputs.recovery_authorization != '') }}"""
@@ -407,10 +428,10 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         set(triggers) == {"pull_request", "workflow_dispatch", "workflow_run"},
         "existing PR, dispatch, and workflow-run triggers must remain enabled",
     )
-    require(triggers["pull_request"] == {"branches": ["main"]}, "PR trigger changed")
+    require(triggers["pull_request"] == {"branches": ["dev"]}, "PR trigger changed")
     require(
         triggers["workflow_run"]
-        == {"workflows": ["CI"], "types": ["completed"], "branches": ["main", "**"]},
+        == {"workflows": ["CI"], "types": ["completed"], "branches": ["dev", "**"]},
         "workflow-run trigger changed",
     )
     inputs = triggers["workflow_dispatch"]["inputs"]
@@ -917,6 +938,10 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         "CLOUDFLARE_ACCOUNT_ID": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
         "NEXT_PUBLIC_WORKER_URL": "${{ secrets.NEXT_PUBLIC_WORKER_URL }}",
         "NEXT_PUBLIC_API_KEY": "${{ secrets.NEXT_PUBLIC_API_KEY }}",
+        # Only the CI Token Provider App pair that mints the read-only
+        # private-submodule token in the reusable workflow's first step.
+        "CI_TOKEN_PROVIDER_APP_ID": "${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}",
+        "CI_TOKEN_PROVIDER_PRIVATE_KEY": "${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}",
     }
     expected_deploy_inputs = {
         "deploy-docs-site": {
@@ -1001,6 +1026,8 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             "NEXT_PUBLIC_WORKER_URL": {"required": "true"},
             "NEXT_PUBLIC_API_KEY": {"required": "true"},
             "NEXT_PUBLIC_GA_ID": {"required": "false"},
+            "CI_TOKEN_PROVIDER_APP_ID": {"required": "true"},
+            "CI_TOKEN_PROVIDER_PRIVATE_KEY": {"required": "true"},
         },
         "reusable deploy credential surface changed",
     )
@@ -1023,19 +1050,35 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         )
     reusable_steps = reusable["jobs"]["deploy-site"]["steps"]
     require(
-        len(reusable_steps) == 5, "reusable deploy workflow gained an unexpected step"
+        len(reusable_steps) == 6, "reusable deploy workflow gained an unexpected step"
     )
     require(
         reusable["jobs"]["deploy-site"]["runs-on"]
-        == ["self-hosted", "nixos", "x86-64-v3", "bare-metal"],
+        == ["self-hosted", "linux", "x64"],
         "deployment runner labels changed",
     )
+    # yarn.lock lists the private `platform` workspace, so the build needs the
+    # recursive checkout. The token that makes it possible must stay exactly
+    # this narrow: minted by the CI Token Provider App for the three
+    # repositories the checkout reads, read-only, and never persisted into
+    # the working tree where the PR-controlled build steps could read it.
     require(
-        reusable_steps[0] == {"uses": "actions/checkout@v5"},
+        reusable_steps[0] == SUBMODULE_TOKEN_STEP,
+        "private submodule token scope or credential surface changed",
+    )
+    require(
+        reusable_steps[1] == SUBMODULE_CHECKOUT_STEP,
         "deployment checkout behavior or credential surface changed",
     )
     require(
-        reusable_steps[1]
+        all(
+            "submodule-token" not in json.dumps(step)
+            for step in reusable_steps[2:]
+        ),
+        "the private submodule token may reach only the checkout step",
+    )
+    require(
+        reusable_steps[2]
         == {
             "name": "Setup Nix",
             "uses": "metacraft-labs/devops-modules/.github/setup-nix@main",
@@ -2992,6 +3035,40 @@ def mutation_suite(workflow_text: str, reusable_text: str) -> int:
         "weaken-attic-key",
         "trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
         "trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}",
+    )
+    reusable_mutation(
+        "persist-submodule-token",
+        "          persist-credentials: false\n",
+        "          persist-credentials: true\n",
+    )
+    reusable_mutation(
+        "writable-submodule-token",
+        "          permission-contents: read\n",
+        "          permission-contents: write\n",
+    )
+    reusable_mutation(
+        "submodule-token-for-extra-repository",
+        "            platform\n",
+        "            platform\n            infra\n",
+    )
+    reusable_mutation(
+        "installation-wide-submodule-token",
+        "          repositories: |\n"
+        "            agent-harbor\n"
+        "            agent-harbor-public\n"
+        "            platform\n",
+        "",
+    )
+    reusable_mutation(
+        "submodule-token-leaks-into-build",
+        "          NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}\n",
+        "          NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}\n"
+        "          GH_TOKEN: ${{ steps.submodule-token.outputs.token }}\n",
+    )
+    reusable_mutation(
+        "platform-submodule-dropped",
+        "          submodules: recursive\n",
+        "          submodules: false\n",
     )
     reusable_mutation(
         "restore-long-lived-cachix-secret",
