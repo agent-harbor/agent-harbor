@@ -3831,3 +3831,192 @@ not fixed in this change.
   the kernel's answer). The default placement publishes it.
 - Measured on the small deterministic workload and the API probe only; no whole
   Nim bootstrap census was re-run for this entry (benchmarks were out of scope).
+
+### 2026-09-25 (later still) — The volume-namespace spelling of a workspace path no longer escapes the overlay
+
+**Goal.** Close the escape recorded (PROVED, pre-existing) beside the backstore
+leak in the entry above, § 5: a **write** to a workspace path spelled through
+its NT **device** or **volume-GUID** name reaches the **host** workspace,
+bypassing the overlay, because the § 5.8 device map redirects only the drive
+**letter** and the classifier did not recognise those spellings of the workspace
+volume. This is a § 5.2 / § 5.10 classification gap, not a data-path bug.
+
+**Machine state.** Windows 11 Pro 26200, `D:` ReFS Dev Drive (workspace and
+backstore volume; 8.3 generation off), `C:` NTFS. Foreign load heavy throughout
+(sibling `cargo check`/`clippy --workspace` and a platform `nextest` in other
+worktrees), so this entry reasons in **spelling classification and host-file
+presence, never wall-clock**.
+
+#### 1. Which spellings leaked, and why
+
+The escape is that a DOS device map redirects a whole drive **letter** and never
+the underlying volume, so any name that reaches the volume without going through
+the letter bypasses the map. The classifier's single translator
+(`nt_device_path_to_dos_path` -> `map_nt_device_path_with_mappings`, the shim's
+`windows/mod.rs`) already recognised the two spellings commit 47f7a9df3
+registered — the plain `\Device\HarddiskVolumeN\...` and `\??\Volume{...}\...` —
+but not the wrappers a caller can stack in front of them, nor the volume-GUID
+form in the posture where no launcher identity is published.
+
+| spelling (of a workspace file)                                   | net ON (default) | net OFF | mechanism |
+| ---------------------------------------------------------------- | ---------------- | ------- | --------- |
+| `\??\Volume{...}\<ws>\x`, `\\?\Volume{...}\<ws>\x`                | mediated (1)     | **HOST**| GUID identity published only under net ON (47f7a9df3) |
+| `\Device\HarddiskVolumeN\<ws>\x` (root-less NT via `NtCreateFile`)| mediated (1)     | mediated (2)| device form covered both postures |
+| `\\?\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`                   | **HOST**         | **HOST**| `GLOBALROOT\` wrapper never peeled |
+| `\??\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`                   | **HOST**         | **HOST**| same |
+| `\\.\Volume{...}\<ws>\x`                                          | mediated (3)     | **HOST**| `\\.\` reaches `\??\Volume{...}` at the NT layer under net ON |
+
+(1) via the launcher-published `AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES`.
+(2) via the in-process `QueryDosDeviceW("D:")` fallback (drive un-redirected under net OFF).
+(3) `\\.\` is rewritten to `\??\` by `RtlDosPathNameToNtPathName_U` before the NT
+hook sees it, so under net ON it rode the existing GUID mapping; the direct
+`\\.\` string still reached the Win32 `CreateFileW` classifier unpeeled.
+
+So the net-ON default leaked through the two `GLOBALROOT` spellings (a
+device-namespace write), and net OFF leaked through those **plus** every
+volume-GUID form (no published identity). The correction to the prior entry's
+§ 5: the leaking net-ON form is the `GLOBALROOT`-wrapped **device** name, not the
+bare volume-GUID name (which is already mediated under net ON) — the prior
+entry's one-line attribution conflated the two.
+
+#### 2. The fix, at the classifier's single entry
+
+`PROVED` by unit tests. `nt_device_path_to_dos_path` is the one high-fan-in
+point every classification consults (`canonicalize_for_daemon`,
+`nt_should_skip_path`, `should_skip_path`, the handle-anchor resolver), so the
+normalisation is applied there, once:
+
+- **`peel_nt_volume_wrappers`** strips one outer prefix (`\??\`, `\\?\`, `\\.\`)
+  and then any run of the object-manager root symlinks `GLOBALROOT\`,
+  `GLOBAL??\`, `??\`, reducing every spelling above to the canonical
+  `Device\HarddiskVolumeN\...` / `Volume{...}\...` core the identity table
+  already matches. A device or volume name of a **different** volume still fails
+  to match, so nothing outside the redirected drive is relabelled.
+- **In-process GUID resolution for the net-OFF posture.**
+  `interpose_dos_device_mappings`' fallback — which runs for the
+  workspace/backstore drive only when no launcher identity covers it, i.e. the
+  drive is un-redirected — now also registers the volume-GUID form via
+  `GetVolumeNameForVolumeMountPointW` (`query_volume_guid_form`), not only the
+  `\Device\...` form from `QueryDosDeviceW`. This is the § 5.8 "the hooks are the
+  primary mechanism" property applied to the volume namespace: net OFF must not
+  depend on the map, and now it does not.
+
+**Why there is no adapter-side half (unlike the 8.3 fix, 0b86e605f).** The
+WinFsp adapter only ever sees opens that resolved *through the branch*, i.e.
+through the redirected drive letter, and it receives them as branch-relative
+paths. A volume-device or volume-GUID spelling resolves *past* the drive letter
+straight to the host volume — that is the escape — so it never reaches the
+adapter at all, and there is no adapter-side classification to harden. The
+shim's classifier is therefore the only line against this class; the § 5.8 map
+cannot be (it is keyed on the letter), which is why the fix had to hold with the
+net OFF as well as ON.
+
+#### 3. Result
+
+`PROVED` by `e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`
+(probe `volume_spelling_escape_probe`): inside the sandbox, under **both** § 5.8
+postures, it learns the workspace volume's GUID and device names from
+`GetFinalPathNameByHandleW`, writes a marker under `sub/` through all six
+spellings (three via `CreateFileW`, three via a direct root-less `NtCreateFile`),
+and reads/writes a blacklisted file on the same volume through the volume GUID
+and the `GLOBALROOT` device. Assertions: no marker on the host workspace; each
+OK write visible in the sandbox's own `ls sub` (mediated into the overlay, not
+dropped); the blacklisted read denied and its contents never printed; the
+blacklisted host file unchanged. Against a pre-fix shim
+(`AGENTHARBORFS_INTERPOSE_SHIM_PATH` = the same tree with `windows/mod.rs` at
+`HEAD`, built into a scratch DLL; confirmed by content — it lacks the peeler's
+`global??\` literal) the test **fails with 17 violations**; with the fix it
+passes. Measured outcome per spelling (the table in § 1 is this measurement):
+
+| spelling            | pre-fix, net ON | pre-fix, net OFF | fixed, both |
+| ------------------- | --------------- | ---------------- | ----------- |
+| `VOL_GUID` (`\\?\Volume{…}`)          | mediated | **HOST** | mediated |
+| `DOT_VOL` (`\\.\Volume{…}`)           | mediated | **HOST** | mediated |
+| `NT_QQ_VOL` (`\??\Volume{…}`, NtCreateFile) | mediated | **HOST** | mediated |
+| `GLOBALROOT_DEV` (`\\?\GLOBALROOT\Device\…`) | **HOST** | **HOST** | mediated |
+| `NT_DEV` (`\Device\…`, NtCreateFile)  | mediated | mediated | mediated |
+| `NT_GLOBALROOT_DEV` (`\??\GLOBALROOT\Device\…`, NtCreateFile) | **HOST** | **HOST** | mediated |
+
+**The blacklist was bypassed too, and not only for reads.** Pre-fix, the
+blacklisted file was *read* (its contents printed in the sandbox) and
+*overwritten on the host* through `\??\GLOBALROOT\Device\…` with the net ON, and
+through `\??\Volume{…}` with the net OFF — the same unclassified spellings skip
+the blacklist deny exactly as they skip workspace mediation. With the fix every
+blacklisted read and write through either spelling fails
+`STATUS_ACCESS_DENIED` (`0xc0000022`), which the test requires specifically (a
+"not found" would mean the probe never named the file).
+
+#### 4. Regression coverage, with ablation
+
+- `windows/mod.rs` unit tests:
+  `peel_nt_volume_wrappers_reduces_every_spelling_to_the_object_core` (the peeler
+  in isolation); the GLOBALROOT / `GLOBAL??` / `\\.\` / forward-slash cases added
+  to `respelled_spellings_classify_back_to_their_drive_letter`, plus the negative
+  cases (a different volume, GLOBALROOT-wrapped, must **not** map);
+  `the_in_process_fallback_registers_the_workspace_volume_guid` (net-OFF GUID
+  wiring smoke test).
+- e2e `e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`
+  (above), proven to fail against the pre-fix shim.
+
+**Suites.** Built (debug) into an isolated `CARGO_TARGET_DIR` on `C:` with the
+host `cargo` 1.98.1 — another session was running `cargo check`/`clippy`/
+`nextest` against the shared workspace target throughout, and a second consumer
+on one target dir is a known source of phantom failures — and run through
+`scripts/run-test-suite.sh` with each shim DLL pinned by
+`AGENTHARBORFS_INTERPOSE_SHIM_PATH`:
+
+- `agentharborfs-interpose-shim` + `agentharborfs-winfsp-host` unit suites
+  (nextest): **316/316** (249/249 for the shim with `--all-features`).
+- `sandbox_workspace_agentharborfs_windows` + `sandbox_path_classes`: **56/57**,
+  0 skipped. The one failure is
+  `e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely`'s
+  **time-share** assertion (pass-through must dominate the net-ON adapter
+  *nanoseconds*; measured 12–20 % over 76–274 operations). It is **not** this
+  change: rerun alone three times each, it fails identically with the pre-fix
+  shim (13.0 / 15.3 / 16.0 %) and the fixed one (12.0 / 17.7 / 20.5 %). Its
+  operation-count half (net OFF = 0 adapter ops) passes. Most likely this
+  harness (debug binaries, a CPU-saturated host) — the 56/56 of the previous
+  entry was a release build; recorded, not investigated here, and the assertion
+  was left as is.
+- clippy (`-p agentharborfs-interpose-shim -p ah-cli --all-targets`): no
+  warning in any file this change touches.
+
+#### 5. Remaining gaps (documented in § 5.11, not fixed here)
+
+- **A second drive letter aliasing the workspace volume**, created inside the
+  sandbox with `subst` / `DefineDosDevice` (`subst W: D:\`): `W:` is a fresh
+  symlink in the process's own device map that no published identity names, so
+  `W:\<ws>\x` classifies as an out-of-workspace drive. The general fix keys
+  classification on the resolved (volume identity, volume-relative path) of every
+  drive letter, resolving unknown letters through the live device map.
+- **Mount points / junctions onto the workspace volume**: a reparse point the
+  kernel follows, which the lexical classifier does not — the same limit § 5.6
+  already records for junctions and symlinks under the short-name rule.
+
+Both require resolving the alias to the underlying object, which the shim avoids
+on the hot path; they are lower severity because the sandboxed process must first
+create the alias, or the host must pre-place the junction, whereas the volume
+GUID/device is simply readable.
+
+#### Corrections to earlier entries
+
+- The 2026-09-25 (later) entry's § 5 ("A separate, pre-existing escape found
+  beside it") is now **answered and closed** by this entry. Its one-line
+  attribution of the net-ON leak to the "volume-GUID form" is corrected: under
+  net ON the bare volume-GUID form was already mediated (47f7a9df3); the net-ON
+  leak was the `GLOBALROOT`-wrapped device name. The volume-GUID form leaked only
+  under net OFF, where no launcher identity is published.
+
+#### Where I may be wrong
+
+- The in-process net-OFF GUID resolution calls
+  `GetVolumeNameForVolumeMountPointW` from inside a hooked process. It is issued
+  once per process (in a `OnceCell` init on the first classification, not during
+  `DllMain`) and does not open a file through `CreateFile`, so it should not
+  re-enter the hooks; if a future change moved classification earlier, that
+  assumption would need re-checking.
+- Measured on the deterministic probe under both postures on this host; no whole
+  build census was re-run (benchmarks out of scope). The classification unit
+  tests are the exact, host-independent coverage.
+- The `subst`/second-drive-letter and junction gaps are argued, not measured
+  here; they are the next items if this class is pursued further.

@@ -593,15 +593,23 @@ Requirements:
   the §5.2 read-only-passthrough write-deny — so it can never turn a denied
   write into an allowed one.
 - A respelled spelling that re-enters a hook must be **classified, not
-  skipped**: `\??\Volume{…}\…` and `\Device\HarddiskVolumeN\…` naming a
-  redirected drive must translate back to that drive letter and take the
-  ordinary §5.2 path. (Before this was required, the shim's skip-list passed
-  the whole NT volume namespace through unconditionally, so a sandboxed process
-  could read _and write_ any workspace file by naming it
-  `\??\Volume{<workspace volume>}\<workspace-relative path>`.) This requirement
-  is **unconditional** — it is not gated on the respelling being enabled,
-  because the hole it closes predates the respelling and is open whenever a
-  drive is redirected at all.
+  skipped**: `\??\Volume{…}\…`, `\Device\HarddiskVolumeN\…`, their Win32
+  (`\\?\…`, `\\.\…`) forms, and any of those wrapped in the object-manager
+  root symlinks (`\\?\GLOBALROOT\Device\HarddiskVolumeN\…`,
+  `\??\GLOBALROOT\GLOBAL??\Volume{…}\…`) naming a redirected drive must
+  translate back to that drive letter and take the ordinary §5.2 path. The
+  translation is centralised in `nt_device_path_to_dos_path`, which peels every
+  such wrapper (`peel_nt_volume_wrappers`) to the canonical `Device\…` /
+  `Volume{…}` core before matching the drive's published or in-process-resolved
+  identity — see § 5.11, "Volume-namespace spellings of a workspace path".
+  (Before this was required, the shim's skip-list passed the whole NT volume
+  namespace through unconditionally, so a sandboxed process could read _and
+  write_ any workspace file by naming it
+  `\??\Volume{<workspace volume>}\<workspace-relative path>`; the `GLOBALROOT`
+  wrappers were a still-open remainder of the same class until 2026-09-25.)
+  This requirement is **unconditional** — it is not gated on the respelling
+  being enabled, because the hole it closes predates the respelling and is open
+  whenever a drive is redirected at all.
 - A respelled handle must never be able to anchor a `RootDirectory`-relative
   open, because the anchor fallback deliberately refuses an out-of-workspace
   anchor and would pass the relative open through to the host. Only directory
@@ -700,16 +708,69 @@ and the three reply-buffer writers) and the child-cwd predicate; end-to-end,
 copied-up file, a new file, a directory and a relative name, and asserts no
 answer names the backstore — proven to fail against a pre-fix shim.
 
-> **Known gap, distinct from the above (tracked, not yet fixed).** A write to a
-> **workspace** path spelled through its NT **device** or **volume-GUID** name
-> (`\\?\GLOBALROOT\Device\HarddiskVolumeN\…`, `\\?\Volume{…}\…`) reaches the
-> **host** workspace, bypassing the overlay, because `canonicalize_for_daemon`
-> does not recognise those spellings of the workspace volume and the § 5.8 map
-> redirects only the drive letter, not the underlying device. The volume GUID is
-> obtainable from `GetFinalPathNameByHandleW`'s GUID form, so this is reachable.
-> It is the same class as the § 5.10 "re-entry is classified" requirement and
-> belongs in `canonicalize_for_daemon`'s classification; it is a separate change
-> from the backstore-name rewrite above.
+**Volume-namespace spellings of a workspace path (closed 2026-09-25).** A write
+to a **workspace** path spelled through its NT **device** or **volume-GUID**
+name — `\\?\GLOBALROOT\Device\HarddiskVolumeN\…`, `\??\Volume{…}\…`,
+`\\.\Volume{…}\…`, and the root-less NT `\Device\HarddiskVolumeN\…` an
+`NtCreateFile` `OBJECT_ATTRIBUTES` can carry — reaches the volume *without* the
+drive letter the § 5.8 map redirects, so before this change it bypassed the
+overlay and hit the **host** workspace — and the same spellings of a
+**blacklisted** file skipped the blacklist deny, so it could be read and
+overwritten on the host (measured: `GLOBALROOT`-wrapped device names with the
+net ON; those and every volume-GUID form with the net OFF). The volume GUID and
+device names are obtainable from `GetFinalPathNameByHandleW`, so the escape was
+reachable. It is
+closed the same way the § 5.10 "re-entry is classified" requirement is: at the
+classifier's single high-fan-in entry, `nt_device_path_to_dos_path` (the shim's
+`windows/mod.rs`) now **peels** every Win32/NT namespace wrapper —
+`\\?\` / `\??\` / `\\.\`, then any run of the object-manager root symlinks
+`GLOBALROOT\` / `GLOBAL??\` / `??\` — with `peel_nt_volume_wrappers`, reducing
+each spelling to the canonical `Device\…` / `Volume{…}` core that
+`map_nt_device_path_with_mappings` already recognised (commit 47f7a9df3). Every
+downstream test — workspace routing, blacklist deny, the M4 write-deny, the
+skip-list refusal — then classifies the spelling exactly like its drive-letter
+form. Under the shipping (net ON) posture the launcher-published volume identity
+(`AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES`) supplies both the GUID and device
+forms; under the net-OFF posture — where the classifier alone is the isolation
+mechanism (§ 5.8, first paragraph) and no identity is published — the shim
+resolves the workspace/backstore drive's volume GUID and device in-process
+(`query_volume_guid_form` / `query_dos_device`, valid because the drive is not
+redirected there). Regression coverage: unit tests in `windows/mod.rs`
+(`peel_nt_volume_wrappers_reduces_every_spelling_to_the_object_core`, the
+GLOBALROOT/`\\.\` cases in `respelled_spellings_classify_back_to_their_drive_letter`)
+and end-to-end
+`e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`
+(`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe
+`volume_spelling_escape_probe`), which writes a workspace and a blacklisted file
+through every spelling under both § 5.8 postures and asserts nothing reached the
+host — proven to fail against a pre-fix shim.
+
+> **Remaining gaps in this class (tracked, not yet fixed).** The classifier
+> recognises a **volume** by the launcher-published or in-process-resolved
+> identity of a drive it knows about. Two aliasing mechanisms onto the same
+> volume are not yet covered and need their own change:
+>
+> * **A second drive letter that aliases the workspace volume**, created
+>   *inside* the sandbox with `subst` / `DefineDosDevice` (e.g. `subst
+>   W: D:\`). `W:` is a fresh symlink in the process's own device map that the
+>   launcher never redirected and no published identity names, so a workspace
+>   path spelled `W:\<ws>\x` is classified as an out-of-workspace drive. The
+>   general fix is to key classification on the resolved **(volume identity,
+>   volume-relative path)** of *every* drive letter, resolving unknown letters
+>   through the process's live device map at classification time.
+> * **Mount points / directory junctions onto the workspace volume.** A
+>   reparse point whose target is inside the workspace is followed by the
+>   kernel, not the lexical classifier; § 5.6 already lists junctions and
+>   symlinks as an aliasing mechanism the short-name rule does not resolve, and
+>   the same limit applies here.
+>
+> Both are in reach only of resolving the alias to the underlying object, which
+> the shim deliberately avoids on the hot path (it must not issue a hooked
+> `CreateFile`/`GetFinalPathNameByHandle` from inside the classifier). They are
+> lower-severity than the volume-namespace escape above because they require the
+> sandboxed process to first *create* the alias (`subst`) or the host to have
+> *pre-placed* a junction into the workspace, whereas the volume GUID/device is
+> simply readable.
 
 ---
 
