@@ -5016,6 +5016,84 @@ fn build_macos_launch_request(
     })
 }
 
+/// Recorder configuration for the macOS sandbox daemon's external-PTY relay.
+///
+/// External-PTY mode (the LR3 dev-vm path where the *daemon* owns the agent
+/// process): the SC17 MITM-proxy + trace-shim env injection is intentionally
+/// NOT applied here because the recorder doesn't own the agent's environment
+/// in this mode — it relays bytes through an externally-managed PTY. Those
+/// injection points sit in the spawning path
+/// (`InVmLocalServices::execute_agent`).
+///
+/// Deliberately gated `any(test, target_os = "macos")` rather than
+/// `target_os = "macos"`, following `default_macos_chroot_staging_dir` above.
+/// Apart from the struct's own `Default` impl in `ah-recorder`, this is the
+/// only `PassthroughRecorderConfig` literal in the workspace that names every
+/// field instead of ending in `..Default::default()`, so while it
+/// lived inside the macOS-only caller, adding a field to the struct compiled
+/// fine on Linux and Windows and broke the `aarch64-darwin` build alone —
+/// which is exactly how `require_confirmed_retirement` got in. Keeping the
+/// literal on the `test` cfg means `cargo clippy --all-targets` on any host
+/// now reports the missing field, and
+/// `external_pty_relay_config_is_a_relay_not_an_owner` pins every one of the
+/// field values, so a value drift fails on every host too.
+#[cfg(any(test, target_os = "macos"))]
+fn external_pty_relay_recorder_config(
+    session_socket_path: &Path,
+    cols: u16,
+    rows: u16,
+    output_buffer: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) -> ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+    ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+        command: String::new(), // Not used for external PTY mode
+        args: Vec::new(),
+        env_vars: Vec::new(),
+        // External-PTY mode does not spawn a child, so there is no cwd to
+        // set; the externally-managed PTY owns the agent process.
+        cwd: None,
+        session_socket_path: Some(session_socket_path.to_path_buf()),
+        pty_cols: cols,
+        pty_rows: rows,
+        out_file: None, // Don't record to .ahr file
+        brotli_q: 4,
+        session_socket_max_frames: 1024,
+        session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
+        follower_send_timeout_ms: 500,
+        session_socket_grace_period_ms: 5000, // 5 seconds
+        output_buffer: Some(output_buffer.clone()),
+        output_buffer_max_bytes: None,
+        mitm_proxy_listen: None,
+        mitm_proxy_env: None,
+        trace_shim_path: None,
+        // External-PTY mode never spawns the agent — it relays bytes
+        // through a PTY whose child was created elsewhere — so there is
+        // no identity to impersonate and the caller's own token stands.
+        spawn_identity: ah_core::session_identity::SpawnIdentity::InheritCallerToken,
+        // External-PTY mode does no executor-side file-link resolution
+        // (like the MITM/trace-shim injection above, it doesn't own the
+        // agent's environment here), so no link-resolver root.
+        link_resolver_root: None,
+        // Best-effort finalization, the value every other production
+        // construction site takes via `Default`; the one exception is ACP
+        // `terminal/create` in `ah-agents`, which spawns and owns its command
+        // and sets it to `true` so `terminal/release` can prove that command
+        // was retired. `require_confirmed_retirement`
+        // means "require owned process-tree and capture-task retirement";
+        // this recorder owns no process tree — the snapshots daemon spawned
+        // the agent and holds the slave FD — and
+        // `PassthroughRecorder::run_external_pty` never calls
+        // `retire_capture()`, returning `RecordingRetirement::NotRequested`
+        // unconditionally. Setting it would only switch `run()` onto the
+        // owned-retirement teardown — the session-socket grace period set
+        // above is skipped once a shutdown has been requested (`self.running`
+        // cleared) and cut short by a shutdown notification, though an
+        // ordinary exit still waits it out, and the socket is drained with
+        // `shutdown_and_wait()` — machinery that exists to confirm a
+        // retirement this relay can never report.
+        require_confirmed_retirement: false,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer) -> Result<()> {
     use std::io::Read;
@@ -5085,7 +5163,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         std::thread::JoinHandle<()>,
         std::thread::JoinHandle<()>,
     )> = if let Some(ref pty_pair) = pty_pair_opt {
-        use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+        use ah_recorder::passthrough_recorder::PassthroughRecorder;
         use ah_recorder::pty_utils::PtyMasterHandle;
         use std::os::unix::io::{AsRawFd, FromRawFd};
         use std::sync::Arc;
@@ -5120,49 +5198,12 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         // Create output buffer for capturing output
         let output_buffer = Arc::new(Mutex::new(Vec::new()));
 
-        // Configure PassthroughRecorder with session socket.
-        //
-        // External-PTY mode (the LR3 dev-vm path that owns the agent
-        // process itself); the SC17 MITM-proxy + trace-shim env
-        // injection is intentionally NOT applied here because the
-        // recorder doesn't own the agent's environment in this mode —
-        // it relays bytes through an externally-managed PTY. Those
-        // injection points sit in the spawning path
-        // (`InVmLocalServices::execute_agent`).
-        let config = PassthroughRecorderConfig {
-            command: String::new(), // Not used for external PTY mode
-            args: Vec::new(),
-            // External-PTY mode does not own the agent's process tree, so it
-            // cannot produce the retirement proof this flag demands; the
-            // best-effort finalization is the only honest option here.
-            require_confirmed_retirement: false,
-            env_vars: Vec::new(),
-            // External-PTY mode does not spawn a child, so there is no cwd to
-            // set; the externally-managed PTY owns the agent process.
-            cwd: None,
-            session_socket_path: Some(session_socket_path.clone()),
-            pty_cols: cols,
-            pty_rows: rows,
-            out_file: None, // Don't record to .ahr file
-            brotli_q: 4,
-            session_socket_max_frames: 1024,
-            session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
-            follower_send_timeout_ms: 500,
-            session_socket_grace_period_ms: 5000, // 5 seconds
-            output_buffer: Some(output_buffer.clone()),
-            output_buffer_max_bytes: None,
-            mitm_proxy_listen: None,
-            mitm_proxy_env: None,
-            trace_shim_path: None,
-            // External-PTY mode never spawns the agent — it relays bytes
-            // through a PTY whose child was created elsewhere — so there is
-            // no identity to impersonate and the caller's own token stands.
-            spawn_identity: ah_core::session_identity::SpawnIdentity::InheritCallerToken,
-            // External-PTY mode does no executor-side file-link resolution
-            // (like the MITM/trace-shim injection above, it doesn't own the
-            // agent's environment here), so no link-resolver root.
-            link_resolver_root: None,
-        };
+        // Configure PassthroughRecorder with session socket. Built by the
+        // helper above, which every host's test build also compiles, so that
+        // a new `PassthroughRecorderConfig` field is a compile error on every
+        // host rather than only on `aarch64-darwin`.
+        let config =
+            external_pty_relay_recorder_config(&session_socket_path, cols, rows, &output_buffer);
 
         // Spawn recorder in a separate thread with its own Tokio runtime
         let recorder_handle = std::thread::spawn(move || {
@@ -6898,6 +6939,128 @@ mod tests {
             default_macos_chroot_staging_dir(),
             PathBuf::from("/tmp").join("ah-sandbox-chroot"),
             "the CLI and root LaunchDaemon must agree even when the user's TMPDIR differs"
+        );
+    }
+
+    /// The macOS daemon relay recorder must stay a *relay*, and must stay
+    /// buildable on every host.
+    ///
+    /// This test exists because `launch_via_daemon`'s recorder config was a
+    /// fully-enumerated struct literal sealed behind `#[cfg(target_os =
+    /// "macos")]`. When `require_confirmed_retirement` was added to
+    /// `PassthroughRecorderConfig`, Linux and Windows CI stayed green and only
+    /// `Build package | aarch64-darwin` failed with E0063 — a whole platform's
+    /// build broken by a field nobody on the other two platforms could see.
+    /// Running this on every target is the point: a future field addition now
+    /// fails to compile here first.
+    ///
+    /// The assertions pin the semantics that make this config a relay rather
+    /// than an owner, since "compiles" is not the same as "correct", and then
+    /// the remaining transport-tuning values, so every field is pinned.
+    #[test]
+    fn external_pty_relay_config_is_a_relay_not_an_owner() {
+        let socket = PathBuf::from("/tmp/ah-sandbox-session-relay.sock");
+        let output_buffer = Arc::new(Mutex::new(Vec::new()));
+        let config = external_pty_relay_recorder_config(&socket, 120, 40, &output_buffer);
+
+        // The daemon spawned the agent and holds the slave FD; this recorder
+        // owns no process tree, so it must not claim to require confirmed
+        // owned-tree retirement. `run_external_pty` never calls
+        // `retire_capture()` — asking for confirmation it structurally cannot
+        // produce would only make the follower grace period below skippable
+        // on a requested shutdown.
+        assert!(
+            !config.require_confirmed_retirement,
+            "external-PTY relay owns no process tree; confirmed retirement is unobtainable here"
+        );
+
+        // A non-zero grace period is what lets a follower attach after the
+        // agent exits. It is only honoured unconditionally — even when a
+        // shutdown has been requested — while `require_confirmed_retirement`
+        // is false, so these two travel together.
+        assert_eq!(
+            config.session_socket_grace_period_ms, 5000,
+            "late-joining followers need the grace window this path is built around"
+        );
+
+        // Relay, not spawner: no command, no env, no cwd, no impersonation.
+        assert!(
+            config.command.is_empty(),
+            "the relay must not spawn a command"
+        );
+        assert!(config.args.is_empty(), "the relay must not spawn a command");
+        assert!(
+            config.env_vars.is_empty(),
+            "the relay does not own the agent's environment"
+        );
+        assert!(
+            config.cwd.is_none(),
+            "the externally-managed PTY owns the agent's cwd"
+        );
+        assert_eq!(
+            config.spawn_identity,
+            ah_core::session_identity::SpawnIdentity::InheritCallerToken,
+            "nothing is spawned here, so there is no identity to impersonate"
+        );
+
+        // SC17 injection belongs to the spawning path, not this one.
+        assert!(
+            config.mitm_proxy_listen.is_none(),
+            "MITM injection belongs to the spawn path"
+        );
+        assert!(
+            config.mitm_proxy_env.is_none(),
+            "MITM injection belongs to the spawn path"
+        );
+        assert!(
+            config.trace_shim_path.is_none(),
+            "shim injection belongs to the spawn path"
+        );
+        assert!(
+            config.link_resolver_root.is_none(),
+            "link resolution belongs to the spawn path"
+        );
+
+        // Session-socket transport only; no `.ahr` file is produced here.
+        assert!(
+            config.out_file.is_none(),
+            "this path records to the session socket, not a file"
+        );
+        assert_eq!(
+            config.session_socket_path.as_deref(),
+            Some(socket.as_path())
+        );
+        assert_eq!((config.pty_cols, config.pty_rows), (120, 40));
+        assert!(
+            config
+                .output_buffer
+                .as_ref()
+                .is_some_and(|buffer| Arc::ptr_eq(buffer, &output_buffer)),
+            "the caller's capture buffer must be wired up"
+        );
+
+        // Transport tuning. These carry no relay-vs-owner meaning, but the
+        // helper exists to keep the macOS values identical to the literal it
+        // replaced, and only `aarch64-darwin` runs this config for real — so
+        // pin each one here, where every host's test run will notice a drift.
+        // With the assertions above, all 21 fields are now pinned.
+        assert_eq!(config.brotli_q, 4, "relay brotli quality drifted");
+        assert_eq!(
+            config.session_socket_max_frames, 1024,
+            "relay session-socket backlog frame cap drifted"
+        );
+        assert_eq!(
+            config.session_socket_max_bytes,
+            4 * 1024 * 1024,
+            "relay session-socket backlog byte cap drifted"
+        );
+        assert_eq!(
+            config.follower_send_timeout_ms, 500,
+            "relay follower send timeout drifted"
+        );
+        assert_eq!(
+            config.output_buffer_max_bytes, None,
+            "the relay's capture buffer is uncapped"
         );
     }
 
