@@ -108,8 +108,14 @@ pub fn parse_servers_catalog(toml_body: &str) -> Result<BTreeMap<String, ServerE
     if toml_body.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let parsed: ServersFile = toml::from_str(toml_body)
-        .map_err(|err| format!("failed to parse servers catalog: {err}"))?;
+    let parsed: ServersFile = toml::from_str(toml_body).map_err(|err: toml::de::Error| {
+        // These diagnostics reach logs and config-reload responses. Neither
+        // Display nor message() is safe: both can contain credential values,
+        // including a secret accidentally pasted into a non-secret field.
+        let location =
+            err.span().map(|span| format!(" at byte {}", span.start)).unwrap_or_default();
+        format!("failed to parse servers catalog{location}: invalid TOML or catalog fields")
+    })?;
     Ok(parsed.servers)
 }
 

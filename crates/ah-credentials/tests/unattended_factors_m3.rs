@@ -15,7 +15,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ah_authenticator::{
-    FactorChallenge, FactorKind, RecordingAuditSink, SoftTokenCredential, TrustLevel,
+    AuthenticatorService, FactorChallenge, FactorKind, RecordingAuditSink, SoftTokenCredential,
+    TrustLevel,
 };
 use ah_cred_test_server::{AppState, ServerConfig, serve};
 use ah_credentials::Error;
@@ -85,6 +86,92 @@ async fn factor_removal_reports_failure_and_revokes_existing_authenticator_on_su
         "repeated removal is idempotent"
     );
     log.append("successful removal disabled the existing authenticator and removed metadata");
+}
+
+/// Decrypting a valid secret and then rejecting its factor type is still a
+/// secret read. The audit must precede all fallible payload processing.
+#[tokio::test]
+async fn rejected_factor_type_still_audits_the_decrypted_secret() {
+    let log = ah_credentials::test_utils::TestLog::new(&format!(
+        "rejected_factor_type_still_audits_the_decrypted_secret-{}",
+        uuid::Uuid::now_v7()
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let config = test_config(temp.path());
+    let store = VaultTwoFactorStore::new(config.clone(), "review-fixture-passphrase");
+    let account = "review-account";
+    store.enroll_totp(account, "totp", RFC6238_BASE32).await.unwrap();
+    let credential = SoftTokenCredential::generate().unwrap();
+    store
+        .enroll_passkey(
+            account,
+            "passkey",
+            &credential,
+            b"review-credential",
+            "example.test",
+            "https://example.test",
+        )
+        .await
+        .unwrap();
+    let private_b64 = data_encoding::BASE64URL_NOPAD.encode(&credential.private_key_pkcs8_der);
+
+    for (label, challenge, actual_kind, expected_error) in [
+        (
+            "totp",
+            FactorChallenge::webauthn(account, vec![0x42; 32]),
+            FactorKind::Totp,
+            "stored factor is not a passkey",
+        ),
+        (
+            "passkey",
+            FactorChallenge::totp(account),
+            FactorKind::WebAuthn,
+            "stored factor is not a TOTP seed",
+        ),
+    ] {
+        let audit = Arc::new(RecordingAuditSink::new());
+        let auth = store.authenticator(account, label, audit.clone());
+        let error = auth.satisfy(&challenge).await.expect_err("factor type mismatch must fail");
+        log.append(error.to_string());
+        assert!(
+            error.to_string().contains(expected_error),
+            "exercise the post-decryption error"
+        );
+        let events = audit.events();
+        let rendered = serde_json::to_string(&events).unwrap();
+        log.append(&rendered);
+        assert_eq!(
+            events.len(),
+            1,
+            "every successful decryption requires an audit, even on rejection"
+        );
+        assert_eq!(events[0].kind, actual_kind);
+        assert_eq!(events[0].account, account);
+        assert_eq!(events[0].action, "two_factor_secret_decrypted");
+        assert_eq!(events[0].tier, ah_authenticator::SecretTier::TwoFactor);
+        for secret in [
+            RFC6238_BASE32,
+            private_b64.as_str(),
+            "review-fixture-passphrase",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "audit must not disclose the decrypted material"
+            );
+        }
+    }
+
+    // A failed decryption is not reported as a successful secret read.
+    let wrong_store = VaultTwoFactorStore::new(config, "wrong-passphrase");
+    let audit = Arc::new(RecordingAuditSink::new());
+    assert!(
+        wrong_store
+            .authenticator(account, "totp", audit.clone())
+            .satisfy(&FactorChallenge::totp(account))
+            .await
+            .is_err()
+    );
+    assert!(audit.is_empty());
 }
 
 async fn spawn_mock(config: ServerConfig) -> (String, tokio::task::JoinHandle<()>) {

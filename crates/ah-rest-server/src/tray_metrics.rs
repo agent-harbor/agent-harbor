@@ -1125,9 +1125,14 @@ fn server_auth_headers(entry: &ServerEntry) -> Vec<(String, String)> {
     headers
 }
 
-/// Apply the auth headers and confine the subscription to its configured URL,
-/// returning `None` if any header is malformed. Split out because
-/// `ClientBuilder::header` consumes and returns the builder.
+/// Apply the auth headers to an SSE client builder, returning `None` if any
+/// header is malformed. Split out because `ClientBuilder::header` consumes and
+/// returns the builder, so an in-loop failure would move it out of reach — the
+/// `?` here early-returns cleanly instead.
+///
+/// Disable redirects: eventsource-client reuses these headers at the redirected
+/// destination, including on an origin change. Require the catalog to name the
+/// final endpoint so credentials and user identity stay on the configured URL.
 fn apply_subscription_headers(
     mut builder: eventsource_client::ClientBuilder,
     headers: &[(String, String)],
@@ -1425,6 +1430,128 @@ mod multi_server_tests {
                 log_path.display()
             );
             std::panic::resume_unwind(error);
+        }
+    }
+
+    /// Use the production header/client setup against two loopback origins.
+    /// A redirect must never forward the configured server's credentials or
+    /// cooperative identity to the second origin.
+    #[tokio::test]
+    async fn subscription_redirect_does_not_disclose_authentication_headers() {
+        use axum::{Router, http::HeaderMap, response::Redirect, routing::get};
+        use eventsource_client::Client;
+        use futures::StreamExt;
+        use std::io::Write;
+
+        struct TestLog(std::fs::File, std::path::PathBuf);
+        impl Drop for TestLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = self.0.metadata().map(|meta| meta.len()).unwrap_or_default();
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "test log: {} ({size} bytes)",
+                        self.1.display()
+                    );
+                }
+            }
+        }
+        struct ServerTask(tokio::task::JoinHandle<()>);
+        impl Drop for ServerTask {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let (file, path) = tempfile::Builder::new()
+            .prefix("tray-subscription-secrets-")
+            .suffix(".log")
+            .tempfile()
+            .unwrap()
+            .keep()
+            .unwrap();
+        let mut log = TestLog(file, path);
+
+        for key in [
+            "sk-proj-reviewfixture-7c94f08cb49c4c5bb07974bf9179366a",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD",
+        ] {
+            let redirected_headers = Arc::new(Mutex::new(Vec::new()));
+            let capture = redirected_headers.clone();
+            let destination = Router::new().route(
+                "/",
+                get(move |headers: HeaderMap| {
+                    let capture = capture.clone();
+                    async move {
+                        capture.lock().unwrap().push(headers);
+                        ([("content-type", "text/event-stream")], "data: {}\n\n")
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let destination_url = format!("http://{}/", listener.local_addr().unwrap());
+            let _destination = ServerTask(tokio::spawn(async move {
+                axum::serve(listener, destination).await.unwrap();
+            }));
+
+            let original_headers = Arc::new(Mutex::new(Vec::new()));
+            let capture = original_headers.clone();
+            let origin = Router::new().route(
+                "/",
+                get(move |headers: HeaderMap| {
+                    let capture = capture.clone();
+                    let destination_url = destination_url.clone();
+                    async move {
+                        capture.lock().unwrap().push(headers);
+                        Redirect::temporary(&destination_url)
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_url = format!("http://{}/", listener.local_addr().unwrap());
+            let _origin = ServerTask(tokio::spawn(async move {
+                axum::serve(listener, origin).await.unwrap();
+            }));
+            let entry = ServerEntry {
+                url: origin_url.clone(),
+                auth_mode: ServerAuthMode::ApiKey,
+                api_key: Some(key.to_string()),
+                user_id: Some("private-account-identity".to_string()),
+                enabled: true,
+            };
+            let builder = eventsource_client::ClientBuilder::for_url(&origin_url).unwrap();
+            let client = apply_subscription_headers(builder, &server_auth_headers(&entry))
+                .unwrap()
+                .build();
+            let mut stream = client.stream();
+            let result = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("bounded request");
+            writeln!(
+                log.0,
+                "first origin requests={}, redirected requests={}",
+                original_headers.lock().unwrap().len(),
+                redirected_headers.lock().unwrap().len()
+            )
+            .unwrap();
+            let original = original_headers.lock().unwrap();
+            assert_eq!(
+                original.len(),
+                1,
+                "authenticated request reached configured origin"
+            );
+            assert_eq!(original[0]["authorization"], format!("ApiKey {key}"));
+            assert_eq!(original[0]["x-user-id"], "private-account-identity");
+            assert!(
+                redirected_headers.lock().unwrap().is_empty(),
+                "redirect destination received credential-bearing request"
+            );
+            assert!(
+                matches!(
+                    result,
+                    Some(Err(eventsource_client::Error::MaxRedirectLimitReached(0)))
+                ),
+                "redirect must fail closed"
+            );
         }
     }
 
