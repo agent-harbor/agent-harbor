@@ -166,9 +166,10 @@ impl CredentialKind {
 /// Executor ids appear directly in filesystem paths under the credentials vault,
 /// so they are constrained to a filename-safe alphabet (alphanumerics plus
 /// single interior `-`/`_`). This both keeps the layout predictable and refuses
-/// path-traversal inputs such as `..`.
+/// path-traversal inputs such as `..`. Deserialization uses the same validation
+/// as construction because storage uses the wrapped value as a path component.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct ExecutorId(String);
 
 impl ExecutorId {
@@ -208,6 +209,20 @@ impl ExecutorId {
 impl std::fmt::Display for ExecutorId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for ExecutorId {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<ExecutorId> for String {
+    fn from(value: ExecutorId) -> Self {
+        value.0
     }
 }
 
