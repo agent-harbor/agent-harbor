@@ -559,17 +559,39 @@ async fn record_decision(
     decision: &ah_local_db::PolicyDecision,
 ) -> Result<(), ah_local_db::Error> {
     let store = ah_local_db::PolicyDecisionLogStore::new(&state.db);
-    if let Err(error) = store.append(decision).await {
-        warn!(
-            error = %error,
-            verb = %decision.verb,
-            decision = decision.decision.as_str(),
-            reason_code = %decision.reason_code,
-            "failed to append policy_decision_log row"
-        );
-        return Err(error);
-    }
-    Ok(())
+    store
+        .append(decision)
+        .await
+        .map(drop)
+        .map_err(|error| decision_log_failed(error, decision))
+}
+
+/// [`record_decision`] on the caller's signed org transaction: the row commits
+/// or rolls back with that transaction, so a decision and the effect it
+/// authorizes cannot be persisted one without the other.
+async fn record_decision_on(
+    conn: &mut sqlx::AnyConnection,
+    decision: &ah_local_db::PolicyDecision,
+) -> Result<(), ah_local_db::Error> {
+    ah_local_db::PolicyDecisionLogStore::append_on(conn, decision)
+        .await
+        .map(drop)
+        .map_err(|error| decision_log_failed(error, decision))
+}
+
+/// Log a failed `policy_decision_log` append and hand the error back.
+fn decision_log_failed(
+    error: ah_local_db::Error,
+    decision: &ah_local_db::PolicyDecision,
+) -> ah_local_db::Error {
+    warn!(
+        error = %error,
+        verb = %decision.verb,
+        decision = decision.decision.as_str(),
+        reason_code = %decision.reason_code,
+        "failed to append policy_decision_log row"
+    );
+    error
 }
 
 /// Record a denial and return the wire response for it. The decision's
@@ -622,6 +644,42 @@ async fn deny_as(
     // particular — the daemon must fail closed "with a diagnostic naming the
     // policy" — and there is no denial on these routes for which naming it
     // would be wrong.
+    err_under_policy(status, code, Some(ctx.policy_name.clone()), detail)
+}
+
+/// [`deny_as`] for a decision made inside the request's signed org transaction
+/// `tx`: the deny row is appended on `tx` and committed with it, so the reads
+/// the decision was based on and its record are one transaction.
+///
+/// Best-effort, exactly like [`deny_as`]: when the append or the commit fails,
+/// `tx` is dropped (rolled back) and the refusal is still returned.
+#[allow(clippy::too_many_arguments)] // Each argument is one column of the record.
+async fn deny_in_tx(
+    mut tx: sqlx::Transaction<'_, sqlx::Any>,
+    ctx: &DecisionContext,
+    verb: &str,
+    executor_id: Option<&str>,
+    status: StatusCode,
+    code: &str,
+    reason_code: &str,
+    detail: impl Into<String>,
+) -> axum::response::Response {
+    let decision = ctx.decision(
+        verb,
+        executor_id,
+        ah_local_db::PolicyDecisionOutcome::Deny,
+        reason_code,
+    );
+    if record_decision_on(&mut tx, &decision).await.is_ok() {
+        if let Err(error) = tx.commit().await {
+            warn!(
+                error = %error,
+                verb = %decision.verb,
+                reason_code = %decision.reason_code,
+                "failed to commit a policy_decision_log deny row"
+            );
+        }
+    }
     err_under_policy(status, code, Some(ctx.policy_name.clone()), detail)
 }
 
@@ -1054,13 +1112,18 @@ pub async fn share_executor(
     // the same gap `self_enroll` closed above.
     let user_id = principal.user_id.as_deref().filter(|id| !id.is_empty());
 
-    let policy = match ah_local_db::OrgExecutorPolicyStore::new(&state.db)
-        .get_or_default(&org_id)
-        .await
-    {
-        Ok(policy) => policy,
+    // Everything below — the policy read, the ownership and membership checks,
+    // the grant and the decision record — runs in ONE transaction signed for
+    // the caller's org. On hosted PostgreSQL `org_executor_policies`,
+    // `executor_team_authorizations` and `policy_decision_log` are forced-RLS
+    // and the serving pool is the non-owner request role, so an unsigned grant
+    // fails the policy's WITH CHECK. The grant and its allow row commit or roll
+    // back together: neither can exist without the other. Every early return
+    // drops `tx`, which rolls it back.
+    let mut tx = match state.db.begin_tenant_tx(&org_id).await {
+        Ok(tx) => tx,
         Err(error) => {
-            warn!(error = %error, "failed to read the org executor policy");
+            warn!(error = %error, "failed to open the org transaction for an executor share");
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "policy_lookup_failed",
@@ -1068,6 +1131,32 @@ pub async fn share_executor(
             );
         }
     };
+    // The org's decision-chain lock is the transaction's FIRST statement. On
+    // SQLite it is a write, so the transaction holds the writer lock before it
+    // reads anything: a deferred transaction that read first could not be
+    // promoted to a writer after a concurrent commit (`SQLITE_BUSY_SNAPSHOT`).
+    // On PostgreSQL it orders this decision against the org's other appends.
+    if let Err(error) = ah_local_db::PolicyDecisionLogStore::lock_chain_on(&mut tx, &org_id).await {
+        warn!(error = %error, "failed to lock the org's policy decision chain");
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "decision_log_unavailable",
+            "failed to record the authorization decision; the enrollment was not widened",
+        );
+    }
+
+    let policy =
+        match ah_local_db::OrgExecutorPolicyStore::get_or_default_on(&mut tx, &org_id).await {
+            Ok(policy) => policy,
+            Err(error) => {
+                warn!(error = %error, "failed to read the org executor policy");
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "policy_lookup_failed",
+                    "failed to read the organization's executor policy",
+                );
+            }
+        };
     let ctx = DecisionContext {
         org_id: org_id.clone(),
         actor_id_hash: match user_id {
@@ -1085,8 +1174,8 @@ pub async fn share_executor(
     // an anonymous caller cannot distinguish itself from an unauthorized one;
     // only the log separates them, via `reason_code` and the actor marker.
     let Some(user_id) = user_id else {
-        return deny_as(
-            &state,
+        return deny_in_tx(
+            tx,
             &ctx,
             VERB_SHARE,
             Some(&executor_id),
@@ -1100,27 +1189,33 @@ pub async fn share_executor(
 
     // The lookup is tenant-qualified, so a guessed executor id from another
     // organization is indistinguishable from one that does not exist.
-    let svid_store = IssuedSvidStore::new(state.db.pool());
     let now_unix = chrono::Utc::now().timestamp();
-    let existing =
-        match svid_store.latest_valid_for_tenant_and_vm(&org_id, &executor_id, now_unix).await {
-            Ok(existing) => existing,
-            Err(error) => {
-                warn!(error = %error, "failed to look up the executor identity to share");
-                return err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "failed to look up the executor identity",
-                );
-            }
-        };
+    let existing = match IssuedSvidStore::latest_valid_for_tenant_and_vm_on(
+        &mut tx,
+        &org_id,
+        &executor_id,
+        now_unix,
+    )
+    .await
+    {
+        Ok(existing) => existing,
+        Err(error) => {
+            warn!(error = %error, "failed to look up the executor identity to share");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "failed to look up the executor identity",
+            );
+        }
+    };
     let Some(existing) = existing else {
-        return deny(
-            &state,
+        return deny_in_tx(
+            tx,
             &ctx,
             VERB_SHARE,
             Some(&executor_id),
             StatusCode::NOT_FOUND,
+            "active_executor_not_found",
             "active_executor_not_found",
             "no active executor identity exists in this organization",
         )
@@ -1129,34 +1224,33 @@ pub async fn share_executor(
 
     let owns_it = existing.owner_user_id.as_deref() == Some(user_id);
     if !owns_it && !principal_can_manage_executors(&principal) {
-        return deny(
-            &state,
+        return deny_in_tx(
+            tx,
             &ctx,
             VERB_SHARE,
             Some(&executor_id),
             StatusCode::FORBIDDEN,
+            "share_forbidden",
             "share_forbidden",
             "only the enrolling user or an executor administrator may widen this enrollment",
         )
         .await;
     }
 
-    match ah_local_db::active_team::verify_team_membership(
-        state.db.pool(),
-        &org_id,
-        team_id,
-        user_id,
-    )
-    .await
+    // Live membership in an ACTIVE team of THIS org: a team of another org, or
+    // a deleted one, is never a membership here.
+    match ah_local_db::active_team::verify_team_membership_on(&mut tx, &org_id, team_id, user_id)
+        .await
     {
         Ok(true) => {}
         Ok(false) => {
-            return deny(
-                &state,
+            return deny_in_tx(
+                tx,
                 &ctx,
                 VERB_SHARE,
                 Some(&executor_id),
                 StatusCode::FORBIDDEN,
+                "team_membership_required",
                 "team_membership_required",
                 "the authenticated user is not a live member of the requested team",
             )
@@ -1172,13 +1266,13 @@ pub async fn share_executor(
         }
     }
 
-    // The decision is recorded BEFORE the widening takes effect, matching the
-    // mint path: a grant that exists without a decision record is exactly the
-    // hole §3.4.1's "each decision — allow and deny" closes. `authorize` is
-    // idempotent, so a crash between the two leaves a recorded decision and no
-    // grant — the direction that is safe to retry.
-    if record_decision(
-        &state,
+    // The allow row and the grant share `tx`, so they are durable together or
+    // not at all: §3.4.1's "each decision — allow and deny" leaves no grant
+    // without its decision record, and a grant that fails leaves no allow row
+    // claiming a widening that never happened. `authorize_on` is idempotent, so
+    // a repeated share is a no-op grant with a fresh allow row.
+    if record_decision_on(
+        &mut tx,
         &ctx.decision(
             VERB_SHARE,
             Some(&executor_id),
@@ -1197,13 +1291,23 @@ pub async fn share_executor(
     }
 
     if let Err(error) =
-        ah_local_db::executor_team_authorizations::ExecutorTeamAuthorizationStore::new(
-            state.db.pool(),
+        ah_local_db::executor_team_authorizations::ExecutorTeamAuthorizationStore::authorize_on(
+            &mut tx,
+            &executor_id,
+            &org_id,
+            team_id,
         )
-        .authorize(&executor_id, &org_id, team_id)
         .await
     {
         warn!(error = %error, "failed to persist the executor team authorization");
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "share_failed",
+            "failed to record the executor team authorization",
+        );
+    }
+    if let Err(error) = tx.commit().await {
+        warn!(error = %error, "failed to commit the executor team authorization");
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "share_failed",
