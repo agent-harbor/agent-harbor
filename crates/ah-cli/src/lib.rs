@@ -80,6 +80,7 @@ pub mod sandbox;
 pub mod scheduled_task;
 pub mod search;
 pub mod server;
+pub mod server_catalog;
 pub mod service;
 pub mod session_attach;
 pub mod session_attach_resolve;
@@ -133,6 +134,18 @@ pub struct Cli {
     pub logging: CliLoggingArgs,
     #[arg(long)]
     pub repo: Option<String>,
+
+    /// Direct REST API base URL for the Agent Harbor server (Remote Mode).
+    ///
+    /// When set, `ah` acts as a stateless thin REST client that talks directly
+    /// to this server and **bypasses local auto-daemonization entirely**: no
+    /// local `ah-server` daemon is discovered, spawned, or consulted
+    /// (`specs/Remote-Mode.md` §4). This is the canonical flag for Direct API
+    /// Server Mode; the matching environment variable is `AH_API_BASE_URL`
+    /// (clap prepends `AH_` automatically). Global so it may precede the
+    /// subcommand, e.g. `ah --api-base-url https://harbor.corp session attach`.
+    #[arg(long = "api-base-url", env = "AH_API_BASE_URL", global = true)]
+    pub api_base_url: Option<String>,
 
     /// Print the SHA-256 of the running `ah` binary and exit.
     ///
@@ -350,6 +363,8 @@ pub enum Commands {
     /// flat form). `ah server enrollment-agent` (M9) runs the per-host
     /// enrollment-daemon. `ah agent access-point` is a hidden alias.
     Server(server::ServerArgs),
+    /// Manage the connected-servers catalog (`[servers.<name>]`, Remote-Mode M3).
+    Servers(server_catalog::ServersArgs),
     /// Executor management commands
     Executor(executor::ExecutorArgs),
     /// Manage the per-host enrollment-daemon's enrollment registry (M9).
@@ -665,6 +680,7 @@ impl Cli {
             Some(Commands::Feedback(_)) => {}
             Some(Commands::Search(_)) => {}
             Some(Commands::Server(_)) => {}
+            Some(Commands::Servers(_)) => {}
             Some(Commands::Executor(_)) => {}
             Some(Commands::Enroll(_)) => {}
             Some(Commands::Editor(_)) => {}

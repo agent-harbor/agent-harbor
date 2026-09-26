@@ -79,6 +79,7 @@ members = [
   "crates/ah-container-runtime",
   "crates/ah-core",
   # Credentials management
+  "crates/ah-cred-test-server",
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
   # Shared schema-migration runner (normalized-SQL checksums, forward-only
@@ -645,6 +646,7 @@ tempfile = "3.0"
 thiserror = "1.0"
 tokio = { version = "1.47", features = ["full"] }
 toml = "0.8"
+toml_edit = "0.20"
 tracing = "0.1"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

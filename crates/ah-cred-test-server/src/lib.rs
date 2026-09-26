@@ -1,0 +1,836 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah-cred-test-server` — a hermetic mock credential-provider server plus the
+//! live-account secret plumbing for the Credential-Automation test harness
+//! (milestone M0).
+//!
+//! # Tier 1 — hermetic mock provider (CI default)
+//!
+//! [`build_router`] serves scriptable per-provider-class login pages —
+//! `password` (username/password), `totp`, `webauthn`, `oauth` (loopback), and
+//! `email` (verification link) — plus a programmatic token-mint endpoint and a
+//! reset simulation. Runtime toggles ([`ServerConfig`]) flip behavior for
+//! **expiry**, **2FA-required**, **drift** (rotating token), **failure**, and
+//! **usage-exhausted** (reset simulation). Everything runs offline against
+//! `127.0.0.1`; no network and no real provider are ever contacted.
+//!
+//! The login pages carry stable `data-testid` hooks so a real Chromium driven
+//! by Playwright can complete navigate → submit → token deterministically.
+//!
+//! # Tier 2 — gated live accounts
+//!
+//! [`registry`] is the embedded `test-accounts.toml` registry, and
+//! [`live_secret`] resolves the age-decrypted secret directory + evaluates the
+//! `AH_LIVE_CRED_TESTS` gate so the live suite self-skips cleanly when secrets
+//! are absent. No secret material is ever written by this crate.
+
+pub mod live_secret;
+pub mod registry;
+pub mod webauthn_rp;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Json, Router,
+    extract::{Form, Path, State},
+    http::StatusCode,
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+
+pub use live_secret::{LiveGateDecision, SkipReason, evaluate_live_gate, live_gate_from_env};
+pub use registry::{TestAccount, TestAccountsRegistry};
+
+/// The provider-class login shapes the mock can serve.
+pub const PROVIDER_CLASSES: &[&str] = &["password", "totp", "webauthn", "oauth", "email"];
+
+/// Runtime toggles that script the mock provider's behavior.
+///
+/// All toggles default to `false` (a valid, non-expired, single-factor
+/// provider that always mints).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// Minted tokens carry an `expires_at` in the past.
+    #[serde(default)]
+    pub expired: bool,
+    /// `password` login demands a TOTP second step before minting.
+    #[serde(default)]
+    pub require_2fa: bool,
+    /// Rotating-token behavior: each mint yields a fresh, distinct token.
+    #[serde(default)]
+    pub drift: bool,
+    /// Login and mint fail (invalid-credentials / provider error).
+    #[serde(default)]
+    pub failure: bool,
+    /// Weekly-limit style exhaustion: mint returns 429 until `/api/reset`.
+    #[serde(default)]
+    pub usage_exhausted: bool,
+    /// Attestation-enforcing relying party: refuse to register a non-attested
+    /// software passkey (the AH-managed login passkey), forcing the flow to fall
+    /// back to human escalation (M3).
+    #[serde(default)]
+    pub attestation_required: bool,
+}
+
+/// A minted credential returned by the token-mint endpoint / success pages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintedToken {
+    pub access_token: String,
+    pub token_type: String,
+    /// RFC 3339 timestamp; in the past when `expired` is toggled.
+    pub expires_at: String,
+    pub issued_at: String,
+    /// Monotonic mint count (observability; proves drift-induced re-mints).
+    pub mint_count: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MintError {
+    Failure,
+    Exhausted,
+}
+
+struct Inner {
+    config: ServerConfig,
+    mint_count: u64,
+    reset_count: u64,
+    /// Enrolled TOTP seed (Base32) the `/totp` step verifies against. When
+    /// `None`, any code is accepted (M0 back-compat).
+    totp_secret: Option<String>,
+    /// The relying-party state (registered passkeys, pending challenges) for the
+    /// genuine WebAuthn ceremony (M3).
+    webauthn: crate::webauthn_rp::WebAuthnRp,
+}
+
+/// Shared, cheaply-cloneable server state.
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl AppState {
+    pub fn new(config: ServerConfig) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                config,
+                mint_count: 0,
+                reset_count: 0,
+                totp_secret: None,
+                webauthn: crate::webauthn_rp::WebAuthnRp::default(),
+            })),
+        }
+    }
+
+    fn config(&self) -> ServerConfig {
+        self.inner.lock().expect("state lock").config
+    }
+
+    fn set_config(&self, config: ServerConfig) {
+        self.inner.lock().expect("state lock").config = config;
+    }
+
+    fn set_totp_secret(&self, secret: Option<String>) {
+        self.inner.lock().expect("state lock").totp_secret = secret;
+    }
+
+    fn totp_secret(&self) -> Option<String> {
+        self.inner.lock().expect("state lock").totp_secret.clone()
+    }
+
+    /// Run a closure with mutable access to the WebAuthn relying-party state.
+    fn with_webauthn<R>(&self, f: impl FnOnce(&mut crate::webauthn_rp::WebAuthnRp) -> R) -> R {
+        let mut inner = self.inner.lock().expect("state lock");
+        f(&mut inner.webauthn)
+    }
+
+    /// Mint a token for `class`, honoring the current toggles.
+    fn mint(&self, class: &str) -> Result<MintedToken, MintError> {
+        let mut inner = self.inner.lock().expect("state lock");
+        if inner.config.failure {
+            return Err(MintError::Failure);
+        }
+        if inner.config.usage_exhausted {
+            return Err(MintError::Exhausted);
+        }
+        inner.mint_count += 1;
+        let count = inner.mint_count;
+        // With drift on, the token id follows the mint count (each mint differs);
+        // otherwise it is stable across mints (a non-rotating credential).
+        let token_id = if inner.config.drift { count } else { 1 };
+        let now = chrono::Utc::now();
+        let expires = if inner.config.expired {
+            now - chrono::Duration::hours(1)
+        } else {
+            now + chrono::Duration::hours(1)
+        };
+        Ok(MintedToken {
+            access_token: format!("mock-{class}-token-{token_id}"),
+            token_type: "Bearer".to_string(),
+            expires_at: expires.to_rfc3339(),
+            issued_at: now.to_rfc3339(),
+            mint_count: count,
+        })
+    }
+
+    fn reset(&self) -> u64 {
+        let mut inner = self.inner.lock().expect("state lock");
+        inner.config.usage_exhausted = false;
+        inner.reset_count += 1;
+        inner.reset_count
+    }
+}
+
+/// Build the mock provider's axum router over the given state.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/healthz", get(|| async { "ok" }))
+        // Scriptable per-provider-class login pages.
+        .route("/:class/login", get(login_page).post(login_submit))
+        .route("/:class/totp", get(totp_page).post(totp_submit))
+        .route("/:class/email-sent", get(email_sent_page))
+        .route("/:class/verify", get(email_verify))
+        .route("/:class/webauthn", post(webauthn_submit))
+        .route("/:class/oauth/callback", get(oauth_callback))
+        .route("/:class/success", get(success_query))
+        // Genuine WebAuthn ceremony (M3): a browser page that runs
+        // navigator.credentials.get, the challenge endpoint it fetches, and the
+        // assertion-verification endpoint that mints on a valid assertion.
+        .route("/:class/ceremony", get(webauthn_ceremony_page))
+        .route("/:class/assert-challenge", get(webauthn_assert_challenge))
+        .route("/:class/assert", post(webauthn_assert))
+        // Programmatic endpoints consumed by later milestones + Rust tests.
+        .route("/api/token", post(api_mint))
+        .route("/api/reset", post(api_reset))
+        .route("/api/config", get(get_config).post(post_config))
+        .route("/api/totp-secret", post(api_set_totp_secret))
+        // WebAuthn relying-party enrollment (M3): register a passkey public key,
+        // or mint an AH-managed login passkey (keypair) and register its public
+        // half in one step.
+        .route("/api/webauthn/register", post(api_webauthn_register))
+        .route(
+            "/api/webauthn/mint-managed-passkey",
+            post(api_mint_managed_passkey),
+        )
+        .with_state(state)
+}
+
+/// Bind + serve on `addr`, returning the bound address and a shutdown handle.
+///
+/// Serves forever until the returned [`tokio::task::JoinHandle`] is aborted.
+pub async fn serve(
+    addr: SocketAddr,
+    state: AppState,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    let router = build_router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok((local, handle))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+fn is_valid_class(class: &str) -> bool {
+    PROVIDER_CLASSES.contains(&class)
+}
+
+fn page(title: &str, body: &str) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>{title}</title></head><body>{body}</body></html>"
+    ))
+}
+
+async fn index() -> Html<String> {
+    let mut items = String::new();
+    for class in PROVIDER_CLASSES {
+        items.push_str(&format!(
+            "<li><a data-testid=\"class-{class}\" href=\"/{class}/login\">{class}</a></li>"
+        ));
+    }
+    page(
+        "ah-cred-test-server",
+        &format!("<h1 data-testid=\"mock-index\">ah-cred-test-server</h1><ul>{items}</ul>"),
+    )
+}
+
+async fn login_page(Path(class): Path<String>) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    let body = match class.as_str() {
+        "webauthn" => format!(
+            "<h1 data-testid=\"login-title\">{class} passkey</h1>\
+             <form method=\"post\" action=\"/{class}/webauthn\">\
+             <button data-testid=\"webauthn-submit\" type=\"submit\">Use passkey</button></form>"
+        ),
+        "oauth" => format!(
+            "<h1 data-testid=\"login-title\">{class} authorize</h1>\
+             <form method=\"post\" action=\"/{class}/login\">\
+             <input type=\"hidden\" name=\"redirect_uri\" value=\"/{class}/oauth/callback\">\
+             <button data-testid=\"oauth-authorize\" type=\"submit\">Authorize</button></form>"
+        ),
+        _ => format!(
+            "<h1 data-testid=\"login-title\">{class} sign in</h1>\
+             <form method=\"post\" action=\"/{class}/login\">\
+             <label>Username <input data-testid=\"username\" name=\"username\" type=\"text\"></label>\
+             <label>Password <input data-testid=\"password\" name=\"password\" type=\"password\"></label>\
+             <button data-testid=\"submit\" type=\"submit\">Sign in</button></form>"
+        ),
+    };
+    page(&format!("{class} login"), &body).into_response()
+}
+
+// Fields exist to accept + validate the posted form shape; the mock does not
+// authenticate against them (any credentials are accepted unless a toggle says
+// otherwise), so they are intentionally not read.
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+struct LoginForm {
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+}
+
+async fn login_submit(
+    Path(class): Path<String>,
+    State(state): State<AppState>,
+    Form(_form): Form<LoginForm>,
+) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    let cfg = state.config();
+    if cfg.failure {
+        return error_page(&class, "Invalid credentials").into_response();
+    }
+    match class.as_str() {
+        // Anthropic-shaped: passwordless -> email verification link.
+        "email" => Redirect::to(&format!("/{class}/email-sent")).into_response(),
+        // OAuth loopback: hand back a code to the (in-mock) callback.
+        "oauth" => {
+            Redirect::to(&format!("/{class}/oauth/callback?code=mock-auth-code")).into_response()
+        }
+        // Password shape: optional TOTP second factor.
+        _ if cfg.require_2fa => Redirect::to(&format!("/{class}/totp")).into_response(),
+        _ => finish(&state, &class),
+    }
+}
+
+async fn totp_page(Path(class): Path<String>) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    page(
+        &format!("{class} 2FA"),
+        &format!(
+            "<h1 data-testid=\"totp-title\">{class} two-factor</h1>\
+             <form method=\"post\" action=\"/{class}/totp\">\
+             <label>Code <input data-testid=\"totp-code\" name=\"code\" type=\"text\"></label>\
+             <button data-testid=\"totp-submit\" type=\"submit\">Verify</button></form>"
+        ),
+    )
+    .into_response()
+}
+
+// The submitted code is verified against the enrolled seed when one is set
+// (M3); with no enrolled seed any value is accepted (M0 back-compat).
+#[derive(Debug, Deserialize)]
+struct TotpForm {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+async fn totp_submit(
+    Path(class): Path<String>,
+    State(state): State<AppState>,
+    Form(form): Form<TotpForm>,
+) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    if state.config().failure {
+        return error_page(&class, "Invalid two-factor code").into_response();
+    }
+    // When a seed is enrolled, the submitted code must be a genuine RFC 6238
+    // code for it; a wrong / absent code is rejected. This makes an unattended
+    // TOTP solve meaningful rather than rubber-stamped.
+    if let Some(seed) = state.totp_secret() {
+        let code = form.code.unwrap_or_default();
+        let now = chrono::Utc::now().timestamp();
+        if !crate::webauthn_rp::verify_totp(&seed, &code, now) {
+            return error_page(&class, "Invalid two-factor code").into_response();
+        }
+    }
+    finish(&state, &class)
+}
+
+async fn email_sent_page(Path(class): Path<String>) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    page(
+        &format!("{class} check email"),
+        &format!(
+            "<h1 data-testid=\"email-sent\">Check your email</h1>\
+             <a data-testid=\"verify-link\" href=\"/{class}/verify?token=mock-email-token\">\
+             Verify sign in</a>"
+        ),
+    )
+    .into_response()
+}
+
+async fn email_verify(Path(class): Path<String>, State(state): State<AppState>) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    if state.config().failure {
+        return error_page(&class, "Verification link expired").into_response();
+    }
+    finish(&state, &class)
+}
+
+async fn webauthn_submit(Path(class): Path<String>, State(state): State<AppState>) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    if state.config().failure {
+        return error_page(&class, "Passkey assertion rejected").into_response();
+    }
+    finish(&state, &class)
+}
+
+async fn oauth_callback(Path(class): Path<String>, State(state): State<AppState>) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    if state.config().failure {
+        return error_page(&class, "OAuth code exchange failed").into_response();
+    }
+    finish(&state, &class)
+}
+
+async fn success_query(Path(class): Path<String>, State(state): State<AppState>) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    finish(&state, &class)
+}
+
+/// Mint a token and render the success page (or the exhausted page).
+fn finish(state: &AppState, class: &str) -> Response {
+    match state.mint(class) {
+        Ok(token) => success_page(class, &token).into_response(),
+        Err(MintError::Failure) => error_page(class, "Provider error").into_response(),
+        Err(MintError::Exhausted) => exhausted_page(class).into_response(),
+    }
+}
+
+fn success_page(class: &str, token: &MintedToken) -> Html<String> {
+    page(
+        &format!("{class} success"),
+        &format!(
+            "<h1 data-testid=\"login-success\">Signed in</h1>\
+             <code data-testid=\"minted-token\">{}</code>\
+             <span data-testid=\"token-expiry\">{}</span>\
+             <span data-testid=\"mint-count\">{}</span>",
+            token.access_token, token.expires_at, token.mint_count
+        ),
+    )
+}
+
+fn error_page(class: &str, msg: &str) -> (StatusCode, Html<String>) {
+    (
+        StatusCode::UNAUTHORIZED,
+        page(
+            &format!("{class} error"),
+            &format!("<h1 data-testid=\"login-error\">{msg}</h1>"),
+        ),
+    )
+}
+
+fn exhausted_page(class: &str) -> (StatusCode, Html<String>) {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        page(
+            &format!("{class} limit"),
+            "<h1 data-testid=\"usage-exhausted\">Usage limit reached</h1>",
+        ),
+    )
+}
+
+// --- Programmatic API ---
+
+#[derive(Debug, Deserialize)]
+struct MintRequest {
+    #[serde(default = "default_class")]
+    class: String,
+}
+
+fn default_class() -> String {
+    "password".to_string()
+}
+
+async fn api_mint(State(state): State<AppState>, body: Option<Json<MintRequest>>) -> Response {
+    let class = body.map(|Json(b)| b.class).unwrap_or_else(default_class);
+    if !is_valid_class(&class) {
+        return (StatusCode::BAD_REQUEST, "unknown provider class").into_response();
+    }
+    match state.mint(&class) {
+        Ok(token) => (StatusCode::OK, Json(token)).into_response(),
+        Err(MintError::Failure) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "provider_error"})),
+        )
+            .into_response(),
+        Err(MintError::Exhausted) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"error": "usage_exhausted"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_reset(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let count = state.reset();
+    Json(serde_json::json!({"reset": true, "reset_count": count}))
+}
+
+async fn get_config(State(state): State<AppState>) -> Json<ServerConfig> {
+    Json(state.config())
+}
+
+async fn post_config(
+    State(state): State<AppState>,
+    Json(config): Json<ServerConfig>,
+) -> Json<ServerConfig> {
+    state.set_config(config);
+    Json(state.config())
+}
+
+// --- M3: TOTP seed enrollment + genuine WebAuthn ceremony ---
+
+#[derive(Debug, Deserialize)]
+struct TotpSecretRequest {
+    /// The Base32 (RFC 4648) TOTP seed to verify `/totp` submissions against, or
+    /// `null` to clear it (accept any code again).
+    #[serde(default)]
+    secret_base32: Option<String>,
+}
+
+async fn api_set_totp_secret(
+    State(state): State<AppState>,
+    Json(req): Json<TotpSecretRequest>,
+) -> Json<serde_json::Value> {
+    state.set_totp_secret(req.secret_base32.filter(|s| !s.is_empty()));
+    Json(serde_json::json!({ "enrolled": state.totp_secret().is_some() }))
+}
+
+#[derive(Debug, Deserialize)]
+struct WebAuthnRegisterRequest {
+    /// Opaque credential id (base64url, no padding).
+    credential_id: String,
+    /// SEC1-uncompressed public key (base64url, no padding).
+    public_key_sec1: String,
+    /// Relying-party id the assertion binds to (defaults to the mock host).
+    #[serde(default)]
+    rp_id: Option<String>,
+    /// Origin embedded in clientDataJSON (defaults to `https://<rp_id>`).
+    #[serde(default)]
+    origin: Option<String>,
+}
+
+async fn api_webauthn_register(
+    State(state): State<AppState>,
+    Json(req): Json<WebAuthnRegisterRequest>,
+) -> Response {
+    // An attestation-enforcing relying party refuses to register a non-attested
+    // software passkey at all — the AH-managed login passkey then falls back to
+    // human escalation.
+    if state.config().attestation_required {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "attestation_required",
+                "detail": "this provider rejects non-attested software passkeys"
+            })),
+        )
+            .into_response();
+    }
+    let public_key = match data_encoding::BASE64URL_NOPAD.decode(req.public_key_sec1.as_bytes()) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "invalid public_key_sec1").into_response();
+        }
+    };
+    let rp_id = req.rp_id.unwrap_or_else(|| "ah-cred-mock".to_string());
+    let origin = req.origin.unwrap_or_else(|| format!("https://{rp_id}"));
+    state.with_webauthn(|rp| {
+        rp.register(
+            req.credential_id.clone(),
+            public_key,
+            rp_id.clone(),
+            origin.clone(),
+        )
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "registered": req.credential_id })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct MintManagedPasskeyRequest {
+    /// Relying-party id (defaults to the mock host); for a browser ceremony this
+    /// must equal `window.location.hostname`.
+    #[serde(default)]
+    rp_id: Option<String>,
+    /// Origin embedded in clientDataJSON (defaults to `https://<rp_id>`); for a
+    /// browser ceremony this must equal the page origin.
+    #[serde(default)]
+    origin: Option<String>,
+}
+
+/// Mint an AH-managed login passkey (keypair) and register its public half. The
+/// private key + credential id are returned for AH to seal in the vault and load
+/// into the driven browser's virtual authenticator. Rejected by an
+/// attestation-enforcing provider.
+async fn api_mint_managed_passkey(
+    State(state): State<AppState>,
+    Json(req): Json<MintManagedPasskeyRequest>,
+) -> Response {
+    if state.config().attestation_required {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "attestation_required",
+                "detail": "this provider rejects non-attested software passkeys"
+            })),
+        )
+            .into_response();
+    }
+    let rp_id = req.rp_id.unwrap_or_else(|| "ah-cred-mock".to_string());
+    let origin = req.origin.unwrap_or_else(|| format!("https://{rp_id}"));
+    let minted = state.with_webauthn(|rp| rp.mint_and_register_managed_passkey(rp_id, origin));
+    match minted {
+        Ok(m) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "credential_id": m.credential_id_b64url,
+                "private_key_pkcs8": m.private_key_pkcs8_b64url,
+                "public_key_sec1": m.public_key_sec1_b64url,
+            })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AssertChallengeQuery {
+    /// The credential id to issue a challenge for; defaults to the sole
+    /// registered credential when omitted.
+    #[serde(default)]
+    credential_id: Option<String>,
+}
+
+async fn webauthn_assert_challenge(
+    Path(class): Path<String>,
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<AssertChallengeQuery>,
+) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    let result = state.with_webauthn(|rp| {
+        let credential_id = q.credential_id.or_else(|| rp.sole_credential_id())?;
+        if !rp.is_registered(&credential_id) {
+            return None;
+        }
+        let rp_id = rp.rp_id_for(&credential_id)?;
+        let challenge = rp.issue_challenge(&credential_id);
+        Some((credential_id, rp_id, challenge))
+    });
+    match result {
+        Some((credential_id, rp_id, challenge)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "credential_id": credential_id,
+                "rp_id": rp_id,
+                "challenge": challenge,
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no_registered_credential" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AssertionRequest {
+    #[serde(rename = "credentialId")]
+    credential_id: String,
+    #[serde(rename = "authenticatorData")]
+    authenticator_data: String,
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    signature: String,
+}
+
+async fn webauthn_assert(
+    Path(class): Path<String>,
+    State(state): State<AppState>,
+    Json(assertion): Json<AssertionRequest>,
+) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    if state.config().failure {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "provider_error" })),
+        )
+            .into_response();
+    }
+    let verify = state.with_webauthn(|rp| {
+        rp.verify_assertion(
+            &assertion.credential_id,
+            &assertion.authenticator_data,
+            &assertion.client_data_json,
+            &assertion.signature,
+        )
+    });
+    match verify {
+        Ok(()) => match state.mint(&class) {
+            Ok(token) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "access_token": token.access_token,
+                    "expires_at": token.expires_at,
+                    "mint_count": token.mint_count,
+                })),
+            )
+                .into_response(),
+            Err(MintError::Failure) => (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "ok": false, "error": "provider_error" })),
+            )
+                .into_response(),
+            Err(MintError::Exhausted) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "ok": false, "error": "usage_exhausted" })),
+            )
+                .into_response(),
+        },
+        Err(reason) => (
+            StatusCode::UNAUTHORIZED,
+            Json(
+                serde_json::json!({ "ok": false, "error": "assertion_rejected", "detail": reason }),
+            ),
+        )
+            .into_response(),
+    }
+}
+
+/// Serve the genuine WebAuthn ceremony page: it fetches a challenge, runs
+/// `navigator.credentials.get` (satisfied unattended by a CDP virtual
+/// authenticator loaded with the AH-managed passkey), and POSTs the assertion to
+/// `/assert`, rendering the same `login-success` / `login-error` testids the
+/// other flows use.
+async fn webauthn_ceremony_page(Path(class): Path<String>) -> Response {
+    if !is_valid_class(&class) {
+        return (StatusCode::NOT_FOUND, "unknown provider class").into_response();
+    }
+    let body = format!(
+        r#"<h1 data-testid="login-title">{class} passkey sign-in</h1>
+<div data-testid="ceremony-status">starting</div>
+<script>
+function b64urlToBytes(s) {{
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}}
+function bytesToB64url(buf) {{
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}}
+function setStatus(t) {{ document.querySelector('[data-testid=ceremony-status]').textContent = t; }}
+function showError(msg) {{
+  const el = document.createElement('h1');
+  el.setAttribute('data-testid', 'login-error');
+  el.textContent = msg;
+  document.body.appendChild(el);
+}}
+(async function() {{
+  try {{
+    setStatus('fetching-challenge');
+    const chResp = await fetch('/{class}/assert-challenge');
+    if (!chResp.ok) {{ showError('no registered credential'); return; }}
+    const ch = await chResp.json();
+    setStatus('asserting');
+    const assertion = await navigator.credentials.get({{
+      publicKey: {{
+        challenge: b64urlToBytes(ch.challenge),
+        rpId: ch.rp_id,
+        timeout: 20000,
+        userVerification: 'required',
+        allowCredentials: [{{ type: 'public-key', id: b64urlToBytes(ch.credential_id) }}],
+      }},
+    }});
+    if (!assertion) {{ showError('no assertion produced'); return; }}
+    const r = assertion.response;
+    const payload = {{
+      credentialId: bytesToB64url(assertion.rawId),
+      authenticatorData: bytesToB64url(r.authenticatorData),
+      clientDataJSON: bytesToB64url(r.clientDataJSON),
+      signature: bytesToB64url(r.signature),
+    }};
+    setStatus('verifying');
+    const verifyResp = await fetch('/{class}/assert', {{
+      method: 'POST',
+      headers: {{ 'content-type': 'application/json' }},
+      body: JSON.stringify(payload),
+    }});
+    const body = await verifyResp.json();
+    if (verifyResp.ok && body.ok) {{
+      const ok = document.createElement('h1');
+      ok.setAttribute('data-testid', 'login-success');
+      ok.textContent = 'Signed in';
+      document.body.appendChild(ok);
+      const tok = document.createElement('code');
+      tok.setAttribute('data-testid', 'minted-token');
+      tok.textContent = body.access_token;
+      document.body.appendChild(tok);
+      setStatus('done');
+    }} else {{
+      showError('assertion rejected: ' + (body.detail || body.error || 'unknown'));
+    }}
+  }} catch (e) {{
+    showError('ceremony error: ' + e);
+  }}
+}})();
+</script>"#
+    );
+    page(&format!("{class} passkey"), &body).into_response()
+}

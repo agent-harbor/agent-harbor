@@ -76,6 +76,14 @@ const SELECTED_TEAM_HEADER: &str = "x-ah-team";
 /// cannot attach custom headers. This reserved, non-secret query parameter is
 /// therefore the query-form twin of [`SELECTED_TEAM_HEADER`].
 const SELECTED_TEAM_QUERY_PARAM: &str = "__ah_selected_team";
+/// OSS-edition cooperative user attribution header (Remote-Mode M2). In
+/// `DeploymentMode::SingleUser` a request may carry `X-User-Id: <user_id>` to
+/// attribute the task/feedback it creates to a named user without a full
+/// multi-tenant identity provider. This is a COOPERATIVE hint, not an
+/// authenticated credential: it is only honoured in single-user mode (where the
+/// tenant is already fixed to tenant-zero) and never widens tenant isolation.
+/// See `specs/Remote-Mode.md` §3.1.
+const USER_ID_HEADER: &str = "x-user-id";
 
 /// Authenticated identity accompanying a resolved tenant. The tenant remains
 /// the data-isolation boundary; handlers for privileged organization actions
@@ -469,16 +477,16 @@ async fn resolve_tenant_request(
 ) -> Result<(TeamContext, AuthenticatedTenantPrincipal, Option<Claims>), TenantError> {
     match deployment_mode {
         DeploymentMode::SingleUser => {
-            let tenant = resolve_single_user_tenant_context(
-                credentials.auth_header,
-                auth_config,
-                sdk_tokens,
-            )?;
-            // Single-user mode has no team refinement (org-level).
+            let (tenant, user_id) =
+                resolve_single_user_tenant_context(&credentials, auth_config, sdk_tokens)?;
+            // Single-user mode has no team refinement (org-level). The resolved
+            // `user_id` (from a per-user API key mapping or the cooperative
+            // `X-User-Id` header) is carried on the principal so task creation
+            // and question responses can attribute the acting user (M2).
             Ok((
                 TeamContext::new(tenant, None),
                 AuthenticatedTenantPrincipal {
-                    user_id: None,
+                    user_id,
                     role: Some("owner".to_string()),
                 },
                 None,
@@ -500,20 +508,41 @@ async fn resolve_tenant_request(
     }
 }
 
+/// Resolve the single-user tenant context AND the attributed `user_id`.
+///
+/// The tenant is always tenant-zero (single-user isolation never widens). The
+/// returned `Option<String>` is the acting user's id, resolved (in order of
+/// authority) from:
+///
+/// 1. a per-user API key that maps to a `user_id` (authenticated attribution —
+///    [`AuthConfig::api_keys`]); otherwise
+/// 2. the cooperative `X-User-Id` request header.
+///
+/// The `X-User-Id` header is a cooperative hint, not a credential: it is honoured
+/// even on the unauthenticated single-user path (there is no other identity in an
+/// OSS single-user deployment) but can never change the resolved tenant. An
+/// invalid/absent API key is still rejected here (auth is not weakened); it is
+/// never silently attributed.
 fn resolve_single_user_tenant_context(
-    auth_header: Option<String>,
+    credentials: &TenantRequestCredentials,
     auth_config: AuthConfig,
     sdk_tokens: Option<Arc<SdkTokenIssuer>>,
-) -> Result<TenantContext, TenantError> {
+) -> Result<(TenantContext, Option<String>), TenantError> {
+    // Cooperative attribution hint. Trimmed to a non-empty value or dropped.
+    let header_user_id = extract_user_id_header(&credentials.headers);
+
     if !auth_config.requires_auth() {
-        // In unauthenticated single-user mode, all requests use tenant zero.
-        return Ok(TenantContext::default());
+        // Unauthenticated single-user mode: all requests use tenant zero, with
+        // optional cooperative attribution via X-User-Id.
+        return Ok((TenantContext::default(), header_user_id));
     }
 
-    match auth_header.as_deref() {
+    // The user_id attributed by an authenticated per-user API key, if any.
+    let mut api_key_user_id = None;
+    match credentials.auth_header.as_deref() {
         Some(auth) if auth.starts_with("ApiKey ") => {
             let api_key = auth.trim_start_matches("ApiKey ").trim();
-            auth_config
+            api_key_user_id = auth_config
                 .validate_api_key(api_key)
                 .map_err(|_| TenantError::Unauthorized("Invalid API key".to_string()))?;
         }
@@ -533,7 +562,23 @@ fn resolve_single_user_tenant_context(
         }
     }
 
-    Ok(TenantContext::default())
+    // API-key attribution is authenticated and therefore authoritative; fall
+    // back to the cooperative X-User-Id header (e.g. a shared scalar api_key or
+    // a Bearer/SDK credential that carries no per-user mapping).
+    let user_id = api_key_user_id.or(header_user_id);
+    Ok((TenantContext::default(), user_id))
+}
+
+/// Extract and sanitize the cooperative `X-User-Id` attribution header. Returns
+/// the trimmed value, or `None` when the header is absent, non-text, or empty
+/// after trimming.
+fn extract_user_id_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(USER_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 fn validate_single_user_sdk_token(
@@ -1267,6 +1312,132 @@ mod tests {
             .expect("tenant context");
             assert_eq!(tenant_ctx.org_id().as_str(), ah_local_db::DEFAULT_TENANT_ID);
         }
+    }
+
+    /// Remote-Mode M2: a per-user API key configured under `[auth.api_keys]`
+    /// resolves `AuthenticatedTenantPrincipal.user_id` to the mapped user in
+    /// single-user mode, while an unknown key is still rejected (auth is not
+    /// weakened) and never silently attributed.
+    #[tokio::test]
+    async fn test_oss_api_key_maps_to_user_principal() {
+        let mut api_keys = std::collections::HashMap::new();
+        api_keys.insert("sk-alice-team-01".to_string(), "alice".to_string());
+        let auth_config = AuthConfig::with_api_keys(api_keys);
+        let config = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            auth_config,
+            hosted_platform: None,
+            hosted_request_pool: None,
+            sdk_tokens: None,
+        };
+
+        // A request presenting the configured per-user key is attributed to alice.
+        let req = HttpRequest::builder()
+            .uri("/api/v1/tasks")
+            .header(header::AUTHORIZATION, "ApiKey sk-alice-team-01")
+            .body(Body::empty())
+            .unwrap();
+        let (team_ctx, principal, claims) = resolve_tenant_request(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+            config.hosted_request_pool.as_ref(),
+            config.sdk_tokens.clone(),
+        )
+        .await
+        .expect("configured api key should resolve");
+        assert_eq!(
+            team_ctx.tenant().org_id().as_str(),
+            ah_local_db::DEFAULT_TENANT_ID
+        );
+        assert_eq!(
+            principal.user_id.as_deref(),
+            Some("alice"),
+            "the api_keys map must attribute the principal to its mapped user"
+        );
+        assert!(claims.is_none());
+
+        // SECURITY: an unknown key is rejected, never attributed to any user.
+        let bad = HttpRequest::builder()
+            .uri("/api/v1/tasks")
+            .header(header::AUTHORIZATION, "ApiKey sk-not-configured")
+            .body(Body::empty())
+            .unwrap();
+        let result = resolve_tenant_request(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&bad).expect("valid request credentials"),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+            config.hosted_request_pool.as_ref(),
+            config.sdk_tokens.clone(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(TenantError::Unauthorized(_))),
+            "an unknown api key must be rejected, not silently attributed"
+        );
+    }
+
+    /// Remote-Mode M2: an `X-User-Id` header resolves the principal's `user_id`
+    /// in single-user mode (cooperative OSS attribution), while the tenant stays
+    /// pinned to tenant-zero.
+    #[tokio::test]
+    async fn test_oss_x_user_id_header_resolves_user_id() {
+        let config = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            auth_config: AuthConfig::default(),
+            hosted_platform: None,
+            hosted_request_pool: None,
+            sdk_tokens: None,
+        };
+
+        let req = HttpRequest::builder()
+            .uri("/api/v1/tasks")
+            .header(USER_ID_HEADER, "bob")
+            .body(Body::empty())
+            .unwrap();
+        let (team_ctx, principal, _claims) = resolve_tenant_request(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&req).expect("valid request credentials"),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+            config.hosted_request_pool.as_ref(),
+            config.sdk_tokens.clone(),
+        )
+        .await
+        .expect("X-User-Id should resolve in single-user mode");
+        assert_eq!(
+            team_ctx.tenant().org_id().as_str(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            "the cooperative attribution header must never widen tenant isolation"
+        );
+        assert_eq!(
+            principal.user_id.as_deref(),
+            Some("bob"),
+            "the X-User-Id header must resolve the principal's user_id"
+        );
+
+        // A blank X-User-Id is ignored (no phantom attribution).
+        let blank = HttpRequest::builder()
+            .uri("/api/v1/tasks")
+            .header(USER_ID_HEADER, "   ")
+            .body(Body::empty())
+            .unwrap();
+        let (_team, principal, _claims) = resolve_tenant_request(
+            config.deployment_mode,
+            TenantRequestCredentials::from_request(&blank).expect("valid request credentials"),
+            config.auth_config.clone(),
+            config.hosted_platform.clone(),
+            config.hosted_request_pool.as_ref(),
+            config.sdk_tokens.clone(),
+        )
+        .await
+        .expect("blank X-User-Id still resolves the default tenant");
+        assert_eq!(
+            principal.user_id, None,
+            "a blank X-User-Id must not attribute a user"
+        );
     }
 
     #[test]

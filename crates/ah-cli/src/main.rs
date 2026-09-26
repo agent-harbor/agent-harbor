@@ -214,6 +214,21 @@ async fn run() -> Result<()> {
     let matches = command.clone().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    // Remote Mode: the canonical `--api-base-url` flag is global on `ah`, but
+    // the per-subcommand `RestTargetArgs` that every REST client builds from
+    // does not see the top-level parser's fields. Re-export the resolved value
+    // (flag OR `AH_API_BASE_URL` env; clap already merged the two into
+    // `cli.api_base_url`) so `rest_cli::resolve_target_endpoint` picks it up
+    // from the ambient environment uniformly, regardless of flag position.
+    // See `specs/Remote-Mode.md` §4.
+    if let Some(api_base_url) = cli.api_base_url.as_deref().filter(|s| !s.is_empty()) {
+        // SAFETY: single-threaded startup, before any subsystem spawns threads
+        // that read the environment.
+        unsafe {
+            std::env::set_var("AH_API_BASE_URL", api_base_url);
+        }
+    }
+
     // Shell completions are self-contained: generate output and exit immediately
     // without loading configuration, setting up logging, or any other subsystem.
     if let Some(Commands::ShellCompletion(ref args)) = cli.command {
@@ -696,6 +711,7 @@ async fn run() -> Result<()> {
             ah_cli::search::run(args, &repo_root).await
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
+        Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Executor(args)) => args.run().await,
         Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,

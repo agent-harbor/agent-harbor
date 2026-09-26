@@ -165,6 +165,16 @@ impl RestClient {
         self.auth.team_id = team;
     }
 
+    /// Configure the cooperative OSS user-attribution id (Remote-Mode M2). This
+    /// updates the `X-User-Id` header emitted on every outbound request
+    /// (`AuthConfig::user_id`); `None` clears it. On an OSS single-user server
+    /// this attributes created tasks and feedback responses to the named user;
+    /// other deployment modes ignore it (it is a cooperative hint, not a
+    /// credential). See `specs/Remote-Mode.md` §3.1.
+    pub fn set_user_id(&mut self, user_id: Option<String>) {
+        self.auth.user_id = user_id;
+    }
+
     /// POST an authenticated JSON body to a REST endpoint and deserialize
     /// the JSON response.
     ///
