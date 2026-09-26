@@ -861,7 +861,9 @@ pub struct NewNotification {
     pub source: NotificationSource,
     /// Defaults to [`Trust::External`] when the publisher omits it, so an
     /// unlabelled publisher is conservatively treated as quoting external
-    /// content.  See [`Trust`].
+    /// content. The REST publish endpoint always enforces [`Trust::External`];
+    /// only internal Rust publishers may attest to substrate authorship.
+    /// See [`Trust`].
     #[serde(default)]
     pub trust: Trust,
     pub payload: NotificationPayload,

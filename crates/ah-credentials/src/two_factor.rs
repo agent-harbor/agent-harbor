@@ -415,13 +415,24 @@ impl VaultTwoFactorStore {
     }
 
     /// Remove an enrolled factor (both the sealed secret and its sidecar).
+    ///
+    /// Report success only after unlinking the sealed capability. If revocation
+    /// fails, preserve its metadata and return the error so callers never claim
+    /// that a still-usable factor has been removed. A missing factor is harmless.
     pub async fn remove(&self, account: &str, label: &str) -> Result<bool> {
         let sealed = self.sealed_path(account, label)?;
         let meta = self.meta_path(account, label)?;
-        let existed = tokio::fs::try_exists(&sealed).await.unwrap_or(false);
-        let _ = tokio::fs::remove_file(&sealed).await;
-        let _ = tokio::fs::remove_file(&meta).await;
-        Ok(existed)
+        let removed = match tokio::fs::remove_file(&sealed).await {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(Error::Io(error)),
+        };
+        match tokio::fs::remove_file(&meta).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+        Ok(removed)
     }
 
     /// Read + decrypt the sealed factor payload. THE single decryption point for a
@@ -476,9 +487,19 @@ pub struct VaultFactorAuthenticator {
 }
 
 impl VaultFactorAuthenticator {
-    async fn payload(&self) -> Result<Value> {
+    async fn payload(&self, requested_kind: FactorKind, response_id: Uuid) -> Result<Value> {
         let store = VaultTwoFactorStore::new(self.config.clone(), self.passphrase.clone());
-        store.decrypt_payload(&self.account, &self.label).await
+        let payload = store.decrypt_payload(&self.account, &self.label).await?;
+        // Audit the read before any fallible payload processing: a type mismatch
+        // or malformed key still exposed the plaintext to this process. Use the
+        // sealed factor's kind so a mismatched request cannot mislabel the read.
+        let kind = match payload["factor"].as_str() {
+            Some("totp") => FactorKind::Totp,
+            Some("passkey") => FactorKind::WebAuthn,
+            _ => requested_kind,
+        };
+        self.emit_audit(kind, response_id);
+        Ok(payload)
     }
 
     fn emit_audit(&self, kind: FactorKind, response_id: Uuid) {
@@ -492,13 +513,11 @@ impl VaultFactorAuthenticator {
     }
 
     async fn satisfy_totp(&self, challenge: &FactorChallenge) -> Result<FactorResponse> {
-        let payload = self.payload().await?;
+        let response_id = Uuid::now_v7();
+        let payload = self.payload(FactorKind::Totp, response_id).await?;
         let seed = payload["seed_base32"]
             .as_str()
             .ok_or_else(|| Error::LoginFlow("stored factor is not a TOTP seed".to_string()))?;
-
-        let response_id = Uuid::now_v7();
-        self.emit_audit(FactorKind::Totp, response_id);
 
         // Reuse the RFC 6238 implementation from ah-authenticator (NullAuditSink:
         // we already emitted the single audit at the vault-decrypt point above).
@@ -533,7 +552,8 @@ impl VaultFactorAuthenticator {
                 "WebAuthn challenge carried no relying-party challenge bytes".to_string(),
             ));
         }
-        let payload = self.payload().await?;
+        let response_id = Uuid::now_v7();
+        let payload = self.payload(FactorKind::WebAuthn, response_id).await?;
         let private_b64 = payload["private_key_pkcs8"]
             .as_str()
             .ok_or_else(|| Error::LoginFlow("stored factor is not a passkey".to_string()))?;
@@ -549,9 +569,6 @@ impl VaultFactorAuthenticator {
         let credential_id = data_encoding::BASE64URL_NOPAD
             .decode(credential_id_b64.as_bytes())
             .unwrap_or_default();
-
-        let response_id = Uuid::now_v7();
-        self.emit_audit(FactorKind::WebAuthn, response_id);
 
         // Reuse the ES256 soft-token signer over the vault-sealed private key.
         let mut signer = SoftTokenAssertionSigner::new(rp_id, credential_id.clone());

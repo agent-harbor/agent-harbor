@@ -100,7 +100,7 @@ impl ServersArgs {
             ServersCommand::List => {
                 let servers = load_catalog(&config_path)?;
                 if json {
-                    crate::rest_cli::print_json(&serde_json::json!({ "servers": servers }))?;
+                    crate::rest_cli::print_json(&servers_list_json(&servers))?;
                 } else {
                     print!("{}", format_servers_table(&servers));
                 }
@@ -184,6 +184,37 @@ pub fn load_catalog(config_path: &Path) -> Result<std::collections::BTreeMap<Str
     let content = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config '{}'", config_path.display()))?;
     parse_servers_catalog(&content).map_err(|err| anyhow!(err))
+}
+
+/// Render only catalog metadata. `ServerEntry` also serializes secrets
+/// for persistence, so it must never be serialized directly to command output.
+fn servers_list_json(
+    servers: &std::collections::BTreeMap<String, ServerEntry>,
+) -> serde_json::Value {
+    #[derive(serde::Serialize)]
+    struct ListedServer<'a> {
+        url: &'a str,
+        auth_mode: ServerAuthMode,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_id: Option<&'a str>,
+        enabled: bool,
+    }
+
+    let servers: std::collections::BTreeMap<_, _> = servers
+        .iter()
+        .map(|(name, entry)| {
+            (
+                name,
+                ListedServer {
+                    url: &entry.url,
+                    auth_mode: entry.auth_mode,
+                    user_id: entry.user_id.as_deref(),
+                    enabled: entry.enabled,
+                },
+            )
+        })
+        .collect();
+    serde_json::json!({ "servers": servers })
 }
 
 /// Render the catalog as a plain aligned table.
@@ -298,9 +329,16 @@ fn read_document(path: &Path) -> Result<Document> {
     if content.trim().is_empty() {
         return Ok(Document::new());
     }
-    content
-        .parse::<Document>()
-        .with_context(|| format!("failed to parse config '{}'", path.display()))
+    content.parse::<Document>().map_err(|err| {
+        // A TOML error owns source text, so keeping it as an anyhow cause leaks
+        // credentials through both normal and Debug error-chain formatting.
+        let location =
+            err.span().map(|span| format!(" at byte {}", span.start)).unwrap_or_default();
+        anyhow!(
+            "failed to parse config '{}'{location}: invalid TOML",
+            path.display()
+        )
+    })
 }
 
 /// Write `contents` to `path` atomically (temp file in the same directory,
@@ -375,6 +413,72 @@ fn write_document_atomic_0600(path: &Path, contents: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn servers_list_json_omits_credentials() {
+        let log = ah_credentials::test_utils::TestLog::new(&format!(
+            "servers_list_json_omits_credentials-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let keys = [
+            "sk-proj-reviewfixture-7c94f08cb49c4c5bb07974bf9179366a",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD",
+        ];
+        let servers = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                (
+                    format!("server-{index}"),
+                    api_key_entry("https://harbor.example", key),
+                )
+            })
+            .collect();
+        let listing = servers_list_json(&servers);
+        let output = serde_json::to_string_pretty(&listing).unwrap();
+        log.append(&output);
+        for (index, key) in keys.iter().enumerate() {
+            assert!(
+                !output.contains(key),
+                "listing disclosed a server credential"
+            );
+            let entry = &listing["servers"][format!("server-{index}")];
+            assert!(
+                entry.get("api_key").is_none(),
+                "listing must contain metadata only"
+            );
+            assert_eq!(entry["url"], "https://harbor.example");
+            assert_eq!(entry["auth_mode"], "api_key");
+            assert_eq!(entry["user_id"], "alice");
+            assert_eq!(entry["enabled"], true);
+        }
+    }
+
+    #[test]
+    fn catalog_edit_errors_omit_secret_source_text() {
+        let log = ah_credentials::test_utils::TestLog::new(&format!(
+            "catalog_edit_errors_omit_secret_source_text-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for secret in [
+            "sk-proj-reviewfixture-7c94f08cb49c4c5bb07974bf9179366a",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD",
+        ] {
+            let contents = format!("[servers.dev]\napi_key = \"{secret}\" trailing-garbage\n");
+            std::fs::write(&path, &contents).unwrap();
+            let error = remove_server_entry(&path, "dev").unwrap_err();
+            for rendered in [format!("{error:#}"), format!("{error:?}")] {
+                log.append(&rendered);
+                assert!(
+                    !rendered.contains(secret),
+                    "catalog editor disclosed a secret in its error chain"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
 
     fn api_key_entry(url: &str, key: &str) -> ServerEntry {
         ServerEntry {

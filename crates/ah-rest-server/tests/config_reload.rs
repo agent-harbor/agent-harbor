@@ -33,16 +33,17 @@ use ah_rest_server::error::ServerError;
 use ah_rest_server::handlers::config_reload::config_reload;
 use ah_rest_server::middleware::tenant::AuthenticatedTenantPrincipal;
 use ah_rest_server::state::AppState;
-use ah_rest_server::{Server, ServerConfig, mock_dependencies::MockServerDependencies};
+use ah_rest_server::{
+    DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
+};
 use axum::extract::State;
 use axum::{Extension, Json};
 use reqwest::Client;
 use tokio::{sync::Mutex, task::JoinHandle};
 use uuid::Uuid;
 
-/// Serializes the two tests that mutate the process-global `AH_EXTRAS_MARKETPLACE`
-/// env var — each holds this lock for its whole body so their hermetic registry
-/// directories never race.
+/// Serializes tests that select process-global catalog paths. Each holds this
+/// lock for its whole body, including environment restoration.
 static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Keep each test's reload decisions available without flooding routine test
@@ -140,6 +141,10 @@ async fn spawn_mock_server() -> (String, JoinHandle<()>, AppState) {
         ..Default::default()
     };
 
+    spawn_server_with_config(config).await
+}
+
+async fn spawn_server_with_config(config: ServerConfig) -> (String, JoinHandle<()>, AppState) {
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
     let state = deps.into_state();
     let state_for_test = state.clone();
@@ -154,6 +159,221 @@ async fn spawn_mock_server() -> (String, JoinHandle<()>, AppState) {
 
     wait_for_health(&bind).await;
     (bind, handle, state_for_test)
+}
+
+/// An organization administrator must not use the host's catalog reload to
+/// enumerate the operator's private upstream servers. Exercise the actual HTTP
+/// handler and JWT middleware with distinct organization and platform principals.
+#[tokio::test]
+async fn servers_reload_rejects_tenant_admins_before_reading_host_catalog() {
+    let _lock = ENV_LOCK.lock().await;
+    let mut log = TestLog::new("servers-host-authorization");
+    let tmp = tempfile::tempdir().expect("catalog fixture");
+    let path = tmp.path().join("operator-config.toml");
+    let contents = r#"
+[servers.private-operator-cluster]
+url = "https://private-operator-cluster.example"
+auth_mode = "api_key"
+api_key = "fixture-operator-secret"
+"#;
+    std::fs::write(&path, contents).expect("write host catalog");
+
+    struct ServersEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for ServersEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(previous) => std::env::set_var("AH_SERVERS_CONFIG", previous),
+                None => std::env::remove_var("AH_SERVERS_CONFIG"),
+            }
+        }
+    }
+    let _env = ServersEnvGuard(std::env::var_os("AH_SERVERS_CONFIG"));
+    // Serialized for the full test, including restoration, by ENV_LOCK.
+    std::env::set_var("AH_SERVERS_CONFIG", &path);
+
+    const JWT_SECRET: &str = "config-reload-local-test-signing-secret";
+    let (base, handle, state) = spawn_server_with_config(ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("test bind address"),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(JWT_SECRET.to_string()),
+        ..Default::default()
+    })
+    .await;
+    let client = Client::new();
+    let token = |subject: &str, org: &str, role: &str| {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &serde_json::json!({
+                "sub": subject,
+                "org_id": org,
+                "roles": [role],
+                "exp": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp(),
+            }),
+            &jsonwebtoken::EncodingKey::from_secret(JWT_SECRET.as_bytes()),
+        )
+        .expect("sign fixture JWT")
+    };
+    let attacker_org = "123e4567-e89b-12d3-a456-426614174000";
+    let operator_org = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let request = serde_json::json!({ "subsystems": ["servers"] });
+
+    for (role, subsystems) in [
+        ("owner", vec!["servers"]),
+        ("admin", vec!["servers"]),
+        ("operator", vec!["servers"]),
+        // Authorization must also precede any earlier subsystem in a batch.
+        ("admin", vec!["marketplace", "servers"]),
+    ] {
+        let response = client
+            .post(format!("{base}/api/v1/config/reload"))
+            .bearer_auth(token("tenant-administrator", attacker_org, role))
+            .json(&serde_json::json!({ "subsystems": subsystems }))
+            .send()
+            .await
+            .expect("tenant catalog reload request");
+        let status = response.status();
+        let body = response.text().await.expect("denial response");
+        log.record(format!("tenant role={role} status={status} body={body}"));
+        assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+        for private in [
+            "private-operator-cluster",
+            "fixture-operator-secret",
+            path.to_str().expect("fixture path"),
+        ] {
+            assert!(
+                !body.contains(private),
+                "host catalog leaked to tenant: {body}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        assert!(
+            state.marketplace_catalog.snapshot_for(attacker_org).is_none(),
+            "a refused batch must not reload any subsystem"
+        );
+    }
+
+    // Control: the host-level principal can still reload and inspect its own
+    // catalog; no API keys should be included even in this authorized response.
+    let response = client
+        .post(format!("{base}/api/v1/config/reload"))
+        .bearer_auth(token(
+            "platform-administrator",
+            operator_org,
+            "platform_admin",
+        ))
+        .json(&request)
+        .send()
+        .await
+        .expect("operator catalog reload request");
+    let status = response.status();
+    let body = response.text().await.expect("authorized response");
+    log.record(format!("platform status={status} body={body}"));
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(body.contains("private-operator-cluster"));
+    assert!(!body.contains("fixture-operator-secret"));
+
+    // Refusal must happen before parsing too: malformed host config must not
+    // change a tenant's denial into a diagnostic containing private contents.
+    std::fs::write(&path, "api_key = \"fixture-operator-secret\"\n[broken").unwrap();
+    let response = client
+        .post(format!("{base}/api/v1/config/reload"))
+        .bearer_auth(token("tenant-administrator", attacker_org, "owner"))
+        .json(&request)
+        .send()
+        .await
+        .expect("tenant reload with malformed host config");
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    log.record(format!(
+        "malformed host catalog status={status} body={body}"
+    ));
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+    assert!(!body.contains("fixture-operator-secret"));
+    assert!(!body.contains(path.to_str().unwrap()));
+    handle.abort();
+
+    // The workstation's authenticated single-user owner retains this operation.
+    std::fs::write(&path, contents).unwrap();
+    let (base, handle, _) = spawn_server_with_config(ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        api_key: Some("fixture-local-owner".to_string()),
+        ..Default::default()
+    })
+    .await;
+    let response = client
+        .post(format!("{base}/api/v1/config/reload"))
+        .header("Authorization", "ApiKey fixture-local-owner")
+        .json(&request)
+        .send()
+        .await
+        .expect("local owner reload");
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    log.record(format!("local owner status={status} body={body}"));
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(body.contains("private-operator-cluster"));
+    assert!(!body.contains("fixture-operator-secret"));
+    handle.abort();
+}
+
+/// Removing the last authorized key must revoke access, not turn every caller
+/// into an unauthenticated single-user owner. The absent map remains the explicit
+/// no-auth configuration; an explicitly empty map still enables the auth gate.
+#[tokio::test]
+async fn empty_api_key_catalog_keeps_protected_resources_private() {
+    let mut log = TestLog::new("empty-api-key-catalog");
+    let client = Client::new();
+    const OWNER_KEY: &str = "fixture-owner-api-key";
+    const TASK_ID: &str = "operator-private-task";
+    const PROMPT: &str = "private operator deployment instructions";
+
+    for revoked in [false, true] {
+        let keys = if revoked {
+            std::collections::HashMap::new()
+        } else {
+            std::collections::HashMap::from([(OWNER_KEY.to_string(), "operator".to_string())])
+        };
+        let (base, handle, state) = spawn_server_with_config(ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("test bind address"),
+            api_keys: Some(keys),
+            ..Default::default()
+        })
+        .await;
+        let tenant = TenantContext::default();
+        ah_local_db::TaskStore::for_database(state.db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(ah_local_db::TaskId(TASK_ID.to_string())),
+                prompt: PROMPT.to_string(),
+                workspace_path: None,
+                created_by_user_id: Some("operator".to_string()),
+            })
+            .await
+            .expect("seed protected task");
+
+        for key in [None, Some("fixture-attacker-key"), Some(OWNER_KEY)] {
+            let mut request = client.get(format!("{base}/api/v1/tasks"));
+            if let Some(key) = key {
+                request = request.header("Authorization", format!("ApiKey {key}"));
+            }
+            let response = request.send().await.expect("task list request");
+            let status = response.status();
+            let body = response.text().await.expect("task list response");
+            let authorized = !revoked && key == Some(OWNER_KEY);
+            log.record(format!(
+                "revoked={revoked} authorized={authorized} status={status} body={body}"
+            ));
+            if authorized {
+                assert_eq!(status, reqwest::StatusCode::OK);
+                assert!(body.contains(TASK_ID), "owner must see its task: {body}");
+                assert!(body.contains(PROMPT));
+            } else {
+                assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+                assert!(!body.contains(TASK_ID), "task identifier leaked: {body}");
+                assert!(!body.contains(PROMPT), "task content leaked: {body}");
+            }
+        }
+        handle.abort();
+    }
 }
 
 async fn wait_for_health(base_url: &str) {
