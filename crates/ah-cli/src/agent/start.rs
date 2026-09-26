@@ -4292,9 +4292,10 @@ impl AgentStartArgs {
     /// Build the [`CreateTaskRequest`] a Direct API `agent start` POSTs to the
     /// remote server.
     ///
-    /// Kept pure (no I/O) so it is unit-testable. The prompt is required: the
-    /// REST contract rejects an empty prompt, and an interactive remote session
-    /// is joined afterwards with `ah --api-base-url <url> session attach`.
+    /// Validates launch policy without preparing a workspace or contacting the
+    /// server. The prompt is required: the REST contract rejects an empty
+    /// prompt, and an interactive remote session is joined afterwards with
+    /// `ah --api-base-url <url> session attach`.
     pub(crate) fn build_direct_remote_task_request(&self) -> anyhow::Result<CreateTaskRequest> {
         // Cloud agents are launched via the ACP path, never a direct REST
         // dispatch (mirrors the `ah task` policy and the local `run()` guard).
@@ -4312,6 +4313,35 @@ impl AgentStartArgs {
                 self.agent.cli_arg()
             );
         }
+
+        // This thin-client request does not yet encode sandbox or broker
+        // policy. Omitting explicitly requested controls would run untrusted
+        // agent work with the remote host's authority instead. Refuse before
+        // creating any task until these settings can be faithfully forwarded.
+        if self.sandbox
+            || !matches!(self.sandbox_type.as_str(), "" | "local")
+            || self.allow_network.is_some()
+            || self.allow_containers.is_some()
+            || self.allow_vms.is_some()
+            || self.allow_kvm.is_some()
+            || self.seccomp.is_some()
+            || self.seccomp_debug.is_some()
+            || !self.mount_rw.is_empty()
+            || !self.overlay.is_empty()
+            || self.allowed_sudo_commands.is_some()
+            || self.allow_dynamic_sudo
+            || self.sudo_run_as.is_some()
+            || self.no_sudo_daemon
+            || self.allow_dynamic_domains
+        {
+            anyhow::bail!(
+                "remote agent start (--api-base-url) cannot forward the requested sandbox \
+                 isolation or broker settings; refusing to create a task with weaker protection"
+            );
+        }
+        // The early remote return in run() must also preserve the ordinary
+        // execution-target checks, including explicit VM selectors.
+        self.validate_args()?;
 
         let prompt = self
             .prompt
@@ -4384,7 +4414,9 @@ impl AgentStartArgs {
             // Forward the requested working directory so the remote server can
             // scope the task to it (subject to its own allowed-prefix policy).
             workspace_path: self.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            working_copy_mode: None,
+            working_copy_mode: Some(
+                crate::task::TaskCreateArgs::rest_working_copy_mode(self.working_copy).to_string(),
+            ),
             sandbox: None,
             secret_shielding: None,
             sudo: None,
@@ -21287,6 +21319,82 @@ trust_level = "trusted"
             format!("{err:#}").contains("requires a prompt"),
             "error should explain the missing prompt: {err:#}"
         );
+    }
+
+    /// Direct dispatch must refuse isolation options it cannot represent before
+    /// creating a task that would execute with weaker server defaults.
+    #[tokio::test]
+    async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let log = create_test_log("direct-remote-isolation");
+        let _failure_log = FailureLog(log.clone());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let base = spawn_create_task_probe_server(hits.clone()).await;
+        let mut cases = Vec::new();
+        for sandbox_type in ["local", "vm", "devcontainer"] {
+            let mut args = vm_orch_test_args(sandbox_type, "auto", "auto");
+            args.sandbox = true;
+            cases.push(args);
+        }
+        let mut network = vm_orch_test_args("local", "auto", "auto");
+        network.allow_network = Some(false);
+        cases.push(network);
+        let mut seccomp = vm_orch_test_args("local", "auto", "auto");
+        seccomp.seccomp = Some(true);
+        cases.push(seccomp);
+        for (orchestrator, guest) in [("qemu", "auto"), ("auto", "linux")] {
+            cases.push(vm_orch_test_args("local", orchestrator, guest));
+        }
+        let mut named_vm = vm_orch_test_args("local", "auto", "auto");
+        named_vm.vm_name = Some("review-vm".to_string());
+        cases.push(named_vm);
+
+        let mut rejected = 0;
+        for args in cases {
+            let result = args.dispatch_direct_remote(&base).await;
+            append_test_log(
+                &log,
+                &format!("sandbox={} result={result:?}", args.sandbox_type),
+            );
+            if let Err(error) = result {
+                let message = error.to_string();
+                assert!(
+                    message.contains("isolation") || message.contains("execution target"),
+                    "{error:#}"
+                );
+                rejected += 1;
+            }
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "no task may be created after dropping isolation policy"
+        );
+        assert_eq!(rejected, 8);
+    }
+
+    /// Omitting this field lets the remote executor default to in-place writes
+    /// even when the caller selected an isolated working copy.
+    #[test]
+    fn direct_remote_preserves_working_copy_isolation() {
+        let log = create_test_log("direct-remote-working-copy");
+        let _failure_log = FailureLog(log.clone());
+        for (mode, wire_mode) in [
+            (WorkingCopyMode::Isolated, "snapshot"),
+            (WorkingCopyMode::CowOverlay, "overlay"),
+            (WorkingCopyMode::Worktree, "git_worktree"),
+            (WorkingCopyMode::InPlace, "in_place"),
+        ] {
+            let mut args = vm_orch_test_args("local", "auto", "auto");
+            args.working_copy = mode;
+            let request = args.build_direct_remote_task_request().unwrap();
+            append_test_log(
+                &log,
+                &format!("mode={mode:?} wire={:?}", request.working_copy_mode),
+            );
+            assert_eq!(request.working_copy_mode.as_deref(), Some(wire_mode));
+        }
     }
 
     // -----------------------------------------------------------------------
