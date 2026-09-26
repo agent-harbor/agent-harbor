@@ -293,6 +293,7 @@ pub enum SinkKind {
     Push,                          // generic mobile push (APNs/FCM)
     Sms,
     PresenceAware,                 // meta-sink that resolves at delivery time
+    AgentSession,                  // a live coding-agent session's monitor
     Custom(String),                // third-party-registered
 }
 
@@ -309,15 +310,16 @@ impl SinkRegistry {
 
 ### Built-in Sinks
 
-| Sink kind                 | Implementation                     | Notes                                                                                                                                                                     |
-| ------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CommunicationChannel(*)` | `CommunicationChannelSink` adapter | One Sink per registered `CommunicationChannel`; the adapter calls `channel.send()` and translates `Notification` ↔ `Message`.                                            |
-| `WebUiInbox`              | `WebUiInboxSink`                   | Writes to the `notifications` table; surfaced by the WebUI notification panel and a new `GET /api/v1/notifications` endpoint.                                             |
-| `Webhook`                 | `WebhookSink`                      | HMAC-SHA256-signed POST to a configured URL; ack via `X-AH-Delivery-Ack` header or follow-up `/respond`.                                                                  |
-| `Mqtt`                    | `MqttSink`                         | Publish to a configured topic; ack via configured reply topic.                                                                                                            |
-| `Push`                    | `PushSink`                         | APNs / FCM. Pluggable per-user push token store.                                                                                                                          |
-| `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                          |
-| `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: resolves the active channel via `PresenceTracker` at delivery time and delegates to the matching `CommunicationChannel` sink. See § Presence-Aware Resolution. |
+| Sink kind                 | Implementation                     | Notes                                                                                                                                                                                                                                                                         |
+| ------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CommunicationChannel(*)` | `CommunicationChannelSink` adapter | One Sink per registered `CommunicationChannel`; the adapter calls `channel.send()` and translates `Notification` ↔ `Message`.                                                                                                                                                |
+| `WebUiInbox`              | `WebUiInboxSink`                   | Writes to the `notifications` table; surfaced by the WebUI notification panel and a new `GET /api/v1/notifications` endpoint.                                                                                                                                                 |
+| `Webhook`                 | `WebhookSink`                      | HMAC-SHA256-signed POST to a configured URL; ack via `X-AH-Delivery-Ack` header or follow-up `/respond`.                                                                                                                                                                      |
+| `Mqtt`                    | `MqttSink`                         | Publish to a configured topic; ack via configured reply topic.                                                                                                                                                                                                                |
+| `Push`                    | `PushSink`                         | APNs / FCM. Pluggable per-user push token store.                                                                                                                                                                                                                              |
+| `Sms`                     | `SmsSink`                          | Twilio / SNS pluggable provider.                                                                                                                                                                                                                                              |
+| `PresenceAware`           | `PresenceAwareSink`                | Meta-sink: resolves the active channel via `PresenceTracker` at delivery time and delegates to the matching `CommunicationChannel` sink. See § Presence-Aware Resolution.                                                                                                     |
+| `AgentSession`            | `AgentSessionSink`                 | Streams newline-delimited events to a coding agent's session monitor (`ah agent monitor`). Availability is whether a monitor is attached, so an unattended session fails over to the operator's channels. See [Agent-Notification-Channel.md](Agent-Notification-Channel.md). |
 
 Third parties register custom sinks via the AH plugin loader (see
 [Plugin-Framework.md](Plugin-Framework.md)). The registry is shared with
