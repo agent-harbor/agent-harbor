@@ -555,7 +555,14 @@ pub fn new_cleanup_notification(
         source: NotificationSource::Infrastructure {
             component: "resource-reaper".to_string(),
         },
-        trust: Trust::Substrate,
+        // External, not Substrate: the payload carries `owning_branch` and
+        // `identity` for each candidate, and for the devcontainer provider those
+        // come from the container's `ah-branch` / `ah-owner` Docker labels, set by
+        // whoever launched it — a `devcontainer.json` in a repository under review
+        // can choose them. A reaper notice is therefore a path from an
+        // attacker-chosen string into an agent's context, and mislabelling it
+        // `Substrate` would assert the opposite.
+        trust: Trust::External,
         payload: candidates_to_payload(scope, candidates),
         expect_response: true,
         response_schema: Some(cleanup_response_schema()),

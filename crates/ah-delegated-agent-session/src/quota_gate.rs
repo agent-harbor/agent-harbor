@@ -862,7 +862,10 @@ pub fn build_cost_budget_exhausted_notification(
             session_id: None,
         },
         // Every word of this notice is Agent Harbor's own.
-        trust: Trust::Substrate,
+        // External, not Substrate: the title interpolates `agent.display_name`,
+        // which is free-form text set through `manager.delegated_agent.set_identity`.
+        // The figures are Agent Harbor's own; the name is not.
+        trust: Trust::External,
         payload,
         // Fire-and-forget: operator notice; no response required.
         expect_response: false,

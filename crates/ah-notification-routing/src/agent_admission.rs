@@ -43,10 +43,15 @@ pub enum AdmissionClass {
     /// wait indefinitely.
     SpawnedSessionProgress,
     /// Class 3 — messages addressed to this agent, where the sender is by
-    /// construction waiting for the recipient to act.  Events in this
-    /// class quote text from outside the substrate, so they are
-    /// [`Trust::External`](crate::model::Trust::External) by construction
-    /// and their authority comes from a resolvable id, never from their
+    /// construction waiting for the recipient to act.  These events carry a
+    /// **pointer, not content**: the responder, the id of the request they
+    /// answer, and the command that retrieves it.  The human's words stay
+    /// behind that command boundary, which is why the event itself is
+    /// [`Trust::Substrate`](crate::model::Trust::Substrate) — Agent Harbor
+    /// wrote every byte of it.  Inlining the reply and labelling it
+    /// `External` was the earlier design, and it was weaker: it left the
+    /// protection depending on a framing convention holding.  Authority
+    /// comes from a resolvable id, never from the event's
     /// prose.
     MessagesAddressedToThisAgent,
 }
