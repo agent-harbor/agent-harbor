@@ -31,7 +31,8 @@
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
-use crate::connection::{Database, DatabaseBackend};
+use crate::connection::Database;
+use crate::db_time::conn_is_postgres;
 use crate::dialect::portable_conn;
 use crate::{Error, Result};
 
@@ -222,7 +223,7 @@ fn compute_event_hash(decision: &PolicyDecision, seq: i64, prev_hash: &[u8]) -> 
 }
 
 /// Namespace of the per-tenant PostgreSQL advisory lock that serializes
-/// [`PolicyDecisionLogStore::append`]. The key is
+/// [`PolicyDecisionLogStore::append_on`] ([`PolicyDecisionLogStore::lock_chain_on`]). The key is
 /// `hashtextextended(namespace || org_id, 0)`; a hash collision with another
 /// tenant only serializes two appenders a little more than needed.
 const APPEND_LOCK_NAMESPACE: &str = "agent-harbor/policy_decision_log/append/v1:";
@@ -244,50 +245,77 @@ impl<'a> PolicyDecisionLogStore<'a> {
     }
 
     /// Append one decision, allocating `seq` and linking it into the tenant's
-    /// chain.
+    /// chain, in its own transaction signed for `decision.org_id`.
     ///
-    /// The head read and the insert share one transaction signed for
-    /// `decision.org_id`, so the head is always this tenant's own chain: the
-    /// policy hides every other tenant's rows, and the insert's WITH CHECK
-    /// refuses a row for any other tenant. Before reading the head, the
-    /// transaction takes the tenant's append lock, so two concurrent decisions
-    /// for one tenant serialize instead of both claiming the same `seq`:
+    /// This is [`Self::append_on`] on a fresh [`Database::begin_tenant_tx`]
+    /// transaction, committed before returning. A caller whose decision must
+    /// commit or roll back together with the effect it authorizes (a grant
+    /// that must not exist without its allow row, nor an allow row without
+    /// its grant) calls [`Self::append_on`] on its own transaction instead.
+    pub async fn append(&self, decision: &PolicyDecision) -> Result<PolicyDecisionRow> {
+        let mut tx = self.database.begin_tenant_tx(&decision.org_id).await?;
+        let row = Self::append_on(&mut tx, decision).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Take `org_id`'s append lock on `conn`, held until `conn`'s transaction
+    /// ends. [`Self::append_on`] takes it itself; a caller takes it earlier
+    /// when its transaction must WRITE before it reads (see below). Taking it
+    /// again in the same transaction is harmless.
+    ///
+    /// Two concurrent decisions for one tenant therefore serialize instead of
+    /// both claiming the same `seq`:
     ///
     /// * PostgreSQL: a transaction-scoped advisory lock keyed by the tenant.
     ///   `SELECT ... FOR UPDATE` on the head row would need UPDATE, which the
     ///   request role deliberately does not hold on this append-only table,
     ///   and it locked nothing for a tenant's first row. The head read runs
     ///   after the lock is granted, so under READ COMMITTED it sees the
-    ///   previous holder's committed row.
-    /// * SQLite: the transaction's first statement is a write that matches no
-    ///   row, which takes the database writer lock before anything is read. A
-    ///   deferred transaction that read the head first could not later be
-    ///   promoted to a writer after a concurrent commit (SQLITE_BUSY, which
-    ///   the busy timeout cannot wait out). Matching no row, it never fires
-    ///   the append-only trigger.
+    ///   previous holder's committed row. (The lock counter stacks; every
+    ///   acquisition is released at commit or rollback.)
+    /// * SQLite: a write that matches no row, which takes the database writer
+    ///   lock before anything is read. A deferred transaction that read first
+    ///   could not later be promoted to a writer after a concurrent commit
+    ///   (SQLITE_BUSY, which the busy timeout cannot wait out). Matching no
+    ///   row, it never fires the append-only trigger. As the FIRST statement
+    ///   of a caller's transaction it makes that whole transaction write-first.
+    pub async fn lock_chain_on(conn: &mut sqlx::AnyConnection, org_id: &str) -> Result<()> {
+        if conn_is_postgres(conn) {
+            sqlx::query(
+                "SELECT pg_catalog.pg_advisory_xact_lock( \
+                   pg_catalog.hashtextextended($1, 0))",
+            )
+            .bind(format!("{APPEND_LOCK_NAMESPACE}{org_id}"))
+            .execute(&mut *conn)
+            .await?;
+        } else {
+            sqlx::query("UPDATE policy_decision_log SET seq = seq WHERE 1 = 0")
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::append`] on a caller-owned connection, normally the caller's
+    /// [`Database::begin_tenant_tx`] transaction for `decision.org_id`. The row
+    /// is only durable once that transaction commits.
+    ///
+    /// The head read and the insert run on that one signed transaction, so the
+    /// head is always this tenant's own chain: the policy hides every other
+    /// tenant's rows, and the insert's WITH CHECK refuses a row for any other
+    /// tenant. The tenant's append lock ([`Self::lock_chain_on`]) is taken
+    /// before the head is read.
     ///
     /// The `(org_id, seq)` primary key stays the final backstop: a lost race
     /// surfaces as a UNIQUE violation rather than a silently forked chain.
-    pub async fn append(&self, decision: &PolicyDecision) -> Result<PolicyDecisionRow> {
-        let mut tx = self.database.begin_tenant_tx(&decision.org_id).await?;
-        match self.database.backend() {
-            DatabaseBackend::Postgres => {
-                sqlx::query(
-                    "SELECT pg_catalog.pg_advisory_xact_lock( \
-                       pg_catalog.hashtextextended($1, 0))",
-                )
-                .bind(format!("{APPEND_LOCK_NAMESPACE}{}", decision.org_id))
-                .execute(tx.as_mut())
-                .await?;
-            }
-            DatabaseBackend::Sqlite => {
-                sqlx::query("UPDATE policy_decision_log SET seq = seq WHERE 1 = 0")
-                    .execute(tx.as_mut())
-                    .await?;
-            }
-        }
+    pub async fn append_on(
+        conn: &mut sqlx::AnyConnection,
+        decision: &PolicyDecision,
+    ) -> Result<PolicyDecisionRow> {
+        Self::lock_chain_on(conn, &decision.org_id).await?;
         let head_sql = portable_conn(
-            tx.as_mut(),
+            conn,
             r#"
             SELECT seq, event_hash FROM policy_decision_log
             WHERE org_id = ?
@@ -295,10 +323,7 @@ impl<'a> PolicyDecisionLogStore<'a> {
             LIMIT 1
             "#,
         );
-        let head = sqlx::query(&head_sql)
-            .bind(&decision.org_id)
-            .fetch_optional(tx.as_mut())
-            .await?;
+        let head = sqlx::query(&head_sql).bind(&decision.org_id).fetch_optional(&mut *conn).await?;
         let (seq, prev_hash) = match head {
             None => (1i64, GENESIS_PREV_HASH.to_vec()),
             Some(row) => {
@@ -310,7 +335,7 @@ impl<'a> PolicyDecisionLogStore<'a> {
         let event_hash = compute_event_hash(decision, seq, &prev_hash);
 
         let insert_sql = portable_conn(
-            tx.as_mut(),
+            conn,
             r#"
             INSERT INTO policy_decision_log (
                 org_id, seq, decision_id, request_id, actor_id_hash,
@@ -335,9 +360,8 @@ impl<'a> PolicyDecisionLogStore<'a> {
             .bind(decision.decided_at)
             .bind(prev_hash.as_slice())
             .bind(event_hash.as_slice())
-            .execute(tx.as_mut())
+            .execute(&mut *conn)
             .await?;
-        tx.commit().await?;
 
         Ok(PolicyDecisionRow {
             org_id: decision.org_id.clone(),

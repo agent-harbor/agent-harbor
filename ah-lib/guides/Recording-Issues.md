@@ -1,0 +1,159 @@
+# Recording Issues
+
+A defect found while doing other work needs somewhere to go that is not the bottom
+of whatever file happened to be open. An `issues/` folder is that place: one file
+per defect, gap, or documentation/behaviour mismatch in **your own** software.
+
+This is deliberately project-agnostic. It assumes only a git repository and a
+convention that the team agrees to search.
+
+## Before filing — in this order
+
+1. **Sync to the mainline branch.** A checkout hundreds of commits behind cannot
+   tell you what has already been recorded, and a stale tree is the most common
+   reason a duplicate gets filed.
+2. **Search for an existing record, open _and_ resolved.** Look in `issues/`, in
+   any status or planning files the project keeps, and in git history (§Searching
+   the archive). A defect that was fixed and came back is a **regression** and
+   should say so; one closed as invalid or wont-fix already has an answer. Add to
+   an existing record rather than opening a rival — a duplicate splits the record
+   and usually loses the newer evidence when one of the two is closed.
+3. **Check it is not already planned.** If the work has a home in a milestone,
+   plan, or roadmap entry, link to that instead of filing. **Issues are for what
+   has no home yet.** This step rejects more candidate issues than any other, and
+   it is the one most often skipped.
+4. **Ground the expectation in a specification.** The `Expected` section cites the
+   document that says the behaviour is wrong — a heading, a requirement, a
+   specified invariant. If nothing decides it, say so explicitly:
+   _"Not specified. Proposed:"_. An expectation that is only your own reasoning is
+   a suggestion, and must not be dressed as a defect. This is what separates a real
+   issue from conformant behaviour you happened not to like.
+5. **Push immediately.** An issue is recorded when it is on the mainline branch,
+   not when it is in your working tree. Do not batch them to push at the end of a
+   session; the point of the record is that other people can see it.
+
+## Where the file goes
+
+In the repository that owns **the software the defect is in** — not the repository
+where you noticed it, and not the repository of a consumer that it breaks.
+
+Filing a dependency's defect under its consumer puts it where nobody maintaining
+that dependency will search, and every future "search before filing" step then
+misses it. Two consequences follow:
+
+- `Observed in` names the repo and commit of **the software**, not of the tree you
+  were working in.
+- The archive search runs against **the repo you are filing in**. A repo's first
+  issue has nothing to search; say so in the file rather than leaving the step
+  silently skipped.
+
+If a project separates specifications from implementation, the specs repo is
+usually the right home, because that is where the expectation lives. An issue that
+genuinely spans two repositories gets a file in each, cross-referenced, each
+describing only its own half.
+
+An issue tracker hosted elsewhere is not a substitute. These files are greppable
+from a checkout, survive without network access, and are what the archive commands
+below operate on.
+
+## One file per issue
+
+`issues/YYYY-MM-DD-<kebab-case-slug>.md`, dated by filing. ISO 8601 sorts
+lexicographically, so a directory listing is a timeline and the oldest open issue
+sits at the top — which is the one most likely to have gone stale. The slug names
+the **defect**, not the first symptom you happened to see.
+
+```markdown
+# <One-line statement of the defect>
+
+|             |                                                           |
+| ----------- | --------------------------------------------------------- |
+| Status      | open / in-progress (with a pointer to the branch or plan) |
+| Recorded    | YYYY-MM-DD                                                |
+| Observed in | <repo> @ <short sha>                                      |
+| Area        | <path or subsystem>                                       |
+
+## Observed
+
+What actually happened. Exact output, quoted.
+
+## Expected
+
+What should have happened, citing the specification that says so. If nothing
+does, begin with "Not specified. Proposed:".
+
+## Evidence
+
+The command or file that produced the observation, so someone else can reproduce
+it. If a claim is inferred rather than measured, say so.
+
+## Suggested direction (optional)
+
+If you have a view on the fix, state it and its trade-off. Do not present one
+option as the only option.
+
+## Related
+
+Other issues, plans or specifications this touches.
+```
+
+## Rules
+
+- **Measured, not remembered.** Quote the output. An issue that says "seems to"
+  has recorded a feeling.
+- **Cite symbols, not line numbers.** Name the function, the heading, the
+  specification section. A line number is stale after the next unrelated edit; a
+  symbol survives until the thing it names is gone, which is exactly when the
+  citation _should_ break.
+- **Attribute before recording.** If the behaviour turns out to be deliberate,
+  record it as a trade-off with a cost, and cite where the design says so. That
+  changes what a fix looks like.
+- **A finding is not automatically an issue.** Conformant-but-disliked behaviour,
+  already-planned work, and your own preferences are three different things, and
+  none of them is a defect.
+- **Closing an issue is deleting its file.** `issues/` holds open issues only. A
+  resolved issue describes a reality that no longer exists; left in place it
+  pollutes every search and misleads the next reader into thinking the defect is
+  live. Git history is the archive — the filename carries the date and the closing
+  commit names the file.
+
+  What must happen _before_ the delete depends on why it is closing:
+
+  | Closing as                                 | Before deleting                                                                                                                     |
+  | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+  | **fixed**                                  | Nothing. Name the file in the fixing commit.                                                                                        |
+  | **invalid** (behaviour was conformant)     | If the specification could be misread the way you misread it, clarify the specification. The durable artifact is a clearer spec.    |
+  | **wont-fix** (a decision not to change it) | Record the limitation or non-goal in the document that owns the behaviour. A decision living only in a deleted issue gets re-filed. |
+
+## Searching the archive
+
+Resolved issues are deleted, so the archive is git history. Run these against the
+repo you are filing in.
+
+```sh
+# The ledger: every issue ever resolved, when, and the path history knows it by.
+git log --diff-filter=D --format='%h %as' --name-only -- issues/
+
+# Has anyone ever written an issue about this? (pickaxe, case-insensitive)
+git log -i -S'<term>' --format='%h %as %s' -- issues/
+
+# Anything ever filed whose name matched?
+git log --all --format='%h %as %s' -- 'issues/*<term>*'
+
+# Read a resolved issue back. Use the path the ledger printed: a file deleted in
+# the same commit that renamed it is known to history by its OLD name.
+git show <sha>^:issues/<path-from-ledger>
+
+# Thorough: grep every version of every issue that ever existed.
+git grep -l '<term>' $(git rev-list --all -- issues/) -- issues/ | sort -u
+```
+
+Reach for the pickaxe (`-S`) first: it answers "has anyone ever written about
+this?" across live and deleted files in one command. The full-history grep is for
+when the pickaxe hits and you want every version.
+
+## Provenance
+
+Generalized from Metacraft Labs' `policies/recording-issues.md`, which carries the
+organization-specific repository mapping. Where a project has its own policy, that
+policy wins.

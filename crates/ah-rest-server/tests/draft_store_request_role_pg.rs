@@ -2288,15 +2288,23 @@ async fn tenant_resource_intent_store_uses_signed_request_role_transactions() {
 
     // The pre-port hosted path: the plain-pool store on the request login,
     // with no signed org context. Its insert writes no owner, and its active
-    // scan is what the delete handler used to find the obligation.
+    // scan is what the delete handler used to find the obligation. Forced
+    // row security on `resource_branches` now hides every branch from an
+    // unsigned transaction, so it is refused at its branch-before-resource
+    // check, before its NULL-owner intent insert could reach the intents'
+    // own row security.
     let unsigned_store = ResourceIntentStore::new(fixture.request_db.pool());
     let unsigned_insert = unsigned_store.commit_intent(&branch_plan("branch-a", "token-old")).await;
     observed.push(format!(
-        "old unsigned insert rls_refused={} old unsigned list={}",
-        unsigned_insert
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.to_string().contains("row-level security")),
+        "old unsigned insert refused={} old unsigned list={}",
+        match &unsigned_insert {
+            Ok(intent) => format!("no:{}", intent.id),
+            Err(error) if error.to_string().contains("row-level security") => "rls".to_string(),
+            Err(error) if error.to_string().contains("does not exist") => {
+                "branch-hidden".to_string()
+            }
+            Err(error) => format!("error:{error}"),
+        },
         unsigned_store
             .list_active(ResourceProvider::AgentHarborFsBranch)
             .await
@@ -2362,7 +2370,7 @@ async fn tenant_resource_intent_store_uses_signed_request_role_transactions() {
             "b rebind token-a=another-owner".to_string(),
             "b rebind legacy-token=another-owner".to_string(),
             "a legacy get=None a legacy terminating_refused=true".to_string(),
-            "old unsigned insert rls_refused=true old unsigned list=0".to_string(),
+            "old unsigned insert refused=branch-hidden old unsigned list=0".to_string(),
             "signed-a probes=[\"delete own=permission-denied\", \"update NULL owner=ok:0\", \
              \"claim NULL owner=ok:0\"]"
                 .to_string(),
@@ -2378,6 +2386,212 @@ async fn tenant_resource_intent_store_uses_signed_request_role_transactions() {
             format!("{}:terminated:{org_a}", intent.id),
         ],
         "org A's intent must carry its owner and the NULL-owner row must be untouched"
+    );
+
+    fixture.release().await;
+}
+
+/// Every `resource_branches` row as `id:owner`, read through the migration
+/// identity.
+async fn stored_resource_branches(owner: &sqlx::AnyPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT id || ':' || COALESCE(CAST(owner_org_id AS TEXT), 'NULL') \
+         FROM resource_branches ORDER BY id",
+    )
+    .fetch_all(owner)
+    .await
+    .expect("inspect stored resource branches through the migration identity")
+}
+
+/// Classify one raw request statement's outcome.
+fn request_probe_outcome(result: Result<u64, sqlx::Error>) -> String {
+    match result {
+        Ok(rows) => format!("ok:{rows}"),
+        Err(error) if error.to_string().contains("permission denied") => {
+            "permission-denied".to_string()
+        }
+        Err(error) if error.to_string().contains("row-level security") => "rls-denied".to_string(),
+        Err(error) => format!("error:{error}"),
+    }
+}
+
+/// `resource_branches` (the ledger's ownership roots) through the actual
+/// non-owner request login under forced, owner-keyed RLS.
+///
+/// Before this change the table had no tenant column and no row security,
+/// and the request role held DELETE on it: an unsigned request could list
+/// every branch and DELETE another organization's branch, and the
+/// `ON DELETE CASCADE` then removed that organization's intent as the table
+/// owner, around the intents' own forced RLS. Now org A's branch carries org A
+/// as its owner; org B can neither see, refresh, adopt nor attach an intent to
+/// it; neither org B, an unsigned request nor org A itself can delete a
+/// branch, so org A's intent survives every attempt; and org A's own
+/// provision/terminate round-trip still works.
+#[tokio::test]
+async fn tenant_resource_branches_are_owned_and_undeletable_through_request_role() {
+    let mut log = FailureLog::new("draft-store-request-role-pg", "tenant-resource-branches");
+    let fixture = executor_policy_fixture("res_branches").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let store_a = TenantResourceIntentStore::new(&fixture.request_db, &tenant_of(&org_a));
+    let store_b = TenantResourceIntentStore::new(&fixture.request_db, &tenant_of(&org_b));
+    // A NULL-owner branch and intent: a local daemon row, or a hosted one
+    // written before the owner column existed.
+    seed_null_owner_intent(&fixture.owner).await;
+
+    store_a.ensure_branch("branch-a").await.expect("org A branch root");
+    let intent = store_a
+        .provision(&branch_plan("branch-a", "token-a"), |_intent| async {
+            Ok("agfs-a".to_string())
+        })
+        .await
+        .expect("org A provisions its own obligation");
+    store_a.ensure_branch("branch-a").await.expect("org A refreshes its own branch");
+    store_b.ensure_branch("branch-b").await.expect("org B branch root");
+
+    let refused = |result: ah_local_db::Result<()>| match result {
+        Ok(()) => "ok".to_string(),
+        Err(error) if error.to_string().contains("belongs to another owner") => {
+            "another-owner".to_string()
+        }
+        Err(error) => format!("error:{error}"),
+    };
+    let mut observed = vec![
+        format!(
+            "b ensure a={} b ensure legacy={}",
+            refused(store_b.ensure_branch("branch-a").await),
+            refused(store_b.ensure_branch("legacy-branch").await)
+        ),
+        format!(
+            "b attach to a={}",
+            match store_b.commit_intent(&branch_plan("branch-a", "token-b-on-a")).await {
+                Ok(intent) => format!("ok:{}", intent.id),
+                Err(error) if error.to_string().contains("does not exist") => {
+                    "no-such-branch".to_string()
+                }
+                Err(error) => format!("error:{error}"),
+            }
+        ),
+    ];
+
+    // Raw request statements: org B's and org A's own signed transactions,
+    // each rolled back, then the cascade attack autocommitted unsigned.
+    let visible = |org: &str| {
+        let db = fixture.request_db.clone();
+        let org = org.to_string();
+        async move {
+            let mut tx = db.begin_tenant_tx(&org).await.expect("signed tx");
+            let ids: Vec<String> =
+                sqlx::query_scalar("SELECT id FROM resource_branches ORDER BY id")
+                    .fetch_all(&mut *tx)
+                    .await
+                    .expect("signed branch read");
+            tx.rollback().await.expect("rollback read");
+            ids
+        }
+    };
+    observed.push(format!(
+        "a sees={:?} b sees={:?} unsigned count={}",
+        visible(&org_a).await,
+        visible(&org_b).await,
+        unsigned_request_row_count(&fixture.request_db, "resource_branches").await
+    ));
+    for (org, label, statement) in [
+        (
+            &org_b,
+            "b touch a",
+            "UPDATE resource_branches SET last_seen = 'forged' WHERE id = 'branch-a'",
+        ),
+        (
+            &org_b,
+            "b delete a",
+            "DELETE FROM resource_branches WHERE id = 'branch-a'",
+        ),
+        (
+            &org_a,
+            "a delete own",
+            "DELETE FROM resource_branches WHERE id = 'branch-a'",
+        ),
+        (
+            &org_a,
+            "a rename own",
+            "UPDATE resource_branches SET id = 'renamed' WHERE id = 'branch-a'",
+        ),
+        (
+            &org_a,
+            "a touch own",
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = 'branch-a'",
+        ),
+    ] {
+        let mut tx = fixture.request_db.begin_tenant_tx(org).await.expect("signed tx");
+        let result =
+            sqlx::query(statement).execute(&mut *tx).await.map(|done| done.rows_affected());
+        tx.rollback().await.expect("rollback probe");
+        observed.push(format!("{label}={}", request_probe_outcome(result)));
+    }
+    let cascade = sqlx::query("DELETE FROM resource_branches WHERE id = 'branch-a'")
+        .execute(fixture.request_db.pool())
+        .await
+        .map(|done| done.rows_affected());
+    observed.push(format!(
+        "unsigned delete a={}",
+        request_probe_outcome(cascade)
+    ));
+    observed.push(format!(
+        "a intent survives={}",
+        store_a.get(&intent.id).await.expect("A get").is_some()
+    ));
+
+    // Org A's own round-trip still works on its owned branch. Recorded, not
+    // expected, so a lost intent shows up in the assertion below.
+    let terminate = async {
+        let terminating = store_a.mark_terminating(&intent.id).await?;
+        let terminated = store_a.mark_terminated(&intent.id, true).await?;
+        Ok::<_, ah_local_db::Error>(format!("{:?} {:?}", terminating.state, terminated.state))
+    }
+    .await;
+    observed.push(format!(
+        "a terminate: {}",
+        terminate.unwrap_or_else(|error| format!("error:{error}"))
+    ));
+    let branches = stored_resource_branches(&fixture.owner).await;
+    let intents = stored_resource_intents(&fixture.owner).await;
+    log.record(format_args!(
+        "observed={observed:#?} branches={branches:?} intents={intents:?}"
+    ));
+
+    assert_eq!(
+        observed,
+        vec![
+            "b ensure a=another-owner b ensure legacy=another-owner".to_string(),
+            "b attach to a=no-such-branch".to_string(),
+            "a sees=[\"branch-a\"] b sees=[\"branch-b\"] unsigned count=0".to_string(),
+            "b touch a=ok:0".to_string(),
+            "b delete a=permission-denied".to_string(),
+            "a delete own=permission-denied".to_string(),
+            "a rename own=permission-denied".to_string(),
+            "a touch own=ok:1".to_string(),
+            "unsigned delete a=permission-denied".to_string(),
+            "a intent survives=true".to_string(),
+            "a terminate: Terminating Terminated".to_string(),
+        ],
+        "resource_branches must isolate organizations and refuse every delete at the database"
+    );
+    assert_eq!(
+        branches,
+        vec![
+            format!("branch-a:{org_a}"),
+            format!("branch-b:{org_b}"),
+            "legacy-branch:NULL".to_string(),
+        ],
+        "each tenant branch carries its org and no branch changed owner"
+    );
+    assert_eq!(
+        intents,
+        vec![
+            "legacy-null:running:NULL".to_string(),
+            format!("{}:terminated:{org_a}", intent.id),
+        ],
+        "org A's intent survived every delete attempt; no intent was attached to its branch"
     );
 
     fixture.release().await;
@@ -2439,6 +2653,11 @@ async fn hosted_branch_create_and_delete_record_the_owning_org_obligation_throug
     .fetch_all(&fixture.owner)
     .await
     .expect("inspect the recorded obligation");
+    let branch_owners: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT CAST(owner_org_id AS TEXT) FROM resource_branches")
+            .fetch_all(&fixture.owner)
+            .await
+            .expect("inspect the recorded ownership root");
     let b_ledger = TenantResourceIntentStore::new(&fixture.request_db, &tenant_of(&org_b))
         .list_active(ResourceProvider::AgentHarborFsBranch)
         .await
@@ -2465,7 +2684,8 @@ async fn hosted_branch_create_and_delete_record_the_owning_org_obligation_throug
             .await
             .expect("inspect the discharged obligation");
     log.record(format_args!(
-        "status={status} branch={} created={created:?} b_ledger={b_ledger} \
+        "status={status} branch={} created={created:?} branch_owners={branch_owners:?} \
+         b_ledger={b_ledger} \
          b_delete={b_delete:?} unsigned={unsigned} deleted={deleted:?} \
          discharged={discharged:?}",
         branch.id
@@ -2481,6 +2701,11 @@ async fn hosted_branch_create_and_delete_record_the_owning_org_obligation_throug
             Some(branch.id.clone())
         )],
         "the create must record org A's obligation with a non-NULL owner"
+    );
+    assert_eq!(
+        branch_owners,
+        vec![Some(org_a.clone())],
+        "the create must commit org A's ownership root with org A as its owner"
     );
     assert_eq!(b_ledger, 0, "org B must not see org A's obligation");
     assert!(

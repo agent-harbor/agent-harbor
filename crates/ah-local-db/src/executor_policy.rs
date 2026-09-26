@@ -84,19 +84,33 @@ impl<'a> OrgExecutorPolicyStore<'a> {
     }
 
     /// The policy in force for `org_id`, falling back to
-    /// [`OrgExecutorPolicy::defaults_for`] when the tenant has no row.
+    /// [`OrgExecutorPolicy::defaults_for`] when the tenant has no row, read in
+    /// its own [`Database::begin_tenant_tx`] transaction.
     pub async fn get_or_default(&self, org_id: &str) -> Result<OrgExecutorPolicy> {
         let mut tx = self.database.begin_tenant_tx(org_id).await?;
+        let policy = Self::get_or_default_on(&mut tx, org_id).await?;
+        tx.commit().await?;
+        Ok(policy)
+    }
+
+    /// [`Self::get_or_default`] on a caller-owned connection, which must be a
+    /// transaction signed for `org_id` ([`Database::begin_tenant_tx`]) on
+    /// hosted PostgreSQL: there an unsigned read sees no row and would answer
+    /// the default policy. A caller that decides and records a decision in one
+    /// transaction reads the policy it pins through this.
+    pub async fn get_or_default_on(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+    ) -> Result<OrgExecutorPolicy> {
         let sql = portable_conn(
-            tx.as_mut(),
+            conn,
             r#"
             SELECT org_id, self_enroll_allowed, policy_name, policy_version, access_epoch
             FROM org_executor_policies
             WHERE org_id = ?
             "#,
         );
-        let row = sqlx::query(&sql).bind(org_id).fetch_optional(tx.as_mut()).await?;
-        tx.commit().await?;
+        let row = sqlx::query(&sql).bind(org_id).fetch_optional(&mut *conn).await?;
         match row {
             None => Ok(OrgExecutorPolicy::defaults_for(org_id)),
             Some(row) => Ok(OrgExecutorPolicy {

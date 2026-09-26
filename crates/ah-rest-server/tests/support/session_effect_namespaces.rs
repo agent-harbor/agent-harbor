@@ -225,6 +225,11 @@ async fn test_session_supervision_effect_namespaces_signed_request_role_pg() {
             ensure!(stores[1-index].get_continuation(&ids.operation_id).await?.is_none());
             ensure!(stores[1-index].get_assignment(&ids.target_assignment_id).await?.is_none());
             ensure!(keys.insert(ids.resource_intent_ids[0].clone()));
+            // The admission's resource-plan branch (the ledger's ownership
+            // root) is committed owned by the admitting org, the column
+            // forced RLS on `resource_branches` is keyed by.
+            let branch_owner: Option<String> = sqlx::query_scalar("SELECT CAST(owner_org_id AS TEXT) FROM resource_branches WHERE id = $1").bind(&ids.branch_intent_id).fetch_optional(&owner).await?.flatten();
+            ensure!(branch_owner.as_deref() == Some(contexts[index].org_id().as_str()), "resource-plan branch must be owned by the admitting org: {branch_owner:?}");
             let (_, fence) = store.issue_allocation_fence(&admission, None).await?;
             ensure!(keys.insert(fence.context("allocation fence")?.allocation_effect_id().to_string()));
             let recovery_session = uuid::Uuid::new_v4().to_string();

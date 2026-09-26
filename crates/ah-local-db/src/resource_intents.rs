@@ -209,6 +209,11 @@ impl ResourceIntentStore {
     /// This is idempotent, and MUST be called before the branch's first
     /// resource intent (branch-before-resource). Re-calling it for an existing
     /// branch refreshes `last_seen` without disturbing `created_at`.
+    ///
+    /// This is the deployment-level (local daemon and CLI) view: a branch it
+    /// commits has no owning organization (`owner_org_id` stays NULL), and it
+    /// never changes the owner of an existing row. Hosted request paths use
+    /// [`TenantResourceIntentStore::ensure_branch`], which stamps the owner.
     pub async fn ensure_branch(&self, branch_id: &str) -> Result<()> {
         let now = db_now(&self.pool).await?;
         let sql = portable(
@@ -988,26 +993,45 @@ impl TenantResourceIntentStore {
         self.database.begin_tenant_tx(self.org_id()).await
     }
 
-    /// Commit the branch (ownership root) row if it does not already exist,
-    /// refreshing `last_seen` otherwise. `resource_branches` carries no
-    /// tenant column; see [`ResourceIntentStore::ensure_branch`].
+    /// Commit the branch (ownership root) row, owned by this organization, if
+    /// it does not already exist; refresh `last_seen` if this organization
+    /// already owns it.
+    ///
+    /// The row carries this organization as `owner_org_id`, the column hosted
+    /// PostgreSQL's forced row-level security on `resource_branches` is keyed
+    /// by. A branch id already committed by another organization, or by the
+    /// local daemon or CLI (NULL owner), is never adopted or refreshed: the
+    /// conflict arm only updates a row whose owner is this organization, and
+    /// the call is refused when it touched no row. The statement is the
+    /// transaction's only one, so on SQLite it waits on `busy_timeout` behind
+    /// a concurrent writer.
     pub async fn ensure_branch(&self, branch_id: &str) -> Result<()> {
         let now = db_now(self.database.pool()).await?;
         let mut tx = self.begin().await?;
+        let owner = owner_bind(&mut tx);
         let sql = portable_conn(
             &mut tx,
-            r#"
-            INSERT INTO resource_branches (id, created_at, last_seen)
-            VALUES (?, ?, ?)
-            ON CONFLICT (id) DO UPDATE SET last_seen = excluded.last_seen
-            "#,
+            &format!(
+                "INSERT INTO resource_branches (id, created_at, last_seen, owner_org_id) \
+                 VALUES (?, ?, ?, {owner}) \
+                 ON CONFLICT (id) DO UPDATE SET last_seen = excluded.last_seen \
+                 WHERE resource_branches.owner_org_id = excluded.owner_org_id"
+            ),
         );
-        sqlx::query(&sql)
+        let touched = sqlx::query(&sql)
             .bind(branch_id)
             .bind(&now)
             .bind(&now)
+            .bind(self.org_id())
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+        if touched == 0 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "resource branch '{branch_id}' already exists and belongs to another owner"
+            )));
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -1015,7 +1039,9 @@ impl TenantResourceIntentStore {
     /// **R1: persist intent before allocation**, owned by this organization.
     ///
     /// The insert is the transaction's first statement and carries the
-    /// branch-before-resource check (`WHERE EXISTS` on the owning branch).
+    /// branch-before-resource check (`WHERE EXISTS` on the owning branch,
+    /// which must be this organization's own: an intent is never attached to
+    /// another organization's or a NULL-owner branch).
     /// Idempotent by token: a re-issue returns this organization's existing
     /// row unchanged. A token already bound to another organization's (or a
     /// NULL-owner) intent, or to a different plan, is refused.
@@ -1033,7 +1059,9 @@ impl TenantResourceIntentStore {
                      owner_org_id \
                  ) \
                  SELECT ?, ?, ?, ?, ?, ?, 'creating', NULL, ?, ?, {owner} \
-                 WHERE EXISTS (SELECT 1 FROM resource_branches WHERE id = ?) \
+                 WHERE EXISTS ( \
+                     SELECT 1 FROM resource_branches WHERE id = ? AND owner_org_id = {owner} \
+                 ) \
                  ON CONFLICT (idempotency_token) DO NOTHING"
             ),
         );
@@ -1048,6 +1076,7 @@ impl TenantResourceIntentStore {
             .bind(&now)
             .bind(self.org_id())
             .bind(&plan.branch_id)
+            .bind(self.org_id())
             .execute(&mut *tx)
             .await?;
 
@@ -1062,10 +1091,14 @@ impl TenantResourceIntentStore {
         let Some(row) = row else {
             let branch_sql = portable_conn(
                 &mut tx,
-                "SELECT 1 FROM resource_branches WHERE id = ? LIMIT 1",
+                &format!(
+                    "SELECT 1 FROM resource_branches \
+                     WHERE id = ? AND owner_org_id = {owner} LIMIT 1"
+                ),
             );
             let branch_exists = sqlx::query(&branch_sql)
                 .bind(&plan.branch_id)
+                .bind(self.org_id())
                 .fetch_optional(&mut *tx)
                 .await?
                 .is_some();
@@ -1188,7 +1221,13 @@ impl TenantResourceIntentStore {
         let owner = owner_bind(&mut tx);
         // The transaction's first statement is this write (see
         // `ResourceIntentStore::mark_terminating`), and the intent subquery
-        // only resolves this organization's intent.
+        // only resolves this organization's intent. The branch is reached
+        // only through that intent (which `commit_intent` attaches to this
+        // organization's own branch), so the lock names no branch owner and a
+        // branch committed before `resource_branches.owner_org_id` existed
+        // stays lockable on SQLite. On hosted PostgreSQL the branch's own
+        // forced row security additionally hides every other owner's branch
+        // (`UPDATE (last_seen)` is the only UPDATE the request role holds).
         let lock_sql = portable_conn(
             &mut tx,
             &format!(
@@ -2456,6 +2495,22 @@ mod tests {
             .expect("read the stored owner")
     }
 
+    /// Every branch as `(id, owner_org_id)`, ordered by id.
+    async fn branch_owners(db: &Database) -> Vec<(String, Option<String>)> {
+        sqlx::query_as("SELECT id, owner_org_id FROM resource_branches ORDER BY id")
+            .fetch_all(db.pool())
+            .await
+            .expect("read branch owners")
+    }
+
+    /// Every branch as `(id, last_seen)`, ordered by id.
+    async fn branch_last_seen(db: &Database) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT id, last_seen FROM resource_branches ORDER BY id")
+            .fetch_all(db.pool())
+            .await
+            .expect("read branch heartbeats")
+    }
+
     /// The hosted (tenant) view of the ledger on SQLite, where there is no
     /// row security: every row it writes carries its organization, and every
     /// statement names that owner, so it never reads or advances another
@@ -2531,6 +2586,53 @@ mod tests {
             stolen.to_string().contains("another owner"),
             "unexpected error: {stolen}"
         );
+
+        // Branch ownership roots: a tenant branch carries its organization,
+        // the local one none, and no organization adopts, refreshes or
+        // attaches an intent to a branch it does not own.
+        let org_a = tenant_a.org_id().as_str().to_string();
+        let expected_owners = vec![
+            ("branch-a".to_string(), Some(org_a.clone())),
+            ("branch-b".to_string(), Some(org_b.clone())),
+            ("local-branch".to_string(), None),
+        ];
+        assert_eq!(branch_owners(&db).await, expected_owners);
+        let seen_before = branch_last_seen(&db).await;
+        for (store, branch) in [(&store_b, "branch-a"), (&store_a, "local-branch")] {
+            let adopted = store.ensure_branch(branch).await.expect_err("never adopt a branch");
+            assert!(
+                adopted.to_string().contains("belongs to another owner"),
+                "unexpected error: {adopted}"
+            );
+        }
+        let attached = store_b
+            .commit_intent(&plan("branch-a", "tok-b-on-a"))
+            .await
+            .expect_err("org B must not attach an intent to org A's branch");
+        assert!(
+            attached.to_string().contains("does not exist"),
+            "unexpected error: {attached}"
+        );
+        assert!(
+            store_a.commit_intent(&plan("local-branch", "tok-a-on-local")).await.is_err(),
+            "org A must not attach an intent to the local NULL-owner branch"
+        );
+        assert_eq!(
+            branch_last_seen(&db).await,
+            seen_before,
+            "a refused ensure must not refresh another owner's branch"
+        );
+        assert_eq!(branch_owners(&db).await, expected_owners);
+        assert_eq!(
+            local.get_by_token("tok-b-on-a").await.expect("token lookup"),
+            None,
+            "no intent may be committed on another owner's branch"
+        );
+        store_a.ensure_branch("branch-a").await.expect("org A refreshes its own branch");
+        // The deployment-wide view still refreshes any branch and never
+        // changes its owner.
+        local.ensure_branch("branch-a").await.expect("local refresh");
+        assert_eq!(branch_owners(&db).await, expected_owners);
 
         // The NULL-owner local row is invisible to the tenant view.
         assert_eq!(
