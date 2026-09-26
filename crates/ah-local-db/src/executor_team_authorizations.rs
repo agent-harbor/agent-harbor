@@ -153,6 +153,12 @@ impl<'a> ExecutorTeamAuthorizationStore<'a> {
     /// `true` iff `executor_id` is explicitly authorized for `team_id` within
     /// `org_id`. This is the "authorized-for-team" leg of the selection
     /// predicate (the other legs are org-enrolled and team-enrolled-for-T).
+    ///
+    /// Runs on a pooled connection with no org context, so on hosted
+    /// PostgreSQL under the non-owner request role it sees no row (forced
+    /// RLS); it answers for the local plane and for owner/test connections.
+    /// The org predicate compares the column as text, as [`Self::revoke_on`]
+    /// does: `org_id` is UUID on PostgreSQL, where `uuid = text` is an error.
     pub async fn is_authorized(
         &self,
         executor_id: &str,
@@ -164,7 +170,7 @@ impl<'a> ExecutorTeamAuthorizationStore<'a> {
             r#"
             SELECT 1 AS present
               FROM executor_team_authorizations
-             WHERE executor_id = ? AND org_id = ? AND team_id = ?
+             WHERE executor_id = ? AND CAST(org_id AS TEXT) = ? AND team_id = ?
              LIMIT 1
             "#,
         )
@@ -179,14 +185,15 @@ impl<'a> ExecutorTeamAuthorizationStore<'a> {
     }
 
     /// The teams `executor_id` is authorized to serve within `org_id`, in
-    /// deterministic (ascending) order.
+    /// deterministic (ascending) order. Same connection and org-predicate
+    /// rules as [`Self::is_authorized`].
     pub async fn teams_for_executor(&self, executor_id: &str, org_id: &str) -> Result<Vec<String>> {
         let sql = portable(
             self.pool,
             r#"
             SELECT team_id
               FROM executor_team_authorizations
-             WHERE executor_id = ? AND org_id = ?
+             WHERE executor_id = ? AND CAST(org_id AS TEXT) = ?
              ORDER BY team_id ASC
             "#,
         )
