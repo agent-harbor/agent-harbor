@@ -34,10 +34,12 @@
 //! built in M2/M3; this module is only the ledger, its write-ahead API, and the
 //! migration.
 
-use sqlx::{AnyPool, Row};
+use sqlx::{Any, AnyPool, Row, Transaction};
 
-use crate::db_time::{db_now, db_now_conn};
-use crate::dialect::portable;
+use crate::Database;
+use crate::db_time::{conn_is_postgres, db_now, db_now_conn};
+use crate::dialect::{portable, portable_conn};
+use crate::tenant::TenantContext;
 use crate::{Error, Result};
 
 /// The provider that owns a class of resource on one substrate.
@@ -942,6 +944,410 @@ impl ResourceIntentStore {
     }
 }
 
+/// The resource-intent ledger as one organization's hosted request traffic
+/// sees it (Task-Resource-Management R1/R2 over the REST transport).
+///
+/// On hosted PostgreSQL `resource_intents` is under forced tenant row-level
+/// security keyed by `owner_org_id`, so every operation here runs in its own
+/// [`Database::begin_tenant_tx`] for the store's organization, and every row
+/// it writes carries that organization as `owner_org_id`: a hosted write never
+/// produces a NULL-owner row. Every statement also names the owner
+/// explicitly, so on SQLite (an ordinary transaction, no row security) the
+/// store still reads and advances only its own organization's intents.
+///
+/// NULL-owner rows (the local daemon's and ah-cli's intents, and any hosted
+/// row written before this store existed) and other organizations' rows are
+/// invisible to it. The deployment-wide reconciler/reaper keeps using the
+/// plain-pool [`ResourceIntentStore`] on the local daemon database.
+///
+/// Every write is its transaction's first statement, so on SQLite it waits
+/// on `busy_timeout` behind a concurrent writer instead of failing a deferred
+/// read-to-write upgrade with `SQLITE_BUSY`.
+#[derive(Clone)]
+pub struct TenantResourceIntentStore {
+    database: Database,
+    tenant: TenantContext,
+}
+
+impl TenantResourceIntentStore {
+    /// Create the store for `tenant` over `database`. Hosted request paths
+    /// must use the request `Database` that carries the signed org-context
+    /// authority; PostgreSQL refuses the transaction without it.
+    pub fn new(database: &Database, tenant: &TenantContext) -> Self {
+        Self {
+            database: database.clone(),
+            tenant: tenant.clone(),
+        }
+    }
+
+    fn org_id(&self) -> &str {
+        self.tenant.org_id().as_str()
+    }
+
+    async fn begin(&self) -> Result<Transaction<'_, Any>> {
+        self.database.begin_tenant_tx(self.org_id()).await
+    }
+
+    /// Commit the branch (ownership root) row if it does not already exist,
+    /// refreshing `last_seen` otherwise. `resource_branches` carries no
+    /// tenant column; see [`ResourceIntentStore::ensure_branch`].
+    pub async fn ensure_branch(&self, branch_id: &str) -> Result<()> {
+        let now = db_now(self.database.pool()).await?;
+        let mut tx = self.begin().await?;
+        let sql = portable_conn(
+            &mut tx,
+            r#"
+            INSERT INTO resource_branches (id, created_at, last_seen)
+            VALUES (?, ?, ?)
+            ON CONFLICT (id) DO UPDATE SET last_seen = excluded.last_seen
+            "#,
+        );
+        sqlx::query(&sql)
+            .bind(branch_id)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// **R1: persist intent before allocation**, owned by this organization.
+    ///
+    /// The insert is the transaction's first statement and carries the
+    /// branch-before-resource check (`WHERE EXISTS` on the owning branch).
+    /// Idempotent by token: a re-issue returns this organization's existing
+    /// row unchanged. A token already bound to another organization's (or a
+    /// NULL-owner) intent, or to a different plan, is refused.
+    pub async fn commit_intent(&self, plan: &ResourceIntentPlan) -> Result<ResourceIntent> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = db_now(self.database.pool()).await?;
+        let mut tx = self.begin().await?;
+        let owner = owner_bind(&mut tx);
+        let insert = portable_conn(
+            &mut tx,
+            &format!(
+                "INSERT INTO resource_intents ( \
+                     id, branch_id, provider, resource_kind, planned_name, \
+                     idempotency_token, state, resource_identity, created_at, last_seen, \
+                     owner_org_id \
+                 ) \
+                 SELECT ?, ?, ?, ?, ?, ?, 'creating', NULL, ?, ?, {owner} \
+                 WHERE EXISTS (SELECT 1 FROM resource_branches WHERE id = ?) \
+                 ON CONFLICT (idempotency_token) DO NOTHING"
+            ),
+        );
+        sqlx::query(&insert)
+            .bind(&id)
+            .bind(&plan.branch_id)
+            .bind(plan.provider.as_db_str())
+            .bind(&plan.resource_kind)
+            .bind(&plan.planned_name)
+            .bind(&plan.idempotency_token)
+            .bind(&now)
+            .bind(&now)
+            .bind(self.org_id())
+            .bind(&plan.branch_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let by_token = portable_conn(
+            &mut tx,
+            &format!("{SELECT_INTENT_WITH_OWNER} WHERE idempotency_token = ?"),
+        );
+        let row = sqlx::query(&by_token)
+            .bind(&plan.idempotency_token)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            let branch_sql = portable_conn(
+                &mut tx,
+                "SELECT 1 FROM resource_branches WHERE id = ? LIMIT 1",
+            );
+            let branch_exists = sqlx::query(&branch_sql)
+                .bind(&plan.branch_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some();
+            tx.rollback().await?;
+            return Err(if branch_exists {
+                Error::generic(format!(
+                    "idempotency token '{}' is already bound to another owner's resource intent",
+                    plan.idempotency_token
+                ))
+            } else {
+                Error::generic(format!(
+                    "cannot commit resource intent: owning branch '{}' does not exist \
+                     (branch must be committed before its first resource intent)",
+                    plan.branch_id
+                ))
+            });
+        };
+        let owner: Option<String> = row.try_get("owner_org_id_text")?;
+        if owner.as_deref() != Some(self.org_id()) {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "idempotency token '{}' is already bound to another owner's resource intent",
+                plan.idempotency_token
+            )));
+        }
+        let intent = map_intent_row(&row)?;
+        if intent.branch_id != plan.branch_id
+            || intent.provider != plan.provider
+            || intent.resource_kind != plan.resource_kind
+            || intent.planned_name != plan.planned_name
+        {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "idempotency token '{}' is already bound to a different resource plan",
+                plan.idempotency_token
+            )));
+        }
+        tx.commit().await?;
+        Ok(intent)
+    }
+
+    /// **R2: record the association as soon as it is known**, for one of this
+    /// organization's intents.
+    pub async fn record_identity(&self, intent_id: &str, identity: &str) -> Result<ResourceIntent> {
+        let now = db_now(self.database.pool()).await?;
+        let mut tx = self.begin().await?;
+        let owner = owner_bind(&mut tx);
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE resource_intents \
+                 SET resource_identity = ?, state = 'running', last_seen = ? \
+                 WHERE id = ? AND owner_org_id = {owner} \
+                   AND state IN ('creating', 'running', 'failed') \
+                   AND (resource_identity IS NULL OR resource_identity = ?)"
+            ),
+        );
+        let result = sqlx::query(&sql)
+            .bind(identity)
+            .bind(&now)
+            .bind(intent_id)
+            .bind(self.org_id())
+            .bind(identity)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "cannot record identity for '{intent_id}': intent is missing, terminating, terminal, or bound to another identity"
+            )));
+        }
+        let intent = self.get_in(&mut tx, intent_id).await?;
+        tx.commit().await?;
+        intent.ok_or_else(|| Error::generic("resource intent vanished after record_identity"))
+    }
+
+    /// The **plan -> commit-intent -> create -> record-identity** helper, with
+    /// exactly the state handling of [`ResourceIntentStore::provision`].
+    pub async fn provision<F, Fut>(
+        &self,
+        plan: &ResourceIntentPlan,
+        create: F,
+    ) -> Result<ResourceIntent>
+    where
+        F: FnOnce(ResourceIntent) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        let intent = self.commit_intent(plan).await?;
+        match intent.state {
+            ResourceIntentState::Terminating | ResourceIntentState::Terminated => {
+                return Err(Error::generic(format!(
+                    "refusing allocation for resource intent '{}' in '{}' state",
+                    intent.id,
+                    intent.state.as_db_str()
+                )));
+            }
+            ResourceIntentState::Running if !intent.has_identity() => {
+                return Err(Error::generic(format!(
+                    "resource intent '{}' is running without a recorded identity",
+                    intent.id
+                )));
+            }
+            ResourceIntentState::Running => return Ok(intent),
+            ResourceIntentState::Failed if intent.has_identity() => {
+                let identity =
+                    intent.resource_identity.as_deref().expect("has_identity checked above");
+                return self.record_identity(&intent.id, identity).await;
+            }
+            ResourceIntentState::Creating | ResourceIntentState::Failed => {}
+        }
+        let identity = create(intent.clone()).await?;
+        self.record_identity(&intent.id, &identity).await
+    }
+
+    /// Request deletion of one of this organization's intents: advance it to
+    /// `terminating` under the owning branch's row lock, exactly like
+    /// [`ResourceIntentStore::mark_terminating`].
+    pub async fn mark_terminating(&self, intent_id: &str) -> Result<ResourceIntent> {
+        let mut tx = self.begin().await?;
+        let owner = owner_bind(&mut tx);
+        // The transaction's first statement is this write (see
+        // `ResourceIntentStore::mark_terminating`), and the intent subquery
+        // only resolves this organization's intent.
+        let lock_sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE resource_branches SET last_seen = last_seen \
+                 WHERE id = ( \
+                     SELECT branch_id FROM resource_intents \
+                     WHERE id = ? AND owner_org_id = {owner} \
+                 )"
+            ),
+        );
+        let locked = sqlx::query(&lock_sql)
+            .bind(intent_id)
+            .bind(self.org_id())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if locked == 0 {
+            let branch = self.get_in(&mut tx, intent_id).await?;
+            tx.rollback().await?;
+            return match branch {
+                Some(intent) => Err(Error::generic(format!(
+                    "cannot terminate resource intent '{intent_id}': owning branch '{}' is missing",
+                    intent.branch_id
+                ))),
+                None => Err(Error::generic(format!(
+                    "cannot transition missing resource intent '{intent_id}' to 'terminating'"
+                ))),
+            };
+        }
+        let now = db_now_conn(&mut tx).await?;
+        let update_sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE resource_intents SET state = 'terminating', last_seen = ? \
+                 WHERE id = ? AND owner_org_id = {owner} \
+                   AND state IN ('creating', 'running', 'terminating')"
+            ),
+        );
+        let updated = sqlx::query(&update_sql)
+            .bind(&now)
+            .bind(intent_id)
+            .bind(self.org_id())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if updated == 0 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "cannot transition resource intent '{intent_id}' to 'terminating': transition is not allowed"
+            )));
+        }
+        let intent = self.get_in(&mut tx, intent_id).await?;
+        tx.commit().await?;
+        intent
+            .ok_or_else(|| Error::generic("resource intent vanished after terminating transition"))
+    }
+
+    /// **Confirm-before-terminal** for one of this organization's intents:
+    /// refused without `confirm_gone`, exactly like
+    /// [`ResourceIntentStore::mark_terminated`].
+    pub async fn mark_terminated(
+        &self,
+        intent_id: &str,
+        confirm_gone: bool,
+    ) -> Result<ResourceIntent> {
+        if !confirm_gone {
+            return Err(Error::generic(format!(
+                "refusing to mark resource intent '{intent_id}' terminated without \
+                 confirmation that the resource is gone (confirm-before-terminal)"
+            )));
+        }
+        let now = db_now(self.database.pool()).await?;
+        let mut tx = self.begin().await?;
+        let owner = owner_bind(&mut tx);
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE resource_intents SET state = 'terminated', last_seen = ? \
+                 WHERE id = ? AND owner_org_id = {owner} \
+                   AND state IN ('terminating', 'terminated')"
+            ),
+        );
+        let updated = sqlx::query(&sql)
+            .bind(&now)
+            .bind(intent_id)
+            .bind(self.org_id())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if updated == 0 {
+            tx.rollback().await?;
+            return Err(Error::generic(format!(
+                "cannot transition resource intent '{intent_id}' to 'terminated': intent is missing or transition is not allowed"
+            )));
+        }
+        let intent = self.get_in(&mut tx, intent_id).await?;
+        tx.commit().await?;
+        intent.ok_or_else(|| Error::generic("resource intent vanished after state update"))
+    }
+
+    /// Fetch one of this organization's intents by id.
+    pub async fn get(&self, intent_id: &str) -> Result<Option<ResourceIntent>> {
+        let mut tx = self.begin().await?;
+        let intent = self.get_in(&mut tx, intent_id).await?;
+        tx.commit().await?;
+        Ok(intent)
+    }
+
+    /// Every **active** intent of this organization for `provider`
+    /// (`creating`, `running` or `terminating`), oldest first.
+    pub async fn list_active(&self, provider: ResourceProvider) -> Result<Vec<ResourceIntent>> {
+        let mut tx = self.begin().await?;
+        let owner = owner_bind(&mut tx);
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "{SELECT_INTENT} WHERE provider = ? AND owner_org_id = {owner} \
+                 AND state IN ('creating', 'running', 'terminating') \
+                 ORDER BY created_at ASC, id ASC"
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(provider.as_db_str())
+            .bind(self.org_id())
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        rows.iter().map(map_intent_row).collect()
+    }
+
+    async fn get_in(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        intent_id: &str,
+    ) -> Result<Option<ResourceIntent>> {
+        let owner = owner_bind(tx);
+        let sql = portable_conn(
+            tx,
+            &format!("{SELECT_INTENT} WHERE id = ? AND owner_org_id = {owner}"),
+        );
+        let row = sqlx::query(&sql)
+            .bind(intent_id)
+            .bind(self.org_id())
+            .fetch_optional(&mut **tx)
+            .await?;
+        row.as_ref().map(map_intent_row).transpose()
+    }
+}
+
+/// The `owner_org_id` bind: the typed UUID column on PostgreSQL, TEXT on
+/// SQLite.
+fn owner_bind(conn: &mut sqlx::AnyConnection) -> &'static str {
+    if conn_is_postgres(conn) {
+        "CAST(? AS UUID)"
+    } else {
+        "?"
+    }
+}
+
 fn monotonic_heartbeat_timestamp(current: &str, now: &str) -> Result<String> {
     let current = chrono::DateTime::parse_from_rfc3339(current)
         .map_err(|error| Error::generic(format!("invalid branch heartbeat timestamp: {error}")))?;
@@ -980,6 +1386,15 @@ SELECT id, branch_id, provider, resource_kind, planned_name, idempotency_token,
 FROM resource_intents
 "#;
 
+/// [`SELECT_INTENT`] plus the owner as text (`owner_org_id_text`), for the
+/// tenant store's idempotent re-issue check.
+const SELECT_INTENT_WITH_OWNER: &str = r#"
+SELECT id, branch_id, provider, resource_kind, planned_name, idempotency_token,
+       state, resource_identity, created_at, last_seen,
+       CAST(owner_org_id AS TEXT) AS owner_org_id_text
+FROM resource_intents
+"#;
+
 fn map_intent_row(row: &sqlx::any::AnyRow) -> Result<ResourceIntent> {
     let provider: String = row.try_get("provider")?;
     let state: String = row.try_get("state")?;
@@ -1000,8 +1415,8 @@ fn map_intent_row(row: &sqlx::any::AnyRow) -> Result<ResourceIntent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Database;
     use crate::connection::PoolConfig;
+    use crate::tenant::TenantId;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2031,5 +2446,202 @@ mod tests {
             .open(&log)
             .expect("open full-output log");
         writeln!(output, "rejected_drift_variants=4 durable_intents=1").expect("append outcomes");
+    }
+
+    async fn owner_of(db: &Database, intent_id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT owner_org_id FROM resource_intents WHERE id = ?")
+            .bind(intent_id)
+            .fetch_one(db.pool())
+            .await
+            .expect("read the stored owner")
+    }
+
+    /// The hosted (tenant) view of the ledger on SQLite, where there is no
+    /// row security: every row it writes carries its organization, and every
+    /// statement names that owner, so it never reads or advances another
+    /// organization's intent or a NULL-owner local one. The deployment-wide
+    /// plain-pool store (the local reconciler's view) still sees every row.
+    #[tokio::test]
+    async fn tenant_store_stamps_its_owner_and_only_touches_its_own_intents() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let org_b = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES (?, 'b', ?, 'active')")
+            .bind(&org_b)
+            .bind(format!("org-b-{org_b}"))
+            .execute(db.pool())
+            .await
+            .expect("seed org B");
+        let tenant_a = TenantContext::default();
+        let tenant_b = TenantContext::new(TenantId::new(org_b.clone()).expect("org B id"));
+        let store_a = TenantResourceIntentStore::new(&db, &tenant_a);
+        let store_b = TenantResourceIntentStore::new(&db, &tenant_b);
+        let local = ResourceIntentStore::new(db.pool());
+
+        local.ensure_branch("local-branch").await.expect("local branch");
+        let local_intent = local
+            .commit_intent(&plan("local-branch", "tok-local"))
+            .await
+            .expect("local intent");
+        assert_eq!(owner_of(&db, &local_intent.id).await, None);
+
+        store_a.ensure_branch("branch-a").await.expect("branch A");
+        let created = Arc::new(AtomicUsize::new(0));
+        let counter = created.clone();
+        let intent = store_a
+            .provision(&plan("branch-a", "tok-a"), move |_intent| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok("identity-a".to_string())
+            })
+            .await
+            .expect("provision for org A");
+        assert_eq!(intent.state, ResourceIntentState::Running);
+        assert_eq!(intent.resource_identity.as_deref(), Some("identity-a"));
+        assert_eq!(
+            owner_of(&db, &intent.id).await.as_deref(),
+            Some(tenant_a.org_id().as_str()),
+            "a tenant write must record its organization as the owner"
+        );
+        let replayed = store_a
+            .provision(&plan("branch-a", "tok-a"), |_intent| async {
+                panic!("an idempotent re-issue must not allocate again")
+            })
+            .await
+            .expect("replay for org A");
+        assert_eq!(
+            (replayed.id.as_str(), created.load(Ordering::SeqCst)),
+            (intent.id.as_str(), 1)
+        );
+
+        // Org B sees and advances nothing of org A's.
+        assert_eq!(store_b.get(&intent.id).await.expect("B get"), None);
+        assert!(store_b.list_active(ResourceProvider::Zfs).await.expect("B list").is_empty());
+        assert_eq!(
+            store_a.list_active(ResourceProvider::Zfs).await.expect("A list"),
+            vec![intent.clone()]
+        );
+        assert!(store_b.mark_terminating(&intent.id).await.is_err());
+        assert!(store_b.mark_terminated(&intent.id, true).await.is_err());
+        assert!(store_b.record_identity(&intent.id, "identity-a").await.is_err());
+        store_b.ensure_branch("branch-b").await.expect("branch B");
+        let stolen = store_b
+            .commit_intent(&plan("branch-b", "tok-a"))
+            .await
+            .expect_err("org B must not bind org A's token");
+        assert!(
+            stolen.to_string().contains("another owner"),
+            "unexpected error: {stolen}"
+        );
+
+        // The NULL-owner local row is invisible to the tenant view.
+        assert_eq!(
+            store_a.get(&local_intent.id).await.expect("A get local"),
+            None
+        );
+        assert!(store_a.mark_terminating(&local_intent.id).await.is_err());
+        let local_token = store_a
+            .commit_intent(&plan("branch-a", "tok-local"))
+            .await
+            .expect_err("a NULL-owner token is not the tenant's");
+        assert!(local_token.to_string().contains("another owner"));
+
+        // Branch-before-resource and plan checks are unchanged.
+        let missing = store_a
+            .commit_intent(&plan("missing-branch", "tok-missing"))
+            .await
+            .expect_err("missing branch");
+        assert!(missing.to_string().contains("does not exist"), "{missing}");
+        let mut changed = plan("branch-a", "tok-a");
+        changed.planned_name = "tank/other".to_string();
+        let changed = store_a.commit_intent(&changed).await.expect_err("changed plan");
+        assert!(
+            changed.to_string().contains("different resource plan"),
+            "{changed}"
+        );
+
+        // Confirm-before-terminal for the owner.
+        assert!(store_a.mark_terminated(&intent.id, true).await.is_err());
+        let terminating = store_a.mark_terminating(&intent.id).await.expect("terminating");
+        assert_eq!(terminating.state, ResourceIntentState::Terminating);
+        assert!(store_a.mark_terminated(&intent.id, false).await.is_err());
+        let terminated = store_a.mark_terminated(&intent.id, true).await.expect("terminated");
+        assert_eq!(terminated.state, ResourceIntentState::Terminated);
+
+        // The deployment-wide view is unchanged: it still sees every row.
+        assert_eq!(
+            local.get(&intent.id).await.expect("local get").map(|intent| intent.state),
+            Some(ResourceIntentState::Terminated)
+        );
+        assert_eq!(
+            local.list_active(ResourceProvider::Zfs).await.expect("local list"),
+            vec![local_intent]
+        );
+    }
+
+    /// Each tenant-store write is its transaction's first statement, so on
+    /// SQLite it waits on `busy_timeout` behind a concurrent writer instead of
+    /// failing a deferred read-to-write upgrade with `database is locked`.
+    #[tokio::test]
+    async fn tenant_store_writes_wait_for_a_concurrent_sqlite_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("tenant-writer-race.log");
+        let _failure_log = FailureLog(log_path.clone());
+        let db = Database::open(
+            &format!("sqlite:{}", dir.path().join("state.db").display()),
+            &PoolConfig {
+                min_connections: 1,
+                max_connections: 2,
+                ..PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed SQLite database");
+        let store = TenantResourceIntentStore::new(&db, &TenantContext::default());
+        store.ensure_branch("branch-w").await.expect("ensure branch");
+        let mut outcomes = Vec::new();
+
+        for step in ["commit_intent", "mark_terminating"] {
+            let mut blocker = db.pool().acquire().await.expect("acquire writer connection");
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *blocker)
+                .await
+                .expect("acquire SQLite writer lock");
+            sqlx::query("UPDATE resource_branches SET last_seen = last_seen WHERE id = 'branch-w'")
+                .execute(&mut *blocker)
+                .await
+                .expect("stage concurrent branch write");
+            let operation = async {
+                match step {
+                    "commit_intent" => store.commit_intent(&plan("branch-w", "tok-w")).await,
+                    _ => {
+                        let intent = store
+                            .list_active(ResourceProvider::Zfs)
+                            .await?
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| Error::generic("committed intent missing"))?;
+                        store.mark_terminating(&intent.id).await
+                    }
+                }
+            };
+            let release_writer = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                sqlx::query("COMMIT").execute(&mut *blocker).await.expect("commit writer");
+            };
+            let (outcome, ()) = tokio::join!(operation, release_writer);
+            drop(blocker);
+            outcomes.push(format!(
+                "{step}: {:?}",
+                outcome.as_ref().map(|intent| intent.state).map_err(ToString::to_string)
+            ));
+        }
+        std::fs::write(&log_path, outcomes.join("\n")).expect("write log");
+        assert_eq!(
+            outcomes,
+            vec![
+                "commit_intent: Ok(Creating)".to_string(),
+                "mark_terminating: Ok(Terminating)".to_string(),
+            ],
+            "tenant-store writes must wait for the concurrent writer"
+        );
     }
 }

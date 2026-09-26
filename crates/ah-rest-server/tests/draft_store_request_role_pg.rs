@@ -17,17 +17,20 @@ use ah_local_db::{
     ImageGcReconciliationStore, LoginRequestFilter, LoginRequestStore, LoginStatus,
     NewSessionSuggestion, NewShareGrant, OrgExecutorPolicy, OrgExecutorPolicyStore, PolicyDecision,
     PolicyDecisionLogStore, PolicyDecisionOutcome, PoolConfig, ResolvedShareGrant,
-    SessionSuggestionStore, ShareGrantStore, TeamId, TenantContext, TenantId,
+    ResourceIntentPlan, ResourceIntentStore, ResourceProvider, SessionSuggestionStore,
+    ShareGrantStore, TeamId, TenantContext, TenantId, TenantResourceIntentStore,
     TenantTransactionContext, hash_actor,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::schema::PgNames;
 use ah_platform_api::security::OrgContextSigner;
 use ah_rest_api_contract::{
-    CreateSessionFsSnapshotRequest, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
-    RuntimeConfig, RuntimeType,
+    CreateAgentHarborFsBranchRequest, CreateSessionFsSnapshotRequest, CreateTaskRequest,
+    OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
 };
+use ah_rest_server::agentharborfs_snapshots::CreateAgentHarborFsSnapshot;
 use ah_rest_server::config::{DeploymentMode, ServerConfig};
+use ah_rest_server::handlers::branches::{create_branch, delete_branch};
 use ah_rest_server::handlers::executor_enrollment::{
     SelfEnrollPlatform, SelfEnrollRequest, self_enroll,
 };
@@ -2155,6 +2158,341 @@ async fn hosted_timeline_snapshots_and_image_gc_status_read_their_own_org_throug
                 .to_string(),
         ],
         "each org's GC status must read exactly its own intents and latest run"
+    );
+
+    drop(state);
+    fixture.release().await;
+}
+
+fn branch_plan(branch_id: &str, token: &str) -> ResourceIntentPlan {
+    ResourceIntentPlan {
+        branch_id: branch_id.to_string(),
+        provider: ResourceProvider::AgentHarborFsBranch,
+        resource_kind: "branch".to_string(),
+        planned_name: format!("agentharborfs-branch-{branch_id}"),
+        idempotency_token: token.to_string(),
+    }
+}
+
+/// Every `resource_intents` row as `id:state:owner`, read through the
+/// migration identity.
+async fn stored_resource_intents(owner: &sqlx::AnyPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT id || ':' || state || ':' || COALESCE(CAST(owner_org_id AS TEXT), 'NULL') \
+         FROM resource_intents ORDER BY created_at, id",
+    )
+    .fetch_all(owner)
+    .await
+    .expect("inspect stored resource intents through the migration identity")
+}
+
+/// Seed one NULL-owner intent (a local daemon or pre-port hosted row) through
+/// the migration identity.
+async fn seed_null_owner_intent(owner: &sqlx::AnyPool) {
+    sqlx::raw_sql(
+        "INSERT INTO resource_branches (id, created_at, last_seen) \
+           VALUES ('legacy-branch', '2026-09-26T00:00:00.000Z', '2026-09-26T00:00:00.000Z'); \
+         INSERT INTO resource_intents (id, branch_id, provider, resource_kind, planned_name, \
+             idempotency_token, state, resource_identity, created_at, last_seen) \
+           VALUES ('legacy-null', 'legacy-branch', 'agentharborfs-branch', 'branch', \
+                   'agentharborfs-branch-legacy', 'legacy-token', 'running', 'legacy-agfs', \
+                   '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z')",
+    )
+    .execute(owner)
+    .await
+    .expect("seed a NULL-owner intent through the migration identity");
+}
+
+/// `TenantResourceIntentStore` through the actual non-owner request login
+/// under forced, owner-keyed RLS. Each operation runs in the named org's
+/// signed transaction and writes that org as `owner_org_id`: org A provisions
+/// and terminates its own intent, org B can neither see, advance nor re-bind
+/// it, and neither org nor an unsigned request can see or modify a NULL-owner
+/// row. The plain-pool `ResourceIntentStore` the hosted handlers used before
+/// this port is refused (its insert writes a NULL owner) and sees nothing, so
+/// a hosted delete through it would have missed its obligation.
+#[tokio::test]
+async fn tenant_resource_intent_store_uses_signed_request_role_transactions() {
+    let mut log = FailureLog::new("draft-store-request-role-pg", "tenant-resource-intents");
+    let fixture = executor_policy_fixture("res_intents").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let store_a = TenantResourceIntentStore::new(&fixture.request_db, &tenant_of(&org_a));
+    let store_b = TenantResourceIntentStore::new(&fixture.request_db, &tenant_of(&org_b));
+    seed_null_owner_intent(&fixture.owner).await;
+
+    store_a.ensure_branch("branch-a").await.expect("org A branch root");
+    let intent = store_a
+        .provision(&branch_plan("branch-a", "token-a"), |_intent| async {
+            Ok("agfs-a".to_string())
+        })
+        .await
+        .expect("org A provisions its own obligation");
+    let replayed = store_a
+        .provision(&branch_plan("branch-a", "token-a"), |_intent| async {
+            panic!("an idempotent re-issue must not allocate again")
+        })
+        .await
+        .expect("org A replays its own obligation");
+    let mut observed = vec![
+        format!(
+            "a provision: state={:?} identity={:?} replay_same={}",
+            intent.state,
+            intent.resource_identity,
+            replayed.id == intent.id
+        ),
+        format!(
+            "a list={:?}",
+            store_a
+                .list_active(ResourceProvider::AgentHarborFsBranch)
+                .await
+                .expect("A list")
+                .iter()
+                .map(|intent| intent.resource_identity.clone())
+                .collect::<Vec<_>>()
+        ),
+        format!(
+            "b get={:?} b list={:?}",
+            store_b.get(&intent.id).await.expect("B get").map(|intent| intent.id),
+            store_b
+                .list_active(ResourceProvider::AgentHarborFsBranch)
+                .await
+                .expect("B list")
+                .len()
+        ),
+        format!(
+            "b record={} b terminating={} b terminated={}",
+            store_b.record_identity(&intent.id, "agfs-a").await.is_err(),
+            store_b.mark_terminating(&intent.id).await.is_err(),
+            store_b.mark_terminated(&intent.id, true).await.is_err()
+        ),
+    ];
+    store_b.ensure_branch("branch-b").await.expect("org B branch root");
+    for token in ["token-a", "legacy-token"] {
+        let rebound = store_b.commit_intent(&branch_plan("branch-b", token)).await;
+        observed.push(format!(
+            "b rebind {token}={}",
+            match rebound {
+                Ok(intent) => format!("ok:{}", intent.id),
+                Err(error) if error.to_string().contains("another owner") => {
+                    "another-owner".to_string()
+                }
+                Err(error) => format!("error:{error}"),
+            }
+        ));
+    }
+    observed.push(format!(
+        "a legacy get={:?} a legacy terminating_refused={}",
+        store_a.get("legacy-null").await.expect("A get legacy"),
+        store_a.mark_terminating("legacy-null").await.is_err()
+    ));
+
+    // The pre-port hosted path: the plain-pool store on the request login,
+    // with no signed org context. Its insert writes no owner, and its active
+    // scan is what the delete handler used to find the obligation.
+    let unsigned_store = ResourceIntentStore::new(fixture.request_db.pool());
+    let unsigned_insert = unsigned_store.commit_intent(&branch_plan("branch-a", "token-old")).await;
+    observed.push(format!(
+        "old unsigned insert rls_refused={} old unsigned list={}",
+        unsigned_insert
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains("row-level security")),
+        unsigned_store
+            .list_active(ResourceProvider::AgentHarborFsBranch)
+            .await
+            .expect("old unsigned list")
+            .len()
+    ));
+    log.record(format_args!("unsigned insert={unsigned_insert:?}"));
+
+    // Raw request statements inside org A's own signed transaction.
+    let mut probes = Vec::new();
+    for (label, statement) in [
+        (
+            "delete own",
+            "DELETE FROM resource_intents WHERE resource_identity = 'agfs-a'",
+        ),
+        (
+            "update NULL owner",
+            "UPDATE resource_intents SET state = 'terminating' WHERE id = 'legacy-null'",
+        ),
+        (
+            "claim NULL owner",
+            "UPDATE resource_intents SET owner_org_id = owner_org_id WHERE id = 'legacy-null'",
+        ),
+    ] {
+        let mut tx = fixture.request_db.begin_tenant_tx(&org_a).await.expect("signed tx");
+        let result =
+            sqlx::query(statement).execute(&mut *tx).await.map(|done| done.rows_affected());
+        tx.rollback().await.expect("rollback probe");
+        probes.push(format!(
+            "{label}={}",
+            match result {
+                Ok(rows) => format!("ok:{rows}"),
+                Err(error) if error.to_string().contains("permission denied") => {
+                    "permission-denied".to_string()
+                }
+                Err(error) => format!("error:{error}"),
+            }
+        ));
+    }
+    observed.push(format!("signed-a probes={probes:?}"));
+    observed.push(format!(
+        "unsigned count={}",
+        unsigned_request_row_count(&fixture.request_db, "resource_intents").await
+    ));
+
+    let terminating = store_a.mark_terminating(&intent.id).await.expect("A terminating");
+    let unconfirmed = store_a.mark_terminated(&intent.id, false).await.is_err();
+    let terminated = store_a.mark_terminated(&intent.id, true).await.expect("A terminated");
+    observed.push(format!(
+        "a terminate: {:?} unconfirmed_refused={unconfirmed} {:?}",
+        terminating.state, terminated.state
+    ));
+    let stored = stored_resource_intents(&fixture.owner).await;
+    log.record(format_args!("observed={observed:#?} stored={stored:?}"));
+
+    assert_eq!(
+        observed,
+        vec![
+            "a provision: state=Running identity=Some(\"agfs-a\") replay_same=true".to_string(),
+            "a list=[Some(\"agfs-a\")]".to_string(),
+            "b get=None b list=0".to_string(),
+            "b record=true b terminating=true b terminated=true".to_string(),
+            "b rebind token-a=another-owner".to_string(),
+            "b rebind legacy-token=another-owner".to_string(),
+            "a legacy get=None a legacy terminating_refused=true".to_string(),
+            "old unsigned insert rls_refused=true old unsigned list=0".to_string(),
+            "signed-a probes=[\"delete own=permission-denied\", \"update NULL owner=ok:0\", \
+             \"claim NULL owner=ok:0\"]"
+                .to_string(),
+            "unsigned count=0".to_string(),
+            "a terminate: Terminating unconfirmed_refused=true Terminated".to_string(),
+        ],
+        "the tenant ledger must isolate organizations and NULL-owner rows at the database"
+    );
+    assert_eq!(
+        stored,
+        vec![
+            "legacy-null:running:NULL".to_string(),
+            format!("{}:terminated:{org_a}", intent.id),
+        ],
+        "org A's intent must carry its owner and the NULL-owner row must be untouched"
+    );
+
+    fixture.release().await;
+}
+
+/// The hosted REST branch endpoints record and discharge the branch's cleanup
+/// obligation through the production handlers with `AppState::db` on the
+/// actual non-owner request login under forced RLS. `POST /branches` commits
+/// the intent before allocation in org A's signed transaction and stamps org A
+/// as its owner (before the port it wrote a NULL owner, which forced RLS now
+/// refuses, so the create answered 500); `DELETE /branches/{id}` finds that
+/// org's obligation and confirms it terminal (before the port, an unsigned
+/// scan found nothing and deleted without a ledger update). Org B can neither
+/// delete the branch nor see the obligation, and an unsigned request sees no
+/// row.
+#[tokio::test]
+async fn hosted_branch_create_and_delete_record_the_owning_org_obligation_through_request_role() {
+    let mut log = FailureLog::new("draft-store-request-role-pg", "hosted-branch-ledger");
+    let fixture = executor_policy_fixture("branch_ledger").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        ..ServerConfig::default()
+    };
+    let mut state = MockServerDependencies::new(config)
+        .await
+        .expect("mock dependencies")
+        .into_state();
+    state.db = Arc::new(fixture.request_db.clone());
+
+    let workspace = tempfile::tempdir().expect("branch workspace");
+    std::fs::write(workspace.path().join("story.txt"), "base\n").expect("seed workspace");
+    let snapshot = state
+        .agentharborfs_snapshots
+        .create_snapshot(CreateAgentHarborFsSnapshot {
+            workspace_path: workspace.path().to_string_lossy().to_string(),
+            session_id: None,
+            branch_id: None,
+            name: Some("base".to_string()),
+            org_id: Some(org_a.clone()),
+        })
+        .unwrap_or_else(|error| panic!("org A snapshot: {error:?}"));
+    let (status, Json(branch)) = create_branch(
+        Extension(tenant_of(&org_a)),
+        State(state.clone()),
+        Json(CreateAgentHarborFsBranchRequest {
+            from_snapshot: snapshot.id.clone(),
+            name: Some("feature".to_string()),
+            session_id: None,
+        }),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("org A branch creation must succeed: {error:?}"));
+    let created: Vec<(Option<String>, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT CAST(owner_org_id AS TEXT), provider, state, resource_identity \
+         FROM resource_intents",
+    )
+    .fetch_all(&fixture.owner)
+    .await
+    .expect("inspect the recorded obligation");
+    let b_ledger = TenantResourceIntentStore::new(&fixture.request_db, &tenant_of(&org_b))
+        .list_active(ResourceProvider::AgentHarborFsBranch)
+        .await
+        .expect("org B ledger")
+        .len();
+    let b_delete = delete_branch(
+        Extension(tenant_of(&org_b)),
+        State(state.clone()),
+        Path(branch.id.clone()),
+    )
+    .await
+    .map(|Json(response)| response.deleted);
+    let unsigned = unsigned_request_row_count(&fixture.request_db, "resource_intents").await;
+    let Json(deleted) = delete_branch(
+        Extension(tenant_of(&org_a)),
+        State(state.clone()),
+        Path(branch.id.clone()),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("org A branch delete must succeed: {error:?}"));
+    let discharged: Vec<(Option<String>, String)> =
+        sqlx::query_as("SELECT CAST(owner_org_id AS TEXT), state FROM resource_intents")
+            .fetch_all(&fixture.owner)
+            .await
+            .expect("inspect the discharged obligation");
+    log.record(format_args!(
+        "status={status} branch={} created={created:?} b_ledger={b_ledger} \
+         b_delete={b_delete:?} unsigned={unsigned} deleted={deleted:?} \
+         discharged={discharged:?}",
+        branch.id
+    ));
+
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created,
+        vec![(
+            Some(org_a.clone()),
+            "agentharborfs-branch".to_string(),
+            "running".to_string(),
+            Some(branch.id.clone())
+        )],
+        "the create must record org A's obligation with a non-NULL owner"
+    );
+    assert_eq!(b_ledger, 0, "org B must not see org A's obligation");
+    assert!(
+        b_delete.is_err(),
+        "org B must not delete org A's branch: {b_delete:?}"
+    );
+    assert_eq!(unsigned, 0, "an unsigned request must see no intent");
+    assert!(deleted.deleted, "org A's delete must remove its branch");
+    assert_eq!(
+        discharged,
+        vec![(Some(org_a.clone()), "terminated".to_string())],
+        "org A's delete must confirm its own obligation terminal"
     );
 
     drop(state);

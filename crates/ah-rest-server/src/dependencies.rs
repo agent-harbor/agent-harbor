@@ -127,6 +127,15 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 7] = [
 /// `converge_share_grant_resolver` in `crates/ah-migrate/src/lib.rs`).
 const REAL_HOSTED_SHARE_GRANTS_REQUEST_PRIVILEGES: &str = "INSERT,SELECT,UPDATE";
 
+/// Exact effective request privileges on `resource_intents`, sorted and
+/// comma-separated. The hosted branch ledger (`TenantResourceIntentStore`)
+/// commits, reads, records and terminates its own org's intents in the signed
+/// tenant transaction and never deletes one. Its policy is keyed by the
+/// nullable `owner_org_id`, the text id has no sequence, and no worker holds
+/// anything: the ledger's reaper runs only in the local daemon
+/// (`RESOURCE_INTENTS_REQUEST_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
+const REAL_HOSTED_RESOURCE_INTENTS_REQUEST_PRIVILEGES: &str = "INSERT,SELECT,UPDATE";
+
 /// Product request-store adapter for the platform's signed PostgreSQL org
 /// context. The signer arrives through typed server configuration and is never
 /// rediscovered from environment or process-global state.
@@ -967,7 +976,7 @@ async fn validate_real_hosted_session_delivery_posture(
             pool,
             names,
             delivery_worker_role,
-            tenant_table,
+            TenantRelation::keyed_by_org_id(tenant_table),
             request_privileges,
             request_sequence_privileges,
             None,
@@ -984,7 +993,7 @@ async fn validate_real_hosted_session_delivery_posture(
             pool,
             names,
             delivery_worker_role,
-            unserved_table,
+            TenantRelation::keyed_by_org_id(unserved_table),
             "",
             "",
             None,
@@ -999,13 +1008,32 @@ async fn validate_real_hosted_session_delivery_posture(
         pool,
         names,
         delivery_worker_role,
-        "share_grants",
+        TenantRelation::keyed_by_org_id("share_grants"),
         REAL_HOSTED_SHARE_GRANTS_REQUEST_PRIVILEGES,
         "",
         Some(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY),
     )
     .await?;
     validate_real_hosted_share_grant_resolver(pool, names, delivery_worker_role).await?;
+
+    // `resource_intents` (the Task-Resource-Management ledger) is keyed by
+    // its nullable `owner_org_id`: a drift that widens the tenant policy to
+    // NULL-owner rows, adds a worker (reaper) policy or grant, or widens the
+    // request role's authority refuses startup rather than expose one org's
+    // resource obligations, or the deployment's, to another.
+    validate_real_hosted_signed_request_tenant_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        TenantRelation {
+            table: "resource_intents",
+            tenant_column: "owner_org_id",
+        },
+        REAL_HOSTED_RESOURCE_INTENTS_REQUEST_PRIVILEGES,
+        "",
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1088,9 +1116,29 @@ async fn validate_real_hosted_share_grant_resolver(
     Ok(())
 }
 
+/// A product tenant relation and the organization column its
+/// `ah_tenant_isolation` policy is keyed by.
+#[derive(Clone, Copy)]
+struct TenantRelation<'a> {
+    table: &'a str,
+    /// `org_id` everywhere except `resource_intents`, whose nullable
+    /// `owner_org_id` makes a NULL-owner row match no signed organization.
+    tenant_column: &'a str,
+}
+
+impl<'a> TenantRelation<'a> {
+    const fn keyed_by_org_id(table: &'a str) -> Self {
+        Self {
+            table,
+            tenant_column: "org_id",
+        }
+    }
+}
+
 /// Assert one relation of [`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`] carries
 /// exactly the posture ah-migrate converges: ENABLE+FORCE RLS; exactly the
-/// signed-org `ah_tenant_isolation` policy and the gated, SELECT-only
+/// signed-org `ah_tenant_isolation` policy keyed by the relation's
+/// [`TenantRelation::tenant_column`] and the gated, SELECT-only
 /// `ah_maintenance_read` policy; the listed request privileges and nothing
 /// more; maintenance SELECT only; no authority for either worker principal;
 /// no other direct grantee; and, on every sequence the relation owns, no
@@ -1113,11 +1161,15 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
     delivery_worker_role: &str,
-    tenant_table: &str,
+    relation: TenantRelation<'_>,
     request_privileges: &str,
     request_sequence_privileges: &str,
     owner_resolver_policy: Option<&str>,
 ) -> Result<()> {
+    let TenantRelation {
+        table: tenant_table,
+        tenant_column,
+    } = relation;
     let relation_kind = if request_privileges.is_empty() {
         "no-request-access tenant relation"
     } else {
@@ -1132,11 +1184,11 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                AND policy.polcmd = '*' AND policy.polpermissive \
                AND policy.polroles = '{0}'::oid[] \
                AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
-                   IN (format('org_id::text=%s.current_org_id', $4), \
-                       format('org_id=%s.current_org_id', $4)) \
+                   IN (format('%s::text=%s.current_org_id', $12, $4), \
+                       format('%s=%s.current_org_id', $12, $4)) \
                AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
-                   IN (format('org_id::text=%s.current_org_id', $4), \
-                       format('org_id=%s.current_org_id', $4))), \
+                   IN (format('%s::text=%s.current_org_id', $12, $4), \
+                       format('%s=%s.current_org_id', $12, $4))), \
            EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid \
                AND policy.polname = 'ah_maintenance_read' \
@@ -1222,6 +1274,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     .bind(owner_resolver_policy.unwrap_or(""))
     .bind(&names.owner)
     .bind(request_sequence_privileges)
+    .bind(tenant_column)
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;

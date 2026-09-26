@@ -152,9 +152,11 @@ pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 /// intents committed with `state=creating` BEFORE any provider create side
 /// effect (R1), identity written back idempotently keyed by the intent token
 /// (R2), and a confirm-before-terminal transition to `terminated`.
+/// [`TenantResourceIntentStore`] is one organization's signed, owner-stamped
+/// view of the same ledger for hosted request paths.
 pub use resource_intents::{
     BranchRecord, ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
-    ResourceProvider,
+    ResourceProvider, TenantResourceIntentStore,
 };
 
 /// CFG7 database virtual-files source: named-file store keyed by

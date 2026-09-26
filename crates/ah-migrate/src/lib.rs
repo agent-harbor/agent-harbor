@@ -380,16 +380,47 @@ const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 2] = ["agents", "runtimes"];
 /// [`converge_share_grant_resolver`], never through a table grant.
 const SHARE_GRANTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 
-/// Converge one product-owned `org_id` relation to the common hosted tenant
+/// Request-role privileges on `resource_intents`, the Task-Resource-Management
+/// write-ahead ledger (Task-Resource-Management.md §2). Its only hosted
+/// accessor is the REST branch ledger (`TenantResourceIntentStore`, from the
+/// `POST /branches` and `DELETE /branches/{id}` handlers): it commits an intent
+/// before allocation (INSERT), records the branch identity and advances the
+/// intent to `terminating`/`terminated` (UPDATE), and reads its own org's
+/// intents (SELECT), each in the owning org's signed tenant transaction and
+/// always writing that org as `owner_org_id`. Nothing hosted deletes an
+/// intent, so the request role gets no DELETE. The text id has no sequence.
+///
+/// The tenant column is the nullable [`RESOURCE_INTENTS_TENANT_COLUMN`]: NULL
+/// marks a local daemon or deployment-level intent, and such a row matches no
+/// signed organization, so no request transaction can see or change it. The
+/// reconciler/reaper that consumes the ledger deployment-wide runs only in the
+/// local daemon on its SQLite database (Task-Resource-Management.md §7); no
+/// hosted reaper exists, so neither worker principal gets any authority.
+/// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
+const RESOURCE_INTENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// The organization column of `resource_intents`
+/// (see [`RESOURCE_INTENTS_REQUEST_PRIVILEGES`]).
+const RESOURCE_INTENTS_TENANT_COLUMN: &str = "owner_org_id";
+
+/// Converge one product-owned tenant relation to the common hosted tenant
 /// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
 /// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
-/// policy and the SELECT-only, transaction-gated `ah_maintenance_read` policy.
-/// Callers add only their relation-specific worker policies and grants.
+/// policy keyed by `tenant_column` and the SELECT-only, transaction-gated
+/// `ah_maintenance_read` policy. Callers add only their relation-specific
+/// worker policies and grants.
 ///
-/// `table` must already be a quoted, schema-qualified identifier.
+/// `tenant_column` is the relation's organization column: `org_id` for every
+/// relation except `resource_intents`, whose nullable `owner_org_id` makes a
+/// NULL-owner row match no signed organization.
+///
+/// `table` must already be a quoted, schema-qualified identifier and
+/// `tenant_column` a plain column name.
 async fn converge_forced_tenant_isolation(
     connection: &mut sqlx::PgConnection,
     table: &str,
+    tenant_column: &str,
     security_schema: &str,
     maintenance: &str,
 ) -> Result<(), sqlx::Error> {
@@ -456,8 +487,8 @@ async fn converge_forced_tenant_isolation(
     .await?;
     sqlx::query(&format!(
         "CREATE POLICY ah_tenant_isolation ON {table} \
-         USING (org_id::text = {security_schema}.current_org_id()) \
-         WITH CHECK (org_id::text = {security_schema}.current_org_id())"
+         USING ({tenant_column}::text = {security_schema}.current_org_id()) \
+         WITH CHECK ({tenant_column}::text = {security_schema}.current_org_id())"
     ))
     .execute(&mut *connection)
     .await?;
@@ -878,6 +909,7 @@ async fn converge_session_delivery_policy(
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
                     &table,
+                    "org_id",
                     &security_schema,
                     &maintenance,
                 )
@@ -913,6 +945,7 @@ async fn converge_session_delivery_policy(
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &source_table,
+                        "org_id",
                         &security_schema,
                         &maintenance,
                     )
@@ -942,6 +975,7 @@ async fn converge_session_delivery_policy(
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
                     &audit_table,
+                    "org_id",
                     &security_schema,
                     &maintenance,
                 )
@@ -993,6 +1027,7 @@ async fn converge_session_delivery_policy(
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &ledger_table,
+                        "org_id",
                         &security_schema,
                         &maintenance,
                     )
@@ -1013,6 +1048,7 @@ async fn converge_session_delivery_policy(
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &tenant_table,
+                        "org_id",
                         &security_schema,
                         &maintenance,
                     )
@@ -1058,6 +1094,29 @@ async fn converge_session_delivery_policy(
                 )
                 .await?;
 
+                // `resource_intents` is keyed by its nullable `owner_org_id`.
+                // The hosted branch ledger signs every operation and always
+                // writes the owner; NULL-owner (local or deployment-level)
+                // rows match no signed org. No hosted reaper exists, so no
+                // worker principal gets authority, and the text id has no
+                // sequence.
+                let resource_intents_table = format!("{schema}.\"resource_intents\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &resource_intents_table,
+                    RESOURCE_INTENTS_TENANT_COLUMN,
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {RESOURCE_INTENTS_REQUEST_PRIVILEGES} ON TABLE {resource_intents_table} \
+                       TO {request}; \
+                     GRANT SELECT ON TABLE {resource_intents_table} TO {maintenance}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
                 // `share_grants` holds live permalink capability tokens. The
                 // owner's mint/list/revoke run in the owning org's signed
                 // tenant transaction, so the table takes the same forced
@@ -1071,6 +1130,7 @@ async fn converge_session_delivery_policy(
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
                     &share_grants_table,
+                    "org_id",
                     &security_schema,
                     &maintenance,
                 )
@@ -1096,6 +1156,7 @@ async fn converge_session_delivery_policy(
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &unserved_table,
+                        "org_id",
                         &security_schema,
                         &maintenance,
                     )

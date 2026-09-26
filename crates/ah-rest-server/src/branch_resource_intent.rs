@@ -7,7 +7,18 @@
 //! These helpers mirror the in-process `ah agent branch` helpers
 //! (`ah-cli/src/agent/branch.rs`) so a branch created/deleted over the REST
 //! transport records the SAME R1/R2 cleanup obligation the in-process path does,
-//! against the same local ledger the daemon reconciler/reaper consumes.
+//! in the REST server's state database.
+//!
+//! # Tenant ownership
+//!
+//! The obligation belongs to the requesting organization. Every ledger
+//! operation goes through [`TenantResourceIntentStore`]: it runs in that
+//! organization's signed tenant transaction and stamps it as the intent's
+//! `owner_org_id`, which hosted PostgreSQL's forced row-level security on
+//! `resource_intents` requires. A branch delete therefore only finds its own
+//! organization's obligation. On a local SQLite state database (the daemon's
+//! REST server) the same rows carry the local tenant as owner, and the local
+//! reconciler/reaper, which scans the ledger deployment-wide, still sees them.
 //!
 //! # Why the provider bucket matters (the M13 → M16 correction)
 //!
@@ -26,7 +37,7 @@
 //! + renewed every scan and only discharged once the branch is actually gone.
 
 use ah_local_db::resource_intents::ResourceProvider as LedgerProvider;
-use ah_local_db::{ResourceIntent, ResourceIntentPlan, ResourceIntentStore};
+use ah_local_db::{ResourceIntent, ResourceIntentPlan, TenantResourceIntentStore};
 use anyhow::Result;
 
 /// The resource-ledger provider that owns *logical* AgentHarborFS branches. This is
@@ -51,9 +62,9 @@ pub fn new_branch_owner_id() -> String {
 /// crash between intent-write and allocation leaves a reap-eligible intent, not
 /// a silent orphan. `allocate` performs the real branch creation and returns the
 /// concrete branch id, written back as the intent identity (R2). Idempotent by
-/// token via [`ResourceIntentStore::provision`].
+/// token via [`TenantResourceIntentStore::provision`].
 pub async fn provision_branch_intent<F, Fut>(
-    store: &ResourceIntentStore,
+    store: &TenantResourceIntentStore,
     owner_id: &str,
     provider: LedgerProvider,
     allocate: F,
@@ -85,7 +96,7 @@ where
 /// absent. If it still lists, the intent is left non-terminal so the
 /// reconciler/reaper retries. Returns whether the branch was confirmed gone.
 pub async fn terminate_branch_intent<F, Fut>(
-    store: &ResourceIntentStore,
+    store: &TenantResourceIntentStore,
     intent_id: &str,
     delete_and_confirm_gone: F,
 ) -> Result<bool>
@@ -106,10 +117,10 @@ where
     Ok(gone)
 }
 
-/// Find the active intent whose recorded handle is `branch_id` (the AgentHarborFS
-/// branch id written back at R2), if any.
+/// Find the store organization's active intent whose recorded handle is
+/// `branch_id` (the AgentHarborFS branch id written back at R2), if any.
 pub async fn find_branch_intent(
-    store: &ResourceIntentStore,
+    store: &TenantResourceIntentStore,
     provider: LedgerProvider,
     branch_id: &str,
 ) -> Result<Option<ResourceIntent>> {
@@ -120,7 +131,7 @@ pub async fn find_branch_intent(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_local_db::{Database, ResourceIntentState};
+    use ah_local_db::{Database, ResourceIntentState, ResourceIntentStore, TenantContext};
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
@@ -150,7 +161,8 @@ mod tests {
     #[tokio::test]
     async fn e2e_server_side_branch_obligation_recorded_and_confirmed() {
         let db = Database::open_in_memory().await.expect("open db");
-        let store = ResourceIntentStore::new(db.pool());
+        let tenant = TenantContext::default();
+        let store = TenantResourceIntentStore::new(&db, &tenant);
         let manager = FakeBranchManager::default();
         let branch_id = "rest-branch-001";
 
@@ -170,6 +182,27 @@ mod tests {
             .expect("provision");
         assert_eq!(intent.state, ResourceIntentState::Running);
         assert_eq!(intent.resource_identity.as_deref(), Some(branch_id));
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_org_id FROM resource_intents WHERE id = ?")
+                .bind(&intent.id)
+                .fetch_one(db.pool())
+                .await
+                .expect("read owner");
+        assert_eq!(
+            owner.as_deref(),
+            Some(tenant.org_id().as_str()),
+            "the obligation is recorded under the requesting organization"
+        );
+        // The deployment-wide reaper view still sees the tenant's obligation.
+        assert!(
+            ResourceIntentStore::new(db.pool())
+                .list_active(LedgerProvider::AgentHarborFsBranch)
+                .await
+                .expect("reaper list")
+                .iter()
+                .any(|i| i.id == intent.id),
+            "the local reconciler/reaper must still see the obligation"
+        );
 
         // The obligation lives in the AgentHarborFsBranch bucket...
         let active_branch =
