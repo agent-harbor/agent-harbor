@@ -25,7 +25,7 @@
 * Testing Approach
 
   All milestones follow the repo testing policy in
-  [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]:
+  [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]:
 
   - **Mock only the LLM provider; everything else runs for real.** Reviews,
     triage sub-agents, discovery/facet angles, and document generation are the
@@ -75,7 +75,7 @@
 
 ** How it was resolved
 
-  [[file:Milestones-Files.md][Milestones-Files.md]] now defines four
+  [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] now defines four
   **Verification Pointer Forms** — command, Justfile target,
   TypeScript/JavaScript, Rust — and states that whitespace in a =test_name=
   carries no classification meaning. A TypeScript pointer is the vitest
@@ -349,4 +349,4 @@
   - [[file:../specs/Spec-Writing.md][Spec-Writing.md]] — the command architecture + refinement methodology this plan implements.
   - [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — the `ah research` feature-discovery lifecycle that reuses this runtime (M7).
   - [[file:../specs/Agentic-Loop-Design-Insights.md][Agentic-Loop-Design-Insights.md]] — why refinement is agentic and the scaffolding it needs.
-  - [[file:Milestones-Files.md][Milestones-Files.md]] — the milestone file format this plan conforms to.
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — the milestone file format this plan conforms to.

@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Deliver opt-in programmable Active Proxy with per-plugin processes, capability grants, update approvals, level-triggered Inbox health/update notifications, one daemon-owned tray, and production-MITM real-agent integration coverage.
-  :related_specs: [[file:Extras.md][Extras]], [[file:Extras.milestones.org][EX18–EX20]]
+  :related_specs: [[file:../specs/Extensions.md][Extensions]], [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones]]
   :END:
 
   Fresh-session handoff (2026-09-18,06:13UTC):

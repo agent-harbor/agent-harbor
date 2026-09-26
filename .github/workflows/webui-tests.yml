@@ -37,7 +37,7 @@ jobs:
   # `build_matrix_submodule_present_and_absent`.
   build-matrix:
     name: Build Matrix (platform submodule ${{ matrix.platform }})
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -78,8 +78,9 @@ jobs:
           submodules: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -106,7 +107,7 @@ jobs:
 
   unit-tests:
     name: Unit Tests
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
 
     steps:
@@ -131,8 +132,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -160,7 +162,7 @@ jobs:
 
   scenario-tests:
     name: Scenario Tests
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
 
     steps:
@@ -168,8 +170,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -197,7 +200,7 @@ jobs:
   # than components, which fails only at render time and so ships CI-green).
   storybook-tests:
     name: Storybook Story Tests
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
 
     steps:
@@ -222,8 +225,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -251,7 +255,7 @@ jobs:
 
   e2e-tests:
     name: E2E Tests (Playwright)
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     # A cold Rust mock build plus the complete browser/admin suite routinely
     # needs more than 15 minutes on a clean self-hosted runner. Keep a bounded
     # ceiling without cancelling a healthy Playwright run during teardown.
@@ -283,8 +287,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -344,7 +349,7 @@ jobs:
 
   accessibility-tests:
     name: Accessibility Tests (WCAG AA)
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 2
 
     steps:
@@ -355,7 +360,9 @@ jobs:
 
   performance-tests:
     name: Performance Tests
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `bare-metal`: timing-sensitive; measured without container overhead.
+    # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
+    runs-on: [self-hosted, linux, x64, x86-64-v3, bare-metal]
     timeout-minutes: 10
     # Allow failure until Nix chromium compatibility is fixed (see PR #310)
     continue-on-error: true
@@ -382,8 +389,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -420,7 +428,8 @@ jobs:
   # Summary job that requires all tests to pass
   tests-complete:
     name: All Tests Complete
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     needs:
       - build-matrix
       - unit-tests

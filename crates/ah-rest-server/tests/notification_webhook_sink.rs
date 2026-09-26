@@ -360,6 +360,7 @@ async fn webhook_sink_response_body_resolves_await() {
         source: NotificationSource::Infrastructure {
             component: "tests".to_string(),
         },
+        trust: ah_notification_routing::model::Trust::External,
         payload: NotificationPayload {
             title: "need ack".to_string(),
             body: Some("acknowledge please".to_string()),

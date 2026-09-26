@@ -48,7 +48,7 @@ use ah_domain_types::delegated_agent::DelegatedAgent;
 use ah_local_db::DelegatedAgentsStore;
 use ah_notification_routing::{
     ContentFormat, NewNotification, NotificationKind, NotificationPayload, NotificationRecipient,
-    NotificationRouter, NotificationSource, Urgency,
+    NotificationRouter, NotificationSource, Trust, Urgency,
 };
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use sqlx::AnyPool;
@@ -861,6 +861,8 @@ pub fn build_cost_budget_exhausted_notification(
             delegated_agent_id: agent.id.clone(),
             session_id: None,
         },
+        // Every word of this notice is Agent Harbor's own.
+        trust: Trust::Substrate,
         payload,
         // Fire-and-forget: operator notice; no response required.
         expect_response: false,
@@ -1369,6 +1371,7 @@ mod tests {
                 kind: notif.kind,
                 urgency: notif.urgency,
                 source: notif.source.clone(),
+                trust: ah_notification_routing::model::Trust::External,
                 payload: notif.payload.clone(),
                 expect_response: notif.expect_response,
                 response_schema: notif.response_schema.clone(),

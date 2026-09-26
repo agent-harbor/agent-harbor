@@ -746,7 +746,7 @@ M18. Xcode Project Migration COMPLETED (3-4d)
 - Set up code signing, entitlements, and FSKit capabilities
 - Configure universal binary builds
 
-**Implementation Details:** Successfully migrated from Swift Package Manager to proper Xcode project structure as recommended in [Compiling-FsKit-Extensions.md](../Research/Compiling-FsKit-Extensions.md). Created **AgentHarbor.app** host macOS application that embeds the AgentHarborFSKitExtension filesystem extension for proper system registration and code signing. The agentharborfs-ffi crate is built as a static library using cargo and linked with the Swift extension as part of the Xcode build process.
+**Implementation Details:** Successfully migrated from Swift Package Manager to proper Xcode project structure as recommended in [Compiling-FsKit-Extensions.md](../../docs/research/Compiling-FsKit-Extensions.md). Created **AgentHarbor.app** host macOS application that embeds the AgentHarborFSKitExtension filesystem extension for proper system registration and code signing. The agentharborfs-ffi crate is built as a static library using cargo and linked with the Swift extension as part of the Xcode build process.
 
 **Production-Ready Integration:** All major Swift functions now call the Rust backend instead of returning hard-coded values. The filesystem extension properly integrates with the AgentHarborFS core through the FFI bridge, including file operations (create, open, read, write, close), directory operations (lookup, enumerate), attribute management, and control plane operations (snapshot, branch, bind). This provides a fully functional filesystem implementation backed by the Rust AgentHarborFS core.
 
@@ -811,7 +811,7 @@ M20. Universal Binary & Distribution (3-4d)
 - Set up proper build pipeline with `lipo` for multi-architecture support
 - Create signed and notarized app bundle for distribution
 
-**Implementation Details:** Successfully implemented universal binary creation using `lipo` tool as detailed in [Compiling-FsKit-Extensions.md](../Research/Compiling-FsKit-Extensions.md). Created automated build pipeline (`build-universal.sh`) that cross-compiles Rust crates for both aarch64-apple-darwin and x86_64-apple-darwin targets, then combines them into universal binaries. Implemented packaging script (`package.sh`) with support for code signing and notarization workflows. Updated entitlements to include FSKit capability (`com.apple.developer.fskit.fsmodule`).
+**Implementation Details:** Successfully implemented universal binary creation using `lipo` tool as detailed in [Compiling-FsKit-Extensions.md](../../docs/research/Compiling-FsKit-Extensions.md). Created automated build pipeline (`build-universal.sh`) that cross-compiles Rust crates for both aarch64-apple-darwin and x86_64-apple-darwin targets, then combines them into universal binaries. Implemented packaging script (`package.sh`) with support for code signing and notarization workflows. Updated entitlements to include FSKit capability (`com.apple.developer.fskit.fsmodule`).
 
 **Key Source Files:**
 
@@ -834,7 +834,7 @@ M21. Real Filesystem Integration Tests (4-5d) - COMPLETED
 - Add filesystem benchmarking and stress testing
 - Implement proper test cleanup and device management
 
-**Implementation Details:** Successfully implemented comprehensive integration test suite with three specialized scripts: device setup utilities for creating and managing test block devices, full filesystem integration tests covering mount cycles, file operations, directory operations, control plane operations, extended attributes, and error conditions, and stress testing with performance benchmarks and concurrent access tests. All scripts follow the patterns from [Compiling-FsKit-Extensions.md](../Research/Compiling-FsKit-Extensions.md) and use hdiutil for block device management and mount command for filesystem mounting.
+**Implementation Details:** Successfully implemented comprehensive integration test suite with three specialized scripts: device setup utilities for creating and managing test block devices, full filesystem integration tests covering mount cycles, file operations, directory operations, control plane operations, extended attributes, and error conditions, and stress testing with performance benchmarks and concurrent access tests. All scripts follow the patterns from [Compiling-FsKit-Extensions.md](../../docs/research/Compiling-FsKit-Extensions.md) and use hdiutil for block device management and mount command for filesystem mounting.
 
 **Key Source Files:**
 

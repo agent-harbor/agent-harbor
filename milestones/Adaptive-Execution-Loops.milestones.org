@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make `ah implement` (Level 2, single milestone-campaign execution) support the full rigid↔dynamic outer-loop spectrum (`--loop rigid|smart|agentic|program`) and a per-milestone inner strategy (`--milestone-strategy single|backlog|auto` driven by `:complexity:`), with milestone closure enforced through an integrity gate (`ah milestone complete`). The same spectrum is intended to apply at Level 1 (the task-level planning workflow), but this campaign scopes Level 2 first.
-  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] (Execution Levels and the Rigid↔Dynamic Spectrum) ; [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] (:complexity:, ah milestone complete, wiki layout) ; [[file:../specs/Manager-Agent.md][Manager-Agent.md]] + [[file:../specs/Manager-Agent-Invocations.md][Manager-Agent-Invocations.md]] (smart/program loops) ; [[file:../specs/CLI.md][CLI.md]] (ah implement flags)
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] (Execution Levels and the Rigid↔Dynamic Spectrum) ; [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] (:complexity:, ah milestone complete, wiki layout) ; [[file:../specs/Manager-Agent.md][Manager-Agent.md]] + [[file:../specs/Manager-Agent-Invocations.md][Manager-Agent-Invocations.md]] (smart/program loops) ; [[file:../specs/CLI.md][CLI.md]] (ah implement flags)
   :END:
 
   The design agreed with the user separates two orthogonal axes for `ah implement`:

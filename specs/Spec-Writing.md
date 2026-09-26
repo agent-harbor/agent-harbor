@@ -343,6 +343,13 @@ requirements are never re-derived ad hoc or injected as free text.
 | `Performance-Requirements.md` | Latency, throughput, scalability      | When applicable           |
 | `Testing-Strategy.md`         | Test categories and coverage          | Always                    |
 
+#### CLI Specifications vs. Domain Specifications
+
+CLI command specifications (e.g. `CLI-Reference.md` or modular files under `specs/CLI/<command>.md`) define the **user and process invocation contract**, not the internal architecture of the subsystem.
+
+- **CLI Specifications Own**: Command-line syntax, arguments, options, flags, environment variable mappings (`AH_*`), interactive vs non-interactive execution modes, terminal allocation, TTY detection, pipe handling (e.g., `SIGPIPE`), exit code taxonomy, stdout/stderr formatting (`--json` vs tables), and local argument validation. They MUST reference and link the authoritative domain specifications.
+- **Domain Specifications Own**: Core subsystem architecture, data models, invariant boundaries, state machine transitions, cryptographic protocols, wire formats, and backend persistence. Domain specifications MUST NOT describe transient CLI flag mechanics or CLI-only presentation formatting.
+
 ### Tier 3: Business Documents (deepspec only)
 
 | Document                      | Description                                    |
@@ -2764,7 +2771,7 @@ specs/deepspec-20251216-150000/
 
 ## References
 
-- [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) - Milestone file format specification
+- [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md) - Milestone file format specification
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Supervisor agent orchestration
 - [Scenario-Format.md](Scenario-Format.md) - Test scenario format
 - [Workflows.md](Workflows.md) - Workflow command specification

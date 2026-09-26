@@ -7,7 +7,7 @@ open question raised in the Introduction of
 and binds every downstream milestone (IP-M1 through IP-M14) to a single
 recommendation. The companion documents are the user-facing spec
 [`Iterative-Planning.md`](Iterative-Planning.md), the design rationale at
-[`ah-lib/guides/Iterative-Planning-Pattern.md`](../../ah-lib/guides/Iterative-Planning-Pattern.md),
+[`ah-lib/guides/Iterative-Planning-Pattern.md`](../ah-lib/guides/Iterative-Planning-Pattern.md),
 and the risk register at
 [`Iterative-Planning-Risks.md`](Iterative-Planning-Risks.md).
 
@@ -150,5 +150,5 @@ unchanged.
   CLI/REST spec these decisions back
 - [`Iterative-Planning-Risks.md`](Iterative-Planning-Risks.md) — the
   companion risk register
-- [`../../ah-lib/guides/Iterative-Planning-Pattern.md`](../../ah-lib/guides/Iterative-Planning-Pattern.md)
+- [`../ah-lib/guides/Iterative-Planning-Pattern.md`](../ah-lib/guides/Iterative-Planning-Pattern.md)
   — the pattern guide whose design these decisions implement

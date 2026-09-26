@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the MITM proxy honest about what it could and could not observe, and keep plaintext capture export-safe: a request exercising an unsupported protocol feature is never reported as fully captured, and the plaintext writer emits only post-shielding export-safe bytes that are excluded from diagnostics by default.
-  :related_specs: [[file:LLM-API-Proxy-MITM.status.md][LLM-API-Proxy-MITM.status.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:LLM-API-Proxy-MITM.status.md][LLM-API-Proxy-MITM.status.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   These milestones tie the proxy's protocol-support gaps to the monitoring
@@ -93,4 +93,4 @@
   - [[file:LLM-API-Proxy-MITM.status.md][LLM-API-Proxy-MITM.status.md]] — canonical status doc (protocol-capability tie, plaintext byte semantics).
   - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] — the monitoring capability model the protocol tie feeds.
   - [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]] — the shielding step that makes plaintext bytes export-safe.
-  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

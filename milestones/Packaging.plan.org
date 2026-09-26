@@ -6,13 +6,13 @@
   :next_steps: M31: Hot-upgrade-safe activation store and package hooks; M27: Install script macOS daemon integration; M28: Centralize onboarding logic in ah-core; M29: REST API endpoints for onboarding; M30: Electron multi-step onboarding wizard; M26: Binary portability verification (Linux portion remaining); M21: Separate AI coding agents package; M22: Linux system dependencies and systemd service; M25: install.sh AI tools and package selection; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
   :last_updated: 2026-03-12
   :current_milestone: M26
-  :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
+  :operational_checklist: [[file:../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Create distributable packages for all supported platforms with multiple installation methods (website installer script, Docker, direct download, Homebrew/Nix)
-  :related_specs: [[file:../specs/CLI.md][CLI.md]], [[file:../../electron-app/electron-builder.yml][electron-builder.yml]], [[file:../../nix/packages.nix][nix/packages.nix]], [[file:../docs/research/Electron-Packaging/Agent-Harbor-Electron-Packaging.md][Electron-Packaging-Research]], [[file:../specs/VM-Recipes-for-Multi-OS-Testing.md][VM-Recipes-for-Multi-OS-Testing.md]]
+  :related_specs: [[file:../specs/CLI.md][CLI.md]], [[file:../electron-app/electron-builder.yml][electron-builder.yml]], [[file:../nix/packages.nix][nix/packages.nix]], [[file:../docs/research/Electron-Packaging/Agent-Harbor-Electron-Packaging.md][Electron-Packaging-Research]], [[file:../specs/VM-Recipes-for-Multi-OS-Testing.md][VM-Recipes-for-Multi-OS-Testing.md]]
   :END:
 
   This status file tracks the packaging and distribution infrastructure for Agent Harbor.
@@ -472,7 +472,7 @@
     - Justfile - Build, verify, and upload targets
 
     *Outstanding Tasks (Operational - See Release Checklist)*
-    These operational tasks are documented in detail in [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
+    These operational tasks are documented in detail in [[file:../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
     "First Release Setup (One-Time)":
 
     - [ ] Generate production GPG signing key and configure GitHub Secrets
@@ -606,7 +606,7 @@
     - Justfile - Build targets for testing
 
     *Outstanding Tasks (Operational - See Release Checklist)*
-    The following operational task is documented in [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
+    The following operational task is documented in [[file:../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
     "First Release Setup (One-Time)" > "Install Script Hosting (Cloudflare Pages)":
 
     - [ ] Create Cloudflare Pages site for install.agent-harbor.com
@@ -947,7 +947,7 @@
    release pipeline. All production signing happens in CI — developers only use
    Apple Development certificates locally (set up via ~just user-setup~).
 
-   See [[file:../../docs/contributors/how-to-set-up-production-code-signing.md][how-to-set-up-production-code-signing.md]] for the complete guide.
+   See [[file:../docs/contributors/how-to-set-up-production-code-signing.md][how-to-set-up-production-code-signing.md]] for the complete guide.
 
    *Addresses:* REQ-MAC3, REQ-MAC4, REQ-CI4
 
@@ -1039,7 +1039,7 @@
 
     See M9 for the entitlement approval process.
 
-    See [[file:../../docs/contributors/how-to-set-up-production-code-signing.md][how-to-set-up-production-code-signing.md]] for the full workflow YAML.
+    See [[file:../docs/contributors/how-to-set-up-production-code-signing.md][how-to-set-up-production-code-signing.md]] for the full workflow YAML.
 
 *** Key Source Files
     - .github/workflows/release.yml - Release pipeline with signing, notarization, DMG steps
@@ -1281,7 +1281,7 @@
     - Marks pre-releases (-rc, -beta, -alpha) appropriately
 
     The workflow code is complete. End-to-end testing requires pushing a ~v*~
-    tag with all GitHub Secrets configured (see [[file:../../docs/Release-Checklist.md][Release-Checklist.md]]).
+    tag with all GitHub Secrets configured (see [[file:../docs/Release-Checklist.md][Release-Checklist.md]]).
 
 *** Key Source Files
     - .github/workflows/release.yml - Release pipeline (643 lines, fully implemented)
@@ -1300,7 +1300,7 @@
     - [ ] Verify all expected artifacts appear in GitHub Release
     - [ ] Test the Homebrew formula auto-update after release
 
-    See [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] for the complete release verification checklist.
+    See [[file:../docs/Release-Checklist.md][docs/Release-Checklist.md]] for the complete release verification checklist.
 
 ** M12: Windows Installer (Future)
    :PROPERTIES:
@@ -1800,7 +1800,7 @@
    the Nix store. This addresses the portability issues inherent in Nix-built binaries:
    hardcoded /nix/store paths, RPATH references, and glibc version mismatches.
 
-   See [[file:../../docs/Linux-Binary-Portability.md][docs/Linux-Binary-Portability.md]] for complete technical documentation.
+   See [[file:../docs/Linux-Binary-Portability.md][docs/Linux-Binary-Portability.md]] for complete technical documentation.
 
    *Prior art:* The ~ah-followerd~ binary uses this approach to run in Ubuntu VMs
    for multi-OS fleet testing (see ~nix/packages.nix~).

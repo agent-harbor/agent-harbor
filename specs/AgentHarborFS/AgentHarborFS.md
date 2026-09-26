@@ -58,12 +58,12 @@ An optional **Interpose Mode** replaces the kernel-level overlay with user-mode 
 - **Branch Directories**: Branches are exposed as directory subtrees under the mount root (`/branches/<branch-id>/`)
 - **Path-Based Resolution**: The adapter determines branch from path prefix, not PID lookup
 - **Process Isolation via Sandboxing**: Processes are confined to their branch through OS-native sandboxing:
-  - **Linux**: Via sandbox infrastructure with user namespaces (see [Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md))
-  - **macOS**: Via sandbox infrastructure (see [Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md))
+  - **Linux**: Via sandbox infrastructure with user namespaces (see [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md))
+  - **macOS**: Via sandbox infrastructure (see [Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md))
   - **Windows**: Drive letter mapping, container isolation, or junction points
 - **Kernel Cache Correctness**: Different branch paths have different inodes, avoiding VFS cache pollution
 
-See [Branch-Directory-Architecture.md](AgentHarborFS/Branch-Directory-Architecture.md) for the complete specification.
+See [Branch-Directory-Architecture.md](Branch-Directory-Architecture.md) for the complete specification.
 
 ## Implementation Architecture
 

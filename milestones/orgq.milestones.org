@@ -14,7 +14,7 @@ org-mode as a data format, and re-basing Agent Harbor's org handling on it.
 * Introduction
 :PROPERTIES:
 :initiative_goals: Replace two third-party org parsers with one implementation exposed as a native tool, so the TypeScript and Rust sides cannot disagree about a file, and so parsing a production-size plan is not a performance hazard.
-:related_specs: [[file:ah-workflow-commands.milestones.org]] (M28, M36) ; [[file:../../ah-lib/specs/Milestones-Files.md]] ; [[file:../specs/Task-Orchestration-SDK.md]]
+:related_specs: [[file:ah-workflow-commands.milestones.org]] (M28, M36) ; [[file:../ah-lib/specs/Milestones-Files.md]] ; [[file:../specs/Task-Orchestration-SDK.md]]
 :END:
 
 ** Why this exists

@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Add live semantic search suggestions to the draft card textarea. As the user types a task description, debounced semantic search returns ranked spec files displayed in a suggestion panel. Files above a relevance threshold appear selected; below appear dimmed. Users can manually override selections (force-select, force-exclude) and overrides persist across search updates. On task submission, selected files are sent as contextFiles in CreateTaskRequest and injected into the manager agent's context.
-  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI PRD]], [[file:Unified-E2E-Test-Design.md][Unified E2E Test Design]]
+  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI PRD]], [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified E2E Test Design]]
   :END:
 
   The manager/start-up agent benefits from knowing which spec files are relevant
@@ -66,8 +66,8 @@
     path reappears. Items getter sorts results by score descending and computes selection state per item.
 
 *** Key Source Files
-    - [[file:../../webui/app/src/viewmodel/spec-suggestions-vm.ts][SpecSuggestionsVM]] — ViewModel class and exported helper functions
-    - [[file:../../webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts][Tests]] — 47 unit tests covering helpers, state transitions, overrides, edge cases
+    - [[file:../webui/app/src/viewmodel/spec-suggestions-vm.ts][SpecSuggestionsVM]] — ViewModel class and exported helper functions
+    - [[file:../webui/app/src/viewmodel/__tests__/spec-suggestions-vm.test.ts][Tests]] — 47 unit tests covering helpers, state transitions, overrides, edge cases
 
 *** Outstanding Tasks
 
@@ -114,9 +114,9 @@
     =merge_context_files()= with =validate_context_file_path()= for security.
 
 *** Key Source Files
-    - [[file:../../js-libs/rest-client/src/types.ts][TypeScript types]] -- contextFiles field on CreateTaskRequest
-    - [[file:../../crates/ah-rest-api-contract/src/types.rs][Rust API contract]] -- context_files field on CreateTaskRequest
-    - [[file:../../crates/ah-rest-server/src/handlers/tasks.rs][Task handler]] -- merge_context_files(), validate_context_file_path(), and tests
+    - [[file:../js-libs/rest-client/src/types.ts][TypeScript types]] -- contextFiles field on CreateTaskRequest
+    - [[file:../crates/ah-rest-api-contract/src/types.rs][Rust API contract]] -- context_files field on CreateTaskRequest
+    - [[file:../crates/ah-rest-server/src/handlers/tasks.rs][Task handler]] -- merge_context_files(), validate_context_file_path(), and tests
 
 *** Outstanding Tasks
 
@@ -165,12 +165,12 @@
     CreateTaskRequest. Repository changes clear the VM state. Timer cleanup uses onCleanup.
 
 *** Key Source Files
-    - [[file:../../webui/app/src/components/task-feed/draft/SpecSuggestionsPanel.tsx][SpecSuggestionsPanel]] -- Pure presentational component
-    - [[file:../../webui/app/src/components/task-feed/draft/SpecSuggestionsPanel.stories.tsx][Stories]] -- 10 Storybook stories
-    - [[file:../../webui/app/src/viewmodel/draft-card-vm.ts][DraftCardVM]] -- SpecSuggestionsProps interface and pass-through
-    - [[file:../../webui/app/src/contexts/DraftContext.tsx][DraftContext]] -- Debounced search, VM wiring, contextFiles in submit
-    - [[file:../../webui/app/src/components/task-feed/draft/DraftTaskCardView.tsx][DraftTaskCardView]] -- Panel integration point
-    - [[file:../../webui/app/src/components/task-feed/draft/DraftTaskCard.tsx][DraftTaskCard]] -- Connected wrapper passes specSuggestions through
+    - [[file:../webui/app/src/components/task-feed/draft/SpecSuggestionsPanel.tsx][SpecSuggestionsPanel]] -- Pure presentational component
+    - [[file:../webui/app/src/components/task-feed/draft/SpecSuggestionsPanel.stories.tsx][Stories]] -- 10 Storybook stories
+    - [[file:../webui/app/src/viewmodel/draft-card-vm.ts][DraftCardVM]] -- SpecSuggestionsProps interface and pass-through
+    - [[file:../webui/app/src/contexts/DraftContext.tsx][DraftContext]] -- Debounced search, VM wiring, contextFiles in submit
+    - [[file:../webui/app/src/components/task-feed/draft/DraftTaskCardView.tsx][DraftTaskCardView]] -- Panel integration point
+    - [[file:../webui/app/src/components/task-feed/draft/DraftTaskCard.tsx][DraftTaskCard]] -- Connected wrapper passes specSuggestions through
 
 *** Outstanding Tasks
 
@@ -242,8 +242,8 @@
     accounts for the 500ms debounce timer plus network and render time.
 
 *** Key Source Files
-    - [[file:../../webui/e2e-tests/tests/spec-suggestions.spec.ts][E2E Tests]] -- 8 Playwright tests covering all spec suggestions panel behaviors
-    - [[file:../../webui/e2e-tests/playwright.config.ts][Playwright Config]] -- spec-suggestions.spec.ts added to browser-tests project
-    - [[file:../../webui/app/src/components/task-feed/draft/SpecSuggestionsPanel.tsx][SpecSuggestionsPanel]] -- Added data-testid attributes for E2E test targeting
+    - [[file:../webui/e2e-tests/tests/spec-suggestions.spec.ts][E2E Tests]] -- 8 Playwright tests covering all spec suggestions panel behaviors
+    - [[file:../webui/e2e-tests/playwright.config.ts][Playwright Config]] -- spec-suggestions.spec.ts added to browser-tests project
+    - [[file:../webui/app/src/components/task-feed/draft/SpecSuggestionsPanel.tsx][SpecSuggestionsPanel]] -- Added data-testid attributes for E2E test targeting
 
 *** Outstanding Tasks

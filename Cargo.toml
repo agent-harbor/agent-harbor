@@ -104,8 +104,8 @@ members = [
   # Executor-resident pull-RPC protocol (M15 — Executor-Enrollment)
   "crates/ah-executor-control-proto",
   "crates/ah-executor-features",
-  # Extras — user-defined agent capability bundles (manifest + resolver)
-  "crates/ah-extras",
+  # Extensions — user-defined agent capability bundles (manifest + resolver)
+  "crates/ah-extensions",
   # CFG7: shared file-reference resolver (ah-db:// virtual files + ah-lib:// assets)
   "crates/ah-file-ref",
   "crates/ah-fleet-orchestrator",
@@ -251,6 +251,9 @@ members = [
   "crates/ah-win-device-map",
   # Windows PE-image inspection shared by the sandbox launcher and its shim
   "crates/ah-win-image",
+  # 8.3 short-name resolution for path classification, shared by the
+  # AgentHarborFS interpose shim and the WinFsp adapter
+  "crates/ah-win-short-names",
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
   "crates/amp-poc-backend",
@@ -409,7 +412,8 @@ ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-es-observer = { path = "./crates/ah-es-observer" }
 ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
-ah-extras = { path = "./crates/ah-extras" }
+ah-extensions = { path = "./crates/ah-extensions" }
+ah-extras = { package = "ah-extensions", path = "./crates/ah-extensions" }
 ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
@@ -492,6 +496,7 @@ ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
 ah-voice = { path = "./crates/ah-voice", default-features = false }
 ah-win-device-map = { path = "./crates/ah-win-device-map" }
 ah-win-image = { path = "./crates/ah-win-image" }
+ah-win-short-names = { path = "./crates/ah-win-short-names" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
 amp-poc-backend = { path = "./crates/amp-poc-backend" }

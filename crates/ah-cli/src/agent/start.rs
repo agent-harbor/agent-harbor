@@ -6806,7 +6806,7 @@ impl AgentStartArgs {
         >,
         guard: &mut crate::agent::extras_launch::ExtrasTeardownGuard,
     ) {
-        use crate::agent::extras_launch::{self, DirExtraStore, ExtraStore};
+        use crate::agent::extras_launch::{self, DirExtraStore};
         use ah_extras::enablement::ExtraFacts;
         use ah_extras::load_extra;
 

@@ -1,0 +1,192 @@
+# AH CLI: Browser Automation and Profiles
+
+[← Back to CLI Overview](README.md)
+
+---
+
+## Browser Automation & Profiles (`ah browser`, `ah browser-profiles`)
+
+Commands for managing agent browser profiles, cookie stores, and driving browser automation tasks.
+
+Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal arguments, options, and streaming outputs. For browser sandboxing, automation protocols, and profile isolation, see the authoritative domain specifications:
+
+- [Browser-Automation/README.md](../Browser-Automation/README.md)
+- [Agent-Browsers/Agent-Browser-Profiles.md](../Agent-Browsers/Agent-Browser-Profiles.md)
+
+### ah browser
+
+```text
+ah browser [OPTIONS] <COMMAND> [ARGS...]
+
+DESCRIPTION
+  Drive headless or headed browser automation tasks from the command line.
+
+OPTIONS
+  --profile <NAME>             Browser profile to use (default: "default")
+  --headless                   Run browser in headless mode (default: true)
+  --no-headless                Run with visible browser window
+  --screenshot <PATH>          Capture screenshot on completion or error
+  --timeout <SECONDS>          Execution timeout in seconds
+```
+
+### ah browser-profiles
+
+```text
+ah browser-profiles [--json] <SUBCOMMAND>
+
+DESCRIPTION
+  Manage agent browser profiles — persistent browser data directories used by
+  `ah ask`, `ah research`, and `ah agent ask-expert` for headless browser
+  automation with pre-authenticated sessions.
+
+GLOBAL OPTIONS
+  --json                       Emit machine-readable JSON for any subcommand output.
+```
+
+#### ah browser-profiles list
+
+```text
+ah browser-profiles list [--json]
+
+DESCRIPTION
+  List all agent browser profiles with their active AI service cookies and creation date.
+```
+
+#### ah browser-profiles show
+
+```text
+ah browser-profiles show <NAME> [--json]
+
+DESCRIPTION
+  Show detailed info about a profile including per-service cookie verification
+  status (ChatGPT, Claude, Gemini, Grok).
+
+ARGUMENTS
+  NAME                         Profile name (default: "default")
+```
+
+#### ah browser-profiles create
+
+```text
+ah browser-profiles create <NAME> [--import-from <BROWSER:PROFILE>]
+
+DESCRIPTION
+  Create a new empty browser profile with metadata. Optionally import cookies
+  from an installed browser in the same step.
+
+ARGUMENTS
+  NAME                         Profile name (lowercase slug matching [a-z0-9][a-z0-9-_]{0,62})
+
+OPTIONS
+  --import-from <BROWSER:PROFILE>   Import cookies from an installed browser
+                                     (e.g. "Chrome:Default", "Firefox:default-release")
+```
+
+#### ah browser-profiles delete
+
+```text
+ah browser-profiles delete <NAME> [--force]
+
+DESCRIPTION
+  Delete a browser profile and all its browser data.
+
+ARGUMENTS
+  NAME                         Profile name
+
+OPTIONS
+  --force, -f                  Skip confirmation prompt
+```
+
+#### ah browser-profiles login
+
+```text
+ah browser-profiles login [--profile <NAME>] [--url <URL>] [--services <LIST>]
+
+DESCRIPTION
+  Open a visible (non-headless) Chromium browser window using the specified
+  agent profile's user data directory. The user logs in to AI services
+  interactively; cookies are persisted directly in the profile.
+
+  This is the generic manual login/debugging command. It opens Chromium with
+  the selected profile and waits for the browser process to exit, then reports
+  which known services have cookies in that profile.
+
+  On Linux, if no usable local display is present, AH first launches a nested
+  compositor so the browser can render on a headless host. Unlike
+  `ah desktop login-session`, this command does not manage the provider-specific
+  Electron-vs-real-browser split, does not auto-exit when login is detected,
+  and is not the preferred OAuth-gated acquisition path for the M4 workflow.
+  Use `ah desktop login-session` when you need the managed interactive-login
+  flow that selects the right browser branch and surfacing mode automatically.
+
+OPTIONS
+  --profile <NAME>             Target agent profile (default: "default")
+  --url <URL>                  Open a specific URL instead of the default start page
+  --services <LIST>            Open login pages for specific services (comma-separated:
+                               chatgpt, claude, gemini, grok)
+```
+
+#### ah browser-profiles import-cookies
+
+```text
+ah browser-profiles import-cookies [--profile <NAME>] [--from <BROWSER:PROFILE>]
+    [--services <LIST>] [--dry-run]
+
+DESCRIPTION
+  Import (or re-sync) AI service cookies from an installed system browser into
+  an agent profile. When run without --from, enters interactive mode: discovers
+  browsers with AI cookies and prompts for selection.
+
+  This is a manual utility. It does not use the newer managed login-acquisition
+  survey/import pipeline added for Linux M6 and macOS M8. In particular, it skips
+  Safari entirely and does not implement the fail-closed Full Disk Access handling
+  from the managed macOS workflow.
+
+OPTIONS
+  --profile <NAME>             Target agent profile (default: "default")
+  --from <BROWSER:PROFILE>     Source browser and profile (e.g. "Chrome:Default")
+  --services <LIST>            Only import cookies for specific services
+  --dry-run                    Show what would be imported without writing
+
+EXAMPLES
+  ah browser-profiles import-cookies
+  ah browser-profiles import-cookies --from "Chrome:Default" --profile work
+  ah browser-profiles import-cookies --services chatgpt,claude
+```
+
+#### ah browser-profiles copy-cookies
+
+```text
+ah browser-profiles copy-cookies --from <PROFILE> --to <PROFILE>
+    [--services <LIST>] [--dry-run]
+
+DESCRIPTION
+  Copy AI service cookies between two agent profiles. Both source and target
+  use Chromium storage.
+
+OPTIONS
+  --from <PROFILE>             Source agent profile name
+  --to <PROFILE>               Target agent profile name
+  --services <LIST>            Only copy cookies for specific services
+  --dry-run                    Show what would be copied without writing
+```
+
+#### ah browser-profiles discover
+
+```text
+ah browser-profiles discover [--json]
+
+DESCRIPTION
+  Discover installed system browsers and show which profiles have AI service
+  cookies (ChatGPT, Claude, Gemini, Grok). Useful for debugging before running
+  import-cookies.
+
+  This discovery command reports Chromium-family and Firefox profiles. It does
+  not surface Safari's Full-Disk-Access-gated status, and it is not the same
+  browser-survey path used by the managed login-acquisition workflow in
+  Linux M6/macOS M8.
+```
+
+---
+
+[← Back to CLI Overview](README.md)

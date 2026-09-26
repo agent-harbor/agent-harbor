@@ -467,6 +467,130 @@ event aggregation. No agent state is lost. (Implementation: extend
 the recorder's existing socket-write code with a connect-retry loop
 and an idempotent `RegisterSession` opening message.)
 
+## Detached agent launches for agent callers
+
+[status:proposed]
+
+Every command that launches an agent — `ah claude`, `ah codex`, `ah goose`,
+`ah grok`, `ah opencode`, `ah agy`, plus `ah task`, `ah implement`, `ah spec`,
+`ah plan`, `ah research` and `ah review` — runs that agent in the foreground of
+the invoking process and returns when it exits. That is right for a person at a
+terminal and wrong for an agent caller, which wants to start work, receive
+coordinates, and keep its own turn free.
+
+**Most of this already exists.** The REST API has the endpoints to power these
+commands — `POST /api/v1/sessions` creates one, and `GET /api/v1/sessions/{id}`
+plus `logs`, `prompt`, `stop`, `files`, `diff` drive it afterwards — and the
+CLI→REST translation layer is implemented and in use
+([`crates/ah-cli/src/rest_cli.rs`](../crates/ah-cli/src/rest_cli.rs), whose
+`RestClient` already backs commands such as `ah branch diff` and every
+`ah session` subcommand).
+
+The new case is narrow: translate the **session-spawning** commands to REST calls
+against the **local, auto-spawned daemon**. The translation machinery, the
+endpoints, and the follow-up commands are all present; what is missing is routing
+a launch through them when the caller has no terminal.
+
+This is distinct from `--api-base-url`, which targets a _truly remote_ server:
+that flag bypasses auto-daemonization entirely — no local daemon is spawned,
+checked, or registered (see [Remote-Mode.md](Remote-Mode.md) §_Direct API Base
+URL_) — and the CLI is a thin client that "does not touch local daemon, tray feed,
+or local multiplexer". Here the base URL instead points at the local daemon, which
+hosts the same REST surface (see _What the daemon owns_ above). Same client, same
+endpoints, different target:
+
+| Caller                     | Base URL     | Local daemon  |
+| -------------------------- | ------------ | ------------- |
+| Person at a terminal       | local daemon | auto-spawned  |
+| Agent caller (no terminal) | local daemon | auto-spawned  |
+| `--api-base-url <url>`     | that URL     | never spawned |
+
+### What changes for the caller
+
+A detached launch prints coordinates and exits, leaving the session running:
+
+```console
+$ ah claude "fix the failing auth test"
+session   ses_01JD8Z…
+logs      ah session logs ses_01JD8Z… --tail 50
+prompt    ah session prompt ses_01JD8Z… "also update the changelog"
+stop      ah session stop ses_01JD8Z…
+```
+
+Every follow-up is an existing command backed by an existing endpoint, so the
+interaction surface does not grow. The exit code reports whether the session was
+_started_, not whether the agent succeeded; the outcome is read with
+`ah session show`.
+
+### Choosing foreground or detached
+
+Resolved through the standard chain in
+[Configuration.md](Configuration.md) §"Configuration Layers and Precedence" —
+CLI flags > `--config` > `AH_*` env > repo-user > repo > user > system — so a flag
+always wins:
+
+| Layer              | Key / flag                                      | Effect                                   |
+| ------------------ | ----------------------------------------------- | ---------------------------------------- |
+| CLI                | `--detach` / `--no-detach`                      | Forces the mode for one invocation       |
+| ENV                | `AH_DETACH_AGENTS`                              | Truthy detaches, falsy forces foreground |
+| Config (any scope) | `agents.detach = "auto" \| "always" \| "never"` | Default policy                           |
+
+`--api-base-url` is always detached: a thin client against a truly remote server
+has no local process to foreground, and no local daemon is involved at all.
+
+`auto`, the default, resolves the way the reviewer multiplexer decision does and
+for the same reason — see `review_uses_multiplexer` in
+[`crates/ah-cli/src/review.rs`](../crates/ah-cli/src/review.rs):
+
+1. `IN_AGENT_SHELL` is set — Agent Harbor spawned this shell for an agent, so
+   there is no human to hand the foreground to. Modelled on `IN_NIX_SHELL`.
+2. stdout is not a terminal — a pipe, a file, or CI.
+3. Otherwise foreground, which is what a person invoking the command wants.
+
+A person's experience is therefore unchanged unless they opt in.
+
+### Why this belongs to the daemon locally
+
+Pointing every command at a REST base URL answers "who supervises the agent"
+only when that URL is remote. Locally the daemon must be the one, because it is
+the only component that already has the parts:
+
+- **Supervision that outlives the caller.** An agent forked by a CLI that then
+  exits is reparented to init with nothing collecting its status. The daemon
+  already owns session state, SQLite writes and the recording sink.
+- **A real TTY without a terminal.** The PTY path in
+  [`crates/ah-recorder/src/pty.rs`](../crates/ah-recorder/src/pty.rs) gives a
+  daemon-spawned agent a tty, which agents that probe `isatty()` need. This is
+  topology **(b) Daemon-spawned** above, generalised from "WebUI/GUI-initiated"
+  to "any caller with no terminal to inherit".
+- **Honest liveness.** The daemon knows whether a session is running, which a
+  supervising agent cannot reliably infer from outside: a multiplexer pane and a
+  process tree both outlive the work they were doing, so a dead agent looks
+  identical to a working one.
+
+### Implementation gap
+
+The endpoints exist, the REST translation layer exists, and the remote path
+exercises both. What is missing is local:
+
+1. **The local daemon answering session creation by launching an agent.**
+   `ah daemon serve` is still an M2 skeleton. `TaskManagerMessage` is the recorder→daemon _reporting_ channel
+   (`SessionEvent`, `PtyData`, `InjectInput`, `Signal`) and carries no launch
+   request, so nothing local turns
+   `POST /api/v1/sessions` into a running agent.
+2. **Daemon-side launch** reusing `ah agent record`'s PTY allocation, with the
+   caller's cwd, resolved configuration and credential projection passed
+   explicitly rather than inherited — a daemon started earlier, or by another
+   workspace, has the wrong environment.
+3. **One resolution helper plus its flags**, shared by every launching command so
+   their behaviour cannot drift apart.
+4. **Coordinate output**, one line per follow-up command.
+
+Until (1) lands, an agent caller gets the intended shape only against a real
+remote server (`--api-base-url`), and `ah review`'s no-multiplexer mode
+runs reviewers as direct children and waits for them — which keeps the quiet
+output and the honest exit signal, but not the immediate return.
+
 ## Remote-mode integration
 
 ### Distinction: Connected Server(s) vs. Direct Server URL
@@ -476,13 +600,18 @@ To eliminate ambiguity across commands and daemon behavior, the system discrimin
 1. **Connected Server(s)** (`[servers.<name>]` in `config.toml`): One or more remote servers (OSS, Commercial Platform, or mixed) that the **local daemon** connects to as part of a fleet. The daemon auto-spawns locally, establishes persistent channels, registers as an executor, forwards telemetry, and aggregates multi-server metrics for the desktop tray icon.
 2. **Direct API Base URL** (`--api-base-url <url>`): Replaces the local daemon entirely for the scope of a single command. It signifies that the command communicates directly with that particular Agent Harbor REST API server base URL (env: `AH_API_BASE_URL`). Auto-daemonization is bypassed, no local daemon is spawned, and the CLI acts as an ephemeral thin client.
 
-### Daemon as local proxy and executor for Connected Server(s)
+### Daemon as local proxy and fleet connection broker for Connected Server(s)
 
 When the user has one or more remote servers configured under `[servers]`:
 
-1. Constructs a client connection for each server (using `RestClient::from_url`, [`crates/ah-rest-client`](../crates/ah-rest-client/)).
-2. Serves CLI control RPCs by translating to remote REST calls or dispatching across configured servers.
-3. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then re-emits their events to the appropriate remote server. This is critical because:
+1. **Single Persistent Upstream Connection Per Server**: The daemon constructs and manages exactly **one persistent authenticated connection** for each enabled server (using `RestClient::from_url`, persistent SSE, or QUIC).
+2. **Adaptive Traffic Throttling (Smart Subscriptions)**:
+   - **Coarse baseline**: In the ambient state, the daemon subscribes only to high-level lifecycle events (`SessionCreated`, `SessionStatusChanged`, `SessionCompleted`, token rates).
+   - **Dynamic elevation**: When a local UI surface (TUI dashboard, WebUI tab, or `ah session attach` CLI process) focuses or inspects a remote session, the daemon dynamically elevates the subscription for that session to receive fine-grained PTY frames and telemetry.
+   - **Automatic downgrade**: As soon as the last local viewer detaches, the daemon drops the granular stream, reducing network traffic and remote egress overhead to the absolute minimum.
+3. **Transparent CLI Brokering**: CLI commands for inspecting or manipulating sessions (`ah session list`, `ah session view`, `ah session attach`, `ah session stop`, `ah session prompt`, `ah tasks`) talk strictly to the local daemon over `control_sock`. The daemon checks its session routing table and transparently brokers operations to the appropriate upstream server.
+4. **Multi-Dashboard Coordination**: Multiple local dashboards (`ah tui`) or WebUI clients can run concurrently on the workstation. All connect to the single local daemon, which serves a unified federated task feed and manages subscription fan-out without duplicate remote network requests.
+5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then re-emits their events to the appropriate remote server. This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
 
@@ -743,12 +872,12 @@ unified daemon:
 
 Which sessions the tray numbers cover depends on whether this machine is connected to remote servers:
 
-| Condition                                                  | `scope` | What the tray shows                                                                                |
-| ---------------------------------------------------------- | ------- | -------------------------------------------------------------------------------------------------- |
-| No remote servers configured                               | `local` | Sessions on **this workstation** only — today's behavior, unchanged.                              |
-| One or more remote servers connected ($N \ge 1$)           | `fleet` | **Aggregate across all my sessions on all connected servers**, this workstation included.          |
-| Some servers connected, but one or more unreachable        | `fleet` | Aggregate of active servers + local, with `degraded: true` and offline servers marked in breakdown.|
-| All remote servers unreachable                             | `local` | Falls back to local workstation sessions, with `degraded: true`.                                   |
+| Condition                                           | `scope` | What the tray shows                                                                                 |
+| --------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------- |
+| No remote servers configured                        | `local` | Sessions on **this workstation** only — today's behavior, unchanged.                                |
+| One or more remote servers connected ($N \ge 1$)    | `fleet` | **Aggregate across all my sessions on all connected servers**, this workstation included.           |
+| Some servers connected, but one or more unreachable | `fleet` | Aggregate of active servers + local, with `degraded: true` and offline servers marked in breakdown. |
+| All remote servers unreachable                      | `local` | Falls back to local workstation sessions, with `degraded: true`.                                    |
 
 This is the behavior the user asks for when they connect a machine to their fleet: the menu-bar icon stops being a per-laptop gauge and becomes a **fleet** gauge across all servers they participate in. A user running three agents on their workstation, four agents on an OSS team server, and five on a cloud cluster will see `12` active agents in their menu bar.
 
@@ -765,6 +894,7 @@ Because a user can be connected to multiple independent servers simultaneously (
 4. **Resilience & Graceful Degradation**: If a server connection drops, the local daemon does not discard the feed or fail. It marks that server as `online: false` in the breakdown, continues displaying data from all other sources, and attempts reconnection with exponential backoff.
 
 `TrayActivity` carries `scope`, an optional `degraded` flag, and an `executors` breakdown (`[{ deviceName, activeAgents, tokensPerSec, online }]`) that the GUI uses for the tooltip and the tray menu:
+
 - `deviceName` identifies each source (e.g. `"This Workstation (Local)"`, `"Work OSS (harbor.internal.corp)"`, `"Personal Lab"`).
 - Older GUI clients reading only the top-level numbers continue to work without modification. Full shape details are in [`Agent-Harbor-GUI.md`](Agent-Harbor-GUI.md) §_Data source_.
 

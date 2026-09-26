@@ -27,8 +27,10 @@ pub mod hooks;
 pub mod kbp_fallback;
 pub mod log;
 pub mod nt_hooks;
+pub mod process_arch;
 pub mod process_hooks;
 pub mod resume_hook;
+pub mod short_names;
 pub mod skiplist;
 
 use once_cell::sync::OnceCell;
@@ -436,14 +438,13 @@ pub fn init() {
 /// Check if a path is under the interposed working directory.
 /// Returns the path relative to the workdir root (using forward slashes), or None.
 ///
-/// IMPORTANT: This function must NOT call any hooked Win32 APIs (CreateFileW, etc.)
-/// to avoid infinite recursion. It uses GetLongPathNameW which is not hooked.
+/// 8.3 short names are resolved by [`classification_spelling`], which asks
+/// the host volume — never through the device map — and only where a
+/// component can alias a classification root.
 pub fn relativize_path(abs_path: &str) -> Option<String> {
     let root = WORKDIR_ROOT.get()?;
 
-    // Resolve short path names (8.3) to long names using GetLongPathNameW.
-    // This API doesn't open files so it won't trigger our hooks.
-    let long_path = get_long_path_name(abs_path).unwrap_or_else(|| abs_path.to_string());
+    let long_path = classification_spelling(abs_path);
 
     let normalized = long_path.replace('\\', "/").to_lowercase();
     // Root already ends with '/'
@@ -461,93 +462,104 @@ pub fn relativize_path(abs_path: &str) -> Option<String> {
     }
 }
 
-/// Returns true if `path` resolves to a Win32 reserved device name (case-
-/// insensitive match on the basename before any extension):
+/// Does the Win32 layer open a **device** for `path` rather than a file —
+/// because its last component is a reserved DOS device name?
 ///
-///   * `NUL`  — null device.
-///   * `CON`  — console.
-///   * `PRN`  — default printer.
-///   * `AUX`  — auxiliary device.
-///   * `COM[0-9]` — serial ports.
-///   * `LPT[0-9]` — printer ports.
+/// The reserved names are `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
+/// `LPT1`–`LPT9`, and `COM`/`LPT` followed by the ISO/IEC 8859-1
+/// superscript digits `¹ ² ³` (Microsoft, "Naming Files, Paths, and
+/// Namespaces", <https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions>),
+/// plus the console names `CONIN$` and `CONOUT$` that `CreateFileW`
+/// documents for console input and the active screen buffer
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#consoles>).
+/// Case, trailing dots and trailing spaces do not matter (`nul.`,
+/// `CON  `), and neither does a trailing `:` (`nul:`).
 ///
-/// These are special device names that the Win32 layer reserves at the
-/// `CreateFile` level: ANY path whose final basename (after stripping the
-/// directory prefix and trailing extension) matches one of these names
-/// opens the device, NOT a real file.  Examples that all open the NUL
-/// device:
+/// The shim's path classifier MUST return `None` for these, so the hook
+/// passes them to the real API.  Otherwise the name is joined with the
+/// process CWD and shipped to the daemon as a workspace file:
 ///
-///   * `CreateFileW("nul",      …)`
-///   * `CreateFileW("NUL.txt",  …)`
-///   * `CreateFileW("D:\\some\\path\\nul",     …)`
-///   * `CreateFileW("subdir\\nul.bak",         …)`
+///   * MSYS2/Cygwin translate POSIX `/dev/null` to Win32 `nul`; as
+///     `<workspace>/nul` it failed with ENOENT and git died with
+///     `fatal: could not open '/dev/null' for reading and writing`
+///     (bench harness, 2026-05-27);
+///   * MSYS2 `git` opens `CONOUT$` for its progress output; as
+///     `<workspace>\csources_v3\CONOUT$` it failed `FdOpen` with ENOENT
+///     (28× in one `csources_v3` fetch; research log, 2026-09-24).
 ///
-/// The shim's path classifier MUST return `None` for these inputs so the
-/// hook passes them through to the real kernel API.  Without this gate,
-/// MSYS2/Cygwin's translation of POSIX `/dev/null` → Win32 `nul` would be
-/// joined with the workspace CWD and shipped to the daemon as
-/// `<workspace>/nul`, which fails with ENOENT.  The concrete bug (git
-/// failing with `fatal: could not open '/dev/null' for reading and
-/// writing`) was observed in the bench harness on 2026-05-27.
+/// # Why this asks the OS instead of matching names
 ///
-/// Anti-patterns (NOT reserved — must NOT match):
+/// The rule is **not** a fixed function of the name, and getting it wrong
+/// in either direction is a defect:
 ///
-///   * `nuls`        — trailing letter without a separator → real name.
-///   * `console.txt` — basename is `console`, not `con`.
-///   * `com10`       — only `COM0`–`COM9` are reserved.
-///   * `mynul`       — leading prefix without a separator.
+///   * too narrow (the previous implementation knew `CON` but not `CONIN$`
+///     / `CONOUT$`, nor the superscript ports) sends a device open to the
+///     daemon, which fails it;
+///   * too wide is a **sandbox escape**: a name the shim passes through
+///     that the OS treats as an ordinary file is created on the host,
+///     unmediated.  The previous implementation followed the documented
+///     "NUL.txt is equivalent to NUL" rule, but Windows 11 no longer
+///     applies it — measured on 26200, `nul.txt`, `con.txt` and `com1.log`
+///     are regular files, `CON`/`COM1` are devices only as a bare name
+///     (`C:\dir\con` is a file) while `NUL` is one in any directory, and
+///     `COM0`/`LPT0` are not devices at all.  So `echo x > nul.txt` in the
+///     workspace, with the § 5.8 net off, wrote `nul.txt` to the host
+///     workspace.
 ///
-/// Reference: Microsoft "Naming Files, Paths, and Namespaces" doc
-/// (Reserved Characters and File Names).
+/// The authority is the function the Win32 layer itself consults when it
+/// converts a DOS path to an NT one (`RtlDosPathNameToNtPathName_U` →
+/// `RtlIsDosDeviceName_U`), so the shim's answer is by construction the
+/// answer the real `CreateFileW` acts on, on whatever Windows version it
+/// runs.  `RtlIsDosDeviceName_U` is a pure string function exported by
+/// `ntdll` since Windows NT; it touches neither the file system nor the
+/// hooks.
+///
+/// # Namespaced inputs
+///
+/// `\\?\` and `\??\` paths bypass Win32 parsing altogether (the naming
+/// document: the prefix tells "the Windows APIs to disable all string
+/// parsing"), so `\\?\C:\dir\nul` and `\??\C:\dir\nul` name a **file** —
+/// and `RtlIsDosDeviceName_U` duly says no.  What a namespaced input can
+/// name is the device object itself, as a single component directly under
+/// the prefix: `\??\nul` is what the Win32 layer produces from `nul`, and
+/// `\\.\CONOUT$` is the device namespace.  Those are devices iff their one
+/// component is a reserved name.
+///
+/// A handle-relative NT open (`RootDirectory` + `nul`) names a file, but the
+/// NT hooks reconstruct it as a drive-letter path before classifying it
+/// (`nt_hooks::resolve_handle_relative_path`), so it is judged by the Win32
+/// rule here; only the one name the OS reserves in every directory (`NUL`)
+/// is affected, and it is passed through to the real call with the same
+/// `RootDirectory` it came with.
 pub(crate) fn is_win32_reserved_device(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
+    for prefix in [r"\??\", r"\\?\", r"\\.\"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return !rest.is_empty() && !rest.contains(['\\', '/']) && rtl_is_dos_device_name(rest);
+        }
+    }
+    rtl_is_dos_device_name(path)
+}
 
-    // Extract the basename: the substring after the last path separator
-    // (`/` or `\`).  If there's no separator, the whole path is the basename.
-    // Handles both Win32 and NT prefixes implicitly because the prefixes
-    // contain separators — `\??\nul` → basename `nul`.
-    let basename = match path.rfind(['\\', '/']) {
-        Some(idx) => &path[idx + 1..],
-        None => path,
-    };
-    if basename.is_empty() {
+/// `RtlIsDosDeviceName_U(path) != 0`.  The return value packs the device
+/// name's byte offset and length (both zero when `path` does not name a DOS
+/// device); only "is it one" matters here.
+fn rtl_is_dos_device_name(path: &str) -> bool {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlIsDosDeviceName_U(dos_file_name: *const u16) -> u32;
+    }
+    // An interior NUL would truncate the string the OS sees, and then
+    // answer for a different name than the one being classified.
+    if path.contains('\0') {
         return false;
     }
-
-    // Microsoft's rule: a path with a stream/extension suffix still hits
-    // the device if the part BEFORE the first `.` matches a reserved name.
-    // We take the substring up to the first '.' (basename only — extension
-    // is irrelevant to the device-name match).
-    let stem = match basename.find('.') {
-        Some(idx) => &basename[..idx],
-        None => basename,
-    };
-    if stem.is_empty() {
-        return false;
-    }
-
-    // Lowercase the stem for case-insensitive comparison.  ASCII-only
-    // because all reserved names are ASCII.
-    let lower: String = stem.chars().map(|c| c.to_ascii_lowercase()).collect();
-
-    // Simple names (single fixed string).
-    if matches!(lower.as_str(), "nul" | "con" | "prn" | "aux") {
-        return true;
-    }
-
-    // Numbered variants: `com[0-9]`, `lpt[0-9]` — exactly the prefix plus
-    // one ASCII digit.  Anything longer (`com10`, `lpt99`) is NOT reserved.
-    let bytes = lower.as_bytes();
-    if bytes.len() == 4
-        && ((bytes[0] == b'c' && bytes[1] == b'o' && bytes[2] == b'm')
-            || (bytes[0] == b'l' && bytes[1] == b'p' && bytes[2] == b't'))
-        && bytes[3].is_ascii_digit()
-    {
-        return true;
-    }
-    false
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call, which only
+    // reads it.
+    unsafe { RtlIsDosDeviceName_U(wide.as_ptr()) != 0 }
 }
 
 /// Normalize an input path string (possibly with NT-namespace prefixes, MSYS-
@@ -582,16 +594,16 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
         return None;
     }
 
-    // Fix-4 (2026-05-27): Win32 reserved device names (NUL, CON, PRN, AUX,
-    // COM[0-9], LPT[0-9]) must pass through to the kernel regardless of any
-    // directory prefix or file extension.  Without this gate, MSYS2/Cygwin
-    // bash's translation of `/dev/null` → bare `nul` would be joined with
-    // the workspace CWD and shipped to the daemon as `<workspace>/nul`,
-    // which fails with ENOENT and breaks `git --git-dir … reset …` and
-    // any other tool that redirects to `/dev/null`.  The check runs on
-    // the ORIGINAL input so both `nul`, `nul.txt`, `subdir\nul`,
-    // `D:\path\nul.bak`, and the NT-form `\??\nul` all classify as
-    // pass-through.  See Fix-4 in
+    // Fix-4 (2026-05-27): a name the Win32 layer opens as a DOS device
+    // (`nul`, `CONOUT$`, `D:\path\nul`, `\??\nul`, …) must pass through to
+    // the kernel.  Without this gate MSYS2/Cygwin bash's translation of
+    // `/dev/null` → bare `nul` would be joined with the workspace CWD and
+    // shipped to the daemon as `<workspace>/nul`, which fails with ENOENT
+    // and breaks `git --git-dir … reset …` and any other tool that
+    // redirects to `/dev/null`.  The check runs on the ORIGINAL input and
+    // asks the OS's own parser, so it is exactly as wide as the device
+    // mapping the real call will perform — see `is_win32_reserved_device`
+    // for why a name-list rule is wrong in both directions.  See Fix-4 in
     // `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
     if is_win32_reserved_device(input) {
         return None;
@@ -667,40 +679,170 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
     };
 
     // Collapse `.` and `..` segments before shipping the path to the daemon.
-    // `GetLongPathNameW` cannot do this — it only resolves 8.3 short names,
-    // and fails outright for non-existent leaves (which is the case for every
-    // fresh CREATE).  Without this pass, a process running in `<ws>/sub` that
-    // opens `../bin/target` ships `<ws>/sub/../bin/target` to the daemon, and
-    // the file materialises at a phantom key that no follow-up lookup
-    // (which will resolve to `<ws>/bin/target`) can reach.  This is the exact
-    // shape gcc's `-o ../bin/nim` link takes from the csources build.
+    // Without this pass, a process running in `<ws>/sub` that opens
+    // `../bin/target` ships `<ws>/sub/../bin/target` to the daemon, and the
+    // file materialises at a phantom key that no follow-up lookup (which
+    // will resolve to `<ws>/bin/target`) can reach.  This is the exact shape
+    // gcc's `-o ../bin/nim` link takes from the csources build.
     let normalized = self::nt_hooks::lexical_normalize_path(std::path::PathBuf::from(&abs))
         .to_string_lossy()
         .to_string();
 
-    // Try GetLongPathNameW to resolve 8.3 names.
-    let long = get_long_path_name(&normalized);
-    // Logged because this call does file-system I/O of its own, and that
-    // I/O is invisible otherwise: `GetLongPathNameW` opens the parent of
-    // every path component that could be an 8.3 name and enumerates it,
-    // and those nested opens re-enter the hooks under the re-entrancy
-    // guard, which passes them through unlogged.  On a device-mapped
-    // drive they are adapter operations, and the escape census
-    // (`bench/escape_census.py`) needs this line to attribute them to the
-    // classifier rather than count them as traffic that never met a hook.
-    log::log_hook_str(
-        "shim:GetLongPathNameW",
-        Some(&normalized),
-        long.as_deref(),
-        "canonicalize",
-        if long.is_some() {
-            log::Outcome::Ok
-        } else {
-            log::Outcome::Error(0)
-        },
-    );
-    let resolved = long.unwrap_or(normalized);
-    Some(resolved)
+    // Resolve the 8.3 short names that could change how the path
+    // classifies (spec § 5.6).  This used to be an unconditional
+    // `GetLongPathNameW` — two of them — on every path, which walked the
+    // path's parents through the § 5.8 device map and was ~90–95 % of all
+    // adapter operations (research log, 2026-09-23).  See `short_names`
+    // for the rule that replaced it and why it is exact.
+    Some(classification_spelling(&normalized))
+}
+
+/// The classification roots — workspace, backstore, overlay caches,
+/// blacklist and carve-outs — in the long spelling the host gives them,
+/// plus the per-class lower-cased forward-slash forms the lexical
+/// predicates compare against.
+struct ClassifierRoots {
+    roots: Vec<short_names::Root>,
+    blacklist: Vec<String>,
+    carveout: Vec<String>,
+    overlay: Vec<String>,
+}
+
+static CLASSIFIER_ROOTS: OnceCell<ClassifierRoots> = OnceCell::new();
+
+/// Answers about root prefixes, memoised for the life of the process
+/// (`short_names::AliasCache`).
+static ROOT_ALIAS_CACHE: once_cell::sync::Lazy<short_names::AliasCache> =
+    once_cell::sync::Lazy::new(short_names::AliasCache::default);
+
+/// Split a `;`-separated root list the way `init` does.
+fn root_list(var: &str) -> Vec<String> {
+    std::env::var(var)
+        .map(|list| {
+            list.split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn classifier_roots() -> Option<&'static ClassifierRoots> {
+    if let Some(roots) = CLASSIFIER_ROOTS.get() {
+        return Some(roots);
+    }
+    let workspace = WORKDIR_ROOT.get();
+    let blacklist = root_list(ENV_INTERPOSE_BLACKLIST);
+    let carveout = root_list(ENV_INTERPOSE_CARVEOUT);
+    let overlay = root_list(ENV_INTERPOSE_OVERLAY);
+    if workspace.is_none() && blacklist.is_empty() && carveout.is_empty() && overlay.is_empty() {
+        // Not configured (yet): nothing to classify against.  Deliberately
+        // not latched, so a root published later is not missed forever.
+        return None;
+    }
+
+    let oracle = short_names::HostOracle {
+        redirected: redirected_drive_identities(),
+    };
+    let mut roots = Vec::new();
+    if let Some(ws) = workspace {
+        // `WORKDIR_ROOT` is lower-cased; prefer the launcher's own spelling
+        // when it is the same path, so a rewritten component keeps its case.
+        let ws = ws.trim_end_matches('/');
+        let spelled = std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR")
+            .ok()
+            .map(|raw| strip_windows_namespace_prefix(&raw).replace('/', "\\"))
+            .filter(|raw| raw.trim_end_matches('\\').replace('\\', "/").to_lowercase() == ws)
+            .unwrap_or_else(|| ws.replace('/', "\\"));
+        roots.extend(short_names::Root::new(
+            short_names::RootKind::Workspace,
+            &spelled,
+            &oracle,
+        ));
+    }
+    if let Ok(backstore) = std::env::var(ENV_INTERPOSE_BACKSTORE) {
+        roots.extend(short_names::Root::new(
+            short_names::RootKind::Backstore,
+            &backstore,
+            &oracle,
+        ));
+    }
+    let mut per_class = |kind, list: &[String]| -> Vec<String> {
+        let mut normalized = Vec::new();
+        for raw in list {
+            if let Some(root) = short_names::Root::new(kind, raw, &oracle) {
+                normalized.push(blacklist_normalized(&root.long_spelling()));
+                roots.push(root);
+            }
+        }
+        normalized
+    };
+    let blacklist = per_class(short_names::RootKind::Blacklist, &blacklist);
+    let carveout = per_class(short_names::RootKind::Carveout, &carveout);
+    let overlay = per_class(short_names::RootKind::Overlay, &overlay);
+    Some(CLASSIFIER_ROOTS.get_or_init(|| ClassifierRoots {
+        roots,
+        blacklist,
+        carveout,
+        overlay,
+    }))
+}
+
+/// `path` — absolute, `.`/`..` already collapsed — with every 8.3 short
+/// name that could alias a classification root replaced by the root's long
+/// spelling (`short_names::resolve_short_names`).  Returns `path` unchanged
+/// when nothing needed resolving, which for ordinary paths involves no
+/// file-system access at all.
+fn classification_spelling(path: &str) -> String {
+    let Some(roots) = classifier_roots() else {
+        return path.to_string();
+    };
+    let oracle = short_names::HostOracle {
+        redirected: redirected_drive_identities(),
+    };
+    short_names::resolve_short_names(path, &roots.roots, &oracle, &ROOT_ALIAS_CACHE)
+}
+
+/// Is `input` at or under one of `roots` (lower-cased, forward-slashed,
+/// no trailing separator), compared lexically and component-safely?
+fn lexically_under_any(input: &str, roots: &[String]) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    let normalized = blacklist_normalized(input);
+    let with_slash = format!("{}/", normalized);
+    roots.iter().any(|root| {
+        let root_slash = format!("{}/", root);
+        // Match either the entry itself (a hook can be called on the
+        // root's own stat / opendir) or anything under it.
+        normalized == *root || with_slash.starts_with(&root_slash)
+    })
+}
+
+/// The class test every root predicate shares: the caller's own spelling
+/// against the roots as published (the historical lexical check, kept so
+/// nothing that matched before stops matching), **or** the classification
+/// spelling of the path against the roots' long spellings — which is what
+/// makes an 8.3 short spelling, a `..` detour or a relative spelling of a
+/// root path land in the root's class.
+fn in_root_class(
+    input: &str,
+    published: Option<&Vec<String>>,
+    long: fn(&ClassifierRoots) -> &[String],
+) -> bool {
+    if published.is_some_and(|roots| lexically_under_any(input, roots)) {
+        return true;
+    }
+    let Some(roots) = classifier_roots() else {
+        return false;
+    };
+    let long_roots = long(roots);
+    if long_roots.is_empty() {
+        return false;
+    }
+    canonicalize_for_daemon(input)
+        .is_some_and(|canonical| lexically_under_any(&canonical, long_roots))
 }
 
 /// If `abs_path` is inside the interposed workspace root, return the
@@ -766,22 +908,15 @@ fn normalize_blacklist_entry(entry: &str) -> String {
 /// via CreateFile / GetFinalPathNameByHandle (would recurse through our
 /// own hooks) and does not follow symlinks (the launcher owns any
 /// realpath resolution it wants).
+///
+/// **Spelling-aware since 2026-09-24.**  Until then this test was purely
+/// lexical on the caller's raw spelling, so an 8.3 short spelling of a
+/// blacklisted directory (`C:\Users\LONGUS~1\SECRET~1\id_rsa`) — or a
+/// relative or `..` spelling reaching the Win32 hooks — was not blacklisted.
+/// It now also tests the path's classification spelling against the roots'
+/// long spellings; see [`in_root_class`] and `short_names`.
 pub fn is_blacklisted(input: &str) -> bool {
-    let roots = match BLACKLIST_ROOTS.get() {
-        Some(r) => r,
-        None => return false,
-    };
-    if input.is_empty() {
-        return false;
-    }
-    let normalized = blacklist_normalized(input);
-    let with_slash = format!("{}/", normalized);
-    roots.iter().any(|root| {
-        let root_slash = format!("{}/", root);
-        // Match either the entry itself (a hook can be called on the
-        // blacklist dir's stat / opendir) or anything under it.
-        normalized == *root || with_slash.starts_with(&root_slash)
-    })
+    in_root_class(input, BLACKLIST_ROOTS.get(), |r| &r.blacklist)
 }
 
 /// Milestone M4 (spec §5.2 row 4, `WritableCarveout`): mirror of
@@ -792,19 +927,7 @@ pub fn is_blacklisted(input: &str) -> bool {
 /// point of a carveout, per the §5.2 "Persistent carve-out (opt-in)"
 /// row).
 pub fn is_carveout(input: &str) -> bool {
-    let roots = match CARVEOUT_ROOTS.get() {
-        Some(r) => r,
-        None => return false,
-    };
-    if input.is_empty() {
-        return false;
-    }
-    let normalized = blacklist_normalized(input);
-    let with_slash = format!("{}/", normalized);
-    roots.iter().any(|root| {
-        let root_slash = format!("{}/", root);
-        normalized == *root || with_slash.starts_with(&root_slash)
-    })
+    in_root_class(input, CARVEOUT_ROOTS.get(), |r| &r.carveout)
 }
 
 /// Spec §5.2 row 2 (`OverlayBackedCache`): mirror of [`is_blacklisted`]
@@ -818,19 +941,7 @@ pub fn is_carveout(input: &str) -> bool {
 /// if present, else the host cache; writes copy-up into the backstore
 /// so the host cache is never mutated.
 pub fn is_overlay_cache(input: &str) -> bool {
-    let roots = match OVERLAY_ROOTS.get() {
-        Some(r) => r,
-        None => return false,
-    };
-    if input.is_empty() {
-        return false;
-    }
-    let normalized = blacklist_normalized(input);
-    let with_slash = format!("{}/", normalized);
-    roots.iter().any(|root| {
-        let root_slash = format!("{}/", root);
-        normalized == *root || with_slash.starts_with(&root_slash)
-    })
+    in_root_class(input, OVERLAY_ROOTS.get(), |r| &r.overlay)
 }
 
 /// Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`): returns true if
@@ -1376,14 +1487,15 @@ fn nt_passthrough_respelling_checked(
     // workspace class is that its I/O goes through the daemon, and of the
     // blacklist class that it is denied outright.
     //
-    // Both checks here are deliberately **lexical**, not authoritative.  The
-    // authoritative gate is the call site's position — it has already run
-    // `workspace_absolute`, which canonicalizes through `GetLongPathNameW`,
-    // and only reaches this function on a `None`.  Re-running that here would
-    // add a second kernel round-trip to the very code path this mechanism
-    // exists to make cheaper, and would make the win self-cancelling.  What
-    // remains is a syscall-free second opinion that still catches the mistake
-    // this guard is for: a future caller wired in *before* the classifier.
+    // Neither check here is the authoritative gate.  That is the call site's
+    // position — it has already run `workspace_absolute` (which resolves 8.3
+    // short names that could alias a root, see `short_names`) and only
+    // reaches this function on a `None`.  The workspace test is lexical so
+    // this stays a syscall-free second opinion; `is_blacklisted` is
+    // spelling-aware but touches the file system only for a component that
+    // could be a root's DOS alias, and then once per root prefix per
+    // process.  Together they still catch the mistake this guard is for: a
+    // future caller wired in *before* the classifier.
     if is_lexically_inside_workspace(input) || is_blacklisted(input) {
         return None;
     }
@@ -1608,40 +1720,6 @@ fn get_current_directory() -> Option<String> {
     if len == 0 || len >= needed {
         return None;
     }
-    use std::os::windows::ffi::OsStringExt;
-    let os_string = std::ffi::OsString::from_wide(&buf[..len as usize]);
-    os_string.into_string().ok()
-}
-
-/// Use GetLongPathNameW to resolve 8.3 short path names.
-/// Returns None if the path doesn't exist or can't be resolved.
-fn get_long_path_name(path: &str) -> Option<String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLongPathNameW(
-            lpszShortPath: *const u16,
-            lpszLongPath: *mut u16,
-            cchBuffer: u32,
-        ) -> u32;
-    }
-
-    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
-
-    // First call to get required buffer size
-    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
-    if needed == 0 {
-        return None;
-    }
-
-    let mut buf = vec![0u16; needed as usize];
-    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
-    if len == 0 || len >= needed {
-        return None;
-    }
-
     use std::os::windows::ffi::OsStringExt;
     let os_string = std::ffi::OsString::from_wide(&buf[..len as usize]);
     os_string.into_string().ok()
@@ -2385,9 +2463,11 @@ mod tests {
     // emitted during `nim-bootstrap` clone+reset.
     //
     // The fix gates `canonicalize_for_daemon` on
-    // `is_win32_reserved_device(input)` — any basename (sans extension)
-    // matching NUL/CON/PRN/AUX/COM[0-9]/LPT[0-9] returns `None` so the
-    // hook passes through to the real CreateFileW.
+    // `is_win32_reserved_device(input)`, which since 2026-09-24 asks the
+    // OS's own DOS-path parser (`RtlIsDosDeviceName_U`) rather than
+    // matching a name list: the documented list was both too narrow (no
+    // `CONIN$`/`CONOUT$`) and, on Windows 11, too wide (`nul.txt` is a
+    // file there, and passing a file through is a host write).
     // ─────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -2410,16 +2490,95 @@ mod tests {
         assert!(canonicalize_for_daemon("nUL").is_none());
     }
 
+    /// A scratch directory for the tests below that ask the OS what it does
+    /// with a name, removed on drop.
+    struct ReservedNameScratch(std::path::PathBuf);
+
+    impl ReservedNameScratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "ah-shim-reserved-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ReservedNameScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// **Regression gate for the over-wide rule — a sandbox escape.**  The
+    /// shim used to treat any name whose stem is reserved as a device
+    /// (`nul.txt`, `con.txt`, `com1.log`, `D:\ws\nul.txt`) and pass it to
+    /// the real API unmediated.  On Windows 11 those are ordinary files, so
+    /// a sandboxed `echo x > nul.txt` wrote to the host.
+    ///
+    /// The truth is not asserted from a table: each name is created in a
+    /// scratch directory with `CreateFileW` (via `std::fs::write`), and the
+    /// classification must agree with what that call actually did — a
+    /// regular file appeared, or it did not.  That makes the test valid on
+    /// any Windows version, whichever rule that version applies.  Names that
+    /// would reach a printer or a serial port on a version that still maps
+    /// them are left out; `nul`, `con` and `aux` are harmless if opened.
     #[test]
-    fn win32_classifier_passes_through_nul_with_extension() {
-        // Microsoft's rule: the extension is ignored for the device-name
-        // match — `nul.txt` still opens the null device, NOT a file.
-        assert!(
-            canonicalize_for_daemon("nul.txt").is_none(),
-            "`nul.txt` opens the NUL device — must pass through"
-        );
-        assert!(canonicalize_for_daemon("NUL.anything").is_none());
-        assert!(canonicalize_for_daemon("con.bak").is_none());
+    fn a_reserved_stem_with_an_extension_is_classified_as_the_os_opens_it() {
+        let scratch = ReservedNameScratch::new("ext");
+        let mut files_seen = 0;
+        for name in [
+            "nul.txt",
+            "NUL.tar.gz",
+            "con.txt",
+            "aux.c",
+            "CONOUT$.txt",
+            "conin$.log",
+        ] {
+            let path = scratch.0.join(name);
+            let _ = std::fs::write(&path, b"probe");
+            let is_regular_file = std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+                && std::fs::read_dir(&scratch.0)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name));
+            files_seen += usize::from(is_regular_file);
+            let abs = path.to_string_lossy().to_string();
+            for spelling in [name.to_string(), abs.clone()] {
+                assert_eq!(
+                    is_win32_reserved_device(&spelling),
+                    !is_regular_file,
+                    "`{spelling}`: CreateFileW {} a regular file, so the shim must {} it",
+                    if is_regular_file {
+                        "created"
+                    } else {
+                        "did not create"
+                    },
+                    if is_regular_file {
+                        "mediate (passing it through writes the host unmediated)"
+                    } else {
+                        "pass it through to the device"
+                    },
+                );
+                assert_eq!(
+                    canonicalize_for_daemon(&spelling).is_some(),
+                    is_regular_file,
+                    "`{spelling}` must be classified iff it is a file"
+                );
+            }
+        }
+        #[allow(clippy::disallowed_methods)] // test-only diagnostic
+        {
+            eprintln!(
+                "[reserved-names] {files_seen}/6 reserved stems with extensions are files here"
+            );
+        }
     }
 
     #[test]
@@ -2438,34 +2597,47 @@ mod tests {
             canonicalize_for_daemon("aux").is_none(),
             "`aux` is the auxiliary device — must pass through"
         );
-        // And with extensions.
-        assert!(canonicalize_for_daemon("CON.log").is_none());
-        assert!(canonicalize_for_daemon("PRN.tmp").is_none());
-        assert!(canonicalize_for_daemon("AUX.ini").is_none());
+        // Trailing dots and spaces are stripped before the match.
+        assert!(canonicalize_for_daemon("CON.").is_none());
+        assert!(canonicalize_for_daemon("aux  ").is_none());
+    }
+
+    /// **Regression gate for the too-narrow rule.**  MSYS2 `git` opens
+    /// `CONOUT$` for its progress output; the shim knew `CON` but not the
+    /// console names, joined `CONOUT$` with the CWD and failed a daemon
+    /// `FdOpen` for `<workspace>\csources_v3\CONOUT$` with ENOENT (28× in
+    /// one `csources_v3` fetch, research log 2026-09-24).
+    #[test]
+    fn the_console_names_pass_through_like_con() {
+        for name in [
+            "CONIN$", "CONOUT$", "conin$", "conout$", "CONOUT$.", "CONIN$ ", "CONOUT$:",
+        ] {
+            assert!(
+                is_win32_reserved_device(name),
+                "`{name}` is a console device (CreateFileW, § Consoles)"
+            );
+            assert!(
+                canonicalize_for_daemon(name).is_none(),
+                "`{name}` must pass through, not become `<cwd>\\{name}`"
+            );
+        }
+        assert!(is_win32_reserved_device(r"\\.\CONOUT$"));
+        assert!(is_win32_reserved_device(r"\??\CONIN$"));
     }
 
     #[test]
     fn win32_classifier_passes_through_com1_lpt2_etc() {
-        // Numbered serial / printer ports.  Exactly `com[0-9]` and
-        // `lpt[0-9]` are reserved — `com10` and `lpt99` are NOT
-        // (asserted separately below).
-        for digit in '0'..='9' {
-            let com = format!("com{}", digit);
-            assert!(
-                canonicalize_for_daemon(&com).is_none(),
-                "`{}` is a serial port — must pass through",
-                com
-            );
-            let lpt = format!("lpt{}", digit);
-            assert!(
-                canonicalize_for_daemon(&lpt).is_none(),
-                "`{}` is a printer port — must pass through",
-                lpt
-            );
+        // Numbered serial / printer ports: `COM1`–`COM9`, `LPT1`–`LPT9`,
+        // and the superscript-digit ports `COM¹`–`COM³`, `LPT¹`–`LPT³`
+        // ("Naming Files, Paths, and Namespaces", Naming Conventions).
+        for digit in ('1'..='9').chain(['\u{b9}', '\u{b2}', '\u{b3}']) {
+            for port in [format!("com{digit}"), format!("LPT{digit}")] {
+                assert!(
+                    canonicalize_for_daemon(&port).is_none(),
+                    "`{port}` is a port device — must pass through"
+                );
+            }
         }
-        // Case-insensitive + extension.
-        assert!(canonicalize_for_daemon("COM1.txt").is_none());
-        assert!(canonicalize_for_daemon("LPT3.log").is_none());
     }
 
     #[test]
@@ -2502,9 +2674,7 @@ mod tests {
             canonicalize_for_daemon("mynul.txt").is_some(),
             "`mynul.txt` has basename `mynul` (not `nul`) — must NOT pass through"
         );
-        // `com10`, `lpt99` — numbered variants with multi-digit suffix
-        // are NOT reserved (Microsoft only reserves `com[0-9]` /
-        // `lpt[0-9]`).
+        // Multi-digit and non-Latin-1-superscript suffixes are not ports.
         assert!(
             canonicalize_for_daemon("com10").is_some(),
             "`com10` is NOT a reserved Win32 device — must NOT pass through"
@@ -2513,14 +2683,16 @@ mod tests {
             canonicalize_for_daemon("lpt99.txt").is_some(),
             "`lpt99.txt` is NOT a reserved Win32 device — must NOT pass through"
         );
+        assert!(
+            canonicalize_for_daemon("COM\u{2074}").is_some(),
+            "`COM⁴` — only the ISO 8859-1 superscripts ¹²³ are digits here"
+        );
     }
 
     #[test]
     fn win32_classifier_passes_through_nul_with_directory_prefix() {
-        // Microsoft's rule applies regardless of directory prefix: ANY
-        // path whose basename (sans extension) is reserved opens the
-        // device.  Both `.\nul`, `subdir\nul`, and absolute paths must
-        // classify the same way.
+        // `NUL` is special in every directory: `.\nul`, `subdir\nul` and
+        // absolute paths all open the device.
         assert!(
             canonicalize_for_daemon(r"subdir\nul").is_none(),
             "`subdir\\nul` opens the NUL device regardless of prefix"
@@ -2533,22 +2705,46 @@ mod tests {
             canonicalize_for_daemon(r"D:\some\path\nul").is_none(),
             "`D:\\…\\nul` opens the NUL device regardless of prefix"
         );
-        assert!(
-            canonicalize_for_daemon(r"D:\workspace\nul.txt").is_none(),
-            "`D:\\workspace\\nul.txt` opens the NUL device — must pass through"
-        );
         // Forward-slash form (MSYS2 / git-bash translated paths).
         assert!(
             canonicalize_for_daemon("subdir/nul").is_none(),
             "`subdir/nul` opens the NUL device — must pass through"
         );
-        // NT-namespace prefix + reserved basename — also pass-through.
-        // (Already covered by Fix-1 for bare `\??\nul`, but `\??\D:\…\nul`
-        // also reaches the device on Win32.)
+        // The NT form the Win32 layer produces for all of the above.
         assert!(
             canonicalize_for_daemon(r"\??\nul").is_none(),
             "`\\??\\nul` opens the NUL device — must pass through"
         );
+    }
+
+    /// `\\?\` and `\??\` bypass Win32 parsing, so a reserved LAST component
+    /// under a directory names a file there — which the shim must mediate,
+    /// not pass through.  Only a single component directly under the prefix
+    /// names the device object.
+    #[test]
+    fn namespaced_paths_name_files_unless_they_name_the_device_itself() {
+        for file in [
+            r"\??\D:\ws\nul",
+            r"\\?\D:\ws\nul",
+            r"\??\D:\ws\CONOUT$",
+            r"\\?\C:\x\com1",
+        ] {
+            assert!(
+                !is_win32_reserved_device(file),
+                "`{file}` names a file: the prefix disables DOS device mapping"
+            );
+        }
+        for device in [
+            r"\??\nul",
+            r"\??\NUL",
+            r"\\.\nul",
+            r"\\.\COM1",
+            r"\??\CONOUT$",
+        ] {
+            assert!(is_win32_reserved_device(device), "`{device}` is the device");
+        }
+        assert!(!is_win32_reserved_device(r"\??\"));
+        assert!(!is_win32_reserved_device("nul\0.txt"));
     }
 
     #[test]
@@ -2577,11 +2773,11 @@ mod tests {
     #[test]
     fn is_win32_reserved_device_recognises_simple_names() {
         for name in [
-            "nul", "NUL", "Nul", "con", "CON", "prn", "PRN", "aux", "AUX",
+            "nul", "NUL", "Nul", "con", "CON", "prn", "PRN", "aux", "AUX", "nul:", "NUL. ",
         ] {
             assert!(
                 is_win32_reserved_device(name),
-                "{} must be recognised as a reserved Win32 device",
+                "{:?} must be recognised as a reserved Win32 device",
                 name
             );
         }
@@ -2589,11 +2785,15 @@ mod tests {
 
     #[test]
     fn is_win32_reserved_device_recognises_numbered_ports() {
-        for digit in '0'..='9' {
+        for digit in '1'..='9' {
             assert!(is_win32_reserved_device(&format!("com{}", digit)));
             assert!(is_win32_reserved_device(&format!("COM{}", digit)));
             assert!(is_win32_reserved_device(&format!("lpt{}", digit)));
             assert!(is_win32_reserved_device(&format!("LPT{}", digit)));
+        }
+        for sup in ['\u{b9}', '\u{b2}', '\u{b3}'] {
+            assert!(is_win32_reserved_device(&format!("COM{sup}")));
+            assert!(is_win32_reserved_device(&format!("lpt{sup}")));
         }
     }
 
@@ -2609,7 +2809,11 @@ mod tests {
             "lpt",
             "com10", // multi-digit suffix
             "lpt99",
-            "coma", // letter-suffixed
+            "coma",        // letter-suffixed
+            "COM\u{2074}", // superscript four is not a Latin-1 digit
+            "CONERR$",     // not a console name `CreateFileW` documents
+            "CLOCK$",
+            "nul:stream", // a named stream is not the device
             "file.txt",
             "main.rs",
         ] {
@@ -2619,19 +2823,6 @@ mod tests {
                 name
             );
         }
-    }
-
-    #[test]
-    fn is_win32_reserved_device_handles_extensions_and_prefixes() {
-        // Extensions are ignored — `nul.txt` opens the device.
-        assert!(is_win32_reserved_device("nul.txt"));
-        assert!(is_win32_reserved_device("CON.bak"));
-        assert!(is_win32_reserved_device("com1.log"));
-        // Directory prefixes are also ignored — only the basename matters.
-        assert!(is_win32_reserved_device(r"subdir\nul"));
-        assert!(is_win32_reserved_device(r"D:\some\path\nul.txt"));
-        assert!(is_win32_reserved_device("subdir/nul"));
-        assert!(is_win32_reserved_device(r"\??\nul"));
     }
 
     #[test]

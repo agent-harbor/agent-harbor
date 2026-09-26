@@ -1579,13 +1579,19 @@ mod tests {
         let prev_home = std::env::var("AH_HOME").ok();
 
         unsafe { std::env::set_var("AH_SOCKET_DIR", "/custom/sockets") };
-        assert_eq!(default_uds_path(), PathBuf::from("/custom/sockets").join("acp.sock"));
+        assert_eq!(
+            default_uds_path(),
+            PathBuf::from("/custom/sockets").join("acp.sock")
+        );
 
         unsafe {
             std::env::remove_var("AH_SOCKET_DIR");
             std::env::set_var("AH_HOME", "/custom/ah-home");
         }
-        assert_eq!(default_uds_path(), PathBuf::from("/custom/ah-home").join("acp.sock"));
+        assert_eq!(
+            default_uds_path(),
+            PathBuf::from("/custom/ah-home").join("acp.sock")
+        );
 
         unsafe {
             match prev_sock_dir {

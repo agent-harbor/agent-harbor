@@ -3,10 +3,10 @@
 A flexible system for installing additional development tools and components during environment setup.
 
 > **Note.** This subsystem (historically "EXTRAS Framework") predates the
-> user-facing **Extras marketplace** and is unrelated to it. It is a
+> user-facing **Extensions marketplace** and is unrelated to it. It is a
 > build/provisioning mechanism driven by the `EXTRAS` environment variable; the
 > variable name is retained for backward compatibility. For the marketplace and
-> the plugin model, see [Plugin Framework](Plugin-Framework.md).
+> the extension model, see [Extensions](Extensions.md) and [Plugin Framework](Plugin-Framework.md).
 
 ## Quick Start
 

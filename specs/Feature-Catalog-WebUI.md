@@ -90,25 +90,24 @@ Once the user has reviewed and prioritized features:
 3. Acceptance criteria from feature files become verification entries in the corresponding milestone tasks.
 4. The `ah milestone create-from-features` command automates this mapping, producing `.milestones.org` files that respect the dependency ordering.
 
-## Extras & Marketplace (WebUI)
+## Extensions & Marketplace (WebUI)
 
-The WebUI surfaces [Extras](Extras.md) — the unified add-on unit bundling
+The WebUI surfaces [Extensions](Extensions.md) — the unified add-on unit bundling
 agent-affecting pieces (skills / MCP servers / credentials / agent plugins) and
 workspace UI surfaces (`[[ui_plugins]]`) — through an in-app Marketplace and
-per-scope configuration editors. These close the open EX5 GUI items over the
-unified model.
+per-scope configuration editors.
 
-> **Definitive UI source.** [Extras-Marketplace-WebUI.md](Extras-Marketplace-WebUI.md)
-> is the definitive specification for the Extras Marketplace WebUI — every
+> **Definitive UI source.** [Extensions-Marketplace-WebUI.md](Extensions-Marketplace-WebUI.md)
+> is the definitive specification for the Extensions Marketplace WebUI — every
 > screen, the exact REST endpoint each calls, the schema-driven forms, the
 > MVVM/state architecture, and the OSS/commercial gating boundary. This section
 > is a summary; that document governs on any conflict.
 >
 > **OSS/commercial boundary.** The marketplace **framework** is OSS-available in
-> the WebUI (single-tenant tenant-zero): browse/search, Extra detail, install +
-> enable/disable of free & OSS Extras, the schema-driven options editor, the
+> the WebUI (single-tenant tenant-zero): browse/search, Extension detail, install +
+> enable/disable of free & OSS Extensions, the schema-driven options editor, the
 > per-scope default editors, the launch toggle, the disabled card, and
-> self-hosted-admin catalog management. Only the **paid-Extra
+> self-hosted-admin catalog management. Only the **paid-Extension
 > purchase/entitlement flow** (Stripe) and the **multi-tenant admin** (tenants
 > other than the local one) are commercial-gated behind `PlatformOnly`. This
 > **re-gates** today's `portal/marketplace.tsx`, which currently wraps the whole
@@ -119,63 +118,63 @@ unified model.
 ### In-App Marketplace Browse & Install
 
 - The **Marketplace** view browses the offered catalog (the signed registry plus
-  the admin-managed offered set, served by `GET /api/v1/marketplace/extras`).
-  Each card renders the Extra's `title`, `readme` (long-form markdown),
+  the admin-managed offered set, served by `GET /api/v1/marketplace/extensions`).
+  Each card renders the Extension's `title`, `readme` (long-form markdown),
   description, version, and — as the trust/audit surface — its declared
   capabilities: which MCP servers, which credential scopes, which network egress
   hosts.
-- **Install in-product** lands both the Extra's agent pieces and its
-  `[[ui_plugins]]` under the **one install path**; the installed Extra then
-  appears in the effective default set and (for UI-plugin Extras) renders into
+- **Install in-product** lands both the Extension's agent pieces and its
+  `[[ui_plugins]]` under the **one install path**; the installed Extension then
+  appears in the effective default set and (for UI-plugin Extensions) renders into
   the WebUI surfaces the Plugin Framework defines.
 - An admin reloads the offered catalog live via the general admin-gated config
   reload (`POST /api/v1/config/reload`, its `marketplace` subsystem); the browse view
   reflects the added/removed diff without a server restart.
 
-### Per-Extra Options Editor (schema-driven form)
+### Per-Extension Options Editor (schema-driven form)
 
-The **first schema-driven form in the product**: the WebUI renders an Extra's
-`[[options]]` schema (returned by `GET /api/v1/extras/{name}`) into a typed form —
+The **first schema-driven form in the product**: the WebUI renders an Extension's
+`[[options]]` schema (returned by `GET /api/v1/extensions/{name}`) into a typed form —
 one control per option, typed `string` / `bool` / `int` / `enum` / `secret-ref`,
 enforcing `required` and `enum` constraints. A `secret-ref` option resolves to a
 vault credential picker rather than a plaintext field. Saving writes the stored
-option values at the chosen scope via `PUT /api/v1/extras/{name}/options`.
+option values at the chosen scope via `PUT /api/v1/extensions/{name}/options`.
 
 ### Per-Workspace / Per-Repository Default Editors with a Scope Picker
 
 - A **scope picker** (`tenant` / `team` / `workspace` / `repo`) selects which
-  enabled set is being edited. The editor toggles Extras into or out of that
+  enabled set is being edited. The editor toggles Extensions into or out of that
   scope's enabled set and edits their per-scope option overrides, writing the
-  `extras.<name>.enabled` (and `extras.<name>.options.<key>`) keys of the `extras`
-  config fragment via `PUT /api/v1/extras/defaults`.
+  `extensions.<name>.enabled` (and `extensions.<name>.options.<key>`) keys of the `extensions`
+  config fragment via `PUT /api/v1/extensions/defaults`.
 - Repository-scope enablement propagates to every workspace that includes the
   repo; the effective default for a task is the union of the tenant / team /
-  workspace / repo enabled Extras (a union by construction of the per-extra keys).
+  workspace / repo enabled Extensions (a union by construction of the per-extension keys).
 
-### Per-Task Extras Toggle in the Launch Dialog
+### Per-Task Extensions Toggle in the Launch Dialog
 
-The task-launch dialog gains a **session-affecting Extras toggle**: a checklist
-of the in-scope `affects_sessions = true` Extras, each toggled on/off for this
-task (mapping to the `CreateTaskRequest.extras` `with` / `without` selection,
-removals winning). Selecting an Extra expands its schema-driven options form for
-per-task option overrides. Per-role selection attaches Extras to a session-loop
+The task-launch dialog gains a **session-affecting Extensions toggle**: a checklist
+of the in-scope `affects_sessions = true` Extensions, each toggled on/off for this
+task (mapping to the `CreateTaskRequest.extensions` `with` / `without` selection,
+removals winning). Selecting an Extension expands its schema-driven options form for
+per-task option overrides. Per-role selection attaches Extensions to a session-loop
 role or review role.
 
-### Disabled-Extra Card & Remediation
+### Disabled-Extension Card & Remediation
 
-When an admin removes an offered Extra, dependent enablement rows transition to
-`state = disabled` (retained, not deleted). The WebUI renders the Extra as a
-**disabled card**: a session-affecting disabled Extra is shown greyed and is
-never injected; a `[[ui_plugins]]` disabled Extra renders the card **in place of
+When an admin removes an offered Extension, dependent enablement rows transition to
+`state = disabled` (retained, not deleted). The WebUI renders the Extension as a
+**disabled card**: a session-affecting disabled Extension is shown greyed and is
+never injected; a `[[ui_plugins]]` disabled Extension renders the card **in place of
 its live surface**, displaying the admin-supplied remediation — the
 `remediationFile` markdown when set, else the inline `remediation` string — so the
 user sees what to do rather than a broken panel.
 
 ## References
 
-- [Extras.md](Extras.md)
-- [Extras-Marketplace-WebUI.md](Extras-Marketplace-WebUI.md)
+- [Extensions.md](Extensions.md)
+- [Extensions-Marketplace-WebUI.md](Extensions-Marketplace-WebUI.md)
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
 - [Spec-Writing.md](Spec-Writing.md)
 - [Milestones-Files.md](Milestones-Files.md)
-- [Feature-Catalog.md (agent-facing spec)](../../ah-lib/specs/Feature-Catalog.md)
+- [Feature-Catalog.md (agent-facing spec)](../ah-lib/specs/Feature-Catalog.md)

@@ -13,11 +13,11 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Treat each Agent Harbor-supervised third-party agent session as a durable obligation: preserve its branch, history, launch recipe, native or remote session identity, runtime payload, desired state, and approved privileged prerequisites; salvage or fence and resume it after agent crashes, OOM kills, supervisor loss, planned maintenance, or host reboot; apply identical continuity, executor-assignment, and cleanup rules to developer- and agent-initiated live model switches, restart-backed agent/model transitions, executor migrations, and forks; and release an obligation only after durable completion proof or an authorized cancellation/deletion.
-  :related_specs: [[file:Agent-Session-Supervision.md][Agent Session Supervision]], [[file:ah-agent-record.md][Agent Recorder]], [[file:Formal/Agent-Session-Supervision/README.md][Agent Session Supervision Formal Model]], [[file:Privileged-Session-Prerequisites.md][Privileged Session Prerequisites]], [[file:Sandboxing/Sudo-Broker.md][Sudo Broker]], [[file:Sandboxing/Sudo-Broker.milestones.org][Sudo Broker Milestones]], [[file:Configuration.md][Configuration]], [[file:Task-Resource-Management.md][Task Resource Management]], [[file:Session-Lifecycle.md][Session Lifecycle]], [[file:RunningAgent.md][RunningAgent]], [[file:Session-Leadership-Migration.md][Session Leadership Migration]], [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:Agent-Time-Travel.md][Agent Time Travel]], [[file:REST-Service/API.md][REST Service API]], [[file:CLI.md][CLI]], [[file:Executor-Enrollment.md][Executor Enrollment]], [[file:Durable-Execution-State-and-HA.md][Durable Execution State and HA]], [[file:Daemon-Hot-Upgrades.md][Daemon Hot Upgrades]], [[file:Scenario-Format.md][Scenario Format]], [[file:Installed-Version-Activation.milestones.org][Installed Version Activation Milestones]], [[file:Agent-Session-Scheme-Support.milestones.org][Agent Session Scheme Support Milestones]]
+  :related_specs: [[file:../specs/Agent-Session-Supervision.md][Agent Session Supervision]], [[file:../specs/ah-agent-record.md][Agent Recorder]], [[file:../specs/Formal/Agent-Session-Supervision/README.md][Agent Session Supervision Formal Model]], [[file:../specs/Privileged-Session-Prerequisites.md][Privileged Session Prerequisites]], [[file:../specs/Sandboxing/Sudo-Broker.md][Sudo Broker]], [[file:Sandboxing/Sudo-Broker.milestones.org][Sudo Broker Milestones]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Task-Resource-Management.md][Task Resource Management]], [[file:../specs/Session-Lifecycle.md][Session Lifecycle]], [[file:../specs/RunningAgent.md][RunningAgent]], [[file:../specs/Session-Leadership-Migration.md][Session Leadership Migration]], [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:../specs/Agent-Time-Travel.md][Agent Time Travel]], [[file:../specs/REST-Service/API.md][REST Service API]], [[file:../specs/CLI.md][CLI]], [[file:../specs/Executor-Enrollment.md][Executor Enrollment]], [[file:../specs/Durable-Execution-State-and-HA.md][Durable Execution State and HA]], [[file:../specs/Daemon-Hot-Upgrades.md][Daemon Hot Upgrades]], [[file:../specs/Scenario-Format.md][Scenario Format]], [[file:Installed-Version-Activation.milestones.org][Installed Version Activation Milestones]], [[file:Agent-Session-Scheme-Support.milestones.org][Agent Session Scheme Support Milestones]]
   :END:
 
   This plan implements and verifies
-  [[file:Agent-Session-Supervision.md][Agent Session Supervision]]. That
+  [[file:../specs/Agent-Session-Supervision.md][Agent Session Supervision]]. That
   specification is authoritative for the obligation, state model, recovery
   selection, agent capability contract, continuation input, safety rules, and
   acceptance invariants. This file owns only current implementation gaps,
@@ -7565,23 +7565,23 @@
 
 * References
 
-  - [[file:Agent-Session-Supervision.md][Agent Session Supervision]] — Governing behavior, safety, and acceptance contract.
-  - [[file:Formal/Agent-Session-Supervision/README.md][Agent Session Supervision Formal Model]] — Executable finite-state abstraction and negative controls.
-  - [[file:Privileged-Session-Prerequisites.md][Privileged Session Prerequisites]] — Governing approval, privileged bootstrap/drop, readiness, crash, and environment-ordering contract.
-  - [[file:Sandboxing/Sudo-Broker.md][Sudo Broker]] — Governing per-session sudo authority and filesystem-daemon exclusion contract; its M9 correction is an external prerequisite for supervision M6.
-  - [[file:Configuration.md][Configuration]] — Exact =branch.ensure-privileged-session-prerequisites= schema and explain/approval surface.
-  - [[file:Task-Resource-Management.md][Task Resource Management]] — Resource intent, reconciliation, fencing, and branch lifetime.
-  - [[file:Session-Lifecycle.md][Session Lifecycle]] — Durable Session abstraction and delivery behavior.
-  - [[file:RunningAgent.md][RunningAgent]] — Ephemeral live-process and transport handle.
-  - [[file:Session-Leadership-Migration.md][Session Leadership Migration]] — Existing agent-initiated switch-os surface and handoff orchestration to adapt.
-  - [[file:3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]] — Existing SessionForker/writer conversion path to extend.
-  - [[file:Agent-Time-Travel.md][Agent Time Travel]] — Existing snapshot/moment branch behavior and UX.
-  - [[file:REST-Service/API.md][REST Service API]] — Existing branch/model routes and planned continuation operation contract.
-  - [[file:CLI.md][CLI]] — Existing developer branch and agent switch-os commands plus planned thin agent transition/fork clients.
-  - [[file:Executor-Enrollment.md][Executor Enrollment]] — Existing control RPCs and continuation-aware LaunchSession contract.
-  - [[file:Durable-Execution-State-and-HA.md][Durable Execution State and HA]] — Fleet leases, epochs, and takeover.
-  - [[file:Daemon-Hot-Upgrades.md][Daemon Hot Upgrades]] — Cooperative daemon handoff and salvage.
-  - [[file:Scenario-Format.md][Scenario Format]] — First-class fault injection/healing events, typed observation barriers, executor dispatch, and evidence receipts.
+  - [[file:../specs/Agent-Session-Supervision.md][Agent Session Supervision]] — Governing behavior, safety, and acceptance contract.
+  - [[file:../specs/Formal/Agent-Session-Supervision/README.md][Agent Session Supervision Formal Model]] — Executable finite-state abstraction and negative controls.
+  - [[file:../specs/Privileged-Session-Prerequisites.md][Privileged Session Prerequisites]] — Governing approval, privileged bootstrap/drop, readiness, crash, and environment-ordering contract.
+  - [[file:../specs/Sandboxing/Sudo-Broker.md][Sudo Broker]] — Governing per-session sudo authority and filesystem-daemon exclusion contract; its M9 correction is an external prerequisite for supervision M6.
+  - [[file:../specs/Configuration.md][Configuration]] — Exact =branch.ensure-privileged-session-prerequisites= schema and explain/approval surface.
+  - [[file:../specs/Task-Resource-Management.md][Task Resource Management]] — Resource intent, reconciliation, fencing, and branch lifetime.
+  - [[file:../specs/Session-Lifecycle.md][Session Lifecycle]] — Durable Session abstraction and delivery behavior.
+  - [[file:../specs/RunningAgent.md][RunningAgent]] — Ephemeral live-process and transport handle.
+  - [[file:../specs/Session-Leadership-Migration.md][Session Leadership Migration]] — Existing agent-initiated switch-os surface and handoff orchestration to adapt.
+  - [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]] — Existing SessionForker/writer conversion path to extend.
+  - [[file:../specs/Agent-Time-Travel.md][Agent Time Travel]] — Existing snapshot/moment branch behavior and UX.
+  - [[file:../specs/REST-Service/API.md][REST Service API]] — Existing branch/model routes and planned continuation operation contract.
+  - [[file:../specs/CLI.md][CLI]] — Existing developer branch and agent switch-os commands plus planned thin agent transition/fork clients.
+  - [[file:../specs/Executor-Enrollment.md][Executor Enrollment]] — Existing control RPCs and continuation-aware LaunchSession contract.
+  - [[file:../specs/Durable-Execution-State-and-HA.md][Durable Execution State and HA]] — Fleet leases, epochs, and takeover.
+  - [[file:../specs/Daemon-Hot-Upgrades.md][Daemon Hot Upgrades]] — Cooperative daemon handoff and salvage.
+  - [[file:../specs/Scenario-Format.md][Scenario Format]] — First-class fault injection/healing events, typed observation barriers, executor dispatch, and evidence receipts.
   - [[file:Installed-Version-Activation.milestones.org][Installed Version Activation Milestones]] — Existing service/runtime activation dependencies and guest proof.
   - [[file:Agent-Session-Scheme-Support.milestones.org][Agent Session Scheme Support Milestones]] — Prior native-session reader/writer and resume coverage.
-  - [[file:../../docs/contributors/Designing-Automated-Tests.md][Designing Automated Tests]] — Real-component boundary and unique-log policy.
+  - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing Automated Tests]] — Real-component boundary and unique-log policy.

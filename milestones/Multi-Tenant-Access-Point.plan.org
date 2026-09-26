@@ -413,7 +413,7 @@
        status: passing
        reviewed_by: Claude Opus 4.5
        review_date: 2026-02-08
-       report: [[file:../../M0-SEC-Security-Review-Report.md][M0-SEC Security Review Report]]
+       report: =M0-SEC-Security-Review-Report.md= (inline review below)
        checklist:
          - [X] Verify tenant_id is on all tables that contain tenant-specific data
          - [X] Verify no shared state between tenants in the schema design

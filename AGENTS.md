@@ -84,7 +84,7 @@ test categories and debugging failing tests
 ## Managing dependencies
 
 The development environment of this project is managed in a nix flake at the root of the repo.
-All development is expected to be done in a nix dev shell that can be entered with direnv.
+Run `repro allow` to authorize the flake environment loaded by the repro shell hook.
 The `just` command runner is configured to automatically execute all commands in the Nix dev shell.
 Python packages are typically added to the Nix flake.
 Node.js packages are managed with yarn in PnP mode. One exception is the Playwright package, for which we manage the browsers through the nix flake.

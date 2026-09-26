@@ -1683,6 +1683,7 @@ impl ah_notification_routing::NotificationRouter for MockNotificationRouter {
             kind: notif.kind,
             urgency: notif.urgency,
             source: notif.source.clone(),
+            trust: ah_notification_routing::model::Trust::External,
             payload: notif.payload.clone(),
             expect_response: notif.expect_response,
             response_schema: notif.response_schema.clone(),

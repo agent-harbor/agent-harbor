@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement all new CLI features documented in CLI.md: ah search, ah lint, ah milestone, ah workspace, ah voice, ah manager, ah task --voice-input, plus the ah server/ah executor enroll renames in code
-  :related_specs: [[file:../specs/CLI.md][CLI.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Agent-Memory.md][Agent-Memory.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Glossary.md][Glossary.md]]
+  :related_specs: [[file:../specs/CLI.md][CLI.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Agent-Memory.md][Agent-Memory.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Glossary.md][Glossary.md]]
   :END:
 
   The CLI-And-Architecture-Refactoring milestones updated all *specification documents*
@@ -474,7 +474,7 @@
     - [x] Implement =--fix= flag passthrough to sub-linters
     - [x] Implement =--format text|json= output
     - [x] Implement =ah milestone create <NAME>= with =--dir= and =--milestones= flags
-    - [x] Generate valid milestone file skeleton per [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] spec
+    - [x] Generate valid milestone file skeleton per [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] spec
     - [ ] Add integration tests
 
 *** Verification
@@ -1578,7 +1578,7 @@
    :END:
 
    Extend =ah-scenario-format= with the single-timeline role-tag model from the
-   [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified E2E Test Design]].
+   [[file:../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified E2E Test Design]].
 
 *** Deliverables
     - [X] Add optional =role: String= field to =TimelineEvent= (via =TaggedTimelineEvent= wrapper struct with =serde(flatten)=)
@@ -1731,7 +1731,7 @@
   - [[file:../specs/Manager-Agent.md][Manager-Agent.md]] — Manager Agent specification
   - [[file:../specs/Communication-Channels.md][Communication-Channels.md]] — Channel framework specification
   - [[file:../specs/Agent-Memory.md][Agent-Memory.md]] — Memory file specification
-  - [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] — Milestone file format
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] — Milestone file format
   - [[https://crates.io/crates/fastembed][fastembed on crates.io]] — Embedding model library
   - [[https://github.com/asg017/sqlite-vec][sqlite-vec]] — SQLite vector search extension
   - [[https://github.com/nickel-lang/rsdocs2docset][cairn-search reference]] — SQLite+FTS5+vec+RRF pattern

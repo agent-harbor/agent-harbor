@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Restructure CLI command surface, rename status files to milestone files, introduce workspace model, redesign agent memory as file-based, add ah search/ah milestone/ah manager/ah voice commands, align terminology across all specs
-  :related_specs: [[file:../specs/CLI.md][CLI.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Agent-Memory.md][Agent-Memory.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Glossary.md][Glossary.md]], [[file:../specs/Repository-Layout.md][Repository-Layout.md]]
+  :related_specs: [[file:../specs/CLI.md][CLI.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Agent-Memory.md][Agent-Memory.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Glossary.md][Glossary.md]], [[file:../specs/Repository-Layout.md][Repository-Layout.md]]
   :END:
 
   Agent Harbor's CLI surface, terminology, and workspace model need restructuring to
@@ -54,7 +54,7 @@
     - Terminology throughout all specs says "status file" and "status.org".
 
 *** Goal
-    - All files renamed to =.milestones.org= (see [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]).
+    - All files renamed to =.milestones.org= (see [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]).
     - Spec is =Milestone-Files.md=, linter is =ah lint=, Justfile target is =lint=.
     - All specs use "milestone file" terminology consistently.
 
@@ -313,7 +313,7 @@
 
 * References
   - [[file:../specs/CLI.md][CLI.md]] — Updated command tree
-  - [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] — Milestone file format specification (renamed from Status-Files.md)
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]] — Milestone file format specification (renamed from Status-Files.md)
   - [[file:../specs/Workspaces.md][Workspaces.md]] — Workspace model specification
   - [[file:../specs/Agent-Memory.md][Agent-Memory.md]] — File-based agent memory specification
   - [[file:../specs/Semantic-Index.md][Semantic-Index.md]] — Unified search with ah search command

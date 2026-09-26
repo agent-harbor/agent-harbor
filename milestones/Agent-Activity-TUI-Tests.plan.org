@@ -656,6 +656,6 @@
 * References
   - [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] - Product requirements
   - [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]] - Command tracing design
-  - [[file:../../../scripts/tui_mockup.py][scripts/tui_mockup.py]] - Visual reference implementation
-  - [[file:../../../crates/ah-tui/tests/agent_session_view_render.rs][agent_session_view_render.rs]] - Existing visual tests
-  - [[file:../../../crates/ah-tui/tests/agent_session_view_model.rs][agent_session_view_model.rs]] - Existing ViewModel tests
+  - [[file:../scripts/tui_mockup.py][scripts/tui_mockup.py]] - Visual reference implementation
+  - [[file:../crates/ah-tui/tests/agent_session_view_render.rs][agent_session_view_render.rs]] - Existing visual tests
+  - [[file:../crates/ah-tui/tests/agent_session_view_model.rs][agent_session_view_model.rs]] - Existing ViewModel tests

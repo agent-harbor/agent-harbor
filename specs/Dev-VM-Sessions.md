@@ -55,12 +55,12 @@ Evolves the existing `ah agent start --sandbox --sandbox-type vm` flow
   process reports recording events back via the existing AHR streaming
   protocol (POST `/api/v1/sessions/{id}/recording/append`), and
   credential setup reuses the `ah-agents` per-session HOME mechanism
-  ([`crates/ah-agents/src/credentials.rs`](../../crates/ah-agents/src/credentials.rs))
+  ([`crates/ah-agents/src/credentials.rs`](../crates/ah-agents/src/credentials.rs))
   against host paths mounted into the VM.
 
 The user-facing CLI does not change. What changes is the implementation
 of `crates/ah-cli/src/agent/start.rs::run_vm_task`, which today
-([line 4448](../../crates/ah-cli/src/agent/start.rs)) does:
+([line 4448](../crates/ah-cli/src/agent/start.rs)) does:
 
 1. Bootstrap `ah webui` in the VM
 2. POST a task to the VM's REST API
@@ -282,7 +282,7 @@ straight translation of that to the `VmOrchestrator` trait.
 helpers. These live wherever the unified-daemon implementation lands
 per Auto-Daemonization (today the implementation is partial — the
 `ah acp --daemonize=auto` lifecycle from
-[`crates/ah-cli/src/acp.rs:1148–1249`](../../crates/ah-cli/src/acp.rs)
+[`crates/ah-cli/src/acp.rs:1148–1249`](../crates/ah-cli/src/acp.rs)
 is the reference). At minimum we need a `current_port()` accessor
 that reads the daemon's PID file + port file.
 
@@ -296,7 +296,7 @@ mount paths to the standard ah-agents source paths.
 ## Path forward (implementation order)
 
 1. **Add Tart to `VmOrchestrator`**
-   ([`crates/ah-vm/src/backends/tart.rs`](../../crates/ah-vm/src/backends/tart.rs))
+   ([`crates/ah-vm/src/backends/tart.rs`](../crates/ah-vm/src/backends/tart.rs))
    — translate vm-harness's Tart backend. Unlocks `--vm-orchestrator tart`
    (auto-detect on macOS).
 2. **Daemon port discovery primitive** —
@@ -343,7 +343,7 @@ host-daemon model. The user-facing flags don't change.
   observer model whose output the daemon collects.
 - [CLI.md §VM Sandbox](CLI.md) — current user-facing flag set
   (preserved by this spec).
-- [`ah-lib/skills/Onboard-Project-VM.md`](../../ah-lib/skills/Onboard-Project-VM.md)
+- [`ah-lib/skills/Onboard-Project-VM.md`](../ah-lib/skills/Onboard-Project-VM.md)
   — how the underlying VM is provisioned (project-agnostic skill).
 - [`metacraft/ah-vm-image-templates/docs/layered-image-architecture.md`](https://github.com/agent-harbor/ah-vm-image-templates/blob/main/docs/layered-image-architecture.md)
   — what the AH base image must ship for this flow to work (Layer 2:

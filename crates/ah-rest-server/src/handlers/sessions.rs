@@ -2303,7 +2303,7 @@ async fn session_snapshot_records(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<Vec<FsSnapshotRecord>> {
-    let store = FsSnapshotStore::new(state.db.pool(), tenant_ctx);
+    let store = FsSnapshotStore::new(state.db.as_ref(), tenant_ctx);
     store
         .list_by_session(session_id)
         .await
@@ -2348,7 +2348,7 @@ async fn persist_timeline_snapshot_record(
         return Ok(());
     }
 
-    let store = FsSnapshotStore::new(state.db.pool(), tenant_ctx);
+    let store = FsSnapshotStore::new(state.db.as_ref(), tenant_ctx);
     let record = FsSnapshotRecord {
         id: 0,
         session_id: session_id.to_string(),

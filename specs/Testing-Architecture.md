@@ -9,7 +9,7 @@ This architecture complements and reuses the testing foundations from the TUI wo
 ### Involved Components
 
 - **AH CLI (`ah task`)**: Entry point under test. Behaviors and decision points follow the flow and rules in [CLI.md](CLI.md).
-- **Mock Agent**: Hidden agent kind launched via `--agent=mock` (test‑only); additional parameters forwarded with `--agent-flags "..."`. Capabilities and usage per [AGENTS.md](../../tests/tools/mock-agent/AGENTS.md).
+- **Mock Agent**: Hidden agent kind launched via `--agent=mock` (test‑only); additional parameters forwarded with `--agent-flags "..."`. Capabilities and usage per [AGENTS.md](../tests/tools/mock-agent/AGENTS.md).
 - **Scenario Files (Shared YAML)**: Drive inputs (flags, env, repo state), mock‑agent steps, snapshot labels, and expected artifacts. Shared across CLI E2E, TUI tests, WebUI tests, and mock API server (see [Scenario-Format.md](Scenario-Format.md)).
 - **Terminal Capture Harness**: vt100 parser + insta golden snapshots reused from TUI tests to record human‑readable "terminal screenshots" at labeled moments.
 - **Test‑Executor with RPC (test‑only)**: The test entry point - a process that sets up the terminal capture harness, launches ah task with the mock agent, provides an RPC endpoint which the mock-agent uses to notify the text-executor when a certain event in the scenario is reached. Once an event of interest is reached, the executor can verify the state of the file system (or other expected side-effects from the session), it can take a snapshot of the UI and compare it with a golden reference snapshot, etc.
@@ -30,7 +30,7 @@ This architecture complements and reuses the testing foundations from the TUI wo
 
 - Hidden agent type for test harnesses: `--agent=mock` (intentionally undocumented in help screens) launches the mock agent instead of real agents.
 - Pass‑through flags to agent binaries: `--agent-flags "..."` forwards additional parameters verbatim to the agent process, enabling scenario/behavior selection without polluting the AH flag space.
-- Test coverage uses the mock agent’s capabilities documented in `tests/tools/mock-agent/AGENTS.md` (see [AGENTS.md](../../tests/tools/mock-agent/AGENTS.md)).
+- Test coverage uses the mock agent’s capabilities documented in `tests/tools/mock-agent/AGENTS.md` (see [AGENTS.md](../tests/tools/mock-agent/AGENTS.md)).
 
 2. Terminal Capture and Golden Snapshots
 
@@ -132,6 +132,6 @@ Milestone TA‑3 — Remote Mode Surface with Mock API
 
 - CLI flow and behaviors: [CLI.md](CLI.md)
 - TUI testing foundations and status: [TUI.status.md](../milestones/TUI.status.md)
-- Mock agent test guide: [AGENTS.md](../../tests/tools/mock-agent/AGENTS.md)
+- Mock agent test guide: [AGENTS.md](../tests/tools/mock-agent/AGENTS.md)
 - Snapshot providers overview: [FS-Snapshots-Overview](FS-Snapshots/FS-Snapshots-Overview.md)
 - REST service contract (for TA‑3 scope): [REST-Service/API.md](REST-Service/API.md)

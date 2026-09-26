@@ -573,7 +573,7 @@ projects: ["acme/billing"]?, label: "my-laptop-codex" }`.
     region): a session whose owning token can no longer be confirmed valid
     is suspended, not continued. This mirrors the third-party relay's
     epoch-bump teardown (see
-    [Third-Party-Web-Integration.md → Revocation and grant epochs](../../platform/specs/Third-Party-Web-Integration.md#revocation-and-grant-epochs)).
+    [Third-Party-Web-Integration.md → Revocation and grant epochs](../platform/specs/Third-Party-Web-Integration.md#revocation-and-grant-epochs)).
     A regression test revokes a token mid-session and asserts the live
     session's transport is dropped and its in-flight action fails with
     `token_revoked` (not a normal completion).

@@ -35,7 +35,7 @@ Named, versioned confinement profiles (enforceable, conformance‑gated):
   network, or ptrace and are therefore not a sufficient boundary for untrusted-site-driven
   prompts). This is a **named, versioned** profile with **exact per-OS implementations** and
   a **required conformance artifact**; it enforces the concrete minimum profile mandated by
-  [Third-Party-Web-Integration.md → Host-execution confinement for third-party grants](../../platform/specs/Third-Party-Web-Integration.md#host-execution-confinement-for-third-party-grants):
+  [Third-Party-Web-Integration.md → Host-execution confinement for third-party grants](../platform/specs/Third-Party-Web-Integration.md#host-execution-confinement-for-third-party-grants):
   - **No host home / user-profile mount** — `$HOME`, `~/.ssh`, `~/.aws`, keychains and
     other user profiles are not present in the sandbox filesystem view.
   - **Scratch-only filesystem** — fresh ephemeral writable scratch + read-only minimal
@@ -44,12 +44,12 @@ Named, versioned confinement profiles (enforceable, conformance‑gated):
   - **Brokered egress only** — no direct network; all outbound traffic goes through the
     credential broker/egress proxy allowlist; no local-network/link-local/loopback
     reachability. On Linux, the per-host slice of this design is already realized for
-    third-party Extras via a **DNS-informed dynamic egress allowlist** running inside the
-    session network namespace: an in-netns filtering DNS resolver admits only the Extra's
+    third-party Extensions via a **DNS-informed dynamic egress allowlist** running inside the
+    session network namespace: an in-netns filtering DNS resolver admits only the Extension's
     declared MCP hosts and populates an nftables deny-by-default `output` chain's dynamic
     timeout sets on each resolution (tracking CDN IP rotation) — the `toFQDN` / `dns+nft`
-    pattern; see [Extras.md](Extras.md) §"Network egress for third-party Extras" and EX8b
-    in [Extras.milestones.org](../milestones/Extras.milestones.org). The full brokered-egress tier
+    pattern; see [Extensions.md](Extensions.md) §"Network egress for third-party Extensions" and EX8b
+    in [Extensions milestones](../milestones/2026-09-25-Extensions.milestones.org). The full brokered-egress tier
     remains the transparent **SNI-inspecting proxy** in the netns, which closes the residual
     (DNS-based filtering does not verify the TLS SNI actually sent).
   - **No inherited credentials or ambient authority**; **no cross-process reach** — no

@@ -2835,13 +2835,16 @@ impl SandboxRunArgs {
                 // by at most ~6 % and by nothing at all in a contention-matched
                 // micro-benchmark. The escape census (research log, 2026-09-23)
                 // found why, and it is not that the traffic is invisible to
-                // hooks: most of what the redirect taxes is the shim's OWN
+                // hooks: most of what the redirect taxed was the shim's OWN
                 // classifier I/O — `canonicalize_for_daemon`'s
-                // `GetLongPathNameW` walks every ancestor of every path it
-                // classifies, through the map, before the respelling runs —
-                // and respelling only the final call leaves that walk in
-                // place. Turning a mechanism on by default for an effect inside
-                // the noise would be shipping on a hypothesis.
+                // `GetLongPathNameW` walked the ancestors of every path it
+                // classified, through the map, before the respelling ran —
+                // and respelling only the final call left that walk in place.
+                // That walk is gone since 2026-09-24 (the shim's
+                // `windows/short_names.rs`), so the respelling is worth
+                // re-measuring; until it has been, turning a mechanism on by
+                // default for an effect inside the noise would be shipping on
+                // a hypothesis.
                 //
                 // Two further gates, both about not leaking the permission
                 // where it would be unsafe or meaningless:

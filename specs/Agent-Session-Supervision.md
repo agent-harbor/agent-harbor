@@ -29,7 +29,7 @@ only need AH to reconnect.
 
 This specification defines the desired behavior. The implementation and
 verification sequence lives in
-[Agent-Session-Supervision.milestones.org](Agent-Session-Supervision.milestones.org).
+[Agent-Session-Supervision.milestones.org](../milestones/Agent-Session-Supervision.milestones.org).
 
 ## Relationship to resource and session lifetime
 
@@ -866,7 +866,7 @@ joined. Lower-layer fixtures alone are not shared-service integration proof.
 The production AH installation starts the supervising daemon automatically at
 user login or system startup, as appropriate to the installation mode. Linux
 systemd units and macOS launch agents restart it after failure. Windows uses a
-service or scheduled/background mechanism that supervises `ah daemon serve`,
+service or scheduled/background mechanism that supervises `ah server serve`,
 not merely executor enrollment. Native packages, Home Manager/NixOS, macOS,
 Windows, containers, and hosted deployments must all declare who owns daemon
 startup and restart.
@@ -1227,7 +1227,7 @@ suite plus affected concrete campaigns to run again.
 ## 13. Verification requirements
 
 Tests follow
-[Designing Automated Tests](../../docs/contributors/Designing-Automated-Tests.md):
+[Designing Automated Tests](../docs/contributors/Designing-Automated-Tests.md):
 integration and end-to-end tests run the real AH CLI, daemon, REST server,
 database, recorder, workspace provider, service boundary, third-party agent
 binary, process tree, and filesystem. **Only the LLM API is mocked**, using the

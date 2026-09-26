@@ -47,6 +47,13 @@ ah-ipc = { workspace = true }
 # crate's Cargo.toml): `bind_current_process_to_device_map` is called from
 # this cdylib's DLL entry point, under the loader lock.
 ah-win-device-map = { workspace = true }
+# Machine/architecture classification for the § 5.8 fail-closed process
+# gate. Dependency-free like `ah-win-device-map`, so it is safe to link into
+# this cdylib whose DLL entry point runs under the loader lock.
+ah-win-image = { workspace = true }
+# The 8.3 short-name rule for path classification, shared with the WinFsp
+# adapter so both enforce § 5.2 against the same resolved spelling.
+ah-win-short-names = { workspace = true }
 detours-rs = "0.2.0"
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",

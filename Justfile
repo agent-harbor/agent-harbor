@@ -921,6 +921,14 @@ test-fleet-connect-e2e *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
+# GOSTI2/AH1 gate `t_ah_creates_vm_via_gosti` plus the stub-level crud
+# contract test and the binding's unit tests. Drives GostiOrchestrator (local
+# subprocess AND `vm-harness serve`) against the Nix-pinned gosti binary on its
+# deterministic mock backend. AH_REQUIRE_GOSTI_FIXTURE=1 turns a missing
+# `vm-harness-fixture` into a failure instead of a recorded skip.
+test-gosti-binding *args: clean-ci-skipped-tests
+    AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)" {{args}}'
+
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
 # BuildKit, the preloaded Git-capable base, a build, cache reuse, or cleanup is
@@ -3594,6 +3602,11 @@ test-attic-workflow-contract:
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
 
+# Validate that every workflow job running yarn checks out the private
+# submodules with a scoped, read-only, unpersisted App token.
+test-private-submodule-checkout-contract:
+    @bash "{{root-dir}}/tests/private-submodule-checkout-contract-test"
+
 # Prove the stray-test-binary reaper cannot shoot a live test run.
 #
 # The property is asymmetric: a missed stray costs some disk until the next
@@ -5424,6 +5437,23 @@ test-embed-protocol:
     cd js-libs/embed-protocol && node ../../node_modules/vitest/vitest.mjs run
     cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
 
+# Run the @agent-harbor/embed suite (TPWI M13).
+#
+# This package is the SITE-facing embed SDK: the typed state machine and its
+# nine-code error taxonomy, grant restore by client class, and the site-side
+# enforcement layer that freezes the tool manifest. Its named verification entry
+# is `t_sdk_state_machine_contract`.
+#
+# Two runners, for the same reason `test-embed-protocol` has two: vitest for the
+# runtime behaviour, and `tsc -p tsconfig.tests.json` because the tests are
+# outside the build tsconfig's `rootDir` and would otherwise be type-checked by
+# nothing — and because the state machine's contract is partly a TYPE claim
+# (`outcomeFor` is an exhaustive switch, so an error code added without an
+# outcome is a compile error rather than a runtime one).
+test-embed:
+    cd js-libs/embed && node ../../node_modules/vitest/vitest.mjs run
+    cd js-libs/embed && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
+
 # Run the loop-mode E2E matrix: every loop mode through the real `ah` binary AND
 # the real agent CLI, with only the LLM provider mocked by `llm-api-proxy
 # test-server`. The agents do not share an argv contract — nor even an API
@@ -5492,6 +5522,7 @@ test-milestones-file:
 test-typescript: build-loop-driver
     just test-workflow-sdk
     just test-embed-protocol
+    just test-embed
     just test-sdk
     just test-loop-driver
     just test-ah-lib

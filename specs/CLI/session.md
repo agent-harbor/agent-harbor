@@ -24,11 +24,9 @@ OPTIONS
   --remote-server <NAME|URL>  Target remote server
 ```
 
-When `--remote-server` and REST target configuration are omitted, REST-backed
-`ah session` commands discover the local daemon from the active daemon PID file
-and use its advertised REST endpoint. If the PID file/socket is missing or
-stale, they start the per-user daemon with the same auto-daemonization path used
-by task-starting commands and then retry discovery.
+Under auto-daemonization, `ah session` commands (`list`, `view`, `attach`, `stop`, `prompt`, `diff`, `timeline`) connect to the local resident daemon via its local control socket (`control_sock`). If the daemon is not running, it is auto-spawned on demand.
+
+In Connected Servers Mode (with one or more servers configured under `[servers.<name>]`), the local daemon maintains persistent connections to all upstream servers and tracks an in-memory session routing table. When a command references a `SESSION_ID`, the local daemon automatically determines whether the session is workstation-local or belongs to an upstream server, transparently brokering the operation upstream without requiring the user to specify `--server` or `--api-base-url`. When listing sessions, the daemon federates listings across all connected servers and local storage.
 
 SESSION IDENTIFIERS:
 
@@ -417,6 +415,34 @@ ah session cancel <SESSION_ID> [--reason <TEXT>] [--remote-server <URL>]
 `resume --message` is explicitly planned, not implemented: the current REST
 resume endpoint has no message body. Resume first, then use `ah session prompt`.
 
+**Resuming Agent-Native Sessions:**
+When `<SESSION_ID>` corresponds to an external agent-native session discovered via federated search (e.g. Claude Code or Codex), `ah session resume` routes the execution request to the target executor where the session file resides. It invokes the native agent with the existing session directory or attaches Agent Harbor's supervisor (`ah agent record`) to capture subsequent turns into AHR.
+
+### ah session search
+
+```text
+ah session search [OPTIONS] <QUERY>
+
+DESCRIPTION
+  Federated search across all local, server-hosted, and executor-hosted agent sessions.
+  Discovers both Agent Harbor sessions and external 3rd-party agent-native sessions
+  (Claude Code, Codex, OpenCode, Goose, Gemini, etc.).
+
+  Operates symmetrically online and offline: when run on a standalone workstation without
+  upstream servers (or when offline), it searches the local node, discovering both local
+  Agent Harbor sessions and workstation agent-native session files with full parity.
+
+OPTIONS
+  --agent <AGENT>            Filter by agent type (e.g. claude-code, codex, opencode)
+  --server <NAME|all|none>   Target specific upstream server, all, or none for local-only (default: all)
+  --executor <NAME|all>      Target specific executor or all (default: all)
+  --include-native <BOOL>    Include external agent-native sessions (default: true)
+  --limit <N>                Maximum results (default: 20)
+  --format <text|json>       Output format (default: text)
+```
+
+See [Federated Session Search](../Federated-Session-Search.md) for full protocol details.
+
 ### ah session files/file/diff
 
 ```text
@@ -436,16 +462,25 @@ ah session snapshots <SESSION_ID> [--branchable <BOOL>] [--limit <N>] [--remote-
 ah session snapshot <SESSION_ID> [--label <TEXT>] [--description <TEXT>] [--remote-server <URL>]
 ah session moment <SESSION_ID> [--label <TEXT>] [--description <TEXT>] [--type <TYPE>] [--remote-server <URL>]
 ah session seek <SESSION_ID> [--ts <SECONDS> | --fs-snapshot <ID> | --snapshot <ID> | --moment <ID>] [--remote-server <URL>]
-ah session branch <SESSION_ID> [--snapshot <ID> | --moment <ID>] [--name <NAME>] [--message <TEXT>] [--remote-server <URL>]
-ah session branch-from-session <SESSION_ID> [--ts <SECONDS> | --fs-snapshot <ID> | --snapshot <ID> | --moment <ID>] [--name <NAME>] [--message <TEXT>] [--auto-summarize <BOOL>] [--remote-server <URL>]
+ah session branch <SESSION_ID> [--snapshot <ID> | --moment <ID>] [--name <NAME>] [--message <TEXT>] [--agent <AGENT>] [--no-snapshot-warning] [--remote-server <URL>]
+ah session branch-from-session <SESSION_ID> [--ts <SECONDS> | --fs-snapshot <ID> | --snapshot <ID> | --moment <ID>] [--name <NAME>] [--message <TEXT>] [--auto-summarize <BOOL>] [--no-snapshot-warning] [--remote-server <URL>]
 ah session branches <SESSION_ID> [--remote-server <URL>]
 ah session summarize <SESSION_ID> [--prompt <TEXT>] [--max-length <N>] [--style <STYLE>] [--remote-server <URL>]
 ah session recording <SESSION_ID> [--start-time <SECONDS>] [--end-time <SECONDS>] [--remote-server <URL>]
 ```
 
-These commands reflect the current M10-M12 timeline and time-travel REST
-surface. They fork sessions from stable moments/snapshots rather than reviving
-older PR #420 local-session shapes.
+These commands reflect the current timeline and time-travel REST surface. They fork sessions from stable moments/snapshots rather than reviving older local-session shapes.
+
+#### Branching / Forking Agent-Native Sessions
+
+When branching or forking an `agent_native` session discovered via federated search, the session is treated as a regular session **without filesystem snapshots**. Because the external agent ran outside Agent Harbor, past filesystem states at historical turns cannot be restored.
+
+- **Mandatory Disclaimer**: The CLI displays a prominent warning banner:
+  > `⚠️ WARNING: Forking from an external native agent session (<agent>).`
+  > `Historical filesystem snapshots are unavailable; the current workspace state will be used.`
+- **Confirmation**: Interactive CLI prompts for confirmation (`[y/N]`).
+- **Non-Interactive Bypass**: For scripts and automation, `--no-snapshot-warning` or `--yes` (`-y`) acknowledges the warning without prompting.
+- **Child Session Behavior**: The child session imports the full conversation history from the native session up to the fork point. Subsequent operations in the child session are fully snapshotted with AgentHarborFS and recorded in AHR.
 
 `ah session attach <SESSION_ID>` and `ah session run <SESSION_ID> <PROCESS>` are
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do

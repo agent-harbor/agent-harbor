@@ -219,7 +219,7 @@ ide-plugins/emacs/
 
 ### REST client [status:proposed]
 
-Built on [`plz.el`](https://github.com/alphapapa/plz.el) (preferred for its `curl` backend and JSON support). All endpoints from [`@agent-harbor/rest-client`](../../../js-libs/rest-client/) re-implemented as Elisp wrappers. Types are `cl-defstruct`s mirroring the REST schema.
+Built on [`plz.el`](https://github.com/alphapapa/plz.el) (preferred for its `curl` backend and JSON support). All endpoints from [`@agent-harbor/rest-client`](../../js-libs/rest-client/) re-implemented as Elisp wrappers. Types are `cl-defstruct`s mirroring the REST schema.
 
 ### SSE client [status:proposed]
 
@@ -416,7 +416,7 @@ Same coverage target as the VS Code spec (≥ 90 %). Authored in TypeScript; gen
 
 ### Layer 2 — Scenario-driven end-to-end tests with `tui-testing` [status:proposed]
 
-The MVP test framework for layer 2 is the in-repo **[`tui-testing`](../../../crates/tui-testing/)** crate spawning `emacs -nw` (or `emacsclient -t` against a test-daemon) in a controlled PTY, driven by **scenario YAML files** loaded into the [`LlmMockServer`](../../../crates/llm-api-proxy/) — mirroring the project's [Unified E2E pattern](../../../tests/unified-e2e/Unified-E2E-Test-Design.md). The harness starts a real `ah webui` daemon plus a real `LlmMockServer` plus optional fleet executors, posts one kick-off prompt, and then **only drives the editor and asserts on the rendered surface**. All agent activity the editor consumes is produced by real production code reacting to the scripted LLM responses.
+The MVP test framework for layer 2 is the in-repo **[`tui-testing`](../../crates/tui-testing/)** crate spawning `emacs -nw` (or `emacsclient -t` against a test-daemon) in a controlled PTY, driven by **scenario YAML files** loaded into the [`LlmMockServer`](../../crates/llm-api-proxy/) — mirroring the project's [Unified E2E pattern](../../tests/unified-e2e/Unified-E2E-Test-Design.md). The harness starts a real `ah webui` daemon plus a real `LlmMockServer` plus optional fleet executors, posts one kick-off prompt, and then **only drives the editor and asserts on the rendered surface**. All agent activity the editor consumes is produced by real production code reacting to the scripted LLM responses.
 
 #### Shared infrastructure with the Vim extension
 
@@ -551,7 +551,7 @@ Scenarios live in `tests/ide-e2e/scenarios/` (cross-language, shared with Vim an
 
 - The seeded workspace (specs, memory files, milestone files).
 - The fleet executor topology (often empty — most editor tests don't need fleet).
-- The role-tagged LLM-response timeline (Manager → Implementer → Coordinator → Reviewer → Supervisor, mirroring the [Unified E2E pattern](../../../tests/unified-e2e/Unified-E2E-Test-Design.md)).
+- The role-tagged LLM-response timeline (Manager → Implementer → Coordinator → Reviewer → Supervisor, mirroring the [Unified E2E pattern](../../tests/unified-e2e/Unified-E2E-Test-Design.md)).
 - Test-orchestrator hooks: when to expect a feedback request, when the user's presence changes, etc.
 
 The same YAML files drive the Vim and VS Code test suites, so adding a scenario benefits all three.

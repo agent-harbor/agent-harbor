@@ -35,7 +35,7 @@ This feature builds on the response interception already required by
 by [Outbound Secret Shielding](Outbound-Secret-Shielding.md), and the
 complete-tool-call gate specified by
 [Proxy-Driven Command Routing](Proxy-Driven-Command-Routing.md). Programmable
-rules use the existing [Extras](Extras.md) installation and enablement model,
+rules use the existing [Extensions](Extensions.md) installation and enablement model,
 but have a dedicated response-correction protocol rather than extending the
 UI-focused [Plugin Framework](Plugin-Framework.md) wire contract.
 
@@ -344,28 +344,28 @@ returns a typed decision; only the core may apply that decision, authorize the
 result, update the ledger, register the effective action, and encode
 provider-shaped bytes.
 
-The external v1 ABI is a dedicated Active Proxy protocol. It reuses the Extras
+The external v1 ABI is a dedicated Active Proxy protocol. It reuses the Extensions
 marketplace, signed/content-addressed packages, configuration-backed enablement,
 per-part capability grants, per-plugin update policies, pending-update Inbox
 reconciliation, and version-negotiation discipline. It does **not** add
 response mutation to the frozen, trusted-ish, UI-oriented Plugin Protocol. An
-Extra may declare one or more `[[active_proxy_plugins]]` parts, each referencing
+Extension may declare one or more `[[active_proxy_plugins]]` parts, each referencing
 a package-relative Active Proxy plugin manifest. Such a part always derives
 `affects_sessions = true` and is separately visible in the install grant.
-Installing or enabling the Extra does not enable correction: the session must
+Installing or enabling the Extension does not enable correction: the session must
 also opt into an Active Proxy mode and explicitly select that plugin and its
 rule IDs.
 
-Active Proxy plugins use the same `ah extras` CLI, REST service, Marketplace
+Active Proxy plugins use the same `ah extensions` CLI, REST service, Marketplace
 catalog, signature and content-address verification, enablement resolution,
 options, entitlement, revocation, update, removal, and remediation flows as
-every other Extra part. There is no Active-Proxy-only installer or plugin store.
+every other Extension part. There is no Active-Proxy-only installer or plugin store.
 Installation validates every part before publishing any of them to a runtime;
 an unsupported plugin-part type or invalid Active Proxy manifest rejects the
 whole install instead of being ignored or partially installed. Installation
 does not execute plugin code or run author-supplied install scripts.
 
-The Extra manifest is the type-routing envelope:
+The Extension manifest is the type-routing envelope:
 
 ```toml
 name = "environment-corrections"
@@ -382,32 +382,32 @@ protocol range, package-relative platform entrypoints and their digests,
 minimum host version, supported item kinds, roles, rule IDs and revisions,
 static applicability filters, read/write sets, brokered capability requests,
 determinism/idempotence claims, concurrency contract, requested resource
-ceilings, and supported platforms. The Marketplace and `ah extras info` render
+ceilings, and supported platforms. The Marketplace and `ah extensions info` render
 these as code-execution and response-mutation grants before installation.
 Executable paths, arguments, digests, and maximum capabilities are frozen from
-the verified package and trusted policy; Extra options may select only fields
+the verified package and trusted policy; Extension options may select only fields
 the part manifest explicitly marks configurable.
 
 An Active Proxy part is always **capability-bearing** and session-affecting. The
-legacy Extras/API `privileged` summary therefore reports `true`, but that value
+Extensions/API `privileged` summary therefore reports `true`, but that value
 is only an install-time warning and lower-trust enablement clamp; it grants no
 authority. The installer records explicit scopes for provider-item inspection,
 declared response fields, mutation targets, brokered facilities, and process
 execution. The plugin receives only their effective intersection under the
-shared [Extras capability model](Extras.md#capability-bearing-parts-and-grants).
-An explicit `affects_sessions = false` declaration on an Extra containing one
-is invalid, not an override. A single Extra may contain UI, agent-native, and
+shared [Extensions capability model](Extensions.md#capability-bearing-parts-and-grants).
+An explicit `affects_sessions = false` declaration on an Extension containing one
+is invalid, not an override. A single Extension may contain UI, agent-native, and
 Active Proxy parts; the one enablement record applies to the package, while each
 part is routed to its type-specific runtime and grant boundary.
 
 Active Proxy plugins use the same three per-plugin update policies as every
-other Extra plugin. Their signed requested envelope includes item kinds,
+other Extension plugin. Their signed requested envelope includes item kinds,
 provider-content read scopes, mutation targets/write sets, brokered executables,
 plaintext access, and ambient process facilities, so a change to any of these is
 a capability change for `auto-update-only-with-the-same-capabilities`. Under
 `auto-update-always`, new requests are still bounded by trusted Active Proxy
 policy and host confinement support. A blocked candidate becomes the shared
-level-triggered `ExtraUpdateAvailable` condition; Active Proxy adds no private
+level-triggered `ExtensionUpdateAvailable` condition; Active Proxy adds no private
 updater or notification path. Exact-candidate suppression never changes the
 installed session plan, and a newer candidate surfaces again.
 
@@ -427,7 +427,7 @@ embed independent `PluginHost` instances with type-specific runtime adapters.
 Active Proxy item evaluation MUST NOT be multiplexed through the daemon's host,
 through the UI Plugin Protocol, or through a global manager request queue.
 
-The Extras/plugin manager owns catalog discovery, type-aware manifest
+The Extensions/plugin manager owns catalog discovery, type-aware manifest
 validation, install/enable/update/remove/revoke state, grants, compatibility,
 effective-set resolution, and production of an immutable session launch plan.
 The launch plan names exact package and executable digests, protocol range,
@@ -1220,7 +1220,7 @@ permission, plugin identity/digest, plugin capability grants, failure policy,
 and plaintext capture are security-critical values subject to the monotonic
 policy floor. `ah config --explain-security` must show the requested and
 effective values. `off` starts no plugin process and adds no Active Proxy item
-buffering; an installed Extra is not implicit authorization to leave `off`.
+buffering; an installed Extension is not implicit authorization to leave `off`.
 
 ## Provider qualification and evidence requirements
 
@@ -1310,10 +1310,10 @@ parallel calls, cancellation, unknown events, malformed JSON, compression, and
 disconnects. Unchanged fixtures must round-trip byte-for-byte where the protocol
 permits it.
 
-### Extras management integration tests
+### Extensions management integration tests
 
-Tests publish a signed fixture Extra containing UI, agent-native, and Active
-Proxy parts into the ordinary local Marketplace, then drive the real `ah extras`
+Tests publish a signed fixture Extension containing UI, agent-native, and Active
+Proxy parts into the ordinary local Marketplace, then drive the real `ah extensions`
 install/info/enable/update/revoke/remove flows. They assert:
 
 - the closed part discriminator routes each part only to its declared runtime;
@@ -1322,7 +1322,7 @@ install/info/enable/update/revoke/remove flows. They assert:
   before installation;
 - one invalid, unknown, incompatible, duplicate, or path-escaping part rejects
   the entire multi-part install without executing code;
-- Extra enablement alone cannot evaluate an item; independent session mode and
+- Extension enablement alone cannot evaluate an item; independent session mode and
   rule selection are required;
 - the manager emits a digest-pinned immutable session plan, ordinary updates
   affect new sessions only, and emergency revocation follows the active lease
@@ -1386,9 +1386,9 @@ MITM. The foreground instance routes only the configured inference endpoints to
 the scenario server; unexpected egress fails the test. Both proxy processes are
 health-checked, bounded by watchdogs, and reaped on every exit path.
 
-Before launch, the harness publishes and installs the pilot plugin Extras
+Before launch, the harness publishes and installs the pilot plugin Extensions
 through the ordinary signed local Marketplace, enables them through the normal
-effective Extra resolver, and independently opts the session into the selected
+effective Extension resolver, and independently opts the session into the selected
 Active Proxy rules. It never supplies a test-only executable path to the proxy.
 
 The foreground Active Proxy and scenario backend use independent request logs.
@@ -1553,7 +1553,7 @@ derived from those captures.
   rollback, and equivalent native-hook detection have automated regression
   coverage.
 - Pilot plugins are installed, enabled, resolved, version-pinned, updated, and
-  revoked through the ordinary Extras/Marketplace management plane; no
+  revoked through the ordinary Extensions/Marketplace management plane; no
   executable-path side channel is required.
 - A hung or flooding plugin cannot backpressure another plugin or session, and
   an ordered same-item dependency pays no more than the offending stage's
@@ -1580,7 +1580,7 @@ derived from those captures.
 - [Proxy-Driven Command Routing](Proxy-Driven-Command-Routing.md)
 - [AHR Event Fusion](AHR-Event-Fusion.md)
 - [Configuration](Configuration.md)
-- [Extras](Extras.md)
+- [Extensions](Extensions.md)
 - [Plugin Framework](Plugin-Framework.md)
 - [Agent Messaging and Presence Adapters](Agent-Messaging-and-Presence-Adapters.md)
 - [JSON-RPC 2.0](https://www.jsonrpc.org/specification)

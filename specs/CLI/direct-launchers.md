@@ -105,30 +105,30 @@ COMMON OPTIONS
   --discord               Discord messaging
   --teams                 Microsoft Teams messaging
 
-  Extras (named bundles of skills + MCP servers + plugins + credentials + UI
-  surfaces — see Extras.md):
-  --with <EXTRA>[:KEY=VALUE]
-                          Add a named session-affecting Extra for this launch
+  Extensions (named bundles of skills + MCP servers + plugins + credentials + UI
+  surfaces — see Extensions.md):
+  --with <EXTENSION>[:KEY=VALUE]
+                          Add a named session-affecting Extension for this launch
                           (repeatable), on top of the union of the tenant / team /
-                          workspace / repo enabled Extras (the merged
-                          `extras.*.enabled` keys). An optional
-                          `:key=value` (repeatable per Extra) sets a per-task
+                          workspace / repo enabled Extensions (the merged
+                          `extensions.*.enabled` keys). An optional
+                          `:key=value` (repeatable per Extension) sets a per-task
                           option value, layered over the resolved scope options
                           for this one task and validated against the manifest's
                           `[[options]]` schema.
-  --without <EXTRA>       Remove a named Extra for this launch (repeatable);
+  --without <EXTENSION>   Remove a named Extension for this launch (repeatable);
                           removals always win. Also accepted by `ah agent start`.
-  --role-with <ROLE>:<EXTRA>[:KEY=VALUE]
-                          Attach a session-affecting Extra to a specific role — a
+  --role-with <ROLE>:<EXTENSION>[:KEY=VALUE]
+                          Attach a session-affecting Extension to a specific role — a
                           session-loop sub-agent (`planning`, `implementation`,
                           `reviewer`, …) or a review role. The role's effective
                           set is `UNION(task session-affecting set, role set)`;
-                          repeatable. Only `affects_sessions = true` Extras are
-                          eligible per-role. Review-role Extras may instead be
-                          declared as the `extras` / `with` / `without` fields on
+                          repeatable. Only `affects_sessions = true` Extensions are
+                          eligible per-role. Review-role Extensions may instead be
+                          declared as the `extensions` / `with` / `without` fields on
                           a `[[review_agents]]` entry in `.agents/config.toml`.
-  --role-without <ROLE>:<EXTRA>
-                          Remove a named Extra from a role's set (repeatable);
+  --role-without <ROLE>:<EXTENSION>
+                          Remove a named Extension from a role's set (repeatable);
                           removes from that role's union.
 
 EXAMPLES
@@ -153,13 +153,13 @@ EXAMPLES
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto
 
-  # Launch Claude with the figma-wireframing Extra for this task only
+  # Launch Claude with the figma-wireframing Extension for this task only
   ah claude --with figma-wireframing "Wireframe the pricing page"
 
-  # Set a per-task option value on an Extra for this launch
+  # Set a per-task option value on an Extension for this launch
   ah claude --with repo-stats:window=90d "Summarize this quarter's throughput"
 
-  # Give the reviewer role its own Extra for this launch
+  # Give the reviewer role its own Extension for this launch
   ah claude --role-with reviewer:spec-review "Implement and review the change"
 ```
 

@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Build three TypeScript agent harnesses (coding, delegating, manager) with ACP hybrid client/server mode and full event pipeline integration
-  :related_specs: [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/ACP.md][ACP.md]]
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Manager-Agent.md][Manager-Agent.md]], [[file:../specs/ACP.md][ACP.md]]
   :END:
 
   Agent Harbor needs three TypeScript harness types driven by cloud LLMs or any

@@ -183,12 +183,12 @@ mock-agent --scenario capability_test.yaml --capabilities '{"loadSession":true,"
 
 #### Core ACP Message Round-trip Tests
 
-- [x] `test_initialize_request_response_mapping` - Verifies scenario `initialize` events properly map to ACP `initialize` requests and responses ([../resources/acp-specs/docs/protocol/initialization.mdx](../resources/acp-specs/docs/protocol/initialization.mdx))
-- [x] `test_session_new_request_response_mapping` - Verifies scenario configuration properly maps to ACP `session/new` method calls and responses ([../resources/acp-specs/docs/protocol/session-setup.mdx#creating-a-session](../resources/acp-specs/docs/protocol/session-setup.mdx#creating-a-session))
-- [x] `test_session_load_optional_mapping` - Verifies `sessionStart` boundary markers and historical/live event separation for ACP `session/load` method calls when `loadSession` capability is enabled ([../resources/acp-specs/docs/protocol/session-setup.mdx#loading-sessions](../resources/acp-specs/docs/protocol/session-setup.mdx#loading-sessions))
-- [x] `test_session_prompt_content_mapping` - Verifies `userInputs` scenario events map correctly to ACP `session/prompt` method calls ([../resources/acp-specs/docs/protocol/content.mdx](../resources/acp-specs/docs/protocol/content.mdx))
-- [x] `test_session_update_all_types_mapping` - Verifies `llmResponse` and `agentToolUse` scenario events properly map to ACP `session/update` notifications (agent responses, tool calls, tool results, plans, etc.) ([../resources/acp-specs/docs/protocol/prompt-turn.mdx#3-agent-reports-output](../resources/acp-specs/docs/protocol/prompt-turn.mdx#3-agent-reports-output))
-- [x] `test_session_cancel_mapping` - Verifies `userCancelSession` scenario events map to ACP `session/cancel` notifications and interrupt scenario execution ([../resources/acp-specs/docs/protocol/prompt-turn.mdx#cancellation](../resources/acp-specs/docs/protocol/prompt-turn.mdx#cancellation))
+- [x] `test_initialize_request_response_mapping` - Verifies scenario `initialize` events properly map to ACP `initialize` requests and responses (`resources/acp-specs/docs/protocol/initialization.mdx`)
+- [x] `test_session_new_request_response_mapping` - Verifies scenario configuration properly maps to ACP `session/new` method calls and responses (`resources/acp-specs/docs/protocol/session-setup.mdx#creating-a-session`)
+- [x] `test_session_load_optional_mapping` - Verifies `sessionStart` boundary markers and historical/live event separation for ACP `session/load` method calls when `loadSession` capability is enabled (`resources/acp-specs/docs/protocol/session-setup.mdx#loading-sessions`)
+- [x] `test_session_prompt_content_mapping` - Verifies `userInputs` scenario events map correctly to ACP `session/prompt` method calls (`resources/acp-specs/docs/protocol/content.mdx`)
+- [x] `test_session_update_all_types_mapping` - Verifies `llmResponse` and `agentToolUse` scenario events properly map to ACP `session/update` notifications (agent responses, tool calls, tool results, plans, etc.) (`resources/acp-specs/docs/protocol/prompt-turn.mdx#3-agent-reports-output`)
+- [x] `test_session_cancel_mapping` - Verifies `userCancelSession` scenario events map to ACP `session/cancel` notifications and interrupt scenario execution (`resources/acp-specs/docs/protocol/prompt-turn.mdx#cancellation`)
 
 #### ACP Content Handling Tests
 
@@ -196,7 +196,7 @@ mock-agent --scenario capability_test.yaml --capabilities '{"loadSession":true,"
 - [x] `test_content_block_image_delivery` - Verifies Image content blocks with mimeType/data are correctly mapped to ACP protocol
 - [x] `test_content_block_audio_delivery` - Verifies Audio content blocks are properly handled in ACP message flow
 - [x] `test_content_block_resource_embedding` - Verifies Resource content blocks (file references, embedded code) map to ACP resource blocks
-- [x] `test_content_block_diff_representation` - Verifies diff content blocks for file modifications are correctly handled ([../resources/acp-specs/docs/protocol/tool-calls.mdx#diffs](../resources/acp-specs/docs/protocol/tool-calls.mdx#diffs))
+- [x] `test_content_block_diff_representation` - Verifies diff content blocks for file modifications are correctly handled (`resources/acp-specs/docs/protocol/tool-calls.mdx#diffs`)
 - [x] `test_content_block_mixed_prompts` - Verifies prompts containing multiple content block types are correctly sequenced
 
 #### ACP Session Lifecycle Tests
@@ -209,13 +209,13 @@ mock-agent --scenario capability_test.yaml --capabilities '{"loadSession":true,"
 
 #### ACP Protocol Extension Tests
 
-- [x] `test_acp_extension_methods_mapping` - Verifies custom ACP methods (prefixed with `_`) are properly handled via scenario extensions ([../resources/acp-specs/docs/protocol/extensibility.mdx](../resources/acp-specs/docs/protocol/extensibility.mdx))
+- [x] `test_acp_extension_methods_mapping` - Verifies custom ACP methods (prefixed with `_`) are properly handled via scenario extensions (`resources/acp-specs/docs/protocol/extensibility.mdx`)
 - [x] `test_acp_meta_fields_preservation` - Verifies `_meta` fields in ACP messages are preserved and accessible in scenarios
 - [x] `test_acp_meta_fields_initialization` - Verifies `_meta` fields in initialize requests/responses are correctly handled
 - [x] `test_acp_meta_fields_session_messages` - Verifies `_meta` fields in session/prompt and session/update are preserved
-- [x] `test_acp_session_mode_switching` - Verifies `setMode` scenario events map to `session/set_mode` ACP method calls ([../resources/acp-specs/docs/protocol/session-modes.mdx#setting-the-current-mode](../resources/acp-specs/docs/protocol/session-modes.mdx#setting-the-current-mode))
-- [x] `test_acp_session_model_switching` - Verifies `setModel` scenario events map to `session/set_model` ACP method calls (UNSTABLE feature) ([../resources/acp-specs/docs/protocol/schema.unstable.mdx#session-set_model](../resources/acp-specs/docs/protocol/schema.unstable.mdx#session-set_model))
-- [x] `test_acp_custom_capabilities` - Verifies custom capabilities can be advertised and negotiated ([../resources/acp-specs/docs/protocol/extensibility.mdx#advertising-custom-capabilities](../resources/acp-specs/docs/protocol/extensibility.mdx#advertising-custom-capabilities))
+- [x] `test_acp_session_mode_switching` - Verifies `setMode` scenario events map to `session/set_mode` ACP method calls (`resources/acp-specs/docs/protocol/session-modes.mdx#setting-the-current-mode`)
+- [x] `test_acp_session_model_switching` - Verifies `setModel` scenario events map to `session/set_model` ACP method calls (UNSTABLE feature) (`resources/acp-specs/docs/protocol/schema.unstable.mdx#session-set_model`)
+- [x] `test_acp_custom_capabilities` - Verifies custom capabilities can be advertised and negotiated (`resources/acp-specs/docs/protocol/extensibility.mdx#advertising-custom-capabilities`)
 
 ### Scenario Format Completeness Tests
 
@@ -226,12 +226,12 @@ mock-agent --scenario capability_test.yaml --capabilities '{"loadSession":true,"
 
 ### ACP Transport and Framing Tests
 
-- [x] `test_stdio_notification_delivery` - Verifies ACP notifications are properly delivered over stdio transport ([../resources/acp-specs/docs/protocol/prompt-turn.mdx#3-agent-reports-output](../resources/acp-specs/docs/protocol/prompt-turn.mdx#3-agent-reports-output))
+- [x] `test_stdio_notification_delivery` - Verifies ACP notifications are properly delivered over stdio transport (`resources/acp-specs/docs/protocol/prompt-turn.mdx#3-agent-reports-output`)
   - Test `session/update` notifications with agent message chunks
   - Test `session/update` notifications with tool call updates
   - Test `session/update` notifications with plan entries
-  - Test `current_mode_update` notifications ([../resources/acp-specs/docs/protocol/session-modes.mdx#from-the-agent](../resources/acp-specs/docs/protocol/session-modes.mdx#from-the-agent))
-  - Test extension notifications starting with underscore ([../resources/acp-specs/docs/protocol/extensibility.mdx#custom-notifications](../resources/acp-specs/docs/protocol/extensibility.mdx#custom-notifications))
+  - Test `current_mode_update` notifications (`resources/acp-specs/docs/protocol/session-modes.mdx#from-the-agent`)
+  - Test extension notifications starting with underscore (`resources/acp-specs/docs/protocol/extensibility.mdx#custom-notifications`)
 
 ### Library and Configuration Tests
 

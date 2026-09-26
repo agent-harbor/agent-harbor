@@ -34,7 +34,9 @@ concurrency:
 jobs:
   access-point-vm:
     name: Real hosted access-point VM
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `bare-metal`: needs /dev/kvm; ephemeral runners have no nested KVM.
+    runs-on: [self-hosted, linux, x64, bare-metal]
+    timeout-minutes: 60
 
     steps:
       - name: Generate token for internal submodules
@@ -60,6 +62,7 @@ jobs:
       - name: Setup Nix without a development shell
         uses: metacraft-labs/devops-modules/.github/setup-nix@962ba91df7dc0acf7edefd031a3a3a45f26888cb
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           # The locked historical bridge inputs use private git+https; keep

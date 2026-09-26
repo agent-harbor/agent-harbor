@@ -1,0 +1,79 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-extensions"
+description = "Extensions — user-defined agent capability bundles: the source-format-neutral extension.toml manifest, typed model, content-addressing, and effective-set resolver."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The Extra store root is `$AH_HOME/extras`, and the `$AH_HOME`-or-config-dir
+# rule underneath it is shared with the credential vault's loaders. Taken from
+# `ah_core::ah_base_config_dir` rather than re-derived here: this crate's own
+# copy had drifted onto a `dirs::config_dir()` -> `/tmp` fallback, which sends
+# an isolated run's Extra writes and publish-audit appends outside its home
+# (and `/tmp` is not a real location on Windows).
+ah-core = { workspace = true }
+
+# The MCP `type` field reuses the shared transport enum so an Extra's MCP
+# server declaration parses identically to the rest of the codebase.
+ah-domain-types = { workspace = true }
+
+# The org-context grant model is owned by the pure `ah-org-context` resolver;
+# this crate wraps it with the legacy string-grant API the publish gate uses.
+ah-org-context = { workspace = true }
+
+# The layered-defaults floor + management service participate in the same
+# config precedence/provenance the CLI and REST server merge, so both consumers
+# share one definition (no duplicated security-critical floor logic).
+anyhow = { workspace = true }
+config-core = { workspace = true }
+
+# Resolve `$AH_HOME`/platform config dir for the on-disk Extra store root.
+dirs = { workspace = true }
+
+# Manifests are TOML; serde + toml handle the round-trip. serde_json is used
+# for canonical debugging/round-trip helpers in tests.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+# blake3 content-addressing for provenance (same idiom as agentharborfs-cas).
+blake3 = { workspace = true }
+
+# Ed25519 signing/verification for the Marketplace publish path (reuses the
+# vault's provenance keypair primitive with an Extra-specific signing domain).
+ah-vault-crypto = { workspace = true }
+
+# Hex encoding for publisher public keys + signatures in on-disk artifacts.
+hex = { workspace = true }
+
+# Timestamps on audit records.
+chrono = { workspace = true }
+
+# Structured warning when an audit record fails to persist (the crate forbids
+# direct stdout/stderr writes).
+tracing = { workspace = true }
+
+# The Marketplace fetch stages a verified artifact into a temp dir before it
+# reduces to the add-from-file primitive.
+tempfile = { workspace = true }
+
+# Capture untrusted payloads via held directory handles, never check-then-read.
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
+fs2 = { workspace = true }
+
+# Error helpers.
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Nonblocking open allows rejecting FIFOs without hanging before fstat.
+libc = { workspace = true }

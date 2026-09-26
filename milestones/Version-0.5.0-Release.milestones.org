@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Ship 0.5.0 with the WebUI correctly bundled and served across every publishing channel, and with the multi-platform release workflow (Linux packages, Docker, macOS app/DMG, Windows installers) green end-to-end on a dry-run before a tagged release.
-  :related_specs: [[file:../specs/Packaging.md][Packaging]], [[file:../../platform/specs/Platform-Deployment-Topology.md][Platform Deployment Topology]], [[file:Windows.Release.status.md][Windows Release Status]], [[file:First.Release.status.md][First Release Status]], [[file:Release-Workflow-Improvements.plan.org][Release Workflow Improvements]], [[file:Installed-Version-Activation.milestones.org][Installed Version Activation Milestones]]
+  :related_specs: [[file:../specs/Packaging.md][Packaging]], [[file:../platform/specs/Platform-Deployment-Topology.md][Platform Deployment Topology]], [[file:Windows.Release.status.md][Windows Release Status]], [[file:First.Release.status.md][First Release Status]], [[file:Release-Workflow-Improvements.plan.org][Release Workflow Improvements]], [[file:Installed-Version-Activation.milestones.org][Installed Version Activation Milestones]]
   :END:
 
   This file was created to move the 0.5.0 release blockers out of ad-hoc tracking and

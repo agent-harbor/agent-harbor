@@ -129,7 +129,8 @@
    :END:
 
 *** Deliverables
-    - [ ] Add [servers.<name>] schema to ah-config-types (crates/ah-config-types/src/server.rs).
+    - [ ] Add [servers.<name>] schema to ah-config-types (crates/ah-config-types/src/server.rs) with named server entries (url, api_key, auth_token, default), explicitly distinguishing connected REST API servers from [remote] SSH worker targets.
+    - [ ] Support backward-compatible deserialization aliasing legacy [[server]] array-of-tables to [servers.<name>] during config resolution.
     - [ ] Add ah servers CLI subcommand structure in crates/ah-cli/src/server_catalog.rs.
     - [ ] Implement ah servers add, validating URL format and persisting the entry.
     - [ ] Implement ah servers list, formatting configured servers into a clean terminal table with URL and auth mode.
@@ -147,6 +148,10 @@
 
     - test_name: test_servers_remove_drops_entry
       description: Verifies ah servers remove dev removes the [servers.dev] section from config.toml
+      status: pending
+
+    - test_name: test_legacy_server_array_aliases_to_servers_catalog
+      description: Verifies configuration loading aliases legacy [[server]] array entries into the [servers] catalog map without schema rejection
       status: pending
 
     - test_name: test_servers_mutations_signal_daemon_reload

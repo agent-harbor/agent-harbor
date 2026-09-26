@@ -18,6 +18,23 @@ use sqlx::postgres::PgPoolOptions;
 
 /// Version of the product genesis migration (`crates/ah-local-db/migrations/postgres`).
 const GENESIS_VERSION: i64 = 20260921000001;
+
+/// Every PostgreSQL up-migration version the product embeds, ascending: the
+/// genesis followed by each forward migration appended after it
+/// (`docs/Database-Migrations.md`). A full-current run records exactly these.
+fn embedded_postgres_versions() -> Vec<i64> {
+    let versions: Vec<i64> = ah_local_db::migrations::POSTGRES_MIGRATOR
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .map(|migration| migration.version)
+        .collect();
+    assert_eq!(
+        versions.first(),
+        Some(&GENESIS_VERSION),
+        "the genesis must be the first embedded PostgreSQL migration"
+    );
+    versions
+}
 const HOSTED_CURRENT_ADDITIVE_TABLES: &[&str] = &[
     "api_keys",
     "channel_messages",
@@ -725,8 +742,9 @@ async fn migrator_full_current_applies_genesis_and_prepares_platform() {
     let inspect = admin_pool(&url).await;
     assert_eq!(
         recorded_migration_versions(&inspect).await,
-        vec![GENESIS_VERSION],
-        "full-current must record exactly the genesis migration in ah_schema_migrations"
+        embedded_postgres_versions(),
+        "full-current must record exactly the genesis and every later embedded migration in \
+         ah_schema_migrations"
     );
     assert!(
         !table_exists(&inspect, "_sqlx_migrations").await,
@@ -747,7 +765,7 @@ async fn migrator_full_current_applies_genesis_and_prepares_platform() {
     .expect("repeated full-current migration");
     assert_eq!(
         recorded_migration_versions(&inspect).await,
-        vec![GENESIS_VERSION]
+        embedded_postgres_versions()
     );
     // The platform catalog lives in its own schema here, so the schema owner
     // holds no CREATE on the product schema. The permalink resolver is still
@@ -808,7 +826,7 @@ async fn migrator_full_current_recreates_a_legacy_pre_genesis_database() {
     assert!(!table_exists(&inspect, "_sqlx_migrations").await);
     assert_eq!(
         recorded_migration_versions(&inspect).await,
-        vec![GENESIS_VERSION]
+        embedded_postgres_versions()
     );
     assert_hosted_current_additive_catalog(&inspect).await;
     assert_current_hosted_store_shapes(&url).await;
@@ -1128,6 +1146,105 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
     assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_executor_policy_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_unserved_tenant_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_snapshot_and_image_gc_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_resource_intents_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_resource_branches_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_workspaces_posture(&bootstrap, &names, &mut log).await;
+    // A hosted branch committed before `resource_branches.owner_org_id`
+    // existed: NULL owner, its only intent owned by one organization. The
+    // re-run below adopts it as the restricted, non-superuser owner, whom
+    // FORCE ROW LEVEL SECURITY would otherwise bind (see the owner probe).
+    let adopted_org = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status) \
+         VALUES ($1::uuid, 'restricted-adopt', $1, 'active')",
+    )
+    .bind(&adopted_org)
+    .execute(&bootstrap)
+    .await
+    .expect("seed the adopting organization as the superuser");
+    sqlx::query(
+        "INSERT INTO resource_branches (id, created_at, last_seen) \
+         VALUES ('restricted-legacy', 't', 't')",
+    )
+    .execute(&bootstrap)
+    .await
+    .expect("seed a pre-owner branch as the superuser");
+    sqlx::query(
+        "INSERT INTO resource_intents (id, branch_id, provider, resource_kind, planned_name, \
+             idempotency_token, state, created_at, last_seen, owner_org_id) \
+         VALUES ('restricted-legacy-intent', 'restricted-legacy', 'agentharborfs-branch', \
+                 'branch', 'plan', 'restricted-token', 'running', 't', 't', $1::uuid)",
+    )
+    .bind(&adopted_org)
+    .execute(&bootstrap)
+    .await
+    .expect("seed the pre-owner branch's owned intent as the superuser");
+
+    // The migration login owns the forced relations but is no superuser, so
+    // FORCE binds it too: its statements are subject to the tenant policy,
+    // and the platform does not let the migration login execute the policy's
+    // `current_org_id()`, so every read and write fails closed rather than
+    // bypassing isolation. A durable-HA store opened as the relation owner on a converged
+    // hosted database would therefore fail, which is why the HA fixtures run
+    // as a superuser or on a genesis-only database.
+    let owner_probe_org = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO shards (cell_id, shard_id, org_id, partition_id) \
+         VALUES ('cell', 'owner-probe', $1, '0')",
+    )
+    .bind(&owner_probe_org)
+    .execute(&bootstrap)
+    .await
+    .expect("seed a shard row as the superuser");
+    let owner = admin_pool(&restricted_url).await;
+    let owner_is_plain: (bool, bool) = sqlx::query_as(
+        "SELECT role.rolsuper OR role.rolbypassrls, \
+                pg_get_userbyid(relation.relowner) = current_user \
+         FROM pg_catalog.pg_roles role, pg_catalog.pg_class relation \
+         WHERE role.rolname = current_user AND relation.oid = 'public.shards'::regclass",
+    )
+    .fetch_one(&owner)
+    .await
+    .expect("inspect the owner probe identity");
+    let owner_read = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM shards")
+        .fetch_one(&owner)
+        .await;
+    let owner_insert = sqlx::query(
+        "INSERT INTO shards (cell_id, shard_id, org_id, partition_id) \
+         VALUES ('cell', 'owner-insert-probe', $1, '0')",
+    )
+    .bind(&owner_probe_org)
+    .execute(&owner)
+    .await
+    .map(|done| done.rows_affected());
+    owner.close().await;
+    let owner_error = |result: Result<String, sqlx::Error>| match result {
+        Ok(value) => format!("ok:{value}"),
+        Err(error) => error
+            .as_database_error()
+            .map(|error| error.message().to_string())
+            .unwrap_or_else(|| error.to_string()),
+    };
+    let owner_force = format!(
+        "privileged={} owns={} read={} insert={}",
+        owner_is_plain.0,
+        owner_is_plain.1,
+        owner_error(owner_read.map(|count| count.to_string())),
+        owner_error(owner_insert.map(|rows| rows.to_string()))
+    );
+    log.record(format!("restricted owner under FORCE: {owner_force}"));
+    assert_eq!(
+        owner_force,
+        "privileged=false owns=true read=permission denied for function current_org_id \
+         insert=permission denied for function current_org_id",
+        "FORCE must bind the non-superuser relation owner"
+    );
+    sqlx::query("DELETE FROM shards WHERE shard_id = 'owner-probe'")
+        .execute(&bootstrap)
+        .await
+        .expect("remove the owner probe row");
 
     let creator_edge_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pg_auth_members membership \
@@ -1200,6 +1317,23 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_share_grant_resolver_acl(&bootstrap, &names, &migration_role, &mut log).await;
     assert_restricted_login_requests_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_executor_policy_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_unserved_tenant_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_snapshot_and_image_gc_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_resource_intents_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_resource_branches_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_workspaces_posture(&bootstrap, &names, &mut log).await;
+    let adopted: Option<String> = sqlx::query_scalar(
+        "SELECT owner_org_id::text FROM resource_branches WHERE id = 'restricted-legacy'",
+    )
+    .fetch_one(&bootstrap)
+    .await
+    .expect("inspect the adopted branch owner");
+    log.record(format!("restricted adoption owner={adopted:?}"));
+    assert_eq!(
+        adopted,
+        Some(adopted_org.clone()),
+        "the restricted migration owner must adopt the pre-owner branch for its intents' org"
+    );
     let exact_posture: (bool, bool, i64, i64, i64) = sqlx::query_as(
         "SELECT role.rolcanlogin AND role.rolinherit \
                   AND NOT role.rolsuper AND NOT role.rolcreatedb \
@@ -2460,6 +2594,17 @@ async fn migrator_revokes_request_role_from_start_token_uses() {
 /// direct ACL, the request login's effective authority, and the direct ACL of
 /// every sequence the relation owns.
 async fn signed_request_tenant_posture(pool: &PgPool, names: &PgNames, table: &str) -> String {
+    signed_request_tenant_posture_keyed(pool, names, table, "org_id").await
+}
+
+/// [`signed_request_tenant_posture`] for a relation whose organization column
+/// is `tenant_column` (`owner_org_id` on `resource_intents`).
+async fn signed_request_tenant_posture_keyed(
+    pool: &PgPool,
+    names: &PgNames,
+    table: &str,
+    tenant_column: &str,
+) -> String {
     let relation = format!("public.{table}");
     let (enabled, forced, tenant_policy_exact): (bool, bool, bool) = sqlx::query_as(
         "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
@@ -2469,16 +2614,17 @@ async fn signed_request_tenant_posture(pool: &PgPool, names: &PgNames, table: &s
                     AND policy.polcmd = '*' AND policy.polpermissive \
                     AND policy.polroles = '{0}'::oid[] \
                     AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
-                        IN (format('org_id::text=%s.current_org_id', $2::text), \
-                            format('org_id=%s.current_org_id', $2::text)) \
+                        IN (format('%s::text=%s.current_org_id', $3::text, $2::text), \
+                            format('%s=%s.current_org_id', $3::text, $2::text)) \
                     AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), \
                                   ' ()', '') \
-                        IN (format('org_id::text=%s.current_org_id', $2::text), \
-                            format('org_id=%s.current_org_id', $2::text))) \
+                        IN (format('%s::text=%s.current_org_id', $3::text, $2::text), \
+                            format('%s=%s.current_org_id', $3::text, $2::text))) \
          FROM pg_catalog.pg_class relation WHERE relation.oid = $1::text::regclass",
     )
     .bind(&relation)
     .bind(&names.sec_schema)
+    .bind(tenant_column)
     .fetch_one(pool)
     .await
     .unwrap_or_else(|error| panic!("inspect RLS posture of {table}: {error}"));
@@ -3189,6 +3335,1756 @@ async fn migrator_forces_tenant_isolation_on_login_requests() {
     );
 }
 
+/// Exact converged posture of `cloud_image_intents`, `fs_snapshots` and
+/// `image_gc_reconciliation_runs` as [`signed_request_tenant_posture`]
+/// renders it: forced RLS with exactly the two tenant policies and
+/// maintenance SELECT. The request role only reads the two image-GC tables
+/// (their only writers are the local daemon's SQLite stores) and reads and
+/// inserts timeline snapshot rows (nothing hosted updates or deletes one). Its
+/// inserts draw from `fs_snapshots_id_seq`, where it holds USAGE only.
+fn expected_snapshot_and_image_gc_postures(names: &PgNames) -> Vec<String> {
+    let maintenance_select = format!("{}:SELECT", names.maintenance);
+    let mut read_only_acl = vec![
+        maintenance_select.clone(),
+        format!("{}:SELECT", names.request),
+    ];
+    read_only_acl.sort();
+    let mut snapshot_acl = vec![
+        maintenance_select,
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+    ];
+    snapshot_acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    vec![
+        format!(
+            "cloud_image_intents: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={read_only_acl:?} request=[\"SELECT\"] \
+             column_access=true sequences=[]"
+        ),
+        format!(
+            "fs_snapshots: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={snapshot_acl:?} request=[\"SELECT\", \"INSERT\"] \
+             column_access=true sequences=[{:?}]",
+            format!("fs_snapshots_id_seq=[\"{}:USAGE\"]", names.request)
+        ),
+        format!(
+            "image_gc_reconciliation_runs: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={read_only_acl:?} request=[\"SELECT\"] \
+             column_access=true sequences=[]"
+        ),
+    ]
+}
+
+/// The relations [`expected_snapshot_and_image_gc_postures`] describes, in
+/// the same order.
+const SNAPSHOT_AND_IMAGE_GC_TABLES: [&str; 3] = [
+    "cloud_image_intents",
+    "fs_snapshots",
+    "image_gc_reconciliation_runs",
+];
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, the timeline snapshot and image-GC
+/// tables must converge to exactly the posture the superuser migration
+/// produces, with every grant (including the `fs_snapshots_id_seq`
+/// grant-back) issued by the relation owner.
+async fn assert_restricted_snapshot_and_image_gc_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let mut postures = Vec::new();
+    for table in SNAPSHOT_AND_IMAGE_GC_TABLES {
+        postures.push(signed_request_tenant_posture(pool, names, table).await);
+    }
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT relation.relname::text || ':' || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid IN ('public.cloud_image_intents'::regclass, \
+                                'public.fs_snapshots'::regclass, \
+                                'public.fs_snapshots_id_seq'::regclass, \
+                                'public.image_gc_reconciliation_runs'::regclass) \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted snapshot and image-GC grantors");
+    log.record(format!(
+        "restricted snapshot/image-GC postures={postures:#?} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (postures, foreign_grantors),
+        (
+            expected_snapshot_and_image_gc_postures(names),
+            Vec::<String>::new()
+        ),
+        "restricted migration must leave cloud_image_intents, fs_snapshots and \
+         image_gc_reconciliation_runs at the exact converged posture"
+    );
+}
+
+/// `fs_snapshots` (the REST session timeline's snapshot metadata),
+/// `cloud_image_intents` and `image_gc_reconciliation_runs` (the starting-point
+/// image-GC status) are product genesis tenant tables outside the pinned
+/// platform registry. Their hosted accessors now run in the owning org's
+/// signed tenant transaction, so ah-migrate converges all three to the forced
+/// tenant floor: the request role reads and inserts timeline snapshot rows
+/// (drawing ids from `fs_snapshots_id_seq` with USAGE only) and only reads
+/// the two image-GC tables, which only the local daemon writes. Seeded drift
+/// (RLS off or unforced, a stale permissive policy, stale table, column and
+/// sequence grantees, excess request and worker grants) is repaired exactly
+/// by re-running the migration. The probes run through the actual request
+/// login and prove the database, not the stores' WHERE clauses, isolates
+/// organizations.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_fs_snapshots_and_image_gc_tables() {
+    let mut log =
+        TestLog::new("migrator_forces_tenant_isolation_on_fs_snapshots_and_image_gc_tables");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_snapshot_gc_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD and sequence
+    // grants reach all three, so only product convergence narrows them.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_snapshot_gc_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+    let postures = |pool: PgPool| {
+        let names = names.clone();
+        async move {
+            let mut postures = Vec::new();
+            for table in SNAPSHOT_AND_IMAGE_GC_TABLES {
+                postures.push(signed_request_tenant_posture(&pool, &names, table).await);
+            }
+            postures
+        }
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate the snapshot and image-GC tables with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = postures(inspect.clone()).await;
+
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE fs_snapshots NO FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY stale_permissive_policy ON fs_snapshots USING (true) WITH CHECK (true); \
+         GRANT ALL ON TABLE fs_snapshots TO {drift_role}; \
+         GRANT UPDATE, DELETE ON TABLE fs_snapshots TO {request}; \
+         GRANT UPDATE (metadata) ON TABLE fs_snapshots TO {drift_role}; \
+         GRANT ALL ON SEQUENCE fs_snapshots_id_seq TO {drift_role}, PUBLIC, {worker}; \
+         GRANT ALL ON SEQUENCE fs_snapshots_id_seq TO {request} WITH GRANT OPTION; \
+         ALTER TABLE cloud_image_intents DISABLE ROW LEVEL SECURITY; \
+         GRANT SELECT ON TABLE cloud_image_intents TO PUBLIC; \
+         GRANT INSERT, UPDATE, DELETE ON TABLE cloud_image_intents TO {request}; \
+         GRANT SELECT, INSERT ON TABLE cloud_image_intents TO {worker}; \
+         ALTER TABLE image_gc_reconciliation_runs NO FORCE ROW LEVEL SECURITY; \
+         ALTER TABLE image_gc_reconciliation_runs DISABLE ROW LEVEL SECURITY; \
+         DROP POLICY ah_tenant_isolation ON image_gc_reconciliation_runs; \
+         GRANT ALL ON TABLE image_gc_reconciliation_runs TO {request}, {drift_role}; \
+         REVOKE SELECT ON TABLE image_gc_reconciliation_runs FROM {maintenance}",
+        worker = names.worker,
+        request = names.request,
+        maintenance = names.maintenance,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed snapshot and image-GC drift");
+    let drifted = postures(inspect.clone()).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = postures(inspect.clone()).await;
+    let stale_column_grants: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_catalog.pg_attribute \
+         WHERE attrelid = 'public.fs_snapshots'::regclass AND attacl IS NOT NULL",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect fs_snapshots column ACLs");
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}\nstale_column_grants={stale_column_grants}"
+    ));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, key) in [(&org_a, "a"), (&org_b, "b")] {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO orgs (id, name, slug, status) \
+               VALUES ('{org_id}', 'gc-org-{key}', 'gc-org-{key}-{suffix}', 'active'); \
+             INSERT INTO sessions (id, status, started_at, org_id) \
+               VALUES ('session-{key}', 'queued', '2026-09-24T09:00:00Z', '{org_id}'); \
+             INSERT INTO fs_snapshots (org_id, session_id, provider) \
+               VALUES ('{org_id}', 'session-{key}', 'snapshot-{key}'); \
+             INSERT INTO cloud_image_intents (org_id, logical_artifact_id, intent_json, updated_at) \
+               VALUES ('{org_id}', 'intent-{key}', '{{}}', '2026-09-24T10:00:00Z'); \
+             INSERT INTO image_gc_reconciliation_runs \
+               (org_id, run_id, source, status, started_at, finished_at) \
+               VALUES ('{org_id}', 'run-{key}', 'daemon-startup', 'succeeded', \
+                       '2026-09-24T10:00:00Z', '2026-09-24T10:00:01Z')",
+            suffix = uniq(),
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed organization {key} rows: {error}"));
+    }
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed) or with no org context at all, and is rolled back.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let reads = [
+        (
+            "fs_snapshots",
+            "SELECT provider FROM fs_snapshots ORDER BY 1",
+        ),
+        (
+            "cloud_image_intents",
+            "SELECT logical_artifact_id FROM cloud_image_intents ORDER BY 1",
+        ),
+        (
+            "image_gc_reconciliation_runs",
+            "SELECT run_id FROM image_gc_reconciliation_runs ORDER BY 1",
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (label, org_id) in [("signed-b", Some(&org_b)), ("unsigned", None)] {
+        for (table, select) in reads {
+            let mut transaction = match org_id {
+                Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+                None => request.begin().await.expect("begin unsigned read probe"),
+            };
+            let visible =
+                sqlx::query_scalar::<_, String>(select).fetch_all(&mut *transaction).await;
+            transaction.rollback().await.expect("rollback read probe");
+            observed.push(format!("{table} {label} select={}", probe_outcome(visible)));
+        }
+    }
+    let snapshot_insert = "INSERT INTO fs_snapshots (org_id, session_id, provider) \
+                           VALUES ($1::uuid, 'session-b', 'probe')";
+    let intent_insert = "INSERT INTO cloud_image_intents \
+                           (org_id, logical_artifact_id, intent_json, updated_at) \
+                         VALUES ($1::uuid, 'probe', '{}', 'now')";
+    let run_insert = "INSERT INTO image_gc_reconciliation_runs \
+                        (org_id, run_id, source, status, started_at, finished_at) \
+                      VALUES ($1::uuid, 'probe', 'daemon-startup', 'failed', 'a', 'b')";
+    let signed_b_writes = [
+        ("fs_snapshots insert own", snapshot_insert, Some(&org_b)),
+        (
+            "fs_snapshots insert for org-a",
+            snapshot_insert,
+            Some(&org_a),
+        ),
+        (
+            "fs_snapshots update own",
+            "UPDATE fs_snapshots SET metadata = '{}' WHERE provider = 'snapshot-b'",
+            None,
+        ),
+        (
+            "fs_snapshots delete own",
+            "DELETE FROM fs_snapshots WHERE provider = 'snapshot-b'",
+            None,
+        ),
+        (
+            "fs_snapshots nextval",
+            "SELECT nextval('fs_snapshots_id_seq')",
+            None,
+        ),
+        (
+            "fs_snapshots setval",
+            "SELECT setval('fs_snapshots_id_seq', 1)",
+            None,
+        ),
+        (
+            "cloud_image_intents insert own",
+            intent_insert,
+            Some(&org_b),
+        ),
+        (
+            "cloud_image_intents update own",
+            "UPDATE cloud_image_intents SET intent_json = '[]'",
+            None,
+        ),
+        (
+            "cloud_image_intents delete own",
+            "DELETE FROM cloud_image_intents",
+            None,
+        ),
+        (
+            "image_gc_reconciliation_runs insert own",
+            run_insert,
+            Some(&org_b),
+        ),
+        (
+            "image_gc_reconciliation_runs update own",
+            "UPDATE image_gc_reconciliation_runs SET status = 'failed'",
+            None,
+        ),
+        (
+            "image_gc_reconciliation_runs delete own",
+            "DELETE FROM image_gc_reconciliation_runs",
+            None,
+        ),
+    ];
+    for (label, statement, bind) in signed_b_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let mut query = sqlx::query(statement);
+        if let Some(org_id) = bind {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *signed_b).await.map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed write probe");
+        observed.push(format!("{label} signed-b={}", probe_outcome(result)));
+    }
+    let mut unsigned = request.begin().await.expect("begin unsigned write probe");
+    let unsigned_insert = sqlx::query(snapshot_insert)
+        .bind(&org_a)
+        .execute(&mut *unsigned)
+        .await
+        .map(|done| done.rows_affected());
+    unsigned.rollback().await.expect("rollback unsigned write probe");
+    observed.push(format!(
+        "fs_snapshots insert for org-a unsigned={}",
+        probe_outcome(unsigned_insert)
+    ));
+
+    for (table, select) in reads {
+        let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+        let closed = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+        sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+            .execute(&mut *maintenance)
+            .await
+            .expect("enable audited maintenance context");
+        let gated = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+        let write = sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *maintenance)
+            .await
+            .map(|done| done.rows_affected());
+        maintenance.rollback().await.expect("rollback maintenance probe");
+        let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+        let worker_read =
+            sqlx::query_scalar::<_, String>(select).fetch_all(&mut *platform_worker).await;
+        platform_worker.rollback().await.expect("rollback platform worker probe");
+        let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+        let delivery_read =
+            sqlx::query_scalar::<_, String>(select).fetch_all(&mut *direct_worker).await;
+        direct_worker.rollback().await.expect("rollback delivery worker probe");
+        observed.push(format!(
+            "{table} maintenance closed={} gated={} delete={} worker={} delivery_worker={}",
+            probe_outcome(closed),
+            probe_outcome(gated),
+            probe_outcome(write),
+            probe_outcome(worker_read),
+            probe_outcome(delivery_read),
+        ));
+    }
+    let intact: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM fs_snapshots), \
+                (SELECT count(*) FROM cloud_image_intents), \
+                (SELECT count(*) FROM image_gc_reconciliation_runs)",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect seeded rows after probes");
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected_postures = expected_snapshot_and_image_gc_postures(&names);
+    assert_eq!(
+        migrated, expected_postures,
+        "full-current must force tenant RLS on the snapshot and image-GC tables with the exact \
+         policies, direct ACLs and sequence ACL"
+    );
+    for (drifted, expected) in drifted.iter().zip(&expected_postures) {
+        assert_ne!(
+            drifted, expected,
+            "the seeded drift must actually change every table's posture"
+        );
+    }
+    reconverged.expect("re-converge snapshot and image-GC policy, ACL and sequence drift");
+    assert_eq!(
+        (repaired, stale_column_grants),
+        (expected_postures, 0),
+        "re-running full-current must repair the snapshot and image-GC RLS, policy, table, \
+         column and sequence drift"
+    );
+    let expected_observed = vec![
+        "fs_snapshots signed-b select=ok:[\"snapshot-b\"]",
+        "cloud_image_intents signed-b select=ok:[\"intent-b\"]",
+        "image_gc_reconciliation_runs signed-b select=ok:[\"run-b\"]",
+        "fs_snapshots unsigned select=ok:[]",
+        "cloud_image_intents unsigned select=ok:[]",
+        "image_gc_reconciliation_runs unsigned select=ok:[]",
+        "fs_snapshots insert own signed-b=ok:1",
+        "fs_snapshots insert for org-a signed-b=rls-denied",
+        "fs_snapshots update own signed-b=permission-denied",
+        "fs_snapshots delete own signed-b=permission-denied",
+        "fs_snapshots nextval signed-b=ok:1",
+        "fs_snapshots setval signed-b=permission-denied",
+        "cloud_image_intents insert own signed-b=permission-denied",
+        "cloud_image_intents update own signed-b=permission-denied",
+        "cloud_image_intents delete own signed-b=permission-denied",
+        "image_gc_reconciliation_runs insert own signed-b=permission-denied",
+        "image_gc_reconciliation_runs update own signed-b=permission-denied",
+        "image_gc_reconciliation_runs delete own signed-b=permission-denied",
+        "fs_snapshots insert for org-a unsigned=rls-denied",
+        "fs_snapshots maintenance closed=ok:[] gated=ok:[\"snapshot-a\", \"snapshot-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "cloud_image_intents maintenance closed=ok:[] gated=ok:[\"intent-a\", \"intent-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "image_gc_reconciliation_runs maintenance closed=ok:[] gated=ok:[\"run-a\", \"run-b\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied",
+        "seeded rows after probes=(2, 2, 2)",
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "the snapshot and image-GC tables must deny cross-tenant and unsigned access at the \
+         database, for the real request login"
+    );
+}
+
+/// Exact converged posture of `resource_intents` as
+/// [`signed_request_tenant_posture_keyed`] renders it: forced RLS whose
+/// `ah_tenant_isolation` predicate is keyed by the nullable `owner_org_id`
+/// (so a NULL-owner row matches no signed org), the gated maintenance read,
+/// and request SELECT, INSERT and UPDATE (the hosted branch ledger commits,
+/// records and terminates intents; nothing hosted deletes one). The text id
+/// has no sequence, and no worker principal holds anything: no hosted
+/// reconciler or reaper consumes the table.
+fn expected_resource_intents_posture(names: &PgNames) -> String {
+    let mut acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+        format!("{}:UPDATE", names.request),
+    ];
+    acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    format!(
+        "resource_intents: enabled=true forced=true policies={policies:?} \
+         tenant_policy_exact=true acl={acl:?} request=[\"SELECT\", \"INSERT\", \"UPDATE\"] \
+         column_access=true sequences=[]"
+    )
+}
+
+/// Both `resource_intents` policies exactly, as `name|cmd|roles|using|check`.
+async fn resource_intents_policies(pool: &PgPool) -> Vec<String> {
+    owner_keyed_policies(pool, "resource_intents").await
+}
+
+/// Every policy on `public.<table>` exactly, as `name|cmd|roles|using|check`.
+async fn owner_keyed_policies(pool: &PgPool, table: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT policy.polname::text || '|' || policy.polcmd::text || '|' || \
+                COALESCE((SELECT string_agg(CASE WHEN role = 0 THEN 'PUBLIC' \
+                                              ELSE pg_get_userbyid(role)::text END, ',') \
+                          FROM unnest(policy.polroles) role), '') || '|' || \
+                COALESCE(pg_get_expr(policy.polqual, policy.polrelid), '<null>') || '|' || \
+                COALESCE(pg_get_expr(policy.polwithcheck, policy.polrelid), '<null>') \
+         FROM pg_catalog.pg_policy policy \
+         WHERE policy.polrelid = format('public.%I', $1::text)::regclass ORDER BY 1",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect {table} policies: {error}"))
+}
+
+fn expected_resource_intents_policies(names: &PgNames) -> Vec<String> {
+    expected_owner_keyed_policies(names)
+}
+
+/// The two policies of a relation converged on the nullable `owner_org_id`
+/// (`resource_intents`, `resource_branches`): the signed-org tenant policy
+/// keyed by the owner column, so a NULL-owner row matches no organization,
+/// and the gated maintenance read.
+fn expected_owner_keyed_policies(names: &PgNames) -> Vec<String> {
+    let owner_predicate = format!(
+        "((owner_org_id)::text = {}.current_org_id())",
+        names.sec_schema
+    );
+    vec![
+        format!(
+            "ah_maintenance_read|r|{}|(current_setting('ah.maintenance'::text, true) = \
+             'on'::text)|<null>",
+            names.maintenance
+        ),
+        format!("ah_tenant_isolation|*|PUBLIC|{owner_predicate}|{owner_predicate}"),
+    ]
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, `resource_intents` must converge to
+/// exactly the posture the superuser migration produces: the owner-keyed
+/// policies, the exact ACL with every grant issued by the relation owner, and
+/// no worker authority.
+async fn assert_restricted_resource_intents_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let posture =
+        signed_request_tenant_posture_keyed(pool, names, "resource_intents", "owner_org_id").await;
+    let policies = resource_intents_policies(pool).await;
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT pg_get_userbyid(privilege.grantee)::text || ':' || \
+                pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid = 'public.resource_intents'::regclass \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted resource_intents grantors");
+    log.record(format!(
+        "restricted resource_intents posture={posture} policies={policies:#?} \
+         foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (posture, policies, foreign_grantors),
+        (
+            expected_resource_intents_posture(names),
+            expected_resource_intents_policies(names),
+            Vec::<String>::new()
+        ),
+        "restricted migration must leave resource_intents at the exact converged posture"
+    );
+}
+
+/// One relation's column-level ACL (owner excluded) as sorted
+/// `grantee:column:privilege[:grantable]` strings, PUBLIC spelled out. Column
+/// grants sit outside the relation ACL [`relation_acl`] renders.
+async fn relation_column_acl(pool: &PgPool, relation: &str) -> Vec<String> {
+    let mut acl: Vec<String> = sqlx::query_scalar(
+        "SELECT (CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                      ELSE pg_get_userbyid(privilege.grantee)::text END) \
+                || ':' || attribute.attname::text || ':' || privilege.privilege_type \
+                || CASE WHEN privilege.is_grantable THEN ':grantable' ELSE '' END \
+         FROM pg_catalog.pg_attribute attribute \
+         JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+         CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+         WHERE attribute.attrelid = $1::text::regclass AND attribute.attnum > 0 \
+           AND NOT attribute.attisdropped AND privilege.grantee <> relation.relowner",
+    )
+    .bind(relation)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect column ACL of {relation}: {error}"));
+    acl.sort();
+    acl
+}
+
+/// Exact converged posture of `resource_branches` (the resource-intent
+/// ledger's ownership roots): forced RLS keyed by the nullable
+/// `owner_org_id`, the gated maintenance read, and request SELECT and INSERT
+/// at table level plus UPDATE of `last_seen` only (the hosted ledger creates a
+/// branch, refreshes it, and row-locks it with a no-op `last_seen` update; it
+/// never renames, re-owns or deletes one). The text id has no sequence and no
+/// worker principal holds anything.
+fn expected_resource_branches_posture(names: &PgNames) -> (String, Vec<String>) {
+    let mut acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+    ];
+    acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    (
+        format!(
+            "resource_branches: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={acl:?} request=[\"SELECT\", \"INSERT\"] \
+             column_access=true sequences=[]"
+        ),
+        vec![format!("{}:last_seen:UPDATE", names.request)],
+    )
+}
+
+/// `resource_branches` posture: the keyed relation posture, the column ACL
+/// and both policies exactly.
+async fn resource_branches_posture(
+    pool: &PgPool,
+    names: &PgNames,
+) -> ((String, Vec<String>), Vec<String>) {
+    (
+        (
+            signed_request_tenant_posture_keyed(pool, names, "resource_branches", "owner_org_id")
+                .await,
+            relation_column_acl(pool, "public.resource_branches").await,
+        ),
+        owner_keyed_policies(pool, "resource_branches").await,
+    )
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login,
+/// `resource_branches` must converge to exactly the superuser posture, with
+/// every table and column grant issued by the relation owner.
+async fn assert_restricted_resource_branches_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let posture = resource_branches_posture(pool, names).await;
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT pg_get_userbyid(privilege.grantee)::text || ':' || \
+                pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid = 'public.resource_branches'::regclass \
+           AND privilege.grantor <> relation.relowner \
+         UNION ALL \
+         SELECT pg_get_userbyid(privilege.grantee)::text || ':' || \
+                pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_attribute attribute \
+         JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+         CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+         WHERE attribute.attrelid = 'public.resource_branches'::regclass \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted resource_branches grantors");
+    log.record(format!(
+        "restricted resource_branches posture={posture:#?} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (posture, foreign_grantors),
+        (
+            (
+                expected_resource_branches_posture(names),
+                expected_owner_keyed_policies(names)
+            ),
+            Vec::<String>::new()
+        ),
+        "restricted migration must leave resource_branches at the exact converged posture"
+    );
+}
+
+/// `resource_intents` (the Task-Resource-Management write-ahead ledger) is a
+/// product genesis tenant table outside the pinned platform registry whose
+/// tenant column is the nullable `owner_org_id`: NULL marks a local daemon or
+/// deployment-level intent. Its only hosted accessor, the REST branch ledger,
+/// now runs in the owning org's signed tenant transaction and always writes
+/// the owner, so ah-migrate converges the table to the forced tenant floor
+/// keyed by `owner_org_id`: request SELECT, INSERT and UPDATE, maintenance's
+/// gated SELECT, and no worker authority (no hosted reaper exists). Seeded
+/// drift is repaired exactly by re-running the migration. The probes run
+/// through the actual request login and prove the database isolates
+/// organizations and hides NULL-owner rows from every request transaction.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_resource_intents() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_resource_intents");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_resource_intents_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD reaches the
+    // table, so only product convergence narrows it.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_resource_intents_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+    let posture = |pool: PgPool| {
+        let names = names.clone();
+        async move {
+            (
+                signed_request_tenant_posture_keyed(
+                    &pool,
+                    &names,
+                    "resource_intents",
+                    "owner_org_id",
+                )
+                .await,
+                resource_intents_policies(&pool).await,
+            )
+        }
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate resource_intents with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = posture(inspect.clone()).await;
+
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE resource_intents NO FORCE ROW LEVEL SECURITY; \
+         DROP POLICY ah_tenant_isolation ON resource_intents; \
+         CREATE POLICY ah_tenant_isolation ON resource_intents \
+           USING (owner_org_id IS NULL OR owner_org_id::text = {sec}.current_org_id()) \
+           WITH CHECK (true); \
+         CREATE POLICY ah_null_owner_reaper ON resource_intents TO {worker} \
+           USING (owner_org_id IS NULL) WITH CHECK (owner_org_id IS NULL); \
+         GRANT ALL ON TABLE resource_intents TO {drift_role}; \
+         GRANT UPDATE (state) ON TABLE resource_intents TO {drift_role}; \
+         GRANT SELECT ON TABLE resource_intents TO PUBLIC; \
+         GRANT DELETE, TRUNCATE ON TABLE resource_intents TO {request}; \
+         GRANT SELECT, UPDATE ON TABLE resource_intents TO {worker}; \
+         REVOKE SELECT ON TABLE resource_intents FROM {maintenance}",
+        sec = names.sec_schema,
+        worker = names.worker,
+        request = names.request,
+        maintenance = names.maintenance,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed resource_intents drift");
+    let drifted = posture(inspect.clone()).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = posture(inspect.clone()).await;
+    let stale_column_grants: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_catalog.pg_attribute \
+         WHERE attrelid = 'public.resource_intents'::regclass AND attacl IS NOT NULL",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("inspect resource_intents column ACLs");
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}\nstale_column_grants={stale_column_grants}"
+    ));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO orgs (id, name, slug, status) VALUES \
+           ('{org_a}', 'ri-org-a', 'ri-org-a-{suffix}', 'active'), \
+           ('{org_b}', 'ri-org-b', 'ri-org-b-{suffix}', 'active'); \
+         INSERT INTO resource_branches (id, created_at, last_seen) VALUES \
+           ('branch-a', 't', 't'), ('branch-b', 't', 't'), ('branch-local', 't', 't'); \
+         INSERT INTO resource_intents (id, branch_id, provider, resource_kind, planned_name, \
+             idempotency_token, state, created_at, last_seen, owner_org_id) VALUES \
+           ('intent-a', 'branch-a', 'agentharborfs-branch', 'branch', 'plan-a', 'token-a', \
+            'running', 't', 't', '{org_a}'), \
+           ('intent-b', 'branch-b', 'agentharborfs-branch', 'branch', 'plan-b', 'token-b', \
+            'running', 't', 't', '{org_b}'), \
+           ('intent-local', 'branch-local', 'zfs', 'clone', 'plan-local', 'token-local', \
+            'running', 't', 't', NULL)",
+        suffix = uniq(),
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed two organizations' intents and a NULL-owner intent");
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed) or with no org context at all, and is rolled back.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let select = "SELECT id FROM resource_intents ORDER BY 1";
+    let mut observed = Vec::new();
+    for (label, org_id) in [("signed-b", Some(&org_b)), ("unsigned", None)] {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned read probe"),
+        };
+        let visible = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *transaction).await;
+        transaction.rollback().await.expect("rollback read probe");
+        observed.push(format!("{label} select={}", probe_outcome(visible)));
+    }
+    let insert = "INSERT INTO resource_intents (id, branch_id, provider, resource_kind, \
+                    planned_name, idempotency_token, created_at, last_seen, owner_org_id) \
+                  VALUES ('probe', 'branch-b', 'agentharborfs-branch', 'branch', 'probe', \
+                          'token-probe', 't', 't', $1::uuid)";
+    let insert_null = "INSERT INTO resource_intents (id, branch_id, provider, resource_kind, \
+                         planned_name, idempotency_token, created_at, last_seen) \
+                       VALUES ('probe', 'branch-b', 'agentharborfs-branch', 'branch', 'probe', \
+                               'token-probe', 't', 't')";
+    let signed_b_writes = [
+        ("insert own", insert, Some(&org_b)),
+        ("insert for org-a", insert, Some(&org_a)),
+        ("insert NULL owner", insert_null, None),
+        (
+            "update own",
+            "UPDATE resource_intents SET state = 'terminating' WHERE id = 'intent-b'",
+            None,
+        ),
+        (
+            "update org-a",
+            "UPDATE resource_intents SET state = 'terminating' WHERE id = 'intent-a'",
+            None,
+        ),
+        (
+            "update NULL owner",
+            "UPDATE resource_intents SET state = 'terminating' WHERE id = 'intent-local'",
+            None,
+        ),
+        (
+            "reassign own to org-a",
+            "UPDATE resource_intents SET owner_org_id = $1::uuid WHERE id = 'intent-b'",
+            Some(&org_a),
+        ),
+        (
+            "reassign own to NULL",
+            "UPDATE resource_intents SET owner_org_id = NULL WHERE id = 'intent-b'",
+            None,
+        ),
+        (
+            "delete own",
+            "DELETE FROM resource_intents WHERE id = 'intent-b'",
+            None,
+        ),
+    ];
+    for (label, statement, bind) in signed_b_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let mut query = sqlx::query(statement);
+        if let Some(org_id) = bind {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *signed_b).await.map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed write probe");
+        observed.push(format!("{label} signed-b={}", probe_outcome(result)));
+    }
+    for (label, statement, bind) in [
+        ("insert NULL owner", insert_null, None),
+        ("insert for org-b", insert, Some(&org_b)),
+        (
+            "update all",
+            "UPDATE resource_intents SET state = 'terminating'",
+            None,
+        ),
+    ] {
+        let mut unsigned = request.begin().await.expect("begin unsigned write probe");
+        let mut query = sqlx::query(statement);
+        if let Some(org_id) = bind {
+            query = query.bind(org_id);
+        }
+        let result = query.execute(&mut *unsigned).await.map(|done| done.rows_affected());
+        unsigned.rollback().await.expect("rollback unsigned write probe");
+        observed.push(format!("{label} unsigned={}", probe_outcome(result)));
+    }
+
+    let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+    let closed = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance)
+        .await
+        .expect("enable audited maintenance context");
+    let gated = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+    let write = sqlx::query("DELETE FROM resource_intents")
+        .execute(&mut *maintenance)
+        .await
+        .map(|done| done.rows_affected());
+    maintenance.rollback().await.expect("rollback maintenance probe");
+    let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+    let worker_read =
+        sqlx::query_scalar::<_, String>(select).fetch_all(&mut *platform_worker).await;
+    platform_worker.rollback().await.expect("rollback platform worker probe");
+    let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+    let delivery_read =
+        sqlx::query_scalar::<_, String>(select).fetch_all(&mut *direct_worker).await;
+    direct_worker.rollback().await.expect("rollback delivery worker probe");
+    observed.push(format!(
+        "maintenance closed={} gated={} delete={} worker={} delivery_worker={}",
+        probe_outcome(closed),
+        probe_outcome(gated),
+        probe_outcome(write),
+        probe_outcome(worker_read),
+        probe_outcome(delivery_read),
+    ));
+    let intact: Vec<String> = sqlx::query_scalar(
+        "SELECT id || ':' || state || ':' || COALESCE(owner_org_id::text, 'NULL') \
+         FROM resource_intents ORDER BY id",
+    )
+    .fetch_all(&inspect)
+    .await
+    .expect("inspect seeded rows after probes");
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected = (
+        expected_resource_intents_posture(&names),
+        expected_resource_intents_policies(&names),
+    );
+    assert_eq!(
+        migrated, expected,
+        "full-current must force owner-keyed tenant RLS on resource_intents with the exact \
+         policies and direct ACL"
+    );
+    assert_ne!(
+        drifted.0, expected.0,
+        "the seeded drift must change the posture"
+    );
+    assert_ne!(
+        drifted.1, expected.1,
+        "the seeded drift must change the policies"
+    );
+    reconverged.expect("re-converge resource_intents policy and ACL drift");
+    assert_eq!(
+        (repaired, stale_column_grants),
+        (expected, 0),
+        "re-running full-current must repair the resource_intents RLS, policy, table and \
+         column drift"
+    );
+    let expected_observed = vec![
+        "signed-b select=ok:[\"intent-b\"]".to_string(),
+        "unsigned select=ok:[]".to_string(),
+        "insert own signed-b=ok:1".to_string(),
+        "insert for org-a signed-b=rls-denied".to_string(),
+        "insert NULL owner signed-b=rls-denied".to_string(),
+        "update own signed-b=ok:1".to_string(),
+        "update org-a signed-b=ok:0".to_string(),
+        "update NULL owner signed-b=ok:0".to_string(),
+        "reassign own to org-a signed-b=rls-denied".to_string(),
+        "reassign own to NULL signed-b=rls-denied".to_string(),
+        "delete own signed-b=permission-denied".to_string(),
+        "insert NULL owner unsigned=rls-denied".to_string(),
+        "insert for org-b unsigned=rls-denied".to_string(),
+        "update all unsigned=ok:0".to_string(),
+        "maintenance closed=ok:[] gated=ok:[\"intent-a\", \"intent-b\", \"intent-local\"] \
+         delete=permission-denied worker=permission-denied delivery_worker=permission-denied"
+            .to_string(),
+        format!(
+            "seeded rows after probes=[\"intent-a:running:{org_a}\", \
+             \"intent-b:running:{org_b}\", \"intent-local:running:NULL\"]"
+        ),
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "resource_intents must deny cross-tenant, NULL-owner and unsigned access at the \
+         database, for the real request login"
+    );
+}
+
+/// `resource_branches` (the resource-intent ledger's ownership roots) had no
+/// tenant column and no row security while the request login held
+/// SELECT/INSERT/UPDATE/DELETE on it: an unsigned request could list every
+/// organization's branch ids, forge `last_seen`, rename a branch, and DELETE
+/// another organization's branch, whose `ON DELETE CASCADE` then removed that
+/// organization's `resource_intents` row as the table owner, around the
+/// intents' own forced RLS. It now carries the nullable `owner_org_id` and
+/// converges to the forced tenant floor keyed by it: request SELECT and
+/// INSERT, UPDATE of `last_seen` only, no DELETE, maintenance's gated SELECT,
+/// no worker authority. Seeded drift (table and column grants included) is
+/// repaired exactly, and a pre-existing NULL-owner branch whose every intent
+/// is owned by one organization is adopted by that organization on the
+/// re-run. The probes run through the actual request login.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_resource_branches() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_resource_branches");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_resource_branches_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD reaches the
+    // table, so only product convergence narrows it.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_resource_branches_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate resource_branches with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = resource_branches_posture(&inspect, &names).await;
+
+    // Rows as the superuser (no row security): two organizations' branches
+    // with their intents, a local NULL-owner branch, and three NULL-owner
+    // branches as a hosted database written before the owner column holds
+    // them: one whose intents all belong to org A, one shared by org A and a
+    // NULL-owner intent, and one with no intent at all.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO orgs (id, name, slug, status) VALUES \
+           ('{org_a}', 'rb-org-a', 'rb-org-a-{suffix}', 'active'), \
+           ('{org_b}', 'rb-org-b', 'rb-org-b-{suffix}', 'active'); \
+         INSERT INTO resource_branches (id, created_at, last_seen, owner_org_id) VALUES \
+           ('branch-a', 't', 't', '{org_a}'), ('branch-b', 't', 't', '{org_b}'), \
+           ('branch-local', 't', 't', NULL), ('legacy-a', 't', 't', NULL), \
+           ('legacy-mixed', 't', 't', NULL), ('legacy-empty', 't', 't', NULL); \
+         INSERT INTO resource_intents (id, branch_id, provider, resource_kind, planned_name, \
+             idempotency_token, state, created_at, last_seen, owner_org_id) VALUES \
+           ('intent-a', 'branch-a', 'agentharborfs-branch', 'branch', 'plan-a', 'token-a', \
+            'running', 't', 't', '{org_a}'), \
+           ('intent-b', 'branch-b', 'agentharborfs-branch', 'branch', 'plan-b', 'token-b', \
+            'running', 't', 't', '{org_b}'), \
+           ('intent-local', 'branch-local', 'zfs', 'clone', 'plan-local', 'token-local', \
+            'running', 't', 't', NULL), \
+           ('legacy-a-1', 'legacy-a', 'agentharborfs-branch', 'branch', 'plan-la1', \
+            'token-la1', 'running', 't', 't', '{org_a}'), \
+           ('legacy-a-2', 'legacy-a', 'agentharborfs-branch', 'branch', 'plan-la2', \
+            'token-la2', 'terminated', 't', 't', '{org_a}'), \
+           ('legacy-mixed-a', 'legacy-mixed', 'agentharborfs-branch', 'branch', 'plan-lma', \
+            'token-lma', 'running', 't', 't', '{org_a}'), \
+           ('legacy-mixed-null', 'legacy-mixed', 'zfs', 'clone', 'plan-lmn', 'token-lmn', \
+            'running', 't', 't', NULL)",
+        suffix = uniq(),
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed two organizations' branches, a local branch and pre-owner branches");
+
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE resource_branches NO FORCE ROW LEVEL SECURITY; \
+         DROP POLICY IF EXISTS ah_tenant_isolation ON resource_branches; \
+         CREATE POLICY ah_tenant_isolation ON resource_branches \
+           USING (owner_org_id IS NULL OR owner_org_id::text = {sec}.current_org_id()) \
+           WITH CHECK (true); \
+         CREATE POLICY ah_null_owner_reaper ON resource_branches TO {worker} \
+           USING (owner_org_id IS NULL) WITH CHECK (owner_org_id IS NULL); \
+         GRANT ALL ON TABLE resource_branches TO {drift_role}; \
+         GRANT UPDATE (id) ON TABLE resource_branches TO {drift_role}; \
+         GRANT SELECT ON TABLE resource_branches TO PUBLIC; \
+         GRANT UPDATE (owner_org_id) ON TABLE resource_branches TO {request}; \
+         GRANT UPDATE (last_seen) ON TABLE resource_branches TO {request} WITH GRANT OPTION; \
+         GRANT DELETE, TRUNCATE ON TABLE resource_branches TO {request}; \
+         GRANT SELECT, UPDATE ON TABLE resource_branches TO {worker}; \
+         REVOKE SELECT ON TABLE resource_branches FROM {maintenance}",
+        sec = names.sec_schema,
+        worker = names.worker,
+        request = names.request,
+        maintenance = names.maintenance,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed resource_branches drift");
+    let drifted = resource_branches_posture(&inspect, &names).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = resource_branches_posture(&inspect, &names).await;
+    let intents_repaired = (
+        signed_request_tenant_posture_keyed(&inspect, &names, "resource_intents", "owner_org_id")
+            .await,
+        resource_intents_policies(&inspect).await,
+    );
+    let owners: Vec<String> = sqlx::query_scalar(
+        "SELECT id || ':' || COALESCE(owner_org_id::text, 'NULL') \
+         FROM resource_branches ORDER BY id",
+    )
+    .fetch_all(&inspect)
+    .await
+    .expect("inspect branch owners after the re-run");
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}\nintents_repaired={intents_repaired:#?}\nowners={owners:#?}"
+    ));
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org A or org B (signed) or with no org context at all, and is rolled
+    // back.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let select = "SELECT id FROM resource_branches ORDER BY 1";
+    let mut observed = Vec::new();
+    for (label, org_id) in [
+        ("signed-a", Some(&org_a)),
+        ("signed-b", Some(&org_b)),
+        ("unsigned", None),
+    ] {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned read probe"),
+        };
+        let visible = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *transaction).await;
+        transaction.rollback().await.expect("rollback read probe");
+        observed.push(format!("{label} select={}", probe_outcome(visible)));
+    }
+    // `TenantResourceIntentStore::ensure_branch` and the session-supervision
+    // resource-plan insert, exactly as they reach PostgreSQL.
+    let ensure_branch = "INSERT INTO resource_branches (id, created_at, last_seen, owner_org_id) \
+                         VALUES ($1, 'u', 'u', CAST($2 AS UUID)) \
+                         ON CONFLICT (id) DO UPDATE SET last_seen = excluded.last_seen \
+                         WHERE resource_branches.owner_org_id = excluded.owner_org_id";
+    let plan_insert = "INSERT INTO resource_branches (id, created_at, last_seen, owner_org_id) \
+                       VALUES ($1, 'u', 'u', CAST($2 AS UUID)) ON CONFLICT (id) DO NOTHING";
+    let insert_null = "INSERT INTO resource_branches (id, created_at, last_seen) \
+                       VALUES ('probe', 't', 't')";
+    let signed_b_writes: [(&str, &str, Vec<&str>); 17] = [
+        ("insert own", ensure_branch, vec!["probe", org_b.as_str()]),
+        (
+            "insert for org-a",
+            ensure_branch,
+            vec!["probe", org_a.as_str()],
+        ),
+        ("insert NULL owner", insert_null, vec![]),
+        (
+            "ensure own",
+            ensure_branch,
+            vec!["branch-b", org_b.as_str()],
+        ),
+        (
+            "ensure org-a id",
+            ensure_branch,
+            vec!["branch-a", org_b.as_str()],
+        ),
+        (
+            "ensure NULL-owner id",
+            ensure_branch,
+            vec!["branch-local", org_b.as_str()],
+        ),
+        (
+            "plan insert org-a id",
+            plan_insert,
+            vec!["branch-a", org_b.as_str()],
+        ),
+        (
+            "touch own",
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = 'branch-b'",
+            vec![],
+        ),
+        (
+            "touch org-a",
+            "UPDATE resource_branches SET last_seen = 'forged' WHERE id = 'branch-a'",
+            vec![],
+        ),
+        (
+            "touch NULL owner",
+            "UPDATE resource_branches SET last_seen = 'forged' WHERE id = 'branch-local'",
+            vec![],
+        ),
+        (
+            "rename own",
+            "UPDATE resource_branches SET id = 'renamed' WHERE id = 'branch-b'",
+            vec![],
+        ),
+        (
+            "reassign own to org-a",
+            "UPDATE resource_branches SET owner_org_id = CAST($1 AS UUID) \
+             WHERE id = 'branch-b'",
+            vec![org_a.as_str()],
+        ),
+        (
+            "rewrite own created_at",
+            "UPDATE resource_branches SET created_at = 'x' WHERE id = 'branch-b'",
+            vec![],
+        ),
+        (
+            "delete own",
+            "DELETE FROM resource_branches WHERE id = 'branch-b'",
+            vec![],
+        ),
+        (
+            "delete org-a",
+            "DELETE FROM resource_branches WHERE id = 'branch-a'",
+            vec![],
+        ),
+        ("truncate", "TRUNCATE resource_branches CASCADE", vec![]),
+        (
+            "lock via own intent",
+            "UPDATE resource_branches SET last_seen = last_seen WHERE id = \
+             (SELECT branch_id FROM resource_intents WHERE id = 'intent-b')",
+            vec![],
+        ),
+    ];
+    for (label, statement, binds) in signed_b_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let mut query = sqlx::query(statement);
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        let result = query.execute(&mut *signed_b).await.map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed write probe");
+        observed.push(format!("{label} signed-b={}", probe_outcome(result)));
+    }
+    for (label, statement) in [
+        ("insert NULL owner", insert_null),
+        (
+            "update all",
+            "UPDATE resource_branches SET last_seen = 'forged'",
+        ),
+        ("delete all", "DELETE FROM resource_branches"),
+    ] {
+        let mut unsigned = request.begin().await.expect("begin unsigned write probe");
+        let result = sqlx::query(statement)
+            .execute(&mut *unsigned)
+            .await
+            .map(|done| done.rows_affected());
+        unsigned.rollback().await.expect("rollback unsigned write probe");
+        observed.push(format!("{label} unsigned={}", probe_outcome(result)));
+    }
+    // The cascade attack, committed exactly as the request login would send
+    // it: deleting org A's branch would cascade to org A's intent as the
+    // table owner, around the intents' own row security.
+    let cascade_unsigned = sqlx::query("DELETE FROM resource_branches WHERE id = 'branch-a'")
+        .execute(&request)
+        .await
+        .map(|done| done.rows_affected());
+    let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+    let cascade_signed_b = sqlx::query("DELETE FROM resource_branches WHERE id = 'branch-a'")
+        .execute(&mut *signed_b)
+        .await
+        .map(|done| done.rows_affected());
+    if cascade_signed_b.is_ok() {
+        signed_b.commit().await.expect("commit signed-b cascade probe");
+    } else {
+        signed_b.rollback().await.expect("rollback signed-b cascade probe");
+    }
+    observed.push(format!(
+        "cascade attack unsigned={} signed-b={}",
+        probe_outcome(cascade_unsigned),
+        probe_outcome(cascade_signed_b)
+    ));
+
+    let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+    let closed = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance)
+        .await
+        .expect("enable audited maintenance context");
+    let gated = sqlx::query_scalar::<_, String>(select).fetch_all(&mut *maintenance).await;
+    let write = sqlx::query("DELETE FROM resource_branches")
+        .execute(&mut *maintenance)
+        .await
+        .map(|done| done.rows_affected());
+    maintenance.rollback().await.expect("rollback maintenance probe");
+    let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+    let worker_read =
+        sqlx::query_scalar::<_, String>(select).fetch_all(&mut *platform_worker).await;
+    platform_worker.rollback().await.expect("rollback platform worker probe");
+    let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+    let delivery_read =
+        sqlx::query_scalar::<_, String>(select).fetch_all(&mut *direct_worker).await;
+    direct_worker.rollback().await.expect("rollback delivery worker probe");
+    observed.push(format!(
+        "maintenance closed={} gated={} delete={} worker={} delivery_worker={}",
+        probe_outcome(closed),
+        probe_outcome(gated),
+        probe_outcome(write),
+        probe_outcome(worker_read),
+        probe_outcome(delivery_read),
+    ));
+    let intact_branches: Vec<String> = sqlx::query_scalar(
+        "SELECT id || ':' || last_seen || ':' || COALESCE(owner_org_id::text, 'NULL') \
+         FROM resource_branches ORDER BY id",
+    )
+    .fetch_all(&inspect)
+    .await
+    .expect("inspect seeded branches after probes");
+    let intact_intents: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM resource_intents ORDER BY id")
+            .fetch_all(&inspect)
+            .await
+            .expect("inspect seeded intents after probes");
+    observed.push(format!("branches after probes={intact_branches:?}"));
+    observed.push(format!("intents after probes={intact_intents:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected = (
+        expected_resource_branches_posture(&names),
+        expected_owner_keyed_policies(&names),
+    );
+    assert_eq!(
+        migrated, expected,
+        "full-current must force owner-keyed tenant RLS on resource_branches with the exact \
+         policies, direct ACL and column ACL"
+    );
+    assert_ne!(
+        drifted.0, expected.0,
+        "the seeded drift must change the posture"
+    );
+    assert_ne!(
+        drifted.1, expected.1,
+        "the seeded drift must change the policies"
+    );
+    reconverged.expect("re-converge resource_branches policy and ACL drift");
+    assert_eq!(
+        repaired, expected,
+        "re-running full-current must repair the resource_branches RLS, policy, table and \
+         column drift"
+    );
+    assert_eq!(
+        intents_repaired,
+        (
+            expected_resource_intents_posture(&names),
+            expected_owner_keyed_policies(&names)
+        ),
+        "the ownership backfill must leave resource_intents at its exact converged posture"
+    );
+    assert_eq!(
+        owners,
+        vec![
+            format!("branch-a:{org_a}"),
+            format!("branch-b:{org_b}"),
+            "branch-local:NULL".to_string(),
+            format!("legacy-a:{org_a}"),
+            "legacy-empty:NULL".to_string(),
+            "legacy-mixed:NULL".to_string(),
+        ],
+        "a NULL-owner branch is adopted only by the one organization owning every intent on it"
+    );
+    let expected_observed = vec![
+        "signed-a select=ok:[\"branch-a\", \"legacy-a\"]".to_string(),
+        "signed-b select=ok:[\"branch-b\"]".to_string(),
+        "unsigned select=ok:[]".to_string(),
+        "insert own signed-b=ok:1".to_string(),
+        "insert for org-a signed-b=rls-denied".to_string(),
+        "insert NULL owner signed-b=rls-denied".to_string(),
+        "ensure own signed-b=ok:1".to_string(),
+        "ensure org-a id signed-b=ok:0".to_string(),
+        "ensure NULL-owner id signed-b=ok:0".to_string(),
+        "plan insert org-a id signed-b=ok:0".to_string(),
+        "touch own signed-b=ok:1".to_string(),
+        "touch org-a signed-b=ok:0".to_string(),
+        "touch NULL owner signed-b=ok:0".to_string(),
+        "rename own signed-b=permission-denied".to_string(),
+        "reassign own to org-a signed-b=permission-denied".to_string(),
+        "rewrite own created_at signed-b=permission-denied".to_string(),
+        "delete own signed-b=permission-denied".to_string(),
+        "delete org-a signed-b=permission-denied".to_string(),
+        "truncate signed-b=permission-denied".to_string(),
+        "lock via own intent signed-b=ok:1".to_string(),
+        "insert NULL owner unsigned=rls-denied".to_string(),
+        "update all unsigned=ok:0".to_string(),
+        "delete all unsigned=permission-denied".to_string(),
+        "cascade attack unsigned=permission-denied signed-b=permission-denied".to_string(),
+        "maintenance closed=ok:[] gated=ok:[\"branch-a\", \"branch-b\", \"branch-local\", \
+         \"legacy-a\", \"legacy-empty\", \"legacy-mixed\"] delete=permission-denied \
+         worker=permission-denied delivery_worker=permission-denied"
+            .to_string(),
+        format!(
+            "branches after probes=[\"branch-a:t:{org_a}\", \"branch-b:t:{org_b}\", \
+             \"branch-local:t:NULL\", \"legacy-a:t:{org_a}\", \"legacy-empty:t:NULL\", \
+             \"legacy-mixed:t:NULL\"]"
+        ),
+        "intents after probes=[\"intent-a\", \"intent-b\", \"intent-local\", \"legacy-a-1\", \
+         \"legacy-a-2\", \"legacy-mixed-a\", \"legacy-mixed-null\"]"
+            .to_string(),
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "resource_branches must deny cross-tenant, NULL-owner and unsigned access, and every \
+         delete (the cascade into another organization's intents), at the database, for the \
+         real request login"
+    );
+}
+
+/// Exact converged posture of `workspaces` (the Org-Team named groupings):
+/// forced RLS keyed by `org_id` with exactly the tenant and gated maintenance
+/// policies, request SELECT at table level plus UPDATE of `team_id` only (the
+/// platform team-management list reads the org's rows and the move writes
+/// only `team_id`; nothing hosted inserts, renames, re-homes or deletes one),
+/// maintenance SELECT, no worker authority, and no non-owner grantee at all
+/// on `workspaces_id_seq`.
+fn expected_workspaces_posture(names: &PgNames) -> (String, Vec<String>, Vec<String>) {
+    let mut acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:SELECT", names.request),
+    ];
+    acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    let org_predicate = format!("((org_id)::text = {}.current_org_id())", names.sec_schema);
+    (
+        format!(
+            "workspaces: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={acl:?} request=[\"SELECT\"] \
+             column_access=true sequences=[\"workspaces_id_seq=[]\"]"
+        ),
+        vec![format!("{}:team_id:UPDATE", names.request)],
+        vec![
+            format!(
+                "ah_maintenance_read|r|{}|(current_setting('ah.maintenance'::text, true) = \
+                 'on'::text)|<null>",
+                names.maintenance
+            ),
+            format!("ah_tenant_isolation|*|PUBLIC|{org_predicate}|{org_predicate}"),
+        ],
+    )
+}
+
+/// `workspaces` posture: the relation posture (RLS flags, policy names, exact
+/// direct ACL, the request role's effective privileges and the id sequence's
+/// ACL), the exact column ACL, and every policy exactly.
+async fn workspaces_posture(pool: &PgPool, names: &PgNames) -> (String, Vec<String>, Vec<String>) {
+    (
+        signed_request_tenant_posture(pool, names, "workspaces").await,
+        relation_column_acl(pool, "public.workspaces").await,
+        owner_keyed_policies(pool, "workspaces").await,
+    )
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, `workspaces` must converge to exactly
+/// the superuser posture, with every table and column grant issued by the
+/// relation owner and no foreign grantor left on its id sequence.
+async fn assert_restricted_workspaces_posture(pool: &PgPool, names: &PgNames, log: &mut TestLog) {
+    let posture = workspaces_posture(pool, names).await;
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT relation.relname::text || ':' || pg_get_userbyid(privilege.grantee)::text \
+                || ':' || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid IN ('public.workspaces'::regclass, \
+                                'public.workspaces_id_seq'::regclass) \
+           AND privilege.grantor <> relation.relowner \
+         UNION ALL \
+         SELECT 'workspaces.' || attribute.attname::text || ':' \
+                || pg_get_userbyid(privilege.grantee)::text || ':' \
+                || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_attribute attribute \
+         JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+         CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+         WHERE attribute.attrelid = 'public.workspaces'::regclass \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted workspaces grantors");
+    log.record(format!(
+        "restricted workspaces posture={posture:#?} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (posture, foreign_grantors),
+        (expected_workspaces_posture(names), Vec::<String>::new()),
+        "restricted migration must leave workspaces at the exact converged posture"
+    );
+}
+
+/// `workspaces` (the Org-Team named groupings) is a product genesis tenant
+/// table outside the pinned platform registry. Its only hosted accessors, the
+/// platform team-management workspace list and move, now run in the owning
+/// org's signed transaction, so ah-migrate converges it to the forced tenant
+/// floor: request SELECT and UPDATE of `team_id` only, maintenance's gated
+/// SELECT, no worker authority, and nothing on `workspaces_id_seq`. Seeded
+/// drift (RLS unforced, a stale permissive policy, stale table, column and
+/// sequence grantees, excess request and worker grants, maintenance's SELECT
+/// taken away) is repaired exactly by re-running the migration. The probes run
+/// the handlers' own statements and raw statements through the actual request
+/// login and prove the database, not the handlers' WHERE clause, isolates
+/// organizations.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_workspaces() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_workspaces");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_workspaces_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD and sequence
+    // grants reach the table, so only product convergence narrows them.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_workspaces_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration()).await.expect("migrate workspaces with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = workspaces_posture(&inspect, &names).await;
+
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE workspaces NO FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY stale_permissive_policy ON workspaces USING (true) WITH CHECK (true); \
+         GRANT ALL ON TABLE workspaces TO {drift_role}; \
+         GRANT UPDATE (team_id) ON TABLE workspaces TO {drift_role}; \
+         GRANT INSERT, DELETE ON TABLE workspaces TO {request}; \
+         GRANT UPDATE (name, org_id) ON TABLE workspaces TO {request}; \
+         GRANT UPDATE (team_id) ON TABLE workspaces TO {request} WITH GRANT OPTION; \
+         GRANT SELECT, UPDATE ON TABLE workspaces TO {worker}; \
+         GRANT ALL ON SEQUENCE workspaces_id_seq TO {drift_role}, PUBLIC, {worker}; \
+         GRANT ALL ON SEQUENCE workspaces_id_seq TO {request} WITH GRANT OPTION; \
+         REVOKE SELECT ON TABLE workspaces FROM {maintenance}",
+        worker = names.worker,
+        request = names.request,
+        maintenance = names.maintenance,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed workspaces drift");
+    let drifted = workspaces_posture(&inspect, &names).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = workspaces_posture(&inspect, &names).await;
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}"
+    ));
+
+    // Rows as the superuser (no row security): one workspace per organization.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO orgs (id, name, slug, status) VALUES \
+           ('{org_a}', 'ws-org-a', 'ws-org-a-{suffix}', 'active'), \
+           ('{org_b}', 'ws-org-b', 'ws-org-b-{suffix}', 'active'); \
+         INSERT INTO workspaces (name, org_id) VALUES ('ws-a', '{org_a}'), ('ws-b', '{org_b}')",
+        suffix = uniq(),
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed two organizations' workspaces");
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT CAST(id AS TEXT) FROM workspaces ORDER BY name")
+            .fetch_all(&inspect)
+            .await
+            .expect("read seeded workspace ids");
+    let (ws_a, ws_b) = (ids[0].clone(), ids[1].clone());
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org A or org B (signed) or with no org context at all, and is rolled
+    // back. The list and move statements are the platform handlers' own.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let unfiltered = "SELECT name FROM workspaces ORDER BY 1";
+    let handler_list = "SELECT CAST(id AS TEXT) AS id, name AS name, \
+                        CAST(team_id AS TEXT) AS team_id \
+                        FROM workspaces WHERE CAST(org_id AS TEXT) = $1 ORDER BY name ASC";
+    let handler_move = "UPDATE workspaces SET team_id = $1 \
+                        WHERE CAST(org_id AS TEXT) = $2 AND CAST(id AS TEXT) = $3";
+    let mut observed = Vec::new();
+    for (label, org_id) in [
+        ("signed-a", Some(&org_a)),
+        ("signed-b", Some(&org_b)),
+        ("unsigned", None),
+    ] {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned read probe"),
+        };
+        let visible =
+            sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *transaction).await;
+        let listed_a = sqlx::query_scalar::<_, String>(handler_list)
+            .bind(&org_a)
+            .fetch_all(&mut *transaction)
+            .await;
+        transaction.rollback().await.expect("rollback read probe");
+        observed.push(format!(
+            "{label} select={} handler list org-a={}",
+            probe_outcome(visible),
+            probe_outcome(listed_a)
+        ));
+    }
+    let signed_b_writes: [(&str, &str, Vec<&str>); 9] = [
+        (
+            "handler move own",
+            handler_move,
+            vec!["team-b", org_b.as_str(), ws_b.as_str()],
+        ),
+        (
+            "handler move org-a",
+            handler_move,
+            vec!["team-b", org_a.as_str(), ws_a.as_str()],
+        ),
+        (
+            "move org-a unfiltered",
+            "UPDATE workspaces SET team_id = 'team-b' WHERE name = 'ws-a'",
+            vec![],
+        ),
+        (
+            "rename own",
+            "UPDATE workspaces SET name = 'renamed' WHERE name = 'ws-b'",
+            vec![],
+        ),
+        (
+            "re-home own to org-a",
+            "UPDATE workspaces SET org_id = CAST($1 AS UUID) WHERE name = 'ws-b'",
+            vec![org_a.as_str()],
+        ),
+        (
+            "insert own",
+            "INSERT INTO workspaces (name, org_id) VALUES ('probe', CAST($1 AS UUID))",
+            vec![org_b.as_str()],
+        ),
+        (
+            "delete own",
+            "DELETE FROM workspaces WHERE name = 'ws-b'",
+            vec![],
+        ),
+        ("truncate", "TRUNCATE workspaces", vec![]),
+        ("nextval", "SELECT nextval('workspaces_id_seq')", vec![]),
+    ];
+    for (label, statement, binds) in signed_b_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let mut query = sqlx::query(statement);
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        let result = query.execute(&mut *signed_b).await.map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed write probe");
+        observed.push(format!("{label} signed-b={}", probe_outcome(result)));
+    }
+    for (label, statement) in [
+        ("move all", "UPDATE workspaces SET team_id = 'forged'"),
+        ("delete all", "DELETE FROM workspaces"),
+    ] {
+        let mut unsigned = request.begin().await.expect("begin unsigned write probe");
+        let result = sqlx::query(statement)
+            .execute(&mut *unsigned)
+            .await
+            .map(|done| done.rows_affected());
+        unsigned.rollback().await.expect("rollback unsigned write probe");
+        observed.push(format!("{label} unsigned={}", probe_outcome(result)));
+    }
+
+    let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+    let closed = sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *maintenance).await;
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance)
+        .await
+        .expect("enable audited maintenance context");
+    let gated = sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *maintenance).await;
+    let write = sqlx::query("UPDATE workspaces SET team_id = 'maintenance'")
+        .execute(&mut *maintenance)
+        .await
+        .map(|done| done.rows_affected());
+    maintenance.rollback().await.expect("rollback maintenance probe");
+    let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+    let worker_read = sqlx::query_scalar::<_, String>(unfiltered)
+        .fetch_all(&mut *platform_worker)
+        .await;
+    platform_worker.rollback().await.expect("rollback platform worker probe");
+    let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+    let delivery_read =
+        sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *direct_worker).await;
+    direct_worker.rollback().await.expect("rollback delivery worker probe");
+    observed.push(format!(
+        "maintenance closed={} gated={} update={} worker={} delivery_worker={}",
+        probe_outcome(closed),
+        probe_outcome(gated),
+        probe_outcome(write),
+        probe_outcome(worker_read),
+        probe_outcome(delivery_read),
+    ));
+    let intact: Vec<String> = sqlx::query_scalar(
+        "SELECT name || ':' || org_id::text || ':' || COALESCE(team_id, 'NULL') \
+         FROM workspaces ORDER BY name",
+    )
+    .fetch_all(&inspect)
+    .await
+    .expect("inspect seeded workspaces after probes");
+    observed.push(format!("workspaces after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected = expected_workspaces_posture(&names);
+    assert_eq!(
+        migrated, expected,
+        "full-current must force tenant RLS on workspaces with the exact policies, direct \
+         ACL, column ACL and sequence ACL"
+    );
+    assert_ne!(
+        drifted.0, expected.0,
+        "the seeded drift must change the posture"
+    );
+    assert_ne!(
+        drifted.1, expected.1,
+        "the seeded drift must change the column ACL"
+    );
+    assert_ne!(
+        drifted.2, expected.2,
+        "the seeded drift must change the policies"
+    );
+    reconverged.expect("re-converge workspaces policy, ACL and sequence drift");
+    assert_eq!(
+        repaired, expected,
+        "re-running full-current must repair the workspaces RLS, policy, table, column and \
+         sequence drift"
+    );
+    let expected_observed = vec![
+        format!("signed-a select=ok:[\"ws-a\"] handler list org-a=ok:[\"{ws_a}\"]"),
+        "signed-b select=ok:[\"ws-b\"] handler list org-a=ok:[]".to_string(),
+        "unsigned select=ok:[] handler list org-a=ok:[]".to_string(),
+        "handler move own signed-b=ok:1".to_string(),
+        "handler move org-a signed-b=ok:0".to_string(),
+        "move org-a unfiltered signed-b=ok:0".to_string(),
+        "rename own signed-b=permission-denied".to_string(),
+        "re-home own to org-a signed-b=permission-denied".to_string(),
+        "insert own signed-b=permission-denied".to_string(),
+        "delete own signed-b=permission-denied".to_string(),
+        "truncate signed-b=permission-denied".to_string(),
+        "nextval signed-b=permission-denied".to_string(),
+        "move all unsigned=ok:0".to_string(),
+        "delete all unsigned=permission-denied".to_string(),
+        "maintenance closed=ok:[] gated=ok:[\"ws-a\", \"ws-b\"] update=permission-denied \
+         worker=permission-denied delivery_worker=permission-denied"
+            .to_string(),
+        format!("workspaces after probes=[\"ws-a:{org_a}:NULL\", \"ws-b:{org_b}:NULL\"]"),
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "workspaces must deny cross-tenant and unsigned access, and every write except its \
+         own org's team move, at the database, for the real request login"
+    );
+}
+
 /// Exact converged posture of `org_executor_policies` and
 /// `policy_decision_log` as [`signed_request_tenant_posture`] renders it:
 /// forced RLS with exactly the two tenant policies and maintenance SELECT; the
@@ -3722,6 +5618,626 @@ async fn migrator_forces_tenant_isolation_on_executor_policy_and_decision_log() 
         observed, expected_observed,
         "org_executor_policies and policy_decision_log must deny cross-tenant, unsigned and \
          rewriting access at the database, for the real request login"
+    );
+}
+
+/// One unserved tenant table under test: its name, the text expression that
+/// labels a seeded row, and an INSERT taking an org id as `$1` (UUID
+/// `org_id` columns cast it, TEXT ones take it as is).
+struct UnservedTenantTable {
+    name: &'static str,
+    label: &'static str,
+    label_prefix: &'static str,
+    insert: &'static str,
+}
+
+impl UnservedTenantTable {
+    /// Name each visible row by its organization (`org-a`, `org-b`), sorted,
+    /// so expectations do not depend on the random org ids.
+    fn visible_orgs(&self, labels: Vec<String>, org_a: &str, org_b: &str) -> Vec<String> {
+        let mut orgs: Vec<String> = labels
+            .into_iter()
+            .map(|label| {
+                if label == format!("{}{org_a}", self.label_prefix) {
+                    "org-a".to_string()
+                } else if label == format!("{}{org_b}", self.label_prefix) {
+                    "org-b".to_string()
+                } else {
+                    format!("unexpected:{label}")
+                }
+            })
+            .collect();
+        orgs.sort();
+        orgs
+    }
+}
+
+/// The tenant tables no hosted path touches (`UNSERVED_TENANT_TABLES` in
+/// `crates/ah-migrate/src/lib.rs`): the base-local `agents` and `runtimes`
+/// (UUID `org_id`, serial `id`) and the durable-HA control plane (TEXT
+/// `org_id`, no sequence).
+const UNSERVED_TENANT_TABLES: &[UnservedTenantTable] = &[
+    UnservedTenantTable {
+        name: "agents",
+        label: "name",
+        label_prefix: "agent-",
+        insert: "INSERT INTO agents (org_id, name, version) \
+                 VALUES ($1::uuid, 'agent-' || $1, 'v1')",
+    },
+    UnservedTenantTable {
+        name: "runtimes",
+        label: "devcontainer_path",
+        label_prefix: "runtime-",
+        insert: "INSERT INTO runtimes (org_id, type, devcontainer_path) \
+                 VALUES ($1::uuid, 'local', 'runtime-' || $1)",
+    },
+    UnservedTenantTable {
+        name: "operations",
+        label: "operation_id",
+        label_prefix: "op-",
+        insert: "INSERT INTO operations (operation_id, cell_id, shard_id, org_id, shard_epoch, \
+                   op_type, provider_idempotency_key, state, created_at, updated_at) \
+                 VALUES ('op-' || $1, 'cell', 'shard-' || $1, $1, 0, 'create', \
+                         'key-' || $1, 'queued', '0', '0')",
+    },
+    UnservedTenantTable {
+        name: "shards",
+        label: "shard_id",
+        label_prefix: "shard-",
+        insert: "INSERT INTO shards (cell_id, shard_id, org_id, partition_id) \
+                 VALUES ('cell', 'shard-' || $1, $1, '0')",
+    },
+    UnservedTenantTable {
+        name: "org_cell_routes",
+        label: "home_cell_id",
+        label_prefix: "route-",
+        insert: "INSERT INTO org_cell_routes (org_id, home_cell_id, created_at, updated_at) \
+                 VALUES ($1, 'route-' || $1, '0', '0')",
+    },
+    UnservedTenantTable {
+        name: "org_cell_route_cache",
+        label: "home_cell_id",
+        label_prefix: "cache-",
+        insert: "INSERT INTO org_cell_route_cache (org_id, home_cell_id, routing_epoch, \
+                   cached_at) \
+                 VALUES ($1, 'cache-' || $1, 0, '0')",
+    },
+    UnservedTenantTable {
+        name: "org_cell_route_history",
+        label: "home_cell_id",
+        label_prefix: "history-",
+        insert: "INSERT INTO org_cell_route_history (org_id, routing_epoch, home_cell_id, kind, \
+                   recorded_at) \
+                 VALUES ($1, 0, 'history-' || $1, 'register', '0')",
+    },
+];
+
+/// The [`UNSERVED_TENANT_TABLES`] whose `id` comes from an owned sequence.
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: &[&str] = &["agents", "runtimes"];
+
+/// Posture of one unserved tenant table: the common signed-request posture
+/// (RLS flags, policies, direct ACL, request effective authority, owned
+/// sequence ACLs), every non-owner column-level grant, and the effective
+/// authority of both worker principals and maintenance.
+async fn unserved_tenant_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    delivery_worker: &str,
+    table: &str,
+) -> String {
+    let relation = format!("public.{table}");
+    let column_acl: Vec<String> = sqlx::query_scalar(
+        "SELECT attribute.attname::text || ':' \
+                || (CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                         ELSE pg_get_userbyid(privilege.grantee)::text END) \
+                || ':' || privilege.privilege_type \
+         FROM pg_catalog.pg_attribute attribute \
+         JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+         CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+         WHERE attribute.attrelid = $1::text::regclass \
+           AND privilege.grantee <> relation.relowner \
+         ORDER BY 1",
+    )
+    .bind(&relation)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect column ACL of {table}: {error}"));
+    format!(
+        "{} column_acl={column_acl:?} worker={} delivery_worker={} maintenance={}",
+        signed_request_tenant_posture(pool, names, table).await,
+        effective_table_privileges(pool, &names.worker, &relation).await,
+        effective_table_privileges(pool, delivery_worker, &relation).await,
+        effective_table_privileges(pool, &names.maintenance, &relation).await,
+    )
+}
+
+/// The exact converged posture of every unserved tenant table: ENABLE+FORCE
+/// RLS with exactly the tenant and gated maintenance policies, maintenance's
+/// SELECT as the only non-owner grant, no request, worker or column
+/// authority, and no non-owner grantee on an owned id sequence.
+fn expected_unserved_tenant_postures(names: &PgNames) -> Vec<String> {
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    let acl = vec![format!("{}:SELECT", names.maintenance)];
+    UNSERVED_TENANT_TABLES
+        .iter()
+        .map(|table| {
+            let sequences: Vec<String> = if UNSERVED_TENANT_ID_SEQUENCE_TABLES.contains(&table.name)
+            {
+                vec![format!("{}_id_seq=[]", table.name)]
+            } else {
+                Vec::new()
+            };
+            format!(
+                "{}: enabled=true forced=true policies={policies:?} tenant_policy_exact=true \
+                 acl={acl:?} request=[] column_access=false sequences={sequences:?} \
+                 column_acl=[] worker=[] column_access=false \
+                 delivery_worker=[] column_access=false \
+                 maintenance=[\"SELECT\"] column_access=true",
+                table.name
+            )
+        })
+        .collect()
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, every unserved tenant table must
+/// converge to exactly the posture the superuser migration produces, with
+/// every remaining grant issued by the relation owner and no foreign grantor
+/// on the owned id sequences. A REVOKE the login could not perform would
+/// degrade to a WARNING and leave the platform's request CRUD in place, which
+/// this pins.
+async fn assert_restricted_unserved_tenant_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let mut postures = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        postures.push(unserved_tenant_posture(pool, names, &delivery_worker, table.name).await);
+    }
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT relation.relname::text || ':' || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.relnamespace = 'public'::regnamespace \
+           AND relation.relname = ANY($1::text[]) \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .bind(
+        UNSERVED_TENANT_TABLES
+            .iter()
+            .map(|table| table.name.to_string())
+            .chain(UNSERVED_TENANT_ID_SEQUENCE_TABLES.iter().map(|table| format!("{table}_id_seq")))
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted unserved tenant grantors");
+    log.record(format!(
+        "restricted unserved tenant postures={postures:#?} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (postures, foreign_grantors),
+        (
+            expected_unserved_tenant_postures(names),
+            Vec::<String>::new()
+        ),
+        "restricted migration must leave agents, runtimes and the durable-HA control-plane \
+         tables at the exact converged posture"
+    );
+}
+
+/// Begin a probe transaction on the actual request login: signed for
+/// `org_id`, or with no organization context at all.
+async fn unserved_probe_transaction(
+    request: &PgPool,
+    admin: &PgPool,
+    names: &PgNames,
+    org_id: Option<&str>,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    match org_id {
+        Some(org_id) => signed_login_transaction(request, admin, names, org_id).await,
+        None => request.begin().await.expect("begin unsigned request login probe"),
+    }
+}
+
+/// `agents`, `runtimes` (base-local) and `operations`, `shards`,
+/// `org_cell_routes`, `org_cell_route_cache`, `org_cell_route_history`
+/// (durable-HA control plane) are product genesis tenant tables outside the
+/// pinned platform registry that no hosted serving path touches. ah-migrate
+/// converges each to the forced tenant floor with no serving authority at
+/// all: the request login, the platform worker and the delivery worker are
+/// refused by the privilege floor (signed or not), the owned id sequences
+/// grant nothing, and maintenance reads only inside its gated context.
+/// Seeded drift (RLS off, a stale permissive policy, stale table, column and
+/// sequence grantees, excess request and worker grants, the maintenance grant
+/// taken away) is repaired exactly by re-running the migration. A transient,
+/// rolled-back request grant then proves the tenant policy is a real floor on
+/// both the UUID and TEXT `org_id` columns: a signed request sees and writes
+/// only its own organization, an unsigned one sees nothing.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_unserved_tenant_tables() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_unserved_tenant_tables");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_unserved_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD reaches every
+    // one of these relations, so only product convergence narrows it.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_unserved_drift_{}", uniq());
+    let drift_column_role = format!("ahmigrate_unserved_column_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone(), drift_column_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate the unserved tenant tables with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let mut migrated = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        migrated
+            .push(unserved_tenant_posture(&inspect, &names, &delivery_worker, table.name).await);
+    }
+
+    // Seed the drift an older rollout or a manual repair could leave behind.
+    // `drift_column_role` holds only a column privilege, so it appears in no
+    // relation ACL entry.
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {drift_role} NOLOGIN; CREATE ROLE {drift_column_role} NOLOGIN"
+    ))
+    .execute(&inspect)
+    .await
+    .expect("create stale grantees");
+    for table in UNSERVED_TENANT_TABLES {
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY; \
+             ALTER TABLE {table} DISABLE ROW LEVEL SECURITY; \
+             CREATE POLICY stale_permissive_policy ON {table} USING (true) WITH CHECK (true); \
+             GRANT ALL ON TABLE {table} TO {drift_role}; \
+             GRANT SELECT (org_id) ON TABLE {table} TO {drift_column_role}; \
+             GRANT SELECT ON TABLE {table} TO PUBLIC; \
+             GRANT SELECT, INSERT ON TABLE {table} TO {worker}; \
+             GRANT SELECT, UPDATE ON TABLE {table} TO {delivery_worker}; \
+             GRANT ALL ON TABLE {table} TO {request} WITH GRANT OPTION; \
+             GRANT UPDATE (org_id) ON TABLE {table} TO {request}; \
+             REVOKE SELECT ON TABLE {table} FROM {maintenance}",
+            table = table.name,
+            worker = names.worker,
+            request = names.request,
+            maintenance = names.maintenance,
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed drift on {}: {error}", table.name));
+    }
+    for table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {
+        sqlx::raw_sql(&format!(
+            "GRANT ALL ON SEQUENCE {table}_id_seq TO {request} WITH GRANT OPTION; \
+             GRANT USAGE ON SEQUENCE {table}_id_seq TO PUBLIC; \
+             GRANT ALL ON SEQUENCE {table}_id_seq TO {drift_role}",
+            request = names.request,
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed sequence drift on {table}: {error}"));
+    }
+    let mut drifted = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        drifted.push(unserved_tenant_posture(&inspect, &names, &delivery_worker, table.name).await);
+    }
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let mut repaired = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        repaired
+            .push(unserved_tenant_posture(&inspect, &names, &delivery_worker, table.name).await);
+    }
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}"
+    ));
+
+    // One row per organization in every table. `agents` and `runtimes`
+    // reference `orgs`.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    for (org_id, key) in [(&org_a, "a"), (&org_b, "b")] {
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES ($1::uuid, $2, $2, 'active')",
+        )
+        .bind(org_id)
+        .bind(format!("unserved-{key}-{}", uniq()))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed organization {key}: {error}"));
+    }
+    for table in UNSERVED_TENANT_TABLES {
+        for org_id in [&org_a, &org_b] {
+            sqlx::query(table.insert)
+                .bind(org_id)
+                .execute(&inspect)
+                .await
+                .unwrap_or_else(|error| panic!("seed {} row: {error}", table.name));
+        }
+    }
+    // Every probe runs in its own transaction on the real request login, as
+    // org B (signed) or with no org context at all, and is rolled back.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let mut observed = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        let select = format!("SELECT {} FROM {} ORDER BY 1", table.label, table.name);
+        let update = format!("UPDATE {0} SET {1} = {1}", table.name, table.label);
+        let delete = format!("DELETE FROM {}", table.name);
+        let lock = format!("SELECT {} FROM {} FOR UPDATE", table.label, table.name);
+        let mut outcomes = Vec::new();
+        for (label, org_id) in [("signed-b", Some(org_b.as_str())), ("unsigned", None)] {
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let read = sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *transaction).await;
+            transaction.rollback().await.expect("rollback read probe");
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let insert = sqlx::query(table.insert)
+                .bind(org_id.unwrap_or(org_a.as_str()))
+                .execute(&mut *transaction)
+                .await
+                .map(|done| done.rows_affected());
+            transaction.rollback().await.expect("rollback insert probe");
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let updated = sqlx::query(&update)
+                .execute(&mut *transaction)
+                .await
+                .map(|done| done.rows_affected());
+            transaction.rollback().await.expect("rollback update probe");
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let deleted = sqlx::query(&delete)
+                .execute(&mut *transaction)
+                .await
+                .map(|done| done.rows_affected());
+            transaction.rollback().await.expect("rollback delete probe");
+            let mut transaction =
+                unserved_probe_transaction(&request, &inspect, &names, org_id).await;
+            let locked = sqlx::query_scalar::<_, String>(&lock).fetch_all(&mut *transaction).await;
+            transaction.rollback().await.expect("rollback lock probe");
+            outcomes.push(format!(
+                "{label} select={} insert={} update={} delete={} lock={}",
+                probe_outcome(read),
+                probe_outcome(insert),
+                probe_outcome(updated),
+                probe_outcome(deleted),
+                probe_outcome(locked),
+            ));
+        }
+        observed.push(format!("{} request {}", table.name, outcomes.join(" ")));
+    }
+    for table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let next = sqlx::query_scalar::<_, i64>(&format!("SELECT nextval('{table}_id_seq')"))
+            .fetch_one(&mut *signed_b)
+            .await;
+        signed_b.rollback().await.expect("rollback sequence probe");
+        observed.push(format!(
+            "{table}_id_seq request nextval={}",
+            probe_outcome(next)
+        ));
+    }
+
+    // Maintenance reads only inside its gated context and never writes; the
+    // platform worker and the delivery worker have no authority at all.
+    for table in UNSERVED_TENANT_TABLES {
+        let select = format!("SELECT {} FROM {} ORDER BY 1", table.label, table.name);
+        let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+        let closed = sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *maintenance).await;
+        sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+            .execute(&mut *maintenance)
+            .await
+            .expect("enable audited maintenance context");
+        let gated = sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *maintenance).await;
+        let write = sqlx::query(&format!("DELETE FROM {}", table.name))
+            .execute(&mut *maintenance)
+            .await
+            .map(|done| done.rows_affected());
+        maintenance.rollback().await.expect("rollback maintenance probe");
+        let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+        let worker_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *platform_worker).await;
+        platform_worker.rollback().await.expect("rollback platform worker probe");
+        let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+        let delivery_read =
+            sqlx::query_scalar::<_, String>(&select).fetch_all(&mut *direct_worker).await;
+        direct_worker.rollback().await.expect("rollback delivery worker probe");
+        let gated = gated.map(|labels| table.visible_orgs(labels, &org_a, &org_b));
+        observed.push(format!(
+            "{} maintenance closed={} gated={} delete={} worker={} delivery_worker={}",
+            table.name,
+            probe_outcome(closed),
+            probe_outcome(gated),
+            probe_outcome(write),
+            probe_outcome(worker_read),
+            probe_outcome(delivery_read),
+        ));
+    }
+
+    // The tenant policy is a real floor on both column types: grant the request
+    // role CRUD inside a rolled-back admin transaction, then act as the
+    // request role signed for org B or unsigned.
+    for table in UNSERVED_TENANT_TABLES {
+        let select = format!("SELECT {} FROM {} ORDER BY 1", table.label, table.name);
+        let update = format!("UPDATE {0} SET {1} = {1}", table.name, table.label);
+        let delete = format!("DELETE FROM {}", table.name);
+        let mut outcomes = Vec::new();
+        for (label, statement) in [
+            ("signed-b select", select.as_str()),
+            ("signed-b insert for org-a", table.insert),
+            ("signed-b update", update.as_str()),
+            ("signed-b delete", delete.as_str()),
+            ("unsigned select", select.as_str()),
+            ("unsigned insert for org-a", table.insert),
+        ] {
+            let mut transaction = inspect.begin().await.expect("begin floor probe");
+            sqlx::query(&format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {} TO {}",
+                table.name, names.request
+            ))
+            .execute(&mut *transaction)
+            .await
+            .expect("grant transient request CRUD");
+            if table.name == "agents" || table.name == "runtimes" {
+                sqlx::query(&format!(
+                    "GRANT USAGE ON SEQUENCE {}_id_seq TO {}",
+                    table.name, names.request
+                ))
+                .execute(&mut *transaction)
+                .await
+                .expect("grant transient request sequence usage");
+            }
+            if label.starts_with("signed-b") {
+                let mac: Vec<u8> =
+                    sqlx::query_scalar(&format!("SELECT {}.context_mac($1)", names.sec_schema))
+                        .bind(&org_b)
+                        .fetch_one(&mut *transaction)
+                        .await
+                        .expect("derive signed org proof");
+                sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+                    .execute(&mut *transaction)
+                    .await
+                    .expect("assume request role");
+                sqlx::query(&format!(
+                    "SELECT {}.set_org_context($1, $2)",
+                    names.sec_schema
+                ))
+                .bind(&org_b)
+                .bind(mac)
+                .execute(&mut *transaction)
+                .await
+                .expect("install signed org context");
+            } else {
+                sqlx::query(&format!("SET LOCAL ROLE {}", names.request))
+                    .execute(&mut *transaction)
+                    .await
+                    .expect("assume request role");
+            }
+            let outcome = if label.ends_with("select") {
+                probe_outcome(
+                    sqlx::query_scalar::<_, String>(statement)
+                        .fetch_all(&mut *transaction)
+                        .await
+                        .map(|labels| table.visible_orgs(labels, &org_a, &org_b)),
+                )
+            } else if label.ends_with("for org-a") {
+                probe_outcome(
+                    sqlx::query(statement)
+                        .bind(&org_a)
+                        .execute(&mut *transaction)
+                        .await
+                        .map(|done| done.rows_affected()),
+                )
+            } else {
+                probe_outcome(
+                    sqlx::query(statement)
+                        .execute(&mut *transaction)
+                        .await
+                        .map(|done| done.rows_affected()),
+                )
+            };
+            transaction.rollback().await.expect("rollback floor probe");
+            outcomes.push(format!("{label}={outcome}"));
+        }
+        observed.push(format!("{} floor {}", table.name, outcomes.join(" ")));
+    }
+
+    let mut intact = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {}", table.name))
+            .fetch_one(&inspect)
+            .await
+            .unwrap_or_else(|error| panic!("count {} rows: {error}", table.name));
+        intact.push(format!("{}={rows}", table.name));
+    }
+    observed.push(format!("seeded rows after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected_posture = expected_unserved_tenant_postures(&names);
+    assert_eq!(
+        migrated, expected_posture,
+        "full-current must force tenant RLS on every unserved tenant table with the exact \
+         policies, direct ACL and no serving authority"
+    );
+    for (drifted, expected) in drifted.iter().zip(&expected_posture) {
+        assert_ne!(
+            drifted, expected,
+            "the seeded drift must actually change every posture"
+        );
+    }
+    reconverged.expect("re-converge unserved tenant table RLS, policy and ACL drift");
+    assert_eq!(
+        repaired, expected_posture,
+        "re-running full-current must repair unserved tenant table RLS, policy, table, column \
+         and sequence ACL drift"
+    );
+    let denied = "select=permission-denied insert=permission-denied update=permission-denied \
+                  delete=permission-denied lock=permission-denied";
+    let mut expected_observed = Vec::new();
+    for table in UNSERVED_TENANT_TABLES {
+        expected_observed.push(format!(
+            "{} request signed-b {denied} unsigned {denied}",
+            table.name
+        ));
+    }
+    for table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {
+        expected_observed.push(format!("{table}_id_seq request nextval=permission-denied"));
+    }
+    for table in UNSERVED_TENANT_TABLES {
+        expected_observed.push(format!(
+            "{} maintenance closed=ok:[] gated=ok:[\"org-a\", \"org-b\"] \
+             delete=permission-denied worker=permission-denied \
+             delivery_worker=permission-denied",
+            table.name
+        ));
+    }
+    for table in UNSERVED_TENANT_TABLES {
+        expected_observed.push(format!(
+            "{} floor signed-b select=ok:[\"org-b\"] signed-b insert for org-a=rls-denied \
+             signed-b update=ok:1 signed-b delete=ok:1 unsigned select=ok:[] \
+             unsigned insert for org-a=rls-denied",
+            table.name
+        ));
+    }
+    expected_observed.push(format!(
+        "seeded rows after probes={:?}",
+        UNSERVED_TENANT_TABLES
+            .iter()
+            .map(|table| format!("{}=2", table.name))
+            .collect::<Vec<_>>()
+    ));
+    assert_eq!(
+        observed, expected_observed,
+        "the unserved tenant tables must refuse every serving principal at the database, \
+         keep maintenance gated and read-only, and isolate organizations under the tenant floor"
     );
 }
 
@@ -4404,24 +6920,8 @@ const TENANT_SCOPE_COLUMNS: &[&str] = &["org_id", "owner_org_id", "tenant_id", "
 /// Kept sorted by table name; each reason is the one-line blocker.
 const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
-        "agents",
-        "base-local AgentStore; no hosted accessor yet, forced floor not converged",
-    ),
-    (
-        "cloud_image_intents",
-        "hosted read in handlers/starting_points.rs is unsigned; port before forcing",
-    ),
-    (
         "executor_gateways",
         "nullable org_id and unsigned placement readers; gateway role design pending",
-    ),
-    (
-        "fs_snapshots",
-        "FsSnapshotStore reads/writes on the unsigned request pool; store port pending",
-    ),
-    (
-        "image_gc_reconciliation_runs",
-        "hosted read in handlers/starting_points.rs is unsigned; port before forcing",
     ),
     (
         "instance_leases",
@@ -4432,36 +6932,8 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
         "tenant column is named `tenant`; placement authority join, role design pending",
     ),
     (
-        "operations",
-        "durable-HA outbox with no hosted accessor; forced floor not converged",
-    ),
-    (
-        "org_cell_route_cache",
-        "M9 cell directory with no hosted accessor; forced floor not converged",
-    ),
-    (
-        "org_cell_route_history",
-        "M9 cell directory with no hosted accessor; forced floor not converged",
-    ),
-    (
-        "org_cell_routes",
-        "M9 cell directory with no hosted accessor; forced floor not converged",
-    ),
-    (
         "org_deletion_jobs",
         "platform org-deletion saga, deliberately unregistered; cross-org sweeper",
-    ),
-    (
-        "resource_intents",
-        "nullable owner_org_id, unsigned ResourceIntentStore, cross-org reaper",
-    ),
-    (
-        "runtimes",
-        "base-local RuntimeStore; no hosted accessor yet, forced floor not converged",
-    ),
-    (
-        "shards",
-        "durable-HA shard ownership with no hosted accessor; forced floor pending",
     ),
     (
         "vault_devices",
@@ -4475,20 +6947,23 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
         "vault_team_members",
         "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
     ),
-    (
-        "workspaces",
-        "platform team-management handlers are unsigned; platform port pending",
-    ),
 ];
 
 /// REVIEWED NO-REQUEST-ACCESS LIST. Tenant-column relations that are
 /// deliberately NOT under org RLS and that the request login cannot touch at
 /// all. [`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap`]
-/// proves the second half: the request role must hold no table privilege
-/// (directly, inherited or through PUBLIC) and no column privilege. This is
-/// the only accepted alternative to forced tenant RLS, and adding an entry
-/// needs the same security review as a known gap: the relation's hosted
-/// accessors must all run as a non-request principal.
+/// proves both halves: the relation must not be ENABLE+FORCE RLS, and the
+/// request role must hold no table privilege (directly, inherited or through
+/// PUBLIC) and no column privilege. This is the only accepted alternative to
+/// forced tenant RLS, and adding an entry needs the same security review as a
+/// known gap: the relation's hosted accessors must all run as a non-request
+/// principal.
+///
+/// A forced-RLS relation with an `ah_tenant_isolation` policy is covered
+/// whatever the request login holds on it, including nothing at all (the
+/// unserved tenant tables ah-migrate converges with no serving authority), so
+/// it never belongs here: the two states are disjoint, and a listed relation
+/// that becomes forced fails the guardrail until its entry is removed.
 ///
 /// Kept sorted by table name; each reason names the only accessor.
 const NO_REQUEST_ACCESS_TENANT_TABLES: &[(&str, &str)] = &[(
@@ -4722,7 +7197,16 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
             .iter()
             .find(|(table, _)| *table == relation.name.as_str());
         if let Some((_, reason)) = no_request_entry {
-            if relation.request_has_no_access() {
+            if relation.rls && relation.forced {
+                violations.push(format!(
+                    "NOW FORCED `{}`: this relation is reviewed as outside org RLS and \
+                     unreachable by the request login, but it now has ENABLE+FORCE RLS. A \
+                     forced relation is covered by forced tenant RLS instead; remove it from \
+                     NO_REQUEST_ACCESS_TENANT_TABLES and give it a product boot posture check \
+                     in crates/ah-rest-server/src/dependencies.rs. Recorded reason was: {reason}",
+                    relation.describe()
+                ));
+            } else if relation.request_has_no_access() {
                 no_request_access.push(format!("{} -- {reason}", relation.describe()));
             } else {
                 violations.push(format!(
@@ -4737,19 +7221,23 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
         }
         let gap = KNOWN_TENANT_RLS_GAPS.iter().find(|(table, _)| *table == relation.name.as_str());
         let forced = relation.rls && relation.forced;
+        // A forced relation is covered whatever the request login holds on
+        // it, so a known gap that became forced is reported as NOW FORCED even
+        // when it also lost every request privilege; only one that is NOT
+        // forced may move to NO_REQUEST_ACCESS_TENANT_TABLES.
         match gap {
-            Some((_, reason)) if relation.request_has_no_access() => violations.push(format!(
-                "NOW NO REQUEST ACCESS `{}`: the request login can no longer touch this known \
-                 gap. Remove it from KNOWN_TENANT_RLS_GAPS (the known-gap list may only \
-                 shrink) and, if the revoke is deliberate, record it in \
-                 NO_REQUEST_ACCESS_TENANT_TABLES. Recorded reason was: {reason}",
-                relation.describe()
-            )),
             Some((_, reason)) if forced => violations.push(format!(
                 "NOW FORCED `{}`: this known gap now has ENABLE+FORCE RLS. Remove it from \
                  KNOWN_TENANT_RLS_GAPS in crates/ah-migrate/tests/migration_pg.rs (the \
                  known-gap list may only shrink) and give it a product boot posture check \
                  in crates/ah-rest-server/src/dependencies.rs. Recorded reason was: {reason}",
+                relation.describe()
+            )),
+            Some((_, reason)) if relation.request_has_no_access() => violations.push(format!(
+                "NOW NO REQUEST ACCESS `{}`: the request login can no longer touch this known \
+                 gap. Remove it from KNOWN_TENANT_RLS_GAPS (the known-gap list may only \
+                 shrink) and, if the revoke is deliberate, record it in \
+                 NO_REQUEST_ACCESS_TENANT_TABLES. Recorded reason was: {reason}",
                 relation.describe()
             )),
             Some((_, reason)) => known_gaps.push(format!("{} -- {reason}", relation.describe())),

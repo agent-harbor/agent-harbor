@@ -60,7 +60,7 @@ ah-lib/
 │   ├── program-workspace/                 # Ready-to-run modular project for Program Mode
 │   └── specs/                             # Template suites for new product specifications
 │
-├── extras/                                # Shipped first-class Extras bundles
+├── extensions/                            # Shipped first-class Extensions bundles
 │   └── figma-wireframing/                 # Shipped Figma MCP + credential mapping + skill
 │
 └── loops/                                 # Generalized Workflow Engine loop drivers (TypeScript)
@@ -126,15 +126,15 @@ In isolated sandbox environments ([AgentHarborFS](../AgentHarborFS/AgentHarborFS
 - The platform remounts or bind-mounts the host's active `ah-lib` directory read-only into `.ah/ah-lib` inside the sandbox root.
 - This provides instant, zero-copy, read-only access for child agent processes without polluting git tracking or copying files across disks.
 
-### Synergy with Agent Harbor Extras ([`specs/Extras.md`](../Extras.md))
+### Synergy with Agent Harbor Extensions ([`specs/Extensions.md`](../Extensions.md))
 
 Agent Harbor maintains a clear distinction between standard library assets and dynamic add-ons:
 
 - **`ah-lib` Reference Assets**: Core engineering guides, schemas, and base capability instructions bundled with every distribution.
-- **Agent Harbor Extras (`[extras]`)**: Modular, project/team/tenant-scoped extensions (`extra.toml`) providing MCP servers, external tools, sealed credentials, and agent-native skill files (e.g. `figma-wireframing`).
+- **Agent Harbor Extensions (`[extensions]`)**: Modular, project/team/tenant-scoped extensions (`extension.toml`) providing MCP servers, external tools, sealed credentials, and agent-native skill files (e.g. `figma-wireframing`).
 
 > [!TIP]
-> **Agentic Performance Evaluation**: The platform evaluates whether prompt-indexed reference files or vendor-native skill files (materialized via the Extras pipeline) achieve superior task completion rates and token efficiency across models.
+> **Agentic Performance Evaluation**: The platform evaluates whether prompt-indexed reference files or vendor-native skill files (materialized via the Extensions pipeline) achieve superior task completion rates and token efficiency across models.
 
 ---
 
@@ -194,7 +194,7 @@ Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributo
 | Topic                                  | Primary Governing Specification                                                                              |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | **System Prompt Delivery & Config**    | [`specs/Configuration.md`](../Configuration.md#prompts-section)                                              |
-| **Add-on Tools, MCPs, and Extras**     | [`specs/Extras.md`](../Extras.md)                                                                            |
+| **Add-on Tools, MCPs, and Extensions** | [`specs/Extensions.md`](../Extensions.md)                                                                    |
 | **Workflow Step Templates**            | [`specs/Workflows.md`](../Workflows.md)                                                                      |
 | **Long-Horizon Orchestration & Roles** | [`specs/Long-Horizon-Task-Execution.md`](../Long-Horizon-Task-Execution.md)                                  |
 | **Packaging & Distribution**           | [`specs/Packaging.md`](../Packaging.md)                                                                      |

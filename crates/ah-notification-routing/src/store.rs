@@ -38,7 +38,8 @@ use crate::model::{
     Delivery, DeliveryId, DeliveryState, FailoverChain, FanoutMode, MatchFilter, NewNotification,
     NewNotificationRoute, Notification, NotificationId, NotificationKind, NotificationKindMatcher,
     NotificationPayload, NotificationRecipient, NotificationRoute, NotificationRoutePatch,
-    NotificationSource, NotificationState, OwnerScope, ResponsePayload, RouteId, SinkKind, Urgency,
+    NotificationSource, NotificationState, OwnerScope, ResponsePayload, RouteId, SinkKind, Trust,
+    Urgency,
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -145,6 +146,16 @@ pub const DEFAULT_LIST_LIMIT: u32 = 200;
 /// after it.
 pub const MIGRATION_SQL: &str = include_str!("../migrations/0001_notifications.sql");
 
+/// The forward migration appended after the genesis schema: the
+/// `notifications.trust` column and the `agent_session_events` queue (see
+/// `specs/Agent-Notification-Channel.md` M1).
+///
+/// The genesis file is immutable, so this lands as its own numbered file
+/// and the runner below applies it both to a fresh database (straight
+/// after genesis) and to a database that still carries genesis alone.
+pub const MIGRATION_0002_SQL: &str =
+    include_str!("../migrations/0002_agent_notification_channel.sql");
+
 const MIGRATION_STATE_SQL: &str = r#"
     SELECT
         EXISTS(
@@ -162,6 +173,10 @@ const MIGRATION_STATE_SQL: &str = r#"
         EXISTS(
             SELECT 1 FROM pragma_table_info('notification_routes')
             WHERE name = 'org_id'
+        ),
+        EXISTS(
+            SELECT 1 FROM pragma_table_info('notifications')
+            WHERE name = 'trust'
         )
 "#;
 
@@ -192,6 +207,24 @@ const NOTIFICATION_COLUMNS: &[&str] = &[
     "created_at",
     "expires_at",
     "completed_at",
+    // Appended by 0002 — `ALTER TABLE ADD COLUMN` puts it last, and the
+    // fresh-database path applies 0001 then 0002, so both routes to the
+    // current schema agree on this order.
+    "trust",
+];
+const AGENT_SESSION_EVENT_COLUMNS: &[&str] = &[
+    "org_id",
+    "session_id",
+    "id",
+    "ts",
+    "kind",
+    "severity",
+    "source",
+    "summary",
+    "follow_up",
+    "trust",
+    "correlation_id",
+    "retracted",
 ];
 const DELIVERY_COLUMNS: &[&str] = &[
     "id",
@@ -272,6 +305,20 @@ const REQUIRED_INDEXES: &[(&str, &str, &[&str], bool, bool)] = &[
         false,
         false,
     ),
+    (
+        "agent_session_events_reader",
+        "agent_session_events",
+        &["org_id", "session_id", "id"],
+        false,
+        false,
+    ),
+    (
+        "agent_session_events_correlation",
+        "agent_session_events",
+        &["org_id", "session_id", "kind", "correlation_id"],
+        true,
+        true,
+    ),
 ];
 
 fn migration_schema_error(message: impl Into<String>) -> StoreError {
@@ -282,6 +329,7 @@ async fn validate_table_columns(
     transaction: &mut Transaction<'_, Sqlite>,
     table: &str,
     expected: &[&str],
+    expected_primary_key: &[&str],
 ) -> Result<(), StoreError> {
     let rows = sqlx::query(&format!("PRAGMA table_info(\"{table}\")"))
         .fetch_all(&mut **transaction)
@@ -294,13 +342,20 @@ async fn validate_table_columns(
         )));
     }
 
-    let id = rows
+    // `pk` is the 1-based position of the column inside the primary key, or
+    // 0 for a column outside it — so this validates a composite key
+    // (`agent_session_events`) as exactly as a single-column one.
+    let mut primary_key: Vec<(i64, String)> = rows
         .iter()
-        .find(|row| row.get::<String, _>("name") == "id")
-        .expect("validated notification table has id column");
-    if id.get::<i64, _>("pk") != 1 {
+        .map(|row| (row.get::<i64, _>("pk"), row.get::<String, _>("name")))
+        .filter(|(position, _)| *position > 0)
+        .collect();
+    primary_key.sort_by_key(|(position, _)| *position);
+    let primary_key: Vec<String> = primary_key.into_iter().map(|(_, name)| name).collect();
+    if primary_key != expected_primary_key {
         return Err(migration_schema_error(format!(
-            "notification migration requires {table}.id to be the primary key"
+            "notification migration requires {table} to be keyed by \
+             {expected_primary_key:?}, found {primary_key:?}"
         )));
     }
     if let Some(org_id) = rows.iter().find(|row| row.get::<String, _>("name") == "org_id") {
@@ -316,9 +371,24 @@ async fn validate_table_columns(
 async fn validate_notification_schema(
     transaction: &mut Transaction<'_, Sqlite>,
 ) -> Result<(), StoreError> {
-    validate_table_columns(transaction, "notifications", NOTIFICATION_COLUMNS).await?;
-    validate_table_columns(transaction, "notification_deliveries", DELIVERY_COLUMNS).await?;
-    validate_table_columns(transaction, "notification_routes", ROUTE_COLUMNS).await?;
+    validate_table_columns(transaction, "notifications", NOTIFICATION_COLUMNS, &["id"]).await?;
+    validate_table_columns(
+        transaction,
+        "notification_deliveries",
+        DELIVERY_COLUMNS,
+        &["id"],
+    )
+    .await?;
+    validate_table_columns(transaction, "notification_routes", ROUTE_COLUMNS, &["id"]).await?;
+    validate_table_columns(
+        transaction,
+        "agent_session_events",
+        AGENT_SESSION_EVENT_COLUMNS,
+        // Composite: the id is monotonic *per session*, so the session is
+        // part of the key rather than a mere index.
+        &["session_id", "id"],
+    )
+    .await?;
 
     for &(index, table, expected_columns, expected_unique, expected_partial) in REQUIRED_INDEXES {
         let metadata: Option<(String, String)> = sqlx::query_as(
@@ -466,19 +536,29 @@ impl NotificationStore {
         // configured busy timeout. Keeping this write inside an ordinary SQLx
         // transaction also preserves cancellation-safe rollback.
         tx.execute(MIGRATION_LOCK_SQL).await?;
-        let state: (i64, i64, i64, i64) =
+        let state: (i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
 
         match state {
-            // Fresh database: create the genesis schema.
-            (0, 0, 0, 0) => {
+            // Fresh database: create the genesis schema, then every
+            // migration appended after it.
+            (0, 0, 0, 0, 0) => {
                 tx.execute(MIGRATION_SQL).await?;
+                tx.execute(MIGRATION_0002_SQL).await?;
+            }
+            // Genesis-only database, written by a binary that predates
+            // 0002: apply the pending forward migration.  `ALTER TABLE ADD
+            // COLUMN` is not idempotent, which is why the pending set is
+            // decided by the schema probe above rather than by re-running
+            // the file and ignoring errors.
+            (0, 1, 0, 1, 0) => {
+                tx.execute(MIGRATION_0002_SQL).await?;
             }
             // Current database: nothing to apply; the exact validation below
             // still refuses a catalog that drifted (a dropped index, say)
             // rather than quietly recreating parts of it.
-            (0, 1, 0, 1) => {}
-            (1, 0, 1, 0) => {
+            (0, 1, 0, 1, 1) => {}
+            (1, 0, 1, 0, _) => {
                 return Err(StoreError::Db(sqlx::Error::Protocol(
                     "legacy notification schema: the notification tables still use the \
                      pre-genesis `tenant_id` column. This database predates the genesis \
@@ -490,21 +570,25 @@ impl NotificationStore {
             other => {
                 return Err(StoreError::Db(sqlx::Error::Protocol(format!(
                     "inconsistent notification isolation schema: \
-                     notifications(tenant_id={}, org_id={}), \
+                     notifications(tenant_id={}, org_id={}, trust={}), \
                      notification_routes(tenant_id={}, org_id={})",
-                    other.0, other.1, other.2, other.3
+                    other.0, other.1, other.4, other.2, other.3
                 ))));
             }
         }
 
-        let migrated_state: (i64, i64, i64, i64) =
+        let migrated_state: (i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
-        if migrated_state != (0, 1, 0, 1) {
+        if migrated_state != (0, 1, 0, 1, 1) {
             return Err(StoreError::Db(sqlx::Error::Protocol(format!(
-                "notification genesis schema finished in unexpected state: \
-                 notifications(tenant_id={}, org_id={}), \
+                "notification schema finished in unexpected state: \
+                 notifications(tenant_id={}, org_id={}, trust={}), \
                  notification_routes(tenant_id={}, org_id={})",
-                migrated_state.0, migrated_state.1, migrated_state.2, migrated_state.3
+                migrated_state.0,
+                migrated_state.1,
+                migrated_state.4,
+                migrated_state.2,
+                migrated_state.3
             ))));
         }
         validate_notification_schema(&mut tx).await?;
@@ -766,6 +850,7 @@ impl NotificationStore {
             kind: body.kind,
             urgency: body.urgency,
             source: body.source.clone(),
+            trust: body.trust,
             payload: body.payload.clone(),
             expect_response: body.expect_response,
             response_schema: body.response_schema.clone(),
@@ -796,13 +881,13 @@ impl NotificationStore {
                 kind, urgency, source_kind, source_ref,
                 payload, expect_response, response_schema,
                 state, correlation_id, idempotency_key,
-                created_at, expires_at, completed_at
+                created_at, expires_at, completed_at, trust
             ) VALUES (
                 ?, ?, ?, ?,
                 ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?,
-                ?, ?, ?
+                ?, ?, ?, ?
             )
             "#,
         )
@@ -823,6 +908,7 @@ impl NotificationStore {
         .bind(notif.created_at.to_rfc3339())
         .bind(notif.expires_at.map(|t| t.to_rfc3339()))
         .bind(notif.completed_at.map(|t| t.to_rfc3339()))
+        .bind(notif.trust.as_str())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1490,6 +1576,14 @@ fn row_to_notification(row: &sqlx::sqlite::SqliteRow) -> Result<Notification, St
         })?;
     let correlation_id: Option<String> = row.get("correlation_id");
     let idempotency_key: Option<String> = row.get("idempotency_key");
+    let trust_str: String = row.get("trust");
+    // An unknown value is an error, not a default: silently reading an
+    // unrecognized label as `substrate` would be the exact
+    // trust-laundering the field exists to prevent.
+    let trust = Trust::from_str_db(&trust_str).ok_or_else(|| StoreError::UnknownEnum {
+        column: "notifications.trust",
+        value: trust_str.clone(),
+    })?;
     let created_at_str: String = row.get("created_at");
     let created_at = parse_rfc3339(&created_at_str, "created_at")?;
     let expires_at_str: Option<String> = row.get("expires_at");
@@ -1508,6 +1602,7 @@ fn row_to_notification(row: &sqlx::sqlite::SqliteRow) -> Result<Notification, St
         kind,
         urgency,
         source,
+        trust,
         payload,
         expect_response: expect_response_i != 0,
         response_schema,

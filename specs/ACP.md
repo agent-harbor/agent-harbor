@@ -100,7 +100,7 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 The ACP implementation uses unified shared infrastructure across all integration paths (Server, ACP Pool/Session, TUI). For detailed architecture documentation, component reference, and usage examples, see:
 
-- **[crates/ah-agents/README.md](../../crates/ah-agents/README.md)** - Comprehensive guide to the shared ACP infrastructure including:
+- **[crates/ah-agents/README.md](../crates/ah-agents/README.md)** - Comprehensive guide to the shared ACP infrastructure including:
   - Architecture diagrams and decision trees
   - Component reference (UnifiedSessionEntry, MessageRoutingContext, AgentInit, TerminalExecutor, etc.)
   - Usage examples for each integration path

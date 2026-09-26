@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the automation-entity discovery directory and RPC endpoints a real security boundary and make ownership deterministic under concurrency: restrictive permissions and no-clobber/no-symlink writes, RPC authority bound to filesystem ownership via a capability token and peer credentials, trusted-launcher-only registrations, unique friendly names, and generation-CAS attach so the last successful CAS wins with no lost-update window.
-  :related_specs: [[file:../specs/Automation-Session-Lifecycle.md][Automation-Session-Lifecycle.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/Automation-Session-Lifecycle.md][Automation-Session-Lifecycle.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   These milestones harden the =<kind>-entities/= discovery directory (which
@@ -122,4 +122,4 @@
 * References
 
   - [[file:../specs/Automation-Session-Lifecycle.md][Automation-Session-Lifecycle.md]] — canonical lifecycle spec (discovery/RPC hardening, capability token, attach CAS, unique names).
-  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

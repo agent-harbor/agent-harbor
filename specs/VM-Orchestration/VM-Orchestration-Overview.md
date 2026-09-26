@@ -175,16 +175,146 @@ An AH-specific adapter provides:
 
 This separation keeps the low-level trait reusable outside Agent Harbor and allows us to iterate on AH VM configurations without changing backend implementations.
 
+## The gosti substrate (`GostiOrchestrator`)
+
+<!-- cspell:words gosti GOSTI NDJSON -->
+
+Agent Harbor's VM substrate converges on **gosti** — the `vm-harness` VM
+backend library (Nim, Apache-2.0, `metacraft-labs/gosti`) — as the _single_
+implementation of the hypervisor backends (incus, libvirt/QEMU, tart, UTM,
+Hyper-V, WSL, Lima, …). Agent Harbor does not link gosti's code and does not
+copy any of it: `crates/ah-vm/src/backends/gosti.rs` is a **thin binding**
+(`GostiOrchestrator`) that implements the `VmOrchestrator` trait above by
+driving gosti's generic-CRUD façade and parsing its frozen `--json` envelope.
+gosti has no knowledge of Agent Harbor; everything AH-specific (provisioning
+steps, sandbox/session launch, fleet enrollment) stays on the AH side. The
+campaign plan is `reprobuild-specs: Sovereign-CI-Fleet-And-GOSTI-Substrate`
+(milestones GOSTI2 and AH1); the wire contract is gosti `docs/design.md` §8.1
+(envelope, verbs, exit codes) and §8.6 (cross-invocation state).
+
+### Transports
+
+The binding speaks the **same argv** over two transports, and parses the same
+envelope from each:
+
+| Transport  | How a verb runs                                                                        | Where the envelope is                                                                     |
+| ---------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| **local**  | spawns `vm-harness crud <verb> [<name>] [flags…] [-- <guest argv>]` as a child process | the child's stdout (exactly one line); the process exit code is the frozen code           |
+| **remote** | `POST /v1/exec` to a `vm-harness serve` daemon, `argv = ["crud", "<verb>", …]`         | the **last** `log` event of the NDJSON stream; the terminal `exit` event carries the code |
+
+Remote requests authenticate with `Authorization: Bearer <token>`. The token is
+an operator/controller credential for the daemon host: the binding never logs
+it and redacts it from `Debug` output.
+
+### Verb and error mapping
+
+Every `VmOrchestrator` method maps one-to-one onto a crud verb (`create_vm`,
+`start_vm`, `stop_vm`, `delete_vm`, `get_vm`, `list_vms`, `exec`, `copy_to_vm`,
+`copy_from_vm`, `ssh_endpoint`, `snapshot`, `restore_snapshot`,
+`list_snapshots`). The VM **name** is the identity: `VmId` is the logical
+name, and the binding generates one when `VmCreateOptions::name` is `None`.
+
+The binding branches on the frozen exit code, never on message text:
+
+| Exit / transport outcome                                       | `VmError`                                          |
+| -------------------------------------------------------------- | -------------------------------------------------- |
+| 0 with an `ok: true` envelope                                  | success                                            |
+| 2 `bad-args`, 5 `backend-error`                                | `OperationFailed(message)`                         |
+| 3 `not-found`                                                  | `NotFound(message)`                                |
+| 4 `backend-unavailable`                                        | `NotAvailable("gosti")`                            |
+| 1 `internal`, anything unforeseen                              | `Other(message)`                                   |
+| local: `vm-harness` binary missing                             | `NotAvailable("gosti")`                            |
+| remote: endpoint unreachable (DNS / connection refused)        | `NotAvailable("gosti")` — nothing ran              |
+| remote: HTTP 401/403                                           | `OperationFailed` ("credentials rejected")         |
+| remote: HTTP 503 (`handlers_saturated`) after bounded retries  | `NotAvailable("gosti")`                            |
+| remote: an `error` event, or the stream ends without an `exit` | `StateUnknown` — reconcile via `list_vms`/`get_vm` |
+
+`StateUnknown` is deliberate: once a request has reached the daemon, a broken
+stream does not tell the caller whether the verb ran, so a reconciler must not
+take a destructive action on it (see the `StateUnknown` doc on `VmError`).
+
+### Inputs that differ between transports
+
+- **Cloud-init user-data.** Local: forwarded as `--user-data <path>` (gosti
+  reads the file). Remote: the binding reads the file on the _caller's_ host
+  and sends its bytes in the request's `userData` field; the daemon
+  materializes them and appends `--user-data` itself. Either way gosti's
+  backend-aware guard answers `backend-unavailable` (→ `NotAvailable`) on a
+  backend that cannot seed cloud-init — never a silent boot without it.
+- **`copy_to_vm` / `copy_from_vm`.** Local only. Over serve a host path would
+  resolve on the _daemon_ host, not the caller's, so the remote binding fails
+  closed (`OperationFailed`) until serve grows a file-transfer route.
+- **Mounts** (`VmCreateOptions::mounts`) and **`list_images`** fail closed on
+  both transports: gosti has no backend that attaches shares and no image
+  listing verb yet.
+- **State directory.** `--state-dir` selects gosti's crud store (§8.6). Over
+  serve it names a path on the daemon host.
+
+### Concurrency
+
+gosti holds a per-VM lock for each verb and answers `backend-error` ("busy")
+when it cannot take it within its lock timeout. The binding therefore
+**serializes calls per VM name** within a process (shared by every clone of one
+`GostiOrchestrator`), so concurrent AH callers queue in-process instead of
+failing on gosti's lock.
+
+### Configuration and selection
+
+| Variable                   | Meaning                                                                                |
+| -------------------------- | -------------------------------------------------------------------------------------- |
+| `AH_VM_HARNESS_BIN`        | local transport: the `vm-harness` binary (default: `vm-harness` on `PATH`)             |
+| `AH_VM_HARNESS_BACKEND`    | gosti backend id forwarded as `--backend` (default: gosti's own resolution)            |
+| `AH_VM_HARNESS_STATE_DIR`  | gosti crud store root forwarded as `--state-dir`                                       |
+| `AH_VM_HARNESS_REMOTE`     | selects the remote transport: `host:port` (plain HTTP) or an `http(s)://host:port` URL |
+| `AH_VM_HARNESS_TOKEN`      | remote bearer token                                                                    |
+| `AH_VM_HARNESS_TOKEN_FILE` | file holding the remote bearer token (preferred over the variable; whitespace trimmed) |
+
+gosti is **opt-in**: `ah vm --orchestrator gosti`, `AH_VM_ORCHESTRATOR=gosti`
+(the `ah vm` default), or `AH_SANDBOX_VM_ORCHESTRATOR=gosti` (the daemon's
+sandbox VM launcher). The native Rust backends remain the defaults until the
+parity conditions below hold.
+
+### Retiring the native backends
+
+The native `qemu_kvm`/`lima`/`hyperv`/`tart`/`utm`/`wsl` backends are
+duplicated backend code and are removed once gosti covers what their callers
+use. The removal (GOSTI2 PR-6) and the default flip are gated on:
+
+1. host-to-guest **mounts** in at least the backends the sandbox launcher uses;
+2. cloud-init user-data on **incus** (today only libvirt seeds NoCloud);
+3. an image-listing verb for `ah vm gc`/`images`;
+4. a real-hypervisor run of `t_ah_creates_vm_via_gosti` on incus (Linux) and
+   tart (macOS) on non-production hosts.
+
+### Correctness gate: `t_ah_creates_vm_via_gosti`
+
+`crates/ah-vm/tests/t_ah_creates_vm_via_gosti.rs` drives create → start → exec
+→ copy → snapshot → stop → delete through `GostiOrchestrator` against the
+**real, Nix-pinned gosti binary** running its deterministic, file-backed `mock`
+backend (the `vm-harness-fixture` shipped in gosti's package), with each verb a
+separate process, over **both** transports (the serve case spawns a local
+`vm-harness serve` on loopback). It covers failure injection
+(`VMH_MOCK_FAIL`, `VMH_MOCK_UNAVAILABLE`), wrong-token rejection, unreachable
+endpoints, and interoperability with a VM created by the fixture script
+itself. No hypervisor, no network beyond loopback. It is not a mock of
+gosti: the only stand-in is gosti's own sanctioned mock _backend_, below the
+CLI, serve, and wire contract that the binding is responsible for. The flake
+input `vm-harness` pins the gosti revision, the dev shell puts `vm-harness` and
+`vm-harness-fixture` on `PATH`, and `just test-gosti-binding` runs the gate
+(and the stub-based contract test) on the required Linux and macOS CI legs; a
+missing fixture fails the gate when `AH_REQUIRE_GOSTI_FIXTURE=1` rather than
+skipping.
+
 ## Candidate Orchestrators
 
 ### Tier 1: Primary targets (committed)
 
-| Orchestrator | Host    | Guests supported              | Notes                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ------------ | ------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tart         | macOS   | macOS, Linux (ARM64)          | Apple Silicon only. Wraps Apple Virtualization.framework. OCI image distribution; upstream golden images at `ghcr.io/cirruslabs/`. CLI-first; installable via `brew install cirruslabs/cli/tart` _or_ `pkgs.tart` from nixpkgs (the Nix derivation preserves VZ entitlements correctly). AH itself shells out to whichever `tart` is on PATH. See [Tart research](../../Research/Tart-Based-macOS-VM-Provisioning.md). |
-| Lima         | macOS   | Linux (primary), macOS (v2.1) | Native macOS experience, good Linux VM support, cloud-init, rosetta for x86 emulation. For Linux guests on Mac hosts; macOS-guest mode in v2.1 is experimental and Tart is preferred for macOS guests today.                                                                                                                                                                                                           |
-| QEMU/KVM     | Linux   | Linux, Windows, macOS         | Direct hardware virtualization, best performance on Linux. Backs the user's `~/dotfiles/windows-vm.nix` via libvirt; backs the NixThePlanet/Apple-Vision OCR pattern for macOS-on-Linux-host CI.                                                                                                                                                                                                                       |
-| Hyper-V      | Windows | Windows, Linux                | Native Windows hypervisor, good performance.                                                                                                                                                                                                                                                                                                                                                                           |
+| Orchestrator | Host    | Guests supported              | Notes                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------ | ------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tart         | macOS   | macOS, Linux (ARM64)          | Apple Silicon only. Wraps Apple Virtualization.framework. OCI image distribution; upstream golden images at `ghcr.io/cirruslabs/`. CLI-first; installable via `brew install cirruslabs/cli/tart` _or_ `pkgs.tart` from nixpkgs (the Nix derivation preserves VZ entitlements correctly). AH itself shells out to whichever `tart` is on PATH. See [Tart](https://tart.run). |
+| Lima         | macOS   | Linux (primary), macOS (v2.1) | Native macOS experience, good Linux VM support, cloud-init, rosetta for x86 emulation. For Linux guests on Mac hosts; macOS-guest mode in v2.1 is experimental and Tart is preferred for macOS guests today.                                                                                                                                                                |
+| QEMU/KVM     | Linux   | Linux, Windows, macOS         | Direct hardware virtualization, best performance on Linux. Backs the user's `~/dotfiles/windows-vm.nix` via libvirt; backs the NixThePlanet/Apple-Vision OCR pattern for macOS-on-Linux-host CI.                                                                                                                                                                            |
+| Hyper-V      | Windows | Windows, Linux                | Native Windows hypervisor, good performance.                                                                                                                                                                                                                                                                                                                                |
 
 ### Tier 2: Secondary targets (planned)
 
@@ -236,7 +366,7 @@ This command:
 - Optionally enrolls the machine as an executor with an access point
 - Verifies installation with `ah health --self-check`
 
-See [Executor-Enrollment.md](Executor-Enrollment.md) and [Multi-OS-Testing.md](Multi-OS-Testing.md)
+See [Executor-Enrollment.md](../Executor-Enrollment.md) and [Multi-OS-Testing.md](../VM-Recipes-for-Multi-OS-Testing.md)
 for details on executor enrollment and fleet management.
 
 #### 2. Manual Installation

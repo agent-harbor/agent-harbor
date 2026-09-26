@@ -4,7 +4,7 @@
 
 # Reproduce: drive REAL amp against the POC backend and capture every frame.
 #
-#   direnv exec . bash crates/amp-poc-backend/run.sh
+#   repro exec . -- bash crates/amp-poc-backend/run.sh
 #
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -12,7 +12,7 @@ cd "$ROOT"
 PORT="${PORT:-8802}"
 WORK=/tmp/amp-poc
 mkdir -p "$WORK"
-AMP="$(direnv exec . which amp 2>/dev/null | tail -1)"
+AMP="$(repro exec "$ROOT" -- sh -c 'command -v amp')" || exit $?
 
 cargo build -p amp-poc-backend
 rm -f "$WORK"/framelog.jsonl "$WORK"/marker "$WORK"/server.log "$WORK"/amp-internal.log "$WORK"/amp.cap

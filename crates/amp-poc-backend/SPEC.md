@@ -209,7 +209,7 @@ With all three fixed, real amp (build g64087b) renders the native
 `╭─ Approval Required ─╮` box (`Bash: touch <marker>`, options `‣ Allow Once` /
 `Reject with feedback` / `Allow All …`); answering "Allow Once" makes amp RUN the
 gated Bash tool itself (the marker lands) and send `executor_tool_result
-{status:"done"}`. Reproduce: `direnv exec . bash crates/amp-poc-backend/run.sh`
+{status:"done"}`. Reproduce: `repro exec . -- bash crates/amp-poc-backend/run.sh`
 (then inspect `/tmp/amp-poc/amp.cap` + `framelog.jsonl`). The e2e that asserts the
 whole round-trip from the decoded recording is
 `crates/amp-poc-backend/tests/real_amp_approval_roundtrip.rs`.

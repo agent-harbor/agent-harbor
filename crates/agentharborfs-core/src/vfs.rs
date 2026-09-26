@@ -4402,6 +4402,15 @@ impl FsCore {
         self.classify_path(branch_id, path)
     }
 
+    /// The branch whose view `pid` is bound to — the branch
+    /// [`FsCore::classify_path_for_pid`] classifies against.  Public so an
+    /// adapter that must prepare a path before classifying it (the WinFsp
+    /// host resolves 8.3 short names against the policy's roots) can look up
+    /// the same policy the classifier will use.
+    pub fn branch_for_pid(&self, pid: &PID) -> BranchId {
+        self.branch_for_process(pid)
+    }
+
     /// Create a branch with a fresh empty upper-VFS root.
     ///
     /// Unlike `branch_create_from_snapshot` (which clones the snapshot's
@@ -10006,6 +10015,28 @@ impl FsCore {
                 *position = entries.len();
                 Ok(remaining)
             }
+            HandleType::File { .. } => Err(FsError::InvalidArgument),
+        }
+    }
+
+    /// Every entry of a directory handle's listing, **without** moving its
+    /// cursor.
+    ///
+    /// `opendir` fixes the listing when the handle is opened; this returns
+    /// that listing whole, whatever [`FsCore::readdir`] /
+    /// [`FsCore::readdir_all`] have consumed from it.  It exists for callers
+    /// whose protocol resumes by *name* rather than by position — the
+    /// WinFsp adapter's `ReadDirectory`, where the file-system driver asks
+    /// for "the entries after `<marker>`" and may restart from the beginning
+    /// on the same handle (`FindFirstFile` after a previous enumeration,
+    /// `SL_RESTART_SCAN`).  Driving such a protocol with the positional
+    /// cursor loses the entry that did not fit in a full reply (the cursor
+    /// has already moved past it) and returns nothing on a restart.
+    pub fn readdir_snapshot(&self, _pid: &PID, handle_id: HandleId) -> FsResult<Vec<DirEntry>> {
+        let handles = self.handles.lock().unwrap();
+        let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+        match &handle.kind {
+            HandleType::Directory { entries, .. } => Ok(entries.clone()),
             HandleType::File { .. } => Err(FsError::InvalidArgument),
         }
     }

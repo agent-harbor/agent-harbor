@@ -1,0 +1,872 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Extras management service: pure, data-returning operations shared by the
+//! `ah extras` CLI and the REST surface (`/api/v1/extras`), so the two never
+//! diverge.
+//!
+//! Nothing here prints; callers render the returned data (human text, `--json`,
+//! or a REST contract type). `add`/`install` reduce to the add-from-file
+//! primitive ([`crate::load_extra`]); edits land in the `[extras] default` set
+//! at the chosen config scope via an array-aware read-modify-write; and the EX3
+//! monotonic policy floor ([`crate::floor`]) composes the effective set.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use config_core::paths::Paths;
+use config_core::provenance::Provenance;
+
+use crate::audit::{PublishAuditRecord, PublishAuditSink, PublishDecision};
+use crate::floor::{
+    compose_layered_default_with_floor, layered_default_contributions, ref_identity,
+};
+use crate::market::{PublisherIdentity, Registry};
+use crate::org::OrgContext;
+use crate::provenance::{ExtraProvenance, InstallSource};
+use crate::revocation::RevocationList;
+use crate::schema::VersionIdentity;
+use crate::store::{DirExtraStore, extras_store_root, extras_store_roots, ref_name};
+use crate::{Extra, ExtraRef, load_extra};
+
+/// The grant that gates an outward Marketplace publish
+/// (`specs/Organizational-Context.md`).
+pub const PUBLICATION_GRANT: &str = "publication.approve";
+
+/// The config scope an `add`/`remove` edits (`user` | `repo` | `repo-user`).
+/// The workspace scopes (`repo`/`repo-user`) are untrusted and surface the EX3
+/// monotonic policy floor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExtrasScope {
+    /// The per-user config (`$AH_HOME/config.toml`) — the default.
+    #[default]
+    User,
+    /// The repository config (`.agents/config.toml`) — untrusted (policy floor).
+    Repo,
+    /// The per-user repository config (`.agents/config.user.toml`) — untrusted.
+    RepoUser,
+}
+
+impl ExtrasScope {
+    /// The scope token (`user` | `repo` | `repo-user`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExtrasScope::User => "user",
+            ExtrasScope::Repo => "repo",
+            ExtrasScope::RepoUser => "repo-user",
+        }
+    }
+
+    /// Whether this is an untrusted workspace scope (policy floor applies).
+    pub fn is_untrusted(self) -> bool {
+        matches!(self, ExtrasScope::Repo | ExtrasScope::RepoUser)
+    }
+
+    /// Parse a scope token (`user` | `repo` | `repo-user`).
+    pub fn parse(token: &str) -> Result<Self> {
+        match token {
+            "user" => Ok(ExtrasScope::User),
+            "repo" => Ok(ExtrasScope::Repo),
+            "repo-user" => Ok(ExtrasScope::RepoUser),
+            other => bail!("unsupported scope '{other}'; expected user, repo, or repo-user"),
+        }
+    }
+
+    /// The config file a write at this scope lands in.
+    fn config_path(self, paths: &Paths) -> Result<PathBuf> {
+        match self {
+            ExtrasScope::User => Ok(paths.user.clone()),
+            ExtrasScope::Repo => paths
+                .repo
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("repo scope is unavailable outside a repository")),
+            ExtrasScope::RepoUser => paths.repo_user.clone().ok_or_else(|| {
+                anyhow::anyhow!("repo-user scope is unavailable outside a repository")
+            }),
+        }
+    }
+}
+
+/// One MCP server the Extra declares — the network-egress / command-execution
+/// audit surface (EX7). An `http`/`sse` server reaches `url`; a `stdio`/`local`
+/// server executes `command`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerAudit {
+    /// The MCP server name.
+    pub name: String,
+    /// The transport (`stdio` | `local` | `http` | `sse`).
+    pub transport: String,
+    /// The egress endpoint for `http`/`sse` transports (the network the Extra
+    /// reaches), if declared.
+    pub url: Option<String>,
+    /// The executed command for `stdio`/`local` transports, if declared.
+    pub command: Option<String>,
+}
+
+/// One credential the Extra requires — the secret-access audit surface (EX7),
+/// including the declared capability `scopes` the secret is limited to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialAudit {
+    /// The credential name (vault lookup key).
+    pub name: String,
+    /// The credential class (`api_key` | `oauth_subscription` | `bearer_token`).
+    pub kind: String,
+    /// The declared capability scopes the credential is limited to.
+    pub scopes: Vec<String>,
+    /// Where the resolved secret is injected (`env:FIGMA_API_KEY`, `file:…`,
+    /// `keychain:…`).
+    pub inject_as: String,
+}
+
+/// A parsed Extra manifest summary (the `info` payload) — the capability-audit
+/// surface presented before install and recorded for review.
+#[derive(Debug, Clone)]
+pub struct ExtraInfoData {
+    /// The Extra name.
+    pub name: String,
+    /// The semantic version string.
+    pub version: String,
+    /// One-line description.
+    pub description: String,
+    /// Warning that the Extra requests security-sensitive access, not a grant.
+    pub privileged: bool,
+    /// The blake3 content address over the manifest + payload.
+    pub content_address: String,
+    /// Skill payload paths.
+    pub skills: Vec<String>,
+    /// Declared MCP servers (name, transport, and egress `url` / executed
+    /// `command`) — the network-egress audit surface.
+    pub mcp_servers: Vec<McpServerAudit>,
+    /// Required credentials (name, kind, and declared `scopes`) — the
+    /// secret-access audit surface.
+    pub credentials: Vec<CredentialAudit>,
+    /// Plugin names.
+    pub plugins: Vec<String>,
+    /// UI plugin directories, distinct from agent-native and Active Proxy parts.
+    pub ui_plugins: Vec<String>,
+    /// Captured typed Active Proxy requests; never reopened by consumers.
+    pub active_proxy_plugins: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Derived session classification, not correction enablement.
+    pub affects_sessions: bool,
+}
+
+impl ExtraInfoData {
+    /// Summarize an already-loaded Extra's manifest into the capability-audit
+    /// surface. Shared by the installed-Extra `info` path and the Marketplace
+    /// browse catalog ([`crate::market::Registry::list_published`]).
+    pub fn from_extra(extra: &Extra) -> Self {
+        let manifest = &extra.manifest;
+        ExtraInfoData {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            privileged: extra.is_privileged(),
+            content_address: extra.content_address().to_string(),
+            skills: manifest.skills.iter().map(|s| s.path.clone()).collect(),
+            mcp_servers: manifest
+                .mcp_servers
+                .iter()
+                .map(|m| McpServerAudit {
+                    name: m.name.clone(),
+                    transport: format!("{:?}", m.transport_type).to_lowercase(),
+                    url: m.url.clone(),
+                    command: m.command.clone(),
+                })
+                .collect(),
+            credentials: manifest
+                .credentials
+                .iter()
+                .map(|c| CredentialAudit {
+                    name: c.name.clone(),
+                    kind: format!("{:?}", c.kind).to_lowercase(),
+                    scopes: c.scopes.clone(),
+                    inject_as: c.inject_as.target_key(),
+                })
+                .collect(),
+            plugins: manifest.plugins.iter().map(|p| p.name.clone()).collect(),
+            ui_plugins: manifest.ui_plugins.iter().map(|p| p.path.clone()).collect(),
+            active_proxy_plugins: extra.active_proxy_inspection().to_vec(),
+            affects_sessions: manifest.affects_sessions(),
+        }
+    }
+}
+
+/// The effective default set, floor-clamped, plus the clamp diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct DefaultSet {
+    /// The effective layered default after the monotonic policy floor.
+    pub effective: Vec<String>,
+    /// Human-readable clamp diagnostics.
+    pub clamped: Vec<String>,
+}
+
+/// The result of a mutating operation (`add`/`remove`/`install`).
+#[derive(Debug, Clone, Default)]
+pub struct MutationOutcome {
+    /// The resulting `[extras] default` list at the edited scope.
+    pub default: Vec<String>,
+    /// An honest warning when a privileged Extra is added at an untrusted scope
+    /// (the EX3 monotonic policy floor may clamp it at launch).
+    pub floor_warning: Option<String>,
+    /// An honest warning when an UNSIGNED/untrusted source was installed under
+    /// the `warn` trust policy (EX7). `None` when the source was signed +
+    /// trust-anchored or the policy allowed it silently.
+    pub trust_warning: Option<String>,
+}
+
+/// Disposition for an unsigned/untrusted Extra source under the trust policy —
+/// the runtime classification of `[extras.trust] unsigned`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsignedDisposition {
+    /// Refuse to install (fail closed).
+    Refuse,
+    /// Install with a surfaced warning.
+    Warn,
+    /// Install silently.
+    Allow,
+}
+
+/// The install-time trust policy (EX7): how to treat an unsigned/untrusted
+/// source, plus a hard `require_signature` switch. Classified downstream from
+/// the raw `[extras.trust]` config (`ah-config-types`) so this crate carries no
+/// config dependency.
+///
+/// A **signed** source (a Marketplace artifact whose Ed25519 signature verifies
+/// against the registry trust anchor — see [`crate::market::Registry`]) always
+/// installs cleanly; the policy governs only the **unsigned** path (a local
+/// `--from` directory, or an artifact lacking a valid trust-anchored signature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustPolicy {
+    /// How to treat an unsigned/untrusted source.
+    pub unsigned: UnsignedDisposition,
+    /// When `true`, every install must be trust-anchored: an unsigned source is
+    /// refused regardless of `unsigned`.
+    pub require_signature: bool,
+}
+
+impl Default for TrustPolicy {
+    /// The engine default: an unsigned source installs but is **warned** about;
+    /// signatures are not required. This preserves the local `--from` developer
+    /// workflow while making the unsigned posture honest, and never weakens the
+    /// always-verify Marketplace path (a signed source is unaffected).
+    fn default() -> Self {
+        Self {
+            unsigned: UnsignedDisposition::Warn,
+            require_signature: false,
+        }
+    }
+}
+
+impl TrustPolicy {
+    /// Build a policy from raw config tokens (`[extras.trust]`), classifying the
+    /// `unsigned` disposition string (`refuse` | `warn` | `allow`) downstream so
+    /// this crate carries no `ah-config-types` dependency. An unrecognized /
+    /// absent token falls back to the engine default (`warn`).
+    pub fn from_tokens(unsigned: Option<&str>, require_signature: Option<bool>) -> Self {
+        let default = Self::default();
+        let unsigned = match unsigned {
+            Some("refuse") => UnsignedDisposition::Refuse,
+            Some("warn") => UnsignedDisposition::Warn,
+            Some("allow") => UnsignedDisposition::Allow,
+            _ => default.unsigned,
+        };
+        Self {
+            unsigned,
+            require_signature: require_signature.unwrap_or(default.require_signature),
+        }
+    }
+
+    /// The effective disposition for an unsigned source: `require_signature`
+    /// forces [`UnsignedDisposition::Refuse`].
+    fn unsigned_disposition(&self) -> UnsignedDisposition {
+        if self.require_signature {
+            UnsignedDisposition::Refuse
+        } else {
+            self.unsigned
+        }
+    }
+
+    /// Enforce the policy for a source. `signed` is `true` when the source
+    /// carried a trust-anchored signature (a verified Marketplace fetch).
+    ///
+    /// - Signed ⇒ `Ok(None)` (installs cleanly under any policy).
+    /// - Unsigned + `allow` ⇒ `Ok(None)`.
+    /// - Unsigned + `warn` ⇒ `Ok(Some(warning))` (install, surface the warning).
+    /// - Unsigned + `refuse` (or `require_signature`) ⇒ `Err` (fail closed).
+    pub fn enforce(&self, signed: bool, name: &str) -> Result<Option<String>> {
+        if signed {
+            return Ok(None);
+        }
+        match self.unsigned_disposition() {
+            UnsignedDisposition::Allow => Ok(None),
+            UnsignedDisposition::Warn => Ok(Some(format!(
+                "Extra '{name}' is being installed from an UNSIGNED / untrusted source (no \
+                 trust-anchored signature). Its declared capabilities are not vouched for by a \
+                 publisher key. Review `ah extras info {name}` before enabling it. \
+                 (`[extras.trust] unsigned = \"refuse\"` to fail closed.)"
+            ))),
+            UnsignedDisposition::Refuse => bail!(
+                "refusing to install Extra '{name}': the source is UNSIGNED / untrusted and the \
+                 trust policy is `refuse` (or `require-signature = true`). Install a signed Extra \
+                 from a Marketplace registry, or relax `[extras.trust]`."
+            ),
+        }
+    }
+}
+
+/// Compose the floor-clamped effective layered default from the resolved
+/// config's provenance.
+pub fn effective_default(provenance: &Provenance) -> DefaultSet {
+    let per_scope = layered_default_contributions(provenance);
+    let store = DirExtraStore::new(extras_store_roots());
+    let composed = compose_layered_default_with_floor(&per_scope, |reference| {
+        store
+            .extra_dir(&ref_name(reference))
+            .and_then(|dir| load_extra(&dir).ok())
+            .map(|e| e.is_privileged())
+    });
+    DefaultSet {
+        effective: composed.effective,
+        clamped: composed.clamped.iter().map(|d| d.reason.clone()).collect(),
+    }
+}
+
+/// Extra names installed in the local store (`<root>/<name>/extra.toml`).
+pub fn installed_extras() -> Vec<String> {
+    let mut names = Vec::new();
+    for root in extras_store_roots() {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.join("extension.toml").is_file() || path.join("extra.toml").is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Locate an Extra's source directory in the local store.
+pub fn store_dir_for(name: &str) -> Option<PathBuf> {
+    DirExtraStore::new(extras_store_roots()).extra_dir(name)
+}
+
+/// Load and summarize an installed Extra's manifest.
+pub fn extra_info(name: &str) -> Result<ExtraInfoData> {
+    let dir = store_dir_for(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Extra '{name}' is not installed in the local store ({}); add it with \
+             `ah extras add {name} --from <path>`",
+            extras_store_root().display()
+        )
+    })?;
+    let extra = load_extra(&dir)
+        .with_context(|| format!("failed to load Extra '{name}' from {}", dir.display()))?;
+    Ok(ExtraInfoData::from_extra(&extra))
+}
+
+/// Recursively copy an Extra source tree into the store at `dst`, replacing any
+/// existing tree so a re-add is idempotent.
+fn materialize_into_store(src: &Path, dst: &Path) -> Result<()> {
+    if src == dst {
+        return Ok(());
+    }
+    if dst.exists() {
+        std::fs::remove_dir_all(dst)
+            .with_context(|| format!("failed to clear existing store dir {}", dst.display()))?;
+    }
+    copy_dir_recursive(src, dst)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst).with_context(|| format!("failed to create {}", dst.display()))?;
+    for entry in
+        std::fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))?
+    {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).with_context(|| {
+                format!("failed to copy {} -> {}", from.display(), to.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The shared add-from-file path: validate the source with [`load_extra`],
+/// materialize it into the store under `name`, and return the loaded Extra.
+fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
+    let extra = load_extra(from)
+        .with_context(|| format!("failed to load Extra from {}", from.display()))?;
+    if extra.manifest.name != name {
+        bail!(
+            "Extra manifest name '{}' does not match the requested name '{name}' \
+             (the store key and the `[extras] default` reference must agree)",
+            extra.manifest.name
+        );
+    }
+    validate_host_compatibility(&extra)?;
+    let dst = extras_store_root().join(name);
+    materialize_into_store(from, &dst)?;
+    Ok(extra)
+}
+
+/// Installation is host-specific, unlike structural Marketplace inspection.
+/// This preflight occurs before store/config mutation; it does not implement
+/// atomic installation, approve requests, or assert runtime availability.
+fn validate_host_compatibility(extra: &Extra) -> Result<()> {
+    for part in extra.active_proxy_inspection() {
+        if !crate::active_proxy::host_compatible(&part.manifest) {
+            bail!(
+                "Active Proxy part '{}' is incompatible with this host/platform/protocol",
+                part.id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Record the D3 publisher-provenance sidecar (`.provenance.toml`) for a
+/// just-installed Extra in the store, so the launch trust tier can later tell a
+/// known-publisher install from an unsigned/hand-placed one. Written AFTER the
+/// tree is materialized (materialization clears the store dir first).
+fn record_provenance(name: &str, provenance: &ExtraProvenance) -> Result<()> {
+    provenance
+        .write_to_store_dir(&extras_store_root().join(name))
+        .with_context(|| format!("failed to record install provenance for Extra '{name}'"))
+}
+
+/// Build the honest floor warning for a privileged Extra added at an untrusted
+/// scope, or `None` when it does not apply.
+fn floor_warning(scope: ExtrasScope, privileged: bool, name: &str) -> Option<String> {
+    if scope.is_untrusted() && privileged {
+        Some(format!(
+            "Extra '{name}' is privileged (requests security-sensitive access; not authority) and is being added at \
+             the untrusted '{}' scope. The monotonic policy floor may CLAMP this request at launch \
+             unless a trusted (user/system) scope already permits it. See `ah config \
+             --explain-security`.",
+            scope.as_str()
+        ))
+    } else {
+        None
+    }
+}
+
+/// Array-aware read-modify-write of the `[extras] default` list in a single
+/// scope's config file. De-duplicates by Extra **name identity** (a bare `name`
+/// and a pinned `name@version` are the same Extra), then either appends
+/// `element` (`add = true`) or drops every entry sharing its identity
+/// (`add = false`). When the resulting list is empty the key is removed entirely
+/// rather than leaving a `default = []` that would wholesale-clear lower scopes
+/// on merge. Returns the resulting list.
+pub fn write_extras_default(
+    scope: ExtrasScope,
+    paths: &Paths,
+    element: &str,
+    add: bool,
+) -> Result<Vec<String>> {
+    let path = scope.config_path(paths)?;
+
+    let mut document = if path.exists() {
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read config '{}'", path.display()))?;
+        if content.trim().is_empty() {
+            toml::Value::Table(Default::default())
+        } else {
+            content
+                .parse::<toml::Value>()
+                .with_context(|| format!("failed to parse config '{}'", path.display()))?
+        }
+    } else {
+        toml::Value::Table(Default::default())
+    };
+
+    let identity = ref_identity(element);
+    let mut array: Vec<toml::Value> = document
+        .get("extras")
+        .and_then(|e| e.get("default"))
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+    array.retain(|value| {
+        value.as_str().map(|entry| ref_identity(entry) != identity).unwrap_or(true)
+    });
+    if add {
+        array.push(toml::Value::String(element.to_string()));
+    }
+
+    let result: Vec<String> =
+        array.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+
+    // Ensure the `[extras]` table exists, then set/remove `default`.
+    let table = document
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("config root of '{}' is not a table", path.display()))?;
+    let extras = table
+        .entry("extras".to_string())
+        .or_insert_with(|| toml::Value::Table(Default::default()));
+    let extras_table = extras
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("[extras] in '{}' is not a table", path.display()))?;
+    if array.is_empty() {
+        extras_table.remove("default");
+    } else {
+        extras_table.insert("default".to_string(), toml::Value::Array(array));
+    }
+
+    let rendered = toml::to_string_pretty(&document)
+        .with_context(|| format!("failed to serialize config '{}'", path.display()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config dir '{}'", parent.display()))?;
+    }
+    std::fs::write(&path, rendered)
+        .with_context(|| format!("failed to write config '{}'", path.display()))?;
+    Ok(result)
+}
+
+/// Add `name` to the `[extras] default` set at `scope`. When `from` is set, the
+/// tree is added-from-file into the store first; otherwise `name` must already
+/// exist in the store.
+pub fn add_extra(
+    paths: &Paths,
+    name: &str,
+    from: Option<&Path>,
+    scope: ExtrasScope,
+    policy: &TrustPolicy,
+) -> Result<MutationOutcome> {
+    // A local `--from` directory is an UNSIGNED source; enforce the trust policy
+    // BEFORE it lands in the store (fail closed under `refuse`). Adding a name
+    // already in the store introduces no new source, so no trust decision.
+    let (privileged, trust_warning) = if let Some(from) = from {
+        let trust_warning = policy.enforce(false, name)?;
+        let extra = add_from_file(name, from)?;
+        // A local `--from` source is UNSIGNED: record unsigned provenance (D3).
+        record_provenance(name, &ExtraProvenance::local_unsigned())?;
+        (extra.is_privileged(), trust_warning)
+    } else {
+        let privileged = match store_dir_for(name) {
+            Some(dir) => {
+                let extra = load_extra(&dir).with_context(|| {
+                    format!("failed to load Extra '{name}' from {}", dir.display())
+                })?;
+                validate_host_compatibility(&extra)?;
+                extra.is_privileged()
+            }
+            None => bail!(
+                "Extra '{name}' is not installed in the local store; pass `--from <path>` to add \
+                 it from a local source, or `ah extras install {name}` (Marketplace — EX6)"
+            ),
+        };
+        (privileged, None)
+    };
+
+    let warning = floor_warning(scope, privileged, name);
+    let default = write_extras_default(scope, paths, name, true)?;
+    Ok(MutationOutcome {
+        default,
+        floor_warning: warning,
+        trust_warning,
+    })
+}
+
+/// Remove `name` from the `[extras] default` set at `scope`, optionally purging
+/// the Extra's files from the store.
+pub fn remove_extra(
+    paths: &Paths,
+    name: &str,
+    scope: ExtrasScope,
+    purge: bool,
+) -> Result<Vec<String>> {
+    let default = write_extras_default(scope, paths, name, false)?;
+    if purge {
+        if let Some(dir) = store_dir_for(name) {
+            std::fs::remove_dir_all(&dir)
+                .with_context(|| format!("failed to purge store dir {}", dir.display()))?;
+        }
+    }
+    Ok(default)
+}
+
+/// Install `spec` (`name[@version]`). Three sources, in precedence order:
+///
+/// 1. `from` — a local source directory (the EX5 path); `install` reduces to the
+///    same add-from-file primitive as `add --from`.
+/// 2. `marketplace` — a signed registry root (an outward Marketplace mirror or a
+///    workspace's `.ah/org/extras`): the artifact is fetched into a temp dir and
+///    its Ed25519 signature verified against the registry trust anchor *before*
+///    it reduces to add-from-file. No separate download-and-apply code.
+/// 3. neither — an error explaining how to supply a source.
+pub fn install_extra(
+    paths: &Paths,
+    spec: &str,
+    from: Option<&Path>,
+    scope: ExtrasScope,
+    marketplace: Option<&Path>,
+    policy: &TrustPolicy,
+) -> Result<MutationOutcome> {
+    let reference = spec
+        .parse::<ExtraRef>()
+        .map_err(|err| anyhow::anyhow!("invalid Extra reference '{spec}': {err}"))?;
+    let name = reference.name.clone();
+
+    let (staged, trust_warning): (Extra, Option<String>) = if let Some(from) = from {
+        // A local `--from` directory is an UNSIGNED source: enforce trust first.
+        let trust_warning = policy.enforce(false, &name)?;
+        let staged = add_from_file(&name, from)?;
+        // Record unsigned local-file provenance in the store (D3).
+        record_provenance(&name, &ExtraProvenance::local_unsigned())?;
+        (staged, trust_warning)
+    } else if let Some(market_root) = marketplace {
+        // Fetch → verify → add-from-file. `fetch_verified` verifies the Ed25519
+        // signature against the registry trust anchor AND refuses a revoked
+        // artifact, so this is a SIGNED, trust-anchored source: the trust policy
+        // installs it cleanly (the always-verify Marketplace path is never
+        // weakened). The fetched artifact is staged into a temp dir, then
+        // materialized into the store over the exact same add-from-file path a
+        // local `--from` uses.
+        let registry = Registry::new(market_root);
+        let version = registry.resolve_version(&name, reference.version.as_deref())?;
+        let temp = tempfile::tempdir().context("failed to create Marketplace staging dir")?;
+        let verified =
+            registry.fetch_verified(&name, &version, temp.path()).with_context(|| {
+                format!(
+                    "failed to fetch+verify '{name}@{version}' from {}",
+                    market_root.display()
+                )
+            })?;
+        let trust_warning = policy.enforce(true, &name)?;
+        let staged = add_from_file(&name, temp.path())?;
+
+        // D3: record KNOWN-PUBLISHER provenance — the artifact's Ed25519 signature
+        // verified against the registry trust anchor for `publisher_id`, binding
+        // the exact installed bytes. The launch trust tier reads this to keep a
+        // signature-verified Extra first-party even in a trusted scope, and to
+        // distinguish it from an unsigned local install.
+        record_provenance(
+            &name,
+            &ExtraProvenance::known_publisher(
+                InstallSource::Marketplace,
+                verified.publisher_id().to_string(),
+                verified.identity().to_string(),
+            ),
+        )?;
+
+        // D4: propagate the source registry's revocations FOR THIS EXTRA NAME
+        // into the LOCAL launch revocation list (`$AH_HOME/extras/revocations.toml`,
+        // the file `resolve_launch_extras` consults). A Marketplace publisher who
+        // revokes a version is then refused at launch too, without a separate
+        // local `ah extras revoke`. Scoped to the installed name so an install of
+        // one Extra never imports revocations for unrelated Extras; de-duplicating
+        // and non-clobbering so a re-install adds no duplicate and a local
+        // `ah extras revoke` entry always survives. `fetch_verified` already
+        // refused the *installed* version if it was revoked, so this carries the
+        // registry's revocations for that name's OTHER (sibling) versions.
+        let registry_revocations = registry.revocations().with_context(|| {
+            format!(
+                "failed to read revocation list of registry {}",
+                market_root.display()
+            )
+        })?;
+        RevocationList::merge_entries_for_name(&extras_store_root(), &registry_revocations, &name)
+            .context(
+                "failed to propagate registry revocations to the local launch revocation list",
+            )?;
+
+        (staged, trust_warning)
+    } else {
+        bail!(
+            "no install source: provide `--from <path>` to install '{spec}' from a local source, \
+             or `--marketplace <dir>` to fetch+verify a signed, versioned Extra from a registry \
+             (both reduce to the same add-from-file path)."
+        );
+    };
+
+    let warning = floor_warning(scope, staged.is_privileged(), &name);
+    let default = write_extras_default(scope, paths, spec, true)?;
+    Ok(MutationOutcome {
+        default,
+        floor_warning: warning,
+        trust_warning,
+    })
+}
+
+/// Where a publish lands, and whether the outward `publication.approve` gate
+/// applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishTarget {
+    /// The outward Extras Marketplace — gated by `publication.approve`.
+    Outward,
+    /// The org-internal `.ah/org/extras` set — no outward grant required
+    /// (per the spec, editing `.ah/org/` is `org.change`, not
+    /// `publication.approve`).
+    OrgInternal,
+}
+
+impl PublishTarget {
+    /// The audit label for this target.
+    fn label(self) -> &'static str {
+        match self {
+            PublishTarget::Outward => "outward",
+            PublishTarget::OrgInternal => "org-internal",
+        }
+    }
+}
+
+/// A denied publish — an authorization failure the caller can match on.
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+    /// The requester lacks `publication.approve` for an outward publish.
+    #[error(
+        "outward publish of Extra '{name}' denied: requester '{requester}' (roles: [{roles}]) \
+         lacks the `{PUBLICATION_GRANT}` grant"
+    )]
+    NotAuthorized {
+        /// The Extra name that was to be published.
+        name: String,
+        /// The requesting person id.
+        requester: String,
+        /// The requester's role ids, comma-joined.
+        roles: String,
+    },
+}
+
+/// A publish request: what to publish, where, who is asking, and with which
+/// grant source + signing key. The requester + grant source are explicit so a
+/// caller (or test) can drive authorized and unauthorized cases deterministically.
+pub struct PublishRequest<'a> {
+    /// The Extra source directory to publish.
+    pub path: &'a Path,
+    /// The registry root to publish into (a Marketplace mirror dir for
+    /// `Outward`, or a `.ah/org/extras` dir for `OrgInternal`).
+    pub registry_root: &'a Path,
+    /// Whether this is an outward (gated) or org-internal (ungated) publish.
+    pub target: PublishTarget,
+    /// The requesting person id (resolved against `org`).
+    pub requester: &'a str,
+    /// The grant source resolving the requester's grants.
+    pub org: &'a OrgContext,
+    /// The publisher signing identity.
+    pub publisher: &'a PublisherIdentity,
+}
+
+/// The result of a successful publish.
+#[derive(Debug, Clone)]
+pub struct PublishOutcome {
+    /// The signed version identity `(name, version, content_hash)`.
+    pub version_identity: VersionIdentity,
+    /// The `<root>/<name>/<version>/` directory the artifact was written to.
+    pub artifact_dir: PathBuf,
+    /// The publish target label (`outward` | `org-internal`).
+    pub target: &'static str,
+}
+
+/// Publish an Extra: validate it, enforce the `publication.approve` gate on an
+/// outward publish (org-internal publishes are ungated), sign its version
+/// identity, and write the signed, versioned, content-addressed artifact. Every
+/// decision — allowed or denied — is recorded to `audit`.
+pub fn publish_extra(req: PublishRequest, audit: &dyn PublishAuditSink) -> Result<PublishOutcome> {
+    // Validate the Extra up front so a malformed tree fails before any gate/audit.
+    let extra = load_extra(req.path)
+        .with_context(|| format!("failed to load Extra from {}", req.path.display()))?;
+    let name = extra.manifest.name.clone();
+    let roles = req.org.roles_of(req.requester);
+
+    // Enforce the outward gate. Org-internal publishes are not gated by
+    // `publication.approve` (they modify `.ah/org/`, which is `org.change`).
+    if req.target == PublishTarget::Outward && !req.org.has_grant(req.requester, PUBLICATION_GRANT)
+    {
+        audit.record(&audit_record(
+            PublishDecision::Denied,
+            req.requester,
+            &roles,
+            Some(PUBLICATION_GRANT),
+            req.target,
+            &name,
+        ));
+        return Err(PublishError::NotAuthorized {
+            name,
+            requester: req.requester.to_string(),
+            roles: roles.join(", "),
+        }
+        .into());
+    }
+
+    let registry = Registry::new(req.registry_root);
+    let artifact = registry
+        .publish(&extra, req.path, req.publisher)
+        .with_context(|| format!("failed to publish Extra '{name}'"))?;
+
+    let grant = match req.target {
+        PublishTarget::Outward => Some(PUBLICATION_GRANT),
+        PublishTarget::OrgInternal => None,
+    };
+    audit.record(&audit_record(
+        PublishDecision::Allowed,
+        req.requester,
+        &roles,
+        grant,
+        req.target,
+        &artifact.identity.to_string(),
+    ));
+
+    Ok(PublishOutcome {
+        version_identity: artifact.identity,
+        artifact_dir: artifact.artifact_dir,
+        target: req.target.label(),
+    })
+}
+
+/// Build a publish audit record with the current timestamp.
+fn audit_record(
+    decision: PublishDecision,
+    requester: &str,
+    roles: &[String],
+    grant: Option<&str>,
+    target: PublishTarget,
+    extra: &str,
+) -> PublishAuditRecord {
+    PublishAuditRecord {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        decision,
+        requester: requester.to_string(),
+        roles: roles.to_vec(),
+        grant: grant.map(|g| g.to_string()),
+        target: target.label().to_string(),
+        extra: extra.to_string(),
+    }
+}
+
+/// Type alias for `ExtrasScope` under the `Extension` terminology.
+pub type ExtensionsScope = ExtrasScope;
+/// Type alias for `ExtraInfoData` under the `Extension` terminology.
+pub type ExtensionInfoData = ExtraInfoData;
+/// Type alias for `McpServerAudit` under the `Extension` terminology.
+pub type ExtensionMcpSummary = McpServerAudit;
+/// Type alias for `CredentialAudit` under the `Extension` terminology.
+pub type ExtensionCredentialSummary = CredentialAudit;
+
+/// Backwards compatibility alias for `McpServerAudit`.
+pub type ExtraMcpSummary = McpServerAudit;
+/// Backwards compatibility alias for `CredentialAudit`.
+pub type ExtraCredentialSummary = CredentialAudit;
+
+/// Alias for `extra_info` under the `Extension` terminology.
+pub use extra_info as extension_info;
+/// Alias for `installed_extras` under the `Extension` terminology.
+pub use installed_extras as installed_extensions;
+/// Alias for `installed_extras`.
+pub use installed_extras as list_installed;
+/// Alias for `installed_extras` under the `Extension` terminology.
+pub use installed_extras as list_installed_extensions;

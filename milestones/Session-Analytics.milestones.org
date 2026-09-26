@@ -20,7 +20,7 @@
   to reclaim space. Underneath, a metric collection pipeline aggregates a defined set of
   metrics at the session, project, and global tiers, surfaced through a new Analytics screen.
   Commercial-only metrics are tracked separately in
-  [[file:../../platform/specs/Platform-Analytics.milestones.org][Platform Analytics Milestones]].
+  [[file:../platform/specs/Platform-Analytics.milestones.org][Platform Analytics Milestones]].
 
 * Milestones
 

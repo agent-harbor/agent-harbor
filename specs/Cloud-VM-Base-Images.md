@@ -196,9 +196,9 @@ pick the flavor that matches their organization's policy.
 | **Family B — `ah-linux-ubuntu-base`** (Ubuntu-based) | `packaging/sc27-base-images/ubuntu/Dockerfile`                      | `docker buildx` running `install/install.sh --native --yes` | Organizations on standard distros (Ubuntu, Debian, etc.). The `ah` binary is the static-musl build pulled as `agent-harbor.deb` from `apt.agent-harbor.com`.                    |
 
 Family A's build details + import flow are documented in
-[`packaging/sc27-base-images/nixos/README.md`](../../packaging/sc27-base-images/nixos/README.md).
+[`packaging/sc27-base-images/nixos/README.md`](../packaging/sc27-base-images/nixos/README.md).
 Family B's are documented in
-[`packaging/sc27-base-images/ubuntu/README.md`](../../packaging/sc27-base-images/ubuntu/README.md).
+[`packaging/sc27-base-images/ubuntu/README.md`](../packaging/sc27-base-images/ubuntu/README.md).
 
 The SC11 Layer-2.5 (`agent-harbor-agents-base`) and Layer-3 project
 images compose on top of either flavor — the recipe's `[base]` block

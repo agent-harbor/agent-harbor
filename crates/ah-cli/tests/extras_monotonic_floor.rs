@@ -19,6 +19,7 @@ use std::fs;
 use ah_cli::extras_resolve::{
     compose_layered_default_with_floor, layered_default_contributions, resolve_extras,
 };
+use ah_extensions as ah_extras;
 use ah_extras::Extra;
 use config_core::{load_all, paths::Paths};
 

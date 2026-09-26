@@ -257,7 +257,7 @@
       =enrollment.server_url=. Hashing the complete URL prevents two endpoint
       paths on one host from replacing each other. The entry carries the
       new =bootstrap-source= field (added to
-      [[file:../../crates/ah-enroll-config/src/lib.rs][ah-enroll-config::EnrollmentEntry]])
+      [[file:../crates/ah-enroll-config/src/lib.rs][ah-enroll-config::EnrollmentEntry]])
       pointing at =/var/lib/ah/enrollment-daemon/bootstrap.json= so M10's daemon
       knows to redeem the payload on the first SVID-fetch attempt and
       atomically replace it with server-authoritative identity while removing
@@ -515,15 +515,15 @@
       status: pending (deferred to BI3)
 
 *** Key Source Files
-    - [[file:../../crates/ah-cli/src/server/bootstrap_from_carrier.rs][crates/ah-cli/src/server/bootstrap_from_carrier.rs]] (NEW)
-    - [[file:../../crates/ah-cli/src/server/mod.rs][crates/ah-cli/src/server/mod.rs]] — wired up =BootstrapFromCarrier=
+    - [[file:../crates/ah-cli/src/server/bootstrap_from_carrier.rs][crates/ah-cli/src/server/bootstrap_from_carrier.rs]] (NEW)
+    - [[file:../crates/ah-cli/src/server/mod.rs][crates/ah-cli/src/server/mod.rs]] — wired up =BootstrapFromCarrier=
       subcommand.
-    - [[file:../../crates/ah-enroll-config/src/lib.rs][crates/ah-enroll-config/src/lib.rs]] — added
+    - [[file:../crates/ah-enroll-config/src/lib.rs][crates/ah-enroll-config/src/lib.rs]] — added
       =EnrollmentEntry::bootstrap_source: Option<PathBuf>= serialized
       as =bootstrap-source= in TOML.
-    - [[file:../../crates/ah-cli/tests/server_bootstrap_from_carrier.rs][crates/ah-cli/tests/server_bootstrap_from_carrier.rs]] (NEW)
-    - [[file:../../packaging/systemd/ah-bootstrap.service][packaging/systemd/ah-bootstrap.service]] (NEW)
-    - [[file:../../packaging/macos/com.agent-harbor.bootstrap.plist][packaging/macos/com.agent-harbor.bootstrap.plist]] (NEW)
+    - [[file:../crates/ah-cli/tests/server_bootstrap_from_carrier.rs][crates/ah-cli/tests/server_bootstrap_from_carrier.rs]] (NEW)
+    - [[file:../packaging/systemd/ah-bootstrap.service][packaging/systemd/ah-bootstrap.service]] (NEW)
+    - [[file:../packaging/macos/com.agent-harbor.bootstrap.plist][packaging/macos/com.agent-harbor.bootstrap.plist]] (NEW)
 
 *** Outstanding Tasks (scope cuts from the BI2 deliverable list)
     - **Windows guest path** is only stubbed: the

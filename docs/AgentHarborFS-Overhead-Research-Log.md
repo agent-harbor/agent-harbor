@@ -85,7 +85,9 @@ reaches `FsCore` at all (a WinFsp mount, or forwarded handles). The campaign's
 central result is that the 6.4x shipping penalty is **85% transport**, 15%
 everything else — and (2026-09-23) that ~95 % of the operations the transport
 serves in interpose mode are the shim's own classifier walking path ancestors
-through the § 5.8 map, not traffic the hooks miss.
+through the § 5.8 map, not traffic the hooks miss. **That walk was removed on
+2026-09-24** (the shim's `windows/short_names.rs`): a whole Nim bootstrap went
+from 32.1 M to 1.73 M adapter operations; see that entry.
 
 ---
 
@@ -275,6 +277,10 @@ routing layer never sees most of the traffic.
 > kernel's image traffic is 1.8–4.2 % of adapter operations. Gating that one
 > call removed ~90 % of a `gcc` compile's adapter operations, so a user-space
 > fix _can_ recover most of the cost. See the 2026-09-23 entry.
+>
+> **Fixed 2026-09-24.** The call is gone; the classifier resolves 8.3 names
+> only where they can alias a classification root, against the host volume.
+> See the 2026-09-24 entry.
 
 ### O4 — The kernel metadata cache is deliberately disabled
 
@@ -375,7 +381,8 @@ hooks respelled) and still did not matter, because of O3.
 > does not. Respelling rewrites the final call, but the classifier has already
 > walked the path's ancestors through the map with `GetLongPathNameW` before it
 > runs — and that walk, not image traffic, is most of the adapter's work (see
-> the O3 note and the 2026-09-23 entry).
+> the O3 note and the 2026-09-23 entry). The walk is gone since 2026-09-24, so
+> the respelling is worth re-measuring; not done in that entry.
 
 Shipped **opt-in and off by default** (`AGENTHARBORFS_INTERPOSE_PASSTHROUGH_RESPELL`).
 The work was not wasted — it forced the classification audit that found a sandbox
@@ -444,7 +451,8 @@ loads by construction, spawn may need its own mechanism. Unresolved.
 
 > **2026-09-23:** image traffic is measured at 1.8–4.2 % of adapter operations;
 > the spawn cost of a `D:`-resident child is mostly the classifier walking the
-> toolchain paths that child names. See the 2026-09-23 entry.
+> toolchain paths that child names. See the 2026-09-23 entry. That walk is
+> removed as of 2026-09-24.
 
 ---
 
@@ -475,8 +483,12 @@ Learned the hard way; ignore these and you will measure noise.
 7. **Instrument the enable/disable state.** "Never engaged" and "engaged and
    didn't help" are indistinguishable without a log line; add one before
    measuring.
-8. …through **24**: see the "New measurement hazards" sections in the
-   2026-09-16, the two 2026-09-17 and the 2026-09-23 log entries below.
+8. …through **29**: see the "New measurement hazards" sections in the
+   2026-09-16, the two 2026-09-17, the 2026-09-23 and the 2026-09-24 log
+   entries below. Hazards 25–29 (2026-09-24) cover the suite's `%TEMP%`
+   having no 8.3 names, MSYS2 collapsing `\\` in a `bash -c` line, an old
+   shim against a new host not being a fair "before", a lenient join hiding
+   join-key bugs, and a hung MSYS2 init looking like a slow bench cell.
    Hazards 20–24 (2026-09-23) cover `just test-*` killing a bench in the same
    worktree, debug `ah` injecting the release shim, an `ah`-spawned host
    losing its last counters/census interval, a reused
@@ -519,8 +531,10 @@ thread.
   `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` was not re-injected by the shim's
   `CreateProcess*` hooks; see the 2026-09-23 entry, Result 4.
 - **Exact-name `FindFirstFileW` misses later entries of a large pass-through
-  directory, open.** Also breaks `GetLongPathNameW` there; see the 2026-09-23
-  entry's incidental findings.
+  directory, fixed 2026-09-24.** The adapter wrote WinFsp's end-of-directory
+  marker into every full `ReadDirectory` buffer; see the 2026-09-24 entry.
+  (The adapter's own-namespace listing, `list_branch_path`, still has a
+  related paging defect recorded there.)
 
 ---
 
@@ -2691,7 +2705,9 @@ recommendation below applies to the product, not only to the instrument.
    bounded and nameable, which is exactly the precondition the map-target
    redesign needs.
 2. **But do the classifier fix first — it is most of the bill and needs no
-   redesign.** The single largest mechanism the net absorbs is the shim's own
+   redesign.** _(Done 2026-09-24 — see that entry. The design shipped is not
+   the `~` gate below but root-aligned alias resolution against the host
+   volume, which also covers custom 8.3 names and fixed a blacklist bypass.)_ The single largest mechanism the net absorbs is the shim's own
    `GetLongPathNameW` walk (gating it removed 89.8 % of a `gcc` compile's
    adapter operations and 94.7 % of a whole Nim bootstrap's, with the build
    still succeeding and the workspace still clean). The same gate removed 89.8 % on the
@@ -2758,6 +2774,9 @@ recommendation below applies to the product, not only to the instrument.
   `emit_dir_entries`) ignores the pattern and pages by a byte-order marker, and
   the WinFsp FSD's handling of a non-wildcard pattern across buffers does not
   reach entries past the first buffer. Not fixed; needs its own test.
+  _(Mechanism `PROVED` and fixed 2026-09-24: it was not the pattern handling
+  but a false end-of-directory marker written into every full buffer. See
+  that entry.)_
 - **Sandboxed `git` names interpose-backstore paths.** 9 357 Nim-run operations
   (0.03 %) are unlogged opens/queries of `D:\AgentHarbor\agentharborfs-backstores\
 interpose-sessions\…\.git\config`, `tmp_pack_*`, `*.gch` by `git.exe`, `cc1.exe`,
@@ -2803,9 +2822,793 @@ ah-cli …` uses `target/release/agentharborfs_interpose_shim.dll` whenever one
   administrator set them (`SetFileShortNameW` needs `SeRestorePrivilege`), and the
   Dev Drive under test (ReFS) has no 8.3 names at all; on an NTFS volume with 8.3
   generation enabled the gate is still correct for auto-generated names. The
-  ablation was measured, not shipped.
+  ablation was measured, not shipped. _(2026-09-24: what shipped instead covers
+  custom names too — see that entry.)_
 - `startup-directory` is a shape (open-only, a workspace directory, no hook
   named it), matched to "the process's current-directory handle" by inference:
   one or two such rows per process, on the workspace root or the directory the
   shim materialized an executable into.
 - One workload (plus the probes). `bench-llvm-subset` was not run.
+
+### 2026-09-24 — The classifier stops walking paths through the map; a short-name blacklist bypass closed
+
+**Goal.** Remove the dominant source of adapter traffic the 2026-09-23 census
+found — the shim's own `GetLongPathNameW` walk, ~90 % of a `gcc` compile's and
+~95 % of a Nim bootstrap's adapter operations on **both** transports — without
+weakening what the call was there for: an 8.3 short spelling
+(`D:\PROGRA~1\…`, `C:\Users\ZAHARY~1\…`) must not let a path escape its § 5.2
+classification. Fix or precisely document the exact-name `FindFirstFileW`
+defect found beside it.
+
+**Machine state.** Windows 11 Pro 26200. `D:` ReFS Dev Drive with 8.3
+generation disabled (`fsutil 8dot3name query D:` → volume state 1), 52–57 GB
+free; `C:` NTFS with 8.3 generation **enabled** (volume state 0), ~390 GB free.
+**Foreign load was heavy the whole session**: `Win32_Processor` load 70–100 %
+before every run (a WSL VM, `vmmemWSL`, and a sibling worktree
+`D:\ah\installer` compiling and running `ah-rest-server` test binaries), so
+hazards 1–2 apply to every wall-clock figure below with more force than usual.
+Release `agentharborfs_interpose_shim.dll`, `agentharborfs-winfsp-host.exe`,
+`agentharborfs-daemon.exe` rebuilt from this tree before every measured run
+(mtimes checked; `ah.exe` release 10:53 matches `HEAD` 3097661e7 plus a
+comment-only change). A **pre-fix** set — shim, host and daemon built from
+`3097661e7` in a scratch worktree into its own target dir — was used for every
+"before" figure.
+
+#### What the call was actually doing, in source
+
+`PROVED`. `canonicalize_for_daemon` (`agentharborfs-interpose-shim/src/windows/mod.rs`)
+called `get_long_path_name` on every path it produced, and that helper called
+`GetLongPathNameW` twice (size query, then fill). `workspace_absolute`,
+`is_outside_workspace_fs_path` (twice more), `is_workspace_ancestor_dir` and
+`host_path_exists` each call `canonicalize_for_daemon`, so one hook often
+canonicalised the same path three to five times. Three further facts, none
+recorded before:
+
+1. **The blacklist, carve-out and overlay tests never canonicalised at all.**
+   `is_blacklisted` / `is_carveout` / `is_overlay_cache` compared the caller's
+   _raw_ spelling lexically. A short spelling of a blacklisted directory was
+   therefore not blacklisted — see the security result below.
+2. `GetLongPathNameW` fails when any component does not exist, i.e. on every
+   fresh create, and the code then used the unresolved spelling.
+3. Through the adapter its exact-name lookups also failed in large
+   pass-through directories (the `FindFirstFileW` defect, fixed below).
+
+So the walk was expensive _and_ not the security property it was believed to
+be.
+
+#### The design, and why it is exact
+
+`PROVED` by construction and by the tests below; implemented in the new
+`crates/agentharborfs-interpose-shim/src/windows/short_names.rs`.
+
+A component `c` at position `i` can change a classification only if the
+components before it already name a root's first `i` components, `c` differs
+from that root's component `R[i]`, and `c` is nevertheless another name of
+`R[i]`. Names are unique across a directory's long and DOS namespaces (NTFS
+refuses a collision with either), so "another name of `R[i]`" means exactly "the
+DOS alias of `R[i]`". Hence:
+
+- components that agree with a root cost nothing, and a component where the
+  path leaves every root cannot matter unless it is **8.3-shaped** (≤ 8 chars,
+  optional ≤ 3-char extension; over-inclusive on purpose);
+- when it is, the question "what is `R[i]`'s DOS alias?" is asked **once per
+  root prefix per process** (cached) with `FindFirstFileW(R[..=i])` →
+  `cAlternateFileName`. That covers auto-generated aliases (all contain `~`)
+  **and** administrator-assigned custom ones (`SetFileShortNameW` needs
+  `SeRestorePrivilege`), which the `~` gate measured on 2026-09-23 would have
+  missed;
+- the question goes to the **host volume**: a redirected drive letter is
+  respelled to its pre-redirect `\\?\Volume{…}` name
+  (`AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES`, the § 5.10 identity), which misses
+  the private device-map directory. Roots are host objects the sandbox cannot
+  rename, so the host is the authority on their names — and no lookup reaches
+  the adapter;
+- two refinements close the remaining gaps: a root component that did not
+  exist when asked about is asked again for a `~` spelling (a blacklisted
+  `%USERPROFILE%\.aws` created later gets an auto alias with `~`), and a root
+  component whose parent cannot be listed (`FindFirstFileW` needs
+  `FILE_LIST_DIRECTORY`; traversal does not) is compared by **file identity**
+  (both spellings opened with `FILE_FLAG_OPEN_REPARSE_POINT`, volume serial +
+  file index compared);
+- roots published in short form (`C:\Users\LONGUS~1\…`, e.g. from a short
+  `%TEMP%`) are resolved to long form once, when the root table is built;
+- below a daemon-mediated root (workspace, overlay cache, backstore) a
+  remaining `~` component is resolved per call, uncached, so one host object
+  reaches the daemon under one key. That is consistency, not security — both
+  spellings are inside the workspace.
+
+The root predicates now test the caller's raw spelling against the published
+roots (unchanged, so nothing that matched before stops matching) **or** the
+classification spelling against the roots' long spellings. All file-system
+calls run under a `stackable_hooks::HookGuard`, so they reach the real APIs
+whatever context the classifier is called from. Each lookup is logged as
+`hook=shim:short-name-lookup raw=<spelling opened>`, which `bench/escape_census.py`
+and the e2e census helpers attribute exactly like the old
+`shim:GetLongPathNameW` lines (both names are accepted).
+
+Out of scope, and unchanged from before: junctions, symbolic links, hard links
+and Win32 trailing-dot/space stripping are _other_ aliasing mechanisms;
+`GetLongPathNameW` did not resolve them either.
+
+Two propagation holes on the same path were closed: MSYS2 grandchildren lost
+`AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES` (their lookups would have gone through
+the map, and — independently — they could not classify `\??\Volume{…}`
+spellings of workspace paths, § 5.10's "re-entry is classified" requirement)
+and `AGENTHARBORFS_INTERPOSE_OVERLAY` (their `--overlay` roots degraded to
+read-only passthrough). Both are now in `process_hooks::PROPAGATED_ENV_VARS`
+(unit test `classifier_inputs_are_reinjected_into_a_stripped_child_environment`).
+
+#### Security result: a short spelling of a blacklisted file was readable
+
+`PROVED`. `e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones`
+(`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`) puts a
+workspace, a `--blacklist` directory and an outside directory with long names
+under `%LOCALAPPDATA%\Temp` (`C:`, 8.3 on; the suite's `%TEMP%` is on `D:`,
+which has none — new hazard 25), runs the sandbox with the § 5.8 net **off**
+so the shim is the only isolation mechanism, and probes each class through
+its short and long spellings with MSYS2 `cat`/`echo >` and with native
+`cmd /c type`:
+
+| probe                                                                    | pre-fix shim (`3097661e7`)                   | this change                |
+| ------------------------------------------------------------------------ | -------------------------------------------- | -------------------------- |
+| `cmd /c type C:\…\AHBD64~1\BLACKL~1\secret.txt`                          | **`READ_OK:…:SHORT_NAME_BLACKLIST_PAYLOAD`** | `READ_DENIED`              |
+| same, long spelling                                                      | `READ_DENIED`                                | `READ_DENIED`              |
+| MSYS2 `cat` through the short spelling                                   | `READ_DENIED` (see below)                    | `READ_DENIED`              |
+| write through the workspace's short spelling, read back through the long | ok, one object, host clean                   | ok, one object, host clean |
+| read outside through short spelling (native and MSYS2)                   | ok                                           | ok                         |
+| write outside through either spelling                                    | denied, host clean                           | denied, host clean         |
+
+Command: `scripts/run-test-suite.sh scripts/rust-test-binary-env.sh bash -c
+'… cargo nextest run -p ah-cli --test sandbox_workspace_agentharborfs_windows
+--profile single -E "test(short_name)"'`, once with
+`AGENTHARBORFS_INTERPOSE_SHIM_PATH` pointing at the pre-fix release shim
+(fails with the payload printed) and once without (passes). MSYS2 `cat`
+masked the hole: its shim log shows the short-spelled `NtCreateFile` passed
+through (`req=passthrough outcome=ok` — the leaking open) and msys-2.0 then
+re-opening the file under the long name the handle reports, which the
+lexical blacklist caught. A native reader opens once. The probe's
+`outside-short-native` read is its non-vacuity check: an early draft of this
+test built the native path inside the bash script, the MSYS2 runtime's
+command-line parser collapsed its `\\`, `type` was handed
+`…\BLACKL~1secret.txt`, and every native probe was "denied" for the wrong
+reason until that check caught it (new hazard 26).
+
+#### The FindFirstFileW defect: a false end-of-directory marker
+
+`PROVED` (source-level, cited to WinFsp v2.0 `fsop.c` / `dirctl.c` / `dirbuf.c`
+/ `memfs.cpp` and winfsp-rs 0.11.3), and fixed. The 2026-09-23 guess
+(pattern handling) was wrong. `emit_dir_entries`
+(`agentharborfs-winfsp-host/src/main.rs`) called `DirInfo::finalize_buffer`
+— `FspFileSystemAddDirInfo(NULL, …)`, documented as "an EOF marker for a
+ReadDirectory operation" — **unconditionally**, including after
+`append_to_buffer` failed on a full buffer. The marker needs 2 bytes, a failed
+append leaves the cursor unmoved, so it nearly always fit: the FSD was told the
+directory ended after the first ~64 KiB (65 520-byte buffer, ~511 entries of a
+MinGW `include`). `dir` survived (every chunk it got had matches, so it asked
+again with a marker); an exact-name query whose first chunk had no match got
+`STATUS_NO_SUCH_FILE`. WinFsp's `memfs` writes the marker only after its
+enumeration completes. The fix returns on a full buffer without a marker.
+Unit tests `paging_a_large_directory_loses_nothing_and_ends_only_at_the_end`
+(2 000 entries paged through FSD-sized buffers, decoded the way the FSD
+decodes them: every entry exactly once, the end marker only in the last reply,
+≥ 3 replies) and `a_reply_filled_exactly_is_followed_by_an_end_marker_alone`.
+With the fix ablated (`break` restored) the first fails.
+
+After the classifier change the defect is no longer on the classifier's path
+(its lookups go to the host), but it broke every sandboxed exact-name lookup
+in a large pass-through directory (`if exist`, `GetLongPathNameW` by
+applications, Git's `mingw_getcwd`). **Not fixed, recorded precisely:**
+`list_virtual_root`, `list_branches` and `list_branch_path` have the same
+unconditional `finalize_buffer`; the first two only matter past ~500 entries
+(branches), but `list_branch_path` — the workspace/overlay listing — also
+advances `FsCore::readdir`'s cursor for the entry that failed to fit, so
+removing its false marker alone would drop one entry per page; it needs a
+snapshot-and-resume rewrite like `emit_dir_entries`. The adapter's
+`get_dir_info_by_name` is dead code (`PassQueryDirectoryFileName` is not set),
+which is why each exact-name lookup costs a full host `read_dir` per page.
+_(All three fixed later the same day, with one shared paging routine — see
+the next entry.)_
+
+#### Result 1 — a `gcc` compile
+
+`PROVED`. `e2e_windows_sandbox_classifier_does_not_walk_paths_through_the_adapter`
+(new): dedicated host with fresh op counters, the census test's
+compile + link + run workload, both transports, § 5.8 net on:
+
+| `gcc` compile + link + run                       | `read_directory` | `get_security_by_name`+`open`+`get_file_info`+`read_directory` |          `open` |
+| ------------------------------------------------ | ---------------: | -------------------------------------------------------------: | --------------: |
+| 2026-09-23 census, shipping shim (interpose)     |            4 306 |                                                         32 318 |           6 314 |
+| pre-fix shim, **this** host (interpose / winfsp) |  10 866 / 10 866 |                                                61 326 / 61 351 | 11 770 / 11 779 |
+| this change (interpose / winfsp)                 |        **0 / 0** |                                              **2 315 / 2 315** |       345 / 345 |
+
+The test's bounds are `read_directory ≤ 200` and the four-op sum ≤ 10 000; it
+fails against the pre-fix shim (the middle row is that failing run). The
+middle row is higher than the census's because the host's paging fix lets
+`GetLongPathNameW` enumerate _past_ the first buffer instead of failing early
+— an old shim against the new host is therefore **not** a fair "before"
+(new hazard 27). The census e2e test on the same workload: 3 793 adapter
+operations — hook-classified 2 955, spawn-image 679, outside the tree 75,
+loader-image 54, startup-directory 20, shim's own I/O **10** — against
+33 766 on 2026-09-23.
+
+That test also exposed a join-key bug the walk had been hiding: gcc's
+`GetFileAttributesW("…\mingw64\bin\")` (trailing separator) and cc1's
+`…\lib\gcc\` never matched the adapter's `\…\mingw64\bin`, and were credited
+to "the shim's own I/O" only because they were ancestors of something the
+classifier had canonicalised. With the walk gone they surfaced as 28 unhooked
+operations. `drive_relative_key` (both the Rust test helper and
+`bench/escape_census.py`) now drops trailing separators; unit-tested in both
+(new hazard 28).
+
+#### Result 2 — the Nim bootstrap, both transports
+
+`PROVED`. `bash run-census.sh <tag> <provider>` (scratch): `python3
+bench/ah_bench.py --projects nim-bootstrap --run-script <wrapper that runs
+bench-nim-bootstrap.sh then idles 60 s> --sandbox yes --fs <provider>
+--snapshot-modes none --warmup-level none --no-rebuild` with a private
+`AGENTHARBORFS_FUSE_MOUNT_POINT`, `AGENTHARBORFS_WINFSP_OP_CENSUS`,
+`AGENTHARBORFS_WINFSP_OP_COUNTERS`, `AGENTHARBORFS_INTERPOSE_LOG=1` +
+`AGENTHARBORFS_INTERPOSE_LOG_DIR`, `APPDATA`/`AH_HOME` in scratch; analysed with
+`python3 bench/escape_census.py --census … --shim-logs … --counters …`. Every
+phase exited 0, the harness's `workspace modified` check did not fire,
+`census_dropped_ops=0`, 6 034 of 6 034 shim instances `bound`.
+
+| adapter operations                               | 2026-09-23 shipping | 2026-09-23 `~`-gated ablation | **this change, interpose** | **this change, winfsp** |
+| ------------------------------------------------ | ------------------: | ----------------------------: | -------------------------: | ----------------------: |
+| **total**                                        |      **32 108 657** |                     1 695 280 |    **1 732 660** (−94.6 %) |           **1 729 109** |
+| `get_file_info`                                  |          11 453 557 |                       727 583 |                    754 193 |                 751 766 |
+| `get_security_by_name`                           |           8 615 224 |                       502 049 |                    505 340 |                 505 581 |
+| `open`                                           |           6 897 881 |                       279 966 |                    284 125 |                 284 366 |
+| `read`                                           |             221 543 |                       182 655 |                    185 947 |                 184 341 |
+| `read_directory`                                 |           4 917 529 |                           104 |                    **132** |                 **132** |
+| `write` / `create`                               |                   — |                             — |                2 174 / 749 |             2 174 / 749 |
+| bench wall-clock (instrumented, one sample each) |           1 904.9 s |                       939.4 s |                  1 058.0 s |                 863.7 s |
+
+No whole-bootstrap census exists for the WinFsp transport before this change;
+that it was ~32 M too is `INFERRED` from the `gcc` probe, where the two
+transports agreed within 2 operations before and agree exactly now. The
+census/counter identity held to within 1 operation on four callbacks
+(hazard 22).
+
+The interpose decomposition now (was, 2026-09-23 post-fix, in parentheses):
+hook-classified 1 428 488 = 82.4 % (21 532 408); **shim's own I/O 256**
+(9 933 080); never entered a hook 276 573 = 16.0 % (615 258) — spawn-image and
+its page-ins 256 535, startup-directory 9 608, loader-image 5 425,
+`shimmed-unhooked-other` (the interpose-backstore re-opens) 5 005,
+`unshimmed-in-sandbox-tree` **0**; outside the tree 27 343. The classifier made
+**6 828** host lookups in total across 6 034 shim instances — about one per
+process, every one through `\\?\Volume{…}`, none through a drive letter. The
+walk's residue, "never entered a hook", is now the largest non-classified
+share (16 %), which is the input the map-target redesign
+(2026-09-23 recommendation 3) needs: essentially the kernel's image traffic.
+
+#### Result 3 — whole-build wall-clock, the shipping posture
+
+`PROVED` as measured, with a large caveat. `bash run-wall.sh <tag> <yes|no>
+<providers> [CARGO_TARGET_DIR=<pre-fix target>]` (scratch): `python3
+bench/ah_bench.py --projects nim-bootstrap --run-script
+bench/scripts/builtin/bench-nim-bootstrap.sh --ah-binary
+target\release\ah.exe --sandbox yes --fs
+agentharborfs-interpose,agentharborfs-winfsp --snapshot-modes none
+--warmup-level none --no-rebuild` — the `just bench-nim` cell body — with the
+§ 5.8 net ON (the default, the shipping posture), no census, no counters, no
+shim logging, a private `AGENTHARBORFS_FUSE_MOUNT_POINT` and scratch
+`APPDATA`/`AH_HOME`; the "before" run with `CARGO_TARGET_DIR` pointing at the
+pre-fix build (shim, host and daemon all resolved from it — checked in the
+process table). The baseline is `--sandbox no --fs disable`. One sample per
+cell, run back to back 19:35–22:05; every cell exited 0 and no `workspace
+modified` warning fired.
+
+| cell               | before (`3097661e7`) |         after |      change | vs in-place (448.3 s) |
+| ------------------ | -------------------: | ------------: | ----------: | --------------------- |
+| interpose, net ON  |            3 745.0 s | **1 214.1 s** | **−67.6 %** | 8.35× → **2.71×**     |
+| **winfsp (ships)** |            2 520.1 s | **1 377.2 s** | **−45.4 %** | 5.62× → **3.07×**     |
+| in-place           |                    — |       448.3 s |             | 1.00×                 |
+| vanilla worktree   |                    — |       433.8 s |             | 0.97×                 |
+
+**Caveat, stated before anything is concluded from it:** `Win32_Processor`
+load was 96–100 % at the start of every cell — a WSL VM and a sibling
+worktree's Rust test builds shared the machine throughout (hazards 1–2) —
+and the four sandbox cells did not see the same foreign load. The
+interpose-before cell in particular ran during the heaviest contention
+(its `csources-build` phase alone took 1 718 s against 587 s for the
+winfsp-before cell that followed). Read the table as "both transports got
+substantially faster, roughly halving to thirding the tax", not as the
+precise ratios; the 2026-09-17 matrix (net ON 6.50×, winfsp 6.38× on a
+quieter machine) is the better "before" reference, and a contention-matched
+rerun is owed. Per phase, after vs before (interpose / winfsp):
+`csources-build` 286 / 368 s vs 1 718 / 587 s, `koch-boot` 312 / 340 s vs
+844 / 606 s, `koch-tools` 434 / 381 s vs 848 / 1 071 s.
+
+**Two earlier attempts hung and are excluded.** Both used `--sandbox both`,
+launched from a detached `bash -l`; in both the interpose cell's top-level
+MSYS2 `bash.exe` never ran a line of the script: it spun at 100 % of a core
+in `msys-2.0.dll` initialisation (`msys_dll_init` → an exception →
+Cygwin's signal handler waiting on the `sig` thread, which looped on
+`SetEvent`; stacks from `cdb -pv`), the backstore stayed empty, and I killed
+each after 20–45 min (by PID). It did not reproduce in 3 probes of the same
+cell launched the same way with **either** shim (the backstore reached
+2.1 GB within 120 s every time, `probe-cell.sh`), nor in the 11 plain
+`ah agent sandbox -- bash …` probes, nor in the census runs. Cause
+unknown; not attributable to this change on that evidence, but recorded
+because a bench that hangs this way looks exactly like a slow cell
+(hazard 29).
+
+#### Regression coverage, with ablation results
+
+- `crates/agentharborfs-interpose-shim/src/windows/short_names.rs` unit tests
+  (fake namespace, deterministic): short spellings of workspace / blacklisted
+  / not-yet-created paths resolve to the root spelling; siblings' short names
+  stay outside; paths that cannot alias a root cost **zero** lookups; root
+  answers are cached; custom `~`-less aliases; re-asking for a root component
+  created later; identity fallback for an unlistable parent; roots published
+  short; one daemon key inside the workspace. Plus
+  `the_host_oracle_resolves_short_names_the_volume_generated`, against the real
+  `C:` volume (`GetShortPathNameW` as the independent truth; skips loudly when
+  no temp volume generates 8.3 names). With `resolve_short_names` ablated to a
+  no-op, 7 of the 12 fail.
+- `e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones`
+  — fails against the pre-fix shim with the blacklisted payload printed.
+- `e2e_windows_sandbox_classifier_does_not_walk_paths_through_the_adapter`
+  — fails against the pre-fix shim (`read_directory=10866`).
+- `paging_a_large_directory_loses_nothing_and_ends_only_at_the_end` — fails
+  with the adapter fix ablated.
+- `classifier_inputs_are_reinjected_into_a_stripped_child_environment`.
+- `bench/test_escape_census.py`: `shim:short-name-lookup` attribution and the
+  trailing-separator fold.
+
+**Suites after merging `blocksense/dev` (2f7a9a389), release shim/host/daemon
+rebuilt:** `agentharborfs-interpose-shim` + `agentharborfs-winfsp-host` lib/bin
+tests 303/303; `ah-cli --test sandbox_workspace_agentharborfs_windows --test
+sandbox_path_classes` 52/53 — the 3 failures the 2026-09-23 entry recorded as
+pre-existing (`…git_clone_creates_refs_directory`,
+`…git_clone_existing_empty_directory`,
+`…safety_net_off_bypasses_the_adapter_entirely`) now pass; the one failure,
+`e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
+(a real `csources_v3` fetch + build; bash exits 1 right after `git fetch`),
+**fails identically with the pre-fix shim**
+(`AGENTHARBORFS_INTERPOSE_SHIM_PATH` = the `3097661e7` build), so it is not
+caused by this change; not investigated further. Both logs show MSYS2
+`git` opening `CONOUT$` and the shim resolving it to
+`<workspace>\csources_v3\CONOUT$` (`req=FdOpen outcome=error:2`, 28× with the
+old shim too): `is_win32_reserved_device` knows `CON` but not the console
+names `CONIN$`/`CONOUT$`. Pre-existing, recorded, not fixed here.
+`bench/test_*.py`: 78/78. Clippy on the touched crates: no new warnings.
+
+#### New measurement hazards (fold into the list)
+
+25. **The suite's `%TEMP%` has no 8.3 names.** `scripts/run-test-suite.sh`
+    puts `TEMP`/`TMP` under `D:\ah-temp`, and `D:` (ReFS Dev Drive) generates
+    no short names, so any test of short-name handling must put its fixtures on
+    an 8.3 volume (`%LOCALAPPDATA%\Temp` on `C:` here) and skip loudly when
+    there is none.
+26. **The MSYS2 runtime collapses `\\` in a `bash -c` command line** before
+    bash parses it. Build native (`\`-separated) paths completely outside the
+    script and single-quote them; never join them in bash. Give every
+    "denied" probe a sibling that must succeed, or a reader that never ran looks
+    like a denial.
+27. **An old shim against a new host is not "before".** The host's paging fix
+    makes the old `GetLongPathNameW` walk enumerate further (`read_directory`
+    4 306 → 10 866 for one `gcc`). Build the whole pre-fix set (shim, host,
+    daemon) into its own target dir and point `CARGO_TARGET_DIR` at it —
+    `ah` resolves shim, host and daemon through it
+    (`crates/ah-cli/src/workspace_artifacts.rs`) — and pass
+    `--ah-binary` to the bench so the harness does not look for `ah.exe` there.
+28. **A lenient join hides join-key bugs.** Removing a large attribution class
+    (the walk's ancestors) exposed a trailing-separator mismatch that had
+    always misattributed rows. After changing what the shim does, re-read the
+    residue before trusting the categories.
+29. **A hung MSYS2 init looks like a slow bench cell.** Check the sandbox's
+    interpose backstore (`--backstore-root` on the `agentharborfs-daemon`
+    command line) and the top `bash.exe`'s child count: an empty backstore
+    and no children after a few minutes is the hang described in Result 3,
+    not a slow build.
+
+#### Where I may be wrong
+
+- The root alias cache is per process and never invalidated for existing
+  root components. An administrator changing a root ancestor's DOS alias
+  (`fsutil file setshortname`) during a session would not be seen until the
+  next process. Roots are host objects outside the sandbox's reach, so the
+  sandbox cannot cause this itself.
+- A root component that did not exist when first asked about and then
+  acquires a **custom** (`~`-less) alias mid-session is not re-asked; only `~`
+  spellings trigger a re-ask.
+- The identity fallback for unlistable parents is unit-tested against a fake
+  namespace only; no e2e test creates a directory the test user cannot list.
+- The WinFsp transport's own blacklist enforcement in the adapter
+  (`deny_if_blacklisted`) is still lexical on the reconstructed host path. The
+  shim now denies short spellings first in both transports, but a process
+  without the shim reaching the adapter would not be covered. Not changed here. _(Fixed in the
+  next entry: the adapter now resolves short spellings with the same rule.)_
+- Only the `gcc` probe and the Nim bootstrap were measured;
+  `bench-llvm-subset` was not run.
+
+### 2026-09-24 (later) — Paging, the adapter's own short-name check, device names, and a test that compiled with the wrong gcc
+
+**Goal.** Close the four defects the previous entry recorded but did not fix:
+the adapter's three remaining listings that end a directory after one
+buffer; the adapter's lexical-only § 5.2 blacklist; the shim not knowing
+`CONIN$`/`CONOUT$`; and the pre-existing failure of
+`e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`.
+
+**Machine state.** As in the previous entry (Windows 11 Pro 26200, `D:` ReFS
+Dev Drive without 8.3 names, `C:` NTFS with them). Foreign load was heavy
+throughout — `Win32_Processor` load 100 % with a WSL VM, Defender and a
+sibling worktree's `cargo` builds — which matters for the one wall-clock
+bound below (hazard 1). Release shim, host and daemon rebuilt from this
+tree before every e2e run (mtimes checked).
+
+#### 1. Directory paging: one routine for every listing
+
+`PROVED`, fixed. `list_virtual_root`, `list_branches` and `list_branch_path`
+(`agentharborfs-winfsp-host/src/main.rs`) each called
+`DirInfo::finalize_buffer` — WinFsp's end-of-directory marker —
+unconditionally, the defect `321d4ab17` fixed in `emit_dir_entries`. Two of
+them were wrong in more ways than that, which is why the fix is a rewrite
+rather than three deleted lines:
+
+- **`list_branch_path`** (every workspace/overlay directory) walked
+  `FsCore::readdir`'s _positional_ cursor. When an entry did not fit, the
+  cursor had already moved past it, so removing only the false marker loses
+  one entry per reply — measured, see the ablation below — and a restart on
+  the same handle (`marker == NULL` after a previous enumeration, which
+  `FindFirstFile` and `SL_RESTART_SCAN` issue) found the cursor exhausted and
+  listed nothing.
+- **`list_virtual_root`** emitted `.agentharborfs` and `branches` ahead of the
+  FsCore root's entries whatever their order, so a reply ending on a
+  workspace name that sorts before `branches` re-sent `branches` next time.
+- **`list_branches`** resumed by finding the marker's position in
+  `FsCore::branch_list()`, which iterates a `HashMap`: arbitrary order,
+  reshuffled whenever a branch is created or deleted between replies.
+
+WinFsp's contract (`winfsp.h`, `ReadDirectory`: "Files with names that are
+greater than (not equal to) this marker (in the directory order determined by
+the file system) should be returned"; `FspFileSystemAddDirInfo(NULL, …)` adds
+the EOF marker; `memfs` writes it only after its enumeration completes) is a
+_stateless, by-name_ resume. Every listing now builds its whole entry list and
+hands it to one routine, `emit_dir_entries_after`, which sorts it, drops
+repeated names, starts strictly after the marker and writes the end marker
+only when the list is exhausted. `list_branch_path` takes the handle's listing
+whole with a new `FsCore::readdir_snapshot` (the snapshot `opendir` fixed,
+without moving the cursor). The control directory and the ghost/pass-through
+listings go through the same routine, so there is one paging implementation
+in the adapter.
+
+Tests (`listing_paging_tests`, real `FsCore`, replies decoded the way the FSD
+decodes them): the virtual root with 1 500 workspace entries plus one named
+`branches`; `\branches` with 1 501 branches; a branch directory with 1 500
+entries, paged twice on one handle (the restart); the control directory.
+Each asserts every name exactly once, in order, over ≥ 3 replies, with the
+end marker only in the last. **Ablation** (`ablate_paging.py`, pre-fix logic
+behind the new signatures): all three listing tests fail — "got 1 [reply] —
+the end-of-directory marker was sent early". With only the end marker fixed
+and the cursor walk kept, the branch-directory test fails with "3 of 1500
+entries never listed: header-00481.h, header-00963.h, header-01445.h" —
+exactly one lost per full reply.
+
+#### 2. The adapter's blacklist is no longer lexical-only
+
+`PROVED`, fixed. The adapter classified every path with the lexical
+`FsCore::classify_path_for_branch`, so `C:\…\AH-WIN~1\BLACKL~1\secret.txt`
+was `ReadOnlyPassthrough` and `BranchPassthrough` re-opened the blacklisted
+host file; inside the workspace, `<ws>\SECRET~1\key.txt` was `Workspace` —
+readable _and writable_. Only the shim stood in front of that, and not
+everything that reaches the adapter comes through the shim (the kernel's image
+loads, loader activity before the shim attaches, processes it cannot be
+injected into — see § 4 below — and any future hook gap).
+
+The resolver moved out of the shim into a new crate, **`ah-win-short-names`**
+(the rule, the root table, the alias cache, the fake-namespace tests, and the
+raw `FindFirstFileW` / file-identity primitives). The shim keeps only its
+in-sandbox oracle (hook guard, respelling past the device map, logging); the
+adapter uses the crate's `DirectHostOracle`, because it runs outside the
+sandbox and its drive letters are the host's. Every adapter classification now
+goes through `classify_for_branch`, which resolves the host path against the
+branch's policy roots (root tables cached per policy) and then classifies; that
+covers `deny_if_blacklisted`, `deny_if_readonly_write` and the writable
+carve-out test. The resolved spelling is used for the decision only; opens are
+never rewritten.
+
+Test: `short_spellings_of_blacklisted_paths_are_denied_without_the_shim` drives
+the adapter directly with WinFsp-shaped virtual paths — no sandbox, no shim —
+on a `%LOCALAPPDATA%\Temp` fixture (8.3 on): long and short spellings of a
+blacklisted file outside the workspace and of one inside it must be denied for
+reading and for writing; a non-blacklisted file through its short spelling
+must stay readable and a workspace file writable. **Ablation** (speller
+bypassed): fails at the first short spelling, "outside, short: reading
+\branches\…\AH-WIN~1\BLACKL~1\secret.txt must be denied".
+
+#### 3. Reserved device names: ask the OS, in both directions
+
+`PROVED`, fixed. `is_win32_reserved_device` knew `CON`/`PRN`/`AUX`/`NUL`/`COM0-9`/
+`LPT0-9` and applied the documented "NUL.txt is equivalent to NUL" rule. Both
+halves were wrong on this host. Measured with `ntdll!RtlIsDosDeviceName_U`
+(the function `RtlDosPathNameToNtPathName_U` consults when `CreateFileW`
+converts a path) and confirmed with `cmd`:
+
+| name                                                        | Windows 11 26200                        | old shim                    |
+| ----------------------------------------------------------- | --------------------------------------- | --------------------------- |
+| `CONIN$`, `CONOUT$`, `conout$`, `CONOUT$:`                  | device                                  | **file** (→ daemon, ENOENT) |
+| `COM¹`, `LPT²`                                              | device                                  | file                        |
+| `nul`, `con`, `NUL.` (trailing dot), `con` + trailing space | device                                  | device                      |
+| `C:\dir\nul`                                                | device                                  | device                      |
+| `nul.txt`, `con.txt`, `com1.log`, `NUL.tar.gz`              | **file** (`echo x> nul.txt` creates it) | **device** (passed through) |
+| `C:\dir\con`, `C:\x\COM1`, `.\CONOUT$`                      | file                                    | device / file               |
+| `COM0`, `LPT0`                                              | file                                    | device                      |
+| `\\?\C:\nul`, `\??\C:\x\nul`                                | file (no Win32 parsing)                 | device                      |
+
+The too-narrow half is the recorded `CONOUT$` symptom. The too-wide half is a
+**sandbox escape with the § 5.8 net off**: a workspace `nul.txt` was passed to
+the real `CreateFileW` and written to the host. The predicate now asks
+`RtlIsDosDeviceName_U` for Win32 spellings, and for `\\?\`, `\??\` and `\\.\`
+spellings accepts only a single reserved component directly under the prefix
+(`\??\nul`, `\\.\CONOUT$`). Unit tests check each name against what
+`CreateFileW` actually does on the running system (so they hold on any
+Windows version), the console names, the superscript ports and the namespaced
+forms; with the old predicate restored, 7 of them fail.
+`e2e_windows_sandbox_interpose_reserved_stem_files_stay_in_the_overlay`
+(net off, native `cmd` writes and reads `nul.txt`, `con.txt`, `aux.c`,
+`com1.log` in the workspace) passes with this change and fails with the pre-fix shim
+(`AGENTHARBORFS_INTERPOSE_SHIM_PATH` = the `3097661e7` release build, whose
+reserved-name predicate is identical to the one this entry replaces; the
+capture log confirms that DLL was injected): "ISOLATION VIOLATION — `nul.txt`
+written inside the sandbox reached the HOST workspace". The MSYS2 `git`
+`CONOUT$` opens are covered by the unit tests only: the suite's sandboxed
+processes have no console, so an e2e probe could not tell a correct
+pass-through from a failure.
+
+Residual, recorded: a handle-relative NT open (`RootDirectory` + `nul`) names
+a file, but the NT hooks rebuild it as a drive-letter path before classifying,
+so it is judged by the Win32 rule; only `NUL`, which the OS reserves in every
+directory, is affected.
+
+#### 4. The parent-relative test compiled with FPC's gcc 2.95
+
+`PROVED`: the test, not the product, was wrong; fixed without weakening it.
+The recorded symptom ("bash exits 1 right after `git fetch`") was the
+`set -e` exit; the captured stderr of the failing run shows the fetch and
+checkout succeeding and then
+`gcc.exe: c_code/1_2/@psystem@sexceptions.nim.c: No such file or directory`.
+`build.sh` compiles with `CC=gcc`, and the first `gcc` on this host's PATH is
+`D:\metacraft-dev-deps\fpc\3.2.2\bin\i386-Win32\gcc.exe` — `gcc --version`
+prints `2.95`, `file` says `PE32 … Intel i386`, and **outside any sandbox** it
+fails `gcc -c t.c` with `installation problem, cannot exec 'cc1'`. Inside
+the sandbox it additionally runs without the 64-bit shim (Windows cannot load
+a DLL of the other bitness) and therefore without the device map, sees the
+host workspace instead of the overlay, and cannot find the checked-out file.
+The same test file already knew this — `mingw_gcc()` exists because "the
+machine PATH can carry an unrelated, ancient `gcc` (FPC's i386 2.95)" — and
+`bench-nim-bootstrap.sh` prepends the DIY MinGW `bin` for the same reason;
+this test was the one that did not. It now does exactly what the escape-census
+test and the bench do: MinGW `gcc` first on PATH, and `WRONG_GCC` / exit 97 if
+anything else still wins. The probe itself (`../bin/nim` materialising in the
+overlay) is unchanged. With it the test passes: both targeted tests, 359 s wall
+together, under 100 % foreign load. One earlier attempt in heavier load (a
+sibling project's Nim compiles saturating the CPU) hit the test's 720 s nextest
+budget mid-build; the rerun passed, and no timing conclusion is drawn from
+either (hazard 1).
+
+The 32-bit observation is not new — `bench-nim-bootstrap.sh` documents it
+("Detours' fast-path … injection silently fails for cross-bitness targets …
+Tracked for proper 32-bit shim DLL + tup-style cross-bitness injection") and
+§ 5.8's residual limit covers processes the shim never loads into — but this is
+the first time it was seen by accident in the suite. **It is also a sandbox escape, measured:** a throw-away probe
+(not committed) ran `C:\Windows\SysWOW64\cmd.exe /c "echo WOW64> leak32.txt"`
+from the sandboxed `bash` in the workspace. With the § 5.8 net **on** (the
+default) and off alike, `leak32.txt` appeared in the **host** workspace. The
+64-bit shim cannot load into a 32-bit process, the device map is bound by the
+shim per process, so such a process has neither the hooks nor the map and sees
+the host volume. § 5.8's "residual limit" paragraph covers this in principle,
+but its practical reach is wider than that paragraph suggests: every x64
+Windows ships a 32-bit `cmd.exe`, `powershell.exe` and friends in `SysWOW64`,
+so an agent can leave the sandbox with one command. **Not fixed here** (out of
+this change's scope): the options are a 32-bit shim with cross-bitness
+injection (the bench script's tracked follow-up) or failing closed — refusing
+to start a process the shim cannot be injected into, in the `CreateProcess*`
+hooks and in whatever path Cygwin's fork-exec takes around them (the gcc 2.95
+above was started without the hook logging a spawn at all).
+
+#### Suites
+
+Release shim, host and daemon rebuilt from this tree (mtimes checked), run
+through `scripts/run-test-suite.sh` with nextest `--profile single`:
+
+- `ah-win-short-names` + `agentharborfs-interpose-shim` +
+  `agentharborfs-winfsp-host` (lib and bin tests): **310/310**.
+- `agentharborfs-core --lib`: **237/237**.
+- `ah-cli --test sandbox_workspace_agentharborfs_windows --test
+sandbox_path_classes`: **54/54** in 385 s — including
+  `…write_to_parent_relative_path_materialises`, the one failure the previous
+  entry recorded, and the new `…reserved_stem_files_stay_in_the_overlay`.
+- Clippy on the touched crates and the e2e test target: no new warnings.
+
+#### New measurement hazard (fold into the list)
+
+30. **"`gcc`" is whatever wins the PATH race.** This host's PATH carries
+    FPC's 32-bit gcc 2.95 ahead of MinGW. Any test or bench step that says
+    `gcc`/`CC=gcc` must pin the toolchain (`mingw_gcc()` in the e2e file,
+    the PATH prepend in `bench-nim-bootstrap.sh`) and refuse to run with
+    another, or a compiler failure is reported as a file-system one — and a
+    32-bit tool in the sandbox is additionally outside it (§ 4 above).
+
+#### Where I may be wrong
+
+- The adapter's root tables are cached per distinct policy, the alias cache
+  per process, with the shim's re-ask rule; an administrator renaming a root
+  ancestor's DOS alias during a host's life would not be seen (same caveat as
+  the shim's).
+- The adapter's lookups run on WinFsp dispatcher threads. A root that lived
+  _under the adapter's own mount point_ would make a lookup re-enter the
+  adapter; no policy root does, and none should.
+- `RtlIsDosDeviceName_U` is exported by `ntdll` but not in the SDK headers.
+  It has been stable since NT, and the unit tests compare it against
+  `CreateFileW`'s behaviour on the running system, so a change in either
+  direction would fail them rather than go unnoticed.
+
+### 2026-09-25 — The 32-bit (WOW64) sandbox escape is closed by failing closed
+
+**Goal.** Close the confirmed escape the previous entry recorded but did not
+fix: a 32-bit process started from inside the sandbox writes to the host
+workspace, because a 64-bit shim cannot be injected into it and the § 5.8
+device map is bound per process **by** the shim, so an un-injected process has
+neither the hooks nor the map.
+
+#### 1. The mechanism, pinned by measurement (not inference)
+
+`PROVED`. The previous entry called this "a process the shim never loads into"
+and left the spawn path unstated. It is now measured. A throw-away repro drove
+the real `ah agent sandbox --fs-snapshots agentharborfs-interpose` with the
+release shim of the current tree, running from the sandboxed `bash`:
+
+```
+C:/Windows/SysWOW64/cmd.exe //c "echo leak> leak32.txt"
+```
+
+With the pre-fix shim: `cmd` exits **0**, `leak32.txt` (6 bytes) appears in the
+**host** workspace, and the sandboxed `ls` sees it too. Crucially, the shim's
+own per-process log shows the spawn **goes through** the shim's
+`agentharborfs_CreateProcessW` hook —
+
+```
+hook=CreateProcessW app="C:\Windows\SysWOW64\cmd.exe" … dlls=1 … req=ChildPropagate outcome=ok
+```
+
+— and Detours then takes its cross-bitness helper path (a `rundll32.exe` child
+appears in the logs). So this is **not** a hook-coverage gap: the hook runs; it
+just handed the 32-bit child to `DetourCreateProcessWithDllsW`, whose 64-bit DLL
+cannot be injected into a WOW64 target, and the child ran anyway, unconfined.
+That single fact is what makes the fix tractable — the enforcement point already
+sees the spawn.
+
+(The FPC `gcc` 2.95 the previous entry hit is the same class: a 32-bit tool.
+After this fix a sandboxed step that accidentally runs it fails with the new
+refusal, which is the correct outcome; the refusal log names the image so it is
+diagnosable rather than a mysterious file-not-found.)
+
+#### 2. The fix: refuse to run what cannot be confined
+
+`PROVED`, fixed. Because a process the shim cannot be injected into can be
+confined by neither mechanism, it is **not allowed to run**. The rule is
+machine-exact and fails closed:
+
+- **Shared predicate** — `ah_win_image::pe_arch::running_process_confinability`
+  (dependency-free, so it links into the cdylib shim under the loader lock;
+  unit-tested on every platform). It maps the `(processMachine, nativeMachine)`
+  pair `IsWow64Process2` reports to `Confinable` / `Foreign{machine}`, comparing
+  against this build's own machine (`host_machine()`). It is **machine-exact,
+  not bitness-exact**: an ARM64 image is foreign to an x64 build even though both
+  are 64-bit (`accepts_dll_for_host`, the launcher-stub predicate, collapses
+  those and must not be used here — a comment says so). An UNKNOWN host, or an
+  UNKNOWN effective machine, is `Foreign` — never a silent pass.
+- **Shim** — `crates/agentharborfs-interpose-shim/src/windows/process_arch.rs`
+  (`IsWow64Process2` FFI + `classify_process`) and the four process-creation
+  hooks in `process_hooks.rs`. `CreateProcessW/A` and `CreateProcessAsUserW/A`
+  now force `CREATE_SUSPENDED` (remembering whether the caller already asked for
+  it), run the spawn, then `enforce_child_arch_gate`: a confinable child is
+  resumed (unless the caller wanted it suspended) and success returned; a
+  foreign / undetermined child — or a spawn Detours already terminated on a
+  cross-bitness injection failure — is terminated, its handles closed, the
+  caller's `PROCESS_INFORMATION` zeroed, and `0` / `ERROR_NOT_SUPPORTED`
+  returned. There is no window in which the child runs: it is created suspended
+  and killed before the first resume.
+- **Launcher** — `crates/ah-sandbox-windows/src/child_arch.rs`
+  (`confirm_child_is_confinable`), applied to the first sandboxed process in
+  `run_in_job_object_with_dlls_and_device_map` (production) and in the three
+  `launcher.rs` methods, after the suspended create and before `ResumeThread`;
+  it returns a rich `Err` the CLI surfaces. `ah-cli` already resolved 32-bit
+  launcher stubs to their 64-bit target and refused a foreign *top-level*
+  program (`resolve_unhookable_launcher_stub`, `sandbox_shim_injection_blocker`);
+  this covers the *descendants*, which is where the escape lived.
+
+With the fixed shim, the same repro now prints `WOW64_REFUSED` / bash exit
+**126**, no `leak32.txt` anywhere (host cwd or workspace), and the shim log
+carries:
+
+```
+process gate: REFUSED image=C:\Windows\SysWOW64\cmd.exe reason=foreign architecture x86 (0x014c) pid=… — … terminating it before it runs
+```
+
+The 64-bit tools in the same probe (`bash`, `ls`, `head`) still spawn, inject
+and run — their per-process shim logs are present — so the gate refuses only
+what it must.
+
+#### 3. Coverage: every creation path, covered or documented
+
+| creation path | in reach of shim/launcher? | status |
+| --- | --- | --- |
+| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked | **gated** (the measured escape) |
+| `CreateProcessAsUserW` / `AsUserA` | yes — hooked (no injection, but gated) | **gated** (terminate foreign; these paths were passthrough before) |
+| First sandboxed process (`run_in_job_object_*`, `launcher.rs`) | yes — launcher | **gated** |
+| Top-level program that is itself foreign / a 32-bit launcher stub | yes — `ah-cli` | already handled (`sandbox_shim_injection_blocker`, stub resolution) |
+| `WinExec` / `ShellExecute[Ex]` | funnels through `CreateProcess*` **in the calling process** | **gated** (via the hooks) |
+| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child) | not by arch — the child is the right machine | **documented gap** (resume_hook; unrelated to bitness) |
+| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`) | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
+| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented |
+
+The gaps are the same direct-`Nt*`/unhooked-code residue § 1–2 of the spec
+already accept for interpose mode; they are recorded precisely in the spec's new
+§ 2.1 threat-model note and in § 5.8.
+
+#### 4. Assessment: the "proper" fix (a 32-bit shim) — effort, risk, verdict
+
+The alternative to failing closed is to actually **confine** 32-bit children: a
+32-bit build of the shim plus a cross-bitness injector, so a WOW64 child is
+hooked and device-map-bound like a 64-bit one. Assessed and **not implemented**;
+fail-closed is the shipped behaviour. Why:
+
+- **A second build target.** The shim would need building for
+  `i686-pc-windows-msvc` as well, and the launcher would pass **both** DLL paths
+  to `DetourCreateProcessWithDllsW`, which already selects the matching-bitness
+  helper (`\syswow64\rundll32.exe` vs `\sysnative\…`). That is a build-system
+  change (two cdylib artifacts, packaged side by side, discovered by
+  `find_agentharborfs_interpose_shim`) and a Detours change: the vendored
+  `detours-rs` must produce a **32-bit** `detours.lib`, which its `build.rs` is
+  not known to do here.
+- **The shim's whole dependency tree must cross-compile to x86.** On Windows the
+  shim depends on `agentharborfs-daemon`, `agentharborfs-client`,
+  `agentharborfs-proto`, `ah-ipc`, `ah-win-device-map`, `ah-win-short-names`,
+  `detours-rs`, `windows-sys`. `agentharborfs-daemon` in particular pulls a large
+  tree; getting all of it to build i686 is a yak-shave with unknown 32-bit
+  incompatibilities.
+- **Cross-bitness FD forwarding is the real risk.** The campaign's central
+  performance property (T4) is that a forwarded handle is a real kernel handle
+  `DuplicateHandle`'d from the **64-bit** daemon into the shim. Doing that into a
+  **32-bit** WOW64 client is supported by the OS (handle values fit in 32 bits)
+  but is exactly the kind of cross-bitness handle plumbing that is easy to get
+  subtly wrong, and every T4/T8 correctness property would need re-proving for
+  it. The § 5.8 device-map bind itself is low-risk (the NT API is available in
+  WOW64 and `ah-win-device-map` is dependency-free), but the daemon IPC and
+  handle duplication are not.
+- **Test matrix doubles.** Every filesystem-isolation e2e would need a 32-bit
+  spawn variant to have any value.
+
+Verdict: multi-day, medium-to-high risk, and it touches the build system and the
+transport's correctness core — not "small and safe". Fail-closed refusal is
+correct, complete for the security property (an unconfinable child cannot run),
+and cheap. If a real workload needs a sandboxed 32-bit tool, the tracked
+follow-up (a 32-bit shim + cross-bitness injection, noted in
+`bench-nim-bootstrap.sh`) is where it belongs; until then the refusal names the
+image so the need is visible.
+
+#### 5. Tests
+
+- **Pure predicate** — `ah_win_image::pe_arch`:
+  `running_process_confinability_is_machine_exact_and_fails_closed` (WOW64 x86 on
+  x64 → foreign; native x64 → confinable; native ARM64 → foreign to x64;
+  x64-under-ARM64-emulation → confinable; UNKNOWN host → foreign),
+  `effective_machine_prefers_emulated_then_native`, `machine_labels_…`,
+  `host_machine_is_a_concrete_machine_on_supported_targets`. `cargo test -p
+  ah-win-image`: 17/17.
+- **Shim** — `windows::process_arch::tests::only_confinable_is_allowed_to_run`
+  passes; the shim lib builds clean (release).
+- **e2e** — `e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked`
+  (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`): runs
+  `SysWOW64\cmd.exe` from inside the sandbox under **both** the net-ON default
+  and net-OFF (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`), and asserts (a) nothing
+  reaches the host workspace and (b) the creation is refused (a non-zero shell
+  exit; `ERROR_NOT_SUPPORTED` underneath). Proven to fail before the fix — the
+  manual repro above reproduced the leak with the pre-fix release shim
+  (`EXITWOW=0`, host `leak32.txt`), and passes it with the fix
+  (`WOW64_REFUSED`, host clean). The test skips (rather than asserts vacuously)
+  if `SysWOW64\cmd.exe` is this host's own architecture.

@@ -32,6 +32,8 @@
 pub mod appcontainer;
 pub mod cache_paths;
 #[cfg(windows)]
+pub mod child_arch;
+#[cfg(windows)]
 pub mod conpty;
 pub mod device_map_per_process;
 #[cfg(windows)]
@@ -969,6 +971,27 @@ fn run_in_job_object_with_dlls_and_device_map(
                     ));
                 }
             }
+        }
+
+        // § 5.8 fail-closed architecture gate: the child was created
+        // suspended, so verify — before it runs — that it executes as a
+        // machine the shim can be injected into. A foreign-architecture
+        // child (WOW64 x86, ARM64/ARM64EC) can be confined by neither the
+        // hooks nor the device map, so refuse to run it rather than let it
+        // reach the host workspace. `_device_map_guards` is dropped on the
+        // early return, reclaiming the map objects.
+        if let Err(reason) = unsafe { crate::child_arch::confirm_child_is_confinable(pi.hProcess) }
+        {
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            return Err(format!(
+                "refusing to launch an unconfinable process: {reason}\n\
+                 Run the real (native) executable directly instead of a \
+                 cross-architecture one."
+            ));
         }
 
         unsafe {

@@ -589,42 +589,42 @@ CREATE INDEX idx_executors_tenant_status ON executors(tenant_id, status);
 CREATE INDEX idx_executors_os ON executors(tenant_id, os);
 ```
 
-#### 12. Extras: no bespoke tables (all state is configuration)
+#### 12. Extensions: no bespoke tables (all state is configuration)
 
-The [Extras](Extras.md) subsystem adds **no tables of its own**. Enablement,
-per-extra options, **and** the admin disabled/remediation state all live in the
-reform's `config_fragments` table as the `extras` fragment
-(`(tenant_id, scope, scope_key, fragment_name = "extras")` at the
+The [Extensions](Extensions.md) subsystem adds **no tables of its own**. Enablement,
+per-extension options, **and** the admin disabled/remediation state all live in the
+reform's `config_fragments` table as the `extensions` fragment
+(`(tenant_id, scope, scope_key, fragment_name = "extensions")` at the
 `tenant` | `team` | `workspace` | `repo` scopes; see
 [Configuration.md → Database Configuration Source](Configuration.md#database-configuration-source)
-and [Extras.md → Configuration-Backed Enablement](Extras.md)):
+and [Extensions.md → Configuration-Backed Enablement](Extensions.md)):
 
-- **Enablement** — `extras.<name>.enabled = true | false`.
-- **Options** — `extras.<name>.options.<key> = <value>`.
-- **Disabled state** — `extras.<name>.disabled = true` with
-  `extras.<name>.disabled-reason`, an inline `extras.<name>.remediation` message
-  string, and a `extras.<name>.remediation-file` file reference (an
+- **Enablement** — `extensions.<name>.enabled = true | false`.
+- **Options** — `extensions.<name>.options.<key> = <value>`.
+- **Disabled state** — `extensions.<name>.disabled = true` with
+  `extensions.<name>.disabled-reason`, an inline `extensions.<name>.remediation` message
+  string, and an `extensions.<name>.remediation-file` file reference (an
   `ah-db://$org|$team/<name>` virtual file, an `ah-lib://<path>` asset, or a
   repo-relative path). Disabled
   state is configuration too: an admin's removal is a configuration act that drives
   the server's in-memory behavior and the end-user surface. On removal the
-  tenant/team fragment sets `extras.<name>.disabled = true` and **pins** it (in the
+  tenant/team fragment sets `extensions.<name>.disabled = true` and **pins** it (in the
   fragment's `enforced` array), so no higher-precedence layer can resurrect a
-  removed Extra — the pin is the fail-safe. Re-adding clears the disabled keys.
+  removed Extension — the pin is the fail-safe. Re-adding clears the disabled keys.
 
 The general configuration engine merges the fragment across scopes; the resolver
-excludes any Extra whose merged `extras.<name>.disabled` is `true` and surfaces its
+excludes any Extension whose merged `extensions.<name>.disabled` is `true` and surfaces its
 remediation. Because these are ordinary fragment keys, they inherit the reform's
-provenance, `ah config <key> --explain`, and pin semantics with no extras-specific
+provenance, `ah config <key> --explain`, and pin semantics with no extensions-specific
 storage or inspection path.
 
 > **The former `tenant_extras`, `workspace_extra_defaults`, and
 > `repo_extra_defaults` tables are removed.** The [Plugin-Framework](Plugin-Framework.md)'s
-> per-`(tenant, plugin)` enablement is likewise the resolved `extras.<name>.enabled`
+> per-`(tenant, plugin)` enablement is likewise the resolved `extensions.<name>.enabled`
 > keys — its historical ephemeral `AH_PLUGIN_HOST_ENABLEMENT_FILE` is regenerated
 > from the merged configuration on reload as a read-only projection, so enablement
 > **survives restart**. One model serves both agent-affecting and UI-surface
-> Extras.
+> Extensions.
 
 ### Dropped Tables
 

@@ -18,7 +18,7 @@ use crate::{
     handlers::tasks::validate_workspace_path,
     state::AppState,
 };
-use ah_local_db::{ResourceIntentStore, TenantContext};
+use ah_local_db::{TenantContext, TenantResourceIntentStore};
 use ah_rest_api_contract::{
     AgentHarborFsBranchDiffResponse, AgentHarborFsBranchInfo, BranchFsMoveRequest,
     BranchFsMutationResponse, CreateAgentHarborFsBranchRequest, DeleteAgentHarborFsBranchResponse,
@@ -94,8 +94,10 @@ pub async fn create_branch(
     // orphan). The concrete branch id is written back as the resource identity
     // (R2). The obligation is recorded under the AgentHarborFsBranch bucket so the
     // control-transport branch inventory matches + renews it (never a false
-    // discharge — see `branch_resource_intent`).
-    let store = ResourceIntentStore::new(state.db.pool());
+    // discharge — see `branch_resource_intent`). It belongs to the requesting
+    // organization: every ledger write runs in that org's signed tenant
+    // transaction and records it as the intent's owner.
+    let store = TenantResourceIntentStore::new(&state.db, &tenant_ctx);
     let owner_id = new_branch_owner_id();
     let provider = branch_ledger_provider();
 
@@ -161,8 +163,9 @@ pub async fn delete_branch(
     // to `terminating`, run the delete, and only mark it `terminated` after a
     // server-side list-back (`get_branch` ⇒ NotFound) confirms the branch is
     // gone. A branch with no recorded obligation (created before this wiring, or
-    // via a different path) falls back to a plain delete.
-    let store = ResourceIntentStore::new(state.db.pool());
+    // via a different path) falls back to a plain delete. Only the requesting
+    // organization's own obligation is visible.
+    let store = TenantResourceIntentStore::new(&state.db, &tenant_ctx);
     let provider = branch_ledger_provider();
     let intent = find_branch_intent(&store, provider, &id).await.map_err(|e| {
         ServerError::Internal(format!("failed to read branch resource intent: {e}"))

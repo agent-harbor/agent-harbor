@@ -43,6 +43,7 @@ import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
 import {
+  NESTING_REFUSAL_CONTROL,
   PROTOCOL_VERSION,
   createEmbedChannel,
   type EmbedOriginPolicy,
@@ -63,8 +64,21 @@ function originPolicy(verifiedOrigins: readonly string[]): EmbedOriginPolicy {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(HERE, '..', 'src');
 
-/** The embed-side sources the ban applies to. */
-const EMBED_SIDE_FILES = ['embed.ts', 'protocol.ts', 'framed-reauth.ts', 'origin-policy.ts'];
+/**
+ * The embed-side sources the ban applies to.
+ *
+ * Paths are relative to `src/`, so a file in a subdirectory can be listed. The
+ * generated catalog is included rather than exempted: it is data, so it passes
+ * trivially, but "generated files are not scanned" is the kind of carve-out
+ * that later grows an exception with code in it.
+ */
+const EMBED_SIDE_FILES = [
+  'embed.ts',
+  'protocol.ts',
+  'framed-reauth.ts',
+  'origin-policy.ts',
+  'generated/redteam-catalog.ts',
+];
 
 /**
  * Accesses the embed must never make.
@@ -72,19 +86,47 @@ const EMBED_SIDE_FILES = ['embed.ts', 'protocol.ts', 'framed-reauth.ts', 'origin
  * Each is a *regex over source text*, deliberately matching the spelling rather
  * than a parsed AST: the point is to make the forbidden idiom unwriteable, and
  * an author who works around the regex has had to do so deliberately.
+ *
+ * `sanctionedRoute` (M13, discharging M11 residual 5) is what a violation
+ * **report** carries. Most of these accesses have none: reading
+ * `window.parent.origin` throws, `document.referrer` is not a security signal,
+ * and there is no switch that makes either of them useful. `window.top` is the
+ * exception, and the difference is the whole residual: `window.top ===
+ * window.parent` is a legal, non-throwing comparison on all three engines, and
+ * M11 *declined* it on stated grounds rather than finding it unavailable. A ban
+ * that reported a bare violation taught the next author that the signal was
+ * forbidden; naming the declined control points them at the switch that
+ * declines it, where the reasoning lives and where turning it on has to state
+ * which cells it changes.
  */
-const FORBIDDEN_ACCESSES: ReadonlyArray<{ name: string; pattern: RegExp }> = [
-  { name: 'window.parent', pattern: /\bwindow\s*\.\s*parent\b/ },
-  { name: 'window.top', pattern: /\bwindow\s*\.\s*top\b/ },
-  { name: 'self.parent', pattern: /\bself\s*\.\s*parent\b/ },
-  { name: '.parent.origin', pattern: /\.\s*parent\s*\.\s*origin\b/ },
-  { name: '.parent.location', pattern: /\.\s*parent\s*\.\s*location\b/ },
-  { name: '.top.location', pattern: /\.\s*top\s*\.\s*location\b/ },
-  { name: 'parent.postMessage', pattern: /\bparent\s*\.\s*postMessage\b/ },
-  { name: 'document.referrer', pattern: /\bdocument\s*\.\s*referrer\b/ },
-  { name: 'location.ancestorOrigins', pattern: /\bancestorOrigins\b/ },
-  { name: 'frameElement', pattern: /\bframeElement\b/ },
+interface ForbiddenAccess {
+  name: string;
+  pattern: RegExp;
+  /** The declared control that decides this signal, when there is one. */
+  sanctionedRoute: string | null;
+}
+
+const NESTING_ROUTE = `${NESTING_REFUSAL_CONTROL} — a declared, defaulted-off control. \`window.top === window.parent\` is legal cross-origin and was DECLINED, not found unavailable; turn the control on there (and state which attack cells it changes) rather than reading the property here.`;
+
+const FORBIDDEN_ACCESSES: readonly ForbiddenAccess[] = [
+  { name: 'window.parent', pattern: /\bwindow\s*\.\s*parent\b/, sanctionedRoute: null },
+  { name: 'window.top', pattern: /\bwindow\s*\.\s*top\b/, sanctionedRoute: NESTING_ROUTE },
+  { name: 'self.parent', pattern: /\bself\s*\.\s*parent\b/, sanctionedRoute: null },
+  { name: '.parent.origin', pattern: /\.\s*parent\s*\.\s*origin\b/, sanctionedRoute: null },
+  { name: '.parent.location', pattern: /\.\s*parent\s*\.\s*location\b/, sanctionedRoute: null },
+  { name: '.top.location', pattern: /\.\s*top\s*\.\s*location\b/, sanctionedRoute: NESTING_ROUTE },
+  { name: 'parent.postMessage', pattern: /\bparent\s*\.\s*postMessage\b/, sanctionedRoute: null },
+  { name: 'document.referrer', pattern: /\bdocument\s*\.\s*referrer\b/, sanctionedRoute: null },
+  { name: 'location.ancestorOrigins', pattern: /\bancestorOrigins\b/, sanctionedRoute: null },
+  { name: 'frameElement', pattern: /\bframeElement\b/, sanctionedRoute: null },
 ];
+
+/** What the scanner reports for one violation. */
+export interface ScannerViolation {
+  name: string;
+  sanctionedRoute: string | null;
+  message: string;
+}
 
 /**
  * Lines that are prose rather than code.
@@ -108,10 +150,43 @@ function stripComments(source: string): string {
     .join('\n');
 }
 
-/** Every forbidden access found in `source`. */
-function scan(source: string): string[] {
+/**
+ * Every forbidden access found in `source`, as a **report** rather than a bare
+ * name (M13).
+ *
+ * Exported shape so `t_nesting_refusal_is_a_declared_control_not_an_accident`
+ * can assert the `window.top` ban names the control, without duplicating the
+ * table.
+ */
+export function scanViolations(source: string): ScannerViolation[] {
   const code = stripComments(source);
-  return FORBIDDEN_ACCESSES.filter(access => access.pattern.test(code)).map(access => access.name);
+  return FORBIDDEN_ACCESSES.filter(access => access.pattern.test(code)).map(access => ({
+    name: access.name,
+    sanctionedRoute: access.sanctionedRoute,
+    message:
+      access.sanctionedRoute === null
+        ? `${access.name} is banned in embed-side code: a cross-origin child has no trustworthy source for it.`
+        : `${access.name} is banned in embed-side code. The sanctioned route is ${access.sanctionedRoute}`,
+  }));
+}
+
+/** Every forbidden access found in `source`, by name. */
+function scan(source: string): string[] {
+  return scanViolations(source).map(violation => violation.name);
+}
+
+/** Every `.ts` file under `dir`, as a path relative to `dir`. */
+function walk(dir: string, prefix = ''): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      out.push(...walk(join(dir, entry.name), relative));
+    } else if (entry.name.endsWith('.ts')) {
+      out.push(relative);
+    }
+  }
+  return out;
 }
 
 /** A peer that records what was posted to it. */
@@ -146,11 +221,18 @@ describe('t_embed_never_reads_parent_origin', () => {
 
   it('the scanner covers every embed-side source file that exists', () => {
     // A file added to `src/` and forgotten would otherwise be unscanned.
-    const present = readdirSync(SRC).filter(name => name.endsWith('.ts'));
+    //
+    // The walk is RECURSIVE (M13). It was `readdirSync(SRC)` — one level — and
+    // M13 added `src/generated/`, which a one-level walk would have skipped
+    // silently. "A subdirectory is not scanned" is the same defect as "a file is
+    // not scanned", one directory deeper.
+    const present = walk(SRC);
     const unscanned = present.filter(
       name => !EMBED_SIDE_FILES.includes(name) && name !== 'index.ts' && name !== 'sdk.ts',
     );
     expect(unscanned).toEqual([]);
+    // ...and the walk really does descend, or the assertion above is vacuous.
+    expect(present).toContain('generated/redteam-catalog.ts');
   });
 
   it.each(EMBED_SIDE_FILES)('%s makes no parent/top/referrer access', file => {

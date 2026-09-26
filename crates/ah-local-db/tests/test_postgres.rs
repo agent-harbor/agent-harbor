@@ -1019,6 +1019,92 @@ async fn quarantine_store_roundtrip_on_real_postgres() {
     db.close().await;
 }
 
+/// Batch 8c regression: the pool-level READ helpers of
+/// `ExecutorTeamAuthorizationStore` are PostgreSQL-correct.
+///
+/// `executor_team_authorizations.org_id` is UUID on PostgreSQL. The two reads
+/// compared it with a TEXT bind (`org_id = $2`), which PostgreSQL rejects with
+/// `operator does not exist: uuid = text`, so both failed on every call; they
+/// now compare `CAST(org_id AS TEXT)`, like the connection-scoped revoke. This
+/// runs as the migration owner, which is not subject to row security, so the
+/// answers are the stored rows themselves; the org is part of the key.
+///
+/// Fail-not-skip: `DATABASE_URL` must name a real PostgreSQL.
+#[tokio::test]
+async fn executor_team_authorization_reads_compare_the_uuid_org_on_real_postgres() {
+    use ah_local_db::ExecutorTeamAuthorizationStore;
+
+    let db = open_durable_ha_pg()
+        .await
+        .expect("DATABASE_URL must name a real PostgreSQL; refusing a vacuous pass");
+    let pool = db.pool();
+    let org = uuid::Uuid::new_v4().to_string();
+    let other_org = uuid::Uuid::new_v4().to_string();
+    let executor = format!("executor-{}", uniq());
+    let mut teams = Vec::new();
+    for (org_id, slug) in [(&org, "a"), (&org, "b"), (&other_org, "c")] {
+        let suffix = uniq();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES ($1::uuid, 'o', $2, 'active') \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(org_id)
+        .bind(format!("etar-{slug}-{suffix}"))
+        .execute(pool)
+        .await
+        .expect("seed an org");
+        let team = format!("team-{slug}-{suffix}");
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) \
+             VALUES ($1, $2::uuid, 't', $1, 'active')",
+        )
+        .bind(&team)
+        .bind(org_id)
+        .execute(pool)
+        .await
+        .expect("seed a team");
+        teams.push((org_id.clone(), team));
+    }
+    let store = ExecutorTeamAuthorizationStore::new(pool);
+    for (org_id, team) in &teams {
+        store.authorize(&executor, org_id, team).await.expect("grant on Postgres");
+    }
+    let (_, team_a) = &teams[0];
+    let (_, team_b) = &teams[1];
+    let (_, team_c) = &teams[2];
+
+    let observed = (
+        store
+            .is_authorized(&executor, &org, team_a)
+            .await
+            .expect("is_authorized on Postgres"),
+        store
+            .is_authorized(&executor, &org, team_c)
+            .await
+            .expect("is_authorized for another org's team on Postgres"),
+        store
+            .is_authorized(&executor, &other_org, team_c)
+            .await
+            .expect("is_authorized in the other org on Postgres"),
+        store
+            .teams_for_executor(&executor, &org)
+            .await
+            .expect("teams_for_executor on Postgres"),
+        store
+            .teams_for_executor(&executor, &other_org)
+            .await
+            .expect("teams_for_executor in the other org on Postgres"),
+    );
+    let mut expected_teams = vec![team_a.clone(), team_b.clone()];
+    expected_teams.sort();
+    assert_eq!(
+        observed,
+        (true, false, true, expected_teams, vec![team_c.clone()]),
+        "the authorization reads must compare the UUID org as text on PostgreSQL"
+    );
+    db.close().await;
+}
+
 /// Process-unique suffix so repeated runs against the same Postgres database do
 /// not collide on primary keys (the container is reused across `cargo test`).
 fn uniq() -> String {

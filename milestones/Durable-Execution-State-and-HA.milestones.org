@@ -15,7 +15,7 @@
   :PROPERTIES:
   :CUSTOM_ID: introduction
   :initiative_goals: Deliver a durable instance-lease layer with crash-safe write-ahead invariants, a tag-based reconciler/reaper, partition-sharded active-active ownership fenced by a composite (cell_id, shard_id) key, and the hosted safety/event-spool hardening that keeps a Postgres incident from becoming data loss or cost leakage.
-  :related_specs: [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Cloud-VM-Adapter-Protocol.md][Cloud-VM-Adapter-Protocol.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Cloud-VM-Adapter-Protocol.md][Cloud-VM-Adapter-Protocol.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   Implementation plan for [[file:../specs/Durable-Execution-State-and-HA.md][Durable

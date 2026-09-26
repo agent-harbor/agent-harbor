@@ -350,9 +350,11 @@ precedence** so AH unsets it at projection. Cross-agent comparison:
 
 **Runtime credential switching (hot-swap).** Claude Code actively resists network-request emulation
 (version-pinned beta/version headers), so proxy-side impersonation is the _fragile fallback_. The
-tested, preferred path is the **AH-managed `apiKeyHelper` (TTL 0) reading a rewritten backing file in
-the isolated HOME** — demonstrated to coerce Claude Code onto fresh credentials mid-retry (one stale
-retry observed on `2.1.137`). Full analysis + the per-agent matrix:
+`apiKeyHelper` path was withdrawn on 2026-09-25: it supplies an Anthropic **API key** (sent as
+`x-api-key`), while AH projects only subscription OAuth credentials, so a token switched that way
+could not authenticate (`401 API key is invalid` on `2.1.272`). The earlier `2.1.137` probe observed
+only that the backing file was re-read, not that the request succeeded. Launch therefore passes the
+projected credential as an `ANTHROPIC_AUTH_TOKEN` bearer, and hot-swap relies on proxy-side auth. Full analysis + the per-agent matrix:
 [Fault-Injection-and-Credential-Switching.md](Fault-Injection-and-Credential-Switching.md) and
 [Credentials-Management.md §Runtime Credential Switching](../Credentials-Management.md).
 

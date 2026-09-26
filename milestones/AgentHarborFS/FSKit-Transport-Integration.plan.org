@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Add FSKit as a third transport option alongside Interpose and FUSE for AgentHarborFS on macOS 15.4+
-  :related_specs: [[file:../../specs/AgentHarborFS/AgentHarborFS.md][AgentHarborFS.md]], [[file:../../FSKit-Mounting-Guide.md][FSKit-Mounting-Guide.md]], [[file:../../specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md][AgentHarborFS-FUSE-Adapter.md]]
+  :related_specs: [[file:../../specs/AgentHarborFS/AgentHarborFS.md][AgentHarborFS.md]], [[file:../../docs/FSKit-Mounting-Guide.md][FSKit-Mounting-Guide.md]], [[file:../../specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md][AgentHarborFS-FUSE-Adapter.md]]
   :END:
 
   AgentHarborFS currently supports two transport modes: Interpose (DYLD injection) and FUSE
@@ -546,7 +546,7 @@
 
 * References
 
-- [[file:../../FSKit-Mounting-Guide.md][FSKit Mounting Guide]]
+- [[file:../../docs/FSKit-Mounting-Guide.md][FSKit Mounting Guide]]
 - [[file:../../tests/fskit/README.md][FSKit Integration Tests]]
 - [[file:../../specs/AgentHarborFS/AgentHarborFS-FUSE-Adapter.md][AgentHarborFS FUSE Adapter]]
 - [[https://developer.apple.com/documentation/fskit][Apple FSKit Documentation]]

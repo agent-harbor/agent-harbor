@@ -1,4 +1,4 @@
-2920
+2977
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -43,7 +43,9 @@ Archied
 Architecting
 Arize
 Asyar
+Auggie
 Authenticode
+Automatability
 Automations
 Axxxx
 Ayron
@@ -91,6 +93,7 @@ COSE
 CRIU
 CRUDL
 CTYALXP
+CTYPE
 CUDA
 CWORD
 Carveout
@@ -184,12 +187,14 @@ EOPNOTSUPP
 EPERM
 EPOLICY
 ERANGE
+EREMOTE
 EROFS
 ESRCH
 ETXTBSY
 EVFILT
 EVTONLY
 EWMA
+EXDEV
 EXTSN
 EXWM
 Ediff
@@ -211,10 +216,12 @@ FICLONE
 FILEOP
 FIPS
 FIRSTHDR
+FREAD
 FROMIP
 FSCTL
 FSCTLs
 FULLFSYNC
+FWRITE
 Fastmail
 Fira
 Firestore
@@ -227,6 +234,7 @@ François
 FreeBSD
 Frontmatter
 Futhermore
+GARM
 GBRP
 GETINFO
 GETLK
@@ -236,6 +244,7 @@ GOARCH
 GOCACHE
 GOPATH
 GOPROXY
+GOSTI
 GPUI
 GROQ
 GUIs
@@ -258,6 +267,7 @@ HVZK
 HWCT
 HZQT
 HZRN
+HarddiskVolume
 Harfang
 Haswell
 Headful
@@ -299,6 +309,7 @@ Kakao
 Kandji
 Karabiner
 Karadjov
+Karpathy
 Karpenter
 Kata
 Kauth
@@ -306,6 +317,7 @@ Kbps
 Keygrip
 Khaos
 Kilian
+Kiro
 Kojima
 Kolla
 Kubeconfig
@@ -404,6 +416,7 @@ OFTC's
 ONNX
 OPENCORE
 OPENROUTER
+OPFS
 OSVM
 OVMF
 Ollama
@@ -581,6 +594,7 @@ Sixel
 Skia
 Skippability
 Slint
+Snapshotless
 Solarized
 Sonoma
 Sourcegraph
@@ -717,6 +731,7 @@ Zameer
 Zaqar
 Zulip
 abuf
+accctrl
 accelerants
 achristmascarl
 acked
@@ -733,10 +748,10 @@ affordances
 agenix
 agentapi
 agentclientprotocol
-agentharborfs
-agentharborfsd
 agentharbor
 agentharborbot
+agentharborfs
+agentharborfsd
 agentic
 ahbot
 ahfs
@@ -815,6 +830,7 @@ automatable
 automations
 automount
 autoninja
+autonumber
 autopep
 autopsy
 autopush
@@ -845,6 +861,7 @@ baselined
 baselining
 basenames
 basesystem
+basetsd
 bashdefault
 bazel
 bazelrc
@@ -854,6 +871,8 @@ beautifulsoup
 behaviour
 behavioural
 benjajaja
+bikeshed
+bikeshedding
 binarycookies
 binutils
 binwrite
@@ -920,6 +939,8 @@ carveouts
 cbindgen
 cbor
 ccache
+cdecl
+cdhash
 cdrkit
 cdrom
 cdylib
@@ -944,6 +965,7 @@ chatid
 chattr
 chatzai
 chdir
+checkmarks
 checkpointed
 checkpointing
 checktime
@@ -1064,6 +1086,7 @@ daemonised
 daemonization
 daemonized
 daemonizes
+daemonizing
 dashscope
 dasht
 dataclass
@@ -1094,6 +1117,7 @@ deepsearch
 deepseek
 deepspec
 deepthink
+defence
 defescape
 deflaked
 defscrollback
@@ -1111,6 +1135,7 @@ destructured
 desynchronization
 devbox
 devcontainers
+devdrv
 devenv
 deveval
 devfs
@@ -1130,6 +1155,7 @@ direnv
 dirfd
 dirfds
 dirhash
+disableable
 disambiguators
 discardable
 diskarbitrationd
@@ -1226,6 +1252,7 @@ esbuild
 escapability
 eshell
 eshop
+etime
 euid
 evals
 eventlist
@@ -1254,6 +1281,7 @@ extmarks
 extractall
 faccessat
 fallocate
+falsifier
 fanotify
 fanout
 fastcore
@@ -1315,6 +1343,7 @@ fontified
 foodev
 footgun
 fopen
+forkable
 forkpty
 formedness
 fpath
@@ -1341,6 +1370,7 @@ fstat
 fstatat
 fstatfs
 fstypename
+fsutil
 fsyncdir
 fsyncs
 ftid
@@ -1355,7 +1385,9 @@ futimes
 gameable
 garp
 gbac
+gcroots
 gdbus
+gdiplus
 geckodriver
 generalise
 generalised
@@ -1406,6 +1438,7 @@ glitchier
 globset
 globwalk
 glpat
+glpn
 glxgears
 gnugrep
 gnused
@@ -1579,6 +1612,7 @@ kholia
 killall
 killpg
 kimi
+kimicode
 kmem
 kprobe
 kqueue
@@ -1707,6 +1741,7 @@ manpages
 manylinux
 marimo
 materialises
+materializer
 matplotlib
 matrixed
 matroska
@@ -1737,6 +1772,7 @@ microversion
 microversions
 microvm
 middleboxes
+migratability
 millicores
 minibuffer
 minisign
@@ -1793,6 +1829,7 @@ mtimes
 multicall
 multimodal
 multiplexer
+multiprocess
 multiprocessing
 multitenant
 multitool
@@ -1860,6 +1897,7 @@ nexe
 nextest
 nfpm
 nftables
+nimcache
 nixbld
 nixfmt
 nixos
@@ -1965,6 +2003,7 @@ openzfsonosx
 operstate
 optdepends
 optimisations
+optimising
 optparse
 oraclecloud
 oracleoci
@@ -2223,6 +2262,7 @@ refreshable
 regen
 regs
 reimplementation
+reinjected
 releasedir
 relid
 relname
@@ -2234,6 +2274,7 @@ removexattr
 renameat
 renameatx
 renamex
+reparented
 reparenting
 repart
 replayable
@@ -2407,6 +2448,7 @@ smartcard
 smba
 smoketest
 smoketests
+snapshotless
 snapshotting
 socat
 sockaddr
@@ -2491,6 +2533,7 @@ subcrate
 subcrates
 subgid
 subnetworks
+suboptimally
 subparameters
 subproc
 subprocess
@@ -2517,6 +2560,7 @@ superblocks
 supergroup
 supergroups
 superproject
+svchost
 swapfile
 swaymsg
 sweap
@@ -2635,13 +2679,18 @@ triggerable
 tsclient
 tsvector
 ttfb
+ttyflush
+ttylclose
 ttyrec
+ttywait
+ttywflush
 tuirs
 tunables
 tungstenite
 tvos
 twimg
 typecheck
+typeclass
 typenum
 typer
 typoed
@@ -2666,6 +2715,9 @@ uncollectible
 unconfigured
 unconverged
 unddownloaded
+undecryptable
+undercount
+undercounts
 underspecified
 undock
 unentitled
@@ -2684,11 +2736,14 @@ unixio
 unkillable
 unlimiteds
 unlinkat
+unlogged
 unmapping
 unmodeled
 unotify
 unparameterized
 unparseable
+unpersistable
+unreapable
 unresponded
 unreviewable
 unsanitized
@@ -2697,6 +2752,7 @@ unscanned
 unsets
 unshares
 unshelve
+unshimmed
 unsynchronized
 unticked
 untrusted
@@ -2913,6 +2969,7 @@ zeroization
 zeroize
 zfsutils
 zhao
+zmouse
 zombifying
 zram
 zstd

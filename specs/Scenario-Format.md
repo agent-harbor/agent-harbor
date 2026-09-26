@@ -338,13 +338,13 @@ expect:
 - **acp**: ACP-specific configuration for `AcpScenarioPlaybackAgent` testing (only used when testing ACP agents):
   - `capabilities`: Agent capabilities to advertise during initialization (interpreted by test runner to configure `mock-agent` launch):
     - `loadSession`: Whether the agent supports `session/load` method
-    - `promptCapabilities`: Object specifying support for rich content types. ACP baseline requires `text` and `resource_link` (see [ACP prompt capabilities](../../resources/acp-specs/docs/protocol/initialization.mdx#prompt-capabilities)); runners MUST assume these are available and MAY validate scenarios accordingly.
+    - `promptCapabilities`: Object specifying support for rich content types. ACP baseline requires `text` and `resource_link` (see ACP prompt capabilities in `resources/acp-specs/docs/protocol/initialization.mdx#prompt-capabilities`); runners MUST assume these are available and MAY validate scenarios accordingly.
       - `image`: Support for image content in prompts
       - `audio`: Support for audio content in prompts
       - `embeddedContext`: Support for embedded resource content
-    - `mcpCapabilities`: MCP transport support (must align with transports used in `mcpServers`; see [ACP MCP capabilities](../../resources/acp-specs/docs/protocol/initialization.mdx#mcp-capabilities) and [MCP transports](../../resources/acp-specs/docs/protocol/session-setup.mdx#mcp-servers-and-transports)):
+    - `mcpCapabilities`: MCP transport support (must align with transports used in `mcpServers`; see ACP MCP capabilities in `resources/acp-specs/docs/protocol/initialization.mdx#mcp-capabilities` and MCP transports in `resources/acp-specs/docs/protocol/session-setup.mdx#mcp-servers-and-transports`):
       - `http`: HTTP transport for MCP servers
-      - `sse`: SSE transport for MCP servers (deprecated in ACP; runners SHOULD warn when enabled; see [SSE transport](../../resources/acp-specs/docs/protocol/session-setup.mdx#sse-transport))
+      - `sse`: SSE transport for MCP servers (deprecated in ACP; runners SHOULD warn when enabled; see SSE transport in `resources/acp-specs/docs/protocol/session-setup.mdx#sse-transport`)
     - Runners MUST validate that any transport used in `mcpServers` is allowed by the advertised `mcpCapabilities`; mismatches are errors.
   - `cwd`: Working directory for the ACP session (absolute path, can be overridden by `--cwd` CLI parameter)
   - `mcpServers[]`: Array of MCP server configurations (same format as ACP protocol, can be overridden by `--mcp-servers` CLI parameter)
@@ -452,7 +452,7 @@ timeline:
   - sessionStart:
       expectedPromptResponse:
         sessionId: "test-session-123"
-        stopReason: "completed"        # ACP stop reason (e.g., completed, cancelled, interrupted, max_tokens) — see [stopReason](../../resources/acp-specs/docs/protocol/prompt-turn.mdx#stopreason)
+        stopReason: "completed"        # ACP stop reason (e.g., completed, cancelled, interrupted, max_tokens) — see `stopReason` in `resources/acp-specs/docs/protocol/prompt-turn.mdx`
         usage:
           inputTokens: 12
           outputTokens: 34
@@ -514,7 +514,7 @@ assistant:
         priority: 0.8
 ```
 
-Annotations follow the MCP/ACP `Annotations` shape and MAY appear on any content block type (see [Content annotations](../../resources/acp-specs/docs/protocol/content.mdx#text-content)).
+Annotations follow the MCP/ACP `Annotations` shape and MAY appear on any content block type (see Content annotations in `resources/acp-specs/docs/protocol/content.mdx#text-content`).
 
 **Image Content:**
 
@@ -618,7 +618,7 @@ actual work the agent does in response to LLM instructions.
 
 - `setMode`: User switches the agent to a different operating mode. Fields:
   - `modeId`: The ID of the mode to switch to (e.g., 'ask', 'architect', 'code')
-  - Maps to ACP `session/set_mode` method call (see [session modes](../../resources/acp-specs/docs/protocol/session-modes.mdx#setting-the-current-mode))
+  - Maps to ACP `session/set_mode` method call (see session modes in `resources/acp-specs/docs/protocol/session-modes.mdx#setting-the-current-mode`)
 
 - `enterMode` / `enterPlanMode`: Drive the agent into a mode via that agent's OWN
   **native** mechanism (slash command / launch flag / key chord / ACP set_mode),
@@ -653,7 +653,7 @@ actual work the agent does in response to LLM instructions.
 
 - `setModel`: User switches the LLM model during the session. Fields:
   - `modelId`: The ID of the model to switch to
-  - **UNSTABLE**: Requires `unstable: true` in the ACP configuration. The ACP spec marks `session/set_model` as unstable and subject to removal/change (see [schema.unstable set_model](../../resources/acp-specs/docs/protocol/schema.unstable.mdx#session-set_model)).
+  - **UNSTABLE**: Requires `unstable: true` in the ACP configuration. The ACP spec marks `session/set_model` as unstable and subject to removal/change (see `schema.unstable set_model` in `resources/acp-specs/docs/protocol/schema.unstable.mdx#session-set_model`).
 
 - `agentToolUse`: Tool invocation with detailed execution flow. Fields:
   - `toolName`: Name of the tool being invoked
@@ -729,7 +729,7 @@ Simulated user interactions that drive the scenario forward.
   - `cmd`: Command string to execute.
   - `cwd`: Optional working directory relative to the scenario.
 - `userCancelSession`: Simulate user cancelling an ongoing agent operation.
-  Maps to ACP `session/cancel` notification (see [cancellation](../../resources/acp-specs/docs/protocol/prompt-turn.mdx#cancellation)). No additional fields required.
+  Maps to ACP `session/cancel` notification (see cancellation in `resources/acp-specs/docs/protocol/prompt-turn.mdx#cancellation`). No additional fields required.
 
 All of the above accept an optional `as: <participantId>` (see below) to attribute
 the action to a specific participant.
@@ -886,7 +886,7 @@ Execution model: the `AcpScenarioPlaybackAgent` (`mock-agent`) plays the **agent
   - `files[]`: Array of file read specifications:
     - `path`: Absolute file path to read
     - `expectedContent`: Expected file content to return (optional, for validation)
-- `agentPermissionRequest`: Simulates an ACP `session/request_permission` flow where the **agent** sends the request and the **test executor** returns the user decision (see [request_permission](../../resources/acp-specs/docs/protocol/tool-calls.mdx#requesting-permission)):
+- `agentPermissionRequest`: Simulates an ACP `session/request_permission` flow where the **agent** sends the request and the **test executor** returns the user decision (see `request_permission` in `resources/acp-specs/docs/protocol/tool-calls.mdx#requesting-permission`):
   - `sessionId`: Target session ID (optional; default: current session)
   - `toolCall`: Minimal tool call context to include in the request (e.g., `{ toolCallId, title, kind }`)
   - `options[]`: Permission options to present, each with:

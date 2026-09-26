@@ -159,7 +159,7 @@ and [Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-life
 > shape — lives in
 > [Cloud-VM-Adapter-Protocol.md](Cloud-VM-Adapter-Protocol.md) and
 > [Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md), backed by
-> the [`crates/ah-cloud-adapter-proto/`](../../crates/ah-cloud-adapter-proto/)
+> the [`crates/ah-cloud-adapter-proto/`](../crates/ah-cloud-adapter-proto/)
 > type battery. Where this document and those disagree, they win.
 
 Every adapter speaks a versioned JSON protocol over stdin/stdout.
@@ -305,7 +305,7 @@ phases:
   lifecycle that hosts the `VmLifecycleManager`.
 - [State-Persistence.md](State-Persistence.md) — where the
   VM-lifecycle SQLite tables live.
-- [`crates/ah-vm/`](../../crates/ah-vm/) — local `VmOrchestrator`
+- [`crates/ah-vm/`](../crates/ah-vm/) — local `VmOrchestrator`
   backends; cloud adapters do NOT implement this trait directly but
   share its abstractions through a wrapper.
 - [`metacraft/ah-vm-image-templates/`](https://github.com/agent-harbor/ah-vm-image-templates) —

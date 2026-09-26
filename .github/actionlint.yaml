@@ -1,0 +1,16 @@
+# Custom self-hosted runner labels used in this repository's `runs-on`.
+# Choose labels per metacraft-dev-guidelines policies/ci-workflow-standards.md:
+# start from [self-hosted, linux, x64] and add a restrictive label only with a
+# one-line justification comment next to the `runs-on`.
+self-hosted-runner:
+  labels:
+    - nixos
+    - bare-metal
+    - x86-64-v2
+    - x86-64-v3
+    - nix-darwin
+    - aarch64-darwin
+    - incus
+    - eph-linux-arm64
+    - eph-win-x64
+    - eph-win-arm64

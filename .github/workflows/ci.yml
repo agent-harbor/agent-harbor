@@ -41,7 +41,8 @@ env:
 
 jobs:
   lint:
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
@@ -70,8 +71,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -98,6 +100,9 @@ jobs:
 
       - name: Verify macOS server plist fileset
         run: just test-macos-server-plist-fileset-contract
+
+      - name: Verify private submodule checkouts
+        run: just test-private-submodule-checkout-contract
 
       - name: Verify executable Nix flake outputs
         id: flake_output_contract
@@ -196,7 +201,9 @@ jobs:
 
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
-    runs-on: ubuntu-latest
+    # GitHub-hosted minutes are unavailable to this org; this job only emits JSON.
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
     steps:
@@ -213,10 +220,11 @@ jobs:
           # Generate matrix JSON
           matrix='{"include":['
 
-          # Linux shards use the one-shot GARM scale set. Each job gets a
-          # fresh Incus runner that is destroyed after completion.
+          # Linux shards take any Linux x64 runner (ephemeral GARM pools or
+          # persistent). The retired `eph-linux-x64` class name is served by
+          # no runner any more, so it would queue forever.
           for i in $(seq 1 $LINUX_SHARDS); do
-            matrix+='{"name":"x86_64-linux","runner":["eph-linux-x64"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
+            matrix+='{"name":"x86_64-linux","runner":["self-hosted","linux","x64"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
           done
 
           # macOS shards
@@ -237,6 +245,7 @@ jobs:
 
     name: Rust tests | ${{ matrix.name }} (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
     continue-on-error: ${{ matrix.allowedToFail }}
 
     # Enable worktree isolation to prevent cross-fire between concurrent CI runs.
@@ -307,8 +316,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -323,6 +333,13 @@ jobs:
       # platforms before broader workspace failures can prevent its execution.
       - name: Run complete Extras package tests
         run: just test-rust-package-focused ah-extras --locked --retries 0
+
+      # GOSTI2/AH1 gate: GostiOrchestrator (local subprocess + `vm-harness
+      # serve`) against the Nix-pinned gosti binary on its deterministic mock
+      # backend. Integration tests are outside the --lib unit shard below, so
+      # the gate runs here explicitly; a missing fixture fails instead of skips.
+      - name: Run gosti binding gate (t_ah_creates_vm_via_gosti)
+        run: just test-gosti-binding --locked --retries 0
 
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
@@ -414,7 +431,8 @@ jobs:
   commercial-platform-pg:
     name: Commercial platform Postgres tests
     # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 45
 
     steps:
       # The platform submodule is a private cross-repository checkout; the
@@ -440,8 +458,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -488,7 +507,8 @@ jobs:
   rust-tests:
     name: Rust tests
     needs: [test, commercial-platform-pg]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     if: always()
     steps:
       - name: Check shard results
@@ -530,7 +550,7 @@ jobs:
   # --------------------------------------------------------------------------
   typescript:
     name: TypeScript tests | ${{ matrix.name }}
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     strategy:
@@ -549,6 +569,8 @@ jobs:
             target: test-sdk
           - name: embed-protocol
             target: test-embed-protocol
+          - name: embed
+            target: test-embed
           - name: workflow-sdk
             target: test-workflow-sdk
 
@@ -556,8 +578,9 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -585,7 +608,8 @@ jobs:
   typescript-tests:
     name: TypeScript tests
     needs: [typescript]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
     if: always()
     steps:
       - name: Check suite results
@@ -599,7 +623,8 @@ jobs:
   report-skipped-tests:
     name: Report skipped tests
     needs: [test]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
     if: always() && github.event.pull_request.number
     permissions:
       contents: read
@@ -637,15 +662,17 @@ jobs:
 
   cloud-automation-mock:
     name: Cloud automation mock (headless)
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
     if: ${{ false }} # temporarily disabled
 
     steps:
       - uses: actions/checkout@v5
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -665,16 +692,64 @@ jobs:
         run: just test-cloud-automation-playwright-mock
 
   commitlint:
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v5
+      # Every job from here on that runs `yarn install` needs the private
+      # `platform` submodule. Yarn turns on immutable installs whenever `CI`
+      # is set, and yarn.lock lists the `platform` workspace, so without the
+      # submodule the install stops with YN0028 ("The lockfile would have
+      # been modified by this install"). The Linux jobs only got through
+      # because a persistent self-hosted workspace kept a stale `platform`
+      # from an earlier recursive checkout. The ephemeral Windows runners have
+      # no such leftover, so their jobs failed at that step. The default
+      # GITHUB_TOKEN cannot clone a sibling private repository, so each of
+      # these jobs mints the same short-lived, read-only CI Token Provider
+      # installation token as the `lint` and `test` jobs above, scoped to
+      # the three repositories the recursive checkout reads, and checkout
+      # drops it again (`persist-credentials: false`).
+      #
+      # The token step is defined once, here, as the YAML anchor
+      # `private-submodules-token`. The matching checkout step is defined
+      # once in `webui` as `private-submodules-checkout`. Later jobs reuse
+      # both through aliases (`- *name`), so the scope and the credential
+      # handling cannot drift apart. GitHub Actions resolves anchors, but not
+      # `<<:` merge keys, so a job whose checkout differs, such as this one
+      # with its full history, spells its checkout out in full.
+      #
+      # This workflow triggers on `pull_request`, never on
+      # `pull_request_target`, so a fork PR runs without repository secrets.
+      # The token step then fails before any PR code runs, exactly as it
+      # already does in `lint` and `test`.
+      - &private-submodules-token
+        name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # Full history for the commitlint range below. Otherwise this is
+      # `*private-submodules-checkout`.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -687,14 +762,24 @@ jobs:
         run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
 
   webui:
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v4
+      # See `commitlint` for why this job needs the private submodules.
+      - *private-submodules-token
+      - &private-submodules-checkout
+        name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -725,7 +810,10 @@ jobs:
 
   editor-support-benchmarks:
     name: Editor support benchmarks (warning-only)
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `bare-metal`: timing-sensitive; measured without container overhead.
+    # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
+    runs-on: [self-hosted, linux, x64, x86-64-v3, bare-metal]
+    timeout-minutes: 60
     continue-on-error: true
     env:
       AH_IDE_BENCH_FULL: '1'
@@ -734,15 +822,18 @@ jobs:
       PREK_HOME: ${{ github.workspace }}/.tmp/prek-home
 
     steps:
-      - uses: actions/checkout@v5
+      # See `commitlint` for why this job needs the private submodules.
+      - *private-submodules-token
+      - *private-submodules-checkout
 
       # Setup Nix evaluates the dev shell and needs TMPDIR to exist already.
       - name: Prepare repo-local temp dirs
         run: mkdir -p "$TMPDIR" "$PREK_HOME"
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -774,7 +865,12 @@ jobs:
     continue-on-error: true
 
     steps:
-      - uses: actions/checkout@v5
+      # `dev-exec yarn install --immutable` below needs the private `platform`
+      # workspace. See `commitlint` for why and for how the token is scoped.
+      # The Cargo build of the bundled `ah` CLI needs it too: crates such as
+      # ah-rest-server have `path` dependencies into `platform/crates/`.
+      - *private-submodules-token
+      - *private-submodules-checkout
 
       - name: Install required Visual Studio components
         run: |
@@ -871,7 +967,14 @@ jobs:
       AH_DEV_MODE: '1'
 
     steps:
-      - uses: actions/checkout@v5
+      # `dev-exec yarn install --immutable` below needs the private `platform`
+      # workspace. See `commitlint` for why and for how the token is scoped.
+      # The Cargo build needs it too: crates such as ah-rest-server have
+      # `path` dependencies into `platform/crates/`. The shards still run
+      # only this Cargo workspace. `commercial-platform-pg` tests the
+      # platform workspace itself.
+      - *private-submodules-token
+      - *private-submodules-checkout
 
       - name: Install required Visual Studio components
         run: |
@@ -969,14 +1072,18 @@ jobs:
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
     name: Build Linux packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 150
 
     steps:
-      - uses: actions/checkout@v5
+      # See `commitlint` for why this job needs the private submodules.
+      - *private-submodules-token
+      - *private-submodules-checkout
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1020,7 +1127,9 @@ jobs:
   verify-deb-packages:
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -1041,8 +1150,9 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1064,7 +1174,9 @@ jobs:
   verify-rpm-packages:
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -1085,8 +1197,9 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1106,7 +1219,9 @@ jobs:
   verify-archlinux-packages:
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v5
@@ -1118,8 +1233,9 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1139,7 +1255,9 @@ jobs:
   verify-alpine-packages:
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v5
@@ -1151,8 +1269,9 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1174,7 +1293,9 @@ jobs:
   verify-install-script:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
+    runs-on: [self-hosted, linux, x64, nixos]
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -1198,8 +1319,9 @@ jobs:
           path: dist
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default

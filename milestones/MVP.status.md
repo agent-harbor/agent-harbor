@@ -334,8 +334,8 @@ Parallel development enables faster progress while maintaining clean dependency 
   - Error types for VCS operations with proper error handling
   - Port existing test patterns from `legacy/ruby/test/test_vcs_repo_methods.rb`
 
-- **Reference Implementation**: Direct port of [legacy/ruby/lib/vcs_repo.rb](../../legacy/ruby/lib/vcs_repo.rb)
-- **Reference Tests**: Port test patterns from [legacy/ruby/test/test_vcs_repo_methods.rb](../../legacy/ruby/test/test_vcs_repo_methods.rb) and [legacy/ruby/test/test_start_task.rb](../../legacy/ruby/test/test_start_task.rb)
+- **Reference Implementation**: Direct port of [legacy/ruby/lib/vcs_repo.rb](../legacy/ruby/lib/vcs_repo.rb)
+- **Reference Tests**: Port test patterns from [legacy/ruby/test/test_vcs_repo_methods.rb](../legacy/ruby/test/test_vcs_repo_methods.rb) and [legacy/ruby/test/test_start_task.rb](../legacy/ruby/test/test_start_task.rb)
 
 - **Implementation Details**:
   - Created `ah-repo` crate with synchronous API using std::process for all VCS operations
@@ -370,8 +370,8 @@ Parallel development enables faster progress while maintaining clean dependency 
     - Commit message generation: `Start-Agent-Branch: <branch>` for initial, `Follow-up task` for additional
   - Integration with VCS for committing task files (same as `commit_file` calls)
 
-- **Reference Implementation**: Direct port of task file logic from [legacy/ruby/lib/agent_tasks.rb](../../legacy/ruby/lib/agent_tasks.rb) methods `record_initial_task` and `append_task`
-- **Reference Tests**: Port test patterns from [legacy/ruby/test/test_start_task.rb](../../legacy/ruby/test/test_start_task.rb) `assert_task_branch_created` helper and task file assertions
+- **Reference Implementation**: Direct port of task file logic from [legacy/ruby/lib/agent_tasks.rb](../legacy/ruby/lib/agent_tasks.rb) methods `record_initial_task` and `append_task`
+- **Reference Tests**: Port test patterns from [legacy/ruby/test/test_start_task.rb](../legacy/ruby/test/test_start_task.rb) `assert_task_branch_created` helper and task file assertions
 
 - **Implementation Details**:
   - Created `AgentTasks` struct with async API matching `ah-repo` requirements
@@ -406,8 +406,8 @@ Parallel development enables faster progress while maintaining clean dependency 
     - Empty task validation and user-friendly error messages (same "Aborted: empty task prompt." message)
     - Interactive vs non-interactive mode handling (same behavior as Ruby)
 
-- **Reference Implementation**: Direct port of editor logic from [legacy/ruby/lib/agent_task/cli.rb](../../legacy/ruby/lib/agent_task/cli.rb) `start_task` method editor handling
-- **Reference Tests**: Port test patterns from [legacy/ruby/test/test_start_task.rb](../../legacy/ruby/test/test_start_task.rb) `test_editor_failure` and `test_empty_file` tests
+- **Reference Implementation**: Direct port of editor logic from [legacy/ruby/lib/agent_task/cli.rb](../legacy/ruby/lib/agent_task/cli.rb) `start_task` method editor handling
+- **Reference Tests**: Port test patterns from [legacy/ruby/test/test_start_task.rb](../legacy/ruby/test/test_start_task.rb) `test_editor_failure` and `test_empty_file` tests
 
 - **Implementation Details**:
   - Created `editor.rs` module in `ah-core` crate with comprehensive editor functionality
@@ -441,8 +441,8 @@ Parallel development enables faster progress while maintaining clean dependency 
     - Devshell information recording in commit messages (`Dev-Shell: <name>`)
     - Graceful fallback when Nix/flake.nix not available (same error handling)
 
-- **Reference Implementation**: Direct port of devshell logic from [legacy/ruby/lib/agent_task/cli.rb](../../legacy/ruby/lib/agent_task/cli.rb) `devshell_names` method and devshell validation in `start_task`
-- **Reference Tests**: Port test patterns from [legacy/ruby/test/test_start_task.rb](../../legacy/ruby/test/test_start_task.rb) `test_devshell_option`, `test_devshell_option_invalid`, and `test_devshell_without_flake` tests
+- **Reference Implementation**: Direct port of devshell logic from [legacy/ruby/lib/agent_task/cli.rb](../legacy/ruby/lib/agent_task/cli.rb) `devshell_names` method and devshell validation in `start_task`
+- **Reference Tests**: Port test patterns from [legacy/ruby/test/test_start_task.rb](../legacy/ruby/test/test_start_task.rb) `test_devshell_option`, `test_devshell_option_invalid`, and `test_devshell_without_flake` tests
 
 - **Implementation Details**:
   - Created `devshell.rs` module in `ah-core` crate with async `devshell_names()` function
@@ -476,7 +476,7 @@ Parallel development enables faster progress while maintaining clean dependency 
     - Push operation execution with proper VCS-specific commands (same as `push_current_branch`)
     - Commit message generation with remote URL tracking (`Target-Remote: <url>`)
 
-- **Reference Implementation**: Direct port of push logic from [legacy/ruby/lib/agent_task/cli.rb](../../legacy/ruby/lib/agent_task/cli.rb) `start_task` method push handling
+- **Reference Implementation**: Direct port of push logic from [legacy/ruby/lib/agent_task/cli.rb](../legacy/ruby/lib/agent_task/cli.rb) `start_task` method push handling
 - **Reference Tests**: Port test patterns from VCS repo tests and task creation tests for push operations
 
 - **Implementation Details**:
@@ -516,8 +516,8 @@ Parallel development enables faster progress while maintaining clean dependency 
   - Error handling and user-friendly messages (same error messages as Ruby)
   - Branch name validation and main branch protection (same logic as Ruby)
 
-- **Reference Implementation**: Direct port of CLI logic from [legacy/ruby/lib/agent_task/cli.rb](../../legacy/ruby/lib/agent_task/cli.rb) `start_task` method and option parsing
-- **Reference Tests**: Port comprehensive test patterns from [legacy/ruby/test/test_start_task.rb](../../legacy/ruby/test/test_start_task.rb) including all test cases for different VCS types
+- **Reference Implementation**: Direct port of CLI logic from [legacy/ruby/lib/agent_task/cli.rb](../legacy/ruby/lib/agent_task/cli.rb) `start_task` method and option parsing
+- **Reference Tests**: Port comprehensive test patterns from [legacy/ruby/test/test_start_task.rb](../legacy/ruby/test/test_start_task.rb) including all test cases for different VCS types
 
 - **Implementation Details**:
   - Created `task.rs` module in `ah-cli` crate with Clap derive API and complete workflow implementation
@@ -588,7 +588,7 @@ Parallel development enables faster progress while maintaining clean dependency 
 - **Implementation Details**:
   - **Pre-sandbox Workflow**: FS snapshot provider clones workspace to temporary location before sandbox launch, providing source→destination path pairs for bind mounting
   - **Sandbox Launch Protocol**: Sandbox receives list of path pairs (host_path→sandbox_path) and performs bind mounts during initialization
-  - **Sudo-less Snapshots**: The `ah-fs-snapshots-daemon` ([`crates/ah-fs-snapshots-daemon/`](../../crates/ah-fs-snapshots-daemon/)) provides privileged filesystem operations (ZFS/Btrfs snapshots) without requiring sudo in user applications; the same daemon used for testing will enable snapshot operations for `ah agent sandbox`.
+  - **Sudo-less Snapshots**: The `ah-fs-snapshots-daemon` ([`crates/ah-fs-snapshots-daemon/`](../crates/ah-fs-snapshots-daemon/)) provides privileged filesystem operations (ZFS/Btrfs snapshots) without requiring sudo in user applications; the same daemon used for testing will enable snapshot operations for `ah agent sandbox`.
   - **Integration Points**: Combines MVP FS snapshots (Phase 0.4-0.6) with sandboxing ([Local-Sandboxing-on-Linux.status.md](Sandboxing/Local-Sandboxing-on-Linux.status.md) M1-M8)
 
 - **Verification Results**:
@@ -745,7 +745,7 @@ Parallel development enables faster progress while maintaining clean dependency 
   - Property-based testing for edge cases
   - CI integration with automated test execution
 
-- **Reference Implementation**: Port test infrastructure from [legacy/ruby/test/test_helper.rb](../../legacy/ruby/test/test_helper.rb) and test patterns from [legacy/ruby/test/test_start_task.rb](../../legacy/ruby/test/test_start_task.rb)
+- **Reference Implementation**: Port test infrastructure from [legacy/ruby/test/test_helper.rb](../legacy/ruby/test/test_helper.rb) and test patterns from [legacy/ruby/test/test_start_task.rb](../legacy/ruby/test/test_start_task.rb)
 - **Reference Tests**: All test cases from the Ruby StartTaskCases module for Git, Hg, and Fossil
 
 - **Verification**:
@@ -1066,7 +1066,7 @@ The MVP implementation must coordinate across multiple specifications with prope
 **2.1 Codex Agent Integration** (depends on Phase 1.6 + Agent-Time-Travel.md Phase 0, parallel with 2.2)
 
 - Deliverables:
-  - Codex agent wrapper with rollout file parsing (JSONL format from [Codex-Session-File-Format.md](../../Research/Codex-Session-File-Format.md))
+  - Codex agent wrapper with rollout file parsing (JSONL format from [Codex-Session-File-Format.md](../docs/research/Codex-Session-File-Format.md))
   - Integrated `ah agent record` integration in task execution flow
   - Session timeline creation with SessionMoments for Codex
   - Basic session resumption via `--resume` flag for Codex
@@ -1089,7 +1089,7 @@ The MVP implementation must coordinate across multiple specifications with prope
   - Create scenario-based automation for Claude Code interactive testing
   - Validate Claude session format with proper parent-child UUID relationships and tool metadata
 
-- Reference Implementation: Extend existing mock agent architecture from [tests/tools/mock-agent/README.md](../../tests/tools/mock-agent/README.md)
+- Reference Implementation: Extend existing mock agent architecture from [tests/tools/mock-agent/README.md](../tests/tools/mock-agent/README.md)
 - Verification:
   - Mock agent can drive Claude Code with API key confirmation workflows
   - Claude format session files created with correct metadata and threading
@@ -1137,7 +1137,7 @@ The MVP implementation must coordinate across multiple specifications with prope
 
 |- **Mock-Agent Infrastructure Status**:
 
-- Mock agent infrastructure is already implemented and functional ([tests/tools/mock-agent/](../../tests/tools/mock-agent/))
+- Mock agent infrastructure is already implemented and functional ([tests/tools/mock-agent/](../tests/tools/mock-agent/))
 - Supports both Codex and Claude Code agent formats with session file generation
 - Includes API server for testing IDE integrations with deterministic responses
 - Provides `ah agent record` recording capabilities for session demonstrations
@@ -1147,8 +1147,8 @@ The MVP implementation must coordinate across multiple specifications with prope
 
 - **[CLI.md](../specs/CLI.md)**: Defines the `ah agent start` command specification and argument interface
 - **[Agent-Time-Travel.md](../specs/Agent-Time-Travel.md)**: Provides agent execution architecture and session recording patterns
-- **[FS-Snapshots-Overview.md](../../specs/FS Snapshots/FS-Snapshots-Overview.md)**: Defines workspace preparation for agent execution
-- **[tests/tools/mock-agent/](../../tests/tools/mock-agent/)**: Provides mock agent and API server for testing
+- **[FS-Snapshots-Overview.md](../specs/FS-Snapshots/FS-Snapshots-Overview.md)**: Defines workspace preparation for agent execution
+- **[tests/tools/mock-agent/](../tests/tools/mock-agent/)**: Provides mock agent and API server for testing
 - **[Local-Sandboxing-on-Linux.md](../specs/Sandboxing/Local-Sandboxing-on-Linux.md)**: Provides sandbox execution environment for agents
 
 **2.4.1 AH Agent Start In-Place Mode E2E Tests** ✅ COMPLETED
@@ -1402,8 +1402,8 @@ _Full agent recording implementation with live viewer, IPC integration, and repl
   - **[ah-agent-record.md](../specs/ah-agent-record.md)**: Complete specification for recording format, CLI interface, and runtime architecture
   - **[Using-SSZ.md](../docs/research/Using-SSZ.md)**: IPC protocol specification for instruction injection
   - **[Scenario-Format.md](../specs/Scenario-Format.md)**: Test scenario definitions for comprehensive E2E testing
-  - **[tests/tools/mock-agent/](../../tests/tools/mock-agent/)**: Mock agent infrastructure for deterministic testing
-  - **[crates/tui-testing/](../../crates/tui-testing/)**: TUI testing framework for screenshot capture and UI verification
+  - **[tests/tools/mock-agent/](../tests/tools/mock-agent/)**: Mock agent infrastructure for deterministic testing
+  - **[crates/tui-testing/](../crates/tui-testing/)**: TUI testing framework for screenshot capture and UI verification
 
 **2.4.4 AH Agent Start Codex Integration E2E Tests** ✅ COMPLETED (depends on 2.4.3)
 
@@ -1491,7 +1491,7 @@ _Full agent recording implementation with live viewer, IPC integration, and repl
   - **Output Parsing**: Agent-specific parsers convert raw output to normalized events (thinking traces, tool calls, file edits), with version-specific parsing rules
   - **Process Management**: Async process spawning with proper signal handling and cleanup
   - **Error Handling**: Comprehensive error types for credential access, process failures, parsing errors, and version compatibility issues
-  - **Testing**: Integration tests executed with the help of the mock LLM API server from [tests/tools/mock-agent/](../../tests/tools/mock-agent/). The developed code base in this folder provides an example of Claude Code HOME directory setup that skips onboarding screens.
+  - **Testing**: Integration tests executed with the help of the mock LLM API server from [tests/tools/mock-agent/](../tests/tools/mock-agent/). The developed code base in this folder provides an example of Claude Code HOME directory setup that skips onboarding screens.
 
 - **Key Source Files**:
   - `crates/ah-agents/src/lib.rs` - Core `AgentExecutor` trait and provider selection logic
@@ -1554,7 +1554,7 @@ _Full agent recording implementation with live viewer, IPC integration, and repl
 
 - **Cross-Spec Dependencies**:
   - **[Subcrates-Pattern.md](../specs/Subcrates-Pattern.md)**: Defines the monolith + facades approach for agent abstraction
-  - **[3rd-Party-Agents/](../../specs/3rd-Party-Agents/)**: Documents each agent's specific requirements and behaviors
+  - **[3rd-Party-Agents/](../specs/3rd-Party-Agents/)**: Documents each agent's specific requirements and behaviors
   - **[REST-Service/API.md](../specs/REST-Service/API.md)**: Defines the normalized event format for output parsing
   - **[CLI.md](../specs/CLI.md)**: `ah agent start` command will use this abstraction layer
   - **[Repository-Layout.md](../specs/Repository-Layout.md)**: `ah-agents` crate placement in workspace

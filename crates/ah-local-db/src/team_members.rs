@@ -39,11 +39,32 @@
 //! reads are pinned to the writer pool ([`crate::connection::RoutedReads`]
 //! `Strong`) because membership is an authorization input — a replica's lag could
 //! otherwise admit a just-revoked member.
+//!
+//! # Writing inside the caller's (signed) transaction
+//!
+//! In the hosted plane `team_members` is FORCE ROW LEVEL SECURITY on `org_id`
+//! and requests are served by a non-owner role, so a write on a bare pool
+//! connection carries no org context: an INSERT fails the policy's WITH CHECK
+//! and an UPDATE matches no row. The mutations therefore also exist as
+//! connection-scoped associated functions ([`TeamMemberStore::add_member_on`],
+//! [`TeamMemberStore::change_role_on`], [`TeamMemberStore::remove_member_on`])
+//! that run on a caller-owned connection — in the hosted plane, the caller's
+//! transaction that pinned the signed org context (the platform's
+//! `security::begin_org_tx`, or [`crate::Database::begin_tenant_tx`]) — so the
+//! caller's authorization guard, these writes and its read-back are ONE
+//! org-scoped transaction. The pool methods delegate to them on a connection
+//! of their own, so both entry points run the same SQL.
+//!
+//! The functions issue exactly one statement each (plus the database clock read
+//! in `add_member_on`), so they impose no statement order on the caller; a
+//! caller that also reads inside the transaction on SQLite is responsible for
+//! making a write its first statement (a deferred SQLite transaction that reads
+//! first cannot later be promoted to a writer after a concurrent commit).
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::db_now;
-use crate::dialect::portable;
+use crate::db_time::{conn_is_postgres, db_now_conn};
+use crate::dialect::{portable, portable_conn};
 
 /// Errors specific to the team-member store.
 #[derive(Debug, thiserror::Error)]
@@ -276,6 +297,9 @@ impl<'a> TeamMemberStore<'a> {
     /// The caller is responsible for supplying the correct owning `org_id`
     /// (== `teams.org_id`); it is denormalized so membership inherits the org RLS
     /// policy and can be filtered per-org without a join.
+    ///
+    /// Runs on a pooled connection with no org context; see
+    /// [`Self::add_member_on`] for the transaction-scoped form.
     pub async fn add_member(
         &self,
         id: &str,
@@ -285,19 +309,46 @@ impl<'a> TeamMemberStore<'a> {
         role: TeamRole,
         invited_by: Option<&str>,
     ) -> TeamMemberResult<()> {
-        let now = db_now(self.pool).await?;
+        let mut conn = self.pool.acquire().await?;
+        Self::add_member_on(&mut conn, id, team_id, org_id, user_id, role, invited_by).await
+    }
+
+    /// [`Self::add_member`] on a caller-owned connection, normally the caller's
+    /// signed org transaction (see the module docs). The live membership row is
+    /// inserted, or an existing live row takes the new role; either way it is
+    /// visible to the caller's next read on `conn`.
+    ///
+    /// `team_members.org_id` is UUID in the hosted PostgreSQL schema and TEXT in
+    /// SQLite, so the org bind is cast on PostgreSQL (a text parameter is not
+    /// assignable to a UUID column).
+    pub async fn add_member_on(
+        conn: &mut sqlx::AnyConnection,
+        id: &str,
+        team_id: &str,
+        org_id: &str,
+        user_id: &str,
+        role: TeamRole,
+        invited_by: Option<&str>,
+    ) -> TeamMemberResult<()> {
+        let now = db_now_conn(conn).await?;
+        let org_bind = if conn_is_postgres(conn) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
         // Upsert on the live-membership key. On conflict, reactivate + set the new
         // role rather than inserting a duplicate live row.
-        let sql = portable(
-            self.pool,
-            r#"
+        let sql = portable_conn(
+            conn,
+            &format!(
+                r#"
             INSERT INTO team_members (id, team_id, org_id, user_id, role, status, invited_by, joined_at)
-            VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
+            VALUES (?, ?, {org_bind}, ?, ?, 'active', ?, ?)
             ON CONFLICT(team_id, user_id) WHERE status = 'active'
             DO UPDATE SET role = excluded.role, org_id = excluded.org_id
-            "#,
-        )
-        .await?;
+            "#
+            ),
+        );
         sqlx::query(&sql)
             .bind(id)
             .bind(team_id)
@@ -306,50 +357,93 @@ impl<'a> TeamMemberStore<'a> {
             .bind(role.as_str())
             .bind(invited_by)
             .bind(&now)
-            .execute(self.pool)
+            .execute(&mut *conn)
             .await?;
         Ok(())
     }
 
     /// Change an active member's team role. No-op if the user is not an active
     /// member. Team-role change is independent of org roles.
+    ///
+    /// Runs on a pooled connection with no org context; see
+    /// [`Self::change_role_on`] for the transaction-scoped form, which also
+    /// reports whether a member was changed.
     pub async fn change_role(
         &self,
         team_id: &str,
         user_id: &str,
         role: TeamRole,
     ) -> TeamMemberResult<()> {
-        let sql = portable(
-            self.pool,
+        let mut conn = self.pool.acquire().await?;
+        Self::change_role_on(&mut conn, team_id, user_id, role).await?;
+        Ok(())
+    }
+
+    /// [`Self::change_role`] on a caller-owned connection, normally the caller's
+    /// signed org transaction (see the module docs). Returns `true` when an
+    /// active membership took the role and `false` when `user_id` holds no
+    /// active membership in `team_id` visible on `conn` — including, in the
+    /// hosted plane, one that belongs to another org — so a caller can report
+    /// a real "not a member" outcome instead of a silent success.
+    pub async fn change_role_on(
+        conn: &mut sqlx::AnyConnection,
+        team_id: &str,
+        user_id: &str,
+        role: TeamRole,
+    ) -> TeamMemberResult<bool> {
+        let sql = portable_conn(
+            conn,
             r#"
             UPDATE team_members SET role = ?
              WHERE CAST(team_id AS TEXT) = ? AND user_id = ? AND status = 'active'
             "#,
-        )
-        .await?;
-        sqlx::query(&sql)
+        );
+        let affected = sqlx::query(&sql)
             .bind(role.as_str())
             .bind(team_id)
             .bind(user_id)
-            .execute(self.pool)
-            .await?;
-        Ok(())
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
     }
 
     /// Soft-remove `user_id` from `team_id` (status → 'removed'). The historical
     /// row is retained (audit + re-add), mirroring the org `remove_member`
     /// soft-delete. The removal is reflected immediately on the next live read.
+    ///
+    /// Runs on a pooled connection with no org context; see
+    /// [`Self::remove_member_on`] for the transaction-scoped form, which also
+    /// reports whether a member was removed.
     pub async fn remove_member(&self, team_id: &str, user_id: &str) -> TeamMemberResult<()> {
-        let sql = portable(
-            self.pool,
+        let mut conn = self.pool.acquire().await?;
+        Self::remove_member_on(&mut conn, team_id, user_id).await?;
+        Ok(())
+    }
+
+    /// [`Self::remove_member`] on a caller-owned connection, normally the
+    /// caller's signed org transaction (see the module docs). Returns `true`
+    /// when an active membership was removed and `false` when there was none
+    /// visible on `conn` to remove.
+    pub async fn remove_member_on(
+        conn: &mut sqlx::AnyConnection,
+        team_id: &str,
+        user_id: &str,
+    ) -> TeamMemberResult<bool> {
+        let sql = portable_conn(
+            conn,
             r#"
             UPDATE team_members SET status = 'removed'
              WHERE CAST(team_id AS TEXT) = ? AND user_id = ? AND status = 'active'
             "#,
-        )
-        .await?;
-        sqlx::query(&sql).bind(team_id).bind(user_id).execute(self.pool).await?;
-        Ok(())
+        );
+        let affected = sqlx::query(&sql)
+            .bind(team_id)
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
     }
 }
 
@@ -472,6 +566,87 @@ mod tests {
 
         // Remove — reflected immediately.
         store.remove_member("team-1", "u1").await.unwrap();
+        assert!(!store.is_member("team-1", "u1").await.unwrap());
+    }
+
+    /// The connection-scoped mutations share the caller's transaction: their
+    /// effects are visible on that connection before commit, vanish with a
+    /// rollback, and report whether a membership was actually changed.
+    #[tokio::test]
+    async fn connection_scoped_mutations_report_outcomes_and_share_the_transaction() {
+        let db = Database::open_in_memory().await.unwrap();
+        let pool = db.pool();
+        seed_org(pool, "org-1", "org-1").await;
+        seed_user(pool, "u1").await;
+        seed_user(pool, "u2").await;
+        seed_team(pool, "team-1", "org-1", "t1").await;
+        let store = TeamMemberStore::new(pool);
+
+        // A rolled-back add leaves nothing behind.
+        let mut tx = pool.begin().await.unwrap();
+        TeamMemberStore::add_member_on(
+            &mut tx,
+            "mem-rb",
+            "team-1",
+            "org-1",
+            "u1",
+            TeamRole::Member,
+            None,
+        )
+        .await
+        .unwrap();
+        let in_tx: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM team_members WHERE team_id = 'team-1' AND user_id = 'u1' \
+             AND status = 'active'",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(in_tx.as_deref(), Some("member"), "visible inside the tx");
+        tx.rollback().await.unwrap();
+        assert!(!store.is_member("team-1", "u1").await.unwrap());
+
+        // Change / remove report whether an active membership was touched.
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            !TeamMemberStore::change_role_on(&mut tx, "team-1", "u1", TeamRole::Viewer)
+                .await
+                .unwrap(),
+            "no member to change"
+        );
+        assert!(
+            !TeamMemberStore::remove_member_on(&mut tx, "team-1", "u1").await.unwrap(),
+            "no member to remove"
+        );
+        TeamMemberStore::add_member_on(
+            &mut tx,
+            "mem-1",
+            "team-1",
+            "org-1",
+            "u1",
+            TeamRole::Member,
+            Some("u2"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            TeamMemberStore::change_role_on(&mut tx, "team-1", "u1", TeamRole::TeamAdmin)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.member_role("team-1", "u1").await.unwrap(),
+            Some(TeamRole::TeamAdmin)
+        );
+
+        let mut tx = pool.begin().await.unwrap();
+        assert!(TeamMemberStore::remove_member_on(&mut tx, "team-1", "u1").await.unwrap());
+        assert!(
+            !TeamMemberStore::remove_member_on(&mut tx, "team-1", "u1").await.unwrap(),
+            "a second removal finds no active membership"
+        );
+        tx.commit().await.unwrap();
         assert!(!store.is_member("team-1", "u1").await.unwrap());
     }
 }

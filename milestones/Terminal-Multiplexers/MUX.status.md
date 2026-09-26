@@ -1020,4 +1020,4 @@ Testing coverage:
 - [TUI-Multiplexers-Overview.md](../../specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md) - High-level overview of terminal multiplexer integration
 - [AGENTS.md](../../AGENTS.md) - Methodology and structure for status files
 - [MVP.status.md](../MVP.status.md) - Reference implementation status tracking structure
-- [Component-Architecture.md](../../../docs/Component-Architecture.md) - Philosophy on manual testing utilities
+- [Component-Architecture.md](../../docs/Component-Architecture.md) - Philosophy on manual testing utilities

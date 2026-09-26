@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make AHR event fusion trustworthy under a third-party trust class: a monitored grant runs only with un-degraded, fail-closed shielding and capture; snapshot and terminal records reconstruct one logical timeline regardless of physical order; tool correlations are authoritative only with a propagated id; snapshots capture a quiesced filesystem; and the tamper-evident audit stream is always written with a well-defined signing-key lifecycle.
-  :related_specs: [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   These milestones close the round-4 fusion gaps: the grant-type invariant is
@@ -237,4 +237,4 @@
   - [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]] — canonical fusion spec (grant invariant, cross-class ordering, tool-use propagation, quiescence, audit stream).
   - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] — capture-guard and monitoring-capability inputs to the grant invariant.
   - [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]] — the shielding posture the grant invariant requires to be full.
-  - [[file:Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — milestone-file format this file conforms to.

@@ -32,7 +32,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-egress-broker",
- "ah-extras",
+ "ah-extensions",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-ipc",
@@ -645,6 +645,8 @@ dependencies = [
  "agentharborfs-proto",
  "ah-ipc",
  "ah-win-device-map",
+ "ah-win-image",
+ "ah-win-short-names",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "ctor 0.2.9",
@@ -705,6 +707,7 @@ version = "0.6.1"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
+ "ah-win-short-names",
  "anyhow",
  "clap",
  "ethereum_ssz",
@@ -820,7 +823,7 @@ dependencies = [
  "ah-core",
  "ah-credentials",
  "ah-domain-types",
- "ah-extras",
+ "ah-extensions",
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-logging",
@@ -1144,7 +1147,7 @@ dependencies = [
  "ah-egress-broker",
  "ah-enroll-config",
  "ah-executor-control-proto",
- "ah-extras",
+ "ah-extensions",
  "ah-fleetctl",
  "ah-followerd",
  "ah-fs-snapshots",
@@ -1836,7 +1839,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-extras"
+name = "ah-extensions"
 version = "0.6.1"
 dependencies = [
  "ah-core",
@@ -2491,6 +2494,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonschema 0.29.1",
+ "proptest",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2896,7 +2900,7 @@ dependencies = [
  "ah-domain-types",
  "ah-egress-broker",
  "ah-executor-control-proto",
- "ah-extras",
+ "ah-extensions",
  "ah-followerd",
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
@@ -3634,6 +3638,7 @@ version = "0.6.1"
 dependencies = [
  "ah-cloud-bootstrap",
  "chrono",
+ "ci-skip-tracker",
  "fs2",
  "libc",
  "scopeguard",
@@ -3646,6 +3651,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+ "ureq 2.12.1",
  "which 7.0.3",
 ]
 
@@ -3766,6 +3772,13 @@ name = "ah-win-image"
 version = "0.6.1"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "ah-win-short-names"
+version = "0.6.1"
+dependencies = [
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

@@ -38,8 +38,8 @@ use ah_cli::role_extras::{
     session_loop_roles_from_json,
 };
 use ah_domain_types::AgentSoftware;
+use ah_extensions as ah_extras;
 use ah_extras::enablement::ExtraFacts;
-use ah_extras::store::ExtraStore;
 use ah_extras::{InMemoryEntitlementSource, RevocationList, load_extra};
 
 /// A Claude build the translator's capability facet verifies for skills.

@@ -61,7 +61,7 @@ Focus is re-verified immediately before the submit: focus can move between
 delivery and submission, and submitting into whatever then holds focus is
 exactly what the verification exists to prevent.
 
-### Extras Compatibility
+### Extensions Compatibility
 
 - **MCP**: Merged into the workspace-local `.cursor/mcp.json` file.
 - **Rules**: Written to the workspace `.cursor/rules/` directory.

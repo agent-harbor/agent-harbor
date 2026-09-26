@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Complete the integration of command tracing shim with SSE events and automatic snapshots for Native TUI mode
-  :related_specs: [[file:3rd-Party-Agent-Snapshots-Support.plan.org][3rd-Party-Agent-Snapshots-Support]], [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]]
+  :related_specs: [[file:3rd-Party-Agent-Snapshots-Support.plan.org][3rd-Party-Agent-Snapshots-Support]], [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing]], [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]]
   :END:
 
   This initiative addresses gaps in the Native TUI mode infrastructure. While the
@@ -20,7 +20,7 @@
 ** Testing Approach
 
    E2E tests for milestones M6-M8 (agent message capture) follow the "mock only
-   the LLM" architecture from [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][DESIGN.md]]:
+   the LLM" architecture from [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][DESIGN.md]]:
 
    - *LLM API Proxy* provides deterministic responses from scenario files
    - *Real agents* (Claude Code, Codex, Goose) execute against the proxy
@@ -807,14 +807,14 @@
 
   - [[file:3rd-Party-Agent-Snapshots-Support.plan.org][Third-Party Agent Snapshots Support]] - Data structures (done)
   - [[file:../specs/Command-Execution-Tracing.md][Command Execution Tracing]] - Shim architecture
-  - [[file:../../crates/ah-agents/src/command_trace_bridge.rs][command_trace_bridge.rs]] - Bridge implementation
-  - [[file:../../crates/ah-core/src/shim_event_adapter.rs][shim_event_adapter.rs]] - Event adapter
-  - [[file:../../crates/ah-core/src/filtered_snapshot_policy.rs][filtered_snapshot_policy.rs]] - Snapshot policy
+  - [[file:../crates/ah-agents/src/command_trace_bridge.rs][command_trace_bridge.rs]] - Bridge implementation
+  - [[file:../crates/ah-core/src/shim_event_adapter.rs][shim_event_adapter.rs]] - Event adapter
+  - [[file:../crates/ah-core/src/filtered_snapshot_policy.rs][filtered_snapshot_policy.rs]] - Snapshot policy
 
 ** Testing Infrastructure References
 
    - [[file:../specs/Scenario-Format.md][Scenario-Format.md]] - YAML scenario format for tests
-   - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]] - Test harness architecture
+   - [[file:../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]] - Test harness architecture
    - Key principle: "Mock only the LLM" - real agents execute with LLM API Proxy
      providing deterministic responses from scenario files
 
