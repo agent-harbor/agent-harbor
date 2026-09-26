@@ -12,9 +12,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 `ah agent monitor` is a long-running command that streams Agent Harbor
 notifications to the coding agent running in the current session, as
 newline-delimited events on stdout. It is the substrate's channel for telling an
-agent something it could not have learned by polling: a sibling session failed, a
-fleet executor went unreachable, a resource lease is about to expire, a human
-answered a blocking question.
+agent something it could not have learned by polling: a sibling session stalled, a
+spawned session finished or became blocked, or a human or another agent addressed
+it directly. The channel is **default-deny** — see § Delivery policy — because an
+agent pays for every line twice, reading it and reasoning about whether it
+mattered.
 
 It is **not a new notification system**. It is one more `Sink` in
 [Notification-Routing.md](Notification-Routing.md) — alongside `WebUiInbox`,
@@ -68,6 +70,81 @@ level-triggered notifications that mirror a current condition (see
 `ResourceCleanupSuggested` in
 [Task-Resource-Management.md](Task-Resource-Management.md) §6), and an agent that
 acts on a stale "clean up X" wastes a turn discovering X is gone.
+
+## Delivery policy — what is admitted
+
+The channel is **default-deny**. This is deliberately the opposite of the
+router's usual posture: routes exist to deliver broadly to humans, who can
+skim and ignore. An agent cannot. Every delivered line consumes context and
+competes with the work the agent is doing, so an event that did not change what
+the agent should do next is worse than no event — it is a distraction the agent
+pays for twice, once reading it and once reasoning about whether it matters.
+
+Exactly three classes are admitted. Anything else is routed to human sinks only.
+
+### 1. Halting and stall detection
+
+From the Anti-Halting Monitor
+([Agent-Anti-Halting.md](Agent-Anti-Halting.md)): a spawned session, or a command
+inside one, has stopped making progress — "Progress Stall Detection: identify
+processes producing no output over extended periods" — or has been diagnosed
+through the escalation ladder.
+
+This class exists because it is the one thing an agent provably cannot detect for
+itself from outside. A stalled session keeps its pane, its process tree and its
+workspace, so every cheap external signal stays green. The event carries a
+reference to the standardized evidence bundle rather than the bundle itself, so
+the agent decides whether to spend context reading it.
+
+Delivered at the point the monitor concludes a stall, not while it escalates: the
+ladder's intermediate levels are diagnostic detail, not decisions.
+
+### 2. Progress from sessions this agent spawned
+
+Admitted only when the event changes what the parent should do next. The bar is
+high on purpose, and stated as a closed list rather than a principle, because
+"relevant progress" reliably inflates:
+
+| Admitted                                                                                 | Not admitted                                    |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Terminal outcome: session succeeded, failed, or was cancelled                            | Per-tool-call or per-command activity           |
+| Blocked and cannot proceed unattended: needs a credential, an approval, a human decision | Percent-complete, phase transitions, heartbeats |
+| A resource the parent owns is at risk: lease expiring, quota exhausted                   | Commits, file writes, test runs in progress     |
+| The session's own request to its parent (see class 3)                                    | "Still working" of any kind                     |
+
+A session that is progressing normally produces **no** events. Silence means
+healthy, and the absence of a stall event from class 1 is what carries that
+meaning — so the two classes together let an agent leave a session alone without
+polling it.
+
+Coalesced by `correlation_id`: a condition that persists updates its existing
+event in place rather than emitting again, and clears by retraction when it
+resolves. A repeating condition therefore costs one line, not one line per pass.
+
+### 3. Messages addressed to this agent
+
+From a human or another agent, where someone is waiting on the recipient:
+
+- an answer to a question this agent asked and parked (async feedback completed,
+  see `ah feedback list|respond`),
+- a correction or redirection from a Manager Agent
+  ([Delegated-Agent-Layer.md](Delegated-Agent-Layer.md)),
+- a human's response to a notification this agent raised.
+
+These are admitted unconditionally, because the sender is by construction waiting
+for the recipient to act, and because a dropped correction is worse than a noisy
+one. This is also the class with the greatest injection exposure — a human message
+and a hostile one look alike — so `trust` labelling in § Security is load-bearing
+here rather than theoretical.
+
+### Keeping the bar high
+
+The policy is enforced where events are admitted, not left to each publisher's
+judgement: a publisher declares its notification kind, and the sink admits a kind
+only if it is registered in one of the three classes above. Adding a kind to the
+allowlist is a spec change, which is the intended friction — the failure mode for
+a channel like this is not a single bad event but a slow accumulation of
+individually defensible ones.
 
 ## The command
 
