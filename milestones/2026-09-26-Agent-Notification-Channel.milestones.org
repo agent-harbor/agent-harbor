@@ -358,9 +358,13 @@
       not while the escalation ladder is still working
     - [ ] Class 3: parked feedback answered, a Manager Agent correction, a
       human's response to a notification this agent raised
-    - [ ] Class 3 events labelled `trust: External` when they quote a human or
-      another agent, because this is the class with the greatest injection
-      exposure — a human message and a hostile one look alike
+    - [ ] Class 3 events carry a pointer, never the human's words: responder,
+      request id, and the retrieval command. The event is `trust: Substrate`
+      because Agent Harbor wrote all of it, and the untrusted content stays
+      behind a command boundary instead of riding the channel
+    - [ ] `ah feedback show <id>` renders the original question with the
+      response by default, and `--response-only` returns the reply alone, so an
+      agent re-reads what it was blocked on at the moment it fetches the answer
     - [ ] `workflow.milestone_landed` for multi-session workflows such as
       `ah implement`, which already know their milestone boundaries
 
