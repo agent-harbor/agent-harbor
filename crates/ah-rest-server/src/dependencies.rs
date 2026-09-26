@@ -48,9 +48,10 @@ type SessionSupervisionLedgerPosture = (bool, bool, bool, bool, bool, bool, bool
 /// probe: RLS enabled, RLS forced, safe owner, exact tenant policy, exact
 /// maintenance policy, exact definer-owner resolver policy (vacuously true
 /// when none is expected), exact policy count, exact effective grants, exact
-/// direct ACL, owned sequences without any non-owner authority, no column
-/// privilege for any role (vacuously true unless the relation is expected to
-/// grant the request role nothing).
+/// direct ACL, owned sequences without any non-owner authority, and the
+/// exact column ACL (no column privilege for any role when the relation grants
+/// the request role nothing, exactly the request role's listed non-grantable
+/// column privileges when it lists some, and vacuously true otherwise).
 type SignedRequestTenantRelationPosture = (
     bool,
     bool,
@@ -135,6 +136,21 @@ const REAL_HOSTED_SHARE_GRANTS_REQUEST_PRIVILEGES: &str = "INSERT,SELECT,UPDATE"
 /// anything: the ledger's reaper runs only in the local daemon
 /// (`RESOURCE_INTENTS_REQUEST_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
 const REAL_HOSTED_RESOURCE_INTENTS_REQUEST_PRIVILEGES: &str = "INSERT,SELECT,UPDATE";
+
+/// Exact effective table-level request privileges on `resource_branches` (the
+/// ledger's ownership roots), sorted and comma-separated, and the exact
+/// column-level ACL, as sorted comma-separated `column:PRIVILEGE` entries,
+/// all held directly and without grant option by the request role. The
+/// hosted branch ledger and the session-supervision admission create and
+/// read their own org's branches and write only `last_seen`; nothing hosted
+/// deletes one (a DELETE would cascade into its intents as the table owner).
+/// The policy is keyed by the nullable `owner_org_id`, the text id has no
+/// sequence, and no worker holds anything
+/// (`RESOURCE_BRANCHES_REQUEST_PRIVILEGES` and
+/// `RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES` in
+/// `crates/ah-migrate/src/lib.rs`).
+const REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_PRIVILEGES: &str = "INSERT,SELECT";
+const REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES: &str = "last_seen:UPDATE";
 
 /// Product request-store adapter for the platform's signed PostgreSQL org
 /// context. The signer arrives through typed server configuration and is never
@@ -1028,8 +1044,29 @@ async fn validate_real_hosted_session_delivery_posture(
         TenantRelation {
             table: "resource_intents",
             tenant_column: "owner_org_id",
+            request_column_privileges: "",
         },
         REAL_HOSTED_RESOURCE_INTENTS_REQUEST_PRIVILEGES,
+        "",
+        None,
+    )
+    .await?;
+
+    // `resource_branches` (the ledger's ownership roots) is keyed by its
+    // nullable `owner_org_id` too. A request DELETE there would cascade into
+    // another org's intents as the table owner, so a drift back to unforced
+    // RLS, a widened policy, any worker authority, any request DELETE, or any
+    // UPDATE beyond `last_seen` (a rename or re-owning) refuses startup.
+    validate_real_hosted_signed_request_tenant_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        TenantRelation {
+            table: "resource_branches",
+            tenant_column: "owner_org_id",
+            request_column_privileges: REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES,
+        },
+        REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_PRIVILEGES,
         "",
         None,
     )
@@ -1116,14 +1153,23 @@ async fn validate_real_hosted_share_grant_resolver(
     Ok(())
 }
 
-/// A product tenant relation and the organization column its
-/// `ah_tenant_isolation` policy is keyed by.
+/// A product tenant relation, the organization column its
+/// `ah_tenant_isolation` policy is keyed by, and the column-level privileges
+/// the request role holds on it.
 #[derive(Clone, Copy)]
 struct TenantRelation<'a> {
     table: &'a str,
-    /// `org_id` everywhere except `resource_intents`, whose nullable
-    /// `owner_org_id` makes a NULL-owner row match no signed organization.
+    /// `org_id` everywhere except `resource_intents` and `resource_branches`,
+    /// whose nullable `owner_org_id` makes a NULL-owner row match no signed
+    /// organization.
     tenant_column: &'a str,
+    /// The exact column ACL of the relation, as sorted comma-separated
+    /// `column:PRIVILEGE` entries held directly and without grant option by
+    /// the request role, with no other column grantee at all. Empty
+    /// everywhere except `resource_branches` (`last_seen:UPDATE`); an empty
+    /// value keeps the historical check (see
+    /// [`validate_real_hosted_signed_request_tenant_relation`]).
+    request_column_privileges: &'a str,
 }
 
 impl<'a> TenantRelation<'a> {
@@ -1131,6 +1177,7 @@ impl<'a> TenantRelation<'a> {
         Self {
             table,
             tenant_column: "org_id",
+            request_column_privileges: "",
         }
     }
 }
@@ -1155,8 +1202,13 @@ impl<'a> TenantRelation<'a> {
 /// [`REAL_HOSTED_UNSERVED_TENANT_TABLES`]: besides no table privilege, no
 /// role (the request role, a worker, PUBLIC or any other) may hold a column
 /// privilege on the relation, since column grants sit outside the table ACL
-/// the other checks inspect. With a non-empty set this column check is
+/// the other checks inspect. With a non-empty set and an empty
+/// [`TenantRelation::request_column_privileges`] this column check is
 /// vacuous, so the signed-request relations are checked exactly as before.
+/// A non-empty `request_column_privileges` makes it exact: the relation's
+/// column ACL is precisely those entries, each held directly and without
+/// grant option by the request role, and no other role holds any column
+/// privilege.
 async fn validate_real_hosted_signed_request_tenant_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
@@ -1169,6 +1221,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     let TenantRelation {
         table: tenant_table,
         tenant_column,
+        request_column_privileges,
     } = relation;
     let relation_kind = if request_privileges.is_empty() {
         "no-request-access tenant relation"
@@ -1252,11 +1305,22 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                    WHERE privilege.grantee <> sequence.relowner \
                      AND (privilege.is_grantable \
                           OR privilege.grantee <> ($2::name)::regrole::oid)))), \
-           $7 <> '' OR NOT EXISTS (SELECT 1 \
-             FROM pg_catalog.pg_attribute attribute \
-             CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
-             WHERE attribute.attrelid = relation.oid \
-               AND privilege.grantee <> relation.relowner) \
+           ($7 <> '' AND $13 = '') OR ( \
+             COALESCE((SELECT string_agg(attribute.attname::text || ':' \
+                                           || privilege.privilege_type, ',' \
+                                         ORDER BY attribute.attname::text || ':' \
+                                           || privilege.privilege_type) \
+               FROM pg_catalog.pg_attribute attribute \
+               CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+               WHERE attribute.attrelid = relation.oid \
+                 AND privilege.grantee <> relation.relowner), '') = $13 \
+             AND NOT EXISTS (SELECT 1 \
+               FROM pg_catalog.pg_attribute attribute \
+               CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+               WHERE attribute.attrelid = relation.oid \
+                 AND privilege.grantee <> relation.relowner \
+                 AND (privilege.is_grantable \
+                      OR privilege.grantee <> ($2::name)::regrole::oid))) \
          FROM pg_catalog.pg_class relation \
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
@@ -1275,6 +1339,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     .bind(&names.owner)
     .bind(request_sequence_privileges)
     .bind(tenant_column)
+    .bind(request_column_privileges)
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;

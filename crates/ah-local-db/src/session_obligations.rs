@@ -5283,18 +5283,48 @@ async fn insert_resource_plans_in_tx(
         ));
     }
     for (index, plan) in plans.iter().enumerate() {
+        // The branch (ownership root) belongs to the admitting organization,
+        // the column hosted PostgreSQL's forced row security on
+        // `resource_branches` is keyed by. A replay finds its own row; an id
+        // another organization (or the local daemon, NULL owner) already
+        // committed is never adopted, and the admission is refused rather
+        // than attach this organization's intent to a branch it does not own.
+        // The ownership read follows this transaction's writes, so SQLite
+        // already holds the writer lock.
+        let org_bind = uuid_bind(tx.as_mut());
         let branch_sql = portable_conn(
             tx.as_mut(),
-            "INSERT INTO resource_branches (id, created_at, last_seen) VALUES (?, ?, ?) \
-             ON CONFLICT (id) DO NOTHING",
+            &format!(
+                "INSERT INTO resource_branches (id, created_at, last_seen, owner_org_id) \
+                 VALUES (?, ?, ?, {org_bind}) ON CONFLICT (id) DO NOTHING"
+            ),
         );
         sqlx::query(&branch_sql)
             .bind(&plan.branch_id)
             .bind(now)
             .bind(now)
+            .bind(org_id)
             .execute(&mut **tx)
             .await?;
-        let org_bind = uuid_bind(tx.as_mut());
+        let owned_sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT 1 FROM resource_branches WHERE id = ? AND owner_org_id = {org_bind} \
+                 LIMIT 1"
+            ),
+        );
+        if sqlx::query(&owned_sql)
+            .bind(&plan.branch_id)
+            .bind(org_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_none()
+        {
+            return Err(Error::generic(format!(
+                "resource branch '{}' already exists and belongs to another owner",
+                plan.branch_id
+            )));
+        }
         let resource_sql = portable_conn(
             tx.as_mut(),
             &format!(
@@ -5410,4 +5440,123 @@ async fn continuation_admission_result_in_tx(
         resource_intent_ids,
         replayed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource_intents::{ResourceProvider, TenantResourceIntentStore};
+    use crate::tenant::TenantId;
+
+    fn plan(branch_id: &str, token: &str) -> ResourceIntentPlan {
+        ResourceIntentPlan {
+            branch_id: branch_id.to_string(),
+            provider: ResourceProvider::Devcontainer,
+            resource_kind: "target-runtime".to_string(),
+            planned_name: format!("planned-{token}"),
+            idempotency_token: token.to_string(),
+        }
+    }
+
+    /// `insert_resource_plans_in_tx` inside one admission transaction, as
+    /// the continuation admission runs it.
+    async fn admit_plan(db: &Database, org_id: &str, branch_id: &str, token: &str) -> Result<()> {
+        let mut tx = db.pool().begin().await?;
+        let now = db_now_conn(&mut tx).await?;
+        let result = insert_resource_plans_in_tx(
+            &mut tx,
+            org_id,
+            &[plan(branch_id, token)],
+            &[format!("effect-{token}")],
+            &now,
+        )
+        .await;
+        match result {
+            Ok(()) => tx.commit().await?,
+            Err(_) => tx.rollback().await?,
+        }
+        result
+    }
+
+    async fn branch_owners(db: &Database) -> Vec<(String, Option<String>)> {
+        sqlx::query_as("SELECT id, owner_org_id FROM resource_branches ORDER BY id")
+            .fetch_all(db.pool())
+            .await
+            .expect("read branch owners")
+    }
+
+    /// The continuation admission's resource plans commit their ownership
+    /// root owned by the admitting organization (the column hosted forced row
+    /// security on `resource_branches` is keyed by), replay idempotently, and
+    /// refuse a branch id another organization or the local daemon already
+    /// committed instead of attaching an intent to it. SQLite has no row
+    /// security, so the store's own ownership check is the isolation here.
+    #[tokio::test]
+    async fn resource_plan_branches_are_owned_by_the_admitting_org_and_never_adopted() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let org_b = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES (?, 'b', ?, 'active')")
+            .bind(&org_b)
+            .bind(format!("org-b-{org_b}"))
+            .execute(db.pool())
+            .await
+            .expect("seed org B");
+        let tenant_a = TenantContext::default();
+        let org_a = tenant_a.org_id().as_str().to_string();
+        TenantResourceIntentStore::new(
+            &db,
+            &TenantContext::new(TenantId::new(org_b.clone()).expect("org B id")),
+        )
+        .ensure_branch("branch-of-b")
+        .await
+        .expect("org B commits its branch");
+        crate::ResourceIntentStore::new(db.pool())
+            .ensure_branch("branch-local")
+            .await
+            .expect("the local daemon commits a NULL-owner branch");
+
+        let admitted = admit_plan(&db, &org_a, "branch-a", "token-a").await;
+        let replayed = admit_plan(&db, &org_a, "branch-a", "token-a").await;
+        let foreign = admit_plan(&db, &org_a, "branch-of-b", "token-foreign").await;
+        let local = admit_plan(&db, &org_a, "branch-local", "token-local").await;
+        let intents: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT idempotency_token, branch_id, owner_org_id FROM resource_intents \
+             ORDER BY idempotency_token",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("read intents");
+
+        assert!(admitted.is_ok(), "{admitted:?}");
+        assert!(
+            replayed.is_ok(),
+            "a replay must find its own branch: {replayed:?}"
+        );
+        for refused in [&foreign, &local] {
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("belongs to another owner")),
+                "a foreign or NULL-owner branch must be refused: {refused:?}"
+            );
+        }
+        assert_eq!(
+            branch_owners(&db).await,
+            vec![
+                ("branch-a".to_string(), Some(org_a.clone())),
+                ("branch-local".to_string(), None),
+                ("branch-of-b".to_string(), Some(org_b.clone())),
+            ],
+            "the admitted branch carries its org; no existing branch changes owner"
+        );
+        assert_eq!(
+            intents,
+            vec![(
+                "token-a".to_string(),
+                "branch-a".to_string(),
+                Some(org_a.clone())
+            )],
+            "no intent may be attached to another owner's branch"
+        );
+    }
 }

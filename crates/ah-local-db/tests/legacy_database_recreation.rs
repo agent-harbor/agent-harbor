@@ -14,7 +14,8 @@ mod test_log;
 
 use ah_local_db::connection::{Database, PoolConfig, PostgresConfig};
 use ah_local_db::migrations::{
-    LEGACY_SQLX_MIGRATIONS_TABLE, SCHEMA_MIGRATIONS_TABLE, recreate_legacy_postgres_database,
+    LEGACY_SQLX_MIGRATIONS_TABLE, SCHEMA_MIGRATIONS_TABLE, SQLITE_MIGRATOR,
+    recreate_legacy_postgres_database,
 };
 use sqlx::postgres::PgConnectOptions;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -187,8 +188,12 @@ async fn legacy_sqlite_database_is_deleted_and_recreated_from_genesis() {
     };
     assert_eq!(
         recorded,
-        vec![20260921000001],
-        "genesis must be recorded as applied"
+        SQLITE_MIGRATOR
+            .iter()
+            .filter(|migration| migration.migration_type.is_up_migration())
+            .map(|migration| migration.version)
+            .collect::<Vec<i64>>(),
+        "genesis and every later embedded migration must be recorded as applied"
     );
     log.record("legacy SQLite database was deleted and recreated from genesis");
 }
