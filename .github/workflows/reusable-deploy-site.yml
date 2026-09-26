@@ -24,8 +24,9 @@ on:
         required: false
         default: ''
     secrets:
-      ATTIC_TOKEN:
-        description: Attic pull/push token for the private Nix cache (setup-nix attic-token).
+      # Pull-only Attic token for the private Nix cache (setup-nix
+      # attic-token); the push token stays with the Nix CI publishers.
+      ATTIC_PULL_TOKEN:
         required: false
       CLOUDFLARE_API_TOKEN:
         required: true
@@ -108,7 +109,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
