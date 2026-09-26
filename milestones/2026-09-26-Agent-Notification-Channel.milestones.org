@@ -65,6 +65,18 @@
     on each tool call or model step, not by tailing a pipe. A stream is one
     reader of this queue, not the primitive.
 
+    **Build on what exists.** `crates/ah-notification-routing` already provides
+    the `Sink` trait, `SinkKind`, `Notification`, the router, resolver, store and
+    state machine. `Notification.correlation_id` is already present with
+    level-triggered semantics documented, and `SinkKind::ChatSession` is a working
+    sink that resolves a recipient's active session through a dispatch trait with
+    a test double and returns `Unavailable` so the router falls through. That is
+    the pattern this milestone follows for an agent session; it is a different
+    target (a coding agent's event queue rather than a human's chat session), not
+    a different architecture. Scope here is therefore the gap, not a new
+    subsystem: the `trust` field, the per-session event queue, the
+    `SinkKind::AgentSession` sink over it, and the admission allowlist.
+
 *** Deliverables
     - [ ] `NotificationEvent` with `id` (monotonic per session), `ts`, `kind`,
       `severity`, `source`, `summary`, `follow_up`, `trust`
@@ -73,9 +85,13 @@
       machine-visibly distinguishable from one Agent Harbor generated
     - [ ] Per-session queue with append and read-from-id, persisted so a reader
       attaching after an event was produced still sees it
-    - [ ] Coalescing by `correlation_id`: appending a kind that is already
-      present for the same correlation updates it in place rather than adding a
-      second entry
+    - [ ] Coalescing by `correlation_id`, reusing the existing field and its
+      level-triggered semantics rather than introducing a second mechanism:
+      appending a kind already present for the same correlation updates it in
+      place rather than adding a second entry
+    - [ ] `SinkKind::AgentSession` with an `AgentSessionDispatch` trait and test
+      double, mirroring `ChatSessionSink`, returning `Unavailable` when no
+      monitor is attached so the router falls through to human sinks
     - [ ] Retraction: an entry can be marked retracted, and a reader is told,
       so a level-triggered condition that resolved does not stay actionable
     - [ ] Admission allowlist keyed by notification kind, default-deny, with
@@ -85,27 +101,27 @@
     - test_name: test_queue_ids_are_monotonic_and_resume_from_id_is_exact
       description: Appending N events yields strictly increasing ids; reading from id K returns exactly the events after K, with no duplicates and no gaps, including when the reader attaches after all N were appended
       status: pending
-      file: crates/ah-notify/tests/queue.rs
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_unregistered_kind_is_refused_by_default
       description: A kind that is not in the allowlist is refused admission, and the refusal names the kind; registering it in one of the three classes admits it. Proves default-deny rather than default-allow
       status: pending
-      file: crates/ah-notify/tests/queue.rs
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_coalescing_keeps_one_entry_per_correlation
       description: Appending the same kind twice for one correlation_id leaves a single entry whose payload is the later one; a different correlation_id adds a second entry
       status: pending
-      file: crates/ah-notify/tests/queue.rs
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: test_retracted_entry_is_reported_as_retracted
       description: A retracted entry is still returned to a reader that had not seen it, marked retracted, so the reader can skip acting on it rather than discovering the condition is gone by acting
       status: pending
-      file: crates/ah-notify/tests/queue.rs
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
 
     - test_name: proptest_queue_read_from_any_id_is_a_suffix
       description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost
       status: pending
-      file: crates/ah-notify/tests/queue_properties.rs
+      file: crates/ah-notification-routing/tests/agent_session_queue_properties.rs
 
 ** M2: `ah agent monitor`
    :PROPERTIES:
@@ -187,22 +203,22 @@
     - test_name: test_session_finished_is_published_for_every_terminal_state
       description: Success, failure and cancellation each publish exactly one session.finished carrying the distinguishing outcome; a still-running session publishes none
       status: pending
-      file: crates/ah-notify/tests/producers.rs
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
     - test_name: test_session_slow_fires_once_and_updates_in_place
       description: With fake time advanced past the threshold, one session.slow appears; advancing further updates it rather than appending a second. Pins the anti-spam contract that makes the channel usable
       status: pending
-      file: crates/ah-notify/tests/producers.rs
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
     - test_name: test_session_slow_is_retracted_when_the_session_finishes
       description: A session that is slow and then finishes leaves its session.slow retracted, so a reader attaching late is not sent to investigate finished work
       status: pending
-      file: crates/ah-notify/tests/producers.rs
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
     - test_name: test_a_healthy_session_publishes_nothing
       description: A session that starts, works below the threshold and finishes publishes exactly one event (finished) and no progress events. Negative control for the default-deny policy — it fails if any routine-progress kind is ever admitted
       status: pending
-      file: crates/ah-notify/tests/producers.rs
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
     - test_name: test_review_run_surfaces_a_stalled_reviewer
       description: Higher-layer test through the review harness — a fake reviewer that starts and then produces nothing yields session.slow on the monitor stream within the threshold, while a reviewer that completes yields session.finished. This is the regression for the thirteen-hour stall
@@ -352,17 +368,17 @@
     - test_name: test_stall_event_references_the_evidence_bundle
       description: A concluded stall publishes one event carrying a reference to the evidence bundle and no bundle contents, so the reader chooses whether to spend context on it
       status: pending
-      file: crates/ah-notify/tests/anti_halting.rs
+      file: crates/ah-notification-routing/tests/agent_session_anti_halting.rs
 
     - test_name: test_no_event_while_the_ladder_is_escalating
       description: Intermediate escalation levels publish nothing; only the conclusion does. Pins that diagnostic detail is not delivered as decisions
       status: pending
-      file: crates/ah-notify/tests/anti_halting.rs
+      file: crates/ah-notification-routing/tests/agent_session_anti_halting.rs
 
     - test_name: test_inbound_messages_are_labelled_external
       description: A message from a human or another agent is admitted and labelled external, never substrate, so a reader treats its content as data
       status: pending
-      file: crates/ah-notify/tests/inbound.rs
+      file: crates/ah-notification-routing/tests/agent_session_inbound.rs
 
 * References
 
