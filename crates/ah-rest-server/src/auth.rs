@@ -160,16 +160,18 @@ impl AuthConfig {
         self
     }
 
-    /// Check if authentication is required
+    /// Check if authentication is required.
+    ///
+    /// An explicitly configured empty key map still requires authentication:
+    /// revoking the last per-user key must not enable anonymous owner access.
     pub fn requires_auth(&self) -> bool {
-        self.api_key.is_some()
-            || self.jwt_secret.is_some()
-            || self.api_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+        self.api_key_auth_configured() || self.jwt_secret.is_some()
     }
 
-    /// Whether any api-key credential (shared scalar OR per-user map) is configured.
-    fn has_any_api_key(&self) -> bool {
-        self.api_key.is_some() || self.api_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+    /// Whether API-key authentication is configured, including an empty
+    /// per-user allowlist that currently authorizes no keys.
+    fn api_key_auth_configured(&self) -> bool {
+        self.api_key.is_some() || self.api_keys.is_some()
     }
 
     /// Emit a single startup log line summarising how the server will
@@ -187,7 +189,7 @@ impl AuthConfig {
     pub fn log_startup_summary(&self) {
         if self.requires_auth() {
             let mut modes = Vec::new();
-            if self.has_any_api_key() {
+            if self.api_key_auth_configured() {
                 modes.push("api-key");
             }
             if self.jwt_secret.is_some() {
@@ -252,7 +254,9 @@ impl AuthConfig {
 
         match matched {
             Some(user_id) => Ok(user_id),
-            None if self.has_any_api_key() => Err(ServerError::Auth("Invalid API key".to_string())),
+            None if self.api_key_auth_configured() => {
+                Err(ServerError::Auth("Invalid API key".to_string()))
+            }
             None => Err(ServerError::Auth(
                 "API key authentication not configured".to_string(),
             )),

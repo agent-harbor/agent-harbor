@@ -39,6 +39,7 @@ use ah_rest_api_contract::{
 };
 use axum::{Extension, Json, extract::State};
 
+use crate::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::security_audit::SecurityAuditLogger;
@@ -152,13 +153,13 @@ fn reload_servers(
 /// `POST /api/v1/config/reload`
 ///
 /// The general admin-gated server-configuration reload. Reloads configuration
-/// without a restart and reports per-subsystem effects. Restrict to one
-/// subsystem with `subsystem` (e.g. `"marketplace"`); reloads every subsystem
-/// when omitted.
+/// without a restart and reports per-subsystem effects. Select subsystems with
+/// `subsystems`; when omitted, only `"marketplace"` is reloaded.
 ///
 /// Admin-gated: a non-admin (or unauthenticated) caller is refused with `403`
 /// and the denial is audit-logged. Only an admin-gated request re-runs the
-/// reload / re-scans the registry + offered set.
+/// reload / re-scans the registry + offered set. The host's `servers` catalog
+/// requires a platform administrator in multi-tenant deployments.
 #[utoipa::path(
     post,
     path = "/api/v1/config/reload",
@@ -176,7 +177,23 @@ pub async fn config_reload(
     State(state): State<AppState>,
     Json(req): Json<ConfigReloadRequest>,
 ) -> ServerResult<Json<ConfigReloadResponse>> {
-    if !principal_is_admin(&principal) {
+    let requested = req.subsystems.unwrap_or_else(|| vec![MARKETPLACE_SUBSYSTEM.to_string()]);
+
+    // Authorize the entire request before dispatching any subsystem. The
+    // servers catalog belongs to the host operator, not to the requesting org:
+    // its paths, upstream URLs, and authenticated subscriptions must not become
+    // available to an organization administrator in a multi-tenant deployment.
+    let denial = if !principal_is_admin(&principal) {
+        Some("config reload requires an administrator")
+    } else if state.config.deployment_mode == DeploymentMode::MultiTenant
+        && requested.iter().any(|name| name == SERVERS_SUBSYSTEM)
+        && principal.role.as_deref() != Some("platform_admin")
+    {
+        Some("servers config reload requires a platform administrator")
+    } else {
+        None
+    };
+    if let Some(reason) = denial {
         // Audit-log the refusal (mirrors the publication.approve denial posture)
         // before returning 403, so a non-admin reload attempt is durably
         // recorded for security review.
@@ -188,21 +205,15 @@ pub async fn config_reload(
                 subject,
                 "/api/v1/config/reload",
                 "config.reload",
-                "caller is not an administrator",
+                reason,
             )
             .await;
-        return Err(ServerError::Forbidden(
-            "config reload requires an administrator".to_string(),
-        ));
+        return Err(ServerError::Forbidden(reason.to_string()));
     }
 
     // Per-subsystem dispatch. `marketplace` is one subsystem; new subsystems
     // plug in here by populating their own effect. When `subsystems` is omitted,
-    // every reloadable subsystem runs.
-    let requested: Vec<String> = req
-        .subsystems
-        .clone()
-        .unwrap_or_else(|| vec![MARKETPLACE_SUBSYSTEM.to_string()]);
+    // only the marketplace is reloaded.
 
     let mut subsystems = BTreeMap::new();
     for name in requested {
