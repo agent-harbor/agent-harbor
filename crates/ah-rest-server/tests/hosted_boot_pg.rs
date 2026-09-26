@@ -53,11 +53,24 @@
 //!     context: own-org rows are listed and moved, another org's workspace and
 //!     team are invisible, and the serving pool sees no row without a context.
 //!
-//! All five boot through the SAME shared forced-RLS path the production
+//!   * [`rest_server_team_management_manages_teams_members_and_executors_in_the_signed_org_context`]
+//!     (part f) — every other team-management endpoint (team create / list /
+//!     rename, member add / list / role change / remove, team executor list /
+//!     enroll / revoke) through the served `platform_router` over the forced-RLS
+//!     `teams` / `team_members` / `executor_team_authorizations` relations: the
+//!     org's admin drives the whole lifecycle, another org's admin reaches none
+//!     of it (404, no audit row), and the serving pool sees nothing unsigned.
+//!
+//!   * [`rest_server_team_management_delete_team_really_deletes_in_the_signed_org_context`]
+//!     (part g) — a team delete really soft-deletes the org's own team, and is a
+//!     404 (never a silent 204) for another org's team.
+//!
+//! All seven boot through the SAME shared forced-RLS path the production
 //! `ah-rest-server` uses (`boot_prepared_hosted_serving_cell`
-//! — for (a)/(b)/(e) directly with the front-door wrap the server applies; for
-//! (c) the full `ah_rest_server::Server`). Parts (a)/(b)/(e) use `oneshot` for
-//! hermetic, deterministic request injection; parts (c)/(d) bind a real socket.
+//! — for (a)/(b)/(e)/(f)/(g) directly with the front-door wrap the server
+//! applies; for (c) the full `ah_rest_server::Server`). Parts (a)/(b)/(e)/(f)/(g)
+//! use `oneshot` for hermetic, deterministic request injection; parts (c)/(d)
+//! bind a real socket.
 //!
 //! PostgreSQL is mandatory: absence of `DATABASE_URL` panics. The canonical
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
@@ -5530,5 +5543,661 @@ async fn rest_server_team_management_moves_and_lists_workspaces_in_the_signed_or
         ],
         "the served team-management workspace list and move must work for their own org and \
          isolate every other org at the database"
+    );
+}
+
+// ============================================================================
+// OT7 team management: teams, members and executor enrollment in the signed
+// org context over the converged catalog.
+// ============================================================================
+
+/// Add `user_id` to `org_id` with `role` through the migration identity.
+async fn add_org_member(pool: &AnyPool, org_id: &str, user_id: &str, role: &str) {
+    sqlx::query(
+        "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2::uuid, $3, $4)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(org_id)
+    .bind(user_id)
+    .bind(role)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|error| panic!("seed org member {user_id}: {error}"));
+}
+
+/// Replace every generated id in `text` with a stable label so an observed
+/// transcript can be compared against a literal expectation.
+fn relabel(text: String, labels: &[(&str, &str)]) -> String {
+    labels.iter().fold(text, |text, (id, label)| text.replace(id, label))
+}
+
+/// Every commercial team-management endpoint other than the workspace pair
+/// (team CRUD, team membership, and team executor enrollment) through the
+/// served `platform_router` of the production hosted boot, over the production
+/// catalog (`teams`, `team_members`, `executor_team_authorizations`,
+/// `managed_executors` and `org_members` forced-RLS through the platform tenant
+/// registry) and the genuine non-owner request serving pool.
+///
+/// Before the platform port these handlers ran on the serving pool without a
+/// signed org context: the team list answered `[]`, team creation failed the
+/// row-security WITH CHECK, and every team-scoped endpoint answered 404 at the
+/// team guard. Now an org admin drives the whole lifecycle for its own org, and
+/// org B's admin, addressing org A's team, members and executor enrollment
+/// through org B's routes, reads and changes nothing (404 throughout, no audit
+/// row); the request pool with no org context sees none of the rows, and org
+/// B's signed context can neither see nor change org A's.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_server_team_management_manages_teams_members_and_executors_in_the_signed_org_context()
+{
+    let mut log = TestLog::new("team-management-teams-members-executors-signed-org-context");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedteams_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    let (app, cell) = boot_unified_app(&url, &names).await;
+    let serving_user: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&cell.state.pool)
+        .await
+        .expect("inspect the serving identity");
+    assert_eq!(
+        serving_user, names.request,
+        "the served platform_router must run over the request-role serving pool"
+    );
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let admin_a = create_user(&seed, &format!("tm-a-{suffix}@hb.test")).await;
+    let mate_a = create_user(&seed, &format!("tm-mate-{suffix}@hb.test")).await;
+    let admin_b = create_user(&seed, &format!("tm-b-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-tm-a-{suffix}"), &admin_a).await;
+    let org_b = create_org(&seed, &format!("hb-tm-b-{suffix}"), &admin_b).await;
+    add_org_member(&seed, &org_a, &mate_a, "operator").await;
+    let team_b = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &seed,
+        &org_b,
+        &admin_b,
+        &team_b,
+        "Beta",
+        &format!("tm-beta-{suffix}"),
+        "active",
+    )
+    .await;
+    let exec_a = add_executor(&seed, &org_a).await;
+    let exec_b = add_executor(&seed, &org_b).await;
+    let bearer_a = bearer_for(&admin_a, "tm-a@hb.test");
+    let bearer_b = bearer_for(&admin_b, "tm-b@hb.test");
+
+    let teams = |org: &str| format!("/api/v1/orgs/{org}/teams");
+    let team = |org: &str, team: &str| format!("/api/v1/orgs/{org}/teams/{team}");
+    let members = |org: &str, team: &str| format!("/api/v1/orgs/{org}/teams/{team}/members");
+    let member = |org: &str, team: &str, user: &str| {
+        format!("/api/v1/orgs/{org}/teams/{team}/members/{user}")
+    };
+    let executors = |org: &str, team: &str| format!("/api/v1/orgs/{org}/teams/{team}/executors");
+    let executor = |org: &str, team: &str, executor: &str| {
+        format!("/api/v1/orgs/{org}/teams/{team}/executors/{executor}")
+    };
+    let json = |body: &str| Some(body.to_string());
+
+    // Org A's admin creates the team; its id is generated by the server.
+    let created = served_call(
+        &app,
+        "POST",
+        teams(&org_a),
+        &bearer_a,
+        json(r#"{"name":"Alpha Team"}"#),
+    )
+    .await;
+    let team_a = created
+        .split_once(' ')
+        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+        .and_then(|body| body["id"].as_str().map(str::to_string))
+        // A URL-safe stand-in keeps the transcript going when creation fails.
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut observed = vec![format!("a creates alpha: {created}")];
+    for (label, method, uri, bearer, body) in [
+        (
+            "a creates a duplicate slug",
+            "POST",
+            teams(&org_a),
+            &bearer_a,
+            json(r#"{"name":"Alpha  Team!"}"#),
+        ),
+        ("a lists a", "GET", teams(&org_a), &bearer_a, None),
+        (
+            "a renames alpha",
+            "PATCH",
+            team(&org_a, &team_a),
+            &bearer_a,
+            json(r#"{"name":"Alpha Renamed"}"#),
+        ),
+        (
+            "a adds mate",
+            "POST",
+            members(&org_a, &team_a),
+            &bearer_a,
+            json(&format!(r#"{{"userId":"{mate_a}","role":"viewer"}}"#)),
+        ),
+        (
+            "a adds b's admin",
+            "POST",
+            members(&org_a, &team_a),
+            &bearer_a,
+            json(&format!(r#"{{"userId":"{admin_b}"}}"#)),
+        ),
+        (
+            "a promotes mate",
+            "PATCH",
+            member(&org_a, &team_a, &mate_a),
+            &bearer_a,
+            json(r#"{"role":"team_admin"}"#),
+        ),
+        (
+            "a lists members",
+            "GET",
+            members(&org_a, &team_a),
+            &bearer_a,
+            None,
+        ),
+        ("a lists a again", "GET", teams(&org_a), &bearer_a, None),
+        (
+            "a lists executors",
+            "GET",
+            executors(&org_a, &team_a),
+            &bearer_a,
+            None,
+        ),
+        (
+            "a enrolls exec-a",
+            "POST",
+            executor(&org_a, &team_a, &exec_a),
+            &bearer_a,
+            None,
+        ),
+        (
+            "a enrolls exec-a again",
+            "POST",
+            executor(&org_a, &team_a, &exec_a),
+            &bearer_a,
+            None,
+        ),
+        (
+            "a lists executors after enroll",
+            "GET",
+            executors(&org_a, &team_a),
+            &bearer_a,
+            None,
+        ),
+        // Org B's admin addresses org A's team through org B's routes.
+        ("b lists b", "GET", teams(&org_b), &bearer_b, None),
+        (
+            "b renames alpha",
+            "PATCH",
+            team(&org_b, &team_a),
+            &bearer_b,
+            json(r#"{"name":"Pwned"}"#),
+        ),
+        (
+            "b lists alpha members",
+            "GET",
+            members(&org_b, &team_a),
+            &bearer_b,
+            None,
+        ),
+        (
+            "b adds itself to alpha",
+            "POST",
+            members(&org_b, &team_a),
+            &bearer_b,
+            json(&format!(r#"{{"userId":"{admin_b}"}}"#)),
+        ),
+        (
+            "b demotes mate",
+            "PATCH",
+            member(&org_b, &team_a, &mate_a),
+            &bearer_b,
+            json(r#"{"role":"viewer"}"#),
+        ),
+        (
+            "b removes mate",
+            "DELETE",
+            member(&org_b, &team_a, &mate_a),
+            &bearer_b,
+            None,
+        ),
+        (
+            "b lists alpha executors",
+            "GET",
+            executors(&org_b, &team_a),
+            &bearer_b,
+            None,
+        ),
+        (
+            "b enrolls exec-b for alpha",
+            "POST",
+            executor(&org_b, &team_a, &exec_b),
+            &bearer_b,
+            None,
+        ),
+        (
+            "b revokes exec-a from alpha",
+            "DELETE",
+            executor(&org_b, &team_a, &exec_a),
+            &bearer_b,
+            None,
+        ),
+        (
+            "b deletes alpha",
+            "DELETE",
+            team(&org_b, &team_a),
+            &bearer_b,
+            None,
+        ),
+        ("b lists a", "GET", teams(&org_a), &bearer_b, None),
+        (
+            "b lists beta members",
+            "GET",
+            members(&org_b, &team_b),
+            &bearer_b,
+            None,
+        ),
+    ] {
+        observed.push(format!(
+            "{label}: {}",
+            served_call(&app, method, uri, bearer, body).await
+        ));
+    }
+
+    // The serving pool itself, while org A's team, membership and enrollment
+    // are live: no org context sees no row, and org B's signed context sees
+    // only org B's rows and can change none of org A's.
+    let mut unsigned = Vec::new();
+    for relation in ["teams", "team_members", "executor_team_authorizations"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {relation}"))
+            .fetch_one(&cell.state.pool)
+            .await
+            .unwrap_or_else(|error| panic!("unsigned {relation} count: {error}"));
+        unsigned.push(format!("{relation}={count}"));
+    }
+    let mut signed_b = ah_platform_api::security::begin_org_tx(
+        &cell.state.pool,
+        &cell.state.org_context_signer,
+        &org_b,
+    )
+    .await
+    .expect("begin org B's signed transaction");
+    let b_sees_teams: Vec<String> = sqlx::query_scalar("SELECT CAST(id AS TEXT) FROM teams")
+        .fetch_all(&mut *signed_b)
+        .await
+        .expect("org B's signed team read");
+    let b_sees_members: Vec<String> = sqlx::query_scalar("SELECT user_id FROM team_members")
+        .fetch_all(&mut *signed_b)
+        .await
+        .expect("org B's signed member read");
+    let b_sees_enrollments: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM executor_team_authorizations")
+            .fetch_one(&mut *signed_b)
+            .await
+            .expect("org B's signed enrollment read");
+    let mut b_changes = Vec::new();
+    for (what, sql) in [
+        (
+            "renames alpha",
+            "UPDATE teams SET name = 'Pwned' WHERE id = $1",
+        ),
+        (
+            "removes alpha members",
+            "DELETE FROM team_members WHERE team_id = $1",
+        ),
+        (
+            "revokes alpha enrollments",
+            "DELETE FROM executor_team_authorizations WHERE team_id = $1",
+        ),
+    ] {
+        let changed = sqlx::query(sql)
+            .bind(&team_a)
+            .execute(&mut *signed_b)
+            .await
+            .map(|done| done.rows_affected());
+        b_changes.push(format!("{what}={changed:?}"));
+    }
+    signed_b.rollback().await.expect("rollback org B's probe");
+    observed.push(format!(
+        "unsigned {} | b sees teams={} members={} enrollments={b_sees_enrollments} | b {}",
+        unsigned.join(" "),
+        b_sees_teams == vec![team_b.clone()],
+        b_sees_members == vec![admin_b.clone()],
+        b_changes.join(" ")
+    ));
+
+    // Org A winds the team down again; each repeat reports the real outcome.
+    for (label, method, uri, body) in [
+        (
+            "a revokes exec-a",
+            "DELETE",
+            executor(&org_a, &team_a, &exec_a),
+            None,
+        ),
+        (
+            "a revokes exec-a again",
+            "DELETE",
+            executor(&org_a, &team_a, &exec_a),
+            None,
+        ),
+        (
+            "a removes mate",
+            "DELETE",
+            member(&org_a, &team_a, &mate_a),
+            None,
+        ),
+        (
+            "a removes mate again",
+            "DELETE",
+            member(&org_a, &team_a, &mate_a),
+            None,
+        ),
+        (
+            "a promotes removed mate",
+            "PATCH",
+            member(&org_a, &team_a, &mate_a),
+            json(r#"{"role":"member"}"#),
+        ),
+        (
+            "a lists members at the end",
+            "GET",
+            members(&org_a, &team_a),
+            None,
+        ),
+    ] {
+        observed.push(format!(
+            "{label}: {}",
+            served_call(&app, method, uri, &bearer_a, body).await
+        ));
+    }
+
+    let stored_teams: Vec<String> = sqlx::query_scalar(
+        "SELECT CAST(org_id AS TEXT) || ':' || id || ':' || name || ':' || status \
+         FROM teams ORDER BY org_id = $1::uuid DESC",
+    )
+    .bind(&org_a)
+    .fetch_all(&seed)
+    .await
+    .expect("inspect stored teams");
+    let stored_members: Vec<String> = sqlx::query_scalar(
+        "SELECT team_id || ':' || user_id || ':' || role || ':' || status \
+         FROM team_members ORDER BY team_id = $1 DESC",
+    )
+    .bind(&team_a)
+    .fetch_all(&seed)
+    .await
+    .expect("inspect stored team members");
+    let stored_enrollments: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM executor_team_authorizations")
+            .fetch_one(&seed)
+            .await
+            .expect("count stored enrollments");
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT target || ':' || operator_id || ':' || action FROM admin_audit_log ORDER BY id",
+    )
+    .fetch_all(&seed)
+    .await
+    .expect("inspect the audit trail");
+    observed.push(format!(
+        "stored teams={stored_teams:?} members={stored_members:?} \
+         enrollments={stored_enrollments} audited={audited:?}"
+    ));
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| {
+            relabel(
+                line,
+                &[
+                    (&team_a, "<team-a>"),
+                    (&team_b, "<team-b>"),
+                    (&org_a, "<org-a>"),
+                    (&org_b, "<org-b>"),
+                    (&admin_a, "<admin-a>"),
+                    (&admin_b, "<admin-b>"),
+                    (&mate_a, "<mate-a>"),
+                    (&exec_a, "<exec-a>"),
+                    (&exec_b, "<exec-b>"),
+                    (&suffix, "<sfx>"),
+                ],
+            )
+        })
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+
+    drop(seed);
+    cell.shutdown().await.expect("hosted cell structured shutdown");
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    let team_json = |name: &str, count: u32| {
+        format!(
+            r#"{{"id":"<team-a>","name":"{name}","slug":"alpha-team","status":"active","memberCount":{count}}}"#
+        )
+    };
+    let mate_json = |role: &str| {
+        format!(
+            r#"{{"userId":"<mate-a>","email":"tm-mate-<sfx>@hb.test","name":"Hosted Boot User","role":"{role}"}}"#
+        )
+    };
+    let exec_json = |scope: &str| {
+        format!(
+            r#"[{{"id":"<exec-a>","name":null,"machineClass":"standard","region":"us-east","status":"running","scope":"{scope}"}}]"#
+        )
+    };
+    let not_found = |message: &str| format!(r#"404 {{"error":"not_found","message":"{message}"}}"#);
+    let no_team = not_found("team not found in this organization");
+    let no_enrollment = not_found("no such executor enrollment for this team");
+    let no_member = not_found("user is not a member of this team");
+    assert_eq!(
+        observed,
+        vec![
+            format!("a creates alpha: 201 {}", team_json("Alpha Team", 0)),
+            "a creates a duplicate slug: 409 {\"error\":\"conflict\",\"message\":\"a team with \
+             slug 'alpha-team' already exists in this organization\"}"
+                .to_string(),
+            format!("a lists a: 200 [{}]", team_json("Alpha Team", 0)),
+            format!("a renames alpha: 200 {}", team_json("Alpha Renamed", 0)),
+            format!("a adds mate: 200 {}", mate_json("viewer")),
+            "a adds b's admin: 400 {\"error\":\"bad_request\",\"message\":\"user is not a \
+             member of this organization\"}"
+                .to_string(),
+            format!("a promotes mate: 200 {}", mate_json("team_admin")),
+            format!("a lists members: 200 [{}]", mate_json("team_admin")),
+            format!("a lists a again: 200 [{}]", team_json("Alpha Renamed", 1)),
+            format!("a lists executors: 200 {}", exec_json("org")),
+            "a enrolls exec-a: 204 ".to_string(),
+            "a enrolls exec-a again: 204 ".to_string(),
+            format!("a lists executors after enroll: 200 {}", exec_json("team")),
+            "b lists b: 200 [{\"id\":\"<team-b>\",\"name\":\"Beta\",\"slug\":\"tm-beta-<sfx>\",\
+             \"status\":\"active\",\"memberCount\":1}]"
+                .to_string(),
+            format!("b renames alpha: {no_team}"),
+            format!("b lists alpha members: {no_team}"),
+            format!("b adds itself to alpha: {no_team}"),
+            format!("b demotes mate: {no_team}"),
+            format!("b removes mate: {no_team}"),
+            format!("b lists alpha executors: {no_team}"),
+            format!("b enrolls exec-b for alpha: {no_team}"),
+            format!("b revokes exec-a from alpha: {no_enrollment}"),
+            format!("b deletes alpha: {no_team}"),
+            "b lists a: 403 {\"error\":\"forbidden\",\"message\":\"Not a member of this \
+             organization\"}"
+                .to_string(),
+            "b lists beta members: 200 [{\"userId\":\"<admin-b>\",\"email\":\
+             \"tm-b-<sfx>@hb.test\",\"name\":\"Hosted Boot User\",\"role\":\"member\"}]"
+                .to_string(),
+            "unsigned teams=0 team_members=0 executor_team_authorizations=0 | b sees teams=true \
+             members=true enrollments=0 | b renames alpha=Ok(0) removes alpha members=Ok(0) \
+             revokes alpha enrollments=Ok(0)"
+                .to_string(),
+            "a revokes exec-a: 204 ".to_string(),
+            format!("a revokes exec-a again: {no_enrollment}"),
+            "a removes mate: 204 ".to_string(),
+            format!("a removes mate again: {no_member}"),
+            format!("a promotes removed mate: {no_member}"),
+            "a lists members at the end: 200 []".to_string(),
+            "stored teams=[\"<org-a>:<team-a>:Alpha Renamed:active\", \
+             \"<org-b>:<team-b>:Beta:active\"] \
+             members=[\"<team-a>:<mate-a>:team_admin:removed\", \
+             \"<team-b>:<admin-b>:member:active\"] enrollments=0 \
+             audited=[\"<org-a>:<admin-a>:team_created\", \
+             \"<org-a>:<admin-a>:team_renamed\", \"<org-a>:<admin-a>:team_member_added\", \
+             \"<org-a>:<admin-a>:team_member_role_changed\", \
+             \"<org-a>:<admin-a>:executor_enrolled_for_team\", \
+             \"<org-a>:<admin-a>:executor_enrolled_for_team\", \
+             \"<org-a>:<admin-a>:executor_enrollment_revoked\", \
+             \"<org-a>:<admin-a>:team_member_removed\"]"
+                .to_string(),
+        ],
+        "the served team-management endpoints must work for their own org and isolate every \
+         other org at the database"
+    );
+}
+
+/// The stored status of `team_id` and the number of audited team deletes, read
+/// through the migration identity.
+async fn team_delete_state(seed: &AnyPool, team_id: &str) -> String {
+    let status: String = sqlx::query_scalar("SELECT status FROM teams WHERE id = $1")
+        .bind(team_id)
+        .fetch_one(seed)
+        .await
+        .expect("inspect the stored team");
+    let audited: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM admin_audit_log WHERE action = 'team_deleted'")
+            .fetch_one(seed)
+            .await
+            .expect("count audited deletes");
+    format!("status={status} audited={audited}")
+}
+
+/// `DELETE /api/v1/orgs/{org}/teams/{team}` through the served
+/// `platform_router` over the production catalog: org A's admin really
+/// soft-deletes org A's team (the row is `deleted`, the team leaves the list,
+/// a repeat and a rename are 404), while org B's admin, addressing the same
+/// team through org B's route, gets a 404 — not a 204 — and neither the row nor
+/// the audit trail changes.
+///
+/// This pins the failure mode a half-port would introduce: with only the team
+/// guard in the signed context and the soft-delete UPDATE left on the bare
+/// serving pool, the UPDATE matches no row under forced RLS, and a handler
+/// that ignores the row count answers 204 and audits a delete that never
+/// happened.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_server_team_management_delete_team_really_deletes_in_the_signed_org_context() {
+    let mut log = TestLog::new("team-management-delete-team-signed-org-context");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedteamdelete_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    let (app, cell) = boot_unified_app(&url, &names).await;
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let admin_a = create_user(&seed, &format!("td-a-{suffix}@hb.test")).await;
+    let admin_b = create_user(&seed, &format!("td-b-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-td-a-{suffix}"), &admin_a).await;
+    let org_b = create_org(&seed, &format!("hb-td-b-{suffix}"), &admin_b).await;
+    let team_a = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &seed,
+        &org_a,
+        &admin_a,
+        &team_a,
+        "Doomed",
+        &format!("td-doomed-{suffix}"),
+        "active",
+    )
+    .await;
+    let bearer_a = bearer_for(&admin_a, "td-a@hb.test");
+    let bearer_b = bearer_for(&admin_b, "td-b@hb.test");
+    let teams = |org: &str| format!("/api/v1/orgs/{org}/teams");
+    let team = |org: &str| format!("/api/v1/orgs/{org}/teams/{team_a}");
+
+    let mut observed = vec![format!(
+        "b deletes a's team via b: {}",
+        served_call(&app, "DELETE", team(&org_b), &bearer_b, None).await
+    )];
+    observed.push(format!(
+        "after b: {}",
+        team_delete_state(&seed, &team_a).await
+    ));
+    observed.push(format!(
+        "a deletes: {}",
+        served_call(&app, "DELETE", team(&org_a), &bearer_a, None).await
+    ));
+    observed.push(format!(
+        "after a: {}",
+        team_delete_state(&seed, &team_a).await
+    ));
+    for (label, method, uri, body) in [
+        ("a lists a", "GET", teams(&org_a), None),
+        ("a deletes again", "DELETE", team(&org_a), None),
+        (
+            "a renames the deleted team",
+            "PATCH",
+            team(&org_a),
+            Some(r#"{"name":"Revived"}"#.to_string()),
+        ),
+        (
+            "a lists the deleted team's members",
+            "GET",
+            format!("{}/members", team(&org_a)),
+            None,
+        ),
+    ] {
+        observed.push(format!(
+            "{label}: {}",
+            served_call(&app, method, uri, &bearer_a, body).await
+        ));
+    }
+    observed.push(format!(
+        "at the end: {}",
+        team_delete_state(&seed, &team_a).await
+    ));
+    log.record(format!("observed={observed:#?}"));
+
+    drop(seed);
+    cell.shutdown().await.expect("hosted cell structured shutdown");
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    let no_team = r#"404 {"error":"not_found","message":"team not found in this organization"}"#;
+    assert_eq!(
+        observed,
+        vec![
+            format!("b deletes a's team via b: {no_team}"),
+            "after b: status=active audited=0".to_string(),
+            "a deletes: 204 ".to_string(),
+            "after a: status=deleted audited=1".to_string(),
+            "a lists a: 200 []".to_string(),
+            format!("a deletes again: {no_team}"),
+            format!("a renames the deleted team: {no_team}"),
+            format!("a lists the deleted team's members: {no_team}"),
+            "at the end: status=deleted audited=1".to_string(),
+        ],
+        "a team delete must really delete the org's own team and must be a 404, never a \
+         silent 204, for any other org's team"
     );
 }
