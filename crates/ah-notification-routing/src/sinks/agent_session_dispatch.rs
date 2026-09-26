@@ -1,0 +1,179 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The [`AgentSessionDispatch`] trait — the abstraction boundary between
+//! the [`AgentSessionSink`](crate::sinks::agent_session::AgentSessionSink)
+//! and whatever machinery knows **which agent session a notification
+//! belongs to, and whether a monitor is currently draining its queue**.
+//!
+//! ## Why a trait
+//!
+//! Exactly the reason [`ChatSessionDispatch`] is one: the sink needs two
+//! lookups the notification subsystem has no business owning —
+//!
+//!   * "which agent session belongs to this recipient?", and
+//!   * "is a monitor attached to it right now?"
+//!
+//! — and the component that can answer them is the session bootstrap that
+//! starts one monitor per session and advertises it in the agent's
+//! environment (`specs/Agent-Notification-Channel.md` § Lifecycle), which
+//! lands with M2.  Keeping the boundary a trait means M1 ships the sink
+//! and its admission policy with a test double, and M2 wires the real
+//! resolver behind it without touching the sink.
+//!
+//! ## Why the target is never read from the notification
+//!
+//! [`AgentSessionDispatch::attached_monitor`] takes the *authenticated*
+//! `org_id` and the recipient id, and the implementation is required to
+//! resolve the session from the session record.  A notification that could
+//! name its own destination session would be a cross-tenant delivery
+//! primitive — the same defect this campaign found in nine chat-install
+//! endpoints, where the target organization was read from the request
+//! instead of the authenticated context.
+//!
+//! [`ChatSessionDispatch`]: crate::sinks::chat_session_dispatch::ChatSessionDispatch
+
+use crate::agent_event::{EventId, NewEvent};
+use crate::agent_event_queue::{AgentEventQueue, QueueError};
+use crate::sinks::chat_session_dispatch::DispatchError;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+/// A live agent session with a monitor draining its queue.
+///
+/// Returned by [`AgentSessionDispatch::attached_monitor`]; `None` from that
+/// call means "no monitor attached", which the sink reports as
+/// [`SinkError::Unavailable`](crate::sink::SinkError::Unavailable) so the
+/// router falls through to the operator's usual channels.  An unattended
+/// session degrades to human sinks rather than dropping events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedMonitor {
+    /// The agent-harbor session id whose queue the monitor drains.
+    pub session_id: String,
+    /// Tenant the session belongs to, taken from the session record.  The
+    /// sink compares it against the notification's `org_id` and refuses a
+    /// mismatch, so a buggy resolver cannot cross tenants silently.
+    pub org_id: String,
+}
+
+/// The dispatch surface [`AgentSessionSink`] consults.
+///
+/// [`AgentSessionSink`]: crate::sinks::agent_session::AgentSessionSink
+#[async_trait]
+pub trait AgentSessionDispatch: Send + Sync {
+    /// Resolve the agent session for `(org_id, recipient_id)` when a
+    /// monitor is attached to it.
+    ///
+    /// `Ok(None)` means no monitor is attached — not an error.  A session
+    /// whose monitor died is a normal state: the sink becomes unavailable,
+    /// the router fails over, and a replacement monitor may attach later
+    /// with `--since`.
+    async fn attached_monitor(
+        &self,
+        org_id: &str,
+        recipient_id: &str,
+    ) -> Result<Option<AttachedMonitor>, DispatchError>;
+
+    /// Append `event` to the monitored session's queue, returning the id
+    /// the queue assigned so the sink can address it for retraction.
+    async fn publish_event(
+        &self,
+        monitor: &AttachedMonitor,
+        event: NewEvent,
+    ) -> Result<EventId, DispatchError>;
+
+    /// Mark a previously published event retracted.
+    async fn retract_event(
+        &self,
+        monitor: &AttachedMonitor,
+        id: EventId,
+    ) -> Result<(), DispatchError>;
+
+    /// Quick health probe used by the sink's `is_available()`.
+    async fn is_available(&self) -> bool {
+        true
+    }
+}
+
+/// Production dispatch: appends to a real [`AgentEventQueue`].
+///
+/// **Honesty note, M1.** [`Self::attached_monitor`] always returns
+/// `Ok(None)`, because the component that knows which session a recipient
+/// is and whether a monitor is attached to it is the session bootstrap
+/// that M2 introduces along with `ah agent monitor`.  Until then a route
+/// pointing at [`SinkKind::AgentSession`](crate::model::SinkKind::AgentSession)
+/// reports `Unavailable` for every delivery and the router falls through
+/// to the human sinks — which is the correct failing-closed behaviour for
+/// a channel whose spec says an agent whose delivery tier is unknown falls
+/// back to human sinks.
+///
+/// The publish path is *not* stubbed: once a resolver hands this dispatch
+/// an [`AttachedMonitor`], events land in the persisted queue. That keeps
+/// the untested surface at M2's boundary to exactly the resolver, rather
+/// than to the resolver plus a write path nobody has run.
+pub struct ProductionAgentSessionDispatch {
+    queue: AgentEventQueue,
+}
+
+impl ProductionAgentSessionDispatch {
+    /// Build a dispatch over `queue`.
+    pub fn new(queue: AgentEventQueue) -> Self {
+        Self { queue }
+    }
+
+    /// The queue this dispatch appends to.
+    pub fn queue(&self) -> &AgentEventQueue {
+        &self.queue
+    }
+}
+
+/// Map a [`QueueError`] onto the dispatch error the sink understands.
+///
+/// An admission refusal is `Rejected`: the channel is default-deny and a
+/// kind that is not registered will never become registered by retrying.
+/// A tenancy mismatch is `Rejected` for the same reason, and everything
+/// else is `Internal`.
+fn map_queue_error(error: QueueError) -> DispatchError {
+    match error {
+        QueueError::Admission(inner) => DispatchError::Rejected(inner.to_string()),
+        QueueError::TenantMismatch { .. } => DispatchError::Rejected(error.to_string()),
+        QueueError::UnknownEvent { .. } => DispatchError::Rejected(error.to_string()),
+        other => DispatchError::Internal(other.to_string()),
+    }
+}
+
+#[async_trait]
+impl AgentSessionDispatch for ProductionAgentSessionDispatch {
+    async fn attached_monitor(
+        &self,
+        _org_id: &str,
+        _recipient_id: &str,
+    ) -> Result<Option<AttachedMonitor>, DispatchError> {
+        // See the type-level honesty note.
+        Ok(None)
+    }
+
+    async fn publish_event(
+        &self,
+        monitor: &AttachedMonitor,
+        event: NewEvent,
+    ) -> Result<EventId, DispatchError> {
+        self.queue
+            .append(&monitor.org_id, &monitor.session_id, event)
+            .await
+            .map(|stored| stored.id)
+            .map_err(map_queue_error)
+    }
+
+    async fn retract_event(
+        &self,
+        monitor: &AttachedMonitor,
+        id: EventId,
+    ) -> Result<(), DispatchError> {
+        self.queue
+            .retract(&monitor.org_id, &monitor.session_id, id)
+            .await
+            .map(|_| ())
+            .map_err(map_queue_error)
+    }
+}

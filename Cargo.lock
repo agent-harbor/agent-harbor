@@ -2494,6 +2494,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonschema 0.29.1",
+ "proptest",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -7,7 +7,7 @@
 
 use ah_notification_routing::{
     FanoutMode, MatchFilter, NewNotificationRoute, NotificationStore, OwnerScope, SinkKind,
-    store::MIGRATION_SQL,
+    store::{MIGRATION_0002_SQL, MIGRATION_SQL},
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Executor, Row};
@@ -67,6 +67,35 @@ async fn open_pool(path: &std::path::Path) -> sqlx::SqlitePool {
 }
 
 async fn assert_current_schema(pool: &sqlx::SqlitePool) {
+    // 0002's additions: the trust label on every notification and the
+    // agent session queue.  Asserted here rather than only in the runner so
+    // a database that reached the current schema by the *upgrade* path and
+    // one that reached it from empty are held to the same catalog.
+    let notification_columns = columns_of(pool, "notifications").await;
+    assert!(
+        notification_columns.iter().any(|column| column == "trust"),
+        "notifications is missing the trust column: {notification_columns:?}"
+    );
+    let event_columns = columns_of(pool, "agent_session_events").await;
+    assert_eq!(
+        event_columns,
+        vec![
+            "org_id",
+            "session_id",
+            "id",
+            "ts",
+            "kind",
+            "severity",
+            "source",
+            "summary",
+            "follow_up",
+            "trust",
+            "correlation_id",
+            "retracted",
+        ],
+        "agent_session_events schema drifted"
+    );
+
     for table in ["notifications", "notification_routes"] {
         let columns: Vec<String> = sqlx::query(&format!("PRAGMA table_info({table})"))
             .fetch_all(pool)
@@ -110,6 +139,16 @@ async fn assert_current_schema(pool: &sqlx::SqlitePool) {
     .await
     .expect("inspect notification delivery foreign key");
     assert_eq!(delivery_fk, "notifications");
+}
+
+async fn columns_of(pool: &sqlx::SqlitePool, table: &str) -> Vec<String> {
+    sqlx::query(&format!("PRAGMA table_info({table})"))
+        .fetch_all(pool)
+        .await
+        .unwrap_or_else(|error| panic!("inspect {table}: {error}"))
+        .iter()
+        .map(|row| row.get("name"))
+        .collect()
 }
 
 async fn schema_snapshot(pool: &sqlx::SqlitePool) -> Vec<(String, String, String, String)> {
@@ -177,13 +216,18 @@ fn sample_route() -> NewNotificationRoute {
 async fn fresh_database_receives_the_pinned_genesis_schema() {
     let mut log = TestLog::new("notification-genesis-snapshot");
     let temp = tempfile::tempdir().expect("create notification migration tempdir");
-    let pool = open_pool(&temp.path().join("fresh.sqlite")).await;
-    let store = NotificationStore::new(pool.clone());
-    store.run_migrations().await.expect("apply genesis schema to a fresh database");
-    store.run_migrations().await.expect("genesis migration is idempotent");
-    assert_current_schema(&pool).await;
 
-    let actual = pinned_format_snapshot(&pool).await;
+    // The equivalence proof is about the *genesis file*, so it compares the
+    // genesis file applied alone — the same way `migration_policy.rs`
+    // compares `genesis_only(&SQLITE_MIGRATOR)` against its chain snapshot.
+    // Running the whole runner here instead would make the pinned snapshot
+    // drift with every forward migration, i.e. would delete the proof the
+    // fixture exists to keep.
+    let genesis_pool = open_pool(&temp.path().join("genesis-only.sqlite")).await;
+    let mut connection = genesis_pool.acquire().await.expect("acquire genesis connection");
+    connection.execute(MIGRATION_SQL).await.expect("apply the genesis file alone");
+    drop(connection);
+    let actual = pinned_format_snapshot(&genesis_pool).await;
     let expected = include_str!("fixtures/chain-schema.snapshot");
     log.record(&actual);
     assert_eq!(
@@ -191,7 +235,71 @@ async fn fresh_database_receives_the_pinned_genesis_schema() {
         "genesis notification schema no longer matches the pinned schema of the retired \
          0001+0002 history; the genesis file is immutable, append a new migration instead"
     );
+
+    // And a fresh database driven through the runner lands on the *current*
+    // schema — genesis plus every forward migration — idempotently.
+    let pool = open_pool(&temp.path().join("fresh.sqlite")).await;
+    let store = NotificationStore::new(pool.clone());
+    store.run_migrations().await.expect("apply the schema to a fresh database");
+    store.run_migrations().await.expect("migration is idempotent");
+    assert_current_schema(&pool).await;
     log.record("fresh database matched the pinned chain schema snapshot");
+}
+
+/// A database written by a binary that predates 0002 is upgraded in place,
+/// keeping its rows, rather than refused or recreated.
+#[tokio::test]
+async fn genesis_only_database_is_upgraded_to_the_current_schema() {
+    let mut log = TestLog::new("notification-forward-migration");
+    let temp = tempfile::tempdir().expect("create notification migration tempdir");
+    let pool = open_pool(&temp.path().join("genesis.sqlite")).await;
+    let mut connection = pool.acquire().await.expect("acquire genesis connection");
+    connection.execute(MIGRATION_SQL).await.expect("apply the genesis file alone");
+    drop(connection);
+
+    // A notification row written before `trust` existed.
+    let notification_id = uuid::Uuid::now_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO notifications (
+            id, org_id, recipient_kind, recipient_id, kind, urgency,
+            source_kind, source_ref, payload, expect_response, state, created_at
+        ) VALUES (?, 'org-existing', 'user', 'user-existing', 'General', 'Medium',
+                  'infrastructure', NULL, ?, 0, 'pending', '2026-07-22T00:00:00Z')
+        "#,
+    )
+    .bind(notification_id.to_string())
+    .bind(
+        serde_json::to_vec(&serde_json::json!({
+            "title": "before trust existed",
+            "body": null,
+            "body_format": "text",
+            "attachments": [],
+            "extras": null
+        }))
+        .expect("serialize payload"),
+    )
+    .execute(&pool)
+    .await
+    .expect("insert pre-0002 notification");
+
+    let store = NotificationStore::new(pool.clone());
+    store.run_migrations().await.expect("upgrade a genesis-only database");
+    store.run_migrations().await.expect("upgrade is idempotent");
+    assert_current_schema(&pool).await;
+
+    let trust: String = sqlx::query_scalar("SELECT trust FROM notifications WHERE id = ?")
+        .bind(notification_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("read the backfilled trust label");
+    assert_eq!(
+        trust, "external",
+        "a row written before the label existed must read back as External: \
+         an unaudited producer is treated as quoting hostile content, not as \
+         substrate-generated"
+    );
+    log.record("genesis-only database upgraded and backfilled fail-closed");
 }
 
 #[tokio::test]
@@ -255,6 +363,10 @@ async fn malformed_current_schema_is_rejected_without_mutation() {
         .execute(MIGRATION_SQL)
         .await
         .expect("apply genesis notification schema");
+    connection
+        .execute(MIGRATION_0002_SQL)
+        .await
+        .expect("apply the forward migration");
     connection
         .execute("DROP INDEX notification_routes_tenant")
         .await

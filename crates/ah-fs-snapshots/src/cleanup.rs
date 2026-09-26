@@ -37,7 +37,7 @@ use ah_local_db::quarantine::QuarantineStore;
 use ah_local_db::resource_intents::{ResourceIntentState, ResourceIntentStore};
 use ah_notification_routing::model::{
     ContentFormat, DeliveryState, NewNotification, NotificationKind, NotificationPayload,
-    NotificationRecipient, NotificationSource, ResponsePayload, Urgency,
+    NotificationRecipient, NotificationSource, ResponsePayload, Trust, Urgency,
 };
 use ah_notification_routing::store::NotificationStore;
 use ah_notification_routing::{
@@ -555,6 +555,7 @@ pub fn new_cleanup_notification(
         source: NotificationSource::Infrastructure {
             component: "resource-reaper".to_string(),
         },
+        trust: Trust::Substrate,
         payload: candidates_to_payload(scope, candidates),
         expect_response: true,
         response_schema: Some(cleanup_response_schema()),

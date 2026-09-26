@@ -171,6 +171,7 @@ async fn publish_and_await_resolves_on_respond() {
         source: NotificationSource::Infrastructure {
             component: "tests".to_string(),
         },
+        trust: ah_notification_routing::model::Trust::External,
         payload: NotificationPayload {
             title: "approve please".to_string(),
             body: Some("body".to_string()),
@@ -479,6 +480,7 @@ async fn ttl_expiry_cancels_await() {
         source: NotificationSource::Infrastructure {
             component: "tests".to_string(),
         },
+        trust: ah_notification_routing::model::Trust::External,
         payload: NotificationPayload {
             title: "soon-to-expire".to_string(),
             body: None,

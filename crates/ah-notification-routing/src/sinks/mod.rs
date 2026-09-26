@@ -6,6 +6,10 @@
 //! Through A.7 the crate ships:
 //!   * [`WebUiInboxSink`] (A.2) — default sink, writes to the
 //!     notifications inbox.
+//!   * [`AgentSessionSink`] (Agent-Notification-Channel M1) — appends one
+//!     typed event to a coding agent session's queue via the
+//!     [`AgentSessionDispatch`] trait.  The only sink with a default-deny
+//!     admission policy, because an agent pays for every delivered line.
 //!   * [`ChatSessionSink`] (A.4) — injects an inbound message into the
 //!     recipient's active manager-agent chat session via the
 //!     [`ChatSessionDispatch`] trait.
@@ -16,6 +20,9 @@
 //!   * [`SmsSink`] (A.7) — SMS through a pluggable [`SmsProvider`]
 //!     (Twilio is the reference impl; tests use [`TestSmsProvider`]).
 
+pub mod agent_session;
+pub mod agent_session_dispatch;
+pub mod agent_session_test_dispatch;
 pub mod chat_session;
 pub mod chat_session_dispatch;
 pub mod chat_session_test_dispatch;
@@ -26,6 +33,11 @@ pub mod sms;
 pub mod webhook;
 pub mod webui_inbox;
 
+pub use agent_session::{AGENT_SESSION_SINK_ID, AgentSessionSink, event_kind_for};
+pub use agent_session_dispatch::{
+    AgentSessionDispatch, AttachedMonitor, ProductionAgentSessionDispatch,
+};
+pub use agent_session_test_dispatch::TestAgentSessionDispatch;
 pub use chat_session::{CHAT_SESSION_SINK_ID, ChatSessionSink};
 pub use chat_session_dispatch::{
     ActiveSession, ChatSessionDispatch, DispatchError, InjectedMessage, MessageRef,

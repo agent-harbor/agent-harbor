@@ -37,7 +37,7 @@ use std::path::PathBuf;
 use ah_local_db::TenantContext;
 use ah_notification_routing::model::{
     ContentFormat, NewNotification, NotificationKind, NotificationPayload, NotificationRecipient,
-    NotificationSource, Urgency,
+    NotificationSource, Trust, Urgency,
 };
 use ah_notification_routing::{
     BasicNotificationRouter, NotificationRouter, ResponsePayload, RouterError,
@@ -106,6 +106,7 @@ pub fn human_message_request(
             session_id: from_session.to_string(),
             script: "cross_agent_message".to_string(),
         },
+        trust: Trust::External,
         payload: NotificationPayload {
             title: format!("Message from {from_display}"),
             body: Some(body.to_string()),
