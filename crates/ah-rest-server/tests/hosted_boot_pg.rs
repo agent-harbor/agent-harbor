@@ -46,11 +46,18 @@
 //!     request and worker identities. It preserves the deployed O18 RLS error
 //!     as a negative control and makes a request-pool background enqueue fail.
 //!
-//! All four boot through the SAME shared forced-RLS path the production
+//!   * [`rest_server_team_management_moves_and_lists_workspaces_in_the_signed_org_context`]
+//!     (part e) — the commercial team-management workspace list and move reach
+//!     the product-owned `workspaces` relation (forced tenant RLS, converged by
+//!     ah-migrate) through the served `platform_router` in the signed org
+//!     context: own-org rows are listed and moved, another org's workspace and
+//!     team are invisible, and the serving pool sees no row without a context.
+//!
+//! All five boot through the SAME shared forced-RLS path the production
 //! `ah-rest-server` uses (`boot_prepared_hosted_serving_cell`
-//! — for (a)/(b) directly with the front-door wrap the server applies; for (c) the
-//! full `ah_rest_server::Server`). Parts (a)/(b) use `oneshot` for hermetic,
-//! deterministic request injection; parts (c)/(d) bind a real socket.
+//! — for (a)/(b)/(e) directly with the front-door wrap the server applies; for
+//! (c) the full `ah_rest_server::Server`). Parts (a)/(b)/(e) use `oneshot` for
+//! hermetic, deterministic request injection; parts (c)/(d) bind a real socket.
 //!
 //! PostgreSQL is mandatory: absence of `DATABASE_URL` panics. The canonical
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
@@ -5252,4 +5259,276 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     teardown(&admin, &names).await;
     admin.close().await;
     fixture.release().await;
+}
+
+// ============================================================================
+// OT7 team-management workspace list and move over the converged catalog.
+// ============================================================================
+
+/// Seed one workspace through the migration identity and return its id in the
+/// wire form (text).
+async fn seed_workspace(pool: &AnyPool, org_id: &str, name: &str) -> String {
+    sqlx::query_scalar(
+        "INSERT INTO workspaces (name, org_id) VALUES ($1, $2::uuid) \
+         RETURNING CAST(id AS TEXT)",
+    )
+    .bind(name)
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("seed workspace {name}: {error}"))
+}
+
+/// One request through the served app, rendered as `status body`.
+async fn served_call(
+    app: &Router,
+    method: &str,
+    uri: String,
+    bearer: &str,
+    body: Option<String>,
+) -> String {
+    let mut request = Request::builder().method(method).uri(uri).header("Authorization", bearer);
+    if body.is_some() {
+        request = request.header("content-type", "application/json");
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(body.map_or_else(Body::empty, Body::from)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    format!("{status} {}", String::from_utf8_lossy(&bytes))
+}
+
+/// The commercial team-management workspace list and move
+/// (`GET /api/v1/orgs/{org}/workspaces`,
+/// `PATCH /api/v1/orgs/{org}/workspaces/{id}/team`) through the served
+/// `platform_router` of the production hosted boot, over the production
+/// catalog (product and platform both in `public`, `workspaces` converged by
+/// ah-migrate to forced tenant RLS) and the genuine non-owner request serving
+/// pool.
+///
+/// Before the platform port both handlers ran on the serving pool without a
+/// signed org context: on this catalog the list answered `[]` and every move
+/// answered 404 (a move to a team already failed in the destination-team
+/// check, because `teams` is forced-RLS through the platform registry). Now an
+/// org admin lists and moves its own workspaces; another org's workspace and
+/// another org's team are 404; a non-member is refused; and the request pool
+/// with no org context, or signed for another org, sees and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_server_team_management_moves_and_lists_workspaces_in_the_signed_org_context() {
+    let mut log = TestLog::new("team-management-workspaces-signed-org-context");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedworkspaces_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    let (app, cell) = boot_unified_app(&url, &names).await;
+    let serving_user: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&cell.state.pool)
+        .await
+        .expect("inspect the serving identity");
+    assert_eq!(
+        serving_user, names.request,
+        "the served platform_router must run over the request-role serving pool"
+    );
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let user_a = create_user(&seed, &format!("ws-a-{suffix}@hb.test")).await;
+    let user_b = create_user(&seed, &format!("ws-b-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-ws-a-{suffix}"), &user_a).await;
+    let org_b = create_org(&seed, &format!("hb-ws-b-{suffix}"), &user_b).await;
+    let team_a = uuid::Uuid::new_v4().to_string();
+    let team_b = uuid::Uuid::new_v4().to_string();
+    create_team(
+        &seed,
+        &org_a,
+        &user_a,
+        &team_a,
+        "Workspace Alpha",
+        &format!("ws-alpha-{suffix}"),
+        "active",
+    )
+    .await;
+    create_team(
+        &seed,
+        &org_b,
+        &user_b,
+        &team_b,
+        "Workspace Beta",
+        &format!("ws-beta-{suffix}"),
+        "active",
+    )
+    .await;
+    let ws_a1 = seed_workspace(&seed, &org_a, &format!("ws-a-one-{suffix}")).await;
+    let ws_a2 = seed_workspace(&seed, &org_a, &format!("ws-a-two-{suffix}")).await;
+    let ws_b = seed_workspace(&seed, &org_b, &format!("ws-b-{suffix}")).await;
+    let bearer_a = bearer_for(&user_a, "ws-a@hb.test");
+    let bearer_b = bearer_for(&user_b, "ws-b@hb.test");
+
+    let list = |org: &str| format!("/api/v1/orgs/{org}/workspaces");
+    let move_uri =
+        |org: &str, workspace: &str| format!("/api/v1/orgs/{org}/workspaces/{workspace}/team");
+    let to_team = |team: &str| Some(format!(r#"{{"teamId":"{team}"}}"#));
+    let to_org_level = || Some(r#"{"teamId":null}"#.to_string());
+    let mut observed = vec![
+        format!(
+            "a lists a: {}",
+            served_call(&app, "GET", list(&org_a), &bearer_a, None).await
+        ),
+        format!(
+            "a moves a-one to team-a: {}",
+            served_call(
+                &app,
+                "PATCH",
+                move_uri(&org_a, &ws_a1),
+                &bearer_a,
+                to_team(&team_a)
+            )
+            .await
+        ),
+        format!(
+            "a lists a after move: {}",
+            served_call(&app, "GET", list(&org_a), &bearer_a, None).await
+        ),
+        format!(
+            "a moves a-two to b's team: {}",
+            served_call(
+                &app,
+                "PATCH",
+                move_uri(&org_a, &ws_a2),
+                &bearer_a,
+                to_team(&team_b)
+            )
+            .await
+        ),
+        format!(
+            "a moves b's workspace: {}",
+            served_call(
+                &app,
+                "PATCH",
+                move_uri(&org_a, &ws_b),
+                &bearer_a,
+                to_org_level()
+            )
+            .await
+        ),
+        format!(
+            "a moves b's workspace via b: {}",
+            served_call(
+                &app,
+                "PATCH",
+                move_uri(&org_b, &ws_b),
+                &bearer_a,
+                to_org_level()
+            )
+            .await
+        ),
+        format!(
+            "a lists b: {}",
+            served_call(&app, "GET", list(&org_b), &bearer_a, None).await
+        ),
+        format!(
+            "b lists b: {}",
+            served_call(&app, "GET", list(&org_b), &bearer_b, None).await
+        ),
+    ];
+
+    // The serving pool itself: no org context sees no row; org B's signed
+    // context can neither see nor move org A's workspace.
+    let unsigned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspaces")
+        .fetch_one(&cell.state.pool)
+        .await
+        .expect("unsigned workspace count");
+    let mut signed_b = ah_platform_api::security::begin_org_tx(
+        &cell.state.pool,
+        &cell.state.org_context_signer,
+        &org_b,
+    )
+    .await
+    .expect("begin org B's signed transaction");
+    let b_sees: Vec<String> = sqlx::query_scalar("SELECT CAST(id AS TEXT) FROM workspaces")
+        .fetch_all(&mut *signed_b)
+        .await
+        .expect("org B's signed read");
+    let b_moves_a = sqlx::query("UPDATE workspaces SET team_id = $1 WHERE CAST(id AS TEXT) = $2")
+        .bind(&team_b)
+        .bind(&ws_a2)
+        .execute(&mut *signed_b)
+        .await
+        .map(|done| done.rows_affected());
+    signed_b.rollback().await.expect("rollback org B's probe");
+    observed.push(format!(
+        "unsigned count={unsigned} b sees={} b moves a-two={b_moves_a:?}",
+        b_sees == vec![ws_b.clone()]
+    ));
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT CAST(id AS TEXT) || ':' || COALESCE(team_id, 'org-level') \
+         FROM workspaces ORDER BY id",
+    )
+    .fetch_all(&seed)
+    .await
+    .expect("inspect stored workspaces");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_audit_log \
+         WHERE action = 'workspace_moved' AND target = $1 AND operator_id = $2",
+    )
+    .bind(&org_a)
+    .bind(&user_a)
+    .fetch_one(&seed)
+    .await
+    .expect("count audited moves");
+    observed.push(format!("stored={stored:?} moves audited={audited}"));
+    log.record(format!("observed={observed:#?}"));
+
+    drop(seed);
+    cell.shutdown().await.expect("hosted cell structured shutdown");
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    let a_listing = |team: &str| {
+        format!(
+            r#"200 [{{"id":"{ws_a1}","name":"ws-a-one-{suffix}","teamId":{team}}},{{"id":"{ws_a2}","name":"ws-a-two-{suffix}","teamId":null}}]"#
+        )
+    };
+    let not_found = |what: &str| {
+        format!(r#"404 {{"error":"not_found","message":"{what} not found in this organization"}}"#)
+    };
+    assert_eq!(
+        observed,
+        vec![
+            format!("a lists a: {}", a_listing("null")),
+            "a moves a-one to team-a: 204 ".to_string(),
+            format!(
+                "a lists a after move: {}",
+                a_listing(&format!("\"{team_a}\""))
+            ),
+            format!("a moves a-two to b's team: {}", not_found("team")),
+            format!("a moves b's workspace: {}", not_found("workspace")),
+            "a moves b's workspace via b: 403 {\"error\":\"forbidden\",\"message\":\"Not a \
+             member of this organization\"}"
+                .to_string(),
+            "a lists b: 403 {\"error\":\"forbidden\",\"message\":\"Not a member of this \
+             organization\"}"
+                .to_string(),
+            format!(r#"b lists b: 200 [{{"id":"{ws_b}","name":"ws-b-{suffix}","teamId":null}}]"#),
+            "unsigned count=0 b sees=true b moves a-two=Ok(0)".to_string(),
+            format!(
+                "stored=[\"{ws_a1}:{team_a}\", \"{ws_a2}:org-level\", \"{ws_b}:org-level\"] \
+                 moves audited=1"
+            ),
+        ],
+        "the served team-management workspace list and move must work for their own org and \
+         isolate every other org at the database"
+    );
 }

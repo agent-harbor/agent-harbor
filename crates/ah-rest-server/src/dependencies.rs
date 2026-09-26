@@ -152,6 +152,19 @@ const REAL_HOSTED_RESOURCE_INTENTS_REQUEST_PRIVILEGES: &str = "INSERT,SELECT,UPD
 const REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_PRIVILEGES: &str = "INSERT,SELECT";
 const REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES: &str = "last_seen:UPDATE";
 
+/// Exact effective table-level request privileges on `workspaces` (the
+/// Org-Team named groupings), sorted and comma-separated, and the exact
+/// column-level ACL as sorted comma-separated `column:PRIVILEGE` entries, held
+/// directly and without grant option by the request role. Its only hosted
+/// accessors, the platform team-management workspace list and move, read the
+/// org's rows and write only `team_id` in the signed org transaction; nothing
+/// hosted inserts or deletes one, so no role holds authority on
+/// `workspaces_id_seq` and no worker holds anything
+/// (`WORKSPACES_REQUEST_PRIVILEGES` and `WORKSPACES_REQUEST_COLUMN_PRIVILEGES`
+/// in `crates/ah-migrate/src/lib.rs`).
+const REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT";
+const REAL_HOSTED_WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "team_id:UPDATE";
+
 /// Product request-store adapter for the platform's signed PostgreSQL org
 /// context. The signer arrives through typed server configuration and is never
 /// rediscovered from environment or process-global state.
@@ -1071,6 +1084,27 @@ async fn validate_real_hosted_session_delivery_posture(
         None,
     )
     .await?;
+
+    // `workspaces` is read and moved between teams only by the platform
+    // team-management handlers in the signed org transaction. A drift back to
+    // unforced RLS, a widened policy, any worker authority, a request INSERT
+    // or DELETE, any UPDATE beyond `team_id` (a rename or re-homing), or any
+    // authority on its id sequence refuses startup rather than expose or let
+    // a request rewrite another organization's workspaces.
+    validate_real_hosted_signed_request_tenant_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        TenantRelation {
+            table: "workspaces",
+            tenant_column: "org_id",
+            request_column_privileges: REAL_HOSTED_WORKSPACES_REQUEST_COLUMN_PRIVILEGES,
+        },
+        REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES,
+        "",
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1166,9 +1200,9 @@ struct TenantRelation<'a> {
     /// The exact column ACL of the relation, as sorted comma-separated
     /// `column:PRIVILEGE` entries held directly and without grant option by
     /// the request role, with no other column grantee at all. Empty
-    /// everywhere except `resource_branches` (`last_seen:UPDATE`); an empty
-    /// value keeps the historical check (see
-    /// [`validate_real_hosted_signed_request_tenant_relation`]).
+    /// everywhere except `resource_branches` (`last_seen:UPDATE`) and
+    /// `workspaces` (`team_id:UPDATE`); an empty value keeps the historical
+    /// check (see [`validate_real_hosted_signed_request_tenant_relation`]).
     request_column_privileges: &'a str,
 }
 

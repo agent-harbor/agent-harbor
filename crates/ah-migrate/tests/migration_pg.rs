@@ -1150,6 +1150,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_snapshot_and_image_gc_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_resource_intents_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_resource_branches_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_workspaces_posture(&bootstrap, &names, &mut log).await;
     // A hosted branch committed before `resource_branches.owner_org_id`
     // existed: NULL owner, its only intent owned by one organization. The
     // re-run below adopts it as the restricted, non-superuser owner, whom
@@ -1320,6 +1321,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_snapshot_and_image_gc_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_resource_intents_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_resource_branches_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_workspaces_posture(&bootstrap, &names, &mut log).await;
     let adopted: Option<String> = sqlx::query_scalar(
         "SELECT owner_org_id::text FROM resource_branches WHERE id = 'restricted-legacy'",
     )
@@ -4716,6 +4718,373 @@ async fn migrator_forces_tenant_isolation_on_resource_branches() {
     );
 }
 
+/// Exact converged posture of `workspaces` (the Org-Team named groupings):
+/// forced RLS keyed by `org_id` with exactly the tenant and gated maintenance
+/// policies, request SELECT at table level plus UPDATE of `team_id` only (the
+/// platform team-management list reads the org's rows and the move writes
+/// only `team_id`; nothing hosted inserts, renames, re-homes or deletes one),
+/// maintenance SELECT, no worker authority, and no non-owner grantee at all
+/// on `workspaces_id_seq`.
+fn expected_workspaces_posture(names: &PgNames) -> (String, Vec<String>, Vec<String>) {
+    let mut acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:SELECT", names.request),
+    ];
+    acl.sort();
+    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    let org_predicate = format!("((org_id)::text = {}.current_org_id())", names.sec_schema);
+    (
+        format!(
+            "workspaces: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={acl:?} request=[\"SELECT\"] \
+             column_access=true sequences=[\"workspaces_id_seq=[]\"]"
+        ),
+        vec![format!("{}:team_id:UPDATE", names.request)],
+        vec![
+            format!(
+                "ah_maintenance_read|r|{}|(current_setting('ah.maintenance'::text, true) = \
+                 'on'::text)|<null>",
+                names.maintenance
+            ),
+            format!("ah_tenant_isolation|*|PUBLIC|{org_predicate}|{org_predicate}"),
+        ],
+    )
+}
+
+/// `workspaces` posture: the relation posture (RLS flags, policy names, exact
+/// direct ACL, the request role's effective privileges and the id sequence's
+/// ACL), the exact column ACL, and every policy exactly.
+async fn workspaces_posture(pool: &PgPool, names: &PgNames) -> (String, Vec<String>, Vec<String>) {
+    (
+        signed_request_tenant_posture(pool, names, "workspaces").await,
+        relation_column_acl(pool, "public.workspaces").await,
+        owner_keyed_policies(pool, "workspaces").await,
+    )
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, `workspaces` must converge to exactly
+/// the superuser posture, with every table and column grant issued by the
+/// relation owner and no foreign grantor left on its id sequence.
+async fn assert_restricted_workspaces_posture(pool: &PgPool, names: &PgNames, log: &mut TestLog) {
+    let posture = workspaces_posture(pool, names).await;
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT relation.relname::text || ':' || pg_get_userbyid(privilege.grantee)::text \
+                || ':' || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid IN ('public.workspaces'::regclass, \
+                                'public.workspaces_id_seq'::regclass) \
+           AND privilege.grantor <> relation.relowner \
+         UNION ALL \
+         SELECT 'workspaces.' || attribute.attname::text || ':' \
+                || pg_get_userbyid(privilege.grantee)::text || ':' \
+                || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_attribute attribute \
+         JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+         CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+         WHERE attribute.attrelid = 'public.workspaces'::regclass \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted workspaces grantors");
+    log.record(format!(
+        "restricted workspaces posture={posture:#?} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (posture, foreign_grantors),
+        (expected_workspaces_posture(names), Vec::<String>::new()),
+        "restricted migration must leave workspaces at the exact converged posture"
+    );
+}
+
+/// `workspaces` (the Org-Team named groupings) is a product genesis tenant
+/// table outside the pinned platform registry. Its only hosted accessors, the
+/// platform team-management workspace list and move, now run in the owning
+/// org's signed transaction, so ah-migrate converges it to the forced tenant
+/// floor: request SELECT and UPDATE of `team_id` only, maintenance's gated
+/// SELECT, no worker authority, and nothing on `workspaces_id_seq`. Seeded
+/// drift (RLS unforced, a stale permissive policy, stale table, column and
+/// sequence grantees, excess request and worker grants, maintenance's SELECT
+/// taken away) is repaired exactly by re-running the migration. The probes run
+/// the handlers' own statements and raw statements through the actual request
+/// login and prove the database, not the handlers' WHERE clause, isolates
+/// organizations.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_workspaces() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_workspaces");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_workspaces_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD and sequence
+    // grants reach the table, so only product convergence narrows them.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_workspaces_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration()).await.expect("migrate workspaces with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = workspaces_posture(&inspect, &names).await;
+
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE workspaces NO FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY stale_permissive_policy ON workspaces USING (true) WITH CHECK (true); \
+         GRANT ALL ON TABLE workspaces TO {drift_role}; \
+         GRANT UPDATE (team_id) ON TABLE workspaces TO {drift_role}; \
+         GRANT INSERT, DELETE ON TABLE workspaces TO {request}; \
+         GRANT UPDATE (name, org_id) ON TABLE workspaces TO {request}; \
+         GRANT UPDATE (team_id) ON TABLE workspaces TO {request} WITH GRANT OPTION; \
+         GRANT SELECT, UPDATE ON TABLE workspaces TO {worker}; \
+         GRANT ALL ON SEQUENCE workspaces_id_seq TO {drift_role}, PUBLIC, {worker}; \
+         GRANT ALL ON SEQUENCE workspaces_id_seq TO {request} WITH GRANT OPTION; \
+         REVOKE SELECT ON TABLE workspaces FROM {maintenance}",
+        worker = names.worker,
+        request = names.request,
+        maintenance = names.maintenance,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed workspaces drift");
+    let drifted = workspaces_posture(&inspect, &names).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = workspaces_posture(&inspect, &names).await;
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}"
+    ));
+
+    // Rows as the superuser (no row security): one workspace per organization.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO orgs (id, name, slug, status) VALUES \
+           ('{org_a}', 'ws-org-a', 'ws-org-a-{suffix}', 'active'), \
+           ('{org_b}', 'ws-org-b', 'ws-org-b-{suffix}', 'active'); \
+         INSERT INTO workspaces (name, org_id) VALUES ('ws-a', '{org_a}'), ('ws-b', '{org_b}')",
+        suffix = uniq(),
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed two organizations' workspaces");
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT CAST(id AS TEXT) FROM workspaces ORDER BY name")
+            .fetch_all(&inspect)
+            .await
+            .expect("read seeded workspace ids");
+    let (ws_a, ws_b) = (ids[0].clone(), ids[1].clone());
+
+    // Every probe runs in its own transaction on the real request login, as
+    // org A or org B (signed) or with no org context at all, and is rolled
+    // back. The list and move statements are the platform handlers' own.
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let unfiltered = "SELECT name FROM workspaces ORDER BY 1";
+    let handler_list = "SELECT CAST(id AS TEXT) AS id, name AS name, \
+                        CAST(team_id AS TEXT) AS team_id \
+                        FROM workspaces WHERE CAST(org_id AS TEXT) = $1 ORDER BY name ASC";
+    let handler_move = "UPDATE workspaces SET team_id = $1 \
+                        WHERE CAST(org_id AS TEXT) = $2 AND CAST(id AS TEXT) = $3";
+    let mut observed = Vec::new();
+    for (label, org_id) in [
+        ("signed-a", Some(&org_a)),
+        ("signed-b", Some(&org_b)),
+        ("unsigned", None),
+    ] {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned read probe"),
+        };
+        let visible =
+            sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *transaction).await;
+        let listed_a = sqlx::query_scalar::<_, String>(handler_list)
+            .bind(&org_a)
+            .fetch_all(&mut *transaction)
+            .await;
+        transaction.rollback().await.expect("rollback read probe");
+        observed.push(format!(
+            "{label} select={} handler list org-a={}",
+            probe_outcome(visible),
+            probe_outcome(listed_a)
+        ));
+    }
+    let signed_b_writes: [(&str, &str, Vec<&str>); 9] = [
+        (
+            "handler move own",
+            handler_move,
+            vec!["team-b", org_b.as_str(), ws_b.as_str()],
+        ),
+        (
+            "handler move org-a",
+            handler_move,
+            vec!["team-b", org_a.as_str(), ws_a.as_str()],
+        ),
+        (
+            "move org-a unfiltered",
+            "UPDATE workspaces SET team_id = 'team-b' WHERE name = 'ws-a'",
+            vec![],
+        ),
+        (
+            "rename own",
+            "UPDATE workspaces SET name = 'renamed' WHERE name = 'ws-b'",
+            vec![],
+        ),
+        (
+            "re-home own to org-a",
+            "UPDATE workspaces SET org_id = CAST($1 AS UUID) WHERE name = 'ws-b'",
+            vec![org_a.as_str()],
+        ),
+        (
+            "insert own",
+            "INSERT INTO workspaces (name, org_id) VALUES ('probe', CAST($1 AS UUID))",
+            vec![org_b.as_str()],
+        ),
+        (
+            "delete own",
+            "DELETE FROM workspaces WHERE name = 'ws-b'",
+            vec![],
+        ),
+        ("truncate", "TRUNCATE workspaces", vec![]),
+        ("nextval", "SELECT nextval('workspaces_id_seq')", vec![]),
+    ];
+    for (label, statement, binds) in signed_b_writes {
+        let mut signed_b = signed_login_transaction(&request, &inspect, &names, &org_b).await;
+        let mut query = sqlx::query(statement);
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        let result = query.execute(&mut *signed_b).await.map(|done| done.rows_affected());
+        signed_b.rollback().await.expect("rollback signed write probe");
+        observed.push(format!("{label} signed-b={}", probe_outcome(result)));
+    }
+    for (label, statement) in [
+        ("move all", "UPDATE workspaces SET team_id = 'forged'"),
+        ("delete all", "DELETE FROM workspaces"),
+    ] {
+        let mut unsigned = request.begin().await.expect("begin unsigned write probe");
+        let result = sqlx::query(statement)
+            .execute(&mut *unsigned)
+            .await
+            .map(|done| done.rows_affected());
+        unsigned.rollback().await.expect("rollback unsigned write probe");
+        observed.push(format!("{label} unsigned={}", probe_outcome(result)));
+    }
+
+    let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+    let closed = sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *maintenance).await;
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance)
+        .await
+        .expect("enable audited maintenance context");
+    let gated = sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *maintenance).await;
+    let write = sqlx::query("UPDATE workspaces SET team_id = 'maintenance'")
+        .execute(&mut *maintenance)
+        .await
+        .map(|done| done.rows_affected());
+    maintenance.rollback().await.expect("rollback maintenance probe");
+    let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+    let worker_read = sqlx::query_scalar::<_, String>(unfiltered)
+        .fetch_all(&mut *platform_worker)
+        .await;
+    platform_worker.rollback().await.expect("rollback platform worker probe");
+    let mut direct_worker = role_transaction(&inspect, &delivery_worker).await;
+    let delivery_read =
+        sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *direct_worker).await;
+    direct_worker.rollback().await.expect("rollback delivery worker probe");
+    observed.push(format!(
+        "maintenance closed={} gated={} update={} worker={} delivery_worker={}",
+        probe_outcome(closed),
+        probe_outcome(gated),
+        probe_outcome(write),
+        probe_outcome(worker_read),
+        probe_outcome(delivery_read),
+    ));
+    let intact: Vec<String> = sqlx::query_scalar(
+        "SELECT name || ':' || org_id::text || ':' || COALESCE(team_id, 'NULL') \
+         FROM workspaces ORDER BY name",
+    )
+    .fetch_all(&inspect)
+    .await
+    .expect("inspect seeded workspaces after probes");
+    observed.push(format!("workspaces after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected = expected_workspaces_posture(&names);
+    assert_eq!(
+        migrated, expected,
+        "full-current must force tenant RLS on workspaces with the exact policies, direct \
+         ACL, column ACL and sequence ACL"
+    );
+    assert_ne!(
+        drifted.0, expected.0,
+        "the seeded drift must change the posture"
+    );
+    assert_ne!(
+        drifted.1, expected.1,
+        "the seeded drift must change the column ACL"
+    );
+    assert_ne!(
+        drifted.2, expected.2,
+        "the seeded drift must change the policies"
+    );
+    reconverged.expect("re-converge workspaces policy, ACL and sequence drift");
+    assert_eq!(
+        repaired, expected,
+        "re-running full-current must repair the workspaces RLS, policy, table, column and \
+         sequence drift"
+    );
+    let expected_observed = vec![
+        format!("signed-a select=ok:[\"ws-a\"] handler list org-a=ok:[\"{ws_a}\"]"),
+        "signed-b select=ok:[\"ws-b\"] handler list org-a=ok:[]".to_string(),
+        "unsigned select=ok:[] handler list org-a=ok:[]".to_string(),
+        "handler move own signed-b=ok:1".to_string(),
+        "handler move org-a signed-b=ok:0".to_string(),
+        "move org-a unfiltered signed-b=ok:0".to_string(),
+        "rename own signed-b=permission-denied".to_string(),
+        "re-home own to org-a signed-b=permission-denied".to_string(),
+        "insert own signed-b=permission-denied".to_string(),
+        "delete own signed-b=permission-denied".to_string(),
+        "truncate signed-b=permission-denied".to_string(),
+        "nextval signed-b=permission-denied".to_string(),
+        "move all unsigned=ok:0".to_string(),
+        "delete all unsigned=permission-denied".to_string(),
+        "maintenance closed=ok:[] gated=ok:[\"ws-a\", \"ws-b\"] update=permission-denied \
+         worker=permission-denied delivery_worker=permission-denied"
+            .to_string(),
+        format!("workspaces after probes=[\"ws-a:{org_a}:NULL\", \"ws-b:{org_b}:NULL\"]"),
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "workspaces must deny cross-tenant and unsigned access, and every write except its \
+         own org's team move, at the database, for the real request login"
+    );
+}
+
 /// Exact converged posture of `org_executor_policies` and
 /// `policy_decision_log` as [`signed_request_tenant_posture`] renders it:
 /// forced RLS with exactly the two tenant policies and maintenance SELECT; the
@@ -6577,10 +6946,6 @@ const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
         "vault_team_members",
         "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
-    ),
-    (
-        "workspaces",
-        "platform team-management handlers are unsigned; platform port pending",
     ),
 ];
 
