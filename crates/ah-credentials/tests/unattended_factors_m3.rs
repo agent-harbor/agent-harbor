@@ -31,6 +31,62 @@ use ah_credentials::two_factor::{
 const RFC6238_BASE32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const OTHER_SEED_BASE32: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
+/// Failed revocation must be reported while the stored capability is still usable.
+#[cfg(unix)]
+#[tokio::test]
+async fn factor_removal_reports_failure_and_revokes_existing_authenticator_on_success() {
+    use ah_authenticator::{AuthenticatorError, AuthenticatorService};
+    use ah_credentials::test_utils::TestLog;
+    use std::os::unix::fs::PermissionsExt;
+
+    let log = TestLog::new(&format!("factor-revocation-{}", uuid::Uuid::new_v4()));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = VaultTwoFactorStore::new(test_config(tmp.path()), "fixture-passphrase");
+    let path = store.enroll_totp("account", "totp", RFC6238_BASE32).await.unwrap();
+    let audit = Arc::new(RecordingAuditSink::new());
+    let authenticator = store.authenticator("account", "totp", audit.clone());
+    let challenge = FactorChallenge::totp("account");
+    assert!(authenticator.satisfy(&challenge).await.is_ok());
+
+    // A read-only directory still permits using the factor, but forbids unlink.
+    let parent = path.parent().unwrap();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = store.remove("account", "totp").await;
+    // Restore permissions before assertions so even a failure cleans up its fixture.
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    log.append(format!(
+        "remove from non-writable directory returned {result:?}"
+    ));
+    assert!(path.is_file(), "test fixture must prevent removal");
+    assert!(authenticator.satisfy(&challenge).await.is_ok());
+    log.append("the existing authenticator still solved after the failed removal");
+    assert!(
+        matches!(result, Err(Error::Io(ref error)) if error.kind() == std::io::ErrorKind::PermissionDenied),
+        "must report failed revocation instead of claiming the still-usable factor was removed"
+    );
+    assert_eq!(store.list("account").await.unwrap().len(), 1);
+
+    assert!(store.remove("account", "totp").await.unwrap());
+    assert!(!path.exists());
+    assert!(store.list("account").await.unwrap().is_empty());
+    let decryptions = audit.len();
+    let revoked = authenticator.satisfy(&challenge).await;
+    assert!(
+        matches!(revoked, Err(AuthenticatorError::WebAuthn(ref message)) if message.contains("no 2FA factor")),
+        "a previously created authenticator must not solve after successful removal"
+    );
+    assert_eq!(
+        audit.len(),
+        decryptions,
+        "revoked factor must never decrypt"
+    );
+    assert!(
+        !store.remove("account", "totp").await.unwrap(),
+        "repeated removal is idempotent"
+    );
+    log.append("successful removal disabled the existing authenticator and removed metadata");
+}
+
 async fn spawn_mock(config: ServerConfig) -> (String, tokio::task::JoinHandle<()>) {
     let state = AppState::new(config);
     let addr = SocketAddr::from(([127, 0, 0, 1], 0));

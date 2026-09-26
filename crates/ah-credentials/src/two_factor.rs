@@ -415,13 +415,24 @@ impl VaultTwoFactorStore {
     }
 
     /// Remove an enrolled factor (both the sealed secret and its sidecar).
+    ///
+    /// Report success only after unlinking the sealed capability. If revocation
+    /// fails, preserve its metadata and return the error so callers never claim
+    /// that a still-usable factor has been removed. A missing factor is harmless.
     pub async fn remove(&self, account: &str, label: &str) -> Result<bool> {
         let sealed = self.sealed_path(account, label)?;
         let meta = self.meta_path(account, label)?;
-        let existed = tokio::fs::try_exists(&sealed).await.unwrap_or(false);
-        let _ = tokio::fs::remove_file(&sealed).await;
-        let _ = tokio::fs::remove_file(&meta).await;
-        Ok(existed)
+        let removed = match tokio::fs::remove_file(&sealed).await {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(Error::Io(error)),
+        };
+        match tokio::fs::remove_file(&meta).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+        Ok(removed)
     }
 
     /// Read + decrypt the sealed factor payload. THE single decryption point for a
