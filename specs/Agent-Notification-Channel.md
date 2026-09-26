@@ -14,9 +14,10 @@ notifications to the coding agent running in the current session, as
 newline-delimited events on stdout. It is the substrate's channel for telling an
 agent something it could not have learned by polling: a sibling session stalled, a
 spawned session finished or became blocked, or a human or another agent addressed
-it directly. The channel is **default-deny** — see § Delivery policy — because an
-agent pays for every line twice, reading it and reasoning about whether it
-mattered.
+it directly. The channel is **default-deny** — see § Delivery policy. The
+baseline it is measured against is zero notifications, which is what an agent
+working with sub-agents gets today and copes with; the parent's context is the
+scarce resource, and every line spends it.
 
 It is **not a new notification system**. It is one more `Sink` in
 [Notification-Routing.md](Notification-Routing.md) — alongside `WebUiInbox`,
@@ -80,7 +81,10 @@ competes with the work the agent is doing, so an event that did not change what
 the agent should do next is worse than no event — it is a distraction the agent
 pays for twice, once reading it and once reasoning about whether it matters.
 
-Exactly three classes are admitted. Anything else is routed to human sinks only.
+Exactly three classes are admitted, and within them only enumerated kinds.
+Anything else is routed to human sinks only. A kind is admitted because a
+specific detector exists and the parent would otherwise act on stale
+information or wait indefinitely — not because a category sounds relevant.
 
 ### 1. Halting and stall detection
 
@@ -101,25 +105,51 @@ ladder's intermediate levels are diagnostic detail, not decisions.
 
 ### 2. Progress from sessions this agent spawned
 
-Admitted only when the event changes what the parent should do next. The bar is
-high on purpose, and stated as a closed list rather than a principle, because
-"relevant progress" reliably inflates:
+**The baseline is zero.** An agent working with sub-agents today receives no
+notifications at all and copes: it launches work, and looks when it decides to
+look. That is the comparison every admitted kind must beat, because the parent's
+context is the scarce resource being spent. A kind earns a line only if the parent
+would otherwise either act on stale information or wait indefinitely.
 
-| Admitted                                                                                 | Not admitted                                    |
-| ---------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| Terminal outcome: session succeeded, failed, or was cancelled                            | Per-tool-call or per-command activity           |
-| Blocked and cannot proceed unattended: needs a credential, an approval, a human decision | Percent-complete, phase transitions, heartbeats |
-| A resource the parent owns is at risk: lease expiring, quota exhausted                   | Commits, file writes, test runs in progress     |
-| The session's own request to its parent (see class 3)                                    | "Still working" of any kind                     |
+Admitted kinds are therefore enumerated concretely, not described by category. An
+earlier draft of this spec listed things like "a parent-owned resource is at risk"
+and "blocked and cannot proceed unattended"; those are removed. They sound
+reasonable and have no general detector behind them — there is no mechanism that
+can decide, across arbitrary sessions, that a resource is "at risk". A category
+that cannot be implemented leaves each publisher to interpret it, which is exactly
+how this channel would fill up.
+
+| Kind                        | Detected by                                                              | Why it beats silence                                                                          |
+| --------------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)       | The parent is otherwise polling, or worse acting on the assumption that work is still running |
+| `session.slow`              | elapsed wall time passing a per-command soft threshold                   | A nudge to go and check; the parent cannot tell slow from stuck from outside                  |
+| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) | The parent's next decision depends on it, and the workflow already knows the boundary         |
+
+`session.slow` is a **soft timeout**, not a diagnosis: it says "this has run longer
+than expected, look at it", and deliberately does not try to decide why. That
+modesty is what makes it general, and it is also why the speculative categories
+above are unnecessary — a session blocked on an approval, wedged on a network
+call, or waiting for a credential all present as "taking too long", and the parent
+investigates with `ah session logs`. One cheap detector covers the whole class of
+things we cannot specifically detect. Class 1 remains the case where the
+Anti-Halting Monitor has actually concluded a stall and has evidence to point at.
+
+**Not admitted, with the reasoning recorded so it is not re-litigated:**
+
+- **Commits.** Tempting, because a commit is a real event with a real detector.
+  Rejected: a session can commit many times, the parent almost never acts on any
+  single one, and the parent can read the branch when it cares. This is the
+  nearest miss on the list, and the judgement is that it is still spam.
+- Per-tool-call or per-command activity, phase transitions, percent-complete,
+  heartbeats, "still working" of any kind.
 
 A session that is progressing normally produces **no** events. Silence means
-healthy, and the absence of a stall event from class 1 is what carries that
-meaning — so the two classes together let an agent leave a session alone without
-polling it.
+healthy, and class 1 plus `session.slow` are what make that silence trustworthy —
+together they let a parent leave a session alone instead of polling it.
 
-Coalesced by `correlation_id`: a condition that persists updates its existing
-event in place rather than emitting again, and clears by retraction when it
-resolves. A repeating condition therefore costs one line, not one line per pass.
+Coalesced by `correlation_id`: a condition that persists updates its existing event
+in place rather than emitting again, and clears by retraction when it resolves. A
+repeating condition costs one line, not one per pass.
 
 ### 3. Messages addressed to this agent
 
