@@ -207,6 +207,61 @@ documents this as the channel for **system messages from the Agent Harbor
 substrate**, explicitly including events from across the fleet of executors — the
 class of information an agent cannot obtain by looking at its own machine.
 
+## Per-agent support
+
+The channel needs the agent to be able to **notice an out-of-band event mid-turn**.
+That is an agent capability, not something Agent Harbor can confer, so support is
+per-agent and must be detected rather than assumed.
+
+Claude Code can: it arms a background monitor on a process and each stdout line
+becomes a notification in the conversation while the agent keeps working. Whether
+the other agents Agent Harbor supports — Codex CLI, Gemini CLI, Aider, Goose,
+Continue, Cline, opencode, Cursor Agent, GitHub Copilot CLI, Grok, Qwen,
+Antigravity — have an equivalent is **unresolved** and is the subject of a survey
+(see below).
+
+### Capability tiers
+
+| Tier     | Agent can…                                                              | Channel behaviour                                                                                          |
+| -------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `push`   | consume an out-of-band stream mid-turn (e.g. a background watcher tool) | Events surface as they occur                                                                               |
+| `poll`   | read a file or run a command, but only when it chooses to               | Events accumulate in a session-scoped queue the agent drains; the guide tells it when to check             |
+| `inject` | nothing of its own, but Agent Harbor owns its PTY                       | Events are written into the agent's input as text, framed so they cannot be mistaken for the user speaking |
+| `none`   | none of the above                                                       | Agent sinks are not registered for the session; events reach human sinks only                              |
+
+`inject` is the fallback that makes the channel work for agents with no native
+mechanism, using `TaskManagerMessage::InjectInput` on the PTY Agent Harbor already
+owns for sessions it spawns. It is deliberately the lowest tier: injecting text
+into an agent's input stream is indistinguishable, to the agent, from the user
+typing, which makes the framing in § Security a correctness requirement and not
+merely good practice.
+
+An agent whose tier is unknown is treated as `none` until surveyed. Failing closed
+costs a missed notification; failing open injects unexpected text into an agent's
+input mid-task.
+
+### Determining the tier
+
+Two sources, in order of authority:
+
+1. **The agent's own source.** The workspace carries clones of the permissively
+   licensed agents under `third-party/` for exactly this kind of question. Source
+   is definitive about whether a mechanism exists.
+2. **Captured tool descriptions.** [LLM-Request-Capture.md](LLM-Request-Capture.md)
+   records "tool-use blocks discovered in the response" and the request metadata
+   for each exchange, so the tool schemas an agent advertises to its provider can
+   be read from captures taken through the MITM path
+   (`scripts/mitm_dump_addon.py`). This is the only option for closed-source
+   agents, where the advertised tool set is the sole evidence of what the agent can
+   do.
+
+The tier belongs in the same per-agent capability record that already carries
+credential and fault-injection capabilities
+([Fault-Injection-and-Credential-Switching.md](3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md)),
+with the same version-pinning discipline: a capability claim is tied to the agent
+version it was observed on, and an installed version outside the verified range
+degrades rather than assuming the claim still holds.
+
 ## Security
 
 This channel writes text into an agent's context, which makes it a
