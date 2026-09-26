@@ -1093,10 +1093,9 @@ fn server_auth_headers(entry: &ServerEntry) -> Vec<(String, String)> {
     headers
 }
 
-/// Apply the auth headers to an SSE client builder, returning `None` if any
-/// header is malformed. Split out because `ClientBuilder::header` consumes and
-/// returns the builder, so an in-loop failure would move it out of reach — the
-/// `?` here early-returns cleanly instead.
+/// Apply the auth headers and confine the subscription to its configured URL,
+/// returning `None` if any header is malformed. Split out because
+/// `ClientBuilder::header` consumes and returns the builder.
 fn apply_subscription_headers(
     mut builder: eventsource_client::ClientBuilder,
     headers: &[(String, String)],
@@ -1104,7 +1103,12 @@ fn apply_subscription_headers(
     for (header, value) in headers {
         builder = builder.header(header, value).ok()?;
     }
-    Some(builder)
+    // eventsource-client replays every configured header after a redirect,
+    // including Authorization and X-User-Id, even across origins. Refuse the
+    // redirect before dialing its target; an endpoint move requires a catalog
+    // update instead of granting another origin the configured credentials.
+    // https://docs.rs/eventsource-client/0.13.0/eventsource_client/struct.ClientBuilder.html#method.redirect_limit
+    Some(builder.redirect_limit(0))
 }
 
 /// One connected server's subscription: stream its `scope=fleet` tray frames
@@ -1181,6 +1185,147 @@ async fn subscription_loop(this: Arc<MultiServerSubscriber>, name: String, entry
 #[cfg(test)]
 mod multi_server_tests {
     use super::*;
+
+    /// Exercise the production SSE/auth builder against two loopback origins.
+    /// A redirect must not extend the catalog entry's credential authority to
+    /// its Location target, even if that target offers a valid SSE response.
+    #[tokio::test]
+    async fn subscription_redirect_cannot_forward_credentials_to_another_origin() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode, header},
+            routing::get,
+        };
+        use eventsource_client::{Client, ClientBuilder, SSE};
+        use futures::StreamExt;
+        use std::io::Write as _;
+
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-subscription-redirect-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create unique test log");
+        struct FailureLog(std::path::PathBuf);
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0);
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "test log: {} ({size} bytes)",
+                        self.0.display()
+                    );
+                }
+            }
+        }
+        let _failure_log = FailureLog(log_path);
+
+        let received = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+        let capture = received.clone();
+        let target = Router::new().route(
+            "/capture",
+            get(move |headers: HeaderMap| {
+                capture.lock().unwrap().push(headers);
+                async {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {}\n\n",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/capture", listener.local_addr().unwrap());
+        let target_task = tokio::spawn(async move { axum::serve(listener, target).await.unwrap() });
+
+        let origin_headers = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+        let origin_capture = origin_headers.clone();
+        let origin = Router::new().route(
+            "/metrics",
+            get(move |headers: HeaderMap| {
+                origin_capture.lock().unwrap().push(headers);
+                let location = target_url.clone();
+                async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, location)],
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+        let origin_task = tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+
+        let entry = ServerEntry {
+            url: url.clone(),
+            auth_mode: ServerAuthMode::ApiKey,
+            api_key: Some("fixture-key".to_string()),
+            user_id: Some("alice".to_string()),
+            enabled: true,
+        };
+        let client = apply_subscription_headers(
+            ClientBuilder::for_url(&url).unwrap(),
+            &server_auth_headers(&entry),
+        )
+        .unwrap()
+        .build();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = client.stream();
+            loop {
+                match stream.next().await {
+                    Some(Ok(SSE::Connected(_))) | Some(Ok(SSE::Comment(_))) => {}
+                    other => break other,
+                }
+            }
+        })
+        .await;
+        origin_task.abort();
+        target_task.abort();
+        let origin_headers = origin_headers.lock().unwrap();
+        let received = received.lock().unwrap();
+        writeln!(
+            log,
+            "origin requests={} redirected requests={} outcome={outcome:?}",
+            origin_headers.len(),
+            received.len()
+        )
+        .unwrap();
+        for headers in received.iter() {
+            writeln!(
+                log,
+                "authorization leaked={} identity leaked={}",
+                headers
+                    .get(header::AUTHORIZATION)
+                    .is_some_and(|value| value == "ApiKey fixture-key"),
+                headers.get("x-user-id").is_some_and(|value| value == "alice"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            origin_headers.len(),
+            1,
+            "the configured origin must be contacted"
+        );
+        assert_eq!(
+            origin_headers[0][header::AUTHORIZATION],
+            "ApiKey fixture-key"
+        );
+        assert_eq!(origin_headers[0]["x-user-id"], "alice");
+        assert!(
+            received.is_empty(),
+            "an unconfigured origin received a credential-bearing request"
+        );
+        assert!(
+            matches!(
+                outcome,
+                Ok(Some(Err(
+                    eventsource_client::Error::MaxRedirectLimitReached(0)
+                )))
+            ),
+            "{outcome:?}"
+        );
+    }
 
     fn catalog(entries: &[(&str, &str, bool)]) -> BTreeMap<String, ServerEntry> {
         entries
