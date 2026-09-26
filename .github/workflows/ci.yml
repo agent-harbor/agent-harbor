@@ -332,7 +332,7 @@ jobs:
       # --lib tests. Run the complete hermetic package on both required Unix
       # platforms before broader workspace failures can prevent its execution.
       - name: Run complete Extras package tests
-        run: just test-rust-package-focused ah-extras --locked --retries 0
+        run: just test-rust-package-focused ah-extensions --locked --retries 0
 
       # GOSTI2/AH1 gate: GostiOrchestrator (local subprocess + `vm-harness
       # serve`) against the Nix-pinned gosti binary on its deterministic mock

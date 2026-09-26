@@ -21,7 +21,7 @@ REAL_MKTEMP = shutil.which("mktemp")
 REAL_MV = shutil.which("mv")
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 HELPER_PATH = ROOT / "scripts" / "nix-pkg-build.sh"
-SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
+SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@dev"
 # Named in failure messages so an author who has just added a workflow is told
 # exactly which files to edit, instead of having to find these oracles first.
 CONTRACT_FILE = "tests/attic_workflow_contract.py"
@@ -47,6 +47,7 @@ EXPECTED_CALLERS = {
     "gui-tests.yml": 3,
     "nix-ci.yml": 4,
     "packer-images.yml": 2,
+    "publish-release.yml": 1,
     "release.yml": 9,
     "reusable-deploy-site.yml": 1,
     "sync-openapi.yml": 1,

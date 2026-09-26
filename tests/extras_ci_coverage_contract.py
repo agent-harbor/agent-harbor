@@ -24,7 +24,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_STEP = "Run complete Extras package tests"
 CONTRACT_STEP = "Verify complete Extras CI coverage"
-PACKAGE_RUN = "just test-rust-package-focused ah-extras --locked --retries 0"
+PACKAGE_RUN = "just test-rust-package-focused ah-extensions --locked --retries 0"
 CONTRACT_RUN = "just test-extras-ci-coverage-contract"
 
 
