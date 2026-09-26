@@ -1007,6 +1007,107 @@ test-platform *args:
     fi
     exec just test-platform-impl platform {{args}}
 
+# Re-render every artifact the platform generator writes into BOTH repositories
+# and require each committed copy to be byte-identical to the render.
+#
+# TPWI M13 residual 2, and it is a **job rather than a test** on purpose.
+#
+# Three artifacts exist twice: the red-team catalog (`platform/api/…json` and
+# `js-libs/embed-protocol/src/generated/redteam-catalog.ts`), the manifest
+# conformance vectors (`…manifest-vectors.json` / `…manifest-vectors.ts`) and the
+# pinned confusable fold table (`…manifest-fold-table.json` /
+# `…manifest-fold-table.ts`). Each
+# side pins its OWN copy, and a one-sided **code** edit fails on that side. What
+# no single-repository test can see is a one-sided **regeneration**: the copies
+# then differ, both sides stay green, and the two artifacts have silently parted.
+#
+# The blind spot is structural. A Rust test reading this repository's TypeScript
+# breaks standalone `platform` CI, where there is no parent repository; a
+# TypeScript test reading the submodule's Rust silently degrades in an open
+# checkout, where `platform/` is absent — and a test that skips is a false green.
+# There is no repository in which both trees are guaranteed present, so the
+# comparison has to be something that either runs or does not.
+#
+# Hence this recipe. It is wired into exactly ONE CI job — the one that already
+# checks the submodule out (`commercial-platform-pg`) — and into no other, so it
+# is **absent** rather than skipped where a tree is missing. Running it with a
+# tree absent is an **error**, not a pass.
+#
+# Why re-rendering both and comparing to the committed copies is the right check:
+# one generator run writes both copies, so requiring both to match that run makes
+# them consistent with each other. A regeneration that landed on one side only
+# leaves the other side's committed copy different from the render, and this job
+# fails.
+check-cross-tree-generated-artifacts:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ ! -f "{{commercial-manifest}}" ]; then
+      echo "ERROR: platform/ is not checked out, so the two copies cannot be compared." >&2
+      echo "       This job exists to compare them; skipping would be a false green." >&2
+      echo "       run: git submodule update --init platform" >&2
+      exit 1
+    fi
+    if [ ! -d "{{root-dir}}/js-libs/embed-protocol" ]; then
+      echo "ERROR: js-libs/embed-protocol is absent, so the parent copy cannot be compared." >&2
+      exit 1
+    fi
+    cd "{{root-dir}}"
+    # Every cross-tree generated copy, both halves of each pair.
+    copies=(
+      "platform/api/third-party-redteam-catalog.json"
+      "platform/api/third-party-manifest-vectors.json"
+      "platform/api/third-party-manifest-fold-table.json"
+      "js-libs/embed-protocol/src/generated/redteam-catalog.ts"
+      "js-libs/embed-protocol/src/generated/manifest-vectors.ts"
+      "js-libs/embed-protocol/src/generated/manifest-fold-table.ts"
+    )
+    for copy in "${copies[@]}"; do
+      if [ ! -f "$copy" ]; then
+        echo "ERROR: $copy is not committed. A missing copy is a divergence." >&2
+        exit 1
+      fi
+    done
+    snapshot="$(mktemp -d)"
+    trap 'rm -rf "$snapshot"' EXIT
+    for copy in "${copies[@]}"; do
+      cp "$copy" "$snapshot/$(echo "$copy" | tr '/' '_')"
+    done
+    # One generator run writes every copy.
+    cargo run --manifest-path "{{commercial-manifest}}" -p ah-platform-api \
+      --example dump_third_party_contract -- "{{root-dir}}/platform"
+    # The emitted `.ts` is rendered with JSON quoting and this repository's
+    # pre-commit prettier hook rewrites it, so the comparison runs after the
+    # same normalization the committed copy went through. Without this the job
+    # would report drift for a reformatting difference, which is the failure
+    # mode that gets a check disabled.
+    yarn prettier --write \
+      js-libs/embed-protocol/src/generated/redteam-catalog.ts \
+      js-libs/embed-protocol/src/generated/manifest-vectors.ts \
+      js-libs/embed-protocol/src/generated/manifest-fold-table.ts >/dev/null
+    status=0
+    for copy in "${copies[@]}"; do
+      if ! cmp -s "$copy" "$snapshot/$(echo "$copy" | tr '/' '_')"; then
+        echo "DRIFT: $copy differs from a fresh render." >&2
+        diff -u "$snapshot/$(echo "$copy" | tr '/' '_')" "$copy" | head -40 >&2 || true
+        status=1
+      fi
+    done
+    if [ "$status" -ne 0 ]; then
+      echo "" >&2
+      echo "The two committed copies of a generated artifact have parted, or one side was" >&2
+      echo "regenerated without the other. Regenerate BOTH from a workspace that has both" >&2
+      echo "trees and commit them together:" >&2
+      echo "  just check-cross-tree-generated-artifacts   # re-renders in place" >&2
+      exit 1
+    fi
+    # The ledger names this check `t_redteam_catalog_copies_agree_where_both_trees_exist`
+    # (TPWI M14's Verification block). It is a job rather than a `#[test]`, so
+    # the name is echoed here — otherwise the only occurrence of it anywhere
+    # would be the ledger entry, which is the "claim outruns the code" shape
+    # this campaign keeps finding.
+    echo "cross-tree generated artifacts agree (${#copies[@]} copies)"
+    echo "t_redteam_catalog_copies_agree_where_both_trees_exist: passing"
+
 # `test-rust-single` and `test-rust-package` fall through to these two, so you
 # normally do not need to call them directly.
 
