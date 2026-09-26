@@ -666,8 +666,7 @@ async fn test_sandbox_mount_flags() {
     let host = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     let host_proc = host
         .lines()
-        .filter(|l| l.split_whitespace().nth(4) == Some("/proc"))
-        .last()
+        .rfind(|l| l.split_whitespace().nth(4) == Some("/proc"))
         .and_then(|l| l.split_whitespace().nth(5).map(str::to_string));
     assert!(
         host_proc.is_some(),
