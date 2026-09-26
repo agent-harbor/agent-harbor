@@ -1145,7 +1145,11 @@ async fn subscription_loop(this: Arc<MultiServerSubscriber>, name: String, entry
             }
         };
 
-        let client = builder.build();
+        // Credentials belong to the configured endpoint. eventsource-client
+        // reuses custom headers across redirects, including to other origins,
+        // so refuse redirects to prevent disclosing API keys and user identity.
+        // See https://docs.rs/eventsource-client/0.13.0/eventsource_client/struct.ClientBuilder.html#method.redirect_limit
+        let client = builder.redirect_limit(0).build();
         let mut stream = client.stream();
         loop {
             match stream.next().await {

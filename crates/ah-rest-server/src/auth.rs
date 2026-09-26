@@ -63,7 +63,8 @@ pub struct AuthConfig {
     ///
     /// SECURITY: the MAP KEYS are secret credential material — never log them.
     /// A key that matches no entry (and no scalar [`Self::api_key`]) is rejected,
-    /// never silently attributed.
+    /// never silently attributed. An explicitly empty map keeps authentication
+    /// required: revoking the last per-user key must not enable anonymous access.
     pub api_keys: Option<HashMap<String, String>>,
     /// JWT secret for token validation (Bearer header)
     pub jwt_secret: Option<String>,
@@ -162,14 +163,13 @@ impl AuthConfig {
 
     /// Check if authentication is required
     pub fn requires_auth(&self) -> bool {
-        self.api_key.is_some()
-            || self.jwt_secret.is_some()
-            || self.api_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+        self.has_api_key_auth() || self.jwt_secret.is_some()
     }
 
-    /// Whether any api-key credential (shared scalar OR per-user map) is configured.
-    fn has_any_api_key(&self) -> bool {
-        self.api_key.is_some() || self.api_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+    /// Whether API-key authentication is configured, including an empty
+    /// per-user allowlist that denies all keys rather than disabling the gate.
+    fn has_api_key_auth(&self) -> bool {
+        self.api_key.is_some() || self.api_keys.is_some()
     }
 
     /// Emit a single startup log line summarising how the server will
@@ -187,7 +187,7 @@ impl AuthConfig {
     pub fn log_startup_summary(&self) {
         if self.requires_auth() {
             let mut modes = Vec::new();
-            if self.has_any_api_key() {
+            if self.has_api_key_auth() {
                 modes.push("api-key");
             }
             if self.jwt_secret.is_some() {
@@ -252,7 +252,9 @@ impl AuthConfig {
 
         match matched {
             Some(user_id) => Ok(user_id),
-            None if self.has_any_api_key() => Err(ServerError::Auth("Invalid API key".to_string())),
+            None if self.has_api_key_auth() => {
+                Err(ServerError::Auth("Invalid API key".to_string()))
+            }
             None => Err(ServerError::Auth(
                 "API key authentication not configured".to_string(),
             )),
