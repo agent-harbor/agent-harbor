@@ -263,6 +263,7 @@ def setup_env_before_with_mutant(block: str) -> str:
 
     inputs = (
         "        with:\n"
+        "          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}\n"
         "          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}\n"
         "          substituters: ${{ vars.ATTIC_SUBSTITUTER }}\n"
         "          devshell: default\n"
@@ -537,6 +538,7 @@ def validate_lint_private_source(ci: str) -> None:
             "Setup Nix",
             "metacraft-labs/devops-modules/.github/setup-nix@dev",
             {
+                "attic-token": "${{ secrets.ATTIC_PULL_TOKEN }}",
                 "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
                 "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
                 "devshell": "default",
@@ -2902,7 +2904,7 @@ def run_generator(source: str, fail_call: int = 0) -> GeneratorResult:
 
 
 EXPECTED_GENERATOR_CALLS = [
-    f"eval -o env -p x86_64-linux {LINUX_PATTERN}",
+    f"eval -o env -p x86_64-linux -p aarch64-linux {LINUX_PATTERN}",
     f"eval -o env -p aarch64-darwin {DARWIN_PATTERN}",
     f"eval -o env {AGENTS_PATTERN}",
 ]
@@ -2963,14 +2965,14 @@ def assert_executable_mutations_rejected() -> int:
     mutations: list[tuple[str, str]] = [
         (LINUX_PATTERN, ".#packages.{system}.agent-harbor-cli"),
         (
-            """if linux_env=$("$eval_helper" eval -o env -p x86_64-linux '.#packages.{system}.agent-harbor'); then
+            """if linux_env=$("$eval_helper" eval -o env -p x86_64-linux -p aarch64-linux '.#packages.{system}.agent-harbor'); then
   :
 else
   eval_status=$?
   echo "Failed to evaluate the Linux install payload (exit $eval_status)" >&2
   exit "$eval_status"
 fi""",
-            """linux_env=$("$eval_helper" eval -o env -p x86_64-linux '.#packages.{system}.agent-harbor' || true)""",
+            """linux_env=$("$eval_helper" eval -o env -p x86_64-linux -p aarch64-linux '.#packages.{system}.agent-harbor' || true)""",
         ),
         (
             """if darwin_env=$("$eval_helper" eval -o env -p aarch64-darwin '.#packages.{system}.ah'); then

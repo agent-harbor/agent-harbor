@@ -56,7 +56,12 @@ EXPECTED_CALLERS = {
     "webui-tests.yml": 6,
 }
 
+# `attic-token` is the PULL-only credential (ATTIC_PULL_TOKEN): ephemeral
+# runners carry no host Attic credential, so without it the private cache
+# answers 401 and every devshell rebuilds from source. The push credential
+# (ATTIC_TOKEN) stays confined to the two nix-ci.yml publishers' env.
 READ_INPUTS = {
+    "attic-token": "${{ secrets.ATTIC_PULL_TOKEN }}",
     "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
     "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
 }
@@ -221,7 +226,6 @@ DEPRECATED_WORKFLOW_MARKERS = (
 )
 
 FORBIDDEN_SETUP_WRITE_INPUTS = (
-    "attic-token",
     "attic-cache",
     "attic-endpoint",
 )
@@ -422,8 +426,8 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 55,
-        f"expected 55 active setup-nix calls, found {total_calls}; update the "
+        total_calls == 56,
+        f"expected 56 active setup-nix calls, found {total_calls}; update the "
         f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 

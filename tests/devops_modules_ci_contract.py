@@ -93,6 +93,7 @@ EXPECTED_ORIGINAL_IDENTITY = {
 # BEGIN with one.
 BARE_TOOLCHAIN_INVOCATION = re.compile(r"(?<![\w-])(?:cargo|python3?)\b")
 EXPECTED_SETUP_INPUTS = {
+    "attic-token": "${{ secrets.ATTIC_PULL_TOKEN }}",
     "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
     "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
     "devshell": "default",

@@ -934,6 +934,9 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         )
 
     common_secrets = {
+        # Pull-only Attic credential for setup-nix on ephemeral runners; the
+        # push token never reaches the deploy workflows.
+        "ATTIC_PULL_TOKEN": "${{ secrets.ATTIC_PULL_TOKEN }}",
         "CLOUDFLARE_API_TOKEN": "${{ secrets.CLOUDFLARE_API_TOKEN }}",
         "CLOUDFLARE_ACCOUNT_ID": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
         "NEXT_PUBLIC_WORKER_URL": "${{ secrets.NEXT_PUBLIC_WORKER_URL }}",
@@ -1021,6 +1024,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     require(
         reusable["on"]["workflow_call"]["secrets"]
         == {
+            "ATTIC_PULL_TOKEN": {"required": "false"},
             "CLOUDFLARE_API_TOKEN": {"required": "true"},
             "CLOUDFLARE_ACCOUNT_ID": {"required": "true"},
             "NEXT_PUBLIC_WORKER_URL": {"required": "true"},
@@ -1083,6 +1087,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             "name": "Setup Nix",
             "uses": "metacraft-labs/devops-modules/.github/setup-nix@dev",
             "with": {
+                "attic-token": "${{ secrets.ATTIC_PULL_TOKEN }}",
                 "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
                 "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
                 "devshell": "default",
