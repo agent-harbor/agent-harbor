@@ -239,112 +239,83 @@ class of information an agent cannot obtain by looking at its own machine.
 
 ## Per-agent support
 
-The channel needs the agent to **notice an out-of-band event mid-turn**. Some
-agents can do this natively; for the rest Agent Harbor supplies the capability
-itself, because it sits in two places the agent cannot bypass: it drives the
-agent's TUI, and it proxies the agent's LLM traffic.
+The channel needs the agent to **notice an event without having just asked for
+it**. A survey of the agents cloned under `third-party/` (see § Survey results)
+established two things that shape the design:
 
-Support is therefore not "does the agent have a mechanism" but "which of three
-delivery paths applies", and the tier must be recorded per agent and version
-rather than assumed.
+- Where a native mechanism exists it is **hook-mediated**, not stream-consumed.
+  Codex, Gemini CLI and Cline all admit external content by running a hook script
+  whose output is recorded into the conversation. So the substrate primitive is a
+  **session-scoped queue**, and what differs per agent is _who drains it_.
+- Delivery granularity is "next tool call or model step", not "the instant the
+  event occurs" — with one exception (Codex's typed steer call). A claim of instantaneous
+  delivery would be overstated.
 
-| Tier           | Delivery path                                                          | Provided by                   |
-| -------------- | ---------------------------------------------------------------------- | ----------------------------- |
-| `native`       | The agent's own mechanism for consuming an out-of-band stream mid-turn | the agent                     |
-| `tui-inject`   | Text written into the agent's input as though the user typed it        | Agent Harbor's TUI automation |
-| `proxy-inject` | A system note appended to the upstream LLM response                    | the Active Proxy              |
-| `none`         | No path; agent sinks unregistered and events reach human sinks only    | —                             |
+### The primitive: a session-scoped queue
 
-Claude Code is `native`: it arms a background watcher on a stream and each line
-becomes a notification while the agent keeps working. Which of the other supported
-agents are `native` is the subject of a survey (§ Determining the tier).
+`ah agent monitor` is the queue's reader for agents that can tail a stream. For
+every other agent the same queue is drained by a different mechanism. One
+producer, several readers:
 
-### `tui-inject`
+| Reader            | Drains the queue…                   | Applies to                 |
+| ----------------- | ----------------------------------- | -------------------------- |
+| `monitor` stream  | continuously, as events arrive      | Claude Code                |
+| AH-installed hook | on each tool call / model step      | Codex, Gemini CLI, Cline   |
+| Typed steer call  | immediately, mid-turn               | Codex (`turn/steer`)       |
+| Active Proxy note | on the next upstream response       | any agent proxied by AH    |
+| TUI keystrokes    | at the agent's next prompt boundary | agents with an input queue |
+| The model itself  | when it chooses to read             | anything with a shell tool |
 
-Agent Harbor automates the target agents' TUIs, so it can deliver an event by
-typing it into the agent's prompt, using `TaskManagerMessage::InjectInput` on the
-PTY it already owns for sessions it spawns.
+### Tiers
 
-Direct and universally applicable to interactive TUIs, with one sharp cost: the
-injected text is **indistinguishable, to the agent, from the user speaking**. That
-makes the framing in § Security a correctness requirement rather than a courtesy —
-an unframed injection is an instruction the agent will attribute to its operator.
-It also interleaves with whatever the agent is doing, so injection must land at a
-prompt boundary rather than mid-composition.
+| Tier               | Delivery point                   | Provided by                                     |
+| ------------------ | -------------------------------- | ----------------------------------------------- |
+| `native-stream`    | continuously                     | the agent                                       |
+| `native-hook`      | next tool call or model step     | the agent's hook system, script installed by AH |
+| `inject-mid-turn`  | immediately, into a running turn | a typed agent API                               |
+| `proxy-inject`     | next upstream response           | the Active Proxy                                |
+| `inject-next-turn` | the agent's next turn boundary   | AH's TUI automation                             |
+| `none`             | not delivered; human sinks only  | —                                               |
 
-### `proxy-inject`
+`inject-next-turn` is listed below `proxy-inject` deliberately. An earlier draft of
+this spec treated TUI injection as the general fallback; the survey showed that for
+every agent except Codex, text typed into the PTY is held until a turn boundary —
+Gemini waits for an idle streaming state, Continue drains after its stream
+returns, Cline delivers at its next ask, and Aider and Goose have no input queue
+at all. As a _mid-turn_ mechanism it does not work, and at a turn boundary it is
+barely better than letting the model read the queue itself.
 
-The Active Proxy already stands between the provider and the agent, and already
-substitutes model-visible content: its remit is replacing an invalid item with a
-policy-approved correction "before the third-party agent receives or executes it"
-([Active-Proxy.md](Active-Proxy.md)). Appending a system note to a response is the
-same machinery applied to a different purpose.
+`proxy-inject` is therefore the general fallback, not TUI injection: it applies to
+any agent whose traffic passes the proxy, and its delivery point (the next upstream
+response) is no worse than what the hook-mediated natives achieve.
 
-The mechanics that make this attractive: the agent receives the note as part of the
-response, records it in its history, and carries it in the next request. The model
-then processes it as ordinary text and answers — which lands close to what a native
-integration produces, without the agent needing any mechanism of its own. Because
-every agent's traffic passes the proxy, this is the broadest path available and is
-what keeps `none` nearly empty.
+### Survey results
 
-Constraints, all of which follow from the proxy's existing discipline:
+Pinned to the commit surveyed, per the version-pinning discipline in
+[Fault-Injection-and-Credential-Switching.md](3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md).
+Findings were spot-checked against source; where a cited line had drifted the
+symbol was located before the claim was accepted.
 
-- **Audit visibility is mandatory.** Active Proxy requires provider-original bytes
-  to remain available to the trusted audit path, and explicitly names "hiding the
-  provider-original output from trusted audit and incident-response" as a
-  non-goal. An injected note is Agent Harbor's own text and MUST be recorded as
-  injected, with its notification id, so a later reader can tell what the model
-  actually said. A note that is indistinguishable from provider output in the audit
-  trail is a defect, not a feature.
-- **Inject only at item boundaries.** Never inside a partially streamed structured
-  item, and never in place of, or interleaved with, a tool-use item the agent is
-  about to execute. The proxy's `write set` discipline applies: the note is a new
-  item, not a mutation of an existing one.
-- **Never while the agent is in a constrained output mode** (JSON-only, a schema
-  -validated tool argument), where an extra item changes the meaning of the
-  response rather than adding to it.
-- **Worldview convergence still holds.** The note appears in the delivered history
-  and therefore in the next provider request; that is the intended mechanism, not
-  a divergence to correct.
+| Agent                                              | Commit     | Tier                              | Mechanism                                                                                                                                                                                                                                |
+| -------------------------------------------------- | ---------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Codex CLI                                          | `7e735b59` | `native-hook` + `inject-mid-turn` | Hook `additionalContext` is recorded as conversation items (`record_additional_contexts`); `turn/steer` injects into a running turn. Carries an `AdditionalContextKind::Untrusted` label that already matches this spec's `trust` field. |
+| Gemini CLI                                         | `f741d032` | `native-hook`                     | `AfterTool` output appended to the tool result; `BeforeModel` can rewrite the request. Typed input is next-turn only.                                                                                                                    |
+| Cline                                              | `9af6ced8` | `native-hook`                     | `environment_details` is rebuilt every request and re-harvests terminal output not yet collected; hooks also push context.                                                                                                               |
+| Continue CLI                                       | `18acf6fc` | `native-hook` (fragile)           | System message rebuilt uncached from disk each loop iteration, so a rules file lands mid-turn. Hook infrastructure exists but is unwired. Do not depend on this without a test that fails if it is memoized.                             |
+| Goose                                              | `59f0bdb4` | `proxy-inject`                    | Hooks return allow/deny only; MCP notifications reach the UI, not the conversation. No native path.                                                                                                                                      |
+| Aider                                              | `5dc9490b` | `proxy-inject`                    | No tool-calling loop at all, so there is no mid-turn to inject into.                                                                                                                                                                     |
+| opencode                                           | —          | **unknown**                       | The clone is the archived Go project, not current `sst/opencode`. Needs refreshing before any claim.                                                                                                                                     |
+| Cursor Agent, Copilot CLI, Grok, Qwen, Antigravity | —          | **unsurveyed**                    | No clone. Qwen Code is a Gemini CLI fork and so _probably_ inherits its hooks, but that is inference.                                                                                                                                    |
 
-### Choosing between them
+Two results are explicitly provisional. Continue's push is incidental — it depends
+on the system message staying uncached, and a single memoization commit removes it.
+Goose's MCP elicitation path reaches `Message` values but source did not settle
+whether they enter the conversation sent upstream; a captured request taken while
+an elicitation fires mid-turn would decide it.
 
-`native` when available. Otherwise `proxy-inject` is preferred over `tui-inject`:
-it arrives as content the model reads rather than as speech attributed to the
-operator, it does not race the agent's prompt, and it works for headless agents
-with no TUI at all. `tui-inject` remains the fallback where the proxy is not in
-the path — a bring-your-own-key agent talking directly to a provider, or a session
-where the operator disabled proxying.
-
-An agent whose tier is unknown is treated as `none` until surveyed. Failing closed
-costs a missed notification; failing open puts unattributed text into an agent's
-input or its model's mouth.
-
-### Determining the tier
-
-Two sources, in order of authority:
-
-1. **The agent's own source.** The workspace carries clones of the permissively
-   licensed agents under `third-party/` for exactly this kind of question. Source
-   is definitive about whether a native mechanism exists.
-2. **Captured tool descriptions.** [LLM-Request-Capture.md](LLM-Request-Capture.md)
-   records tool-use blocks and per-exchange request metadata, so the tool schemas
-   an agent advertises can be read from captures taken through the MITM path
-   (`scripts/mitm_dump_addon.py`). This is the only option for closed-source
-   agents, where the advertised tool set is the sole evidence of what the agent can
-   do.
-
-Only `native` needs surveying. `tui-inject` and `proxy-inject` are properties of
-Agent Harbor's own position in the session, so they are available regardless of
-what the survey finds — which is why an unsurveyed agent is degraded rather than
-unsupported.
-
-The tier belongs in the same per-agent capability record that already carries
-credential and fault-injection capabilities
-([Fault-Injection-and-Credential-Switching.md](3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md)),
-with the same version-pinning discipline: a capability claim is tied to the agent
-version it was observed on, and an installed version outside the verified range
-degrades rather than assuming the claim still holds.
+An agent whose tier is unknown falls back to `proxy-inject`, and to `none` if it is
+not proxied. Failing closed costs a missed notification; failing open puts
+unattributed text into an agent's input or its model's mouth.
 
 ## Security
 
