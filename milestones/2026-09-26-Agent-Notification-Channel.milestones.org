@@ -362,9 +362,15 @@
       request id, and the retrieval command. The event is `trust: Substrate`
       because Agent Harbor wrote all of it, and the untrusted content stays
       behind a command boundary instead of riding the channel
-    - [ ] `ah feedback show <id>` renders the original question with the
-      response by default, and `--response-only` returns the reply alone, so an
-      agent re-reads what it was blocked on at the moment it fetches the answer
+    - [ ] `ah feedback show <id>` returns the response alone by default, since
+      an agent that still holds its own question in context pays nothing to
+      re-read it; `--with-request` returns the original question too, for the
+      case where the agent's context was compacted between parking the question
+      and the answer arriving
+    - [ ] The agent-facing guide states the compaction trigger for
+      `--with-request`, and the system prompt directs agents to the guide —
+      without that the flag exists but is never reached at the moment it is
+      needed
     - [ ] `workflow.milestone_landed` for multi-session workflows such as
       `ah implement`, which already know their milestone boundaries
 
