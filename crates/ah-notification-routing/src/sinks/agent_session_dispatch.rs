@@ -131,12 +131,11 @@ impl ProductionAgentSessionDispatch {
 ///
 /// An admission refusal is `Rejected`: the channel is default-deny and a
 /// kind that is not registered will never become registered by retrying.
-/// A tenancy mismatch is `Rejected` for the same reason, and everything
+/// An unknown event id is `Rejected` for the same reason, and everything
 /// else is `Internal`.
 fn map_queue_error(error: QueueError) -> DispatchError {
     match error {
         QueueError::Admission(inner) => DispatchError::Rejected(inner.to_string()),
-        QueueError::TenantMismatch { .. } => DispatchError::Rejected(error.to_string()),
         QueueError::UnknownEvent { .. } => DispatchError::Rejected(error.to_string()),
         other => DispatchError::Internal(other.to_string()),
     }
@@ -175,5 +174,50 @@ impl AgentSessionDispatch for ProductionAgentSessionDispatch {
             .await
             .map(|_| ())
             .map_err(map_queue_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_admission::AdmissionAllowlist;
+    use crate::agent_event_queue::AgentEventQueue;
+
+    fn dispatch() -> ProductionAgentSessionDispatch {
+        // A pool that is never connected to is enough: the assertion below is
+        // that `attached_monitor` answers without consulting storage at all.
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy("sqlite::memory:")
+            .expect("lazy in-memory pool");
+        ProductionAgentSessionDispatch::new(AgentEventQueue::new(pool, AdmissionAllowlist::new()))
+    }
+
+    /// M1 fails closed: no resolver exists yet, so no notification is ever
+    /// dispatched to an agent session and the router falls through to the
+    /// human sinks.
+    ///
+    /// This is the floor M2 must not drop below. When M2 wires a real
+    /// resolver it has to resolve the session **within the authenticated
+    /// organization** and report the session record's own `org_id`; a
+    /// resolver that echoed the requested organization back would make the
+    /// sink's tenancy check vacuous, which is why the queue keys its rows by
+    /// `(org_id, session_id, id)` rather than trusting that check alone.
+    #[tokio::test]
+    async fn m1_attaches_no_monitor_so_nothing_is_dispatched_to_an_agent() {
+        let dispatch = dispatch();
+        for (org_id, recipient_id) in [
+            ("org-1", "agent-1"),
+            ("org-2", "agent-1"),
+            ("org-1", "ses_01JD8Z"),
+        ] {
+            assert_eq!(
+                dispatch.attached_monitor(org_id, recipient_id).await.expect("resolve"),
+                None,
+                "M1 must resolve no monitor for ({org_id}, {recipient_id}): a session id \
+                 must never be addressable until the resolver that scopes it to its own \
+                 organization exists",
+            );
+        }
     }
 }

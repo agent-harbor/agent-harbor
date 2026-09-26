@@ -156,6 +156,17 @@ pub const MIGRATION_SQL: &str = include_str!("../migrations/0001_notifications.s
 pub const MIGRATION_0002_SQL: &str =
     include_str!("../migrations/0002_agent_notification_channel.sql");
 
+/// The second forward migration: the `agent_session_events.supersedes` column
+/// (a retraction is itself an event carrying the superseded event's id) and a
+/// rebuild of the table keyed by `(org_id, session_id, id)` so a session id is
+/// only ever interpreted within its own organization (see
+/// `specs/Agent-Notification-Channel.md` § "The sink" and § Security).
+///
+/// Applied by the runner below after 0002, on both routes to the current
+/// schema.
+pub const MIGRATION_0003_SQL: &str =
+    include_str!("../migrations/0003_agent_session_events_retraction_events.sql");
+
 const MIGRATION_STATE_SQL: &str = r#"
     SELECT
         EXISTS(
@@ -177,6 +188,10 @@ const MIGRATION_STATE_SQL: &str = r#"
         EXISTS(
             SELECT 1 FROM pragma_table_info('notifications')
             WHERE name = 'trust'
+        ),
+        EXISTS(
+            SELECT 1 FROM pragma_table_info('agent_session_events')
+            WHERE name = 'supersedes'
         )
 "#;
 
@@ -225,6 +240,8 @@ const AGENT_SESSION_EVENT_COLUMNS: &[&str] = &[
     "trust",
     "correlation_id",
     "retracted",
+    // Appended by 0003, which rebuilds the table: the id this event retracts.
+    "supersedes",
 ];
 const DELIVERY_COLUMNS: &[&str] = &[
     "id",
@@ -384,9 +401,11 @@ async fn validate_notification_schema(
         transaction,
         "agent_session_events",
         AGENT_SESSION_EVENT_COLUMNS,
-        // Composite: the id is monotonic *per session*, so the session is
-        // part of the key rather than a mere index.
-        &["session_id", "id"],
+        // Composite: the id is monotonic *per session of one organization*,
+        // so both are part of the key rather than mere index columns.  The
+        // organization is in the key (0003) because a shared id space made a
+        // session id from one organization usable against another's queue.
+        &["org_id", "session_id", "id"],
     )
     .await?;
 
@@ -536,29 +555,35 @@ impl NotificationStore {
         // configured busy timeout. Keeping this write inside an ordinary SQLx
         // transaction also preserves cancellation-safe rollback.
         tx.execute(MIGRATION_LOCK_SQL).await?;
-        let state: (i64, i64, i64, i64, i64) =
+        let state: (i64, i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
 
         match state {
             // Fresh database: create the genesis schema, then every
             // migration appended after it.
-            (0, 0, 0, 0, 0) => {
+            (0, 0, 0, 0, 0, 0) => {
                 tx.execute(MIGRATION_SQL).await?;
                 tx.execute(MIGRATION_0002_SQL).await?;
+                tx.execute(MIGRATION_0003_SQL).await?;
             }
             // Genesis-only database, written by a binary that predates
-            // 0002: apply the pending forward migration.  `ALTER TABLE ADD
+            // 0002: apply the pending forward migrations.  `ALTER TABLE ADD
             // COLUMN` is not idempotent, which is why the pending set is
             // decided by the schema probe above rather than by re-running
-            // the file and ignoring errors.
-            (0, 1, 0, 1, 0) => {
+            // the files and ignoring errors.
+            (0, 1, 0, 1, 0, 0) => {
                 tx.execute(MIGRATION_0002_SQL).await?;
+                tx.execute(MIGRATION_0003_SQL).await?;
+            }
+            // Written by a binary that had 0002 but not 0003.
+            (0, 1, 0, 1, 1, 0) => {
+                tx.execute(MIGRATION_0003_SQL).await?;
             }
             // Current database: nothing to apply; the exact validation below
             // still refuses a catalog that drifted (a dropped index, say)
             // rather than quietly recreating parts of it.
-            (0, 1, 0, 1, 1) => {}
-            (1, 0, 1, 0, _) => {
+            (0, 1, 0, 1, 1, 1) => {}
+            (1, 0, 1, 0, _, _) => {
                 return Err(StoreError::Db(sqlx::Error::Protocol(
                     "legacy notification schema: the notification tables still use the \
                      pre-genesis `tenant_id` column. This database predates the genesis \
@@ -571,24 +596,27 @@ impl NotificationStore {
                 return Err(StoreError::Db(sqlx::Error::Protocol(format!(
                     "inconsistent notification isolation schema: \
                      notifications(tenant_id={}, org_id={}, trust={}), \
-                     notification_routes(tenant_id={}, org_id={})",
-                    other.0, other.1, other.4, other.2, other.3
+                     notification_routes(tenant_id={}, org_id={}), \
+                     agent_session_events(supersedes={})",
+                    other.0, other.1, other.4, other.2, other.3, other.5
                 ))));
             }
         }
 
-        let migrated_state: (i64, i64, i64, i64, i64) =
+        let migrated_state: (i64, i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
-        if migrated_state != (0, 1, 0, 1, 1) {
+        if migrated_state != (0, 1, 0, 1, 1, 1) {
             return Err(StoreError::Db(sqlx::Error::Protocol(format!(
                 "notification schema finished in unexpected state: \
                  notifications(tenant_id={}, org_id={}, trust={}), \
-                 notification_routes(tenant_id={}, org_id={})",
+                 notification_routes(tenant_id={}, org_id={}), \
+                 agent_session_events(supersedes={})",
                 migrated_state.0,
                 migrated_state.1,
                 migrated_state.4,
                 migrated_state.2,
-                migrated_state.3
+                migrated_state.3,
+                migrated_state.5
             ))));
         }
         validate_notification_schema(&mut tx).await?;

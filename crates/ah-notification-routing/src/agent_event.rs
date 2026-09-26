@@ -17,10 +17,12 @@
 //!
 //! The field list is the spec's § "Event shape" verbatim (`id`, `ts`,
 //! `kind`, `severity`, `source`, `summary`, `follow_up`, `trust`) plus the
-//! two fields the queue's own semantics need: `correlation_id` (the
+//! three fields the queue's own semantics need: `correlation_id` (the
 //! coalescing key, reusing the router's existing level-triggered field
-//! rather than introducing a second mechanism) and `retracted` (so a
-//! level-triggered condition that resolved does not stay actionable).
+//! rather than introducing a second mechanism), `retracted` (so a
+//! level-triggered condition that resolved does not stay actionable) and
+//! `supersedes` (the superseded event's id, because § "The sink" says a
+//! retraction is itself an event carrying it).
 //!
 //! [`Notification`]: crate::model::Notification
 
@@ -203,6 +205,25 @@ pub struct NotificationEvent {
     /// so it skips acting rather than discovering the condition is gone
     /// by acting on it.
     pub retracted: bool,
+    /// The id, in the same queue, that this event retracts — the spec's
+    /// § "The sink": *"a retraction is itself an event, carrying the
+    /// superseded event's id"*.
+    ///
+    /// `None` on every ordinary event.  `Some(k)` says: whatever event `k`
+    /// asked for no longer applies.  It exists because marking the original
+    /// row retracted only helps a reader that has not reached it yet; a
+    /// reader that already drained `k` and advanced its cursor learns of the
+    /// retraction from *this* row, which sits at the tail of the id sequence.
+    ///
+    /// There is deliberately no counterpart on [`NewEvent`]: a retraction is
+    /// composed by
+    /// [`AgentEventQueue::retract`](crate::agent_event_queue::AgentEventQueue::retract)
+    /// from the superseded row, never by a publisher.  A publisher-settable
+    /// field would let a `Trust::External` producer claim to supersede a
+    /// substrate event, which is the authority-from-prose failure the spec's
+    /// § Security rules out.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub supersedes: Option<EventId>,
 }
 
 /// An event about to be appended.  The queue assigns `id` and `ts`.
@@ -377,6 +398,7 @@ mod tests {
             trust: Trust::Substrate,
             correlation_id: None,
             retracted: false,
+            supersedes: None,
         };
         let json = serde_json::to_value(&event).expect("serialize");
         assert_eq!(json["id"], serde_json::json!(41));
@@ -388,7 +410,26 @@ mod tests {
             serde_json::json!("ah session logs ses_01JD8Z --tail 50")
         );
         assert_eq!(json["retracted"], serde_json::json!(false));
+        assert!(
+            json.get("supersedes").is_none(),
+            "an ordinary event carries no `supersedes` key: {json}"
+        );
         let back: NotificationEvent = serde_json::from_value(json).expect("round trip");
         assert_eq!(back, event);
+
+        // A retraction event is the same shape with the superseded id
+        // present, so one reader contract covers both.
+        let retraction = NotificationEvent {
+            id: 42,
+            supersedes: Some(41),
+            summary: "retraction: event 41 (session.failed) no longer applies".to_string(),
+            ..event.clone()
+        };
+        let json = serde_json::to_value(&retraction).expect("serialize retraction");
+        assert_eq!(json["supersedes"], serde_json::json!(41));
+        assert_eq!(
+            serde_json::from_value::<NotificationEvent>(json).expect("round trip"),
+            retraction
+        );
     }
 }

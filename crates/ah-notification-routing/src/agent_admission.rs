@@ -233,6 +233,89 @@ mod tests {
         assert!(allowlist.kinds_in(AdmissionClass::SpawnedSessionProgress).is_empty());
     }
 
+    /// The registered set is pinned exactly, in both directions: the three
+    /// classes the spec admits and no fourth, and — for a deployment that
+    /// registers kinds — exactly those kinds in exactly those classes.
+    ///
+    /// [`AdmissionAllowlist::register`] is public API, so without this a
+    /// fourth class or a quietly added kind would reach agents with no test
+    /// objecting. The failure mode for this channel is not one bad event but
+    /// a slow accumulation of individually defensible ones, which is only
+    /// visible if the whole set is asserted rather than each addition.
+    #[test]
+    fn registration_admits_exactly_the_spec_classes_and_kinds() {
+        assert_eq!(
+            AdmissionClass::ALL.map(|class| class.as_str()),
+            [
+                "halting_and_stalls",
+                "spawned_session_progress",
+                "messages_addressed_to_this_agent",
+            ],
+            "the spec admits exactly these three classes; a fourth is a spec change",
+        );
+
+        // M1 registers nothing, so the ground state is empty.
+        assert_eq!(AdmissionAllowlist::new().len(), 0);
+
+        // A deployment that registers the spec's enumerated kinds ends up
+        // with exactly those, partitioned exactly.
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            kind("session.finished"),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        allowlist.register(kind("session.slow"), AdmissionClass::SpawnedSessionProgress);
+        allowlist.register(
+            kind("workflow.milestone_landed"),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        allowlist.register(
+            kind("feedback.responded"),
+            AdmissionClass::MessagesAddressedToThisAgent,
+        );
+
+        let registered: Vec<(String, AdmissionClass)> = AdmissionClass::ALL
+            .into_iter()
+            .flat_map(|class| {
+                allowlist.kinds_in(class).into_iter().map(move |k| (k.to_string(), class))
+            })
+            .collect();
+        assert_eq!(
+            registered,
+            vec![
+                (
+                    "session.finished".to_string(),
+                    AdmissionClass::SpawnedSessionProgress
+                ),
+                (
+                    "session.slow".to_string(),
+                    AdmissionClass::SpawnedSessionProgress
+                ),
+                (
+                    "workflow.milestone_landed".to_string(),
+                    AdmissionClass::SpawnedSessionProgress
+                ),
+                (
+                    "feedback.responded".to_string(),
+                    AdmissionClass::MessagesAddressedToThisAgent
+                ),
+            ],
+            "the registered set changed: update the spec's enumerated kinds and this \
+             assertion together, deliberately",
+        );
+        assert_eq!(allowlist.len(), 4);
+        assert!(allowlist.kinds_in(AdmissionClass::HaltingAndStalls).is_empty());
+
+        // Everything the spec explicitly refuses stays refused — `register`
+        // admits a kind, never a neighbourhood of it.
+        for rejected in ["session.commit", "session.progress", "heartbeat.report"] {
+            assert!(
+                !allowlist.is_admitted(&kind(rejected)),
+                "{rejected} must not be admitted",
+            );
+        }
+    }
+
     #[test]
     fn there_are_exactly_three_classes() {
         // The spec admits three classes and nothing else; a fourth is a

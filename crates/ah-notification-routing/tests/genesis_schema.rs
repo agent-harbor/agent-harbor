@@ -7,7 +7,7 @@
 
 use ah_notification_routing::{
     FanoutMode, MatchFilter, NewNotificationRoute, NotificationStore, OwnerScope, SinkKind,
-    store::{MIGRATION_0002_SQL, MIGRATION_SQL},
+    store::{MIGRATION_0002_SQL, MIGRATION_0003_SQL, MIGRATION_SQL},
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Executor, Row};
@@ -92,8 +92,33 @@ async fn assert_current_schema(pool: &sqlx::SqlitePool) {
             "trust",
             "correlation_id",
             "retracted",
+            // 0003: a retraction is itself an event, carrying the superseded
+            // event's id.
+            "supersedes",
         ],
         "agent_session_events schema drifted"
+    );
+
+    // 0003 also re-keyed the table so a session id is only ever interpreted
+    // within its own organization. Asserted here as well as in the runner's
+    // catalog check because a database that reached the current schema by the
+    // upgrade path must be keyed exactly like one created from empty — an
+    // organization missing from the key is what let one tenant squat
+    // another's session id.
+    let primary_key: Vec<String> = sqlx::query("PRAGMA table_info(agent_session_events)")
+        .fetch_all(pool)
+        .await
+        .expect("inspect agent_session_events")
+        .iter()
+        .filter(|row| row.get::<i64, _>("pk") > 0)
+        .map(|row| (row.get::<i64, _>("pk"), row.get::<String, _>("name")))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_values()
+        .collect();
+    assert_eq!(
+        primary_key,
+        vec!["org_id", "session_id", "id"],
+        "agent_session_events must be keyed per organization"
     );
 
     for table in ["notifications", "notification_routes"] {
@@ -366,7 +391,11 @@ async fn malformed_current_schema_is_rejected_without_mutation() {
     connection
         .execute(MIGRATION_0002_SQL)
         .await
-        .expect("apply the forward migration");
+        .expect("apply the first forward migration");
+    connection
+        .execute(MIGRATION_0003_SQL)
+        .await
+        .expect("apply the second forward migration");
     connection
         .execute("DROP INDEX notification_routes_tenant")
         .await

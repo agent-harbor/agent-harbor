@@ -94,8 +94,20 @@
       monitor is attached so the router falls through to human sinks
     - [ ] Retraction: an entry can be marked retracted, and a reader is told,
       so a level-triggered condition that resolved does not stay actionable
+    - [ ] Retraction is **itself an event**, carrying the superseded event's
+      id (spec § "The sink"), appended in the same transaction as the flag so
+      a reader that already drained the entry and advanced its cursor is told
+      too. It is composed only from the superseded id and kind — never its
+      prose — so its ~trust: substrate~ label is honest
+    - [ ] The queue's rows are keyed by ~(org_id, session_id, id)~ and ids are
+      assigned per ~(org_id, session_id)~, so a session id is only ever
+      interpreted within its own organization. A shared id space let one
+      organization squat a session id belonging to another and deny that
+      session's queue
     - [ ] Admission allowlist keyed by notification kind, default-deny, with
-      the three classes from the spec as the only registered groups
+      the three classes from the spec as the only registered groups, and the
+      registered set pinned by a test so a fourth class or an extra kind
+      cannot land unnoticed
 
 *** Verification
     - test_name: test_queue_ids_are_monotonic_and_resume_from_id_is_exact
@@ -117,6 +129,31 @@
       description: A retracted entry is still returned to a reader that had not seen it, marked retracted, so the reader can skip acting on it rather than discovering the condition is gone by acting
       status: pending
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
+
+    - test_name: test_retraction_reaches_a_reader_that_already_drained_the_entry
+      description: A reader that consumed an event and advanced its cursor past it is still told when it is retracted — the retraction is appended as its own event at the tail, carrying the superseded id, labelled trust substrate, and carrying none of the superseded event's prose
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
+
+    - test_name: test_queue_is_scoped_to_the_sessions_own_tenant
+      description: A session id is only ever interpreted within its own organization — two organizations may hold the same session id with the same event ids, and neither can read, advance or disturb the other's queue
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
+
+    - test_name: test_retraction_cannot_cross_tenants
+      description: Retracting an id in one organization leaves the identically-numbered event of another organization's same-named session unmarked, un-superseded and at its own id; a third organization cannot retract either
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
+
+    - test_name: registration_admits_exactly_the_spec_classes_and_kinds
+      description: The admission registry is pinned exactly — the spec's three classes and no fourth, and exactly the registered kinds in exactly their classes — so adding either requires updating the test deliberately
+      status: pending
+      file: crates/ah-notification-routing/src/agent_admission.rs
+
+    - test_name: m1_attaches_no_monitor_so_nothing_is_dispatched_to_an_agent
+      description: The production dispatch resolves no monitor for any (organization, recipient) pair, so M1 fails closed to the human sinks and no session id is addressable before the resolver that scopes it to its own organization exists
+      status: pending
+      file: crates/ah-notification-routing/src/sinks/agent_session_dispatch.rs
 
     - test_name: proptest_queue_read_from_any_id_is_a_suffix
       description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost
@@ -143,6 +180,19 @@
       than silence
     - [ ] Only events on stdout; diagnostics go to the log file per
       Logging-Guidelines.md, because a stray log line would be parsed as an event
+    - [ ] **Acceptance criterion (tenancy, carried over from M1).** The
+      resolver behind ~AgentSessionDispatch::attached_monitor~ resolves the
+      session **within the authenticated organization** and reports the
+      ~org_id~ of the *session record*, never the requested one. M1 fails
+      closed here (~attached_monitor~ returns ~None~, pinned by
+      ~m1_attaches_no_monitor_so_nothing_is_dispatched_to_an_agent~); wiring a
+      real resolver is what opens the surface. A resolver that looked a
+      session id up globally, or echoed the caller's organization back, would
+      make the sink's ~monitor.org_id != notif.org_id~ check vacuous. The
+      queue's ~(org_id, session_id, id)~ key contains the damage — the events
+      land in a namespace nobody reads — but the resolver must still refuse
+      rather than rely on that, and M2 needs a test in which a session id
+      belonging to organization B is not resolvable from organization A
 
 *** Verification
     - test_name: test_monitor_emits_one_json_object_per_line

@@ -47,7 +47,7 @@ pub use agent_admission::{AdmissionAllowlist, AdmissionClass, AdmissionError};
 pub use agent_event::{
     EventId, EventKind, EventKindError, EventSeverity, NO_EVENT_SEEN, NewEvent, NotificationEvent,
 };
-pub use agent_event_queue::{AgentEventQueue, QueueError};
+pub use agent_event_queue::{AgentEventQueue, QueueError, RETRACTION_SOURCE, Retraction};
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
 pub use handlers::{
     CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,

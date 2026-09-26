@@ -8,9 +8,10 @@
 //! we did not: the queue's contract is that **read-from-K is always a
 //! contiguous suffix of the queue's current order, and no admitted event is
 //! ever lost**, no matter how appends, coalescing updates and retractions
-//! interleave. Coalescing re-keys an entry to the tail of the id sequence,
-//! which is exactly the kind of "clever" behaviour that can silently break
-//! resumption, so it is worth a property rather than a handful of examples.
+//! interleave. Coalescing re-keys an entry to the tail of the id sequence and
+//! a retraction appends a second entry there, which is exactly the kind of
+//! "clever" behaviour that can silently break resumption, so it is worth a
+//! property rather than a handful of examples.
 //!
 //! @tag notifications
 //! @tag integration
@@ -66,43 +67,52 @@ struct ModelEntry {
     correlation: Option<u8>,
     summary: String,
     retracted: bool,
+    /// `Some(k)` on a retraction event, naming the id it supersedes.
+    supersedes: Option<EventId>,
 }
 
-/// Apply `op` to the model, mirroring the documented semantics: a
+/// Apply an append to the model, mirroring the documented semantics: a
 /// correlated append replaces its predecessor **and moves it to the tail**;
-/// an uncorrelated append always adds; a retraction marks in place.
-fn apply_to_model(model: &mut Vec<ModelEntry>, op: &Op, step: usize) {
-    match op {
-        Op::Append { kind, correlation } => {
-            let summary = format!("step-{step}");
-            if let Some(correlation) = correlation {
-                if let Some(position) = model.iter().position(|entry| {
-                    entry.kind == *kind && entry.correlation == Some(*correlation)
-                }) {
-                    model.remove(position);
-                }
-                model.push(ModelEntry {
-                    kind: *kind,
-                    correlation: Some(*correlation),
-                    summary,
-                    retracted: false,
-                });
-            } else {
-                model.push(ModelEntry {
-                    kind: *kind,
-                    correlation: None,
-                    summary,
-                    retracted: false,
-                });
-            }
-        }
-        Op::Retract { nth } => {
-            if !model.is_empty() {
-                let position = nth % model.len();
-                model[position].retracted = true;
-            }
+/// an uncorrelated append always adds.
+fn model_append(model: &mut Vec<ModelEntry>, kind: usize, correlation: Option<u8>, step: usize) {
+    let summary = format!("step-{step}");
+    if let Some(correlation) = correlation {
+        if let Some(position) = model
+            .iter()
+            .position(|entry| entry.kind == kind && entry.correlation == Some(correlation))
+        {
+            model.remove(position);
         }
     }
+    model.push(ModelEntry {
+        kind,
+        correlation,
+        summary,
+        retracted: false,
+        supersedes: None,
+    });
+}
+
+/// Apply a retraction to the model: the entry at `position` is marked, **and**
+/// a substrate-composed retraction event naming its id joins the tail, because
+/// marking alone never reaches a reader that has already drained the entry.
+fn model_retract(model: &mut Vec<ModelEntry>, position: usize, target_id: EventId) {
+    if model[position].retracted {
+        // Idempotent: a second retraction of the same entry costs no line.
+        return;
+    }
+    let kind = model[position].kind;
+    model[position].retracted = true;
+    model.push(ModelEntry {
+        kind,
+        correlation: None,
+        summary: format!(
+            "retraction: event {target_id} ({}) no longer applies",
+            KINDS[kind]
+        ),
+        retracted: false,
+        supersedes: Some(target_id),
+    });
 }
 
 fn to_model(stored: &NotificationEvent) -> ModelEntry {
@@ -117,6 +127,7 @@ fn to_model(stored: &NotificationEvent) -> ModelEntry {
             .map(|raw| raw.parse::<u8>().expect("correlation keys are the numbers we wrote")),
         summary: stored.summary.clone(),
         retracted: stored.retracted,
+        supersedes: stored.supersedes,
     }
 }
 
@@ -129,6 +140,7 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
     // retired — a reader may well still be holding one of those).
     let mut observed_ids: Vec<EventId> = vec![NO_EVENT_SEEN];
     let mut appended = 0usize;
+    let mut retractions = 0usize;
 
     for (step, op) in ops.iter().enumerate() {
         match op {
@@ -146,6 +158,7 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
                     .map_err(|error| TestCaseError::fail(format!("append failed: {error}")))?;
                 observed_ids.push(stored.id);
                 appended += 1;
+                model_append(&mut model, *k, *correlation, step);
             }
             Op::Retract { nth } => {
                 let entries = queue
@@ -153,15 +166,20 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
                     .await
                     .map_err(|error| TestCaseError::fail(format!("read failed: {error}")))?;
                 if !entries.is_empty() {
-                    let target = entries[nth % entries.len()].id;
-                    queue
+                    let position = nth % entries.len();
+                    let target = entries[position].id;
+                    let retraction = queue
                         .retract(ORG, SESSION, target)
                         .await
                         .map_err(|error| TestCaseError::fail(format!("retract: {error}")))?;
+                    // The retraction event is one more id a reader may be
+                    // holding, and the one most likely to expose a resume bug.
+                    observed_ids.push(retraction.retraction.id);
+                    retractions += 1;
+                    model_retract(&mut model, position, target);
                 }
             }
         }
-        apply_to_model(&mut model, op, step);
 
         let entries = queue
             .read_from(ORG, SESSION, NO_EVENT_SEEN)
@@ -222,10 +240,11 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
     // agreed with a broken queue would still be caught: the queue can never
     // hold more entries than there were appends.
     prop_assert!(
-        model.len() <= appended,
-        "model grew beyond the number of appends: {} > {}",
+        model.len() <= appended + retractions,
+        "model grew beyond the number of appends plus retractions: {} > {} + {}",
         model.len(),
-        appended
+        appended,
+        retractions
     );
     Ok(())
 }
