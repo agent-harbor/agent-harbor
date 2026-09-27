@@ -45,7 +45,8 @@ pub mod workspace;
 pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
-    AgentSoftwareParseError, ExtraPieceSupport, ExtraTranslationCapability, ModelInfo,
+    AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
+    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo,
 };
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{

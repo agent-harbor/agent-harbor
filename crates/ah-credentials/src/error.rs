@@ -65,6 +65,12 @@ pub enum Error {
 
     #[error("Login-flow automation error: {0}")]
     LoginFlow(String),
+
+    /// A mid-session credential hot-swap could not proceed on a proven-safe path
+    /// for this agent, so AH fails closed and surfaces a typed halt rather than
+    /// risk a wrong impersonation (M5, per-agent Capability Model).
+    #[error("Credential hot-swap failed closed: {0}")]
+    HotSwapFailClosed(String),
 }
 
 impl Error {
@@ -119,6 +125,7 @@ impl Error {
             Self::ScopeViolation(_) => "credential scope violation",
             Self::ProfileUnsafe(_) => "agent profile not onboarding-safe",
             Self::LoginFlow(_) => "login-flow automation error",
+            Self::HotSwapFailClosed(_) => "credential hot-swap failed closed",
         }
     }
 }
