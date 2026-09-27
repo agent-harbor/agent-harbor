@@ -473,6 +473,21 @@ jobs:
       - name: Check workspace dependency alignment
         run: just check-workspace-dep-alignment
 
+      # TPWI M13 residual 2. Two artifacts exist in both repositories — the
+      # red-team catalog and the manifest conformance vectors — and each side
+      # pins only its OWN copy, so a one-sided REGENERATION leaves both sides
+      # green with the copies parted. No single-repository test can see that:
+      # there is no repository in which both trees are guaranteed present, so a
+      # test would have to skip somewhere, and a test that skips is a false
+      # green.
+      #
+      # This step is therefore wired into THIS job and into no other, because
+      # this is the job that already checks the submodule out. Where a tree is
+      # missing the check is ABSENT rather than skipped, and the recipe itself
+      # exits non-zero if either tree is not there.
+      - name: Check cross-tree generated artifacts agree
+        run: just check-cross-tree-generated-artifacts
+
       # AH_REQUIRE_PLATFORM=1 turns "submodule absent" into a hard failure. This
       # job exists solely to run those tests, so a checkout that silently failed
       # to fetch the private submodule must not report success having run none.
