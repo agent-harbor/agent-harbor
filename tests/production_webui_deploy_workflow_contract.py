@@ -1075,7 +1075,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         )
     reusable_steps = reusable["jobs"]["deploy-site"]["steps"]
     require(
-        len(reusable_steps) == 6, "reusable deploy workflow gained an unexpected step"
+        len(reusable_steps) == 7, "reusable deploy workflow gained an unexpected step"
     )
     require(
         reusable["jobs"]["deploy-site"]["runs-on"]
@@ -1116,8 +1116,23 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         },
         "current-main Attic setup contract changed",
     )
-    deploy_step = next(
-        step for step in reusable_steps if step.get("id") == "deploy-site"
+    deploy_index, deploy_step = next(
+        (index, step)
+        for index, step in enumerate(reusable_steps)
+        if step.get("id") == "deploy-site"
+    )
+    # The host-loader restore must immediately precede the Wrangler action and
+    # do nothing else: it only stops the devshell's LD_LIBRARY_PATH from
+    # reaching the runner's host Node.
+    require(
+        deploy_index >= 1
+        and reusable_steps[deploy_index - 1]
+        == {
+            "name": "Restore host loader environment for Actions runtime",
+            "if": "${{ always() && runner.os == 'Linux' }}",
+            "run": "echo 'LD_LIBRARY_PATH=' >> \"$GITHUB_ENV\"",
+        },
+        "host loader restore must immediately precede the Wrangler action",
     )
     require(deploy_step["uses"] == WRANGLER_ACTION, "Wrangler action must be immutable")
     require(
