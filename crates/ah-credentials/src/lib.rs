@@ -20,6 +20,7 @@ pub mod lineage;
 pub mod login_driver;
 pub mod profile_safe;
 pub mod references;
+pub mod refresh;
 pub mod registry;
 pub mod rotation;
 pub mod selection;
@@ -51,6 +52,13 @@ pub use login_driver::{
 };
 pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
 pub use references::{AccountCredentialReference, CredentialReferenceError};
+pub use refresh::{
+    AlternatePool, BackoffPolicy, CredentialSwitchStrategy, CredentialSwitchingCapability,
+    FileNotificationSink, HotSwapServe, LineageObservation, LineageState, Notification,
+    NotificationSink, RecordingNotificationSink, RecoveryAction, RefreshOrchestrator,
+    RefreshUrgency, RefresherRole, RotationPolicy, ServingCredential, WarmAlternate,
+    compute_refresh_urgency, hot_swap_to_alternate, lineage_credential_path, serving_token_path,
+};
 pub use registry::AccountRegistry;
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{

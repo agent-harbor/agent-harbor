@@ -25,7 +25,7 @@ use crate::kind::ExecutorId;
 use crate::types::AgentSoftware;
 
 /// A per-executor credential lineage key: `(agent, account, executor)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LineageKey {
     /// The agent software this lineage authenticates.
     pub agent: AgentSoftware,
