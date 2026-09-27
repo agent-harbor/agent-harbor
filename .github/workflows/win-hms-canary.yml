@@ -1,0 +1,73 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# F2 canary (Sovereign-CI-Fleet milestones): proves the central GARM's
+# agent-harbor-win-hms pool creates, registers, runs and tears down an
+# ephemeral Windows runner, and inventories the golden's toolchain against
+# what the Windows CI jobs need. Lives only on the canary/win-hms-f2 branch.
+name: win-hms-canary
+on:
+  push:
+    branches: [canary/win-hms-f2]
+  workflow_dispatch:
+
+jobs:
+  canary:
+    runs-on: [self-hosted, windows, x64]
+    timeout-minutes: 30
+    steps:
+      - name: Runner identity and resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          "runner.name=$env:RUNNER_NAME  computer=$env:COMPUTERNAME  user=$(whoami)"
+          $os = Get-CimInstance Win32_OperatingSystem
+          "os=$($os.Caption) $($os.Version) build=$($os.BuildNumber)"
+          "logical_cpus=$([Environment]::ProcessorCount)"
+          "ram_gib=$([math]::Round($os.TotalVisibleMemorySize/1MB,1)) free_gib=$([math]::Round($os.FreePhysicalMemory/1MB,1))"
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object { "drive $($_.Name): used_gib=$([math]::Round($_.Used/1GB,1)) free_gib=$([math]::Round($_.Free/1GB,1))" }
+          "runner_dir=$env:RUNNER_WORKSPACE"
+          Get-ChildItem C:\actions-runner\bin\Runner.Listener.exe -ErrorAction SilentlyContinue | ForEach-Object { "actions_runner=$($_.VersionInfo.ProductVersion)" }
+      - name: Toolchain inventory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          function Probe($name, [scriptblock]$sb) { try { $v = & $sb 2>&1 | Select-Object -First 1; "{0,-22} {1}" -f $name, $v } catch { "{0,-22} MISSING ({1})" -f $name, $_.Exception.Message } }
+          Probe 'git'        { git --version }
+          Probe 'bash'       { bash --version }
+          Probe 'pwsh'       { $PSVersionTable.PSVersion.ToString() }
+          Probe 'powershell' { powershell -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' }
+          Probe 'node'       { node --version }
+          Probe 'python'     { python --version }
+          Probe 'cargo'      { cargo --version }
+          Probe 'rustup'     { rustup --version }
+          Probe 'nix'        { nix --version }
+          Probe 'repro'      { repro --version }
+          Probe 'just'       { just --version }
+          Probe 'gcc'        { gcc --version }
+          Probe 'tar'        { tar --version }
+          Probe 'curl'       { curl.exe --version }
+          Probe '7z'         { 7z i }
+          $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
+          $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsi = Join-Path $pf86 'Microsoft Visual Studio\Installer\vs_installer.exe'
+          "vswhere.exe present=$(Test-Path $vswhere)  vs_installer.exe present=$(Test-Path $vsi)"
+          if (Test-Path $vswhere) {
+            & $vswhere -products * -format json | ConvertFrom-Json | ForEach-Object { "VS: $($_.productId) $($_.installationVersion) at $($_.installationPath)" }
+            "VCTools+SDK26100 satisfied: " + ((& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -requires Microsoft.VisualStudio.Component.Windows11SDK.26100 -property installationPath) -ne $null)
+          }
+          $kits = Join-Path $pf86 'Windows Kits\10\Include'
+          if (Test-Path $kits) { "Windows SDKs: " + ((Get-ChildItem $kits -Directory).Name -join ', ') } else { 'Windows SDKs: none' }
+          $winfsp = @('C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll','C:\Program Files\WinFsp\bin\winfsp-x64.dll') | Where-Object { Test-Path $_ }
+          "WinFsp: " + $(if ($winfsp) { (Get-Item $winfsp[0]).VersionInfo.ProductVersion } else { 'MISSING' })
+          "Defender realtime: " + $(try { -not (Get-MpPreference).DisableRealtimeMonitoring } catch { 'unknown' })
+          "LongPathsEnabled: " + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled
+      - name: bash shell works
+        shell: bash
+        run: echo "bash ok on $(uname -a)"
+      - name: Network reach (github, reprobuild cache)
+        shell: pwsh
+        run: |
+          foreach ($u in 'https://github.com','https://api.github.com','https://cache.metacraft-labs.com') {
+            try { $r = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec 20 $u; "$u -> $($r.StatusCode)" } catch { "$u -> ERR $($_.Exception.Message)" }
+          }
