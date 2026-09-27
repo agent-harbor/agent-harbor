@@ -289,7 +289,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let prev_home = std::env::var("AH_HOME").ok();
         let prev_control = std::env::var("AH_DAEMON_CONTROL_SOCK").ok();
+        // `AH_SOCKET_DIR` outranks `AH_HOME`, and the test harness
+        // (scripts/run-test-suite.sh) exports it for every run.
+        let prev_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
         std::env::remove_var("AH_DAEMON_CONTROL_SOCK");
+        std::env::remove_var("AH_SOCKET_DIR");
         std::env::set_var("AH_HOME", dir.path());
 
         assert_eq!(
@@ -308,6 +312,10 @@ mod tests {
         match prev_control {
             Some(v) => std::env::set_var("AH_DAEMON_CONTROL_SOCK", v),
             None => std::env::remove_var("AH_DAEMON_CONTROL_SOCK"),
+        }
+        match prev_socket_dir {
+            Some(v) => std::env::set_var("AH_SOCKET_DIR", v),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
         }
     }
 
@@ -348,9 +356,12 @@ mod tests {
         let prev_home = std::env::var("AH_HOME").ok();
         let prev_pid = std::env::var("AH_DAEMON_PID_FILE").ok();
         let prev_sock = std::env::var("AH_DAEMON_CONTROL_SOCK").ok();
+        // The harness-exported `AH_SOCKET_DIR` would bypass the default path.
+        let prev_socket_dir = std::env::var("AH_SOCKET_DIR").ok();
         std::env::remove_var("AH_HOME");
         std::env::remove_var("AH_DAEMON_PID_FILE");
         std::env::remove_var("AH_DAEMON_CONTROL_SOCK");
+        std::env::remove_var("AH_SOCKET_DIR");
 
         std::env::set_var("AH_DEV_MODE", "1");
         let dev_pid = default_pid_file_path();
@@ -376,6 +387,10 @@ mod tests {
         match prev_sock {
             Some(v) => std::env::set_var("AH_DAEMON_CONTROL_SOCK", v),
             None => std::env::remove_var("AH_DAEMON_CONTROL_SOCK"),
+        }
+        match prev_socket_dir {
+            Some(v) => std::env::set_var("AH_SOCKET_DIR", v),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
         }
 
         assert_eq!(dev_pid.file_name().unwrap(), "server.pid");
