@@ -61,7 +61,11 @@ on:
 jobs:
   deploy-site:
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 10
+    # Warm persistent runners finish in 4-9 min; a cold ephemeral guest spends
+    # most of 10 min substituting the devshell in Setup Nix and was cancelled
+    # there (Deploy Docs site, twice on 2026-09-27). Wide margin per
+    # ci-workflow-standards.md "Choosing runs-on labels" step 5.
+    timeout-minutes: 30
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
       pages-deployment-id: ${{ steps.deploy-site.outputs.pages-deployment-id }}

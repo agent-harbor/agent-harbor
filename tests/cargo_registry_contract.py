@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import os
 import re
@@ -763,7 +764,42 @@ def evaluate_derivations(expression: str) -> dict[str, dict[str, Any]]:
     except json.JSONDecodeError as error:
         raise ContractError(f"Nix returned invalid derivation JSON: {error}") from error
     require(isinstance(derivations, dict), "Nix derivation output must be an object")
-    return derivations
+    return unwrap_derivation_envelope(derivations)
+
+
+def unwrap_derivation_envelope(document: dict[Any, Any]) -> dict[Any, Any]:
+    """Return the derivation map from any supported `nix derivation show` schema.
+
+    Up to schema version 3 the document IS the map of derivation path to
+    derivation. Version 4 (Nix 2.35, installed by setup-nix on the Ubuntu
+    ephemeral runners) wraps it as ``{"derivations": {...}, "version": 4}``.
+    Only that exact envelope is unwrapped. A document that merely contains a
+    ``derivations`` key alongside anything else is treated as a map and then
+    fails the per-derivation checks, rather than being silently reinterpreted.
+    """
+
+    if set(document) == {"derivations", "version"} and isinstance(
+        document.get("derivations"), dict
+    ):
+        return document["derivations"]
+    return document
+
+
+def derivation_input_drvs(derivation: dict[str, Any]) -> object:
+    """A derivation's input-derivation map across derivation JSON schemas.
+
+    Schemas up to 3 carry it as ``inputDrvs``; version 4 moves it to
+    ``inputs.drvs`` (beside ``inputs.srcs``). A derivation carrying both, or
+    neither, is not a shape this contract understands, so it yields ``None``
+    and the caller fails closed.
+    """
+
+    legacy = derivation.get("inputDrvs")
+    inputs = derivation.get("inputs")
+    modern = inputs.get("drvs") if isinstance(inputs, dict) else None
+    if legacy is not None and modern is not None:
+        return None
+    return legacy if legacy is not None else modern
 
 
 def normalize_store_path(path: object, store_directory: Path) -> str:
@@ -818,12 +854,29 @@ def require_derivation_schema_mutation_rejected() -> int:
     derivation = {"name": "probe"}
     version_two = {selected: derivation}
     version_three = {Path(selected).name: derivation}
+    version_four = {"derivations": version_three, "version": 4}
     require(
         normalize_derivation_paths(version_two, store_directory)
         == normalize_derivation_paths(version_three, store_directory)
+        == normalize_derivation_paths(
+            unwrap_derivation_envelope(version_four), store_directory
+        )
         == {selected: derivation},
-        "absolute and store-relative derivation schemas must normalize identically",
+        "absolute, store-relative and enveloped derivation schemas must normalize identically",
     )
+    # Only the exact v4 envelope is unwrapped; anything beside it stays a map
+    # and must then fail the per-derivation shape check.
+    for not_an_envelope in (
+        {"derivations": version_three, "version": 4, "extra": {}},
+        {"derivations": [], "version": 4},
+    ):
+        try:
+            normalize_derivation_paths(
+                unwrap_derivation_envelope(not_an_envelope), store_directory
+            )
+        except ContractError:
+            continue
+        raise ContractError(f"derivation envelope oracle accepted {not_an_envelope!r}")
     require(
         normalize_store_path(selected_output, store_directory)
         == normalize_store_path(Path(selected_output).name, store_directory)
@@ -940,12 +993,26 @@ def require_derivation_schema_mutation_rejected() -> int:
         == input_derivation_selections(
             {"inputDrvs": {input_drv: ["out", "dev"]}}, store_directory
         )
+        == input_derivation_selections(
+            {"inputs": {"drvs": {input_basename: {"outputs": ["dev", "out"],
+                                                  "dynamicOutputs": {}}},
+                        "srcs": []}},
+            store_directory,
+        )
         == [f"{input_drv}^dev", f"{input_drv}^out"],
-        "absolute and store-relative inputDrvs schemas must normalize identically",
+        "absolute, store-relative and v4 inputs.drvs schemas must normalize identically",
     )
 
     invalid_inputs: tuple[dict[str, Any], ...] = (
         {},
+        {"inputs": {}},
+        {"inputs": {"drvs": {}}},
+        {"inputs": {"drvs": None}},
+        # Both schemas at once is ambiguous; neither wins.
+        {
+            "inputDrvs": {input_basename: ["out"]},
+            "inputs": {"drvs": {input_basename: {"outputs": ["out"]}}},
+        },
         {"inputDrvs": None},
         {"inputDrvs": []},
         {"inputDrvs": {}},
@@ -1026,7 +1093,7 @@ def input_derivation_selections(
     something other than what it claims.
     """
 
-    inputs = derivation.get("inputDrvs")
+    inputs = derivation_input_drvs(derivation)
     require(isinstance(inputs, dict), "derivation inputDrvs are missing")
     selections: list[str] = []
     for path, record in inputs.items():
@@ -1141,10 +1208,18 @@ def inspect_helper(expression: str) -> tuple[str, str, str, str, list[str]]:
     require(isinstance(outputs, dict), "crate FOD outputs are missing")
     crate_output = outputs.get("out")
     require(isinstance(crate_output, dict), "crate FOD output is missing")
-    require(
+    # Derivation JSON up to schema 3 records the digest as hex plus
+    # `hashAlgo`; schema 4 (Nix 2.33+) records it as one SRI string
+    # (`sha256-<base64>`) and drops `hashAlgo`. Both must name the exact
+    # Cargo.lock checksum.
+    crate_sri = "sha256-" + base64.b64encode(bytes.fromhex(CRATE_CHECKSUM)).decode()
+    legacy_hash = (
         crate_output.get("hash") == CRATE_CHECKSUM
         and crate_output.get("hashAlgo") == "sha256"
-        and crate_output.get("method") == "flat",
+    )
+    sri_hash = crate_output.get("hash") == crate_sri and "hashAlgo" not in crate_output
+    require(
+        (legacy_hash or sri_hash) and crate_output.get("method") == "flat",
         "crate FOD must retain the exact flat Cargo.lock SHA-256",
     )
 
