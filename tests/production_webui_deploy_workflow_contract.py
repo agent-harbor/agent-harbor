@@ -492,6 +492,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             "deploy-webui-storybook",
             "deploy-website",
             "record-production-webui-deployment-evidence",
+            "choose-runner",
             "comment-deployments",
         },
         "unexpected job added to deployment workflow",
@@ -999,15 +1000,35 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             deploy_job["secrets"] == expected_secrets, f"{job_name} secrets changed"
         )
 
-    comment = jobs["comment-deployments"]
-    require(comment["runs-on"] == "ubuntu-latest", "PR comment runner changed")
+    # The PR comment job carries no deployment credential, so it follows the
+    # org runner-mode switch; the evidence jobs above stay GitHub-hosted.
+    chooser = jobs["choose-runner"]
     require(
-        comment["if"] == "github.event.pull_request.number && always()",
+        chooser
+        == {
+            "if": "github.event.pull_request.number",
+            "uses": "metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev",
+            "with": {
+                "preferred": "ubuntu-latest",
+                "fallback": '["self-hosted","linux","x64"]',
+            },
+        },
+        "PR comment runner-mode switch changed",
+    )
+    comment = jobs["comment-deployments"]
+    require(
+        comment["runs-on"] == "${{ fromJson(needs.choose-runner.outputs.runs_on) }}",
+        "PR comment runner changed",
+    )
+    require(
+        comment["if"]
+        == "github.event.pull_request.number && always() && needs.choose-runner.result == 'success'",
         "PR comment event behavior changed",
     )
     require(
         comment["needs"]
         == [
+            "choose-runner",
             "deploy-docs-site",
             "deploy-webui",
             "deploy-webui-storybook",
