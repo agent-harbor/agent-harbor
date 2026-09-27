@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Build a comprehensive semantic documentation search tool that indexes all project dependencies from the Nix flake, supports incremental updates, and integrates with Zeal/Dash for CLI-based concept-to-API search
-  :related_specs: [[file:../../flake.nix][flake.nix]], [[file:../Cargo.toml][Cargo.toml]], [[file:../package.json][package.json]]
+  :related_specs: [[file:../flake.nix][flake.nix]], [[file:../Cargo.toml][Cargo.toml]], [[file:../package.json][package.json]]
   :END:
 
   Local-Docs aims to provide semantic search over ALL project documentation, with
