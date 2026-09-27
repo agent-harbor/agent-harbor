@@ -40,6 +40,14 @@ pub enum SessionCommands {
     Show(SessionShowArgs),
     /// Alias for `show`.
     Get(SessionShowArgs),
+    /// The single advertised report for a finished run or session.
+    ///
+    /// `session.finished` names exactly this command in its `follow_up`, so a
+    /// reader turns an event into an answer without having to learn the run's
+    /// artifact layout (`specs/Agent-Notification-Channel.md` § "The final
+    /// report"). Accepts a run id as well as a session id: a review run is
+    /// identified by its run directory's name and registers no session.
+    Report(crate::session_report::SessionReportArgs),
     /// Tail or fetch session logs.
     Logs(SessionLogsArgs),
     /// Alias for `logs`.
@@ -697,6 +705,9 @@ pub async fn handle_session_command(
                 write_stdout(format_session_detail(&response.session))
             }
         }
+        // Reads the report the run assembled on the caller's side, so it
+        // answers after every worker workspace is gone.
+        SessionCommands::Report(args) => crate::session_report::run(args, json),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
             if args.follow {
                 follow_session_logs(config, json, args).await

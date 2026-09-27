@@ -312,6 +312,49 @@ impl AgentEventQueue {
         rows.iter().map(row_to_event).collect()
     }
 
+    /// The one **live** entry for `(kind, correlation_id)` in `session_id`'s
+    /// queue, or `None`.
+    ///
+    /// "Live" means: not retracted, and not itself a retraction event. This is
+    /// the lookup a level-triggered producer needs to answer "is the condition
+    /// I published still standing?" — the question
+    /// [`AgentSessionProgress::publish_finished`] asks before it retracts a
+    /// `session.slow` on finish.
+    ///
+    /// There is at most one by construction: the unique index on
+    /// `(org_id, session_id, kind, correlation_id)` is what makes
+    /// [`Self::append`]'s coalescing an update rather than a second row, and a
+    /// retraction event deliberately carries a NULL `correlation_id` so it
+    /// cannot collide with the row it supersedes.
+    ///
+    /// `org_id` filters, as everywhere here: a producer cannot discover — let
+    /// alone retract — another organization's entry by guessing a session id.
+    ///
+    /// [`AgentSessionProgress::publish_finished`]: crate::agent_session_producers::AgentSessionProgress::publish_finished
+    pub async fn find_live_correlated(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        kind: &EventKind,
+        correlation_id: &str,
+    ) -> Result<Option<NotificationEvent>, QueueError> {
+        let row = sqlx::query(
+            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                    correlation_id, retracted, supersedes \
+             FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+               AND retracted = 0 AND supersedes IS NULL \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(kind.as_str())
+        .bind(correlation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_event).transpose()
+    }
+
     /// The highest id currently in `session_id`'s queue, or
     /// [`NO_EVENT_SEEN`] when it is empty.
     pub async fn latest_id(&self, org_id: &str, session_id: &str) -> Result<EventId, QueueError> {

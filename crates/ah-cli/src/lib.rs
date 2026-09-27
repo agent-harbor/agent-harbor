@@ -89,6 +89,8 @@ pub mod session_cmd;
 pub mod session_feature;
 pub mod session_file_cmd;
 pub mod session_join;
+pub mod session_progress;
+pub mod session_report;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;

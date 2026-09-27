@@ -68,6 +68,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
 - Actual top-level global flags:
   - `--repo <PATH|URL>`: Target repository (filesystem path in local runs; git URL may be used by some servers). If omitted, AH auto-detects a VCS root by walking parent directories and checking all supported VCS.
   - `--config <PATH>`: Additional configuration file to load (sits just below CLI flags in precedence order).
+  - `--api-base-url <URL>`: Base URL of the Agent Harbor REST server every REST-backed subcommand talks to, e.g. `ah --api-base-url https://harbor.corp session attach`. Declared `global = true` on the top-level parser, so it is accepted before or after any subcommand. ENV: `AH_API_BASE_URL`.
   - `--json`: Emit machine-readable JSON.
   - `--non-interactive`: Fail instead of prompting when user input is required.
   - `--quiet`: Reduce output

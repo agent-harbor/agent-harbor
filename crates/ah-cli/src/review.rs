@@ -54,6 +54,9 @@ use crate::agent::account_resolution::{
 };
 use crate::agent::start::{AgentStartArgs, CREDENTIALS_STORAGE_OVERRIDE_ENV, HomeIsolationMode};
 use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
+use crate::session_progress::{ProgressChannel, slow_threshold_for, with_slow_detector};
+use crate::session_report::{finish_report, harvest_narrative, reports_dir, start_report};
+use ah_notification_routing::{FinishedRun, TerminalOutcome, WorkerVerdict, spawn_announcement};
 
 const DEFAULT_REVIEWERS: &[&str] = &[
     "goal-adherence",
@@ -545,6 +548,29 @@ pub struct ReviewCommonArgs {
     /// Generate prompts and command lines without launching agents.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Also print the run's artifact paths.
+    ///
+    /// The advertised interface is `ah session report <run-id>`; these paths are
+    /// for debugging (`specs/Agent-Notification-Channel.md` § "What the start
+    /// command says"). They used to be printed unconditionally, as five
+    /// coordinates a reader was expected to learn — and two of the five were
+    /// wrong.
+    #[arg(long, short = 'v')]
+    pub verbose: bool,
+
+    /// Raise the soft threshold after which this run reports itself as
+    /// `session.slow` on the agent notification channel, e.g. `2h`.
+    ///
+    /// Declared as `Option<String>` with no clap `default_value` because it
+    /// participates in the configuration precedence chain: a clap-supplied
+    /// default is indistinguishable from an explicit override and would stomp on
+    /// `notifications.slow-threshold` in a repo or user config
+    /// (`specs/Configuration.md`). It may be raised for a slow-by-design run; it
+    /// may not be zero, because silence on that channel only means healthy while
+    /// the detector runs.
+    #[arg(long = "slow-threshold", value_name = "DURATION")]
+    pub slow_threshold: Option<String>,
 }
 
 impl ReviewArgs {
@@ -596,6 +622,12 @@ impl ReviewInvocation {
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
+        // The run's identity, and the id `ah session report` resolves. A run
+        // directory's name is all a review run has: it registers no session, so
+        // `parent_session_ids` is empty and this is not a session id. Unifying
+        // the two is its own milestone.
+        let run_id = review_run_id(&run_dir).to_string();
+        let run_id = run_id.as_str();
         let mut recording_daemon_guard = if self.common.dry_run {
             None
         } else {
@@ -625,59 +657,38 @@ impl ReviewInvocation {
                 launcher_for_agent(self.common.agent)?.subcommand,
                 reviewers.join(", ")
             );
-            println!("Review artifacts: {}", run_dir.display());
             println!(
                 "Completion policy: merge={}, push={}",
                 self.common.merge_policy.as_str(),
                 self.common.push_policy.as_str()
             );
 
-            // Coordinates for following the run from another process.
+            // What a supervising reader is told, per
+            // `specs/Agent-Notification-Channel.md` § "What the start command
+            // says": the id, the one command that turns the run into an answer,
+            // and — conditionally — the notification.
             //
-            // A supervising agent otherwise has to reverse-engineer these, and
-            // until it does it has no way to tell progress from a stall: a
-            // reviewer that dies still leaves its window and processes alive, so
-            // liveness reads as health. Each line below is the shortest command
-            // that answers one question, so the whole run stays observable
-            // without trawling this process's own output.
-            let run_id = run_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("review");
-            println!("\nFollow the run with:");
-            println!("  plan/workspaces  cat {}/parallel-reviewers.json", run_dir.display());
+            // This block used to print five artifact coordinates instead, on the
+            // reasoning that a reviewer that dies leaves its window and processes
+            // alive so liveness reads as health. That problem is real; a list of
+            // paths was the wrong answer to it. Two of the five were wrong (the
+            // reports glob named a directory one level above where reports are
+            // archived, and the log advertised as "reviewer output" stays empty
+            // until the worker exits because agents in non-interactive mode
+            // buffer), and a reader cannot tell a wrong coordinate from an empty
+            // one. `ah session report <run-id>` resolves an id instead, and
+            // `session.finished` names exactly it.
+            println!();
             println!(
-                "  exit codes       cat {}/ah-review-*.status   (absent until a reviewer exits)",
-                run_dir.display()
+                "{}",
+                spawn_announcement(
+                    "review",
+                    run_id,
+                    &format!("{} reviewer(s)", reviewers.len()),
+                    &review_artifact_coordinates(&run_dir, execution),
+                    self.common.verbose,
+                )
             );
-            println!("  reports          cat {}/ah-review-*.json", run_dir.display());
-            println!(
-                "  agent activity   ah session-file inspect-ahr {}/recording-daemon/*/recordings/*/events.ahr",
-                run_dir.display()
-            );
-            if execution.concurrent_sessions > 1 {
-                if review_uses_multiplexer(std::io::stdout().is_terminal()) {
-                    println!(
-                        "  live panes       tmux{} capture-pane -p -t ah-review-{}",
-                        std::env::var("AH_TMUX_SOCKET")
-                            .map(|socket| format!(" -L {socket}"))
-                            .unwrap_or_default(),
-                        run_id
-                    );
-                } else {
-                    println!(
-                        "  reviewer output  tail -f {}/ah-review-*.log   (no multiplexer: {})",
-                        run_dir.display(),
-                        if std::env::var_os(AH_REVIEW_NO_MUX_ENV).is_some() {
-                            AH_REVIEW_NO_MUX_ENV
-                        } else if std::env::var_os(IN_AGENT_SHELL_ENV).is_some() {
-                            IN_AGENT_SHELL_ENV
-                        } else {
-                            "stdout is not a terminal"
-                        }
-                    );
-                }
-            }
 
             if execution.uses_prepared_workspaces() && !self.common.dry_run {
                 return self
@@ -962,8 +973,39 @@ impl ReviewInvocation {
             return Err(error);
         }
 
+        // Attached once, before anything is launched, so the whole run — its
+        // slow detector included — publishes into one queue: the *enclosing*
+        // session's, which is the parent agent's and the one a monitor is
+        // reading. `None` when this process is not inside a session, in which
+        // case there is nobody to notify.
+        let progress_channel = ProgressChannel::attach().await;
+        let run_id = review_run_id(run_dir).to_string();
+        let review_started = Instant::now();
+
         let setup_result = (|| -> anyhow::Result<()> {
             write_parallel_manifest(run_dir, &plans)?;
+            // The report exists from the run's first moment, so the command the
+            // banner just advertised answers immediately rather than for the
+            // first time an hour later. Stored beside the daemon database, not
+            // in a reviewer workspace: workspaces are torn down by design, and a
+            // report that lives only inside one is a report that is sometimes
+            // gone.
+            if let Err(error) = reports_dir().and_then(|dir| {
+                start_report(
+                    &dir,
+                    &run_id,
+                    "review",
+                    "reviewers",
+                    &plans.iter().map(|plan| plan.reviewer.clone()).collect::<Vec<_>>(),
+                    &review_workspaces(&plans),
+                    &review_artifact_coordinate_paths(run_dir),
+                )
+                .map(|_| ())
+            }) {
+                // Never fatal: a run that cannot write its report must still
+                // run, and the failure is diagnosable from the log.
+                tracing::warn!("could not start the run's session report: {error:#}");
+            }
             if self.common.print_prompts {
                 for plan in &plans {
                     let prompt = fs::read_to_string(&plan.prompt_file).with_context(|| {
@@ -985,7 +1027,7 @@ impl ReviewInvocation {
         // in its disposable workspace while polluting `~/.cache/ah/git-worktrees`
         // with branches and worktrees nobody can find again.
         let review_start_head = read_workspace_head(repo_root);
-        let run_result: anyhow::Result<()> = async {
+        let run_result = async {
             if let Err(error) = setup_result {
                 return Err(error);
             }
@@ -1019,7 +1061,23 @@ impl ReviewInvocation {
                 }
             })
             .await
-        }
+        };
+        // `session.slow` is published while the phase above is still running: a
+        // soft timeout, not a diagnosis. It is what makes the silence of a
+        // healthy run trustworthy, because a run that stopped making progress
+        // keeps its panes, its process tree and its workspaces, so every cheap
+        // external signal stays green.
+        let run_result = with_slow_detector(
+            progress_channel.as_ref(),
+            "review",
+            &run_id,
+            slow_threshold_for(
+                "review",
+                Some(repo_root),
+                self.common.slow_threshold.as_deref(),
+            ),
+            run_result,
+        )
         .await;
         let review_interrupted = run_result
             .as_ref()
@@ -1072,6 +1130,38 @@ impl ReviewInvocation {
         let post_completion_failed = post_completion_result.is_err();
         let cleanup_keep_workspaces =
             self.common.keep_workspaces || merge_failed || post_completion_failed;
+
+        // Assemble the run's report and publish its ONE `session.finished`,
+        // both **before** `cleanup_review_run_resources` tears the reviewer
+        // workspaces down. Ordering these after the teardown is the defect that
+        // made a real session's reports appear missing: an isolated workspace is
+        // ephemeral by construction, so anything still living inside one at that
+        // point is gone.
+        //
+        // One event for the run, never one per reviewer: a fan-out of six is one
+        // unit of work the caller asked for, and six lines would be precisely
+        // the spam the channel's high-bar rule forbids.
+        let finished_run = FinishedRun::fan_out(
+            &run_id,
+            "review",
+            "reviewers",
+            review_worker_verdicts(&plans),
+            review_started.elapsed(),
+        );
+        match reports_dir().and_then(|dir| {
+            finish_report(
+                &dir,
+                &finished_run,
+                &review_workspaces(&plans),
+                &review_artifact_coordinate_paths(run_dir),
+            )
+        }) {
+            Ok(report) => println!("\n{}\n{}", report.verdict(), report.next_action()),
+            Err(error) => tracing::warn!("could not assemble the run's session report: {error:#}"),
+        }
+        if let Some(channel) = progress_channel.as_ref() {
+            channel.publish_finished(&finished_run).await;
+        }
 
         let archive_result = archive_review_reports(&plans);
         let cleanup_result = cleanup_review_run_resources(
@@ -3867,6 +3957,103 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
         }
     };
     Ok(launcher)
+}
+
+/// A review run's id: its run directory's name.
+///
+/// Every site that needs the id derives it here, so the banner, the report
+/// store, the coordinator branch and the notification cannot disagree about what
+/// a run is called.
+fn review_run_id(run_dir: &Path) -> &str {
+    run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("review")
+}
+
+/// The run's artifact coordinates as paths.
+///
+/// One list, used by both the `--verbose` banner and the stored report, so the
+/// two cannot drift.
+fn review_artifact_coordinate_paths(run_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("run directory", run_dir.to_path_buf()),
+        ("plan", run_dir.join("parallel-reviewers.json")),
+        ("archived reports", run_dir.join("reports")),
+        ("agent activity", run_dir.join("recording-daemon")),
+    ]
+}
+
+/// Each reviewer's workspace, by reviewer name.
+fn review_workspaces(plans: &[ParallelReviewerRun]) -> std::collections::BTreeMap<String, PathBuf> {
+    plans
+        .iter()
+        .map(|plan| (plan.reviewer.clone(), plan.workspace.exec_path.clone()))
+        .collect()
+}
+
+/// Agent Harbor's **own** verdict for each reviewer, plus that reviewer's own
+/// words for the report.
+///
+/// The outcome is derived from two structured facts — the wrapper's exit code
+/// and the machine-readable report's `verdict` / `blocking_issues` — and never
+/// from the reviewer's prose. That is what makes the counts in
+/// `session.finished` honestly `Trust::Substrate`.
+///
+/// A reviewer with no status file did not run to completion (the phase was
+/// interrupted, or a pane never launched), which is `Cancelled` rather than
+/// `Failed`: reporting a failure for work that never happened is the stale
+/// information this channel exists to remove.
+fn review_worker_verdicts(plans: &[ParallelReviewerRun]) -> Vec<WorkerVerdict> {
+    plans
+        .iter()
+        .map(|plan| {
+            let exit_code = fs::read_to_string(&plan.status_file)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<i32>().ok());
+            let report = read_review_report(&plan.output_file).ok();
+            let outcome = match (exit_code, report.as_ref()) {
+                (None, _) => TerminalOutcome::Cancelled,
+                (Some(0), Some(report)) if report.is_passing() => TerminalOutcome::Succeeded,
+                _ => TerminalOutcome::Failed,
+            };
+            let mut verdict = WorkerVerdict::new(plan.reviewer.clone(), outcome);
+            // Harvested from inside the workspace, while it still exists. After
+            // teardown this file is gone and only the copy in the report store
+            // remains — which is the whole reason it is copied here rather than
+            // referenced by path.
+            verdict.narrative = harvest_narrative(&plan.output_file);
+            verdict
+        })
+        .collect()
+}
+
+/// The artifact paths `--verbose` prints, and that `ah session report
+/// --artifacts` records.
+///
+/// These are debugging coordinates, not the advertised interface. Each one is
+/// the directory or file that *is* the thing, never a glob: a glob is where the
+/// previous banner went wrong, because `ah-review-*.json` was correct only for
+/// the in-place working-copy mode and silently empty in every other.
+fn review_artifact_coordinates(
+    run_dir: &Path,
+    execution: ReviewExecution,
+) -> Vec<(&'static str, String)> {
+    let mut coordinates: Vec<(&'static str, String)> = review_artifact_coordinate_paths(run_dir)
+        .into_iter()
+        .map(|(label, path)| (label, path.display().to_string()))
+        .collect();
+    if execution.concurrent_sessions > 1 && review_uses_multiplexer(std::io::stdout().is_terminal())
+    {
+        coordinates.push((
+            "live panes",
+            format!(
+                "tmux{} capture-pane -p -t ah-review-{}",
+                std::env::var("AH_TMUX_SOCKET")
+                    .map(|socket| format!(" -L {socket}"))
+                    .unwrap_or_default(),
+                review_run_id(run_dir),
+            ),
+        ));
+    }
+    coordinates
 }
 
 fn review_run_dir(common: &ReviewCommonArgs, repo_root: &Path) -> PathBuf {
@@ -9055,6 +9242,8 @@ mod tests {
             keep_workspaces: false,
             print_prompts: false,
             dry_run: false,
+            verbose: false,
+            slow_threshold: None,
         }
     }
 
