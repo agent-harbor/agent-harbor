@@ -1282,6 +1282,17 @@ mod tests {
     }
 
     fn test_wezterm_socket_dir() -> String {
+        // Prefer the harness's per-run temp root: it is chosen to keep AF_UNIX
+        // paths under the 108-byte limit, whereas `<worktree>/target/...` is
+        // as long as the checkout path (a persistent CI runner's checkout
+        // alone is 60 bytes, which put `srv.sock` past the limit).
+        if let Ok(root) = std::env::var("AH_TEST_TMPDIR") {
+            return std::path::PathBuf::from(root)
+                .join("wezterm")
+                .join(format!("wt-{}", std::process::id()))
+                .to_string_lossy()
+                .into_owned();
+        }
         if let Ok(root) = std::env::var("AH_TEST_WORKTREE_ROOT") {
             return std::path::PathBuf::from(root)
                 .join("target")

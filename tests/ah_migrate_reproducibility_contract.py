@@ -433,12 +433,14 @@ def validate_shallow_checkout() -> None:
             stderr=subprocess.PIPE,
             text=True,
         )
-        # Upstream Nix refuses an undeclared shallow repository; that refusal is
-        # why the gate must declare `&shallow=1`. Determinate Nix (what
-        # setup-nix installs on the Ubuntu ephemeral runners) dropped the policy
-        # from libfetchers/git.cc and accepts it, so there the negative case is
-        # not observable. Accept that only when the evaluator says it is
-        # Determinate, so an upstream Nix that silently stopped refusing still
+        # An undeclared shallow repository must be refused; that refusal is why
+        # the gate declares `&shallow=1`. Nix <= 2.31 refuses it by policy
+        # ("... shallow repositories are only allowed when `shallow = true;`").
+        # Nix 2.35 (what setup-nix installs on the Ubuntu ephemeral runners)
+        # dropped that policy from libfetchers/git.cc, but the undeclared input
+        # still fails, now because a shallow clone cannot provide `revCount`
+        # ("... is a shallow Git repository, so 'revCount' is not available").
+        # Either wording is the same refusal; anything else, including success,
         # fails this contract.
         nix_version = subprocess.run(
             ["nix", "--version"],
@@ -448,16 +450,14 @@ def validate_shallow_checkout() -> None:
             stderr=subprocess.PIPE,
             text=True,
         ).stdout
-        refused_undeclared = (
-            undeclared.returncode != 0
-            and "is a shallow Git repository" in undeclared.stderr
-            and "shallow repositories are only allowed" in undeclared.stderr
-        )
-        determinate_accepts_undeclared = (
-            undeclared.returncode == 0 and "Determinate" in nix_version
+        refusal_reasons = (
+            "shallow repositories are only allowed",
+            "so 'revCount' is not available",
         )
         require(
-            refused_undeclared or determinate_accepts_undeclared,
+            undeclared.returncode != 0
+            and "is a shallow Git repository" in undeclared.stderr
+            and any(reason in undeclared.stderr for reason in refusal_reasons),
             "shallow fixture: undeclared input did not fail for shallow-repository policy "
             f"(nix: {nix_version.strip()!r}, exit {undeclared.returncode})",
         )
