@@ -433,11 +433,33 @@ def validate_shallow_checkout() -> None:
             stderr=subprocess.PIPE,
             text=True,
         )
-        require(
+        # Upstream Nix refuses an undeclared shallow repository; that refusal is
+        # why the gate must declare `&shallow=1`. Determinate Nix (what
+        # setup-nix installs on the Ubuntu ephemeral runners) dropped the policy
+        # from libfetchers/git.cc and accepts it, so there the negative case is
+        # not observable. Accept that only when the evaluator says it is
+        # Determinate, so an upstream Nix that silently stopped refusing still
+        # fails this contract.
+        nix_version = subprocess.run(
+            ["nix", "--version"],
+            cwd=ROOT,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ).stdout
+        refused_undeclared = (
             undeclared.returncode != 0
             and "is a shallow Git repository" in undeclared.stderr
-            and "shallow repositories are only allowed" in undeclared.stderr,
-            "shallow fixture: undeclared input did not fail for shallow-repository policy",
+            and "shallow repositories are only allowed" in undeclared.stderr
+        )
+        determinate_accepts_undeclared = (
+            undeclared.returncode == 0 and "Determinate" in nix_version
+        )
+        require(
+            refused_undeclared or determinate_accepts_undeclared,
+            "shallow fixture: undeclared input did not fail for shallow-repository policy "
+            f"(nix: {nix_version.strip()!r}, exit {undeclared.returncode})",
         )
 
         declared = subprocess.run(

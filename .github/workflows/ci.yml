@@ -859,9 +859,27 @@ jobs:
             ide-plugins/vscode/test-results/wdio/
           if-no-files-found: ignore
 
+  # --------------------------------------------------------------------------
+  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
+  # "The CI_RUNNER_MODE runner-mode switch"). Whether the Windows jobs below run
+  # GitHub-hosted or self-hosted is decided by the org/repo Actions variable
+  # `CI_RUNNER_MODE`, not by this file: `github-hosted` -> `preferred`,
+  # `self-hosted` (or anything unrecognized, or no signal on this internal
+  # repo) -> the `fallback` capability-label array. Linux and macOS jobs already
+  # target self-hosted capability labels directly.
+  # --------------------------------------------------------------------------
+  choose-windows-runner:
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
+    with:
+      preferred: windows-latest
+      fallback: '["self-hosted","windows","x64"]'
+
   build-electron-windows:
     name: Build Electron Windows packages
-    runs-on: windows-latest
+    needs: [choose-windows-runner]
+    runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
+    # Windows capacity is scarce; bound a hung build instead of holding a runner.
+    timeout-minutes: 120
     continue-on-error: true
 
     steps:
@@ -872,11 +890,36 @@ jobs:
       - *private-submodules-token
       - *private-submodules-checkout
 
+      # GitHub's windows-latest image ships VS Build Tools without every
+      # component this build needs, so the step adds them. A self-hosted
+      # Windows runner must already carry them (the step only checks), because
+      # MSVC is host-provided: repro.nim's `uses:` supplies the toolchain
+      # *beside* MSVC, not MSVC itself.
       - name: Install required Visual Studio components
         run: |
           $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
           $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
           $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME' ($env:RUNNER_ENVIRONMENT). The Windows jobs need VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if ($satisfied) {
+            Write-Host "Required VS components already present at $(@($satisfied)[0].installationPath); skipping vs_installer."
+            exit 0
+          }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            Write-Host "::error::Self-hosted runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image; this job does not modify a persistent host's Visual Studio install."
+            exit 1
+          }
 
           # Find existing VS Build Tools installation
           $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
@@ -955,7 +998,10 @@ jobs:
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
     name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
-    runs-on: windows-latest
+    needs: [choose-windows-runner]
+    runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
+    # Windows capacity is scarce; bound a hung shard instead of holding a runner.
+    timeout-minutes: 240
     continue-on-error: true
 
     strategy:
@@ -976,11 +1022,36 @@ jobs:
       - *private-submodules-token
       - *private-submodules-checkout
 
+      # GitHub's windows-latest image ships VS Build Tools without every
+      # component this build needs, so the step adds them. A self-hosted
+      # Windows runner must already carry them (the step only checks), because
+      # MSVC is host-provided: repro.nim's `uses:` supplies the toolchain
+      # *beside* MSVC, not MSVC itself.
       - name: Install required Visual Studio components
         run: |
           $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
           $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
           $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME' ($env:RUNNER_ENVIRONMENT). The Windows jobs need VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if ($satisfied) {
+            Write-Host "Required VS components already present at $(@($satisfied)[0].installationPath); skipping vs_installer."
+            exit 0
+          }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            Write-Host "::error::Self-hosted runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image; this job does not modify a persistent host's Visual Studio install."
+            exit 1
+          }
 
           # Find existing VS Build Tools installation
           $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
