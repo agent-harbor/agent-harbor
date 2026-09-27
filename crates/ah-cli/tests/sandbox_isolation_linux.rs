@@ -526,14 +526,20 @@ EOF"
 }
 
 /// Host-side state that must return to its baseline after a sandbox exits.
+///
+/// `own_scopes` counts only THIS sandbox's `ah-sandbox-<ah pid>-<uuid>.scope`
+/// units. Counting every `ah-sandbox-*` scope under the user manager made the
+/// check depend on whatever other sandboxes happened to be running (for
+/// example the REST sandbox-job suite in the same nextest run), so a
+/// neighbour finishing looked like residue.
 #[derive(Debug, PartialEq, Eq)]
 struct HostFootprint {
     marker_processes: usize,
     mounts_under_scratch: usize,
-    ah_sandbox_scopes: usize,
+    own_scopes: usize,
 }
 
-fn footprint(scratch: &Path, tag: &str) -> HostFootprint {
+fn footprint(scratch: &Path, tag: &str, scope_prefix: Option<&str>) -> HostFootprint {
     let marker = format!("sleep 3601.{tag}");
     let marker_processes = std::fs::read_dir("/proc")
         .map(|it| {
@@ -559,17 +565,21 @@ fn footprint(scratch: &Path, tag: &str) -> HostFootprint {
         let idx = components.iter().position(|c| c.starts_with("user@"))?;
         Some(components[..=idx].join("/"))
     });
-    let ah_sandbox_scopes = manager
-        .map(|m| count_scopes(&PathBuf::from(format!("/sys/fs/cgroup{m}")), 0))
-        .unwrap_or(0);
+    let own_scopes = match (manager, scope_prefix) {
+        (Some(m), Some(prefix)) => {
+            count_scopes(&PathBuf::from(format!("/sys/fs/cgroup{m}")), prefix, 0)
+        }
+        // Before the sandbox is spawned its scope name cannot exist yet.
+        _ => 0,
+    };
     HostFootprint {
         marker_processes,
         mounts_under_scratch,
-        ah_sandbox_scopes,
+        own_scopes,
     }
 }
 
-fn count_scopes(dir: &Path, depth: usize) -> usize {
+fn count_scopes(dir: &Path, prefix: &str, depth: usize) -> usize {
     if depth > 3 {
         return 0;
     }
@@ -579,9 +589,8 @@ fn count_scopes(dir: &Path, depth: usize) -> usize {
                 .filter(|e| e.path().is_dir())
                 .map(|e| {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    let own =
-                        usize::from(name.starts_with("ah-sandbox-") && name.ends_with(".scope"));
-                    own + count_scopes(&e.path(), depth + 1)
+                    let own = usize::from(name.starts_with(prefix) && name.ends_with(".scope"));
+                    own + count_scopes(&e.path(), prefix, depth + 1)
                 })
                 .sum()
         })
@@ -596,7 +605,7 @@ fn no_residue_after_exit() {
     let mut h = Harness::new("no_residue_after_exit");
     let tag = format!("{}", std::process::id());
     let scratch = h.scratch.path().to_path_buf();
-    let before = footprint(&scratch, &tag);
+    let before = footprint(&scratch, &tag, None);
     h.note(format!("before: {before:?}"));
     // The workload daemonizes a sleeper and then lingers briefly so the
     // control can observe it from the host.
@@ -610,11 +619,14 @@ fn no_residue_after_exit() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn");
+    // `ah agent sandbox` names its delegated scope after its own pid, and the
+    // child IS that `ah` process.
+    let scope_prefix = format!("ah-sandbox-{}-", child.id());
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut during = footprint(&scratch, &tag);
-    while during.marker_processes == 0 && Instant::now() < deadline {
+    let mut during = footprint(&scratch, &tag, Some(&scope_prefix));
+    while (during.marker_processes == 0 || during.own_scopes == 0) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
-        during = footprint(&scratch, &tag);
+        during = footprint(&scratch, &tag, Some(&scope_prefix));
     }
     h.note(format!("during: {during:?}"));
     let out = child.wait().expect("wait sandbox");
@@ -623,12 +635,16 @@ fn no_residue_after_exit() {
         during.marker_processes == 1,
         "control: the background process was never observed while the sandbox ran",
     );
+    h.check(
+        during.own_scopes == 1,
+        format!("control: this sandbox's {scope_prefix}*.scope was never observed while it ran"),
+    );
     // Teardown is synchronous, but allow the kernel to reap.
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut after = footprint(&scratch, &tag);
+    let mut after = footprint(&scratch, &tag, Some(&scope_prefix));
     while after != before && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
-        after = footprint(&scratch, &tag);
+        after = footprint(&scratch, &tag, Some(&scope_prefix));
     }
     h.note(format!("after: {after:?}"));
     h.check(
