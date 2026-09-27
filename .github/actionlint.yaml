@@ -1,3 +1,6 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Custom self-hosted runner labels used in this repository's `runs-on`.
 # Choose labels per metacraft-dev-guidelines policies/ci-workflow-standards.md:
 # start from [self-hosted, linux, x64] and add a restrictive label only with a

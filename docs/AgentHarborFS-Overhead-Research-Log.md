@@ -3517,9 +3517,9 @@ machine-exact and fails closed:
   `run_in_job_object_with_dlls_and_device_map` (production) and in the three
   `launcher.rs` methods, after the suspended create and before `ResumeThread`;
   it returns a rich `Err` the CLI surfaces. `ah-cli` already resolved 32-bit
-  launcher stubs to their 64-bit target and refused a foreign *top-level*
+  launcher stubs to their 64-bit target and refused a foreign _top-level_
   program (`resolve_unhookable_launcher_stub`, `sandbox_shim_injection_blocker`);
-  this covers the *descendants*, which is where the escape lived.
+  this covers the _descendants_, which is where the escape lived.
 
 With the fixed shim, the same repro now prints `WOW64_REFUSED` / bash exit
 **126**, no `leak32.txt` anywhere (host cwd or workspace), and the shim log
@@ -3535,16 +3535,16 @@ what it must.
 
 #### 3. Coverage: every creation path, covered or documented
 
-| creation path | in reach of shim/launcher? | status |
-| --- | --- | --- |
-| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked | **gated** (the measured escape) |
-| `CreateProcessAsUserW` / `AsUserA` | yes — hooked (no injection, but gated) | **gated** (terminate foreign; these paths were passthrough before) |
-| First sandboxed process (`run_in_job_object_*`, `launcher.rs`) | yes — launcher | **gated** |
-| Top-level program that is itself foreign / a 32-bit launcher stub | yes — `ah-cli` | already handled (`sandbox_shim_injection_blocker`, stub resolution) |
-| `WinExec` / `ShellExecute[Ex]` | funnels through `CreateProcess*` **in the calling process** | **gated** (via the hooks) |
-| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child) | not by arch — the child is the right machine | **documented gap** (resume_hook; unrelated to bitness) |
-| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`) | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
-| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented |
+| creation path                                                               | in reach of shim/launcher?                                                                                                                                   | status                                                                                            |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked                                                                                                                                                 | **gated** (the measured escape)                                                                   |
+| `CreateProcessAsUserW` / `AsUserA`                                          | yes — hooked (no injection, but gated)                                                                                                                       | **gated** (terminate foreign; these paths were passthrough before)                                |
+| First sandboxed process (`run_in_job_object_*`, `launcher.rs`)              | yes — launcher                                                                                                                                               | **gated**                                                                                         |
+| Top-level program that is itself foreign / a 32-bit launcher stub           | yes — `ah-cli`                                                                                                                                               | already handled (`sandbox_shim_injection_blocker`, stub resolution)                               |
+| `WinExec` / `ShellExecute[Ex]`                                              | funnels through `CreateProcess*` **in the calling process**                                                                                                  | **gated** (via the hooks)                                                                         |
+| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child)            | not by arch — the child is the right machine                                                                                                                 | **documented gap** (resume_hook; unrelated to bitness)                                            |
+| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler                | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`)                                                                              | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
+| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting                         | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented                                                   |
 
 The gaps are the same direct-`Nt*`/unhooked-code residue § 1–2 of the spec
 already accept for interpose mode; they are recorded precisely in the spec's new
@@ -3599,7 +3599,7 @@ image so the need is visible.
   x64-under-ARM64-emulation → confinable; UNKNOWN host → foreign),
   `effective_machine_prefers_emulated_then_native`, `machine_labels_…`,
   `host_machine_is_a_concrete_machine_on_supported_targets`. `cargo test -p
-  ah-win-image`: 17/17.
+ah-win-image`: 17/17.
 - **Shim** — `windows::process_arch::tests::only_confinable_is_allowed_to_run`
   passes; the shim lib builds clean (release).
 - **e2e** — `e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked`
