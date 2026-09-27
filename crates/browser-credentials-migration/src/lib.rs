@@ -50,6 +50,7 @@
 
 pub mod chromium;
 pub mod firefox;
+pub mod session;
 
 use std::fmt;
 use std::path::PathBuf;

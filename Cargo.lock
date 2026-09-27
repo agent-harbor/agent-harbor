@@ -5650,7 +5650,9 @@ name = "browser-credentials-migration"
 version = "0.6.1"
 dependencies = [
  "aes",
+ "ah-credentials",
  "cbc",
+ "chrono",
  "ci-skip-tracker",
  "hmac",
  "libc",
