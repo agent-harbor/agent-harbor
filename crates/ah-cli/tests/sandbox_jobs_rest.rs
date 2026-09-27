@@ -33,10 +33,8 @@ const AH: &str = env!("CARGO_BIN_EXE_ah");
 /// Per-test isolated daemon environment + log.
 struct Harness {
     _tmp: tempfile::TempDir,
-    /// Daemon state (DB, ledger, job workspaces). Deliberately NOT under
-    /// `/tmp`, like a real daemon's `~/.local/state`: the Linux sandbox drops
-    /// its private `/tmp` when the workspace lives under `/tmp`
-    /// (agent-harbor#589), which would turn every job's `/tmp` into the host's.
+    /// Daemon state (DB, ledger, job workspaces), outside `/tmp` like a real
+    /// daemon's `~/.local/state`.
     state: tempfile::TempDir,
     root: PathBuf,
     log_path: PathBuf,
@@ -574,8 +572,8 @@ print(f"tcp={tcp} udp={udp}", flush=True)
     // residue: the job writes its workspace and a private /tmp, cannot write
     // the sealed system dirs, cannot reach the host's /tmp, its owned
     // workspace is removed, and no tagged process survives it. Writes to
-    // `$HOME` and other unsealed host paths are covered by the ignored
-    // `t_ah_rest_direct_launch_fs_isolation` (agent-harbor#589).
+    // `$HOME` and other host paths are covered by
+    // `t_ah_rest_direct_launch_fs_isolation`.
     let host_tmp_dir = h.root.clone();
     let tmp_probe = format!("/tmp/ah-sbj-tmp-probe-{}", std::process::id());
     let fs_script = format!(
@@ -630,11 +628,9 @@ print(f"tcp={tcp} udp={udp}", flush=True)
 
 /// AH4 invariant 4 in full: a job must not be able to write any host path
 /// outside its workspace — in particular the daemon user's `$HOME` and host
-/// directories next to the workspace. The Linux static-mode sandbox only seals
-/// a fixed list of system directories today, so this fails; it is ignored
-/// until the sandbox is hardened (AH4 part 2) rather than weakened.
+/// directories next to the workspace. Static mode is default-deny for writes
+/// (agent-harbor#589, `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "known gap agent-harbor#589: static-mode sandbox leaves $HOME and unsealed host paths writable"]
 async fn t_ah_rest_direct_launch_fs_isolation() {
     let mut h = Harness::new("t_ah_rest_direct_launch_fs_isolation");
     let (code, _) = h.run_ah(&["agent", "sandbox", "--via-daemon", "--", "true"], "");

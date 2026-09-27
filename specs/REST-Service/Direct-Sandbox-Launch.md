@@ -484,18 +484,18 @@ status are specified in the CLI specification
 Measured through these endpoints by `crates/ah-cli/tests/sandbox_jobs_rest.rs`
 (AH4 part 3):
 
-| invariant                                                                                                            | status                                                                                         |
-| -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| process enumeration: a job sees neither host processes nor another job's                                             | holds                                                                                          |
-| signal/kill: a job cannot signal a host process or another job                                                       | holds                                                                                          |
-| same-port illusion: two jobs bind the same TCP and UDP port, each reaches its own listener, the host port stays free | holds                                                                                          |
-| filesystem: system dirs sealed, private `/tmp`, host `/tmp` unreachable                                              | holds when the workspace is outside `/tmp`                                                     |
-| filesystem: `$HOME` and other unsealed host paths not writable                                                       | **does not hold** — agent-harbor#589; the test is ignored until AH4 part 2 hardens the sandbox |
-| no residue: no tagged process and no owned workspace after exit/destroy                                              | holds                                                                                          |
+| invariant                                                                                                            | status                                                                                                                   |
+| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| process enumeration: a job sees neither host processes nor another job's                                             | holds                                                                                                                    |
+| signal/kill: a job cannot signal a host process or another job                                                       | holds                                                                                                                    |
+| same-port illusion: two jobs bind the same TCP and UDP port, each reaches its own listener, the host port stays free | holds                                                                                                                    |
+| filesystem: system dirs sealed, private `/tmp`, host `/tmp` unreachable                                              | holds (with the workspace under `/tmp` too: `sandbox_isolation_linux.rs`)                                                |
+| filesystem: `$HOME` and other host paths outside the workspace not writable                                          | holds: static mode is default-deny for writes (agent-harbor#589, `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1) |
+| no residue: no tagged process and no owned workspace after exit/destroy                                              | holds                                                                                                                    |
 
-Until #589 is fixed, mutually distrusting jobs MUST NOT share a host user
-account's home directory. Run the daemon as a dedicated service user whose home
-holds nothing sensitive.
+These suites run in the blocking `Sandbox isolation | x86_64-linux` CI job
+(`just test-sandbox-isolation`). Running the daemon as a dedicated service user
+whose home holds nothing sensitive is still recommended as defence in depth.
 
 ## Implementation status
 
