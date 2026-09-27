@@ -278,22 +278,31 @@ async fn test_session_slow_fires_once_and_updates_in_place() {
         "the entry must mirror the latest elapsed time, not the first: {}",
         only.summary,
     );
-    assert!(
-        only.id > first.id,
-        "the refreshed entry must sit at the tail of the id sequence so a reader \
-         past id {} still sees it; got id {}",
-        first.id,
-        only.id,
+    // A cosmetic refresh keeps the id. Re-keying it to the tail would push the
+    // row past an attached reader's cursor and make `read_from` re-deliver the
+    // same condition on every detector pass — a real 32-minute review shipped
+    // seventeen `session.slow` lines that way, with one row in the table. The
+    // reader that an in-place refresh "hides" the new elapsed time from is the
+    // one that has already been told; what it misses is a counter, not news.
+    assert_eq!(
+        only.id, first.id,
+        "a refresh of a still-true condition must keep its id so an attached \
+         reader is not notified again; got {} after starting at {}",
+        only.id, first.id,
     );
+    // The other side of "told once": a reader that already drained this entry
+    // gets nothing further while the condition merely persists. It learns of a
+    // change only when there is one — the retraction on finish, which is its
+    // own event with its own id (see the retraction test below).
     assert!(
         harness
             .queue
             .read_from(ORG, PARENT, first.id)
             .await
             .expect("read past the first id")
-            .iter()
-            .any(|event| event.kind.as_str() == SESSION_SLOW),
-        "a reader that had drained id {} must still be told the condition persists",
+            .is_empty(),
+        "a reader that drained id {} must not be re-notified while the \
+         condition is merely still true",
         first.id,
     );
 }
@@ -725,4 +734,72 @@ async fn test_notification_never_inlines_worker_prose() {
         finished[0].summary,
         "review run_01JD8Z failed: 5 reviewers, 3 passed, 2 failed after 10m0s",
     );
+}
+
+/// A reader that stays attached across many detector passes must be told
+/// **once**.
+///
+/// This is the test the earlier revision was missing, and its absence let a
+/// real defect ship: the existing coalescing test drains the queue from
+/// `NO_EVENT_SEEN` *after* the passes, so it sees the single surviving row and
+/// passes regardless of how many times that row was re-keyed. A supervising
+/// agent does not read that way — it holds a cursor and asks for "everything
+/// after K" repeatedly. Under re-keying, a 32-minute review delivered
+/// seventeen `session.slow` lines for one unchanged condition.
+///
+/// Advancing the cursor exactly as `ah agent monitor` does is what makes the
+/// difference observable.
+#[tokio::test]
+async fn test_an_attached_reader_is_told_once_however_often_the_condition_refreshes() {
+    let mut log = TestLog::new("session-slow-attached-reader-told-once");
+    let (harness, progress) = armed().await;
+    let threshold = Duration::from_secs(60 * 60);
+
+    let mut cursor = NO_EVENT_SEEN;
+    let mut delivered: Vec<NotificationEvent> = Vec::new();
+
+    // Cross the threshold, then keep being slow for twenty more passes, reading
+    // from the cursor after every pass the way an attached reader does.
+    for pass in 0..=20 {
+        progress
+            .note_slow(
+                ORG,
+                PARENT,
+                "review",
+                RUN,
+                threshold + Duration::from_secs(pass * 60),
+                threshold,
+            )
+            .await
+            .expect("note_slow");
+        let batch = harness
+            .queue
+            .read_from(ORG, PARENT, cursor)
+            .await
+            .expect("an attached reader reads from its cursor");
+        if let Some(last) = batch.last() {
+            cursor = last.id;
+        }
+        delivered.extend(batch);
+    }
+    log.record(format!("delivered across 21 passes: {delivered:#?}"));
+
+    let slow = of_kind(&delivered, SESSION_SLOW);
+    assert_eq!(
+        slow.len(),
+        1,
+        "an attached reader must be told once for one condition, not once per \
+         pass; got {} deliveries: {:#?}",
+        slow.len(),
+        slow,
+    );
+
+    // And the single delivery still carries the pointer, so being told once is
+    // not the same as being told less.
+    let only = slow[0];
+    assert_eq!(
+        only.follow_up.as_deref(),
+        Some("ah session report run_01JD8Z")
+    );
+    assert!(!only.retracted);
 }

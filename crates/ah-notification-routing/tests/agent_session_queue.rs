@@ -231,18 +231,21 @@ async fn test_coalescing_keeps_one_entry_per_correlation() {
     );
     assert_eq!(entries[0].id, second.id);
 
-    // The update moved the entry to the tail, so a reader that had already
-    // consumed the first id still observes it. Keeping the original id
-    // would hide every subsequent update from exactly the reader that is
-    // up to date — which is the level-triggered failure mode, one layer
-    // down.
+    // A refresh keeps the entry's id, so a reader that has already consumed it
+    // is *not* handed the same condition again. An earlier revision re-keyed
+    // the row to the tail so this reader would see the refreshed text; the
+    // price was one delivery per detector pass, and a real 32-minute review
+    // shipped seventeen `session.slow` lines for a single unchanged condition.
+    // What this reader "misses" is a counter moving from 15m to 20m, not news:
+    // it has already been told the condition holds, and it will be told again
+    // only when that stops being true, by a retraction — which *is* a new
+    // event with a new id.
     let resumed = harness.queue.read_from(ORG, SESSION, first.id).await.expect("resume");
-    assert_eq!(
-        resumed.len(),
-        1,
-        "a reader past the first id must still be shown the update: {resumed:?}",
+    assert!(
+        resumed.is_empty(),
+        "a reader already past this entry must not be notified again by a \
+         cosmetic refresh: {resumed:?}",
     );
-    assert_eq!(resumed[0].summary, "running 20m");
 
     // A different correlation is a different condition.
     harness

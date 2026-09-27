@@ -72,16 +72,25 @@ struct ModelEntry {
 }
 
 /// Apply an append to the model, mirroring the documented semantics: a
-/// correlated append replaces its predecessor **and moves it to the tail**;
-/// an uncorrelated append always adds.
+/// correlated append **refreshes its predecessor where it already sits**,
+/// keeping that entry's position (and therefore its id); an uncorrelated
+/// append always adds at the tail.
+///
+/// The model used to move a refreshed entry to the tail, mirroring an
+/// implementation that re-keyed it. That cost an attached reader one delivery
+/// per refresh — seventeen for one condition in a real review — so refreshes
+/// now stay put and only a retraction appends.
 fn model_append(model: &mut Vec<ModelEntry>, kind: usize, correlation: Option<u8>, step: usize) {
     let summary = format!("step-{step}");
     if let Some(correlation) = correlation {
-        if let Some(position) = model
-            .iter()
-            .position(|entry| entry.kind == kind && entry.correlation == Some(correlation))
+        if let Some(existing) = model
+            .iter_mut()
+            .find(|entry| entry.kind == kind && entry.correlation == Some(correlation))
         {
-            model.remove(position);
+            existing.summary = summary;
+            existing.retracted = false;
+            existing.supersedes = None;
+            return;
         }
     }
     model.push(ModelEntry {

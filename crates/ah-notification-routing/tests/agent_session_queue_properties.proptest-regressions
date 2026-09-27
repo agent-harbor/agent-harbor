@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 2c918fb7a1bbc80e856b3ed36a9a383e4a4770504f050fc16b35e13cf2d9731c # shrinks to ops = [Append { kind: 0, correlation: None }, Retract { nth: 0 }]
+cc 2b5f34f1f897cd16ae898e8ec4604d5340a3ad70d8b2d2a727984658dbabc82e # shrinks to ops = [Append { kind: 0, correlation: Some(0) }, Append { kind: 0, correlation: None }, Append { kind: 0, correlation: Some(0) }]

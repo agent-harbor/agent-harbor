@@ -801,7 +801,7 @@ from sessions this agent spawned").
 
 ```toml
 [notifications]
-slow-threshold = "15m"                      # every command
+slow-threshold = "1h"                       # every command
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -823,7 +823,7 @@ Flag / ENV mapping:
 
 **Precedence**: the standard chain — CLI flag > `AH_SESSION_SLOW_THRESHOLD` >
 `notifications.slow-threshold-per-command` > `notifications.slow-threshold` >
-built-in default (**15 minutes**).
+built-in default (**1 hour**).
 
 **Zero is refused, not honoured.** A threshold may be raised for a slow-by-design
 command; it may not be zero or disabled. Silence on that channel is what tells a

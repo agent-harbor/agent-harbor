@@ -564,7 +564,7 @@ impl AgentSessionProgress {
 /// which is zero notifications: it is long enough that an ordinary command
 /// never trips it, and short enough that the thirteen-hour stall this producer
 /// exists for would have been reported inside the first quarter hour.
-pub const DEFAULT_SLOW_THRESHOLD: Duration = Duration::from_secs(15 * 60);
+pub const DEFAULT_SLOW_THRESHOLD: Duration = Duration::from_secs(60 * 60);
 
 /// The environment variable in the configuration chain, per
 /// `specs/Configuration.md` § "Configuration Layers and Precedence" (`AH_*`

@@ -33,18 +33,31 @@
 //! existing entry in place** instead of adding a second one, so a
 //! condition that persists costs one line, not one per pass.
 //!
-//! The update moves the entry to the **tail of the id sequence** (it is
-//! assigned a fresh id).  This is deliberate and is the one place where
-//! the queue's semantics are not a naive append log:
+//! The update **keeps the entry's id**.  An earlier revision re-keyed it to
+//! the tail of the id sequence, reasoning that a reader which had already
+//! consumed that id would otherwise never observe the refresh.  That
+//! reasoning does not survive contact with a live reader, and a real
+//! session proved it: a 32-minute review delivered **seventeen**
+//! `session.slow` lines, one per detector pass, for a single unchanged
+//! condition — while the table held exactly one row.  Re-keying pushes the
+//! row past an attached reader's cursor, so `read_from` hands it back every
+//! time.  That is the spam § "Keeping the bar high" exists to forbid.
 //!
-//!   * Keeping the original id would satisfy "one entry", but a reader
-//!     that had already consumed that id would never observe the update.
-//!     That is exactly the level-triggered failure the `retracted` flag
-//!     exists to prevent, reintroduced one layer down.
-//!   * Re-keying costs a gap in the id sequence (the old id is now
-//!     unused), which no reader can observe: a reader asks for
-//!     "everything after K" and receives a contiguous suffix of what the
-//!     queue currently holds.
+//! The premise was also too strong.  The only reader that misses an
+//! in-place refresh is one whose cursor is already *past* the entry — that
+//! is, one that has already been told.  What it misses is a cosmetic
+//! counter (`has been running 16m` rather than `15m`); the condition it was
+//! told about has not changed.  A reader that has *not* reached the entry
+//! reads the row as it currently stands and therefore sees the latest text
+//! at the entry's original id.
+//!
+//! So the queue distinguishes two kinds of change:
+//!
+//!   * a **cosmetic refresh** of a still-true condition updates the row in
+//!     place and keeps its id, costing an attached reader nothing;
+//!   * a **material change** — the condition ceasing to hold — is a
+//!     retraction, which *is* a new event with a new id, and so does reach
+//!     a reader that already acted (next section).
 //!
 //! ## Retraction reaches a reader that already acted
 //!
@@ -197,15 +210,11 @@ impl AgentEventQueue {
             // module docs.
             assigned = sqlx::query_scalar(
                 "UPDATE agent_session_events \
-                 SET id = (SELECT COALESCE(MAX(id), 0) + 1 FROM agent_session_events \
-                           WHERE org_id = ? AND session_id = ?), \
-                     ts = ?, severity = ?, source = ?, summary = ?, follow_up = ?, \
+                 SET ts = ?, severity = ?, source = ?, summary = ?, follow_up = ?, \
                      trust = ?, retracted = 0, supersedes = NULL \
                  WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
                  RETURNING id",
             )
-            .bind(org_id)
-            .bind(session_id)
             .bind(ts.to_rfc3339())
             .bind(event.severity.as_str())
             .bind(&event.source)
