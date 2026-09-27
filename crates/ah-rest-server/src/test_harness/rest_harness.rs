@@ -85,20 +85,43 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, Some(backend)).await
+        Self::start_inner(controller, config, Some(backend), None).await
     }
 
     pub async fn start_with_config(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
     ) -> Self {
-        Self::start_inner(controller, config, None).await
+        Self::start_inner(controller, config, None, None).await
+    }
+
+    /// Start a server whose local credentials REST API (Credential-Automation
+    /// M12) is backed by `credentials`. Used by the credentials API tests to
+    /// seed per-executor health and drive Refresh-now against the M0 mock.
+    pub async fn start_with_credentials(
+        controller: Arc<dyn TaskController>,
+        credentials: Arc<dyn crate::credentials_provider::CredentialsProvider>,
+    ) -> Self {
+        let acp_cfg = AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("valid ACP bind addr"),
+            ..AcpConfig::default()
+        };
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+            api_key: None,
+            enable_cors: true,
+            acp: acp_cfg,
+            ..ServerConfig::default()
+        };
+        Self::start_inner(controller, config, None, Some(credentials)).await
     }
 
     async fn start_inner(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
         onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
+        credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
     ) -> Self {
         let executor_presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
@@ -122,6 +145,7 @@ impl RestHarness {
         let app_state = AppState {
             onboarding,
             marketplace_catalog: crate::state::MarketplaceCatalogState::new().into(),
+            credentials,
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),
             config: config.clone(),

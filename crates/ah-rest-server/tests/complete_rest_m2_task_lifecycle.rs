@@ -226,6 +226,7 @@ async fn spawn_m2_server_with_recordings_dir(
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
     let state = AppState {
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
+        credentials: None,
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),

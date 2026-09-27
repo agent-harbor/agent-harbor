@@ -2108,6 +2108,7 @@ impl DefaultServerDependencies {
             background_db,
             config,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
+            credentials: None,
             session_store: session_store_trait,
             background_session_store: background_session_store_trait,
             agentharborfs_snapshots,

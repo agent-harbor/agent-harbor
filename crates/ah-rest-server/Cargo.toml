@@ -67,6 +67,10 @@ ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
+# Credential-Automation M12: the local credentials REST API reuses the M1
+# taxonomy (CredentialKind), the M5 refresh orchestrator/urgency, and the M2
+# login driver (relogin) to serve per-executor health and drive Refresh-now.
+ah-credentials = { workspace = true }
 # Delegated Agent Layer (Phase F.4) session lifecycle.  Used by the
 # F.4 sessions / audit-log REST handlers to drive the terminate path
 # through the SessionManager.
@@ -318,6 +322,10 @@ ah-access-pointd = { workspace = true }
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
 ah-cli = { workspace = true }
+# Credential-Automation M12: the credentials-API test drives Refresh-now against
+# the M0 hermetic mock credential-provider (login pages + token mint), no browser
+# and no live secrets.
+ah-cred-test-server = { path = "../ah-cred-test-server" }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
 # so the platform tree-kill is genuinely exercised rather than mocked.

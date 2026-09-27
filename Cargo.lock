@@ -2926,6 +2926,8 @@ dependencies = [
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
+ "ah-cred-test-server",
+ "ah-credentials",
  "ah-delegated-agent-session",
  "ah-delegated-agent-workspace",
  "ah-devcontainer",
