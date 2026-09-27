@@ -197,22 +197,27 @@
 *** Verification
     - test_name: test_monitor_emits_one_json_object_per_line
       description: Each line of stdout parses independently as a complete event; no event spans two lines and no line carries two events, including when summaries contain newlines and quotes
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/agent_monitor.rs
 
     - test_name: test_monitor_writes_no_diagnostics_to_stdout
       description: With logging at debug and a log dir configured, stdout contains only parseable events while the log file is non-empty. Pins the contract a stream reader depends on
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/agent_monitor.rs
 
     - test_name: test_monitor_since_resumes_without_gap_or_duplicate
       description: A monitor stopped after event K and restarted with --since K yields exactly the events after K, proving a supervising reader can survive its own restart
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/agent_monitor.rs
 
     - test_name: test_monitor_exits_when_the_session_ends
       description: The process exits, rather than blocking, once the session reaches a terminal state, so a reader distinguishes "finished" from "quiet"
-      status: pending
+      status: passing
+      file: crates/ah-cli/tests/agent_monitor.rs
+
+    - test_name: test_monitor_refuses_a_session_id_from_another_organization
+      description: The tenancy acceptance criterion at the layer a caller reaches — organization A naming organization B's session id is refused rather than answered, nothing reaches stdout, B's event text appears in neither stream, and a decoy written under A's own namespace for B's id is not served either; the refusal is symmetric and a third organization resolves neither id
+      status: passing
       file: crates/ah-cli/tests/agent_monitor.rs
 
 ** M3: The two producers a review run needs

@@ -14,12 +14,15 @@
 //!   * "which agent session belongs to this recipient?", and
 //!   * "is a monitor attached to it right now?"
 //!
-//! — and the component that can answer them is the session bootstrap that
+//! — and they have different owners.  The first is
+//! [`AgentSessionRecords`](crate::agent_session_records::AgentSessionRecords),
+//! which M2 ships: the session record answers which session an id names and
+//! which organization owns it.  The second is the session bootstrap that
 //! starts one monitor per session and advertises it in the agent's
-//! environment (`specs/Agent-Notification-Channel.md` § Lifecycle), which
-//! lands with M2.  Keeping the boundary a trait means M1 ships the sink
-//! and its admission policy with a test double, and M2 wires the real
-//! resolver behind it without touching the sink.
+//! environment (`specs/Agent-Notification-Channel.md` § Lifecycle), which has
+//! not landed.  Keeping the boundary a trait means M1 shipped the sink and its
+//! admission policy with a test double, and the milestone that can report
+//! presence composes the two without touching the sink.
 //!
 //! ## Why the target is never read from the notification
 //!
@@ -97,20 +100,33 @@ pub trait AgentSessionDispatch: Send + Sync {
 
 /// Production dispatch: appends to a real [`AgentEventQueue`].
 ///
-/// **Honesty note, M1.** [`Self::attached_monitor`] always returns
-/// `Ok(None)`, because the component that knows which session a recipient
-/// is and whether a monitor is attached to it is the session bootstrap
-/// that M2 introduces along with `ah agent monitor`.  Until then a route
-/// pointing at [`SinkKind::AgentSession`](crate::model::SinkKind::AgentSession)
-/// reports `Unavailable` for every delivery and the router falls through
-/// to the human sinks — which is the correct failing-closed behaviour for
-/// a channel whose spec says an agent whose delivery tier is unknown falls
-/// back to human sinks.
+/// **Honesty note, M1 — still accurate after M2.** [`Self::attached_monitor`]
+/// always returns `Ok(None)`, so a route pointing at
+/// [`SinkKind::AgentSession`](crate::model::SinkKind::AgentSession) reports
+/// `Unavailable` for every delivery and the router falls through to the human
+/// sinks — the correct failing-closed behaviour for a channel whose spec says
+/// an agent whose delivery tier is unknown falls back to human sinks.
 ///
-/// The publish path is *not* stubbed: once a resolver hands this dispatch
-/// an [`AttachedMonitor`], events land in the persisted queue. That keeps
-/// the untested surface at M2's boundary to exactly the resolver, rather
-/// than to the resolver plus a write path nobody has run.
+/// M2 split the two facts this answer needs apart, and shipped one of them:
+///
+///   * **which session, in which organization** — now answered by
+///     [`AgentSessionRecords`](crate::agent_session_records::AgentSessionRecords),
+///     which resolves a session id *within the authenticated organization* and
+///     reports the `org_id` of the session record rather than the requested
+///     one.  `ah agent monitor` reads its queue through it, and its cross-tenant
+///     refusal is pinned at two layers.
+///   * **whether a monitor is draining that queue** — still unanswered.  Only
+///     the session bootstrap that starts one monitor per session can report
+///     presence (`specs/Agent-Notification-Channel.md` § Lifecycle), and M2
+///     ships no source for it.  Resolving a session is *not* evidence that
+///     anything is reading it, so this dispatch does not consult the resolver:
+///     answering `Some` on resolution alone would claim an attached monitor
+///     that may not exist and suppress the failover to the operator's channels.
+///
+/// The publish path is *not* stubbed: once an [`AttachedMonitor`] reaches this
+/// dispatch, events land in the persisted queue.  That keeps the untested
+/// surface to exactly the presence source, rather than to the presence source
+/// plus a write path nobody has run.
 pub struct ProductionAgentSessionDispatch {
     queue: AgentEventQueue,
 }

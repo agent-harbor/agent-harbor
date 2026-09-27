@@ -1163,6 +1163,7 @@ dependencies = [
  "ah-manager-agent",
  "ah-mux",
  "ah-mux-core",
+ "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-recorder",

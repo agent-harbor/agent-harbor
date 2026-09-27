@@ -296,6 +296,10 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# Agent Notification Channel M2: `ah agent monitor` is the stream reader of the
+# per-session event queue this crate owns (queue, event shape, and the
+# session-record resolver that scopes a session id to its own organization).
+ah-notification-routing = { workspace = true }
 ah-running-agent = { workspace = true }
 ah-sandbox = { workspace = true }
 # Agent-Capability-Model CM2: `ah session <feature>` resolves the session's agent
