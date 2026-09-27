@@ -248,6 +248,18 @@
     - [ ] `session.slow` retracted when the session subsequently finishes, so a
       parent that reads late is not told to investigate a completed session
     - [ ] Both registered in the class-2 allowlist, and nothing else added
+    - [ ] `ah session report <id>` is the single advertised retrieval command, and
+      `session.finished` names it in `follow_up`. Concise by default (verdict plus
+      next action); detail behind flags, per `ah feedback show` precedent
+    - [ ] The report is assembled caller-side before any worker workspace is torn
+      down, and `ah session report` works after teardown
+    - [ ] One `session.finished` per unit of work the caller requested, never one
+      per spawned child
+    - [ ] Spawning commands print the id, the report command, and a *conditional*
+      monitor line; artifact paths move behind a verbosity flag
+    - [ ] The notification carries only substrate-computed counts and states; no
+      worker prose is inlined, and `ah session report` frames its agent-authored
+      sections as external
 
 *** Verification
     - test_name: test_session_finished_is_published_for_every_terminal_state
@@ -267,6 +279,26 @@
 
     - test_name: test_a_healthy_session_publishes_nothing
       description: A session that starts, works below the threshold and finishes publishes exactly one event (finished) and no progress events. Negative control for the default-deny policy — it fails if any routine-progress kind is ever admitted
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
+
+    - test_name: test_session_finished_follow_up_names_the_report_command
+      description: Every published session.finished carries `ah session report <id>` in follow_up and no other retrieval command, so a reader never has to learn the artifact layout
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
+
+    - test_name: test_report_is_readable_after_the_workspace_is_destroyed
+      description: A run whose worker workspace is deleted still answers `ah session report`. Fails if the report is only ever written inside the ephemeral workspace — the defect that made a real session's reports appear missing
+      status: pending
+      file: crates/ah-cli/tests/session_report.rs
+
+    - test_name: test_a_fan_out_run_publishes_one_finished_event
+      description: A run spawning six workers publishes exactly one session.finished for the run, not one per worker. Pins the high-bar rule against the most likely way to break it
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
+
+    - test_name: test_notification_never_inlines_worker_prose
+      description: A worker whose summary contains attacker-shaped text yields a session.finished whose summary is composed only of substrate-computed fields; the worker's text appears nowhere in the event. Mutation control for the trust label
       status: pending
       file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
@@ -446,3 +478,46 @@
   - [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — the router, `Sink` trait, routes, inbox state machine and escalation this builds on.
   - [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] — the escalation ladder and evidence bundle behind class 1.
   - [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]] — lowest-layer-first with non-negotiable higher-layer coverage; the matrix dimensions M4 and M6 extend.
+
+** M8: A fan-out run is a real parent session
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: medium
+   :END:
+
+*** Goal
+    Today `ah review` identifies a run by its run directory's name and registers
+    no session at all (`parent_session_ids` is empty), so the run has no terminal
+    state of its own to report and `ah session report` must accept a run id as a
+    special case. Make the run a session whose workers are its children, so the
+    fan-out has one identity, one terminal state, and one notification.
+
+    This is what "one notification per unit of work the caller asked for" needs in
+    order to be structural rather than a convention each spawning command has to
+    remember.
+
+*** Deliverables
+    - [ ] A fan-out run registers a parent session; each worker registers as its
+      child with the parent recorded
+    - [ ] The parent reaches a terminal state derived from its children, and only
+      then publishes `session.finished`
+    - [ ] `ah session report` takes one id namespace; the run-id special case is
+      removed
+    - [ ] Teardown reaps children before parents, per Task-Resource-Management §6
+
+*** Verification
+    - test_name: test_run_parent_session_terminal_state_derives_from_children
+      description: A parent whose children end success/success is succeeded; one failed child makes it failed; a cancelled child is distinguished from a failed one. The parent publishes nothing until every child is terminal
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
+
+    - test_name: test_session_report_needs_no_run_id_special_case
+      description: `ah session report` resolves a fan-out run through the ordinary session id path. Fails while the run-id fallback is still required, so it cannot pass until the namespaces are actually unified
+      status: pending
+      file: crates/ah-cli/tests/session_report.rs
+
+    - test_name: test_children_are_reaped_before_the_parent
+      description: Teardown of a run releases every child's resources before the parent's, and a child that fails to release leaves the parent non-terminal rather than orphaning it
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs

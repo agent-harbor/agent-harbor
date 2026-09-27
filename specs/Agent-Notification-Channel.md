@@ -134,6 +134,72 @@ investigates with `ah session logs`. One cheap detector covers the whole class o
 things we cannot specifically detect. Class 1 remains the case where the
 Anti-Halting Monitor has actually concluded a stall and has evidence to point at.
 
+### The final report
+
+A finished session advertises exactly one command: **`ah session report <id>`**. That
+is the whole retrieval interface, and `session.finished` carries it in `follow_up`.
+
+This replaces advertising the artifacts individually. A run that prints a list of
+paths — a plan file here, per-worker exit codes there, reports somewhere else, a log
+to tail — has made its internal layout part of its contract, and the reader pays for
+every discrepancy. In a real review session two of five advertised coordinates were
+wrong: the reports glob named a directory one level above where reports are archived,
+and the log named as "reviewer output" stays empty until the worker exits, because
+agents in non-interactive mode buffer. Both are the same mistake — exposing storage
+instead of an answer.
+
+So the rules are:
+
+- **One notification per unit of work the caller asked for, not per child.** A review
+  that fans out to six reviewers emits one `session.finished` for the run. Six would
+  be precisely the spam § "Keeping the bar high" forbids, and the caller did not ask
+  for six things.
+- **The report must survive its workspace.** It is assembled on the caller's side
+  before any worker workspace is torn down, and `ah session report` must not require
+  that workspace to still exist. Isolated workspaces are ephemeral by construction;
+  a report that lives only inside one is a report that is sometimes gone.
+- **Concise by default, fuller on request.** The default is the verdict and the next
+  action. Detail comes from flags, on the same reasoning as `ah feedback show`:
+  other modes cost tokens and are mainly needed after compaction.
+
+#### What the notification may say, and what it may not
+
+The notification may carry counts and states that Agent Harbor computed itself — "6
+reviewers, 5 passed, 1 failed" is derived from structured verdicts and is therefore
+`Trust::Substrate`. It must **not** inline a worker's prose. A reviewer's summary
+quotes the repository under review, so it is attacker-influenceable whenever the
+reviewed content is; inlining it would put external text behind a substrate label.
+
+It follows that `ah session report` output is **not** substrate-authored. It contains
+agent-written sections that quote reviewed material, and it says so, for the same
+reason class 3 hands over a pointer rather than a stranger's words.
+
+#### What the start command says
+
+A command that spawns work prints the id, the report command, and — conditionally —
+the notification:
+
+```
+review <run-id> started: 6 reviewers
+report when finished: ah session report <run-id>
+if `ah agent monitor` is running, you will be notified when this finishes
+```
+
+The last line is conditional on purpose. The monitor is started by the session
+bootstrap, not by this command, and a caller that has none must not be told to wait
+for a message that will never arrive. Artifact paths remain available for debugging,
+behind a verbosity flag and documented in the agent guide, but they are not the
+advertised interface.
+
+#### Open: runs are not yet sessions
+
+`ah review` identifies a run by its run directory's name and registers no session, so
+`ah session report` has to accept a run id as well as a session id until a run is a
+real parent session with its workers as children. Making it one is the better end
+state — it gives the fan-out a single terminal state to report, which is exactly what
+"one notification per unit of work" needs — and it is tracked as its own milestone
+rather than smuggled in here.
+
 **Not admitted, with the reasoning recorded so it is not re-litigated:**
 
 - **Commits.** Tempting, because a commit is a real event with a real detector.
@@ -254,7 +320,7 @@ ah agent monitor [--session <id>] [--since <event-id>] [--format json]
   "severity": "warning",
   "source": "executor:builder-02",
   "summary": "reviewer session ses_01JD8Z exited 1 after 12s",
-  "follow_up": "ah session logs ses_01JD8Z --tail 50",
+  "follow_up": "ah session report ses_01JD8Z",
   "trust": "substrate"
 }
 ```
