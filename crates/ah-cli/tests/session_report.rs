@@ -244,6 +244,109 @@ fn stdout_of(output: &std::process::Output) -> String {
     String::from_utf8(output.stdout.clone()).expect("stdout is utf-8")
 }
 
+/// Private source material must not become readable by other local users when
+/// a report is copied into the durable store. These are synthetic credentials.
+#[cfg(unix)]
+fn private_run() -> FinishedRun {
+    FinishedRun::fan_out(
+        "run_private",
+        "review",
+        "reviewers",
+        vec![
+            WorkerVerdict::new("security-secrets", TerminalOutcome::Failed).with_narrative(
+                "Customer acquisition plan: confidential. \
+             Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.fixture_signature \
+             api_key=sk-proj-fixture-0123456789abcdefghijklmnopqrstuvwxyz \
+             refresh_token=1//fixture-refresh-abcdefghijklmnopqrstuvwxyz",
+            ),
+        ],
+        Duration::from_secs(1),
+    )
+}
+
+/// A stale, permissive temporary file must not determine the permissions of a
+/// newly published report, even when the user's current umask is restrictive.
+#[cfg(unix)]
+#[test]
+fn test_report_store_keeps_private_content_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut log = TestLog::new("report-store-owner-only");
+    let directory = tempfile::tempdir().expect("create isolated report store");
+    let temporary = directory.path().join("run_private.json.tmp");
+    std::fs::write(&temporary, "stale temporary file").expect("seed stale temporary");
+    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644))
+        .expect("make stale temporary readable by other users");
+    let run = private_run();
+
+    let report = finish_report(directory.path(), &run, &BTreeMap::new(), &[])
+        .expect("publish the private report");
+    let path = directory.path().join("run_private.json");
+    let mode = std::fs::metadata(&path).expect("inspect published report").permissions().mode();
+    log.record(format!("published mode: {mode:o}; report: {report:#?}"));
+    assert_eq!(
+        ah_cli::session_report::load_report(directory.path(), &run.subject_id)
+            .expect("owner can still read the report"),
+        report,
+    );
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "private narratives must never be readable or writable by group/other users",
+    );
+}
+
+/// A local actor able to pre-place the predictable temporary path can otherwise
+/// collect the private narrative through an alias outside the report store.
+/// Keep a reader open before publication, so a chmod-only repair cannot pass.
+#[cfg(unix)]
+#[test]
+fn test_report_store_does_not_leak_private_content_through_temporary_links() {
+    use std::io::Read;
+
+    let mut log = TestLog::new("report-store-temporary-links");
+    for hard_link in [false, true] {
+        let directory = tempfile::tempdir().expect("create isolated fixture");
+        let store = directory.path().join("session-reports");
+        std::fs::create_dir(&store).expect("create report store");
+        let outside = directory.path().join("attacker-readable.txt");
+        let original = "unrelated attacker-owned file";
+        std::fs::write(&outside, original).expect("create exfiltration target");
+        let mut reader = std::fs::File::open(&outside).expect("open attacker reader");
+        let temporary = store.join("run_private.json.tmp");
+        if hard_link {
+            std::fs::hard_link(&outside, &temporary).expect("plant temporary hard link");
+        } else {
+            std::os::unix::fs::symlink(&outside, &temporary).expect("plant temporary symlink");
+        }
+
+        let run = private_run();
+        let report = finish_report(&store, &run, &BTreeMap::new(), &[])
+            .expect("publish without using the planted link");
+        let mut observed = String::new();
+        reader
+            .read_to_string(&mut observed)
+            .expect("read through pre-existing attacker handle");
+        log.record(format!(
+            "hard_link={hard_link}; observed: {observed:?}; report: {report:#?}"
+        ));
+        assert_eq!(
+            observed, original,
+            "publication must not copy any private report content to the attacker handle",
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("read attacker alias"),
+            original,
+            "the unrelated file must stay untouched",
+        );
+        assert_eq!(
+            ah_cli::session_report::load_report(&store, &run.subject_id)
+                .expect("owner can read the complete report"),
+            report,
+        );
+    }
+}
+
 /// Parse `ah agent monitor` stdout the way a consuming agent does: one JSON
 /// object per line.
 fn events(output: &std::process::Output) -> Vec<serde_json::Value> {

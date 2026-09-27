@@ -55,6 +55,7 @@
 //! same reason class 3 hands over a pointer rather than a stranger's words.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ah_notification_routing::{FinishedRun, RunTally, TerminalOutcome, human_duration};
@@ -344,10 +345,21 @@ pub fn store_report(dir: &Path, report: &SessionReport) -> Result<PathBuf> {
     // reader that arrives mid-write sees the previous report rather than half of
     // the new one. The run rewrites this file at least twice (at spawn and at
     // finish) while a supervising agent may be reading it at any moment.
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, &encoded)
-        .with_context(|| format!("could not write {}", temporary.display()))?;
-    std::fs::rename(&temporary, &path)
+    // Reports quote private source material and may contain credentials. A
+    // predictable `.json.tmp` could already be a symlink/hard link or a file
+    // readable through another user's open handle. Always create a fresh file
+    // and write through that handle; chmod on a reused file is not sufficient.
+    // NamedTempFile creates exclusively with mode 0600 on Unix, regardless of
+    // a permissive umask, and persist retains that mode at the final path.
+    // https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("could not create a private report in {}", dir.display()))?;
+    temporary
+        .write_all(encoded.as_bytes())
+        .with_context(|| format!("could not write {}", temporary.path().display()))?;
+    temporary
+        .persist(&path)
+        .map_err(|error| error.error)
         .with_context(|| format!("could not publish {}", path.display()))?;
     Ok(path)
 }
