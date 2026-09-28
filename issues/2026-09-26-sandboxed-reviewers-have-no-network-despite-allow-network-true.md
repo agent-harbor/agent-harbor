@@ -40,17 +40,42 @@ returns normally.
 
 ## Expected
 
-`--allow-network true` should give the sandboxed agent working egress. `ah review`
-requests exactly that on the caller's behalf: `effective_review_allow_network` returns
-`Some(true)` whenever the sandbox is enabled, and the value is forwarded to the agent
-as `--allow-network true`. An agent that cannot reach its own API is not a usable
-reviewer, so with the documented default flags a sandboxed review cannot succeed.
+`specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md` § "5) Networking" states the
+design principle directly:
 
-Failing that, the failure must be loud. Not specified. Proposed: when the sandbox is
-active and `--allow-network true` was requested, egress to the agent's API must either
-work or abort the session with a diagnosis. Retrying "waiting for network" forever is
-the worst of the three, because the run then presents as slow rather than broken —
-and, combined with the hang recorded in the sibling issue, never terminates at all.
+> - **Egress off by default** (policy‑controlled) with simple **opt‑in** to enable;
+>   **no inbound** unless explicitly configured.
+
+`--allow-network true` is that opt-in. It is accepted, the sandbox still has no
+egress, and the agent retries forever. The principle is not merely unmet; the opt-in
+exists and does nothing, which is worse than if it were absent, because a caller
+reading the flag concludes the network is on.
+
+`ah review` requests the opt-in on the caller's behalf — `effective_review_allow_network`
+returns `Some(true)` whenever the sandbox is enabled — so with default flags a
+sandboxed review cannot reach any model and cannot succeed.
+
+**Where the specification is incomplete, and why that matters here.**
+`specs/Sandbox-Profiles.md` is marked `status: Early-Draft, Needs-Expansion` and it
+does not say:
+
+- which profile `ah review` selects for a reviewer (the `local` process sandbox is
+  the evident answer, but it is nowhere stated);
+- how `--allow-network` maps onto that profile's network options — the spec lists
+  "Options include ... network" for `container` and "networking" for `vm` without
+  defining the local profile's;
+- whether the `local` profile is expected to reach the internet directly at all, or
+  only through the brokered path that the named confinement profiles require
+  ("**Brokered egress only** — no direct network").
+
+That gap is what let this ship. If reviewers are meant to use brokered egress, then a
+bare `--allow-network true` is unsatisfiable by design and the defect is that it is
+accepted without a broker and without a diagnosis. If they are meant to have direct
+egress, the defect is in the netns setup. The specification cannot currently settle
+which, and it should: **proposed**, `Sandbox-Profiles.md` gains a per-profile
+statement of egress mode and of how `--allow-network` is honoured or refused in each,
+and a sandboxed session whose requested egress cannot be provided aborts with that
+reason rather than retrying.
 
 ## Evidence
 

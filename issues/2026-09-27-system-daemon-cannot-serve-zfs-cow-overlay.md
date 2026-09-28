@@ -29,11 +29,30 @@ passes the `returned != expected` check — and then the client cannot see the m
 
 ## Expected
 
-A cow-overlay workspace is mounted and usable. `specs/FS-Snapshots/FS-Snapshots-Overview.md`
-§ "Isolated per-agent workspaces" and § "Cow-overlay" describe this as the preferred
-Linux path; nothing says it is unavailable when the daemon is installed as a service.
-As packaged it is not merely unavailable — it cannot be made to work through that
-service at all.
+A cow-overlay workspace is mounted and usable.
+`specs/FS-Snapshots/FS-Snapshots-Overview.md` opens with the goal it serves —
+_"Isolated per‑agent workspaces: each agent runs against an independent working copy"_
+— and its § "Workflow Overview" names the mode:
+_"Cow‑overlay: mount/bind so the agent sees the workspace at the original repo path
+with CoW isolation"_, and elsewhere that _"on Linux we use ZFS/Btrfs for CoW and
+namespaces/binds for path preservation"_. Nothing in it says the mode is unavailable
+when the daemon is installed as a service.
+
+(Those two statements are body text, not headings; I cite them by their words because
+an earlier revision of this issue invented section names for them, which is precisely
+the failure the "cite symbols, not line numbers" rule is meant to prevent.)
+
+As packaged the mode is not merely unavailable — it cannot be made to work through
+that service at all, while `ah agent fs status` continues to advertise it.
+
+**The specification is incomplete here**, and the gap is the reason a packaging change
+could silently remove a documented capability: the overview specifies the provider's
+behaviour but says nothing about what the privileged daemon must be *able to do* for
+that provider to work — that mounts it creates must be observable by its clients. That
+requirement exists only as an assertion in the client (`get_mounted_dataset_mountpoint`)
+and as an unstated assumption in the unit file. **Proposed**: the daemon's contract
+states that it installs mounts in the caller-visible mount namespace, and the packaged
+unit is conformance-tested against it.
 
 ## Evidence
 

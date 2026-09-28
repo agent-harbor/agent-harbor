@@ -43,16 +43,33 @@ waiting rather than propagating the failure.
 
 ## Expected
 
-`ah-lib/guides/Driving-The-AH-CLI.md` documents `<run_dir>/ah-review-*.status` as
-"did a worker exit, with what (absent until it exits)". That asserts a status file
-appears once a worker exits. Here workers exited and no status file was ever
-written, so the documented way to observe a finished worker reports "still running"
-indefinitely.
+`specs/Code-Review-Agents/Code-Review-Agents-Overview.md` § "Supervisor Policy" defines
+what happens to a reviewer's outcome:
 
-Beyond that, not specified. Proposed: a reviewer whose agent process exits non-zero
-must (a) have its exit recorded in its `.status` file, and (b) fail that reviewer's
-slot rather than block the run. A run in which every reviewer has exited must
-terminate. Waiting forever is the one outcome that cannot be diagnosed from outside.
+> - **Fixed Issues**: Automatically merged if verification tests pass.
+> - **Unfixable Blocking Issues**: Implementation agent must revise (session halts or forks).
+> - **Warnings**: Logged but do not block milestone advancement unless excessive.
+
+Every branch of that policy presupposes the run reaches a verdict. A run that neither
+finishes nor fails reaches none of them, so the specified supervision never happens —
+not because the policy was applied wrongly, but because it is never consulted.
+
+`ah-lib/guides/Driving-The-AH-CLI.md` adds the observable contract the run breaks: it
+documents `<run_dir>/ah-review-*.status` as "did a worker exit, with what (absent until
+it exits)". Workers exited; no status file appeared; so the documented probe reports
+"still running" for a run that is already over. A guide is weaker ground than a spec,
+which is exactly why the gap below matters.
+
+**The specification is incomplete, and this is the hole.** The overview is
+`status: Draft` and says nothing about a reviewer process that exits non-zero without
+producing a verdict — it enumerates outcomes (fixed / blocking / warning) as though a
+reviewer always produces one. Nothing states that a run must terminate, that a
+worker's exit must be recorded, or what the run's outcome is when a worker dies
+mid-review. **Proposed**: the overview gains a statement that every reviewer reaches
+exactly one terminal state, that a non-zero exit without a verdict is itself a
+terminal state recorded for that reviewer, and that a run whose every reviewer is
+terminal is itself terminal. Waiting forever is the one outcome that cannot be
+diagnosed from outside, and it is currently the one the implementation chooses.
 
 ## Evidence
 
