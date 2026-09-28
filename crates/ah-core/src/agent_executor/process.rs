@@ -377,7 +377,7 @@ impl Process {
         // The owned root is not yet reaped, so its private PGID cannot be reused.
         if unsafe { libc::kill(-(self.pid as i32), signal) } == -1 {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
+            if !group_signal_found_no_live_member(error.raw_os_error()) {
                 return Err(error);
             }
         }
@@ -430,6 +430,27 @@ impl Process {
                 }
             }
         }
+    }
+}
+
+/// Whether a failed `kill(-pgid, …)` only means the group has no member left to
+/// signal (so retirement is complete), as opposed to a real signalling failure.
+///
+/// Linux reports that as `ESRCH`, and it still counts an unreaped zombie leader
+/// as a member, so the call succeeds while we hold the root. Darwin's XNU does
+/// not: `killpg1` (bsd/kern/kern_sig.c) skips exiting and zombie processes, and
+/// when it signals nobody it returns `nfound ? 0 : (posix ? EPERM : ESRCH)`,
+/// which is `EPERM` for kill(2). With the root deliberately left unreaped, a
+/// group whose members have all exited therefore fails with `EPERM` on macOS,
+/// and treating that as an error made `retire()` retry forever. We own the
+/// group and still hold its leader, so there is no other process it could
+/// name; `EPERM` there means "nobody left", exactly like `ESRCH`.
+#[cfg(unix)]
+fn group_signal_found_no_live_member(errno: Option<i32>) -> bool {
+    match errno {
+        Some(libc::ESRCH) => true,
+        Some(libc::EPERM) => cfg!(target_vendor = "apple"),
+        _ => false,
     }
 }
 

@@ -117,7 +117,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -164,6 +164,15 @@ jobs:
           ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
           ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
         run: ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"
+
+      # The shared setup action exports the devshell loader path job-wide. Clear
+      # it before JavaScript actions (including post-job steps) so the runner's
+      # host Node does not load Nix GCC libraries built against a newer glibc
+      # than the Ubuntu ephemeral runners carry (`GLIBC_2.38' not found`).
+      # Same guard as the Rust test job in ci.yml.
+      - name: Restore host loader environment for Actions runtime
+        if: ${{ always() && runner.os == 'Linux' }}
+        run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
 
   # ============================================================================
   # Job 2: Build Nix packages for supported platforms
@@ -254,7 +263,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -290,6 +299,17 @@ jobs:
           just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
+
+      # The shared setup action exports the devshell loader path job-wide. Clear
+      # it before JavaScript actions (including post-job steps) so the runner's
+      # host Node does not load Nix GCC libraries built against a newer glibc
+      # than the Ubuntu ephemeral runners carry (`GLIBC_2.38' not found`).
+      # Same guard as the Rust test job in ci.yml. It sits before the gate
+      # because the gate's log upload must immediately follow the gate; the
+      # gate and the Nix build below need no devshell loader path.
+      - name: Restore host loader environment for Actions runtime
+        if: ${{ always() && runner.os == 'Linux' }}
+        run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
 
       - name: Verify ah-migrate reproducibility
         if: matrix.system == 'x86_64-linux'
@@ -373,7 +393,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -462,13 +482,40 @@ jobs:
           message: ${{ steps.pr-comment.outputs.body }}
 
   # ============================================================================
+  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
+  # "The CI_RUNNER_MODE runner-mode switch"): the org/repo variable
+  # `CI_RUNNER_MODE` decides whether the distro jobs below run GitHub-hosted
+  # (`preferred`) or on the self-hosted `fallback` labels. One call per label
+  # set, because the distro tests need a Docker daemon and the matrix generator
+  # does not.
+  # ============================================================================
+  choose-runner:
+    if: github.event_name != 'push'
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
+    with:
+      preferred: ubuntu-latest
+      fallback: '["self-hosted","linux","x64"]'
+
+  choose-docker-runner:
+    if: github.event_name != 'push'
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
+    with:
+      preferred: ubuntu-latest
+      # `nixos`: docker-test.sh drives a Docker daemon, which only the
+      # persistent NixOS hosts carry today (ephemeral GPU-host images lack it);
+      # drop it once the ephemeral images ship Docker again.
+      fallback: '["self-hosted","linux","x64","nixos"]'
+
+  # ============================================================================
   # Job 4: Generate the distro test matrix
   # ============================================================================
   generate-test-matrix:
     if: github.event_name != 'push'
     needs:
       - build-install-script
-    runs-on: ubuntu-latest
+      - choose-runner
+    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
     steps:
@@ -482,7 +529,8 @@ jobs:
           echo "Generated matrix:"
           echo "$MATRIX" | jq .
           # Write to GITHUB_OUTPUT using delimiter syntax for multiline support
-          delimiter=$(openssl rand -hex 8)
+          # coreutils only: the persistent NixOS runners carry no openssl.
+          delimiter="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
           echo "matrix<<${delimiter}" >> "$GITHUB_OUTPUT"
           echo "$MATRIX" >> "$GITHUB_OUTPUT"
           echo "${delimiter}" >> "$GITHUB_OUTPUT"
@@ -495,7 +543,8 @@ jobs:
     needs:
       - generate-test-matrix
       - build-install-script
-    runs-on: ubuntu-latest
+      - choose-docker-runner
+    runs-on: ${{ fromJson(needs.choose-docker-runner.outputs.runs_on) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
@@ -570,7 +619,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default

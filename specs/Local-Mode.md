@@ -58,6 +58,7 @@ The cornerstone of Local Mode is **auto-daemonization** ([`Auto-Daemonization.md
 ## 3. Subsystem Architecture
 
 ### 3.1 Daemon Lifecycle & Discovery
+
 - **Binary**: `ah-server` (built from `crates/ah-server` and `crates/ah-rest-server`).
 - **Discovery Artifacts**:
   - `server.port`: Contains the local loopback TCP port (e.g. `127.0.0.1:41235`).
@@ -67,7 +68,9 @@ The cornerstone of Local Mode is **auto-daemonization** ([`Auto-Daemonization.md
 - **Shutdown & Idling**: Daemons can run persistently or auto-terminate after a configurable idle period if no active sessions or clients exist.
 
 ### 3.2 State Persistence (SQLite)
+
 Local Mode persists metadata in an embedded SQLite database (`state.db`) located within the workspace directory (`.ah/state.db`) or user home (`~/.agent-harbor/state.db`):
+
 - **WAL Mode Enabled**: Write-Ahead Logging (`PRAGMA journal_mode=WAL;`) ensures high-concurrency read access for multiple clients while the daemon commits state changes.
 - **Managed Tables**:
   - `tasks`: Task definitions, status, targets, and spend ceilings.
@@ -79,7 +82,9 @@ Local Mode persists metadata in an embedded SQLite database (`state.db`) located
 See [`State-Persistence.md`](State-Persistence.md) for full schema details.
 
 ### 3.3 Domain Event Bus
+
 All runtime activity within the local daemon flows through a unified in-memory event bus:
+
 - **Event Type**: [`SessionEvent`](Session-Events.md) (defined canonically in `ah-domain-types`).
 - **Traits**: Producers implement `AgentActivitySource<Event = SessionEvent>`, and consumers implement `AgentActivitySink<Event = SessionEvent>`.
 - **Fan-Out**:
@@ -88,7 +93,9 @@ All runtime activity within the local daemon flows through a unified in-memory e
   - **Storage Sink**: Commits events to `.ahr` files.
 
 ### 3.4 Recording Engine (`ah-recorder`)
+
 Every local session is recorded with byte-perfect fidelity:
+
 - **Session Event Log**: Stored at `<recordings_dir>/<session_id>/events.ahr`.
 - **Raw PTY Stream**: Stored at `<recordings_dir>/<session_id>/recording.ahr` (compressed via Brotli).
 - **Index Synchronization**: The daemon updates `recordings_index` in SQLite upon frame ingestion, enabling fast session hydration and catch-up during TUI connection.
@@ -96,7 +103,9 @@ Every local session is recorded with byte-perfect fidelity:
 See [`ah-agent-record.md`](ah-agent-record.md) for recording details.
 
 ### 3.5 Local Agent Execution
+
 The daemon launches and supervises agent processes locally:
+
 - **PTY Execution**: Via `PtyRunningAgent` for terminal-based CLIs (e.g. Claude Code, Codex CLI). Output is parsed through an in-memory `vt100` parser to recognize prompts, tool outputs, and blocking questions.
 - **ACP Execution**: Via `AcpAgentSession` for agents natively supporting the Agent Client Protocol (e.g. OpenCode, Goose).
 - **Session Continuation**: When a dormant session receives input via `POST /api/v1/sessions/{id}/prompt` or `POST /api/v1/sessions/{id}/deliver`, the local daemon materializes a new agent process, restores filesystem state, and replays history smoothly.
@@ -122,6 +131,7 @@ ah agent replay <session-id>
 ```
 
 When commands run, the client checks for the local port file:
+
 1. If present and responsive, client sends REST API request to `http://127.0.0.1:<port>`.
 2. If missing or unresponsive, client launches `ah server --daemonize`, awaits the port file creation, and proceeds.
 
@@ -130,6 +140,7 @@ When commands run, the client checks for the local port file:
 ## 5. Transition to Connected / Remote Execution
 
 Local Mode represents the baseline execution environment. A local daemon can seamlessly expand its operational capabilities without changing its local storage or execution model:
+
 - **Enrolled Execution**: When `ah login <server>` is run, the local daemon authenticates with one or more remote servers and acts as an executor on their behalf.
 - **Explicit Remote Mode**: When invoked with `--remote-server <url>`, the CLI bypasses the local daemon entirely and operates as a thin client against the specified remote server.
 

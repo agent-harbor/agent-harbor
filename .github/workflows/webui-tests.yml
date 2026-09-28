@@ -80,7 +80,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -134,7 +134,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -172,7 +172,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -227,7 +227,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -289,7 +289,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -391,7 +391,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default

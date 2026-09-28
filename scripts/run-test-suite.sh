@@ -67,7 +67,9 @@
 #   AH_TEST_TMPDIR_BASE     Explicit parent directory for the per-worktree temp
 #                           root. Overrides the per-platform default chosen
 #                           below: `<volume>/ah-temp/<hash>` on Windows,
-#                           `$HOME/.aht-<hash>` elsewhere. Accepts a
+#                           `$HOME/.aht-<hash>` elsewhere (`/var/tmp/.aht-<hash>`
+#                           on Linux when HOME is too long for AF_UNIX
+#                           socket paths). Accepts a
 #                           Windows-native or an MSYS-style path on Windows; it
 #                           is normalized.
 #   TMPDIR / TEMP / TMP     Exported to the per-run temp root. All three are
@@ -292,6 +294,31 @@ if [[ -n "${_wt_root:-}" ]]; then
   echo "AGENTHARBORFS_BUMP_BACKING_DIR=$AGENTHARBORFS_BUMP_BACKING_DIR"
 fi
 
+# ── File-creation mode ────────────────────────────────────────────────────
+# Tests that create files and then assert their mode bits (e.g. that a stat
+# through AgentHarborFS preserves a lower file's 0644, or that a tracked
+# archive keeps 0755) assume the conventional 022 umask. Service accounts
+# often run with 077 (the persistent CI runners do), which turns those into
+# 0600/0711 and fails the assertion without exercising anything. Tests that
+# care about a restrictive or permissive umask set their own.
+umask 022
+
+# ── Interactive shell ─────────────────────────────────────────────────────
+# tmux panes, terminal executors and other PTY fixtures launch `$SHELL`. A
+# service account's login shell is often nologin/false (the persistent NixOS
+# CI runners are system users, and systemd exports their passwd shell as
+# SHELL), so every such pane exits at once and, e.g., the tmux server dies
+# before the first split-window. Substitute bash only in that case.
+if ((!_is_windows)); then
+  case "${SHELL:-}" in
+  "" | */nologin | */false)
+    if _ah_bash="$(command -v bash)"; then
+      export SHELL="$_ah_bash"
+    fi
+    ;;
+  esac
+fi
+
 # ── Worktree-local test temp files ────────────────────────────────────────
 # Several e2e suites create large recordings, imported snapshots, databases,
 # and dev-server state through tempfile APIs. On Linux, the default /tmp is
@@ -359,6 +386,17 @@ if [[ -n "${_wt_root:-}" ]]; then
       _test_tmp_base="/Users/Shared"
     else
       _test_tmp_base="${HOME:-$(dirname "$_wt_root")}"
+      # Linux sockaddr_un paths stop at 108 bytes, and the deepest socket the
+      # suite binds sits about 66 bytes below this base
+      # (`/.aht-<hash>/run-<pid>/.tmpXXXXXX/public-sessions/session.sock`).
+      # A service-account HOME such as a persistent CI runner's
+      # `/var/lib/github-runner-work/<runner>` (44 bytes) overflows that, and
+      # every such test fails with "path must be shorter than SUN_LEN" before
+      # it reaches product code. Fall back to /var/tmp, which is disk-backed
+      # (unlike a tmpfs /tmp), when HOME leaves too little headroom.
+      if ((${#_test_tmp_base} > 32)) && [[ -d /var/tmp && -w /var/tmp ]]; then
+        _test_tmp_base="/var/tmp"
+      fi
     fi
     _test_tmp_base="${_test_tmp_base%/}"
     # `.aht-<hash>` everywhere the root sits in a shared home directory; the
@@ -370,6 +408,10 @@ if [[ -n "${_wt_root:-}" ]]; then
     # Windows-native children can resolve. Identity off Windows.
     _test_tmp_root="$(native_path "$_test_tmp_root")"
     mkdir -p "$_test_tmp_root"
+    # The /var/tmp fallback is shared with other accounts; keep the tree private.
+    if [[ "$_test_tmp_base" == /var/tmp ]]; then
+      chmod 700 "$_test_tmp_root"
+    fi
     find "$_test_tmp_root" -mindepth 1 -maxdepth 1 -type d -mmin +240 -exec rm -rf {} + \
       2>/dev/null || true
     _default_test_tmpdir="$_test_tmp_root/run-$$"

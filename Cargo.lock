@@ -3067,6 +3067,7 @@ dependencies = [
  "ah-sandbox",
  "anyhow",
  "async-trait",
+ "ci-skip-tracker",
  "libc",
  "nix 0.27.1",
  "sandbox-seccomp",

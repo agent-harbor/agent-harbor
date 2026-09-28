@@ -666,7 +666,7 @@ jobs:
     permissions:
       contents: read
     secrets:
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
@@ -691,7 +691,7 @@ jobs:
     permissions:
       contents: read
     secrets:
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
@@ -716,7 +716,7 @@ jobs:
     permissions:
       contents: read
     secrets:
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
@@ -741,7 +741,7 @@ jobs:
     permissions:
       contents: read
     secrets:
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
@@ -843,12 +843,25 @@ jobs:
 
   # Note: Install script deployment has been moved to nix-ci.yml
 
+  # Runner-mode switch for the PR comment job (metacraft-dev-guidelines
+  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): the
+  # org/repo variable `CI_RUNNER_MODE` picks GitHub-hosted (`preferred`) or the
+  # self-hosted `fallback` labels. The production-evidence jobs above stay
+  # pinned to GitHub-hosted on purpose (see
+  # tests/production_webui_deploy_workflow_contract.py) and do not use it.
+  choose-runner:
+    if: github.event.pull_request.number
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
+    with:
+      preferred: ubuntu-latest
+      fallback: '["self-hosted","linux","x64"]'
+
   # Job 5: Comment deployment links on PR
   comment-deployments:
     name: Comment all deployment links
-    runs-on: ubuntu-latest
-    if: github.event.pull_request.number && always()
-    needs: [deploy-docs-site, deploy-webui, deploy-webui-storybook, deploy-website]
+    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
+    if: github.event.pull_request.number && always() && needs.choose-runner.result == 'success'
+    needs: [choose-runner, deploy-docs-site, deploy-webui, deploy-webui-storybook, deploy-website]
     permissions:
       pull-requests: write
     steps:

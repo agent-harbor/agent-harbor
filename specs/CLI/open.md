@@ -31,6 +31,7 @@ OPTIONS
 ```
 
 EXIT CODES:
+
 - `0`: Successfully focused window or dispatched URL.
 - `1`: Malformed URL scheme or unrecognized payload.
 - `2`: Target editor or session process not found.

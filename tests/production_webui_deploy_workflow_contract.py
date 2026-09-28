@@ -492,6 +492,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             "deploy-webui-storybook",
             "deploy-website",
             "record-production-webui-deployment-evidence",
+            "choose-runner",
             "comment-deployments",
         },
         "unexpected job added to deployment workflow",
@@ -934,6 +935,9 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         )
 
     common_secrets = {
+        # Pull-only Attic credential for setup-nix on ephemeral runners; the
+        # push token never reaches the deploy workflows.
+        "ATTIC_PULL_TOKEN": "${{ secrets.ATTIC_PULL_TOKEN }}",
         "CLOUDFLARE_API_TOKEN": "${{ secrets.CLOUDFLARE_API_TOKEN }}",
         "CLOUDFLARE_ACCOUNT_ID": "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}",
         "NEXT_PUBLIC_WORKER_URL": "${{ secrets.NEXT_PUBLIC_WORKER_URL }}",
@@ -996,15 +1000,35 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             deploy_job["secrets"] == expected_secrets, f"{job_name} secrets changed"
         )
 
-    comment = jobs["comment-deployments"]
-    require(comment["runs-on"] == "ubuntu-latest", "PR comment runner changed")
+    # The PR comment job carries no deployment credential, so it follows the
+    # org runner-mode switch; the evidence jobs above stay GitHub-hosted.
+    chooser = jobs["choose-runner"]
     require(
-        comment["if"] == "github.event.pull_request.number && always()",
+        chooser
+        == {
+            "if": "github.event.pull_request.number",
+            "uses": "metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev",
+            "with": {
+                "preferred": "ubuntu-latest",
+                "fallback": '["self-hosted","linux","x64"]',
+            },
+        },
+        "PR comment runner-mode switch changed",
+    )
+    comment = jobs["comment-deployments"]
+    require(
+        comment["runs-on"] == "${{ fromJson(needs.choose-runner.outputs.runs_on) }}",
+        "PR comment runner changed",
+    )
+    require(
+        comment["if"]
+        == "github.event.pull_request.number && always() && needs.choose-runner.result == 'success'",
         "PR comment event behavior changed",
     )
     require(
         comment["needs"]
         == [
+            "choose-runner",
             "deploy-docs-site",
             "deploy-webui",
             "deploy-webui-storybook",
@@ -1021,6 +1045,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
     require(
         reusable["on"]["workflow_call"]["secrets"]
         == {
+            "ATTIC_PULL_TOKEN": {"required": "false"},
             "CLOUDFLARE_API_TOKEN": {"required": "true"},
             "CLOUDFLARE_ACCOUNT_ID": {"required": "true"},
             "NEXT_PUBLIC_WORKER_URL": {"required": "true"},
@@ -1050,7 +1075,7 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         )
     reusable_steps = reusable["jobs"]["deploy-site"]["steps"]
     require(
-        len(reusable_steps) == 6, "reusable deploy workflow gained an unexpected step"
+        len(reusable_steps) == 7, "reusable deploy workflow gained an unexpected step"
     )
     require(
         reusable["jobs"]["deploy-site"]["runs-on"]
@@ -1081,8 +1106,9 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         reusable_steps[2]
         == {
             "name": "Setup Nix",
-            "uses": "metacraft-labs/devops-modules/.github/setup-nix@main",
+            "uses": "metacraft-labs/devops-modules/.github/setup-nix@dev",
             "with": {
+                "attic-token": "${{ secrets.ATTIC_PULL_TOKEN }}",
                 "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
                 "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
                 "devshell": "default",
@@ -1090,8 +1116,23 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         },
         "current-main Attic setup contract changed",
     )
-    deploy_step = next(
-        step for step in reusable_steps if step.get("id") == "deploy-site"
+    deploy_index, deploy_step = next(
+        (index, step)
+        for index, step in enumerate(reusable_steps)
+        if step.get("id") == "deploy-site"
+    )
+    # The host-loader restore must immediately precede the Wrangler action and
+    # do nothing else: it only stops the devshell's LD_LIBRARY_PATH from
+    # reaching the runner's host Node.
+    require(
+        deploy_index >= 1
+        and reusable_steps[deploy_index - 1]
+        == {
+            "name": "Restore host loader environment for Actions runtime",
+            "if": "${{ always() && runner.os == 'Linux' }}",
+            "run": "echo 'LD_LIBRARY_PATH=' >> \"$GITHUB_ENV\"",
+        },
+        "host loader restore must immediately precede the Wrangler action",
     )
     require(deploy_step["uses"] == WRANGLER_ACTION, "Wrangler action must be immutable")
     require(

@@ -714,6 +714,45 @@ mod tests {
         ));
         let mut log = std::fs::File::create(&log_path).expect("create unique sandbox test log");
 
+        // First prove this host can run ANY bwrap sandbox. The regression is
+        // about mount ORDER under /dev; a host whose service account cannot run
+        // a trivial sandbox at all (e.g. a capability-bounded CI runner
+        // service) cannot observe it, and must not report it as a mount-order
+        // bug. That case is a tracked CI skip carrying the probe's diagnostics.
+        let provider = BwrapSandboxProvider::new().expect("bwrap available");
+        let probe_workspace = tempfile::TempDir::new().expect("create probe workspace");
+        let probe_policy = SandboxPolicy {
+            read_write_paths: vec![probe_workspace.path().to_path_buf()],
+            network_egress_allowlist: Some(Vec::new()),
+            ..SandboxPolicy::default()
+        };
+        let probe = provider
+            .execute_in_sandbox(
+                &probe_policy,
+                &["/bin/sh".into(), "-c".into(), "true".into()],
+                Some(probe_workspace.path()),
+                &[],
+            )
+            .await;
+        let probe_failure = match &probe {
+            Ok(result) if result.success() => None,
+            Ok(result) => Some(format!(
+                "exit={} stderr={:?}",
+                result.exit_code,
+                result.stderr_lossy()
+            )),
+            Err(error) => Some(format!("error={error:?}")),
+        };
+        if let Some(detail) = probe_failure {
+            writeln!(log, "probe_failed: {detail}").expect("write sandbox regression log");
+            let reason = format!(
+                "host cannot run a trivial bwrap sandbox, so the /dev mount-order regression is not observable here: {detail}"
+            );
+            tracing::warn!(%reason, "skipping bwrap /dev mount-order regression");
+            ci_skip_tracker::record_skipped_test(&ci_skip_tracker::current_test_name(), &reason);
+            return;
+        }
+
         let workspace = tempfile::TempDir::new_in("/dev/shm")
             .expect("create regression workspace below /dev/shm");
         let policy = SandboxPolicy {
@@ -721,7 +760,6 @@ mod tests {
             network_egress_allowlist: Some(Vec::new()),
             ..SandboxPolicy::default()
         };
-        let provider = BwrapSandboxProvider::new().expect("bwrap available");
         let result = provider
             .execute_in_sandbox(
                 &policy,
@@ -750,7 +788,9 @@ mod tests {
 
         assert!(
             result.success(),
-            "workspace nested below /dev must remain mounted after --dev; log file: {} ({} bytes)",
+            "workspace nested below /dev must remain mounted after --dev; exit={} stderr={:?}; log file: {} ({} bytes)",
+            result.exit_code,
+            result.stderr_lossy(),
             log_path.display(),
             log_size
         );

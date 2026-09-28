@@ -12952,6 +12952,9 @@ mod tests {
         let _home = EnvVarGuard::set_path("AH_HOME", ah_home.path());
         let _pid = EnvVarGuard::remove("AH_DAEMON_PID_FILE");
         let _control = EnvVarGuard::remove("AH_DAEMON_CONTROL_SOCK");
+        // `AH_SOCKET_DIR` outranks `AH_HOME` for the control socket, and the
+        // test harness (scripts/run-test-suite.sh) exports it for every run.
+        let _socket_dir = EnvVarGuard::remove("AH_SOCKET_DIR");
         let _task_socket = EnvVarGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/leaked-task.sock");
 
         let context = vm_session_daemon_context_from_current_env();
