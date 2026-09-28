@@ -883,7 +883,8 @@ jobs:
     runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
     # Windows capacity is scarce; bound a hung build instead of holding a runner.
     timeout-minutes: 120
-    continue-on-error: true
+    env:
+      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
@@ -962,6 +963,35 @@ jobs:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              $target = $_.FullName
+              $junctionPath = Join-Path $parentWs $siblingName
+              if (-not (Test-Path -LiteralPath $junctionPath)) {
+                Write-Host "Creating junction: $junctionPath -> $target"
+                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne (Split-Path -Leaf $ws)) {
+                $target = $_.FullName
+                $junctionPath = Join-Path $ws $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating reverse junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+          }
+
       - name: Install JS dependencies
         shell: bash
         run: dev-exec yarn install --immutable
@@ -1014,6 +1044,7 @@ jobs:
 
     env:
       AH_DEV_MODE: '1'
+      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
@@ -1071,6 +1102,35 @@ jobs:
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              $target = $_.FullName
+              $junctionPath = Join-Path $parentWs $siblingName
+              if (-not (Test-Path -LiteralPath $junctionPath)) {
+                Write-Host "Creating junction: $junctionPath -> $target"
+                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne (Split-Path -Leaf $ws)) {
+                $target = $_.FullName
+                $junctionPath = Join-Path $ws $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating reverse junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+          }
 
       - name: Install JS dependencies
         shell: bash
