@@ -119,10 +119,10 @@ pub struct ExecutorsListQuery {
 /// `{ "executors": [ids] }` instead.
 ///
 /// In multi-tenant mode, the legacy view filters by the calling
-/// tenant via the host registry. The M8.g inventory view does **not**
-/// filter by tenant (see
-/// `handlers::executor_features` module docs for the schema-level
-/// gap).
+/// tenant via the host registry and the signed-org BYO gateway authority.
+/// The M8.g inventory view reads the org-keyed `executor_features` on the
+/// request pool (see the `handlers::executor_features` module docs: on
+/// hosted PostgreSQL it fails closed to an empty inventory).
 pub async fn list_executors(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,
@@ -208,29 +208,40 @@ async fn list_executors_legacy(
     // up has exactly the same split-process problem, and before this the
     // machine a user had just enrolled by signing in was invisible in the very
     // endpoint that answers "what is in my fleet?".
+    //
+    // Every read below runs in the caller's signed org transaction: the team
+    // predicate reads `executor_team_authorizations` (forced-RLS on hosted
+    // PostgreSQL, so an executor authorized into the active team is invisible
+    // on the bare request pool), and the provenance lookup reads the SVID
+    // qualified by the same org. The transaction only reads.
     if state.config.platform.byo_executor_enabled {
-        let gateways = ExecutorGatewayStore::new(state.db.pool())
-            .list_active_for_team(
-                DEFAULT_CELL_ID,
+        let inventory_unavailable = |err: String| {
+            tracing::error!(
                 org_id,
-                team_id,
-                chrono::Utc::now().timestamp(),
+                team_id = team_id.unwrap_or("<org-level>"),
+                error = %err,
+                "hosted BYO executor inventory authority is unavailable"
+            );
+            ServerError::Internal(
+                "Hosted BYO executor inventory is temporarily unavailable".to_string(),
             )
+        };
+        let mut tx = state
+            .db
+            .begin_tenant_tx(org_id)
             .await
-            .map_err(|err| {
-                tracing::error!(
-                    org_id,
-                    team_id = team_id.unwrap_or("<org-level>"),
-                    error = %err,
-                    "hosted BYO executor inventory authority is unavailable"
-                );
-                ServerError::Internal(
-                    "Hosted BYO executor inventory is temporarily unavailable".to_string(),
-                )
-            })?;
+            .map_err(|err| inventory_unavailable(err.to_string()))?;
+        let gateways = ExecutorGatewayStore::list_active_for_team_on(
+            &mut tx,
+            DEFAULT_CELL_ID,
+            org_id,
+            team_id,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .map_err(|err| inventory_unavailable(err.to_string()))?;
         let mut known_ids: HashSet<String> =
             all_executors.iter().map(|executor| executor.id.clone()).collect();
-        let svids = ah_local_db::IssuedSvidStore::new(state.db.pool());
         for gateway in gateways {
             if !known_ids.insert(gateway.executor_id.clone()) {
                 continue;
@@ -246,7 +257,11 @@ async fn list_executors_legacy(
             // the provenance a user READS here and the provenance an operator
             // alert hangs off (§6.7.1) cannot develop two answers.
             let source = match gateway.svid_serial.as_deref() {
-                Some(serial) => match svids.get_by_serial(serial).await {
+                Some(serial) => match ah_local_db::IssuedSvidStore::get_by_serial_for_tenant_on(
+                    &mut tx, org_id, serial,
+                )
+                .await
+                {
                     Ok(Some(row)) => {
                         crate::executor_presence::EnrollmentProvenance::from_owner_user_id(
                             row.owner_user_id.as_deref(),
@@ -284,6 +299,7 @@ async fn list_executors_legacy(
                 source,
             });
         }
+        tx.commit().await.map_err(|err| inventory_unavailable(err.to_string()))?;
     }
 
     let total = all_executors.len();

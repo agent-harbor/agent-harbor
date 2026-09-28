@@ -1682,6 +1682,7 @@ CREATE TABLE executor_features (
     health          TEXT NOT NULL,
     health_detail   TEXT,
     updated_at      TEXT NOT NULL,
+    org_id          TEXT,                    -- org of the executor's issued SVID
     PRIMARY KEY (executor_id, feature_name)
 );
 CREATE INDEX executor_features_name ON executor_features (feature_name, health);
@@ -1689,6 +1690,22 @@ CREATE INDEX executor_features_name ON executor_features (feature_name, health);
 
 The scheduler reads this table for placement; it is refreshed by the
 `Hello` and `FeaturesReannounce` handlers.
+
+Each row is stamped with `org_id`, the organization authorized by the
+exact SVID the gateway validated at the handshake (never the cleartext
+`Hello` claim). On the hosted backend the column is `uuid NOT NULL`
+(foreign key to `orgs`, cascading on org deletion) and the relation is
+under forced tenant row-level security keyed on it: placement and the
+placement dry run read it only inside the requesting organization's
+signed transaction, the request role may only read it, and the executor
+gateway writes it through one cross-organization policy. That policy is
+held for now by the product delivery worker role, which the hosted
+gateway cannot run as (its startup probe reads `server_nodes`,
+`executor_gateways` and `issued_svids`): hosted inventory writes work
+only once the dedicated gateway role
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways))
+takes the policy over. A single-user (SQLite) installation leaves the
+column nullable and does not filter on it.
 
 #### Verification points
 

@@ -705,7 +705,7 @@ pub(crate) async fn create_sub_session(
     // work at all. §6.7.1 stops placement at `Degraded`, regardless of how the
     // executor was enrolled.
     let executor_id = crate::placement::choose_executor(
-        state.db.pool(),
+        state.db.as_ref(),
         &required_features,
         Some(state.executor_presence.as_ref()),
         &scope,

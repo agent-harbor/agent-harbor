@@ -39,18 +39,23 @@
 //! # Tenant scoping
 //!
 //! These endpoints run under the regular tenant middleware (the
-//! `Extension<TenantContext>` extractor confirms presence), but the
-//! `executor_features` SQL table is **not tenant-scoped at the schema
-//! level**: executor IDs are globally unique, the M8.d migration
-//! deliberately omitted a `org_id` column, and the M8.f matcher does
-//! not filter by tenant. The inventory endpoints below therefore
-//! return every advertising executor regardless of the caller's tenant.
+//! `Extension<TenantContext>` extractor confirms presence). Every
+//! `executor_features` row carries `org_id`, the organization its
+//! executor's issued SVID authorizes (stamped by the executor gateway,
+//! migration `20260926000002_executor_features_org`), and on hosted
+//! PostgreSQL the relation is under forced tenant row-level security keyed
+//! on it:
 //!
-//! This is a documented gap. The follow-up schema migration (planned
-//! for the next milestone after M8.g) will add a tenant column to
-//! `executor_features` and switch these handlers to scoped lookups.
-//! See `docs/Public/Executor-Enrollment.md` §6.8 "Tenant scoping" for
-//! the design tradeoff.
+//! * the placement dry run reads inside the caller's signed org
+//!   transaction, exactly like real placement, so it answers for the
+//!   caller's executors only;
+//! * the inventory endpoints still read on the bare request pool, where
+//!   hosted row security shows them no row at all (they fail closed: an
+//!   empty inventory, never another org's). Moving them into the signed
+//!   transaction is a follow-up.
+//!
+//! Locally (SQLite) nothing filters by tenant: a single-user deployment
+//! has one org, and these endpoints return every advertising executor.
 //!
 //! # Catalog shape
 //!
@@ -183,7 +188,7 @@ pub struct PlacementDryRunErrorBody {
 /// structured `unmet` list when no executor matches; returns 500 on
 /// store errors.
 pub async fn placement_dryrun(
-    Extension(_tenant_ctx): Extension<TenantContext>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Json(request): Json<PlacementDryRunRequest>,
 ) -> impl IntoResponse {
@@ -191,8 +196,31 @@ pub async fn placement_dryrun(
         required_count = request.required_features.len(),
         "placement-dryrun"
     );
+    let store_error = |msg: String| {
+        tracing::warn!(error = %msg, "placement-dryrun store error");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "store_error",
+                "detail": msg,
+            })),
+        )
+            .into_response()
+    };
+    // The same signed-org read as real placement
+    // (`crate::placement::choose_executor`): on hosted PostgreSQL the
+    // inventory is forced-RLS by the org of each executor's SVID, so the dry
+    // run answers for this org's executors and never shows another org's.
     let matcher = ExecutorPlacementMatcher::new(state.db.pool());
-    match matcher.find_candidates(&request.required_features).await {
+    let mut tx = match state.db.begin_tenant_tx(tenant_ctx.org_id().as_ref()).await {
+        Ok(tx) => tx,
+        Err(error) => return store_error(error.to_string()),
+    };
+    let matched = matcher.find_candidates_on(&mut tx, &request.required_features).await;
+    if let Err(error) = tx.commit().await {
+        return store_error(error.to_string());
+    }
+    match matched {
         Ok(candidates) => {
             let body = PlacementDryRunResponseBody {
                 candidates: candidates.into_iter().map(PlacementCandidateView::from).collect(),
@@ -210,17 +238,7 @@ pub async fn placement_dryrun(
             )
                 .into_response()
         }
-        Err(PlacementError::StoreError(msg)) => {
-            tracing::warn!(error = %msg, "placement-dryrun store error");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "store_error",
-                    "detail": msg,
-                })),
-            )
-                .into_response()
-        }
+        Err(PlacementError::StoreError(msg)) => store_error(msg),
     }
 }
 
@@ -260,8 +278,9 @@ pub struct ExecutorListBody {
 /// row in `executor_features` — this is the "show me everyone you
 /// know about" view used by the manager-agent inventory tool.
 ///
-/// Tenant scoping: see module docs — the `executor_features` table
-/// is not yet tenant-scoped at the schema level.
+/// Tenant scoping: see module docs — on hosted PostgreSQL this reads
+/// the forced-RLS inventory on the bare request pool and so returns no
+/// executor (fail closed) until it moves into the signed transaction.
 pub async fn list_executors_by_features(
     Extension(_tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,

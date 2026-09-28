@@ -1151,6 +1151,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_resource_intents_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_resource_branches_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_workspaces_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_executor_features_posture(&bootstrap, &names, &mut log).await;
     // A hosted branch committed before `resource_branches.owner_org_id`
     // existed: NULL owner, its only intent owned by one organization. The
     // re-run below adopts it as the restricted, non-superuser owner, whom
@@ -1322,6 +1323,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_resource_intents_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_resource_branches_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_workspaces_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_executor_features_posture(&bootstrap, &names, &mut log).await;
     let adopted: Option<String> = sqlx::query_scalar(
         "SELECT owner_org_id::text FROM resource_branches WHERE id = 'restricted-legacy'",
     )
@@ -5082,6 +5084,367 @@ async fn migrator_forces_tenant_isolation_on_workspaces() {
         observed, expected_observed,
         "workspaces must deny cross-tenant and unsigned access, and every write except its \
          own org's team move, at the database, for the real request login"
+    );
+}
+
+/// Exact converged posture of `executor_features` (the executor capability
+/// inventory): the relation posture as [`signed_request_tenant_posture`]
+/// renders it and every policy exactly. Forced RLS keyed by `org_id` with the
+/// two tenant-floor policies plus the gateway's cross-org write policy scoped
+/// to the delivery worker login; request SELECT only; the delivery worker
+/// SELECT, INSERT and DELETE; maintenance SELECT; no platform worker
+/// authority. The table owns no sequence.
+fn expected_executor_features_posture(
+    names: &PgNames,
+    delivery_worker: &str,
+) -> (String, Vec<String>) {
+    let mut acl = vec![
+        format!("{delivery_worker}:DELETE"),
+        format!("{delivery_worker}:INSERT"),
+        format!("{delivery_worker}:SELECT"),
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:SELECT", names.request),
+    ];
+    acl.sort();
+    let policies = [
+        ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY,
+        "ah_maintenance_read",
+        "ah_tenant_isolation",
+    ];
+    let org_predicate = format!("((org_id)::text = {}.current_org_id())", names.sec_schema);
+    (
+        format!(
+            "executor_features: enabled=true forced=true policies={policies:?} \
+             tenant_policy_exact=true acl={acl:?} request=[\"SELECT\"] column_access=true \
+             sequences=[]"
+        ),
+        vec![
+            format!(
+                "{}|*|{delivery_worker}|true|true",
+                ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY
+            ),
+            format!(
+                "ah_maintenance_read|r|{}|(current_setting('ah.maintenance'::text, true) = \
+                 'on'::text)|<null>",
+                names.maintenance
+            ),
+            format!("ah_tenant_isolation|*|PUBLIC|{org_predicate}|{org_predicate}"),
+        ],
+    )
+}
+
+/// `executor_features` posture: the relation posture and every policy.
+async fn executor_features_posture(pool: &PgPool, names: &PgNames) -> (String, Vec<String>) {
+    (
+        signed_request_tenant_posture(pool, names, "executor_features").await,
+        owner_keyed_policies(pool, "executor_features").await,
+    )
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login, which
+/// owns the product relations itself, `executor_features` must converge to
+/// exactly the superuser posture, with every grant issued by the relation
+/// owner.
+async fn assert_restricted_executor_features_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let posture = executor_features_posture(pool, names).await;
+    let foreign_grantors: Vec<String> = sqlx::query_scalar(
+        "SELECT pg_get_userbyid(privilege.grantee)::text || ':' \
+                || pg_get_userbyid(privilege.grantor)::text \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+         WHERE relation.oid = 'public.executor_features'::regclass \
+           AND privilege.grantor <> relation.relowner \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect restricted executor_features grantors");
+    log.record(format!(
+        "restricted executor_features posture={posture:#?} foreign_grantors={foreign_grantors:?}"
+    ));
+    assert_eq!(
+        (posture, foreign_grantors),
+        (
+            expected_executor_features_posture(names, &delivery_worker),
+            Vec::<String>::new()
+        ),
+        "restricted migration must leave executor_features at the exact converged posture"
+    );
+}
+
+/// `executor_features` (Executor-Enrollment.md §6.8 "Feature-set storage") is
+/// created on the hosted backend by `20260926000002_executor_features_org`,
+/// every row stamped with the org of its executor's issued SVID. ah-migrate
+/// converges it to the forced tenant floor: request SELECT only (hosted
+/// placement reads it in the signed org transaction), SELECT/INSERT/DELETE
+/// through one cross-org policy for the delivery worker role (the interim
+/// holder of the executor gateway's inventory writes),
+/// maintenance's gated SELECT, nothing for the platform worker. Seeded drift
+/// (RLS unforced, a stale permissive policy, the gateway policy dropped, stale
+/// and excess grants, maintenance's SELECT taken away) is repaired exactly by
+/// re-running the migration. The probes run through the actual request login
+/// and prove the database isolates organizations and refuses every request
+/// write, while the gateway policy's holder replaces any org's inventory and cannot
+/// write a row without an organization.
+#[tokio::test]
+async fn migrator_forces_tenant_isolation_on_executor_features() {
+    let mut log = TestLog::new("migrator_forces_tenant_isolation_on_executor_features");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_executor_features_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    // Production layout: the platform's schema-wide request CRUD grants reach
+    // the table, so only product convergence narrows them.
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let drift_role = format!("ahmigrate_features_drift_{}", uniq());
+    // A failing probe must not leave this fixture's owner in the shared
+    // crypto executor (every later test in the cluster would then fail).
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration())
+        .await
+        .expect("migrate executor_features with convergence");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let migrated = executor_features_posture(&inspect, &names).await;
+
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE executor_features NO FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY stale_permissive_policy ON executor_features \
+           USING (true) WITH CHECK (true); \
+         DROP POLICY {gateway_policy} ON executor_features; \
+         GRANT ALL ON TABLE executor_features TO {drift_role}; \
+         GRANT INSERT, UPDATE, DELETE ON TABLE executor_features TO {request}; \
+         GRANT UPDATE (health) ON TABLE executor_features TO {request}; \
+         GRANT SELECT ON TABLE executor_features TO {worker}; \
+         GRANT UPDATE ON TABLE executor_features TO {delivery_worker}; \
+         REVOKE SELECT ON TABLE executor_features FROM {maintenance}",
+        gateway_policy = ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY,
+        worker = names.worker,
+        request = names.request,
+        maintenance = names.maintenance,
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed executor_features drift");
+    let drifted = executor_features_posture(&inspect, &names).await;
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let repaired = executor_features_posture(&inspect, &names).await;
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}"
+    ));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO orgs (id, name, slug, status) VALUES \
+           ('{org_a}', 'features-org-a', 'features-org-a-{suffix}', 'active'), \
+           ('{org_b}', 'features-org-b', 'features-org-b-{suffix}', 'active')",
+        suffix = uniq(),
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed two organizations");
+
+    // The gateway policy's holder writes both orgs' inventory (committed), exactly
+    // as the executor gateway does on `Hello`, and cannot write an
+    // inventory row without an organization.
+    let insert = "INSERT INTO executor_features (executor_id, feature_name, feature_version, \
+                    attributes, scope, health, updated_at, org_id) \
+                  VALUES ($1, 'os.linux', '1.0.0', '\\x7b7d'::bytea, 'system_wide', \
+                    'available', 'now', CAST($2 AS UUID))";
+    let mut gateway = role_transaction(&inspect, &delivery_worker).await;
+    for (executor, org) in [("exec-a", &org_a), ("exec-b", &org_b)] {
+        sqlx::query(insert)
+            .bind(executor)
+            .bind(org.as_str())
+            .execute(&mut *gateway)
+            .await
+            .unwrap_or_else(|error| panic!("gateway writes {executor}: {error}"));
+    }
+    gateway.commit().await.expect("commit the gateway's inventory");
+
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let unfiltered = "SELECT executor_id FROM executor_features ORDER BY 1";
+    let mut observed = Vec::new();
+    for (label, org_id) in [
+        ("signed-a", Some(&org_a)),
+        ("signed-b", Some(&org_b)),
+        ("unsigned", None),
+    ] {
+        let mut transaction = match org_id {
+            Some(org_id) => signed_login_transaction(&request, &inspect, &names, org_id).await,
+            None => request.begin().await.expect("begin unsigned read probe"),
+        };
+        let visible =
+            sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *transaction).await;
+        transaction.rollback().await.expect("rollback read probe");
+        observed.push(format!("{label} select={}", probe_outcome(visible)));
+    }
+    let signed_a_writes: [(&str, &str, Vec<&str>); 5] = [
+        ("insert own", insert, vec!["exec-a2", org_a.as_str()]),
+        ("insert org-b", insert, vec!["exec-b2", org_b.as_str()]),
+        (
+            "mark own unavailable",
+            "UPDATE executor_features SET health = 'unavailable'",
+            vec![],
+        ),
+        ("erase own", "DELETE FROM executor_features", vec![]),
+        ("truncate", "TRUNCATE executor_features", vec![]),
+    ];
+    for (label, statement, binds) in signed_a_writes {
+        let mut signed_a = signed_login_transaction(&request, &inspect, &names, &org_a).await;
+        let mut query = sqlx::query(statement);
+        for bind in binds {
+            query = query.bind(bind);
+        }
+        let result = query.execute(&mut *signed_a).await.map(|done| done.rows_affected());
+        signed_a.rollback().await.expect("rollback signed write probe");
+        observed.push(format!("{label} signed-a={}", probe_outcome(result)));
+    }
+
+    let mut gateway = role_transaction(&inspect, &delivery_worker).await;
+    let gateway_read = sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *gateway).await;
+    let gateway_clear = sqlx::query("DELETE FROM executor_features WHERE executor_id = 'exec-b'")
+        .execute(&mut *gateway)
+        .await
+        .map(|done| done.rows_affected());
+    gateway.rollback().await.expect("rollback gateway probe");
+    let mut gateway = role_transaction(&inspect, &delivery_worker).await;
+    let gateway_update = sqlx::query("UPDATE executor_features SET health = 'degraded'")
+        .execute(&mut *gateway)
+        .await
+        .map(|done| done.rows_affected());
+    gateway.rollback().await.expect("rollback gateway update probe");
+    let mut gateway = role_transaction(&inspect, &delivery_worker).await;
+    let orgless = sqlx::query(
+        "INSERT INTO executor_features (executor_id, feature_name, feature_version, \
+           attributes, scope, health, updated_at) \
+         VALUES ('exec-none', 'os.linux', '1.0.0', '\\x7b7d'::bytea, 'system_wide', \
+           'available', 'now')",
+    )
+    .execute(&mut *gateway)
+    .await
+    .map(|done| done.rows_affected());
+    gateway.rollback().await.expect("rollback gateway org-less probe");
+    let orgless = match orgless {
+        Err(error) if error.to_string().contains("null value in column \"org_id\"") => {
+            "not-null-violation".to_string()
+        }
+        other => probe_outcome(other),
+    };
+    observed.push(format!(
+        "gateway select={} clear exec-b={} update={} org-less insert={orgless}",
+        probe_outcome(gateway_read),
+        probe_outcome(gateway_clear),
+        probe_outcome(gateway_update),
+    ));
+
+    let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
+    let closed = sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *maintenance).await;
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *maintenance)
+        .await
+        .expect("enable audited maintenance context");
+    let gated = sqlx::query_scalar::<_, String>(unfiltered).fetch_all(&mut *maintenance).await;
+    let write = sqlx::query("DELETE FROM executor_features")
+        .execute(&mut *maintenance)
+        .await
+        .map(|done| done.rows_affected());
+    maintenance.rollback().await.expect("rollback maintenance probe");
+    let mut platform_worker = role_transaction(&inspect, &names.worker).await;
+    let worker_read = sqlx::query_scalar::<_, String>(unfiltered)
+        .fetch_all(&mut *platform_worker)
+        .await;
+    platform_worker.rollback().await.expect("rollback platform worker probe");
+    observed.push(format!(
+        "maintenance closed={} gated={} delete={} platform worker={}",
+        probe_outcome(closed),
+        probe_outcome(gated),
+        probe_outcome(write),
+        probe_outcome(worker_read),
+    ));
+    let intact: Vec<String> = sqlx::query_scalar(
+        "SELECT executor_id || ':' || org_id::text || ':' || health \
+         FROM executor_features ORDER BY executor_id",
+    )
+    .fetch_all(&inspect)
+    .await
+    .expect("inspect the inventory after probes");
+    observed.push(format!("inventory after probes={intact:?}"));
+    log.record(format!("observed={observed:#?}"));
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    let expected = expected_executor_features_posture(&names, &delivery_worker);
+    assert_eq!(
+        migrated, expected,
+        "full-current must force tenant RLS on executor_features with the exact policies and \
+         direct ACL"
+    );
+    assert_ne!(
+        drifted.0, expected.0,
+        "the seeded drift must change the posture"
+    );
+    assert_ne!(
+        drifted.1, expected.1,
+        "the seeded drift must change the policies"
+    );
+    reconverged.expect("re-converge executor_features policy and ACL drift");
+    assert_eq!(
+        repaired, expected,
+        "re-running full-current must repair the executor_features RLS, policy and grant drift"
+    );
+    let expected_observed = vec![
+        "signed-a select=ok:[\"exec-a\"]".to_string(),
+        "signed-b select=ok:[\"exec-b\"]".to_string(),
+        "unsigned select=ok:[]".to_string(),
+        "insert own signed-a=permission-denied".to_string(),
+        "insert org-b signed-a=permission-denied".to_string(),
+        "mark own unavailable signed-a=permission-denied".to_string(),
+        "erase own signed-a=permission-denied".to_string(),
+        "truncate signed-a=permission-denied".to_string(),
+        "gateway select=ok:[\"exec-a\", \"exec-b\"] clear exec-b=ok:1 \
+         update=permission-denied org-less insert=not-null-violation"
+            .to_string(),
+        "maintenance closed=ok:[] gated=ok:[\"exec-a\", \"exec-b\"] delete=permission-denied \
+         platform worker=permission-denied"
+            .to_string(),
+        format!(
+            "inventory after probes=[\"exec-a:{org_a}:available\", \
+             \"exec-b:{org_b}:available\"]"
+        ),
+    ];
+    assert_eq!(
+        observed, expected_observed,
+        "executor_features must isolate organizations and refuse every request write at the \
+         database, while the gateway identity writes any org's inventory"
     );
 }
 

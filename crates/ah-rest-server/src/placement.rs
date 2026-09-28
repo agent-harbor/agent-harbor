@@ -264,8 +264,20 @@ pub fn effective_requirements(
 /// argument rather than an option because "we could not work out who this is
 /// for" must fail closed — and it can only fail closed if every caller is made
 /// to answer the question.
+///
+/// The match runs inside the signed transaction of the scope's organization
+/// ([`ah_local_db::Database::begin_tenant_tx`]). On the hosted backend the
+/// inventory (`executor_features`, keyed by the org of each executor's issued
+/// SVID), the widening grants (`executor_team_authorizations`) and the live
+/// team memberships (`team_members`) are all under forced tenant row-level
+/// security: read on the bare request pool they are empty, and every
+/// requirement would be refused. In the signed transaction the matcher sees
+/// exactly this organization's executors, so another organization's executor
+/// is never a candidate whatever its advertised features or authorization
+/// rows say. The transaction only reads; it ends before the presence registry
+/// is consulted.
 pub async fn choose_executor(
-    pool: &sqlx::AnyPool,
+    db: &ah_local_db::Database,
     required_features: &[RequiredFeature],
     presence: Option<&crate::executor_presence::ExecutorPresenceRegistry>,
     scope: &ah_local_db::placement::PlacementScope,
@@ -273,8 +285,16 @@ pub async fn choose_executor(
     if required_features.is_empty() {
         return Ok(None);
     }
-    let matcher = ExecutorPlacementMatcher::new(pool).with_owner_scope(scope.clone());
-    match matcher.find_candidates(required_features).await {
+    let store_error =
+        |detail: String| ServerError::Internal(format!("placement store error: {detail}"));
+    let matcher = ExecutorPlacementMatcher::new(db.pool()).with_owner_scope(scope.clone());
+    let mut tx = db
+        .begin_tenant_tx(&scope.org_id)
+        .await
+        .map_err(|error| store_error(error.to_string()))?;
+    let matched = matcher.find_candidates_on(&mut tx, required_features).await;
+    tx.commit().await.map_err(|error| store_error(error.to_string()))?;
+    match matched {
         // The candidate list is already sorted score-desc then id-asc, so the
         // head is the placement and the order is stable across runs.
         Ok(candidates) => {
@@ -299,9 +319,7 @@ pub async fn choose_executor(
         Err(PlacementError::NoMatchingExecutor { unmet }) => {
             Err(ServerError::NoMatchingExecutor { unmet })
         }
-        Err(PlacementError::StoreError(detail)) => Err(ServerError::Internal(format!(
-            "placement store error: {detail}"
-        ))),
+        Err(PlacementError::StoreError(detail)) => Err(store_error(detail)),
     }
 }
 
