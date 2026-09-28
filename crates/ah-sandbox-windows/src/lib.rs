@@ -1017,9 +1017,30 @@ fn run_in_job_object_with_dlls_and_device_map(
             CloseHandle(pi.hProcess);
         }
 
+        // The command is done; reap the rest of its tree NOW rather than
+        // when `job` is dropped. Dropping the kill-on-close job only starts
+        // termination, and callers clean up right after this returns — the
+        // AgentHarborFS interpose teardown removes the session backstore, and
+        // a background process of the tree still holding a file in it open
+        // without FILE_SHARE_DELETE made that removal fail (silently, under
+        // the old `TempDir`), leaking the whole backstore.
+        match job.terminate_and_wait_empty(JOB_DRAIN_TIMEOUT) {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                timeout_ms = JOB_DRAIN_TIMEOUT.as_millis() as u64,
+                "sandbox job still has live processes after TerminateJobObject;                  cleanup that follows may find their files still open"
+            ),
+            Err(e) => tracing::warn!(error = %e, "could not drain the sandbox job"),
+        }
+
         Ok(exit_code)
     }
 }
+
+/// How long [`run_in_job_object_with_dlls_and_device_map`] waits for the
+/// sandbox job to drain after the command exits.
+#[cfg(windows)]
+const JOB_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Non-Windows stub: matches the safety-net runner's prior behavior so
 /// the public callers compile on Linux/macOS while remaining a clear
