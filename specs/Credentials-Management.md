@@ -253,6 +253,8 @@ shares the account name. Web re-authentication records this binding when run wit
 Grok accounts can be verified as stored JSON, but AH does not refresh Grok/xAI usage telemetry until
 xAI exposes account-limit metadata through a stable browser or API surface.
 
+<a id="ah-credentials-reauth"></a>
+
 ### `ah credentials reauth <account-name>`
 
 Re-acquire credentials for an existing account:

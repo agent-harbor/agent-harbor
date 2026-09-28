@@ -597,6 +597,8 @@ Clicking on any task card navigates to a task-specific details page (route-linke
       | Click outside the Manager popup                                         | Close the Manager popup                                                         |
       | Press Escape while the Manager popup is open                            | Close the Manager popup                                                         |
 
+      <a id="active-agents-row--manager-popup"></a>
+
       ##### Active Agents Row & Manager Popup
 
       Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** appended at the tail of the path:
@@ -621,6 +623,8 @@ Clicking on any task card navigates to a task-specific details page (route-linke
       - **Click to navigate**: Clicking any session in the graph switches the activity timeline and diff panel to show that session's agent activity and corresponding file state (filesystem snapshot at that point in time).
       - **Fork from any point**: After navigating to a historical session, the user can fork — creating a new session branch from that point with a new prompt. This enables trying alternative approaches without losing the original execution history.
       - **Parallel implementations side by side**: When multiple agents run the full execution loop independently (e.g., arena mode), their histories are displayed in side-by-side columns sharing the Manager root. The user can click sessions in either column to compare their approaches, file states, and review outcomes.
+
+      <a id="session-data-model-for-navigation"></a>
 
       ##### Session Data Model (for Navigation)
 
