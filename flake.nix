@@ -198,20 +198,19 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # gosti — the Nim `vm-harness` VM-backend library. GOSTI2 makes it the
+    # gosti — the Nim `vm-harness` VM-backend library. GOSTI2/AH1 make it the
     # single VM-backend implementation; the Rust `GostiOrchestrator`
     # (`crates/ah-vm/src/backends/gosti.rs`) drives its `vm-harness crud … --json`
-    # CLI as a subprocess. Wiring the `vm-harness` binary onto the `ah` runtime
-    # PATH (see nix/packages.nix `vmSessionHardDeps`) lets an operator opt onto
-    # the gosti binding (`--orchestrator gosti` / `AH_VM_ORCHESTRATOR=gosti`)
-    # without a manual host install. gosti stays OPT-IN — it is NOT the default —
-    # because its `create_vm` cannot yet express the cloud-init user-data +
-    # ssh_user the production sandbox launcher always sets; flipping the default
-    # would strand those flows (tracked as a gosti crud follow-up).
+    # CLI as a subprocess or forwards the same argv to a `vm-harness serve`
+    # daemon. The package is wired onto the `ah` runtime PATH (see
+    # nix/packages.nix `vmSessionHardDeps`) and into the dev shell, where its
+    # `vm-harness-fixture` (the real CLI on gosti's deterministic mock backend)
+    # backs the hermetic `t_ah_creates_vm_via_gosti` gate. gosti stays OPT-IN
+    # (`--orchestrator gosti` / `AH_VM_ORCHESTRATOR=gosti` /
+    # `AH_SANDBOX_VM_ORCHESTRATOR=gosti`) until the parity conditions in
+    # specs/VM-Orchestration/VM-Orchestration-Overview.md hold.
     #
-    # Pinned at the GOSTI2 Apache-2.0 relicense commit (branch
-    # `gosti/relicense-apache2`); repin to the merged default-branch rev once
-    # that branch lands.
+    # Locked to gosti `dev` at or after 9544c28 (crud store + mock fixture).
     vm-harness = {
       url = "github:metacraft-labs/gosti/dev";
       inputs.nixpkgs.follows = "nixpkgs";

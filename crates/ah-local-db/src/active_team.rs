@@ -34,7 +34,7 @@
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::backend_is_postgres;
+use crate::db_time::conn_is_postgres;
 use crate::tenant::TeamId;
 
 /// One active team membership row for a user (team + owning org + team role).
@@ -52,13 +52,25 @@ async fn user_team_memberships(
     pool: &AnyPool,
     user_id: &str,
 ) -> Result<Vec<TeamMembershipRow>, sqlx::Error> {
-    let rows = if backend_is_postgres(pool).await? {
+    let mut conn = pool.acquire().await?;
+    user_team_memberships_on(&mut conn, user_id).await
+}
+
+/// [`user_team_memberships`] on a caller-owned connection (for example a
+/// handler's signed org transaction), so the membership guard and the write it
+/// authorizes run in one transaction.
+async fn user_team_memberships_on(
+    conn: &mut sqlx::AnyConnection,
+    user_id: &str,
+) -> Result<Vec<TeamMembershipRow>, sqlx::Error> {
+    let rows = if conn_is_postgres(conn) {
         // PostgreSQL: go through the SECURITY DEFINER function (team twin of
-        // `user_memberships`) so the read survives forced RLS. It returns only
-        // this user's active memberships in active teams.
+        // `user_memberships`) so the read survives forced RLS whatever org
+        // context the connection carries. It returns only this user's active
+        // memberships in active teams.
         sqlx::query("SELECT team_id, org_id, role FROM user_team_memberships($1)")
             .bind(user_id)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await?
     } else {
         // SQLite: direct join, applying the same active-membership / active-team
@@ -72,7 +84,7 @@ async fn user_team_memberships(
                 AND t.status = 'active'",
         )
         .bind(user_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?
     };
 
@@ -99,6 +111,23 @@ pub async fn verify_team_membership(
     user_id: &str,
 ) -> Result<bool, sqlx::Error> {
     Ok(user_team_memberships(pool, user_id)
+        .await?
+        .into_iter()
+        .any(|m| m.team_id == team_id && m.org_id == org_id))
+}
+
+/// [`verify_team_membership`] on a caller-owned connection, normally the
+/// caller's signed org transaction ([`crate::Database::begin_tenant_tx`]), so a
+/// handler's membership guard and the write it authorizes are one
+/// transaction. Same live, org-scoped answer: a team of another org is never
+/// a membership in `org_id`.
+pub async fn verify_team_membership_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    team_id: &str,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    Ok(user_team_memberships_on(conn, user_id)
         .await?
         .into_iter()
         .any(|m| m.team_id == team_id && m.org_id == org_id))

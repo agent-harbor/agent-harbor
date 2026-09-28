@@ -73,5 +73,9 @@ When tasked with implementing a feature or milestone:
 
 - `ah-lib/guides/Spec-Driven-Development.md`: Spec vs milestone separation, wiki organization, glossary conventions, greppable milestone IDs.
 - `ah-lib/guides/AI-Development-Guide.md`: AI development principles, test infrastructure prerequisites, `ah` command guide.
+- `ah-lib/guides/Recording-Issues.md`: Filing a defect found while doing other work; the search-first and do-not-duplicate-a-plan rules.
+- `ah-lib/guides/Driving-The-AH-CLI.md`: **Read this before driving `ah` from a session.** Running and observing
+  long-running commands, telling progress from a stall, and handling substrate notifications — including which
+  retrieval flags you need after a context compaction, when you no longer hold the request an answer belongs to.
 - `ah-lib/specs/Milestones-Files.md`: Authoritative `.milestones.org` schema and verification field definitions.
 - `ah-lib/guides/Authoring-Prose-For-Agents.md`: Associative density, token-efficient prompt engineering, and unambiguous vocabulary.

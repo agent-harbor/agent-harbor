@@ -264,6 +264,15 @@ pub fn parse_role_without(input: &str) -> Result<(String, String), String> {
     Ok((role.to_string(), extra.to_string()))
 }
 
+/// Extension role fields alias for `RoleExtras`.
+pub type RoleExtensions = RoleExtras;
+/// Role ineligible extension alias for `RoleIneligibleExtra`.
+pub type RoleIneligibleExtension = RoleIneligibleExtra;
+/// Resolved role extensions alias for `ResolvedRoleExtras`.
+pub type ResolvedRoleExtensions = ResolvedRoleExtras;
+/// Resolve role extensions alias for `resolve_role_extras`.
+pub use resolve_role_extras as resolve_role_extensions;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,12 +346,3 @@ mod tests {
         assert!(parse_role_without("r:").is_err());
     }
 }
-
-/// Extension role fields alias for `RoleExtras`.
-pub type RoleExtensions = RoleExtras;
-/// Role ineligible extension alias for `RoleIneligibleExtra`.
-pub type RoleIneligibleExtension = RoleIneligibleExtra;
-/// Resolved role extensions alias for `ResolvedRoleExtras`.
-pub type ResolvedRoleExtensions = ResolvedRoleExtras;
-/// Resolve role extensions alias for `resolve_role_extras`.
-pub use resolve_role_extras as resolve_role_extensions;

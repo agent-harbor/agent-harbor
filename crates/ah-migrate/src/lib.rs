@@ -269,11 +269,25 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// whose every hosted accessor already runs in the signed tenant transaction,
 /// with the exact request-role privileges each one needs.
 ///
+/// * `cloud_image_intents`: the local daemon's durable cloud image intents.
+///   Only the daemon's SQLite `SqliteCloudImageIntentStore` writes them; the
+///   hosted starting-point image-GC status reads the org's intents through
+///   `CloudImageIntentStatusStore`, so the request role may only read them.
 /// * `drafts`: `DraftStore::for_database` (REST drafts handlers) inserts,
 ///   reads, updates (`SELECT ... FOR UPDATE` included) and deletes drafts.
 /// * `events`: the legacy per-session event log. Its only hosted accessor is
 ///   the admin usage count inside `begin_tenant_operation`; nothing writes it,
 ///   so the request role may only read it.
+/// * `fs_snapshots`: the REST session timeline's snapshot metadata.
+///   `FsSnapshotStore` inserts a row when a snapshot, moment or checkpoint is
+///   created and lists a session's rows for the timeline. Nothing hosted
+///   updates or deletes one (rows go with their session through the
+///   `session_id` foreign key's cascade), so the request role gets SELECT and
+///   INSERT. Its inserts draw the id from the owned `fs_snapshots_id_seq`.
+/// * `image_gc_reconciliation_runs`: the daemon's startup image-GC
+///   reconciliation outcomes. Only the daemon's SQLite
+///   `ImageGcReconciliationStore` writes them; the hosted image-GC status
+///   reads the org's latest run, so the request role may only read them.
 /// * `login_requests`: `LoginRequestStore` (REST login-request handlers)
 ///   creates, reads, lists and transitions login requests, each operation in
 ///   the owning org's signed tenant transaction. A transition or expiry is an
@@ -297,9 +311,12 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 5] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 8] = [
+    ("cloud_image_intents", "SELECT"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
     ("events", "SELECT"),
+    ("fs_snapshots", "SELECT, INSERT"),
+    ("image_gc_reconciliation_runs", "SELECT"),
     ("login_requests", "SELECT, INSERT, UPDATE"),
     ("org_executor_policies", "SELECT"),
     ("policy_decision_log", "SELECT, INSERT"),
@@ -363,16 +380,108 @@ const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 2] = ["agents", "runtimes"];
 /// [`converge_share_grant_resolver`], never through a table grant.
 const SHARE_GRANTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 
-/// Converge one product-owned `org_id` relation to the common hosted tenant
+/// Request-role privileges on `resource_intents`, the Task-Resource-Management
+/// write-ahead ledger (Task-Resource-Management.md §2). Its only hosted
+/// accessor is the REST branch ledger (`TenantResourceIntentStore`, from the
+/// `POST /branches` and `DELETE /branches/{id}` handlers): it commits an intent
+/// before allocation (INSERT), records the branch identity and advances the
+/// intent to `terminating`/`terminated` (UPDATE), and reads its own org's
+/// intents (SELECT), each in the owning org's signed tenant transaction and
+/// always writing that org as `owner_org_id`. Nothing hosted deletes an
+/// intent, so the request role gets no DELETE. The text id has no sequence.
+///
+/// The tenant column is the nullable [`RESOURCE_INTENTS_TENANT_COLUMN`]: NULL
+/// marks a local daemon or deployment-level intent, and such a row matches no
+/// signed organization, so no request transaction can see or change it. The
+/// reconciler/reaper that consumes the ledger deployment-wide runs only in the
+/// local daemon on its SQLite database (Task-Resource-Management.md §7); no
+/// hosted reaper exists, so neither worker principal gets any authority.
+/// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
+const RESOURCE_INTENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// The organization column of `resource_intents`
+/// (see [`RESOURCE_INTENTS_REQUEST_PRIVILEGES`]).
+const RESOURCE_INTENTS_TENANT_COLUMN: &str = "owner_org_id";
+
+/// Table-level request-role privileges on `resource_branches`, the
+/// Task-Resource-Management ledger's ownership roots (every
+/// `resource_intents` row references one, `ON DELETE CASCADE`). Its hosted
+/// accessors are the REST branch ledger (`TenantResourceIntentStore`:
+/// `ensure_branch` inserts the branch, and `commit_intent` checks that its
+/// own branch exists) and `SessionObligationStore`'s continuation admission
+/// (the resource-plan branch insert and its ownership check), each in the
+/// owning org's signed tenant transaction and always writing that org as
+/// `owner_org_id`. Nothing hosted deletes a branch, so the request role gets
+/// no DELETE: a DELETE would cascade to the branch's intents as the table
+/// owner, around the intents' own row security. The text id has no sequence.
+///
+/// The tenant column is the nullable [`RESOURCE_BRANCHES_TENANT_COLUMN`]
+/// (NULL marks a local daemon, CLI or deployment-level branch, which no
+/// signed organization matches). No hosted reaper exists, so neither worker
+/// principal gets any authority, and maintenance keeps its gated SELECT. The
+/// real-hosted boot posture check in `crates/ah-rest-server/src/dependencies.rs`
+/// asserts the same posture.
+const RESOURCE_BRANCHES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
+
+/// Column-level request-role privileges on `resource_branches`. The only
+/// hosted UPDATEs write `last_seen`: `ensure_branch`'s conflict arm refreshes
+/// it, and `mark_terminating` row-locks the owning branch with
+/// `SET last_seen = last_seen`. Granting UPDATE on that column alone keeps a
+/// request from renaming a branch, rewriting `created_at` or re-owning one
+/// (the tenant policy's WITH CHECK would also refuse the last).
+///
+/// [`converge_forced_tenant_isolation`] revokes every table AND column grant
+/// of every non-owner grantee first, so this grant is issued after it on
+/// every run and the converged column ACL is exactly this one entry: a stale
+/// or widened column grant cannot survive convergence, and the narrow one is
+/// always restored.
+const RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (last_seen)";
+
+/// The organization column of `resource_branches`
+/// (see [`RESOURCE_BRANCHES_REQUEST_PRIVILEGES`]).
+const RESOURCE_BRANCHES_TENANT_COLUMN: &str = "owner_org_id";
+
+/// Table-level request-role privileges on `workspaces`, the Org-Team named
+/// groupings (OT1: `org_id` plus a nullable `team_id` sub-scope). Its only
+/// hosted accessors are the platform's commercial team-management handlers
+/// (`ah-platform-api` `team_management_handlers`): the workspace list reads
+/// the org's rows, and the workspace move (`UPDATE workspaces SET team_id`,
+/// whose WHERE reads `org_id` and `id`) re-assigns one between teams, each
+/// inside the owning org's signed transaction (`security::begin_org_tx`).
+/// Nothing hosted inserts or deletes a workspace (the product
+/// `WorkspaceStore` has no production caller), so the request role gets no
+/// INSERT or DELETE and no authority on `workspaces_id_seq`. No tenant-global
+/// consumer exists, so neither worker principal gets any authority, and
+/// maintenance keeps its gated SELECT. The real-hosted boot posture check in
+/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
+const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT";
+
+/// Column-level request-role privileges on `workspaces`: the team move writes
+/// only `team_id`, so a request can neither rename a workspace nor re-home it
+/// to another organization (the tenant policy's WITH CHECK would also refuse
+/// the latter). [`converge_forced_tenant_isolation`] revokes every table and
+/// column grant first, so this grant is issued after it on every run and the
+/// converged column ACL is exactly this one entry.
+const WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (team_id)";
+
+/// Converge one product-owned tenant relation to the common hosted tenant
 /// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
 /// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
-/// policy and the SELECT-only, transaction-gated `ah_maintenance_read` policy.
-/// Callers add only their relation-specific worker policies and grants.
+/// policy keyed by `tenant_column` and the SELECT-only, transaction-gated
+/// `ah_maintenance_read` policy. Callers add only their relation-specific
+/// worker policies and grants.
 ///
-/// `table` must already be a quoted, schema-qualified identifier.
+/// `tenant_column` is the relation's organization column: `org_id` for every
+/// relation except `resource_intents` and `resource_branches`, whose nullable
+/// `owner_org_id` makes a NULL-owner row match no signed organization.
+///
+/// `table` must already be a quoted, schema-qualified identifier and
+/// `tenant_column` a plain column name.
 async fn converge_forced_tenant_isolation(
     connection: &mut sqlx::PgConnection,
     table: &str,
+    tenant_column: &str,
     security_schema: &str,
     maintenance: &str,
 ) -> Result<(), sqlx::Error> {
@@ -439,14 +548,56 @@ async fn converge_forced_tenant_isolation(
     .await?;
     sqlx::query(&format!(
         "CREATE POLICY ah_tenant_isolation ON {table} \
-         USING (org_id::text = {security_schema}.current_org_id()) \
-         WITH CHECK (org_id::text = {security_schema}.current_org_id())"
+         USING ({tenant_column}::text = {security_schema}.current_org_id()) \
+         WITH CHECK ({tenant_column}::text = {security_schema}.current_org_id())"
     ))
     .execute(&mut *connection)
     .await?;
     sqlx::query(&format!(
         "CREATE POLICY ah_maintenance_read ON {table} FOR SELECT TO {maintenance} \
          USING (current_setting('ah.maintenance', true) = 'on')"
+    ))
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// Give each NULL-owner `resource_branches` row whose intents all belong to
+/// one organization that organization as its owner.
+///
+/// `resource_branches.owner_org_id` postdates the hosted branch ledger: a
+/// branch the REST server committed before it (its intents already carry the
+/// requesting org) has a NULL owner, which forced row security hides from
+/// that org's own request transactions, so its obligation could no longer be
+/// terminated. A branch is adopted only when it has at least one intent and
+/// every intent names the same non-NULL owner; a local (NULL-owner) intent,
+/// or intents of two organizations, leave it NULL. Rows that already have an
+/// owner are never touched, so the pass is a no-op once applied.
+///
+/// This runs in the convergence transaction, before `resource_intents` and
+/// `resource_branches` converge. FORCE ROW LEVEL SECURITY binds the relation
+/// owner too, and a production migration login owns both relations without
+/// being allowed to evaluate the tenant policy (`current_org_id()`), so the
+/// statement is preceded by NO FORCE on both relations; the convergence of
+/// each that follows in the same transaction forces it again, so no other
+/// session ever observes the relaxed state. `table` and `intents_table` must
+/// already be quoted, schema-qualified identifiers.
+async fn adopt_unowned_resource_branches(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+    intents_table: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE {intents_table} NO FORCE ROW LEVEL SECURITY; \
+         ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY; \
+         UPDATE {table} AS branch SET owner_org_id = owned.owner_org_id \
+         FROM ( \
+           SELECT intent.branch_id, (min(intent.owner_org_id::text))::uuid AS owner_org_id \
+           FROM {intents_table} intent \
+           GROUP BY intent.branch_id \
+           HAVING count(*) = count(intent.owner_org_id) \
+             AND count(DISTINCT intent.owner_org_id) = 1) owned \
+         WHERE branch.id = owned.branch_id AND branch.owner_org_id IS NULL"
     ))
     .execute(&mut *connection)
     .await?;
@@ -861,6 +1012,7 @@ async fn converge_session_delivery_policy(
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
                     &table,
+                    "org_id",
                     &security_schema,
                     &maintenance,
                 )
@@ -896,6 +1048,7 @@ async fn converge_session_delivery_policy(
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &source_table,
+                        "org_id",
                         &security_schema,
                         &maintenance,
                     )
@@ -925,6 +1078,7 @@ async fn converge_session_delivery_policy(
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
                     &audit_table,
+                    "org_id",
                     &security_schema,
                     &maintenance,
                 )
@@ -976,6 +1130,7 @@ async fn converge_session_delivery_policy(
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &ledger_table,
+                        "org_id",
                         &security_schema,
                         &maintenance,
                     )
@@ -996,6 +1151,7 @@ async fn converge_session_delivery_policy(
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &tenant_table,
+                        "org_id",
                         &security_schema,
                         &maintenance,
                     )
@@ -1028,6 +1184,103 @@ async fn converge_session_delivery_policy(
                     Some(("USAGE, SELECT", request.as_str())),
                 )
                 .await?;
+                // `FsSnapshotStore::insert` draws each id from the owned
+                // `fs_snapshots_id_seq` through the column default, and
+                // nextval needs only USAGE; nothing hosted reads currval or
+                // lastval. The request role keeps exactly USAGE, and every
+                // other grantee (stale, PUBLIC, worker) is stripped.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"fs_snapshots\""),
+                    "id",
+                    Some(("USAGE", request.as_str())),
+                )
+                .await?;
+
+                // `resource_intents` is keyed by its nullable `owner_org_id`.
+                // The hosted branch ledger signs every operation and always
+                // writes the owner; NULL-owner (local or deployment-level)
+                // rows match no signed org. No hosted reaper exists, so no
+                // worker principal gets authority, and the text id has no
+                // sequence.
+                let resource_intents_table = format!("{schema}.\"resource_intents\"");
+                let resource_branches_table = format!("{schema}.\"resource_branches\"");
+                adopt_unowned_resource_branches(
+                    transaction.as_mut(),
+                    &resource_branches_table,
+                    &resource_intents_table,
+                )
+                .await?;
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &resource_intents_table,
+                    RESOURCE_INTENTS_TENANT_COLUMN,
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {RESOURCE_INTENTS_REQUEST_PRIVILEGES} ON TABLE {resource_intents_table} \
+                       TO {request}; \
+                     GRANT SELECT ON TABLE {resource_intents_table} TO {maintenance}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // `resource_branches` (the ledger's ownership roots) is keyed
+                // by its nullable `owner_org_id` the same way. The request
+                // role may create and read its own org's branches and write
+                // only `last_seen`; it can never delete one, so it cannot
+                // cascade into another org's intents. The column grant comes
+                // after the helper's complete (table and column) revoke, so
+                // every run ends with exactly this ACL.
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &resource_branches_table,
+                    RESOURCE_BRANCHES_TENANT_COLUMN,
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {RESOURCE_BRANCHES_REQUEST_PRIVILEGES} \
+                       ON TABLE {resource_branches_table} TO {request}; \
+                     GRANT {RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES} \
+                       ON TABLE {resource_branches_table} TO {request}; \
+                     GRANT SELECT ON TABLE {resource_branches_table} TO {maintenance}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // `workspaces` is read and moved between teams only by the
+                // platform team-management handlers, in the owning org's
+                // signed transaction. The request role may read its own org's
+                // rows and write only `team_id`; the column grant comes after
+                // the helper's complete (table and column) revoke, so every
+                // run ends with exactly this ACL. Nothing hosted inserts a
+                // workspace, so no principal keeps authority on its id
+                // sequence (the platform's schema-wide request USAGE/SELECT
+                // would otherwise survive).
+                let workspaces_table = format!("{schema}.\"workspaces\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &workspaces_table,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {WORKSPACES_REQUEST_PRIVILEGES} ON TABLE {workspaces_table} \
+                       TO {request}; \
+                     GRANT {WORKSPACES_REQUEST_COLUMN_PRIVILEGES} \
+                       ON TABLE {workspaces_table} TO {request}; \
+                     GRANT SELECT ON TABLE {workspaces_table} TO {maintenance}"
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+                converge_owned_sequence_acl(transaction.as_mut(), &workspaces_table, "id", None)
+                    .await?;
 
                 // `share_grants` holds live permalink capability tokens. The
                 // owner's mint/list/revoke run in the owning org's signed
@@ -1042,6 +1295,7 @@ async fn converge_session_delivery_policy(
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
                     &share_grants_table,
+                    "org_id",
                     &security_schema,
                     &maintenance,
                 )
@@ -1067,6 +1321,7 @@ async fn converge_session_delivery_policy(
                     converge_forced_tenant_isolation(
                         transaction.as_mut(),
                         &unserved_table,
+                        "org_id",
                         &security_schema,
                         &maintenance,
                     )

@@ -25,11 +25,17 @@ tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# GOSTI2/AH1: the gosti binding's remote transport — `POST /v1/exec` to a
+# `vm-harness serve` daemon (blocking, no nested async runtime).
+ureq = { workspace = true }
 # Portable in-process $PATH lookup for every backend's "is this helper tool
 # installed?" probe (see src/path_lookup.rs): QEMU tools, oscdimg.exe, and
 # SC25 C3's docker/podman/nerdctl detection.
 which = { workspace = true }
 
 [dev-dependencies]
+# The AH1 gate records a skip when the gosti fixture is absent (and fails
+# instead under AH_REQUIRE_GOSTI_FIXTURE=1).
+ci-skip-tracker = { workspace = true }
 scopeguard = { workspace = true }
 serial_test = { workspace = true }

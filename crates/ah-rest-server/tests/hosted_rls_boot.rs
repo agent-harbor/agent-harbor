@@ -1051,6 +1051,593 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
     );
 }
 
+/// `fs_snapshots` (the REST timeline's snapshot metadata) and the image-GC
+/// status tables `cloud_image_intents` and `image_gc_reconciliation_runs` are
+/// forced-RLS by ah-migrate convergence only, so the product boot posture
+/// check is the only thing that notices drift. Independent drifts, one at a
+/// time, each reverted exactly: `fs_snapshots` RLS no longer FORCED, a request
+/// UPDATE or DELETE on it (nothing hosted rewrites or removes a timeline
+/// row), its request INSERT taken away (every timeline snapshot write would
+/// fail), the request's USAGE on `fs_snapshots_id_seq` taken away, the
+/// SELECT the platform's schema-wide pass would give back on that sequence,
+/// and that USAGE held WITH GRANT OPTION; `cloud_image_intents` RLS no longer
+/// FORCED and a request INSERT on it (only the local daemon writes intents);
+/// `image_gc_reconciliation_runs` RLS disabled, a request INSERT on it, and a
+/// platform-worker SELECT. Each must refuse the real hosted boot naming the
+/// relation; the reverted catalog must boot again, so the refusals are
+/// attributable to the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_snapshot_and_image_gc_relation() {
+    let mut log = FailureLog::new("snapshot-and-image-gc-relation-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_snapshot_gc_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let request = &names.request;
+    // (relation, drift, exact revert)
+    let drifts = [
+        (
+            "fs_snapshots",
+            "ALTER TABLE public.fs_snapshots NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.fs_snapshots FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "fs_snapshots",
+            format!("GRANT UPDATE ON TABLE public.fs_snapshots TO {request}"),
+            format!("REVOKE UPDATE ON TABLE public.fs_snapshots FROM {request}"),
+        ),
+        (
+            "fs_snapshots",
+            format!("GRANT DELETE ON TABLE public.fs_snapshots TO {request}"),
+            format!("REVOKE DELETE ON TABLE public.fs_snapshots FROM {request}"),
+        ),
+        (
+            "fs_snapshots",
+            format!("REVOKE INSERT ON TABLE public.fs_snapshots FROM {request}"),
+            format!("GRANT INSERT ON TABLE public.fs_snapshots TO {request}"),
+        ),
+        (
+            "fs_snapshots",
+            format!("REVOKE USAGE ON SEQUENCE public.fs_snapshots_id_seq FROM {request}"),
+            format!("GRANT USAGE ON SEQUENCE public.fs_snapshots_id_seq TO {request}"),
+        ),
+        (
+            "fs_snapshots",
+            format!("GRANT SELECT ON SEQUENCE public.fs_snapshots_id_seq TO {request}"),
+            format!("REVOKE SELECT ON SEQUENCE public.fs_snapshots_id_seq FROM {request}"),
+        ),
+        (
+            "fs_snapshots",
+            format!(
+                "GRANT USAGE ON SEQUENCE public.fs_snapshots_id_seq TO {request} \
+                 WITH GRANT OPTION"
+            ),
+            format!(
+                "REVOKE GRANT OPTION FOR USAGE ON SEQUENCE public.fs_snapshots_id_seq \
+                 FROM {request}"
+            ),
+        ),
+        (
+            "cloud_image_intents",
+            "ALTER TABLE public.cloud_image_intents NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.cloud_image_intents FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "cloud_image_intents",
+            format!("GRANT INSERT ON TABLE public.cloud_image_intents TO {request}"),
+            format!("REVOKE INSERT ON TABLE public.cloud_image_intents FROM {request}"),
+        ),
+        (
+            "image_gc_reconciliation_runs",
+            "ALTER TABLE public.image_gc_reconciliation_runs DISABLE ROW LEVEL SECURITY"
+                .to_string(),
+            "ALTER TABLE public.image_gc_reconciliation_runs ENABLE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "image_gc_reconciliation_runs",
+            format!("GRANT INSERT ON TABLE public.image_gc_reconciliation_runs TO {request}"),
+            format!("REVOKE INSERT ON TABLE public.image_gc_reconciliation_runs FROM {request}"),
+        ),
+        (
+            "image_gc_reconciliation_runs",
+            format!(
+                "GRANT SELECT ON TABLE public.image_gc_reconciliation_runs TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.image_gc_reconciliation_runs FROM {}",
+                names.worker
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (table, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift on {table}: {error}"));
+        admin.close().await;
+        refusals.push((*table, drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (table, drift, error) in refusals {
+        let error = error
+            .unwrap_or_else(|| panic!("drift `{drift}` on `{table}` must refuse hosted startup"));
+        assert!(
+            error.contains(&format!("signed-request tenant relation `{table}`"))
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name the drifted relation `{table}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) fs_snapshots/cloud_image_intents/\
+         image_gc_reconciliation_runs catalog must boot"
+    );
+}
+
+/// `resource_intents` (the Task-Resource-Management ledger) is forced-RLS by
+/// ah-migrate convergence only, keyed by its nullable `owner_org_id`, so the
+/// product boot posture check is the only thing that notices drift.
+/// Independent drifts, one at a time, each reverted exactly: RLS no longer
+/// FORCED, RLS disabled, a request DELETE (nothing hosted deletes an intent),
+/// the request UPDATE taken away (hosted termination would fail), a platform
+/// worker SELECT, the tenant policy widened to NULL-owner rows, and an extra
+/// worker policy over the NULL-owner rows (a reaper policy nothing hosted
+/// uses). Each must refuse the real hosted boot naming the relation; the
+/// reverted catalog must boot again, so the refusals are attributable to the
+/// drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_resource_intents_relation() {
+    let mut log = FailureLog::new("resource-intents-relation-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_resource_intents_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let request = &names.request;
+    let worker = &names.worker;
+    let owner_predicate = format!("owner_org_id::text = {}.current_org_id()", names.sec_schema);
+    let exact_policy = format!(
+        "DROP POLICY ah_tenant_isolation ON public.resource_intents; \
+         CREATE POLICY ah_tenant_isolation ON public.resource_intents \
+           USING ({owner_predicate}) WITH CHECK ({owner_predicate})"
+    );
+    // (drift, exact revert)
+    let drifts = [
+        (
+            "ALTER TABLE public.resource_intents NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.resource_intents FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "ALTER TABLE public.resource_intents DISABLE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.resource_intents ENABLE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE public.resource_intents TO {request}"),
+            format!("REVOKE DELETE ON TABLE public.resource_intents FROM {request}"),
+        ),
+        (
+            format!("REVOKE UPDATE ON TABLE public.resource_intents FROM {request}"),
+            format!("GRANT UPDATE ON TABLE public.resource_intents TO {request}"),
+        ),
+        (
+            format!("GRANT SELECT ON TABLE public.resource_intents TO {worker}"),
+            format!("REVOKE SELECT ON TABLE public.resource_intents FROM {worker}"),
+        ),
+        (
+            format!(
+                "DROP POLICY ah_tenant_isolation ON public.resource_intents; \
+                 CREATE POLICY ah_tenant_isolation ON public.resource_intents \
+                   USING (owner_org_id IS NULL OR {owner_predicate}) \
+                   WITH CHECK ({owner_predicate})"
+            ),
+            exact_policy.clone(),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_null_owner_reaper ON public.resource_intents TO {worker} \
+                   USING (owner_org_id IS NULL) WITH CHECK (owner_org_id IS NULL)"
+            ),
+            "DROP POLICY ah_null_owner_reaper ON public.resource_intents".to_string(),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (drift, error) in refusals {
+        let error = error.unwrap_or_else(|| {
+            panic!("drift `{drift}` on resource_intents must refuse hosted startup")
+        });
+        assert!(
+            error.contains("signed-request tenant relation `resource_intents`")
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `resource_intents`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) resource_intents catalog must boot"
+    );
+}
+
+/// `resource_branches` (the ledger's ownership roots) is forced-RLS by
+/// ah-migrate convergence only, keyed by its nullable `owner_org_id`, with
+/// request SELECT and INSERT and UPDATE of `last_seen` alone, so the product
+/// boot posture check is the only thing that notices drift. Independent
+/// drifts, one at a time, each reverted exactly: RLS no longer FORCED, RLS
+/// disabled, a request DELETE (which would let a request cascade into
+/// another org's intents), table-wide request UPDATE, the `last_seen` UPDATE
+/// taken away, an extra request column UPDATE (rename), the `last_seen`
+/// UPDATE made grantable, a platform worker SELECT, a worker column UPDATE,
+/// the tenant policy widened to NULL-owner rows, and an extra worker policy.
+/// Each must refuse the real hosted boot naming the relation; the reverted
+/// catalog must boot again, so the refusals are attributable to the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_resource_branches_relation() {
+    let mut log = FailureLog::new("resource-branches-relation-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_resource_branches_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let request = &names.request;
+    let worker = &names.worker;
+    let table = "public.resource_branches";
+    let owner_predicate = format!("owner_org_id::text = {}.current_org_id()", names.sec_schema);
+    let exact_policy = format!(
+        "DROP POLICY ah_tenant_isolation ON {table}; \
+         CREATE POLICY ah_tenant_isolation ON {table} \
+           USING ({owner_predicate}) WITH CHECK ({owner_predicate})"
+    );
+    // (drift, exact revert)
+    let drifts = [
+        (
+            format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"),
+        ),
+        (
+            format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE {table} TO {request}"),
+            format!("REVOKE DELETE ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("GRANT UPDATE ON TABLE {table} TO {request}"),
+            // A table-level REVOKE also revokes the column privilege, so the
+            // exact revert re-grants it.
+            format!(
+                "REVOKE UPDATE ON TABLE {table} FROM {request}; \
+                 GRANT UPDATE (last_seen) ON TABLE {table} TO {request}"
+            ),
+        ),
+        (
+            format!("REVOKE UPDATE (last_seen) ON TABLE {table} FROM {request}"),
+            format!("GRANT UPDATE (last_seen) ON TABLE {table} TO {request}"),
+        ),
+        (
+            format!("GRANT UPDATE (id) ON TABLE {table} TO {request}"),
+            format!("REVOKE UPDATE (id) ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("GRANT UPDATE (last_seen) ON TABLE {table} TO {request} WITH GRANT OPTION"),
+            format!("REVOKE GRANT OPTION FOR UPDATE (last_seen) ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("GRANT SELECT ON TABLE {table} TO {worker}"),
+            format!("REVOKE SELECT ON TABLE {table} FROM {worker}"),
+        ),
+        (
+            format!("GRANT UPDATE (last_seen) ON TABLE {table} TO {worker}"),
+            format!("REVOKE UPDATE (last_seen) ON TABLE {table} FROM {worker}"),
+        ),
+        (
+            format!(
+                "DROP POLICY ah_tenant_isolation ON {table}; \
+                 CREATE POLICY ah_tenant_isolation ON {table} \
+                   USING (owner_org_id IS NULL OR {owner_predicate}) \
+                   WITH CHECK ({owner_predicate})"
+            ),
+            exact_policy.clone(),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_null_owner_reaper ON {table} TO {worker} \
+                   USING (owner_org_id IS NULL) WITH CHECK (owner_org_id IS NULL)"
+            ),
+            format!("DROP POLICY ah_null_owner_reaper ON {table}"),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (drift, error) in refusals {
+        let error = error.unwrap_or_else(|| {
+            panic!("drift `{drift}` on resource_branches must refuse hosted startup")
+        });
+        assert!(
+            error.contains("signed-request tenant relation `resource_branches`")
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `resource_branches`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) resource_branches catalog must boot"
+    );
+}
+
+/// `workspaces` (the Org-Team named groupings) is forced-RLS by ah-migrate
+/// convergence only, keyed by `org_id`, with request SELECT and UPDATE of
+/// `team_id` alone and nothing on its id sequence, so the product boot posture
+/// check is the only thing that notices drift. Independent drifts, one at a
+/// time, each reverted exactly: RLS no longer FORCED, RLS disabled, a request
+/// INSERT, a request DELETE, table-wide request UPDATE, the `team_id` UPDATE
+/// taken away, an extra request column UPDATE (rename), the `team_id` UPDATE
+/// made grantable, a platform worker SELECT, request USAGE on the id
+/// sequence, the tenant policy widened to org-level rows of every org, and an
+/// extra worker policy. Each must refuse the real hosted boot naming the
+/// relation; the reverted catalog must boot again, so the refusals are
+/// attributable to the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_workspaces_relation() {
+    let mut log = FailureLog::new("workspaces-relation-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_workspaces_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let request = &names.request;
+    let worker = &names.worker;
+    let table = "public.workspaces";
+    let org_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
+    let exact_policy = format!(
+        "DROP POLICY ah_tenant_isolation ON {table}; \
+         CREATE POLICY ah_tenant_isolation ON {table} \
+           USING ({org_predicate}) WITH CHECK ({org_predicate})"
+    );
+    // (drift, exact revert)
+    let drifts = [
+        (
+            format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"),
+        ),
+        (
+            format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
+        ),
+        (
+            format!("GRANT INSERT ON TABLE {table} TO {request}"),
+            format!("REVOKE INSERT ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE {table} TO {request}"),
+            format!("REVOKE DELETE ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("GRANT UPDATE ON TABLE {table} TO {request}"),
+            // A table-level REVOKE also revokes the column privilege, so the
+            // exact revert re-grants it.
+            format!(
+                "REVOKE UPDATE ON TABLE {table} FROM {request}; \
+                 GRANT UPDATE (team_id) ON TABLE {table} TO {request}"
+            ),
+        ),
+        (
+            format!("REVOKE UPDATE (team_id) ON TABLE {table} FROM {request}"),
+            format!("GRANT UPDATE (team_id) ON TABLE {table} TO {request}"),
+        ),
+        (
+            format!("GRANT UPDATE (name) ON TABLE {table} TO {request}"),
+            format!("REVOKE UPDATE (name) ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("GRANT UPDATE (team_id) ON TABLE {table} TO {request} WITH GRANT OPTION"),
+            format!("REVOKE GRANT OPTION FOR UPDATE (team_id) ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("GRANT SELECT ON TABLE {table} TO {worker}"),
+            format!("REVOKE SELECT ON TABLE {table} FROM {worker}"),
+        ),
+        (
+            format!("GRANT USAGE ON SEQUENCE public.workspaces_id_seq TO {request}"),
+            format!("REVOKE USAGE ON SEQUENCE public.workspaces_id_seq FROM {request}"),
+        ),
+        (
+            format!(
+                "DROP POLICY ah_tenant_isolation ON {table}; \
+                 CREATE POLICY ah_tenant_isolation ON {table} \
+                   USING (team_id IS NULL OR {org_predicate}) \
+                   WITH CHECK ({org_predicate})"
+            ),
+            exact_policy.clone(),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_workspace_sweeper ON {table} TO {worker} \
+                   USING (true) WITH CHECK (true)"
+            ),
+            format!("DROP POLICY ah_workspace_sweeper ON {table}"),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (drift, error) in refusals {
+        let error = error
+            .unwrap_or_else(|| panic!("drift `{drift}` on workspaces must refuse hosted startup"));
+        assert!(
+            error.contains("signed-request tenant relation `workspaces`")
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `workspaces`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) workspaces catalog must boot"
+    );
+}
+
 /// The unserved tenant relations (base-local `agents` and `runtimes`, and the
 /// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
 /// `org_cell_route_cache` and `org_cell_route_history`) are forced-RLS with no

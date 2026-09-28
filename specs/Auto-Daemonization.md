@@ -467,6 +467,130 @@ event aggregation. No agent state is lost. (Implementation: extend
 the recorder's existing socket-write code with a connect-retry loop
 and an idempotent `RegisterSession` opening message.)
 
+## Detached agent launches for agent callers
+
+[status:proposed]
+
+Every command that launches an agent — `ah claude`, `ah codex`, `ah goose`,
+`ah grok`, `ah opencode`, `ah agy`, plus `ah task`, `ah implement`, `ah spec`,
+`ah plan`, `ah research` and `ah review` — runs that agent in the foreground of
+the invoking process and returns when it exits. That is right for a person at a
+terminal and wrong for an agent caller, which wants to start work, receive
+coordinates, and keep its own turn free.
+
+**Most of this already exists.** The REST API has the endpoints to power these
+commands — `POST /api/v1/sessions` creates one, and `GET /api/v1/sessions/{id}`
+plus `logs`, `prompt`, `stop`, `files`, `diff` drive it afterwards — and the
+CLI→REST translation layer is implemented and in use
+([`crates/ah-cli/src/rest_cli.rs`](../crates/ah-cli/src/rest_cli.rs), whose
+`RestClient` already backs commands such as `ah branch diff` and every
+`ah session` subcommand).
+
+The new case is narrow: translate the **session-spawning** commands to REST calls
+against the **local, auto-spawned daemon**. The translation machinery, the
+endpoints, and the follow-up commands are all present; what is missing is routing
+a launch through them when the caller has no terminal.
+
+This is distinct from `--api-base-url`, which targets a _truly remote_ server:
+that flag bypasses auto-daemonization entirely — no local daemon is spawned,
+checked, or registered (see [Remote-Mode.md](Remote-Mode.md) §_Direct API Base
+URL_) — and the CLI is a thin client that "does not touch local daemon, tray feed,
+or local multiplexer". Here the base URL instead points at the local daemon, which
+hosts the same REST surface (see _What the daemon owns_ above). Same client, same
+endpoints, different target:
+
+| Caller                     | Base URL     | Local daemon  |
+| -------------------------- | ------------ | ------------- |
+| Person at a terminal       | local daemon | auto-spawned  |
+| Agent caller (no terminal) | local daemon | auto-spawned  |
+| `--api-base-url <url>`     | that URL     | never spawned |
+
+### What changes for the caller
+
+A detached launch prints coordinates and exits, leaving the session running:
+
+```console
+$ ah claude "fix the failing auth test"
+session   ses_01JD8Z…
+logs      ah session logs ses_01JD8Z… --tail 50
+prompt    ah session prompt ses_01JD8Z… "also update the changelog"
+stop      ah session stop ses_01JD8Z…
+```
+
+Every follow-up is an existing command backed by an existing endpoint, so the
+interaction surface does not grow. The exit code reports whether the session was
+_started_, not whether the agent succeeded; the outcome is read with
+`ah session show`.
+
+### Choosing foreground or detached
+
+Resolved through the standard chain in
+[Configuration.md](Configuration.md) §"Configuration Layers and Precedence" —
+CLI flags > `--config` > `AH_*` env > repo-user > repo > user > system — so a flag
+always wins:
+
+| Layer              | Key / flag                                      | Effect                                   |
+| ------------------ | ----------------------------------------------- | ---------------------------------------- |
+| CLI                | `--detach` / `--no-detach`                      | Forces the mode for one invocation       |
+| ENV                | `AH_DETACH_AGENTS`                              | Truthy detaches, falsy forces foreground |
+| Config (any scope) | `agents.detach = "auto" \| "always" \| "never"` | Default policy                           |
+
+`--api-base-url` is always detached: a thin client against a truly remote server
+has no local process to foreground, and no local daemon is involved at all.
+
+`auto`, the default, resolves the way the reviewer multiplexer decision does and
+for the same reason — see `review_uses_multiplexer` in
+[`crates/ah-cli/src/review.rs`](../crates/ah-cli/src/review.rs):
+
+1. `IN_AGENT_SHELL` is set — Agent Harbor spawned this shell for an agent, so
+   there is no human to hand the foreground to. Modelled on `IN_NIX_SHELL`.
+2. stdout is not a terminal — a pipe, a file, or CI.
+3. Otherwise foreground, which is what a person invoking the command wants.
+
+A person's experience is therefore unchanged unless they opt in.
+
+### Why this belongs to the daemon locally
+
+Pointing every command at a REST base URL answers "who supervises the agent"
+only when that URL is remote. Locally the daemon must be the one, because it is
+the only component that already has the parts:
+
+- **Supervision that outlives the caller.** An agent forked by a CLI that then
+  exits is reparented to init with nothing collecting its status. The daemon
+  already owns session state, SQLite writes and the recording sink.
+- **A real TTY without a terminal.** The PTY path in
+  [`crates/ah-recorder/src/pty.rs`](../crates/ah-recorder/src/pty.rs) gives a
+  daemon-spawned agent a tty, which agents that probe `isatty()` need. This is
+  topology **(b) Daemon-spawned** above, generalised from "WebUI/GUI-initiated"
+  to "any caller with no terminal to inherit".
+- **Honest liveness.** The daemon knows whether a session is running, which a
+  supervising agent cannot reliably infer from outside: a multiplexer pane and a
+  process tree both outlive the work they were doing, so a dead agent looks
+  identical to a working one.
+
+### Implementation gap
+
+The endpoints exist, the REST translation layer exists, and the remote path
+exercises both. What is missing is local:
+
+1. **The local daemon answering session creation by launching an agent.**
+   `ah daemon serve` is still an M2 skeleton. `TaskManagerMessage` is the recorder→daemon _reporting_ channel
+   (`SessionEvent`, `PtyData`, `InjectInput`, `Signal`) and carries no launch
+   request, so nothing local turns
+   `POST /api/v1/sessions` into a running agent.
+2. **Daemon-side launch** reusing `ah agent record`'s PTY allocation, with the
+   caller's cwd, resolved configuration and credential projection passed
+   explicitly rather than inherited — a daemon started earlier, or by another
+   workspace, has the wrong environment.
+3. **One resolution helper plus its flags**, shared by every launching command so
+   their behaviour cannot drift apart.
+4. **Coordinate output**, one line per follow-up command.
+
+Until (1) lands, an agent caller gets the intended shape only against a real
+remote server (`--api-base-url`), and `ah review`'s no-multiplexer mode
+runs reviewers as direct children and waits for them — which keeps the quiet
+output and the honest exit signal, but not the immediate return.
+
 ## Remote-mode integration
 
 ### Distinction: Connected Server(s) vs. Direct Server URL

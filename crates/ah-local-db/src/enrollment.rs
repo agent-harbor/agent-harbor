@@ -29,7 +29,7 @@
 use sqlx::{AnyPool, Row};
 
 use crate::db_time::backend_is_postgres;
-use crate::dialect::portable;
+use crate::dialect::{portable, portable_conn};
 use crate::{Error, Result};
 
 // =============================================================================
@@ -223,8 +223,24 @@ impl<'a> IssuedSvidStore<'a> {
         vm_id: &str,
         now_unix: i64,
     ) -> Result<Option<IssuedSvidRow>> {
-        let sql = portable(
-            self.pool,
+        let mut conn = self.pool.acquire().await?;
+        Self::latest_valid_for_tenant_and_vm_on(&mut conn, tenant, vm_id, now_unix).await
+    }
+
+    /// [`Self::latest_valid_for_tenant_and_vm`] on a caller-owned connection,
+    /// normally a transaction signed for `tenant`
+    /// ([`crate::Database::begin_tenant_tx`]), so a handler's ownership check
+    /// and the write it guards read and change the database in one
+    /// transaction. The tenant predicate is explicit, so the answer does not
+    /// depend on row security.
+    pub async fn latest_valid_for_tenant_and_vm_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<IssuedSvidRow>> {
+        let sql = portable_conn(
+            conn,
             r#"
             SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
                    spiffe_id, issued_at, expires_at, revoked_at
@@ -233,13 +249,12 @@ impl<'a> IssuedSvidStore<'a> {
             ORDER BY issued_at DESC
             LIMIT 1
             "#,
-        )
-        .await?;
+        );
         let row_opt = sqlx::query(&sql)
             .bind(tenant)
             .bind(vm_id)
             .bind(now_unix)
-            .fetch_optional(self.pool)
+            .fetch_optional(&mut *conn)
             .await?;
 
         match row_opt {

@@ -52,6 +52,8 @@ These assets are consumed directly by AI agents working on software implementati
     - `AI-Development-Guide.md`: Core testing principles, over-investing in test harnesses, and the `ah` CLI command interface.
     - `Authoring-Prose-For-Agents.md`: Token efficiency, associative density, and unambiguous vocabulary.
     - `Testing-Architecture.md`: Integration test architecture and mock policies.
+    - `Recording-Issues.md`: Where a defect found while doing other work goes — search before filing, ground the expectation in a spec, do not duplicate a plan, and closing an issue is deleting its file.
+    - `Driving-The-AH-CLI.md`: Operating long-running `ah` commands from another agent's session — coordinates, progress signals vs mere liveness, provider/credential failure modes, resource reaping.
 - **Specifications (`specs/`)**:
   - Formal machine-parseable format specifications (e.g. `Milestones-Files.md`, `Feature-Catalog.md`).
 

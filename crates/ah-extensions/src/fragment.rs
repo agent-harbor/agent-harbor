@@ -424,6 +424,13 @@ pub fn option_value<'a>(merged: &'a J, name: &str, key: &str) -> Option<&'a J> {
     merged.get("extras")?.get(name)?.get("options")?.get(key)
 }
 
+/// Extensions fragment builder type alias for `ExtrasFragment`.
+pub type ExtensionsFragment = ExtrasFragment;
+/// Disabled extension info type alias for `DisabledExtra`.
+pub type DisabledExtension = DisabledExtra;
+/// Disabled extensions query alias for `disabled_extras`.
+pub use disabled_extras as disabled_extensions;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,10 +492,3 @@ mod tests {
         );
     }
 }
-
-/// Extensions fragment builder type alias for `ExtrasFragment`.
-pub type ExtensionsFragment = ExtrasFragment;
-/// Disabled extension info type alias for `DisabledExtra`.
-pub type DisabledExtension = DisabledExtra;
-/// Disabled extensions query alias for `disabled_extras`.
-pub use disabled_extras as disabled_extensions;

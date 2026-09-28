@@ -141,6 +141,13 @@
           pkgs.yarn-berry # Yarn PnP package manager
           pkgs.noto-fonts
 
+          # gosti (`vm-harness`) — the VM backend library the Rust
+          # `GostiOrchestrator` binding drives. Its package also ships
+          # `vm-harness-fixture` (the real CLI on gosti's deterministic mock
+          # backend), which the hermetic `t_ah_creates_vm_via_gosti` gate
+          # runs against. Pinned by the `vm-harness` flake input.
+          inputs'.vm-harness.packages.default
+
           # Server management utilities for test orchestration
           pkgs.netcat # For port checking (nc command)
           pkgs.procps # For process management (pgrep, kill, etc.)

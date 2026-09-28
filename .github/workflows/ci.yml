@@ -334,6 +334,13 @@ jobs:
       - name: Run complete Extras package tests
         run: just test-rust-package-focused ah-extras --locked --retries 0
 
+      # GOSTI2/AH1 gate: GostiOrchestrator (local subprocess + `vm-harness
+      # serve`) against the Nix-pinned gosti binary on its deterministic mock
+      # backend. Integration tests are outside the --lib unit shard below, so
+      # the gate runs here explicitly; a missing fixture fails instead of skips.
+      - name: Run gosti binding gate (t_ah_creates_vm_via_gosti)
+        run: just test-gosti-binding --locked --retries 0
+
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just test-rust-package-focused sandbox-fs

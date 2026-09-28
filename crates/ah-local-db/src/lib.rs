@@ -152,9 +152,11 @@ pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 /// intents committed with `state=creating` BEFORE any provider create side
 /// effect (R1), identity written back idempotently keyed by the intent token
 /// (R2), and a confirm-before-terminal transition to `terminated`.
+/// [`TenantResourceIntentStore`] is one organization's signed, owner-stamped
+/// view of the same ledger for hosted request paths.
 pub use resource_intents::{
     BranchRecord, ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
-    ResourceProvider,
+    ResourceProvider, TenantResourceIntentStore,
 };
 
 /// CFG7 database virtual-files source: named-file store keyed by
@@ -319,10 +321,11 @@ pub use hosted_executor_assignments::{
     HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
 };
 
-/// Durable startup image-GC reconciliation status.
+/// Durable startup image-GC reconciliation status, and the read side of the
+/// daemon's durable cloud image intents.
 pub use image_gc_reconciliation::{
-    ImageGcReconciliationCounters, ImageGcReconciliationRun, ImageGcReconciliationSource,
-    ImageGcReconciliationStatus, ImageGcReconciliationStore,
+    CloudImageIntentStatusStore, ImageGcReconciliationCounters, ImageGcReconciliationRun,
+    ImageGcReconciliationSource, ImageGcReconciliationStatus, ImageGcReconciliationStore,
 };
 
 /// Durable command queue (Durable-Execution-State-and-HA M5 §4): the work queue

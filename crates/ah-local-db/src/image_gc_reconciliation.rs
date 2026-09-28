@@ -7,12 +7,23 @@
 //! publishing REST. This store persists the latest append-only run outcomes so
 //! REST can report what happened after process restarts without invoking any
 //! destructive cleanup path itself.
+//!
+//! It also holds the read side REST uses for the daemon's durable cloud image
+//! intents ([`CloudImageIntentStatusStore`]). Both tables are written only by
+//! the local daemon (SQLite); hosted serving only reads them, each read in the
+//! owning org's signed tenant transaction.
 
 use chrono::{DateTime, Utc};
-use sqlx::{AnyPool, Row};
+use sqlx::Row;
 
-use crate::dialect::portable;
-use crate::{Error, Result, TenantContext};
+use crate::dialect::portable_conn;
+use crate::{Database, Error, Result, TenantContext};
+
+/// Bind expression for the tenant's `org_id`: the PostgreSQL columns are
+/// UUID, and sqlx binds a Rust string as TEXT.
+fn org_id_parameter(is_postgres: bool) -> &'static str {
+    if is_postgres { "CAST(? AS UUID)" } else { "?" }
+}
 
 /// Stable source tag for an image-GC reconciliation run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,16 +120,26 @@ struct RecordImageGcReconciliationRun {
 }
 
 /// Store for tenant-scoped image-GC reconciliation outcomes.
+///
+/// Every operation runs in its own tenant transaction opened by
+/// [`Database::begin_tenant_tx`] for the context's org. On hosted PostgreSQL
+/// that transaction carries the signed org context, so the forced
+/// `ah_tenant_isolation` policy on `image_gc_reconciliation_runs` binds each
+/// statement to that org in the database, not only in the `WHERE` clause.
+/// Local SQLite gets an ordinary transaction. Each operation is a single
+/// statement, so a write is always the transaction's first statement. The
+/// only writer is the local daemon's startup pass; hosted serving only reads
+/// the latest run and holds no write privilege on the table.
 #[derive(Clone)]
 pub struct ImageGcReconciliationStore {
-    pool: AnyPool,
+    database: Database,
     tenant: TenantContext,
 }
 
 impl ImageGcReconciliationStore {
-    pub fn new(pool: &AnyPool, tenant: &TenantContext) -> Self {
+    pub fn new(database: &Database, tenant: &TenantContext) -> Self {
         Self {
-            pool: pool.clone(),
+            database: database.clone(),
             tenant: tenant.clone(),
         }
     }
@@ -189,44 +210,59 @@ impl ImageGcReconciliationStore {
 
     /// Return the latest run for this tenant by `finished_at`, if any.
     pub async fn latest(&self) -> Result<Option<ImageGcReconciliationRun>> {
-        let sql = portable(
-            &self.pool,
-            r#"
-            SELECT org_id, run_id, source, status, started_at, finished_at,
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
+        // sqlx's `Any` driver cannot decode a PostgreSQL UUID; read `org_id`
+        // as its text form, which is what SQLite stores.
+        let org_id_column = if is_postgres {
+            "CAST(org_id AS TEXT) AS org_id"
+        } else {
+            "org_id"
+        };
+        let org_id = org_id_parameter(is_postgres);
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            SELECT {org_id_column}, run_id, source, status, started_at, finished_at,
                    dry_run, adopted_in_flight_builds, deleted_orphaned_cloud_images,
                    stale_locks_removed, partial_finalizations_removed,
                    stale_create_intents_removed, reclaimed_cloud_storage_cost_micros,
                    error_message
             FROM image_gc_reconciliation_runs
-            WHERE org_id = ?
+            WHERE org_id = {org_id}
             ORDER BY finished_at DESC, run_id DESC
             LIMIT 1
-            "#,
-        )
-        .await?;
+            "#
+            ),
+        );
         let row = sqlx::query(&sql)
             .bind(self.tenant.org_id().as_str())
-            .fetch_optional(&self.pool)
+            .fetch_optional(transaction.as_mut())
             .await?;
+        transaction.commit().await?;
 
         row.as_ref().map(map_run_row).transpose()
     }
 
     async fn record(&self, run: RecordImageGcReconciliationRun) -> Result<String> {
         let run_id = uuid::Uuid::new_v4().to_string();
-        let sql = portable(
-            &self.pool,
-            r#"
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let org_id = org_id_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
             INSERT INTO image_gc_reconciliation_runs (
                 org_id, run_id, source, status, started_at, finished_at, dry_run,
                 adopted_in_flight_builds, deleted_orphaned_cloud_images,
                 stale_locks_removed, partial_finalizations_removed,
                 stale_create_intents_removed, reclaimed_cloud_storage_cost_micros,
                 error_message
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .await?;
+            ) VALUES ({org_id}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#
+            ),
+        );
         sqlx::query(&sql)
             .bind(self.tenant.org_id().as_str())
             .bind(&run_id)
@@ -262,9 +298,54 @@ impl ImageGcReconciliationStore {
                     .transpose()?,
             )
             .bind(run.error_message.as_deref())
-            .execute(&self.pool)
+            .execute(transaction.as_mut())
             .await?;
+        transaction.commit().await?;
         Ok(run_id)
+    }
+}
+
+/// Read-only view of the tenant's durable cloud image intents
+/// (`cloud_image_intents`), which the local daemon's cloud image adapter
+/// records before each remote image mutation. REST reports the unfinished
+/// ones in the starting-point image-GC status.
+///
+/// The read runs in the context org's own tenant transaction opened by
+/// [`Database::begin_tenant_tx`]: signed on hosted PostgreSQL, where the
+/// forced `ah_tenant_isolation` policy binds it to that org (an unsigned read
+/// would silently see no intent), and an ordinary transaction on SQLite.
+pub struct CloudImageIntentStatusStore<'a> {
+    database: &'a Database,
+    tenant: &'a TenantContext,
+}
+
+impl<'a> CloudImageIntentStatusStore<'a> {
+    pub fn new(database: &'a Database, tenant: &'a TenantContext) -> Self {
+        Self { database, tenant }
+    }
+
+    /// Every intent of this tenant as its stored JSON, oldest update first.
+    /// Decoding is left to the caller, which counts malformed rows.
+    pub async fn list_intent_json(&self) -> Result<Vec<String>> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let org_id = org_id_parameter(crate::db_time::conn_is_postgres(transaction.as_mut()));
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                r#"
+            SELECT intent_json
+            FROM cloud_image_intents
+            WHERE org_id = {org_id}
+            ORDER BY updated_at ASC, logical_artifact_id ASC
+            "#
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
+        rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
     }
 }
 
@@ -344,8 +425,8 @@ mod tests {
             .await
             .expect("insert other tenant");
 
-        let store = ImageGcReconciliationStore::new(db.pool(), &tenant);
-        let other_store = ImageGcReconciliationStore::new(db.pool(), &other_tenant);
+        let store = ImageGcReconciliationStore::new(&db, &tenant);
+        let other_store = ImageGcReconciliationStore::new(&db, &other_tenant);
         let first_started = parse_rfc3339("2026-07-05T10:00:00Z").expect("parse start");
         let first_finished = parse_rfc3339("2026-07-05T10:00:02Z").expect("parse finish");
         store
@@ -405,6 +486,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_image_intent_status_store_lists_the_tenants_intents_in_update_order() {
+        let db = Database::open_in_memory().await.expect("open test db");
+        let tenant = TenantContext::default();
+        let other_tenant = TenantContext::new(
+            TenantId::new("11111111-1111-4111-8111-111111111111").expect("tenant id"),
+        );
+        sqlx::query("INSERT INTO orgs (id, name, slug, status, created_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(other_tenant.org_id().as_str())
+            .bind("other")
+            .bind("other")
+            .bind("active")
+            .bind("2026-07-05T00:00:00Z")
+            .execute(db.pool())
+            .await
+            .expect("insert other tenant");
+        for (org_id, artifact, json, updated_at) in [
+            (
+                tenant.org_id().as_str(),
+                "b",
+                r#"{"n":2}"#,
+                "2026-07-05T10:00:02Z",
+            ),
+            (
+                tenant.org_id().as_str(),
+                "a",
+                r#"{"n":1}"#,
+                "2026-07-05T10:00:02Z",
+            ),
+            (
+                tenant.org_id().as_str(),
+                "c",
+                r#"{"n":0}"#,
+                "2026-07-05T10:00:01Z",
+            ),
+            (
+                other_tenant.org_id().as_str(),
+                "z",
+                r#"{"n":9}"#,
+                "2026-07-05T10:00:00Z",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO cloud_image_intents \
+                   (org_id, logical_artifact_id, intent_json, updated_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(org_id)
+            .bind(artifact)
+            .bind(json)
+            .bind(updated_at)
+            .execute(db.pool())
+            .await
+            .expect("insert cloud image intent");
+        }
+
+        let listed = CloudImageIntentStatusStore::new(&db, &tenant)
+            .list_intent_json()
+            .await
+            .expect("list tenant intents");
+        assert_eq!(listed, vec![r#"{"n":0}"#, r#"{"n":1}"#, r#"{"n":2}"#]);
+        let other_listed = CloudImageIntentStatusStore::new(&db, &other_tenant)
+            .list_intent_json()
+            .await
+            .expect("list other tenant intents");
+        assert_eq!(other_listed, vec![r#"{"n":9}"#]);
+    }
+
+    #[tokio::test]
     async fn image_gc_reconciliation_store_rejects_unknown_persisted_source() {
         let db = Database::open_in_memory().await.expect("open test db");
         let tenant = TenantContext::default();
@@ -437,7 +585,7 @@ mod tests {
         .await
         .expect("insert malformed persisted source");
 
-        let err = ImageGcReconciliationStore::new(db.pool(), &tenant)
+        let err = ImageGcReconciliationStore::new(&db, &tenant)
             .latest()
             .await
             .expect_err("unknown source should not be silently remapped");

@@ -23,8 +23,13 @@ backend. Recipe-driven commands (`build`, `rebuild`, `gc`, `promote`,
 
 GLOBAL FLAGS (apply to every `ah vm` subcommand):
 
-- `--orchestrator <auto|tart|lima|qemu|hyperv|aws-ec2|gcp-compute|azure-vm|oci-compute|hetzner-cloud|digitalocean|ovh-cloud|openstack>`: Select backend
-  (default: `auto`). Cloud backends (SC13) construct from environment-
+- `--orchestrator <auto|tart|lima|qemu|hyperv|gosti|aws-ec2|gcp-compute|azure-vm|oci-compute|hetzner-cloud|digitalocean|ovh-cloud|openstack>`: Select backend
+  (default: `auto`, or `$AH_VM_ORCHESTRATOR` when set). `gosti` selects the
+  thin binding to the gosti `vm-harness` VM backend library (local subprocess,
+  or a remote `vm-harness serve` when `AH_VM_HARNESS_REMOTE` is set); see
+  [The gosti substrate](../VM-Orchestration/VM-Orchestration-Overview.md#the-gosti-substrate-gostiorchestrator)
+  for its transports, configuration variables and error mapping.
+  Cloud backends (SC13) construct from environment-
   variable credentials per the
   [Cloud-VM-Adapters.md](../Cloud-VM-Adapters.md) credential discovery
   contract:

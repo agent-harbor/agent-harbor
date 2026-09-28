@@ -19,6 +19,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::io::IsTerminal;
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -631,6 +632,53 @@ impl ReviewInvocation {
                 self.common.push_policy.as_str()
             );
 
+            // Coordinates for following the run from another process.
+            //
+            // A supervising agent otherwise has to reverse-engineer these, and
+            // until it does it has no way to tell progress from a stall: a
+            // reviewer that dies still leaves its window and processes alive, so
+            // liveness reads as health. Each line below is the shortest command
+            // that answers one question, so the whole run stays observable
+            // without trawling this process's own output.
+            let run_id = run_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("review");
+            println!("\nFollow the run with:");
+            println!("  plan/workspaces  cat {}/parallel-reviewers.json", run_dir.display());
+            println!(
+                "  exit codes       cat {}/ah-review-*.status   (absent until a reviewer exits)",
+                run_dir.display()
+            );
+            println!("  reports          cat {}/ah-review-*.json", run_dir.display());
+            println!(
+                "  agent activity   ah session-file inspect-ahr {}/recording-daemon/*/recordings/*/events.ahr",
+                run_dir.display()
+            );
+            if execution.concurrent_sessions > 1 {
+                if review_uses_multiplexer(std::io::stdout().is_terminal()) {
+                    println!(
+                        "  live panes       tmux{} capture-pane -p -t ah-review-{}",
+                        std::env::var("AH_TMUX_SOCKET")
+                            .map(|socket| format!(" -L {socket}"))
+                            .unwrap_or_default(),
+                        run_id
+                    );
+                } else {
+                    println!(
+                        "  reviewer output  tail -f {}/ah-review-*.log   (no multiplexer: {})",
+                        run_dir.display(),
+                        if std::env::var_os(AH_REVIEW_NO_MUX_ENV).is_some() {
+                            AH_REVIEW_NO_MUX_ENV
+                        } else if std::env::var_os(IN_AGENT_SHELL_ENV).is_some() {
+                            IN_AGENT_SHELL_ENV
+                        } else {
+                            "stdout is not a terminal"
+                        }
+                    );
+                }
+            }
+
             if execution.uses_prepared_workspaces() && !self.common.dry_run {
                 return self
                     .run_prepared_reviewers(
@@ -943,6 +991,12 @@ impl ReviewInvocation {
             }
             if execution.concurrent_sessions <= 1 {
                 return run_prepared_reviewers_directly(&plans).await;
+            }
+            if !review_uses_multiplexer(std::io::stdout().is_terminal()) {
+                return run_parallel_review_phase_until_done_or_interrupted(
+                    run_prepared_reviewers_concurrently(&plans, execution.concurrent_sessions),
+                )
+                .await;
             }
             run_parallel_review_phase_until_done_or_interrupted(async {
                 let mux = build_review_multiplexer(self.common.multiplexer.as_ref())?;
@@ -2767,6 +2821,11 @@ fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
         OsString::from("AH_RECORD_TASK_PROMPT"),
         OsString::from(review_recording_task_prompt(reviewer)),
     ));
+    // Mark the shell as agent-occupied, the way Nix marks a dev shell with
+    // `IN_NIX_SHELL`. A reviewer that shells out to `ah` again inherits this and
+    // can drop affordances that only a watching human benefits from — notably
+    // the multiplexer layout, which a nested run has no one to display to.
+    env.push((OsString::from(IN_AGENT_SHELL_ENV), OsString::from("review")));
     if let Some(workspace_provider) =
         workspace_provider.map(str::trim).filter(|value| !value.is_empty())
     {
@@ -4233,111 +4292,260 @@ impl std::fmt::Display for ParallelReviewInterrupted {
 
 impl std::error::Error for ParallelReviewInterrupted {}
 
-async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
-    for plan in plans {
-        println!("\n--- {} reviewer ---", plan.reviewer);
-        println!("{}", format_command_for_display(&plan.args));
+/// Where a directly-launched reviewer's console output goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewerConsole {
+    /// Inherit this process's stdio, so the reviewer streams to the terminal.
+    Inherit,
+    /// Redirect to `<run_dir>/ah-review-<reviewer>.log`.
+    ///
+    /// Used when reviewers run without a multiplexer: several at once inheriting
+    /// one stdout interleave into an unreadable transcript, and a supervising
+    /// agent wants the coordinator's own output to stay short.
+    LogFile,
+}
 
-        let executable = review_launcher_executable(&plan.recording_env)
-            .context("failed to resolve review launcher ah binary")?;
-        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
-        command
-            .args(&plan.args)
-            .current_dir(&plan.workspace.exec_path)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        apply_review_recording_daemon_reviewer_env(&mut command, plan.agent, &plan.recording_env);
-        let status = run_reviewer_process_with_cancellation_policy(
-            &mut command,
-            &plan.reviewer,
-            &plan.recording_env,
-            reviewer_cancellation_policy_for_plan(plan),
-        )
-        .await?;
-        let status_code = status.status_code();
-        fs::write(&plan.status_file, format!("{status_code}\n")).with_context(|| {
-            format!("failed to write status file {}", plan.status_file.display())
-        })?;
+/// Run one prepared reviewer as a child of this process.
+///
+/// Shared by the sequential and concurrent drivers so the failure handling,
+/// gate-then-nudge relaunch, and report validation cannot drift apart.
+async fn run_one_reviewer_directly(
+    plan: &ParallelReviewerRun,
+    console: ReviewerConsole,
+) -> anyhow::Result<()> {
+    println!("\n--- {} reviewer ---", plan.reviewer);
+    println!("{}", format_command_for_display(&plan.args));
 
-        if !status.success() {
-            let can_validate_stopped_remote_report =
-                status.session_termination_status().is_some() && plan.output_file.exists();
-            if !can_validate_stopped_remote_report {
-                anyhow::bail!(
-                    "{} reviewer exited with status {}",
-                    plan.reviewer,
-                    status.display_code()
-                );
-            }
-            tracing::warn!(
-                reviewer = %plan.reviewer,
-                status = %status.display_code(),
-                report = %plan.output_file.display(),
-                "remote reviewer launcher exited non-zero after session termination; validating collected report without nudging"
+    let executable = review_launcher_executable(&plan.recording_env)
+        .context("failed to resolve review launcher ah binary")?;
+    let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
+    command.args(&plan.args).current_dir(&plan.workspace.exec_path);
+    match console {
+        ReviewerConsole::Inherit => {
+            command
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        }
+        ReviewerConsole::LogFile => {
+            // Several reviewers inheriting one stdout interleave into an
+            // unreadable transcript, so give each its own file next to its
+            // status file. stdin is closed rather than inherited: nothing is
+            // there to answer a prompt, and inheriting it lets a reviewer that
+            // asks block forever.
+            let log_path = reviewer_console_log_path(plan);
+            let log = std::fs::File::create(&log_path)
+                .with_context(|| format!("failed to create reviewer log {}", log_path.display()))?;
+            let errors = log.try_clone().with_context(|| {
+                format!(
+                    "failed to duplicate reviewer log handle {}",
+                    log_path.display()
+                )
+            })?;
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log))
+                .stderr(Stdio::from(errors));
+        }
+    }
+    apply_review_recording_daemon_reviewer_env(&mut command, plan.agent, &plan.recording_env);
+    let status = run_reviewer_process_with_cancellation_policy(
+        &mut command,
+        &plan.reviewer,
+        &plan.recording_env,
+        reviewer_cancellation_policy_for_plan(plan),
+    )
+    .await?;
+    let status_code = status.status_code();
+    fs::write(&plan.status_file, format!("{status_code}\n"))
+        .with_context(|| format!("failed to write status file {}", plan.status_file.display()))?;
+
+    if !status.success() {
+        let can_validate_stopped_remote_report =
+            status.session_termination_status().is_some() && plan.output_file.exists();
+        if !can_validate_stopped_remote_report {
+            anyhow::bail!(
+                "{} reviewer exited with status {}",
+                plan.reviewer,
+                status.display_code()
             );
         }
-
-        // Gate-then-nudge: relaunch the reviewer with a follow-up prompt
-        // up to REVIEWER_NUDGE_BUDGET times when (a) the report fails to
-        // read, (b) the report fails the schema validator, or (c) the
-        // reviewer reported fixes but never committed them. The driver
-        // reuses `plan.args` (the same `ah <agent>` invocation) so the
-        // relaunch sees the same sandbox, VM/devcontainer, home-isolation,
-        // and filesystem snapshot settings as the initial launch.
-        if status.session_termination_status().is_none() {
-            let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
-                reviewer: plan.reviewer.clone(),
-                output_file: plan.output_file.clone(),
-                original_prompt_file: plan.prompt_file.clone(),
-                launcher_args: plan.args.clone(),
-                cwd: plan.workspace.exec_path.clone(),
-                base_commit: plan.workspace.base_commit.clone(),
-                remote_patch_file: plan.remote_patch_file.clone(),
-                agent: plan.agent,
-                recording_env: plan.recording_env.clone(),
-            });
-            let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
-            if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
-                anyhow::bail!(
-                    "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
-                    plan.reviewer,
-                    REVIEWER_NUDGE_BUDGET,
-                    plan.output_file.display()
-                );
-            }
-        }
-        let report = read_review_report(&plan.output_file).with_context(|| {
-            format!(
-                "{} reviewer did not produce a valid report at {}",
-                plan.reviewer,
-                plan.output_file.display()
-            )
-        })?;
-        validate_review_report(&plan.reviewer, &report)?;
-        validate_or_apply_reviewer_fix_artifacts(
-            &plan.reviewer,
-            &plan.workspace.exec_path,
-            plan.workspace.base_commit.as_deref(),
-            plan.remote_patch_file.as_deref(),
-            &report,
-        )?;
-        println!(
-            "{} reviewer verdict: {} ({})",
-            plan.reviewer,
-            report.verdict.as_deref().unwrap_or("missing"),
-            plan.output_file.display()
+        tracing::warn!(
+            reviewer = %plan.reviewer,
+            status = %status.display_code(),
+            report = %plan.output_file.display(),
+            "remote reviewer launcher exited non-zero after session termination; validating collected report without nudging"
         );
-        if !report.is_passing() {
+    }
+
+    // Gate-then-nudge: relaunch the reviewer with a follow-up prompt
+    // up to REVIEWER_NUDGE_BUDGET times when (a) the report fails to
+    // read, (b) the report fails the schema validator, or (c) the
+    // reviewer reported fixes but never committed them. The driver
+    // reuses `plan.args` (the same `ah <agent>` invocation) so the
+    // relaunch sees the same sandbox, VM/devcontainer, home-isolation,
+    // and filesystem snapshot settings as the initial launch.
+    if status.session_termination_status().is_none() {
+        let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
+            reviewer: plan.reviewer.clone(),
+            output_file: plan.output_file.clone(),
+            original_prompt_file: plan.prompt_file.clone(),
+            launcher_args: plan.args.clone(),
+            cwd: plan.workspace.exec_path.clone(),
+            base_commit: plan.workspace.base_commit.clone(),
+            remote_patch_file: plan.remote_patch_file.clone(),
+            agent: plan.agent,
+            recording_env: plan.recording_env.clone(),
+        });
+        let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
+        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
             anyhow::bail!(
-                "{} reviewer failed: {} blocking issue(s), report {}",
+                "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
                 plan.reviewer,
-                report.blocking_issues.len(),
+                REVIEWER_NUDGE_BUDGET,
                 plan.output_file.display()
             );
         }
     }
+    let report = read_review_report(&plan.output_file).with_context(|| {
+        format!(
+            "{} reviewer did not produce a valid report at {}",
+            plan.reviewer,
+            plan.output_file.display()
+        )
+    })?;
+    validate_review_report(&plan.reviewer, &report)?;
+    validate_or_apply_reviewer_fix_artifacts(
+        &plan.reviewer,
+        &plan.workspace.exec_path,
+        plan.workspace.base_commit.as_deref(),
+        plan.remote_patch_file.as_deref(),
+        &report,
+    )?;
+    println!(
+        "{} reviewer verdict: {} ({})",
+        plan.reviewer,
+        report.verdict.as_deref().unwrap_or("missing"),
+        plan.output_file.display()
+    );
+    if !report.is_passing() {
+        anyhow::bail!(
+            "{} reviewer failed: {} blocking issue(s), report {}",
+            plan.reviewer,
+            report.blocking_issues.len(),
+            plan.output_file.display()
+        );
+    }
+    Ok(())
+}
 
+/// Environment variable Agent Harbor exports into the shells it spawns for
+/// agents, modelled on Nix's `IN_NIX_SHELL`.
+///
+/// Its presence means "an agent, not a person, is at this shell", so commands
+/// can drop interface affordances that only a watching human benefits from.
+pub(crate) const IN_AGENT_SHELL_ENV: &str = "IN_AGENT_SHELL";
+
+/// Explicit override for the reviewer multiplexer decision. Truthy skips the
+/// multiplexer, falsy forces it, unset falls through to detection.
+pub(crate) const AH_REVIEW_NO_MUX_ENV: &str = "AH_REVIEW_NO_MUX";
+
+/// Whether reviewer panes should be laid out in a terminal multiplexer.
+///
+/// Panes exist to be watched. With nothing attached to a terminal they cost a
+/// tmux server, a geometry that must accommodate every reviewer, and — worst for
+/// a supervising agent — they keep a dead reviewer looking alive, because the
+/// pane and its process tree outlive the work.
+///
+/// Precedence, most specific first:
+///
+/// 1. `AH_REVIEW_NO_MUX` — explicit, and can force panes back on.
+/// 2. `IN_AGENT_SHELL` — an AH-spawned agent shell; no human is watching.
+/// 3. stdout being a terminal.
+///
+/// `stdout` rather than stdin: a run launched with redirected input but a live
+/// terminal is still being watched, while one whose stdout is a pipe or a file
+/// is not.
+pub(crate) fn review_uses_multiplexer(stdout_is_terminal: bool) -> bool {
+    if let Some(raw) = std::env::var_os(AH_REVIEW_NO_MUX_ENV) {
+        return !env_flag_is_truthy(&raw.to_string_lossy());
+    }
+    if std::env::var_os(IN_AGENT_SHELL_ENV).is_some() {
+        return false;
+    }
+    stdout_is_terminal
+}
+
+/// Truthiness for the override, accepting the spellings an operator or a script
+/// is likely to use. An unrecognised value is treated as truthy, since setting
+/// the variable at all expresses intent — except for the explicit negatives.
+fn env_flag_is_truthy(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
+}
+
+/// Where a reviewer's console output lands when it is not inherited.
+///
+/// Next to the status file the coordinator already advertises, so one directory
+/// holds the plan, the logs, the statuses and the reports.
+fn reviewer_console_log_path(plan: &ParallelReviewerRun) -> PathBuf {
+    plan.status_file.with_extension("log")
+}
+
+/// Reviewers, up to `concurrency` at a time, as direct children with their
+/// output in per-reviewer log files.
+///
+/// This is the no-multiplexer path. Panes exist to be watched; when nothing is
+/// attached to a terminal they are overhead that also makes the run harder to
+/// supervise, because a pane keeps a dead reviewer looking alive.
+async fn run_prepared_reviewers_concurrently(
+    plans: &[ParallelReviewerRun],
+    concurrency: usize,
+) -> anyhow::Result<()> {
+    let concurrency = concurrency.max(1);
+    let mut failures = Vec::new();
+
+    // Chunked, matching the multiplexer path's semantics so switching drivers
+    // does not change how many reviewers run at once.
+    for chunk in plans.chunks(concurrency) {
+        let mut running = Vec::new();
+        for plan in chunk {
+            println!(
+                "  {} -> {}",
+                plan.reviewer,
+                reviewer_console_log_path(plan).display()
+            );
+            running.push(async move {
+                (
+                    plan.reviewer.clone(),
+                    run_one_reviewer_directly(plan, ReviewerConsole::LogFile).await,
+                )
+            });
+        }
+        // Every reviewer in the chunk is awaited even if an earlier one failed:
+        // abandoning the rest would leave their children running with nothing
+        // collecting their status files.
+        for (reviewer, result) in futures_util::future::join_all(running).await {
+            if let Err(error) = result {
+                failures.push(format!("{reviewer}: {error:#}"));
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{}", failures.join("\n"))
+    }
+}
+
+/// Reviewers, sequentially, streaming to this process's stdio.
+async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+    for plan in plans {
+        run_one_reviewer_directly(plan, ReviewerConsole::Inherit).await?;
+    }
     Ok(())
 }
 
@@ -8554,6 +8762,12 @@ mod tests {
 
     impl TestEnvVarGuard {
         fn set_path(key: &'static str, value: &Path) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+
+        fn set(key: &'static str, value: &str) -> Self {
             let original = std::env::var_os(key);
             std::env::set_var(key, value);
             Self { key, original }
@@ -13856,6 +14070,81 @@ mod tests {
                 "{reviewer} missing from the aggregated cleanup error: {message}"
             );
         }
+    }
+
+    /// With a terminal attached, panes are what a human came for.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_terminal_gets_the_multiplexer() {
+        let _no_mux = TestEnvVarGuard::remove(AH_REVIEW_NO_MUX_ENV);
+        let _agent = TestEnvVarGuard::remove(IN_AGENT_SHELL_ENV);
+        assert!(review_uses_multiplexer(true));
+    }
+
+    /// With stdout redirected there is nobody to look at a pane, and a pane keeps
+    /// a dead reviewer looking alive — the failure that cost this campaign
+    /// thirteen hours before the recordings were consulted.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_redirected_stdout_skips_the_multiplexer() {
+        let _no_mux = TestEnvVarGuard::remove(AH_REVIEW_NO_MUX_ENV);
+        let _agent = TestEnvVarGuard::remove(IN_AGENT_SHELL_ENV);
+        assert!(!review_uses_multiplexer(false));
+    }
+
+    /// An AH-spawned agent shell skips the multiplexer even on a terminal: the
+    /// terminal belongs to the outer session, not to this nested run.
+    #[test]
+    #[serial_test::serial(env)]
+    fn an_agent_shell_skips_the_multiplexer_even_on_a_terminal() {
+        let _no_mux = TestEnvVarGuard::remove(AH_REVIEW_NO_MUX_ENV);
+        let _agent = TestEnvVarGuard::set(IN_AGENT_SHELL_ENV, "review");
+        assert!(!review_uses_multiplexer(true));
+    }
+
+    /// The explicit override wins over both, in both directions — including
+    /// forcing panes back on inside an agent shell, which is how a developer
+    /// watches a nested run.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_explicit_override_beats_detection_in_both_directions() {
+        let _agent = TestEnvVarGuard::set(IN_AGENT_SHELL_ENV, "review");
+
+        let _forced_off = TestEnvVarGuard::set(AH_REVIEW_NO_MUX_ENV, "1");
+        assert!(
+            !review_uses_multiplexer(true),
+            "truthy override must skip the mux"
+        );
+        drop(_forced_off);
+
+        let _forced_on = TestEnvVarGuard::set(AH_REVIEW_NO_MUX_ENV, "0");
+        assert!(
+            review_uses_multiplexer(false),
+            "a falsy override must force panes even with no terminal and inside an agent shell"
+        );
+    }
+
+    /// The override accepts the spellings a script is likely to use, and an
+    /// unrecognised value counts as intent to disable rather than being ignored.
+    #[test]
+    fn the_override_accepts_the_usual_spellings() {
+        for falsy in ["0", "false", "no", "off", "OFF", " 0 ", ""] {
+            assert!(!env_flag_is_truthy(falsy), "{falsy:?} should be falsy");
+        }
+        for truthy in ["1", "true", "yes", "on", "please"] {
+            assert!(env_flag_is_truthy(truthy), "{truthy:?} should be truthy");
+        }
+    }
+
+    /// Reviewer logs sit beside the status file the coordinator advertises.
+    #[test]
+    fn reviewer_log_sits_next_to_its_status_file() {
+        let mut plan = make_plan("security-lifecycle", 0);
+        plan.status_file = PathBuf::from("/runs/abc/ah-review-security-lifecycle.status");
+        assert_eq!(
+            reviewer_console_log_path(&plan),
+            PathBuf::from("/runs/abc/ah-review-security-lifecycle.log")
+        );
     }
 
     #[test]
