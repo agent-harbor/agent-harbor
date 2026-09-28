@@ -1384,17 +1384,6 @@ jobs:
     env:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
-      REPROBUILD_SOURCE_ROOT: ${{ github.workspace }}/../reprobuild
-      FASTSTREAMS_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-faststreams/src
-      NIM_STEW_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-stew/src
-      NIM_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-serialization/src
-      NIM_JSON_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-json-serialization/src
-      NIM_TOML_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-toml-serialization/src
-      SSZ_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-ssz-serialization/src
-      NIMCRYPTO_SRC: ${{ github.workspace }}/../reprobuild/libs/nimcrypto
-      RESULTS_SRC: ${{ github.workspace }}/../reprobuild/libs/results/src
-      STINT_SRC: ${{ github.workspace }}/../reprobuild/libs/stint/src
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1468,6 +1457,21 @@ jobs:
                 Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
                 New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
               }
+
+              $reproResolved = (Resolve-Path $reprobuildDir).Path -replace '\\', '/'
+              $libsResolved = "$reproResolved/libs"
+              Write-Host "Configuring canonical Reprobuild environment paths from: $reproResolved"
+              "REPROBUILD_REPO_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "REPROBUILD_SOURCE_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "FASTSTREAMS_SRC=$libsResolved/nim-faststreams/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_STEW_SRC=$libsResolved/nim-stew/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_SERIALIZATION_SRC=$libsResolved/nim-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_JSON_SERIALIZATION_SRC=$libsResolved/nim-json-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_TOML_SERIALIZATION_SRC=$libsResolved/nim-toml-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SSZ_SERIALIZATION_SRC=$libsResolved/nim-ssz-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIMCRYPTO_SRC=$libsResolved/nimcrypto" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             }
           }
 
@@ -1537,17 +1541,6 @@ jobs:
     env:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
-      REPROBUILD_SOURCE_ROOT: ${{ github.workspace }}/../reprobuild
-      FASTSTREAMS_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-faststreams/src
-      NIM_STEW_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-stew/src
-      NIM_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-serialization/src
-      NIM_JSON_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-json-serialization/src
-      NIM_TOML_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-toml-serialization/src
-      SSZ_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-ssz-serialization/src
-      NIMCRYPTO_SRC: ${{ github.workspace }}/../reprobuild/libs/nimcrypto
-      RESULTS_SRC: ${{ github.workspace }}/../reprobuild/libs/results/src
-      STINT_SRC: ${{ github.workspace }}/../reprobuild/libs/stint/src
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1621,6 +1614,21 @@ jobs:
                 Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
                 New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
               }
+
+              $reproResolved = (Resolve-Path $reprobuildDir).Path -replace '\\', '/'
+              $libsResolved = "$reproResolved/libs"
+              Write-Host "Configuring canonical Reprobuild environment paths from: $reproResolved"
+              "REPROBUILD_REPO_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "REPROBUILD_SOURCE_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "FASTSTREAMS_SRC=$libsResolved/nim-faststreams/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_STEW_SRC=$libsResolved/nim-stew/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_SERIALIZATION_SRC=$libsResolved/nim-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_JSON_SERIALIZATION_SRC=$libsResolved/nim-json-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_TOML_SERIALIZATION_SRC=$libsResolved/nim-toml-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SSZ_SERIALIZATION_SRC=$libsResolved/nim-ssz-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIMCRYPTO_SRC=$libsResolved/nimcrypto" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             }
           }
 
