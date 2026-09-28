@@ -885,6 +885,7 @@ jobs:
     timeout-minutes: 120
     env:
       REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
+      REPROBUILD_SOURCE_ROOT: ${{ github.workspace }}/../reprobuild
       FASTSTREAMS_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-faststreams/src
       NIM_STEW_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-stew/src
       NIM_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-serialization/src
@@ -1012,6 +1013,17 @@ jobs:
                 }
               }
             }
+
+            # Ensure $ws/libs junctions to reprobuild/libs so relative "libs/..." lookups succeed from $ws
+            $reprobuildDir = if (Test-Path (Join-Path $parentWs "reprobuild\libs")) { Join-Path $parentWs "reprobuild" } elseif (Test-Path (Join-Path $ws "reprobuild\libs")) { Join-Path $ws "reprobuild" } else { $null }
+            if ($reprobuildDir) {
+              $libsTarget = Join-Path $reprobuildDir "libs"
+              $libsJunction = Join-Path $ws "libs"
+              if (-not (Test-Path -LiteralPath $libsJunction)) {
+                Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
+                New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
           }
 
       - name: Install JS dependencies
@@ -1067,6 +1079,7 @@ jobs:
     env:
       AH_DEV_MODE: '1'
       REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
+      REPROBUILD_SOURCE_ROOT: ${{ github.workspace }}/../reprobuild
       FASTSTREAMS_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-faststreams/src
       NIM_STEW_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-stew/src
       NIM_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-serialization/src
@@ -1172,6 +1185,17 @@ jobs:
                   Write-Host "Creating reverse junction: $junctionPath -> $target"
                   New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
                 }
+              }
+            }
+
+            # Ensure $ws/libs junctions to reprobuild/libs so relative "libs/..." lookups succeed from $ws
+            $reprobuildDir = if (Test-Path (Join-Path $parentWs "reprobuild\libs")) { Join-Path $parentWs "reprobuild" } elseif (Test-Path (Join-Path $ws "reprobuild\libs")) { Join-Path $ws "reprobuild" } else { $null }
+            if ($reprobuildDir) {
+              $libsTarget = Join-Path $reprobuildDir "libs"
+              $libsJunction = Join-Path $ws "libs"
+              if (-not (Test-Path -LiteralPath $libsJunction)) {
+                Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
+                New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
               }
             }
           }
