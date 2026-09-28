@@ -5895,15 +5895,40 @@ pub(crate) fn sandbox_shim_injection_blocker(program: &str) -> Option<String> {
 
 /// RAII wrapper for a Windows interpose mode `agentharborfs-daemon` instance.
 ///
-/// Owns the spawned child process and its scratch backstore directory.  On
-/// drop the daemon is killed (the named-pipe instance dies with it) and the
-/// scratch directory is removed.  Holding this on the stack across the
-/// sandbox-child wait ensures the daemon outlives every hooked syscall the
-/// child issues, and ensures we never leak a daemon process when the sandbox
-/// returns an error mid-way.
+/// Owns the spawned child process and its session backstore.  On drop the
+/// daemon is killed and waited for (the named-pipe instance dies with it),
+/// and only then is the backstore torn down.  Holding this on the stack
+/// across the sandbox-child wait ensures the daemon outlives every hooked
+/// syscall the child issues, and ensures we never leak a daemon process
+/// when the sandbox returns an error mid-way.
+///
+/// ## Backstore lifecycle
+///
+/// The backstore is a leased
+/// [`agentharborfs_core::session_backstore::SessionBackstore`], not a
+/// `tempfile::TempDir`.  The `TempDir` leaked on every path that matters
+/// in practice: its `Drop` never runs when `ah` is killed (a nextest
+/// timeout, a harness `TerminateProcess`, `Ctrl+C` — Windows has no
+/// SIGTERM-style cleanup), and when it does run it swallows the
+/// `remove_dir_all` failure caused by a process of the just-closed sandbox
+/// job that still holds a file open without `FILE_SHARE_DELETE`.  Nine
+/// ~1.9 GB session backstores accumulated that way.  Now:
+///
+/// - `ah` holds the lease; the daemon attaches to it too
+///   (`--backstore-lease`), so a sweep never deletes a backstore that
+///   either of them still uses;
+/// - the daemon runs in a kill-on-close Job Object owned by this process,
+///   so killing `ah` takes the daemon with it instead of orphaning it
+///   (an orphaned daemon would hold the lease — correctly — forever);
+/// - teardown retries through straggler handles, and whatever it cannot
+///   remove stays leased-but-unlocked for the next session's startup
+///   sweep ([`allocate_interpose_session_backstore`]).
 #[cfg(target_os = "windows")]
 struct WindowsInterposeDaemon {
     child: std::process::Child,
+    /// Kill-on-close job holding the daemon; dropped after the explicit
+    /// kill below, and closed by the kernel if this process dies first.
+    _daemon_job: Option<ah_sandbox_windows::job_object::JobObjectContainer>,
     stderr_drain: Option<std::thread::JoinHandle<()>>,
     /// The named-pipe path the daemon listens on (in `\\.\pipe\agentharborfs-...`
     /// form).  Kept for diagnostics and for the env var we hand to the child.
@@ -5913,10 +5938,9 @@ struct WindowsInterposeDaemon {
     /// current directory: Windows receives this physical path, while the shim
     /// keeps resolving relative paths against the logical workspace path.
     backstore_root: std::path::PathBuf,
-    /// Scratch dir holding the HostFs backstore root.  Kept alive so the
-    /// backstore stays on disk for the duration of the session and is wiped
-    /// when the session ends.
-    _backstore_dir: tempfile::TempDir,
+    /// The leased session backstore.  `Option` only so `Drop` can close it
+    /// explicitly *after* the daemon is gone.
+    backstore: Option<agentharborfs_core::session_backstore::SessionBackstore>,
 }
 
 #[cfg(target_os = "windows")]
@@ -5931,6 +5955,41 @@ impl Drop for WindowsInterposeDaemon {
         if let Some(handle) = self.stderr_drain.take() {
             let _ = handle.join();
         }
+        // Only now — with the daemon (and, before it, the sandbox job) gone —
+        // may the backstore go.  `close` still refuses if some process
+        // remains attached to the lease.
+        if let Some(backstore) = self.backstore.take() {
+            close_interpose_session_backstore(backstore, &self.backstore_root);
+        }
+    }
+}
+
+/// Tear down an interpose session backstore and report what happened.
+#[cfg(target_os = "windows")]
+fn close_interpose_session_backstore(
+    backstore: agentharborfs_core::session_backstore::SessionBackstore,
+    root: &std::path::Path,
+) {
+    use agentharborfs_core::session_backstore::TeardownOutcome;
+    match backstore.close() {
+        TeardownOutcome::Removed | TeardownOutcome::AlreadyClosed => tracing::debug!(
+            target: "ah::sandbox::agentharborfs",
+            backstore = %root.display(),
+            "Removed interpose session backstore"
+        ),
+        TeardownOutcome::StillInUse => tracing::warn!(
+            target: "ah::sandbox::agentharborfs",
+            backstore = %root.display(),
+            "Interpose session backstore is still attached by another process; \
+             the next session's startup sweep will reclaim it"
+        ),
+        TeardownOutcome::Retained(err) => tracing::warn!(
+            target: "ah::sandbox::agentharborfs",
+            backstore = %root.display(),
+            error = %err,
+            "Could not remove the interpose session backstore; it stays leased \
+             so the next session's startup sweep reclaims it"
+        ),
     }
 }
 
@@ -6008,9 +6067,11 @@ fn spawn_windows_interpose_daemon(
     let pid = std::process::id();
     let pipe_name = format!(r"\\.\pipe\agentharborfs-interpose-{}-{}", token, pid);
 
-    // Backstore root for HostFs mode.  TempDir is dropped with the
-    // WindowsInterposeDaemon struct, so it survives until the sandbox child
-    // exits and is cleaned up afterwards.
+    // Backstore root for HostFs mode: a leased session backstore owned by
+    // the returned WindowsInterposeDaemon, so it survives until the sandbox
+    // child exits and is torn down afterwards — or, if this process is
+    // killed first, reclaimed by the next session's startup sweep (see
+    // `WindowsInterposeDaemon` for the lifecycle).
     //
     // **Placement matters, and used not to be considered.** This was a bare
     // `tempdir()`, i.e. `%TEMP%` — the user-profile volume. Every clone
@@ -6026,36 +6087,12 @@ fn spawn_windows_interpose_daemon(
     //
     // `backstore_placement_for_workspace` picks the workspace's own volume
     // when that volume supports block cloning, and reports which it chose;
-    // the session's own backstore is then a tempdir *inside* that base, so
-    // teardown/GC semantics are unchanged (`TempDir` still owns it) while
-    // the volume is now the one that can clone.
+    // the session's own backstore is then a leased directory *inside* that
+    // base, on the volume that can clone.
     let placement = agentharborfs_core::config::backstore_placement_for_workspace(workspace_path);
-    let session_base = placement.base.join("interpose-sessions");
-    let backstore_dir = match std::fs::create_dir_all(&session_base).and_then(|()| {
-        tempfile::Builder::new()
-            .prefix("agentharborfs-interpose-backstore-")
-            .tempdir_in(&session_base)
-    }) {
-        Ok(dir) => dir,
-        Err(e) => {
-            // Never fail the session over backstore *placement*: fall back
-            // to the historical `%TEMP%` location and say loudly that
-            // copy-up will byte-copy. A silent fallback here is precisely
-            // how the original defect stayed invisible.
-            tracing::warn!(
-                target: "ah::sandbox::agentharborfs",
-                session_base = %session_base.display(),
-                error = %e,
-                "Could not create the interpose backstore under the selected \
-                 base; falling back to %TEMP% (copy-up will byte-copy, not clone)"
-            );
-            tempfile::Builder::new()
-                .prefix("agentharborfs-interpose-backstore-")
-                .tempdir()
-                .context("create AgentHarborFS interpose backstore tempdir")?
-        }
-    };
-    let backstore_root = backstore_dir.path();
+    let backstore = allocate_interpose_session_backstore(&placement.base)?;
+    let backstore_root_buf = backstore.root().to_path_buf();
+    let backstore_root = backstore_root_buf.as_path();
     tracing::info!(
         target: "ah::sandbox::agentharborfs",
         backstore = %backstore_root.display(),
@@ -6080,7 +6117,12 @@ fn spawn_windows_interpose_daemon(
         .arg("--backstore-mode")
         .arg("HostFs")
         .arg("--backstore-root")
-        .arg(backstore_root);
+        .arg(backstore_root)
+        // The daemon attaches to the session's lease so a sweep in any other
+        // process can never reclaim the backstore while the daemon runs,
+        // even if this `ah` has died (see `WindowsInterposeDaemon`).
+        .arg("--backstore-lease")
+        .arg(backstore.lease_path());
     // Forward the sandbox launcher's `--overlay` set so the daemon's
     // `classify_path` returns `OverlayBackedCache` for reads/writes to
     // those paths — the shim's `is_overlay_cache` predicate reroutes
@@ -6104,6 +6146,7 @@ fn spawn_windows_interpose_daemon(
             daemon_path.display()
         )
     })?;
+    let daemon_job = contain_interpose_daemon(&child, &pipe_name);
     let daemon_stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut stderr_drain = child
         .stderr
@@ -6163,11 +6206,115 @@ fn spawn_windows_interpose_daemon(
 
     Ok(WindowsInterposeDaemon {
         child,
+        _daemon_job: daemon_job,
         stderr_drain,
         pipe_name,
         backstore_root: backstore_root.to_path_buf(),
-        _backstore_dir: backstore_dir,
+        backstore: Some(backstore),
     })
+}
+
+/// Reclaim stale session backstores under `base`, then allocate this
+/// session's leased backstore in `<base>/interpose-sessions`.
+///
+/// The sweep is what makes a killed session's backstore reclaimable at all:
+/// nothing runs in a process that was `TerminateProcess`-ed, so its
+/// successor has to clean up after it.  It only ever removes backstores
+/// whose lease no live process holds (see
+/// `agentharborfs_core::session_backstore`), so running it on every
+/// session start is safe next to any number of concurrent sessions.
+#[cfg(target_os = "windows")]
+fn allocate_interpose_session_backstore(
+    base: &std::path::Path,
+) -> anyhow::Result<agentharborfs_core::session_backstore::SessionBackstore> {
+    use agentharborfs_core::session_backstore::{
+        INTERPOSE_SESSION_PREFIX, INTERPOSE_SESSIONS_DIR, SessionBackstore, sweep_backstore_base,
+        sweep_stale_sessions,
+    };
+
+    let report = sweep_backstore_base(base);
+    if !report.reclaimed.is_empty() || !report.failed.is_empty() {
+        tracing::info!(
+            target: "ah::sandbox::agentharborfs",
+            base = %base.display(),
+            reclaimed = report.reclaimed.len(),
+            live = report.live.len(),
+            failed = report.failed.len(),
+            "Swept stale AgentHarborFS session backstores"
+        );
+    }
+
+    let session_base = base.join(INTERPOSE_SESSIONS_DIR);
+    match SessionBackstore::create_in(&session_base, INTERPOSE_SESSION_PREFIX) {
+        Ok(backstore) => Ok(backstore),
+        Err(e) => {
+            // Never fail the session over backstore *placement*: fall back
+            // to the historical `%TEMP%` location and say loudly that
+            // copy-up will byte-copy. A silent fallback here is precisely
+            // how the original defect stayed invisible.  The fallback is
+            // leased and swept exactly like the primary location.
+            tracing::warn!(
+                target: "ah::sandbox::agentharborfs",
+                session_base = %session_base.display(),
+                error = %e,
+                "Could not create the interpose backstore under the selected \
+                 base; falling back to %TEMP% (copy-up will byte-copy, not clone)"
+            );
+            let fallback = std::env::temp_dir().join("agent-harbor").join(INTERPOSE_SESSIONS_DIR);
+            let _ = sweep_stale_sessions(&fallback);
+            SessionBackstore::create_in(&fallback, INTERPOSE_SESSION_PREFIX)
+                .context("create AgentHarborFS interpose session backstore")
+        }
+    }
+}
+
+/// Put the interpose daemon in a kill-on-close Job Object owned by this
+/// process, so the daemon dies with `ah` however `ah` dies.
+///
+/// Without it, killing `ah` orphaned the daemon: it serves its pipe forever,
+/// keeps its (now useless) backstore attached, and — correctly — blocks the
+/// sweep from ever reclaiming it.  Failure to contain is logged, not fatal:
+/// the daemon's own lease attachment still keeps every sweep away from a
+/// backstore it uses, so correctness never depends on the job.
+#[cfg(target_os = "windows")]
+fn contain_interpose_daemon(
+    child: &std::process::Child,
+    pipe_name: &str,
+) -> Option<ah_sandbox_windows::job_object::JobObjectContainer> {
+    use ah_sandbox_windows::job_object::{JobObjectConfig, JobObjectContainer};
+    use std::os::windows::io::AsRawHandle as _;
+
+    let job = match JobObjectContainer::create(
+        &format!("ah-interpose-daemon-{}", child.id()),
+        &JobObjectConfig::default(),
+    ) {
+        Ok(job) => job,
+        Err(e) => {
+            tracing::warn!(
+                target: "ah::sandbox::agentharborfs",
+                pipe = %pipe_name,
+                error = %e,
+                "Could not create a Job Object for agentharborfs-daemon; it will \
+                 outlive this process if this process is killed"
+            );
+            return None;
+        }
+    };
+    // SAFETY: `child` owns a valid process handle for the duration of this
+    // call; the job records the process, it does not take the handle.
+    match unsafe { job.assign_process(child.as_raw_handle() as _) } {
+        Ok(()) => Some(job),
+        Err(e) => {
+            tracing::warn!(
+                target: "ah::sandbox::agentharborfs",
+                pipe = %pipe_name,
+                error = %e,
+                "Could not assign agentharborfs-daemon to its Job Object; it will \
+                 outlive this process if this process is killed"
+            );
+            None
+        }
+    }
 }
 
 /// Block for up to `timeout` waiting for a named-pipe server instance to

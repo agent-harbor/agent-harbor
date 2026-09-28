@@ -177,6 +177,8 @@ Windows has no PID namespaces, mount namespaces, or general-purpose unprivileged
 
 - The Job object becomes the authoritative list of sandbox processes for teardown and for same-session policy checks.
 
+- **Teardown drains the job before anything is cleaned up.** When the top-level command exits, the launcher terminates the job and waits until every member process has fully exited before it returns and before any session resource (in particular the session backstore, [§ 10.3](#103-session-backstore-lifecycle)) is removed. Closing a kill-on-close job only _starts_ termination, and a process leaves the job's active-process count before its handle table is run down, so neither is a sufficient wait: the launcher pins every member by process handle (checked with `IsProcessInJob`, so a recycled PID is never mistaken for a member) before `TerminateJobObject` and waits on those handles (`JobObjectContainer::terminate_and_wait_empty`, `crates/ah-sandbox-windows/src/job_object.rs`; regression `crates/ah-sandbox-windows/tests/job_drain.rs`).
+
 ### 4.4 Interpose library for process APIs (developer illusion)
 
 The Windows shim provides the Linux-like UX where process tools appear to operate only on the current session.
@@ -922,6 +924,25 @@ Notes:
 
 - The real host paths remain inaccessible unless a broker duplicates an approved handle or the path is an explicit carve-out.
 
+### 10.3 Session backstore lifecycle
+
+Every AgentHarborFS session on Windows writes its upper layer into a HostFs **session backstore** under the backstore base chosen by `backstore_placement_for_workspace` (`<workspace-volume>\AgentHarbor\agentharborfs-backstores` when that volume can clone, else the per-user cache directory; `AH_AGENTHARBORFS_BACKSTORE_BASE` overrides):
+
+| Owner | Location |
+| --- | --- |
+| `ah agent sandbox` (the interpose daemon of every Windows AgentHarborFS session) | `<base>\interpose-sessions\agentharborfs-interpose-backstore-<token>` |
+| `agentharborfs-winfsp-host` without `--backstore-root` | `<base>\<workspace-leaf>-<hash>.host-<token>` |
+
+A backstore is **process-scoped state**: its content blobs are named from an in-memory counter and all of its metadata lives in the owning `FsCore`, so nothing can use it after its processes are gone. Its lifecycle is therefore tied to theirs by a lease, specified in [AgentHarborFS-Backing-Storage-Lifecycle.md § 7](../AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md#7-session-backstore-lifecycle):
+
+- `ah` creates the backstore with a `<name>.lease` file beside it and holds a shared lock on the lease; the `agentharborfs-daemon` it spawns attaches to the same lease (`--backstore-lease`) and refuses to start if it cannot.
+- The daemon runs in a kill-on-close Job object owned by `ah`, so it dies with `ah` however `ah` dies (Windows has no SIGTERM-style cleanup: a harness timeout, `TerminateProcess` or `Ctrl+C` runs no destructor).
+- On session end — success or error — `ah` kills and waits for the daemon (the sandbox job has already been drained, [§ 4.3](#43-job-object-as-the-session-cohort-and-teardown-anchor)) and removes the backstore, but only after taking the lease exclusively, i.e. only when no process is attached any more.
+- Every session start, every WinFsp host start, and every drop of a private `WinFspHost` sweeps the base: a backstore whose lease no live process holds is removed; a held one is never touched. A killed session's backstore is therefore reclaimed by the next start.
+- Whatever teardown cannot remove stays leased-but-unlocked for the next sweep. Directories without a lease (from builds that predate leases) are never swept.
+
+Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` (killed owner reclaimed, live owner and attached daemon never swept, straggler handles outlasted), `crates/ah-cli/tests/sandbox_backstore_lifecycle_windows.rs` (completed, killed and concurrent `ah agent sandbox` sessions), `crates/ah-fs-snapshots/tests/winfsp_host_backstore_lifecycle.rs` (private host leaves nothing behind).
+
 ---
 
 ## 11) Resource governance & quotas
@@ -1048,7 +1069,7 @@ Notes:
 
 8. The shim intercepts filesystem/process/network APIs and consults AgentHarborFS and the supervisor as needed.
 
-9. On teardown, the launcher closes the Job object, removes WFP rules, tears down loopback configuration, deletes the AppContainer profile, removes hidden mounts, and clears session state.
+9. On teardown, the launcher drains the Job object ([§ 4.3](#43-job-object-as-the-session-cohort-and-teardown-anchor)), stops the AgentHarborFS daemon and removes the session backstore ([§ 10.3](#103-session-backstore-lifecycle)), removes WFP rules, tears down loopback configuration, deletes the AppContainer profile, removes hidden mounts, and clears session state.
 
 ---
 

@@ -3462,8 +3462,27 @@ fn cygwin_guard_flush_and_purge_on_cleanup() -> bool {
 /// WinFsp-host-specific Windows tweaks (case-insensitive preserving,
 /// 512 MiB in-memory cap, larger handle/branch/snapshot limits,
 /// 1 s attribute/entry TTL, passthrough enabled, ADS on).
+///
+/// When the backstore is HostFs and no `--backstore-root` was given, the
+/// root is a **leased session backstore** this process allocates for
+/// itself (returned alongside the config; keep it alive for the life of
+/// the process). The host is always stopped with `TerminateProcess`, so it
+/// can never remove its own backstore — the old fixed per-workspace
+/// directory was therefore never removed at all, one per temp-dir
+/// workspace ever mounted. With a lease, the next sweep (this host's
+/// successor's start, any `ah` sandbox session start, or the spawner's
+/// `WinFspHost` drop) reclaims it as soon as this process is gone, and
+/// never before. See `agentharborfs_core::session_backstore`.
+///
+/// An explicit `--backstore-root` belongs to whoever passed it and is used
+/// verbatim, unleased and never removed.
 #[cfg(target_os = "windows")]
-fn build_config_from_cli(args: &Args) -> Result<agentharborfs_core::FsConfig> {
+fn build_config_from_cli(
+    args: &Args,
+) -> Result<(
+    agentharborfs_core::FsConfig,
+    Option<agentharborfs_core::session_backstore::SessionBackstore>,
+)> {
     let workspace = match args.workspace_root.clone() {
         Some(p) => p,
         None => agentharborfs_core::workspace::detect_workspace_root(&std::env::current_dir()?)
@@ -3471,6 +3490,7 @@ fn build_config_from_cli(args: &Args) -> Result<agentharborfs_core::FsConfig> {
     };
 
     let mut config = agentharborfs_core::FsConfig::for_workspace(&workspace);
+    let mut backstore_session = None;
 
     // Apply --backstore / --backstore-root overrides.
     let backstore_mode = args.backstore.as_deref().unwrap_or("hostfs");
@@ -3479,10 +3499,15 @@ fn build_config_from_cli(args: &Args) -> Result<agentharborfs_core::FsConfig> {
             config.backstore = agentharborfs_core::BackstoreMode::InMemory;
         }
         "hostfs" => {
-            let root = args
-                .backstore_root
-                .clone()
-                .unwrap_or_else(|| agentharborfs_core::config::default_backstore_root(&workspace));
+            let root = match args.backstore_root.clone() {
+                Some(root) => root,
+                None => {
+                    let session = allocate_host_session_backstore(&workspace)?;
+                    let root = session.root().to_path_buf();
+                    backstore_session = Some(session);
+                    root
+                }
+            };
             std::fs::create_dir_all(&root)?;
             config.backstore = agentharborfs_core::BackstoreMode::HostFs {
                 root,
@@ -3547,7 +3572,39 @@ fn build_config_from_cli(args: &Args) -> Result<agentharborfs_core::FsConfig> {
     config.enable_ads = true;
     config.track_events = true;
 
-    Ok(config)
+    Ok((config, backstore_session))
+}
+
+/// Sweep the workspace's backstore base for sessions whose owner is gone,
+/// then allocate this host's own leased session backstore there, named
+/// `<workspace-leaf>-<hash>.host-<token>` so a human can still tell which
+/// workspace a directory belonged to.
+#[cfg(target_os = "windows")]
+fn allocate_host_session_backstore(
+    workspace: &Path,
+) -> Result<agentharborfs_core::session_backstore::SessionBackstore> {
+    use agentharborfs_core::session_backstore::{
+        HOST_SESSION_INFIX, SessionBackstore, sweep_backstore_base,
+    };
+    let base = agentharborfs_core::config::backstore_placement_for_workspace(workspace).base;
+    let report = sweep_backstore_base(&base);
+    eprintln!(
+        "agentharborfs-winfsp-host: backstore sweep of {}: reclaimed {}, live {}, failed {}",
+        base.display(),
+        report.reclaimed.len(),
+        report.live.len(),
+        report.failed.len()
+    );
+    let prefix = format!(
+        "{}{HOST_SESSION_INFIX}",
+        agentharborfs_core::config::backstore_leaf_for_workspace(workspace)
+    );
+    SessionBackstore::create_in(&base, &prefix).map_err(|err| {
+        anyhow::anyhow!(
+            "allocating the host's session backstore under {}: {err}",
+            base.display()
+        )
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -3913,13 +3970,17 @@ fn main() -> Result<()> {
             )
         })?;
 
-        let config = if let Some(ref config_path) = args.config {
+        // `_backstore_session` holds this process's backstore lease for as
+        // long as the process lives (the loop at the end never returns).
+        let (config, _backstore_session) = if let Some(ref config_path) = args.config {
             let data = std::fs::read_to_string(config_path).map_err(|err| {
                 anyhow::anyhow!("reading --config {}: {err}", config_path.display())
             })?;
-            serde_json::from_str::<agentharborfs_core::FsConfig>(&data).map_err(|err| {
-                anyhow::anyhow!("parsing --config {}: {err}", config_path.display())
-            })?
+            let config =
+                serde_json::from_str::<agentharborfs_core::FsConfig>(&data).map_err(|err| {
+                    anyhow::anyhow!("parsing --config {}: {err}", config_path.display())
+                })?;
+            (config, None)
         } else {
             build_config_from_cli(&args)?
         };

@@ -60,6 +60,18 @@ struct Cli {
     #[arg(long)]
     backstore_root: Option<String>,
 
+    /// Ownership lease of `--backstore-root` (a
+    /// `agentharborfs_core::session_backstore` lease file). When given, the
+    /// daemon attaches to it before touching the backstore and holds it for
+    /// its whole lifetime, so a startup sweep in another process can never
+    /// reclaim the backstore while this daemon still uses it — even if the
+    /// process that created it has died. The daemon refuses to start if the
+    /// lease cannot be attached (the backstore is being, or has been,
+    /// reclaimed). See `specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md`
+    /// § "Session backstore lifecycle".
+    #[arg(long, requires = "backstore_root")]
+    backstore_lease: Option<PathBuf>,
+
     /// Prefer native snapshots for HostFs backstores when the backing filesystem supports them
     #[arg(long, default_value_t = false)]
     prefer_native_snapshots: bool,
@@ -132,6 +144,27 @@ fn main() {
             );
             std::process::exit(1);
         }
+    };
+
+    // Attach to the backstore's lease BEFORE anything can create or write
+    // under the root: `HostFsBackstore::new` would happily recreate a
+    // directory a sweep has just reclaimed. Held until the process exits.
+    let _backstore_lease = match (&cli.backstore_lease, &cli.backstore_root) {
+        (Some(lease), Some(root)) => {
+            match agentharborfs_core::session_backstore::attach(lease, std::path::Path::new(root)) {
+                Ok(attachment) => Some(attachment),
+                Err(e) => {
+                    error!(
+                        component = COMPONENT,
+                        lease = %lease.display(),
+                        root = %root,
+                        "Refusing to start: cannot attach to the backstore lease: {e}"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => None,
     };
 
     let socket_path = cli.socket_path.clone();
