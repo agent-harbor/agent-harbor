@@ -809,7 +809,12 @@ mod tests {
             _request: ExecuteAgentRequest<'_>,
         ) -> Result<AgentExitPayload, PullRpcError> {
             self.runs.fetch_add(1, Ordering::SeqCst);
-            self.started.notify_waiters();
+            // `notify_one` stores a permit when nobody is waiting yet;
+            // `notify_waiters` does not, so a test that reached
+            // `started.notified()` a moment after this line (or a release sent
+            // before the next line registers) lost the wakeup and timed out.
+            // Every test runs exactly one agent execution.
+            self.started.notify_one();
             self.release.notified().await;
             Ok(self.payload.clone())
         }
@@ -881,7 +886,7 @@ mod tests {
         );
 
         // The agent finishes with nobody listening on the original connection.
-        release.notify_waiters();
+        release.notify_one();
 
         // The server reattaches on a new connection and fetches the result.
         let response = tokio::time::timeout(
@@ -960,7 +965,7 @@ mod tests {
             log.display()
         );
 
-        release.notify_waiters();
+        release.notify_one();
         for (label, handle) in [("first", first), ("second", second)] {
             let response = tokio::time::timeout(Duration::from_secs(10), handle)
                 .await
@@ -1010,7 +1015,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap_or_else(|_| panic!("agent never started; log={}", log.display()));
-        release.notify_waiters();
+        release.notify_one();
         let _ = tokio::time::timeout(Duration::from_secs(10), owner)
             .await
             .unwrap_or_else(|_| panic!("owner dispatch hung; log={}", log.display()));
@@ -1098,7 +1103,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap_or_else(|_| panic!("agent never started; log={}", log.display()));
-        release.notify_waiters();
+        release.notify_one();
         let _ = tokio::time::timeout(Duration::from_secs(10), owner)
             .await
             .unwrap_or_else(|_| panic!("owner dispatch hung; log={}", log.display()));
@@ -1194,7 +1199,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap_or_else(|_| panic!("agent never started; log={}", log.display()));
-        release.notify_waiters();
+        release.notify_one();
         // The ORIGINAL dispatch still gets the real result — the cap governs the
         // buffered copy, not the live delivery.
         let live = tokio::time::timeout(Duration::from_secs(10), owner)
