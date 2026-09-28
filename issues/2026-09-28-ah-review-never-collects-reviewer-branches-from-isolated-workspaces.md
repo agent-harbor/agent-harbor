@@ -70,9 +70,55 @@ Its own documentation shows the author understood precisely this hazard:
 > same observation.
 
 So this is not an unsolved design question. It is a solved one that **one of two
-drivers performs**: the TypeScript loop driver (`milestone-execution.ts` calls
-`collectReviewerBranches`) collects branches; the Rust `ah review` command, invoked
-directly, never does. Its only `git fetch` calls concern submodules.
+reviewer-driving paths performs**, and the asymmetry has a structural cause worth
+stating, because it decides what the fix is.
+
+`milestones/ah-workflow-commands.milestones.org` records that M8–M11 "moved their loop
+bodies out of Rust into overridable ah-lib TypeScript", and names the commands in
+scope: `ah research`, `ah spec`, `ah plan`, `ah implement`. **`ah review` was not in
+that scope.** Its loop body is still `crates/ah-cli/src/review.rs`; its use of `ah-lib`
+is asset resolution only — `ah_lib_for_repo`, `ah-lib-overlay/review-agents/fragments/`
+— for reviewer prompts. Its only `git fetch` calls concern submodules.
+
+Meanwhile the migrated side reaches reviewers through
+`ah-lib/loops/milestone-execution.ts`, which calls `collectReviewerBranches`. So
+`ah implement` collects reviewer work and `ah review` does not, for the same reviewers
+over the same isolated workspaces.
+
+`specs/Long-Horizon-Task-Execution.md` treats this shape as one that must exist in the
+shipped loop set: the examples "must span the intended space (single-shot,
+curated-backlog, **review-fan-out**, research-first)". The review-fan-out loop exists
+and is correct. The Rust command reimplements the same shape without the step that
+makes it safe on a separate object store.
+
+**The exclusion has no principled basis.** Every argument the specifications give for
+moving the other commands' loop bodies into `ah-lib` applies to `ah review` unchanged:
+
+- *Overridability.* The others' loops are "overridable ah-lib TypeScript". `ah review`
+  already honours `--ah-lib` and `.ah/ah-lib-overlay` — but only for reviewer prompts
+  and fragments, so a project can change what reviewers are told and not how the
+  fan-out behaves.
+- *No drift from the SDK surface.* `specs/Long-Horizon-Task-Execution.md`: "`ah-lib`'s
+  loops **are** SDK consumers, so they cannot drift from the surface they demonstrate".
+  A Rust loop body has no such constraint, and this issue is drift: the Rust path lost
+  a step the TypeScript path has.
+- *They are the loops the matrix tests.* The same section stresses they are "the
+  shipped loops the loop-mode matrix tests, not documentation samples".
+  `ah-workflow-commands.milestones.org` records that the loop-mode matrix "reviews IN
+  PLACE — the scenario names no `--working-copy`", so the Rust command's isolated path
+  is tested by neither the matrix nor
+  `ah-lib/tests/milestone-review-isolation.test.ts`, which covers the TypeScript loop.
+  That is why a missing fetch could ship unnoticed.
+- *The example set is the design.* "a shape absent from `ah-lib/loops/` is a shape the
+  authored loop will almost never have" — and review-fan-out is deliberately in the
+  set. Keeping a second, divergent implementation of a shape that is already an
+  example inverts the argument the example set rests on.
+
+**This is planned nowhere.** The only `ah-lib` work scheduled for `ah review` is
+prompt/fragment loading (`milestones/AH-Lib-and-Packaging.milestones.org`: "ah review
+loads reviewer prompts from ah-lib, not hardcoded paths"; "includes project review
+fragments from `.ah/ah-lib-overlay`"). Moving its loop body has no milestone, which is
+why this is filed rather than linked.
 
 In `worktree` mode the omission is invisible, because a `git worktree` shares the
 parent's object store and the branch is simply already present. Cow-overlay presents
@@ -115,10 +161,18 @@ clone rather than a git worktree, but I only exercised ZFS.
 
 ## Suggested direction (optional)
 
-Port `collectReviewerBranches` into the Rust path and call it before the coordinator
-merge, with the same "fetch even when nothing was committed" behaviour so that "no
-fixes" and "the fetch failed" stay distinguishable. That reuses a design already
-argued through rather than inventing a second one.
+The narrow fix is to port `collectReviewerBranches` into the Rust path and call it
+before the coordinator merge, keeping its "fetch even when nothing was committed"
+behaviour so that "no fixes" and "the fetch failed" stay distinguishable.
+
+The structural fix is to finish the migration M8–M11 began: `ah review`'s loop body is
+the last reviewer-driving path still implemented in Rust, and the review-fan-out loop it
+duplicates already exists in `ah-lib/loops/`. Moving it there makes the collection step
+inherited rather than copied, and removes the class of divergence this issue is an
+instance of — two implementations of one shape, one of them missing a step.
+
+Porting the single function is worth doing regardless, because it stops the data loss
+today; but it leaves the duplication that produced the loss in place.
 
 Independently of the fix, the run should not have reported success. Rolling the merge
 outcome into the run's terminal state would have turned a silent loss into a visible
