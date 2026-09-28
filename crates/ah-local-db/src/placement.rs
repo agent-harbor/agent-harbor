@@ -470,10 +470,10 @@ impl InFlightSessionCounts {
 ///
 /// ## Hosted reads
 ///
-/// On the hosted backend every relation the matcher reads except
-/// `issued_svids` is under forced tenant row-level security
-/// (`executor_features`, `executor_team_authorizations`, `team_members`), and
-/// `issued_svids` is about to be. A hosted caller therefore runs the matcher on
+/// On the hosted backend every relation the matcher reads is under forced
+/// tenant row-level security (`executor_features`,
+/// `executor_team_authorizations` and `team_members` on `org_id`,
+/// `issued_svids` on `tenant`). A hosted caller therefore runs the matcher on
 /// the requesting organization's signed transaction
 /// ([`crate::Database::begin_tenant_tx`]) with [`Self::find_candidates_on`];
 /// every query of one placement then runs on that one connection, so it sees

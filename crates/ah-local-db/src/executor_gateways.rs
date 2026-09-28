@@ -31,11 +31,243 @@
 //! Ownership is committed only after certificate and `Hello` validation, but
 //! before `HelloAck` publishes the connection as usable. This prevents two
 //! gateways from acknowledging the same executor concurrently.
+//!
+//! ## Pure control plane
+//!
+//! A row carries no organization or team (Durable-Execution-State-and-HA.md
+//! §4 DDL): its tenant binding is `svid_serial`, the exact issued SVID the
+//! connection presented, whose `issued_svids.tenant` is the authority. On the
+//! hosted backend the relation belongs to the dedicated executor-gateway login
+//! ([`hosted_executor_gateway_role`]); the request role holds no privilege on
+//! it and reads its own organization's rows only through the SECURITY DEFINER
+//! presence resolver [`HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`] (see
+//! [`ExecutorGatewayStore::list_active_for_team_on`]).
 
+use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::{backend_is_postgres, db_now, db_now_conn, db_now_plus};
+use crate::connection::{Database, DatabaseBackend};
+use crate::db_time::{backend_is_postgres, conn_is_postgres, db_now, db_now_conn, db_now_plus};
 use crate::dialect::{portable, portable_conn, to_pg_placeholders};
+
+/// Derive the dedicated hosted executor-gateway database login.
+///
+/// Durable-Execution-State-and-HA.md §4 runs the executor gateway as its own
+/// deployment pool with its own database connection budget, separate from the
+/// HTTP/API replicas and from the operations/command workers. On the hosted
+/// backend it therefore connects (`AH_GATEWAY_DATABASE_URL`) as this
+/// product-owned LOGIN role, which `ah-migrate` converges with every privileged
+/// attribute disabled, no parent role (in particular not the platform worker,
+/// whose cross-organization authority spans sessions, tasks, channel secrets
+/// and tenant data keys) and exactly the control-plane privileges the gateway
+/// uses: `server_nodes`, `executor_gateways`, by-serial `issued_svids`
+/// lookups, `commands` claiming and `executor_features` writes.
+///
+/// Production keeps a readable stable name; isolated fixtures derive a bounded
+/// digest from their platform worker role, exactly like
+/// [`crate::hosted_session_delivery_worker_role`], so parallel fixtures never
+/// share the cluster-global role.
+pub fn hosted_executor_gateway_role(platform_worker_role: &str) -> crate::Result<String> {
+    if platform_worker_role.is_empty()
+        || !platform_worker_role
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(crate::Error::generic(
+            "platform worker role must be a non-empty ASCII SQL identifier",
+        ));
+    }
+    if platform_worker_role == "ah_worker" {
+        return Ok("ah_executor_gateway".to_string());
+    }
+    let digest = format!("{:x}", Sha256::digest(platform_worker_role.as_bytes()));
+    Ok(format!("ah_executor_gateway_{}", &digest[..16]))
+}
+
+/// The hosted gateway's policy on `executor_gateways`: `ALL`, scoped to the
+/// gateway login, `USING (true) WITH CHECK (true)`. The relation carries no
+/// tenant column; connection ownership is keyed by `executor_id` alone.
+pub const HOSTED_EXECUTOR_GATEWAY_POLICY: &str = "ah_executor_gateway";
+
+/// The SELECT-only policy on `executor_gateways` through which the owner of
+/// the presence resolver ([`HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`], the
+/// platform schema-owner role) reads it. It never applies to the request role.
+pub const HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY: &str = "ah_owner_executor_gateway_presence";
+
+/// The hosted gateway's SELECT-only policy on `issued_svids`. The gateway
+/// looks up the SVID a connection presents by serial before it knows the
+/// organization, so it reads every organization's rows; it can write none.
+pub const HOSTED_ISSUED_SVIDS_GATEWAY_POLICY: &str = "ah_executor_gateway_svid_lookup";
+
+/// The hosted gateway's policy on the platform-registered `commands` queue:
+/// `ALL`, scoped to the gateway login, `USING (true) WITH CHECK (true)`. Its
+/// privileges bound it further (SELECT, DELETE and UPDATE of
+/// [`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] only).
+pub const HOSTED_COMMANDS_GATEWAY_POLICY: &str = "ah_executor_gateway_dispatch";
+
+/// The `commands` columns the gateway may update: the claim, dispatch and
+/// result bookkeeping of [`crate::CommandStore`] (claim, `mark_sent`,
+/// terminal marks, `record_failure`, TTL dead-lettering and expired-claim
+/// reclaim). Sorted. The command's identity, organization, executor, fencing
+/// tuple, verb and payload are not among them.
+pub const HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS: [&str; 8] = [
+    "attempt_count",
+    "claim_deadline",
+    "claim_owner",
+    "completed_at",
+    "error_class",
+    "next_attempt_at",
+    "result",
+    "state",
+];
+
+/// Name of the hosted presence resolver: a SECURITY DEFINER function in
+/// `public`, owned by the platform schema-owner role, with a pinned
+/// `search_path` and EXECUTE granted only to the request role. It returns the
+/// `executor_gateways` rows bound to an issued SVID of the calling
+/// transaction's signed organization, and nothing without a signed
+/// organization. `ah-migrate` converges it and the real-hosted boot check in
+/// ah-rest-server refuses startup when its hardening drifts.
+pub const HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION: &str = "executor_gateway_presence";
+
+/// The presence resolver's result type as `pg_get_function_result` prints it:
+/// the connection-ownership columns only.
+pub const HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT: &str = "TABLE(cell_id text, executor_id text, \
+     owner_node text, epoch integer, lease_deadline text, svid_serial text)";
+
+/// The presence resolver's pinned `search_path` (`pg_catalog` first, so no
+/// object in `public` can shadow a built-in operator or function in its body).
+pub const HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH: &str = "pg_catalog, public";
+
+/// The presence resolver's exact SQL body, for the platform security schema
+/// `security_schema` (an already-quoted identifier).
+///
+/// A gateway row is returned only when its `svid_serial` names an
+/// `issued_svids` row for the row's own `executor_id` whose `tenant` is the
+/// signed organization. The organization predicate is explicit and is the
+/// boundary, not a convenience: the resolver runs as the schema-owner role,
+/// which the platform makes a member of the maintenance role, so the gated
+/// `ah_maintenance_read` policy on `issued_svids` applies to it and would
+/// otherwise open every organization's SVIDs to a caller that sets the
+/// `ah.maintenance` setting. Without a signed organization
+/// `current_org_id()` is NULL and nothing matches. Liveness, revocation,
+/// expiry and the team predicate are the caller's (see
+/// [`ExecutorGatewayStore::list_active_for_team_on`]), in the same signed
+/// transaction.
+pub fn hosted_executor_gateway_presence_body(security_schema: &str) -> String {
+    format!(
+        "
+    SELECT gateway.cell_id, gateway.executor_id, gateway.owner_node, gateway.epoch,
+           gateway.lease_deadline, gateway.svid_serial
+    FROM public.executor_gateways AS gateway
+    JOIN public.issued_svids AS svid
+      ON svid.serial_hex = gateway.svid_serial
+     AND svid.vm_id = gateway.executor_id
+    WHERE svid.tenant = {security_schema}.current_org_id()
+"
+    )
+}
+
+/// Every table privilege the hosted executor gateway exercises, as
+/// `(relation, privilege)`: node registration and heartbeat, connection
+/// ownership, the presented SVID's by-serial lookup, command claiming,
+/// dispatch bookkeeping and retention, and the capability inventory it
+/// replaces on `Hello` and clears on disconnect. `commands` UPDATE is
+/// column-scoped ([`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`]) and checked
+/// separately.
+const EXECUTOR_GATEWAY_TABLE_PRIVILEGES: [(&str, &str); 12] = [
+    ("server_nodes", "SELECT"),
+    ("server_nodes", "INSERT"),
+    ("server_nodes", "UPDATE"),
+    ("executor_gateways", "SELECT"),
+    ("executor_gateways", "INSERT"),
+    ("executor_gateways", "UPDATE"),
+    ("issued_svids", "SELECT"),
+    ("commands", "SELECT"),
+    ("commands", "DELETE"),
+    ("executor_features", "SELECT"),
+    ("executor_features", "INSERT"),
+    ("executor_features", "DELETE"),
+];
+
+/// Startup probe of the shared fleet database for the production executor
+/// gateway (`ah server executor-gateway`, `AH_GATEWAY_DATABASE_URL`).
+///
+/// It fails fast, before the gateway accepts a connection, when the login
+/// cannot run the gateway: every relation the gateway reads must exist in its
+/// current shape and be readable, and the login must hold every privilege the
+/// gateway later exercises ([`EXECUTOR_GATEWAY_TABLE_PRIVILEGES`] and UPDATE of
+/// each [`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] column). On a converged
+/// hosted catalog only the dedicated gateway login
+/// ([`hosted_executor_gateway_role`]) passes: the request role holds nothing on
+/// `server_nodes` or `executor_gateways`, and the session delivery worker and
+/// the platform worker hold nothing on the gateway's relations.
+///
+/// A SQLite database (the workstation access point) has no roles, so the probe
+/// is a no-op there.
+pub async fn verify_executor_gateway_database(database: &Database) -> crate::Result<()> {
+    if database.backend() != DatabaseBackend::Postgres {
+        return Ok(());
+    }
+    let pool = database.pool();
+    for statement in [
+        "SELECT node_id FROM server_nodes WHERE 1 = 0",
+        "SELECT executor_id, svid_serial FROM executor_gateways WHERE 1 = 0",
+        "SELECT serial_hex, tenant, revoked_at FROM issued_svids WHERE 1 = 0",
+        "SELECT command_id, org_id, state FROM commands WHERE 1 = 0",
+        "SELECT executor_id, org_id FROM executor_features WHERE 1 = 0",
+    ] {
+        sqlx::query(statement).execute(pool).await.map_err(|error| {
+            crate::Error::generic(format!(
+                "shared fleet database schema/permissions are not ready for the executor \
+                 gateway (`{statement}`): {error}"
+            ))
+        })?;
+    }
+    // `sqlx::Any` binds no arrays, so every privilege is its own probe; this
+    // runs once, at gateway startup.
+    let mut missing = Vec::new();
+    for (relation, privilege) in EXECUTOR_GATEWAY_TABLE_PRIVILEGES {
+        let held: bool = sqlx::query_scalar("SELECT has_table_privilege($1, $2)")
+            .bind(relation)
+            .bind(privilege)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| {
+                crate::Error::generic(format!(
+                    "inspect the executor gateway's {privilege} privilege on {relation}: {error}"
+                ))
+            })?;
+        if !held {
+            missing.push(format!("{privilege} on {relation}"));
+        }
+    }
+    for column in HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS {
+        let held: bool =
+            sqlx::query_scalar("SELECT has_column_privilege('commands', $1, 'UPDATE')")
+                .bind(column)
+                .fetch_one(pool)
+                .await
+                .map_err(|error| {
+                    crate::Error::generic(format!(
+                        "inspect the executor gateway's UPDATE privilege on commands.{column}: \
+                         {error}"
+                    ))
+                })?;
+        if !held {
+            missing.push(format!("UPDATE on commands.{column}"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(crate::Error::generic(format!(
+            "the shared fleet database login cannot run the executor gateway; it lacks {}. \
+             Connect AH_GATEWAY_DATABASE_URL as the dedicated executor-gateway login \
+             (`ah_executor_gateway`)",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
 
 /// A `executor_gateways` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,9 +277,9 @@ pub struct ExecutorGateway {
     pub owner_node: Option<String>,
     pub epoch: i64,
     pub lease_deadline: Option<String>,
-    /// Tenant authorized by the exact SVID on the current hosted connection.
-    pub org_id: Option<String>,
-    /// Exact issued-SVID serial on the current hosted connection.
+    /// Exact issued-SVID serial on the current connection: the row's tenant
+    /// binding. The organization it authorizes is that serial's
+    /// `issued_svids.tenant`.
     pub svid_serial: Option<String>,
 }
 
@@ -223,15 +455,15 @@ impl<'a> ExecutorGatewayStore<'a> {
     }
 
     /// Claim a hosted executor connection and bind the winning lease to the
-    /// exact active SVID authority used at the mTLS handshake. Placement only
-    /// considers these bound rows, never an unqualified executor id.
+    /// exact active SVID used at the mTLS handshake. Placement only considers
+    /// these bound rows, never an unqualified executor id, and derives the
+    /// organization from the bound serial's `issued_svids.tenant`.
     pub async fn claim_authorized(
         &self,
         cell_id: &str,
         executor_id: &str,
         node_id: &str,
         ttl_secs: i64,
-        org_id: &str,
         svid_serial: &str,
     ) -> GatewayResult<GatewayClaim> {
         let claim = self.claim(cell_id, executor_id, node_id, ttl_secs).await?;
@@ -240,14 +472,13 @@ impl<'a> ExecutorGatewayStore<'a> {
                 self.pool,
                 r#"
                 UPDATE executor_gateways
-                   SET org_id = ?, svid_serial = ?
+                   SET svid_serial = ?
                  WHERE cell_id = ? AND executor_id = ?
                    AND owner_node = ? AND epoch = ?
                 "#,
             )
             .await?;
             let affected = sqlx::query(&sql)
-                .bind(org_id)
                 .bind(svid_serial)
                 .bind(cell_id)
                 .bind(executor_id)
@@ -312,7 +543,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             r#"
             UPDATE executor_gateways
                SET owner_node = NULL, lease_deadline = NULL,
-                   org_id = NULL, svid_serial = NULL
+                   svid_serial = NULL
              WHERE cell_id = ? AND executor_id = ?
                AND owner_node = ? AND epoch = ?
             "#,
@@ -339,7 +570,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             self.pool,
             r#"
             SELECT cell_id, executor_id, owner_node, epoch, lease_deadline,
-                   org_id, svid_serial
+                   svid_serial
               FROM executor_gateways
              WHERE cell_id = ? AND executor_id = ?
             "#,
@@ -397,8 +628,12 @@ impl<'a> ExecutorGatewayStore<'a> {
     /// `team_id == None` no team refinement is applied (org-level selection sees
     /// every executor enrolled for the org).
     ///
-    /// Runs on a pooled connection with no org context; a hosted request uses
-    /// [`Self::active_for_team_on`] (see [`Self::list_active_for_team_on`]).
+    /// Runs on a pooled connection with no org context and reads the
+    /// `executor_gateways` relation directly: the local (SQLite) deployment and
+    /// privileged harnesses. On a converged hosted database the request role
+    /// holds no privilege on that relation, so this fails closed there; a
+    /// hosted request uses [`Self::active_for_team_on`] (see
+    /// [`Self::list_active_for_team_on`]).
     pub async fn active_for_team(
         &self,
         cell_id: &str,
@@ -408,15 +643,19 @@ impl<'a> ExecutorGatewayStore<'a> {
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
         let mut conn = self.pool.acquire().await?;
-        Self::active_for_team_on(
+        Ok(Self::query_active_for_team_on(
             &mut conn,
+            GatewayRows::Relation,
             cell_id,
             org_id,
             team_id,
             now_unix,
             requested_executor_id,
+            true,
         )
-        .await
+        .await?
+        .into_iter()
+        .next())
     }
 
     /// [`Self::active_for_team`] on a caller-owned connection, normally the
@@ -431,8 +670,10 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
+        let rows = GatewayRows::for_connection(conn);
         Ok(Self::query_active_for_team_on(
             conn,
+            rows,
             cell_id,
             org_id,
             team_id,
@@ -463,7 +704,8 @@ impl<'a> ExecutorGatewayStore<'a> {
     /// optional active team, using the exact same durable placement predicates
     /// as [`Self::active_for_team`].
     ///
-    /// Runs on a pooled connection with no org context; a hosted request uses
+    /// Runs on a pooled connection with no org context and reads the relation
+    /// directly, like [`Self::active_for_team`]; a hosted request uses
     /// [`Self::list_active_for_team_on`].
     pub async fn list_active_for_team(
         &self,
@@ -473,22 +715,37 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
     ) -> GatewayResult<Vec<ExecutorGateway>> {
         let mut conn = self.pool.acquire().await?;
-        Self::list_active_for_team_on(&mut conn, cell_id, org_id, team_id, now_unix).await
+        Self::query_active_for_team_on(
+            &mut conn,
+            GatewayRows::Relation,
+            cell_id,
+            org_id,
+            team_id,
+            now_unix,
+            None,
+            false,
+        )
+        .await
     }
 
     /// [`Self::list_active_for_team`] on a caller-owned connection, normally the
     /// requesting organization's signed transaction
     /// ([`crate::Database::begin_tenant_tx`]).
     ///
-    /// The team predicate reads `executor_team_authorizations`, which is under
-    /// forced tenant row-level security on the hosted backend: on a bare
-    /// request-pool connection it is empty, so an executor authorized into the
-    /// active team by an authorization row is never selected. In the signed
-    /// transaction it holds exactly the org's rows. Every query of the
+    /// On the hosted (PostgreSQL) backend the gateway rows come from the
+    /// SECURITY DEFINER presence resolver
+    /// [`HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`]: the request role holds no
+    /// privilege on `executor_gateways`, and the resolver returns only the rows
+    /// bound to an issued SVID of the transaction's signed organization, so an
+    /// unsigned connection sees none. `issued_svids` is under forced tenant
+    /// row-level security keyed on `tenant`, and the team predicate reads
+    /// `executor_team_authorizations`, forced on `org_id`: in the signed
+    /// transaction each holds exactly the org's rows. Every query of the
     /// selection (the database clock included) runs on `conn`, and the org is
-    /// also an explicit predicate on the gateway lease and on the issued SVID
-    /// (`issued_svids.tenant`), so the answer does not depend on row security
-    /// and stays the same once `issued_svids` itself is forced.
+    /// also an explicit predicate on the issued SVID (`issued_svids.tenant`)
+    /// and on the authorization, so the answer does not depend on row security
+    /// alone. Locally (SQLite) the same predicates read `executor_gateways`
+    /// directly.
     pub async fn list_active_for_team_on(
         conn: &mut sqlx::AnyConnection,
         cell_id: &str,
@@ -496,11 +753,15 @@ impl<'a> ExecutorGatewayStore<'a> {
         team_id: Option<&str>,
         now_unix: i64,
     ) -> GatewayResult<Vec<ExecutorGateway>> {
-        Self::query_active_for_team_on(conn, cell_id, org_id, team_id, now_unix, None, false).await
+        let rows = GatewayRows::for_connection(conn);
+        Self::query_active_for_team_on(conn, rows, cell_id, org_id, team_id, now_unix, None, false)
+            .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn query_active_for_team_on(
         conn: &mut sqlx::AnyConnection,
+        rows: GatewayRows,
         cell_id: &str,
         org_id: &str,
         team_id: Option<&str>,
@@ -520,7 +781,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                                    SELECT 1
                                     FROM executor_team_authorizations a
                                     WHERE a.executor_id = g.executor_id
-                                      AND CAST(a.org_id AS TEXT) = CAST(g.org_id AS TEXT)
+                                      AND CAST(a.org_id AS TEXT) = ?
                                       AND a.team_id = ?
                                )
                           )"#
@@ -533,24 +794,24 @@ impl<'a> ExecutorGatewayStore<'a> {
             ""
         };
         let limit_clause = if limit_one { " LIMIT 1" } else { "" };
+        let relation = rows.relation();
         let sql = portable_conn(
             conn,
             &format!(
                 r#"
                 SELECT g.cell_id, g.executor_id, g.owner_node, g.epoch, g.lease_deadline,
-                       g.org_id, g.svid_serial
-                  FROM executor_gateways g
+                       g.svid_serial
+                  FROM {relation} g
                  WHERE g.cell_id = ?
                    AND g.owner_node IS NOT NULL
                    AND g.lease_deadline IS NOT NULL
                    AND g.lease_deadline > ?
-                   AND g.org_id = ?
                    AND g.svid_serial IS NOT NULL
                    AND EXISTS (
                        SELECT 1
                         FROM issued_svids s
                         WHERE s.vm_id = g.executor_id
-                          AND CAST(s.tenant AS TEXT) = CAST(g.org_id AS TEXT)
+                          AND s.tenant = ?
                           AND s.serial_hex = g.svid_serial
                           AND s.revoked_at IS NULL
                           AND s.expires_at > ?
@@ -564,7 +825,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         );
         let mut query = sqlx::query(&sql).bind(cell_id).bind(&now).bind(org_id).bind(now_unix);
         if let Some(team_id) = team_id {
-            query = query.bind(team_id).bind(team_id);
+            query = query.bind(team_id).bind(org_id).bind(team_id);
         }
         if let Some(executor_id) = requested_executor_id {
             query = query.bind(executor_id);
@@ -579,7 +840,7 @@ impl<'a> ExecutorGatewayStore<'a> {
             self.pool,
             r#"
             SELECT cell_id, executor_id, owner_node, epoch, lease_deadline,
-                   org_id, svid_serial
+                   svid_serial
               FROM executor_gateways
              WHERE owner_node = ?
              ORDER BY executor_id
@@ -615,6 +876,37 @@ impl<'a> ExecutorGatewayStore<'a> {
     }
 }
 
+/// Where [`ExecutorGatewayStore::query_active_for_team_on`] reads the gateway
+/// rows from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatewayRows {
+    /// The `executor_gateways` relation itself (SQLite, and privileged
+    /// connections on a genesis-only PostgreSQL database).
+    Relation,
+    /// The hosted presence resolver
+    /// [`HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`].
+    PresenceResolver,
+}
+
+impl GatewayRows {
+    /// The resolver on PostgreSQL, the relation on SQLite.
+    fn for_connection(conn: &mut sqlx::AnyConnection) -> Self {
+        if conn_is_postgres(conn) {
+            Self::PresenceResolver
+        } else {
+            Self::Relation
+        }
+    }
+
+    /// The FROM item the selection reads, before its `g` alias.
+    fn relation(self) -> String {
+        match self {
+            Self::Relation => "executor_gateways".to_string(),
+            Self::PresenceResolver => format!("{HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION}()"),
+        }
+    }
+}
+
 fn row_to_gateway(row: &sqlx::any::AnyRow) -> GatewayResult<ExecutorGateway> {
     Ok(ExecutorGateway {
         cell_id: row.try_get("cell_id")?,
@@ -622,7 +914,6 @@ fn row_to_gateway(row: &sqlx::any::AnyRow) -> GatewayResult<ExecutorGateway> {
         owner_node: row.try_get("owner_node")?,
         epoch: row.try_get("epoch")?,
         lease_deadline: row.try_get("lease_deadline")?,
-        org_id: row.try_get("org_id")?,
         svid_serial: row.try_get("svid_serial")?,
     })
 }
@@ -702,15 +993,49 @@ mod tests {
         assert_eq!(thief.owner_node.as_deref(), Some("g1"));
     }
 
+    /// Production keeps the readable gateway login name; fixtures get a
+    /// bounded, per-worker-role name distinct from the delivery worker's, and
+    /// an unsafe identifier is refused before it reaches SQL.
+    #[test]
+    fn hosted_executor_gateway_role_is_stable_bounded_and_distinct() {
+        assert_eq!(
+            hosted_executor_gateway_role("ah_worker").unwrap(),
+            "ah_executor_gateway"
+        );
+        let fixture = hosted_executor_gateway_role("m0b_worker_1234").unwrap();
+        assert!(fixture.starts_with("ah_executor_gateway_") && fixture.len() <= 63);
+        assert_ne!(
+            fixture,
+            crate::hosted_session_delivery_worker_role("m0b_worker_1234").unwrap()
+        );
+        assert_ne!(
+            fixture,
+            hosted_executor_gateway_role("m0b_worker_5678").unwrap()
+        );
+        for unsafe_role in ["", "ah-worker", "ah_worker; DROP ROLE x", "\"quoted\""] {
+            assert!(
+                hosted_executor_gateway_role(unsafe_role).is_err(),
+                "{unsafe_role:?}"
+            );
+        }
+    }
+
+    /// The presence resolver's body names the security schema it is given
+    /// and scopes every row to the signed organization through the bound SVID.
+    #[test]
+    fn presence_resolver_body_joins_the_bound_svid_of_the_signed_org() {
+        let body = hosted_executor_gateway_presence_body("\"ah_security\"");
+        assert!(body.contains("ON svid.serial_hex = gateway.svid_serial"));
+        assert!(body.contains("AND svid.vm_id = gateway.executor_id"));
+        assert!(body.contains("WHERE svid.tenant = \"ah_security\".current_org_id()"));
+    }
+
     #[tokio::test]
     async fn tenant_placement_requires_live_gateway_and_active_svid() {
         let db = Database::open_in_memory().await.unwrap();
         ServerNodeStore::new(db.pool()).register("g1", "v", "e").await.unwrap();
         let gateways = ExecutorGatewayStore::new(db.pool());
-        gateways
-            .claim_authorized("c", "exec-a", "g1", 300, "tenant-a", "01")
-            .await
-            .unwrap();
+        gateways.claim_authorized("c", "exec-a", "g1", 300, "01").await.unwrap();
         IssuedSvidStore::new(db.pool())
             .record_issued(&IssuedSvidRow {
                 serial_hex: "01".to_string(),
@@ -733,7 +1058,6 @@ mod tests {
             .unwrap()
             .expect("active tenant executor");
         assert_eq!(selected.executor_id, "exec-a");
-        assert_eq!(selected.org_id.as_deref(), Some("tenant-a"));
         assert_eq!(selected.svid_serial.as_deref(), Some("01"));
         assert!(
             gateways

@@ -1700,13 +1700,14 @@ exact SVID the gateway validated at the handshake (never the cleartext
 under forced tenant row-level security keyed on it: placement and the
 placement dry run read it only inside the requesting organization's
 signed transaction, the request role may only read it, and the executor
-gateway writes it through one cross-organization policy. That policy is
-held for now by the product delivery worker role, which the hosted
-gateway cannot run as (its startup probe reads `server_nodes`,
-`executor_gateways` and `issued_svids`): hosted inventory writes work
-only once the dedicated gateway role
-([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways))
-takes the policy over. A single-user (SQLite) installation leaves the
+gateway writes it through one cross-organization policy scoped to its
+dedicated database login, `ah_executor_gateway`
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)).
+The gateway replaces and clears only the rows stamped with the
+organization of the SVID its connection presented: an executor id is not
+unique across organizations (an attested cloud instance id is the
+provider's), so one organization's executor can never erase or overwrite
+another's inventory. A single-user (SQLite) installation leaves the
 column nullable and does not filter on it.
 
 #### Verification points

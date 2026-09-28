@@ -26,11 +26,16 @@
 //!
 //! * the executor gateway writes through a cross-organization policy for
 //!   exactly that (it cannot sign an org context, and one connection's
-//!   `Hello` names the org it serves). The policy is held for now by the
-//!   product delivery worker role; the hosted gateway cannot run as that role
-//!   (its startup probe reads `server_nodes`, `executor_gateways` and
-//!   `issued_svids`), so hosted inventory writes work only once the dedicated
-//!   gateway role exists and takes the policy over;
+//!   `Hello` names the org it serves), scoped to the dedicated
+//!   executor-gateway login ([`crate::hosted_executor_gateway_role`]). Its
+//!   replace and clear delete only the rows of the organization it stamps
+//!   ([`ExecutorFeaturesStore::replace_features_for_org`],
+//!   [`ExecutorFeaturesStore::clear_for_executor_of_org`]): an executor id
+//!   is not globally unique (an attested cloud instance id is chosen by the
+//!   provider, not namespaced by the organization), so an executor of one
+//!   organization can never erase or overwrite another organization's
+//!   inventory under the same id — the insert collides on the primary key and
+//!   fails instead;
 //! * request traffic may only read, and only inside the requesting
 //!   organization's signed transaction
 //!   ([`crate::Database::begin_tenant_tx`]), so its readers take a caller-owned
@@ -79,10 +84,18 @@ use crate::{Error, Result};
 
 /// The hosted cross-organization policy through which the executor gateway
 /// writes `executor_features`. `ah-migrate` converges it and the hosted boot
-/// posture check asserts it; request traffic never matches it. It is scoped
-/// for now to the product delivery worker role, an interim holder until the
-/// dedicated gateway role exists (see the module docs).
+/// posture check asserts it; request traffic never matches it. It is scoped to
+/// the dedicated executor-gateway login
+/// ([`crate::hosted_executor_gateway_role`]) and nothing else.
 pub const HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY: &str = "ah_gateway_inventory";
+
+/// Delete one executor's rows stamped with one organization, and its legacy
+/// unstamped rows. The organization comparison is textual: `org_id` is UUID on
+/// the hosted backend and TEXT locally. Hosted rows are never unstamped (the
+/// column is NOT NULL there); locally the rows written before the column
+/// existed are NULL and belong to the one local fleet.
+const DELETE_EXECUTOR_ROWS_OF_ORG: &str = "DELETE FROM executor_features \
+     WHERE executor_id = ? AND (org_id IS NULL OR CAST(org_id AS TEXT) = ?)";
 
 /// Database operations for the `executor_features` table.
 ///
@@ -128,6 +141,11 @@ impl<'a> ExecutorFeaturesStore<'a> {
     /// calls on `Hello`: on the hosted backend the stamp is the row's tenant
     /// key, so only that organization's signed transactions can see the
     /// inventory (see the module docs).
+    ///
+    /// Only this organization's rows (and legacy unstamped local rows) are
+    /// replaced. A row another organization stamped for the same executor id
+    /// survives, and inserting over it fails on the primary key, so the call
+    /// fails rather than overwrite a foreign inventory.
     pub async fn replace_features_for_org(
         &self,
         executor_id: &str,
@@ -147,11 +165,19 @@ impl<'a> ExecutorFeaturesStore<'a> {
 
         // The DELETE is the transaction's first statement, so a SQLite writer
         // takes the write lock before it reads anything.
-        let delete = portable_conn(
-            &mut tx,
-            "DELETE FROM executor_features WHERE executor_id = ?",
-        );
-        sqlx::query(&delete).bind(executor_id).execute(&mut *tx).await?;
+        match org_id {
+            Some(org_id) => {
+                let delete = portable_conn(&mut tx, DELETE_EXECUTOR_ROWS_OF_ORG);
+                sqlx::query(&delete).bind(executor_id).bind(org_id).execute(&mut *tx).await?;
+            }
+            None => {
+                let delete = portable_conn(
+                    &mut tx,
+                    "DELETE FROM executor_features WHERE executor_id = ?",
+                );
+                sqlx::query(&delete).bind(executor_id).execute(&mut *tx).await?;
+            }
+        }
 
         // `org_id` is UUID on the hosted backend and TEXT locally; a text
         // parameter is not assignable to a UUID column.
@@ -291,6 +317,9 @@ impl<'a> ExecutorFeaturesStore<'a> {
     /// executor without the operator having to wait for a TTL.
     ///
     /// Idempotent: clearing an executor with no rows is a no-op success.
+    ///
+    /// Unqualified by organization, for local single-user callers; the
+    /// executor gateway clears through [`Self::clear_for_executor_of_org`].
     pub async fn clear_for_executor(&self, executor_id: &str) -> Result<()> {
         let sql = portable(
             self.pool,
@@ -298,6 +327,19 @@ impl<'a> ExecutorFeaturesStore<'a> {
         )
         .await?;
         sqlx::query(&sql).bind(executor_id).execute(self.pool).await?;
+        Ok(())
+    }
+
+    /// [`Self::clear_for_executor`] limited to the rows stamped with `org_id`
+    /// (and legacy unstamped local rows). This is what the executor gateway
+    /// calls when a connection closes: it clears the inventory of the
+    /// organization whose SVID that connection presented and nothing another
+    /// organization stamped under the same executor id.
+    ///
+    /// Idempotent: clearing an executor with no rows is a no-op success.
+    pub async fn clear_for_executor_of_org(&self, executor_id: &str, org_id: &str) -> Result<()> {
+        let sql = portable(self.pool, DELETE_EXECUTOR_ROWS_OF_ORG).await?;
+        sqlx::query(&sql).bind(executor_id).bind(org_id).execute(self.pool).await?;
         Ok(())
     }
 

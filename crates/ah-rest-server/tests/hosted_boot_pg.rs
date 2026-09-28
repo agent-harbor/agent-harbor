@@ -202,6 +202,7 @@ fn postgres_url() -> Option<String> {
 
 const TEST_JWT_SECRET: &str = "hosted-boot-pg-test-secret-long-enough-for-hmac-256-bits";
 const TEST_WORKER_PASSWORD: &str = "ah_worker_test_pw";
+const TEST_GATEWAY_PASSWORD: &str = "ah_executor_gateway_test_pw";
 
 fn trusted_jwt() -> JwtConfig {
     JwtConfig {
@@ -262,14 +263,7 @@ async fn seed_live_byo_gateway(
         .await
         .expect("record live BYO executor SVID");
     let claim = ExecutorGatewayStore::new(pool)
-        .claim_authorized(
-            DEFAULT_CELL_ID,
-            executor_id,
-            gateway_id,
-            300,
-            org_id,
-            serial,
-        )
+        .claim_authorized(DEFAULT_CELL_ID, executor_id, gateway_id, 300, serial)
         .await
         .expect("claim live BYO executor gateway");
     assert!(claim.claimed, "fresh BYO gateway claim must win");
@@ -548,6 +542,40 @@ async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgName
     .expect("make the exact worker role a direct restricted login");
 
     url_with_login(url, &delivery_worker, TEST_WORKER_PASSWORD)
+}
+
+/// Give the product-owned executor-gateway role (`ah-migrate` creates it as a
+/// LOGIN role without a credential) a password, exactly as a deployment
+/// provisions `AH_GATEWAY_DATABASE_URL` out of band, and return its URL.
+async fn prepare_executor_gateway_login(admin: &AnyPool, url: &str, names: &PgNames) -> String {
+    let gateway = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .expect("derive product executor gateway role");
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {gateway} PASSWORD '{password}'; \
+         ALTER ROLE {gateway} SET search_path = {schema}, public;",
+        password = TEST_GATEWAY_PASSWORD,
+        schema = names.schema,
+    ))
+    .execute(admin)
+    .await
+    .expect("give the executor gateway login a credential");
+    url_with_login(url, &gateway, TEST_GATEWAY_PASSWORD)
+}
+
+/// Run the executor gateway's real startup probe
+/// ([`ah_local_db::verify_executor_gateway_database`], what
+/// `ah server executor-gateway` runs on `AH_GATEWAY_DATABASE_URL`) as `url`'s
+/// login, and render the verdict.
+async fn gateway_startup_probe(url: &str) -> String {
+    let database = Database::connect_existing_postgres(url, &PoolConfig::default())
+        .await
+        .expect("connect a login to the converged fleet database");
+    let verdict = match ah_local_db::verify_executor_gateway_database(&database).await {
+        Ok(()) => "ok".to_string(),
+        Err(error) => format!("refused: {error}"),
+    };
+    database.pool().close().await;
+    verdict
 }
 
 /// Assert the platform migration interpreted the authentic product catalog via
@@ -977,7 +1005,7 @@ async fn aborted_hosted_fixture_does_not_poison_the_shared_crypto_executor() {
     assert!(
         recorded.iter().any(|line| line.starts_with("pre_abort_roles=")
             && aborted_roles.iter().all(|role| line.contains(role))),
-        "the doomed fixture must really have created all six cluster-global roles; \
+        "the doomed fixture must really have created all seven cluster-global roles; \
          evidence={recorded:?}; log={}",
         log.path.display()
     );
@@ -2219,6 +2247,46 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     assert_eq!(worker_identity, delivery_worker);
     assert_ne!(request_identity, worker_identity);
 
+    // Batch 11: the real executor-gateway startup probe accepts only the
+    // dedicated gateway login. Before it, no serving login could run the
+    // hosted gateway: the request role passed the read probe but could write
+    // no inventory, and the delivery worker could not read `server_nodes`,
+    // `executor_gateways` or `issued_svids`.
+    let gateway_url = prepare_executor_gateway_login(&admin, &url, &names).await;
+    let probes = [
+        ("request", gateway_startup_probe(&request_url).await),
+        ("delivery worker", gateway_startup_probe(&worker_url).await),
+        (
+            "executor gateway",
+            gateway_startup_probe(&gateway_url).await,
+        ),
+    ];
+    log.record(format!("gateway startup probes={probes:#?}"));
+    assert!(
+        probes[0].1.starts_with("refused:") && probes[0].1.contains("server_nodes"),
+        "the request login must not run the executor gateway: {probes:?}"
+    );
+    assert!(
+        probes[1].1.starts_with("refused:") && probes[1].1.contains("server_nodes"),
+        "the delivery worker login must not run the executor gateway: {probes:?}"
+    );
+    assert_eq!(
+        probes[2].1, "ok",
+        "the dedicated gateway login must pass the startup probe"
+    );
+    let gateway_db = Database::connect_existing_postgres(&gateway_url, &PoolConfig::default())
+        .await
+        .expect("connect as the executor gateway login");
+    let gateway = gateway_db.pool().clone();
+    let gateway_identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&gateway)
+        .await
+        .expect("read restricted gateway identity");
+    assert_eq!(
+        gateway_identity,
+        ah_local_db::hosted_executor_gateway_role(&names.worker).expect("derive gateway role")
+    );
+
     let seed = schema_pool(&url, &names).await;
     let email = format!("hosted-byo-command-{}@example.test", uniq());
     let user_id = create_user(&seed, &email).await;
@@ -2236,16 +2304,64 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     .await;
     let executor_id = format!("hosted-byo-executor-{}", uniq());
     let gateway_id = format!("hosted-byo-gateway-{}", uniq());
-    seed_live_byo_gateway(
-        &seed,
-        &executor_id,
-        &gateway_id,
-        &org_id,
-        &team_id,
-        &format!("c0ffee{}", uniq()),
-    )
-    .await;
+    let serial = format!("c0ffee{}", uniq());
+    // The enrollment service issued the executor's SVID for the org (seeded
+    // here; the signed issuance path is covered in
+    // `draft_store_request_role_pg`).
+    let now = chrono::Utc::now().timestamp();
+    IssuedSvidStore::new(&seed)
+        .record_issued(&IssuedSvidRow {
+            serial_hex: serial.clone(),
+            tenant: org_id.clone(),
+            team_id: Some(team_id.clone()),
+            owner_user_id: None,
+            project: None,
+            vm_id: executor_id.clone(),
+            spiffe_id: format!("spiffe://executors.agentharbor.test/ah/executor/{executor_id}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+        })
+        .await
+        .expect("record the executor's issued SVID");
     seed.close().await;
+
+    // Everything the gateway does on an executor connection, as the gateway
+    // login: register its node, look up the presented serial (any org's, by
+    // serial, before it knows the org), claim the connection bound to that
+    // serial, and write the executor's inventory stamped with the SVID's own
+    // organization.
+    ServerNodeStore::new(&gateway)
+        .register(
+            &gateway_id,
+            "hosted-byo-gateway",
+            &format!("internal-{gateway_id}"),
+        )
+        .await
+        .expect("the gateway login registers its node");
+    let presented = IssuedSvidStore::new(&gateway)
+        .get_by_serial(&serial)
+        .await
+        .expect("the gateway login looks up the presented serial")
+        .expect("the presented serial is registered");
+    assert_eq!(
+        presented.tenant, org_id,
+        "the SVID names the executor's org"
+    );
+    assert_eq!(presented.vm_id, executor_id);
+    let claim = ExecutorGatewayStore::new(&gateway)
+        .claim_authorized(DEFAULT_CELL_ID, &executor_id, &gateway_id, 300, &serial)
+        .await
+        .expect("the gateway login claims the executor connection");
+    assert!(claim.claimed, "fresh BYO gateway claim must win");
+    ah_local_db::ExecutorFeaturesStore::new(&gateway)
+        .replace_features_for_org(
+            &executor_id,
+            &presented.tenant,
+            &[placement_feature("os.linux")],
+        )
+        .await
+        .expect("the gateway login writes the SVID-stamped inventory");
 
     // A raw request-role operation has table DML but no signed organization
     // transaction. Preserve the exact O18 failure as a negative control: FORCE
@@ -2406,13 +2522,15 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     let task_id = created.task_id;
     let session_id = created.session_ids[0].clone();
 
-    let commands = CommandStore::new(&worker);
+    // The gateway login claims and completes the command the session
+    // workflow enqueued through the delivery worker.
+    let commands = CommandStore::new(&gateway);
     let claimed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(command) = commands
                 .claim_next_for(&gateway_id, std::slice::from_ref(&executor_id), 60)
                 .await
-                .expect("restricted worker claims hosted command")
+                .expect("restricted gateway login claims hosted command")
             {
                 break command;
             }
@@ -2420,7 +2538,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
         }
     })
     .await
-    .expect("hosted background router must enqueue a command through the worker pool");
+    .expect("hosted background router must enqueue a command the gateway login can claim");
     log.record(format!(
         "claimed command={} executor={} org={} attempt={}",
         claimed.command_id, claimed.executor_id, claimed.org_id, claimed.attempt_count
@@ -2653,12 +2771,26 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
         claimed.command_id
     ));
 
+    let inventory: Vec<String> = sqlx::query_scalar(
+        "SELECT executor_id || ':' || org_id::text || ':' || feature_name \
+         FROM executor_features ORDER BY 1",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("read the gateway-written inventory");
+    assert_eq!(
+        inventory,
+        vec![format!("{executor_id}:{org_id}:os.linux")],
+        "the gateway login's inventory must be stamped with the SVID's org"
+    );
+
     shutdown_tx.send(()).expect("signal production server shutdown");
     server_handle
         .await
         .expect("hosted server task joins")
         .expect("production structured shutdown succeeds");
     worker.close().await;
+    gateway.close().await;
     teardown(&admin, &names).await;
     admin.close().await;
     fixture.release().await;
@@ -7097,12 +7229,9 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
     let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
     let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
     let raw_request = admin_pool(&request_url).await;
-    // The delivery worker login, the interim holder of the gateway inventory
-    // policy (the synthetic command consumer of
-    // `real_hosted_byo_task_command_roundtrip_uses_restricted_roles` uses it
-    // too). The real gateway cannot start as it; a dedicated gateway role
-    // takes the policy over.
-    let gateway = admin_pool(&worker_url).await;
+    // The dedicated executor-gateway login, the only holder of the gateway
+    // inventory policy.
+    let gateway = admin_pool(&prepare_executor_gateway_login(&admin, &url, &names).await).await;
 
     let seed = schema_pool(&url, &names).await;
     let suffix = uniq();
@@ -7571,14 +7700,7 @@ async fn seed_live_team_gateway(
         .await
         .expect("record live BYO executor SVID");
     let claim = ExecutorGatewayStore::new(pool)
-        .claim_authorized(
-            DEFAULT_CELL_ID,
-            executor_id,
-            &gateway_id,
-            300,
-            org_id,
-            &serial,
-        )
+        .claim_authorized(DEFAULT_CELL_ID, executor_id, &gateway_id, 300, &serial)
         .await
         .expect("claim live BYO executor gateway");
     assert!(claim.claimed, "fresh BYO gateway claim must win");

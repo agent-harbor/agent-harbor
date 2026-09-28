@@ -696,6 +696,32 @@ shard_id)` accepted-epoch state) and rejects any command under a retired
     across the split rejects a buffered old-`shard_id` command on reconnect and
     accepts work only under the new `(cell_id, shard_id)`.
 
+**Gateway database principal (hosted).** The gateway pool connects to the
+shared database as its own product-owned login, `ah_executor_gateway`
+(`AH_GATEWAY_DATABASE_URL`), never as the HTTP request role or a background
+worker. `ah-migrate` creates it with every privileged attribute disabled and
+no parent role — in particular not the platform worker, whose
+cross-organization authority spans sessions, tasks, channel secrets and tenant
+data keys — and grants it exactly the control plane it runs: `server_nodes`
+(register and heartbeat), `executor_gateways` (ensure, claim, renew,
+release), read-only `issued_svids` lookups of the serial a connection
+presents, `commands` claiming (SELECT, DELETE for retention, and UPDATE of the
+claim/result columns only — it never enqueues and cannot retarget a command),
+and `executor_features` writes stamped with the organization of the SVID it
+validated. `executor_gateways` is pure control plane: it carries no
+organization or team column, the request role holds no privilege on it, and
+the tenant binding of a connection is its `svid_serial`, whose
+`issued_svids.tenant` is the authority. Hosted placement and the executor
+inventory read the rows of their own organization through a SECURITY DEFINER
+presence resolver (`executor_gateway_presence()`), inside the requesting
+organization's signed transaction; `issued_svids` itself is forced
+row-level security keyed on `tenant`. The gateway's policies on the
+forced-RLS relations it shares with tenant traffic are constant `true`, so the
+tenant predicate (whose signed-context verifier only the request, worker and
+maintenance roles may execute) is folded out of the gateway's plans. The
+hosted REST server refuses to boot when any of this posture drifts, and the
+gateway itself refuses to start on a login that lacks it.
+
 **Command delivery — durable queue between session workflows and gateways.** A
 session workflow enqueues a `commands` row (idempotent on `command_id`); the
 gateway that owns the target executor's connection consumes it (`FOR

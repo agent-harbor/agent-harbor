@@ -922,11 +922,13 @@ pub async fn self_enroll(
     }
 
     // ---- Idempotency. A valid SVID already outstanding for this
-    // `(tenant, device_id)` means the machine is already enrolled.
-    let svid_store = IssuedSvidStore::new(service.db.pool());
+    // `(tenant, device_id)` means the machine is already enrolled. The lookup
+    // runs in the org's signed transaction: on the hosted backend
+    // `issued_svids` is forced row-level security keyed on `tenant`, and an
+    // unsigned read would see no outstanding identity and mint again.
     let now_unix = chrono::Utc::now().timestamp();
     let outstanding =
-        match svid_store.latest_valid_for_tenant_and_vm(&org_id, &executor_id, now_unix).await {
+        match latest_valid_svid_in_org(&service, &org_id, &executor_id, now_unix).await {
             Ok(outstanding) => outstanding,
             Err(error) => {
                 warn!(error = %error, "failed to look up the outstanding executor identity");
@@ -1361,10 +1363,7 @@ pub async fn revoke_executor(
     };
     let org_id = tenant_ctx.org_id().as_ref();
     let revoked_at = chrono::Utc::now().timestamp();
-    let revoked = match IssuedSvidStore::new(service.db.pool())
-        .revoke_by_tenant_and_vm(org_id, &executor_id, revoked_at)
-        .await
-    {
+    let revoked = match revoke_svids_in_org(&service, org_id, &executor_id, revoked_at).await {
         Ok(revoked) => revoked,
         Err(error) => {
             warn!(error = %error, "failed to revoke BYO executor SVIDs");
@@ -1907,6 +1906,54 @@ async fn bind_aws_proof(
     consume_single_use(service, &key, store_exp, instance_id).await
 }
 
+/// Record one issued SVID in the signed transaction of its own organization
+/// (`row.tenant`). On the hosted backend `issued_svids` is forced row-level
+/// security keyed on `tenant`: the request role may write a row only for the
+/// organization its transaction is signed for, and the organization here is
+/// the server-verified one (the bootstrap token's claim or the attested
+/// document), never the redeeming request's.
+async fn record_issued_in_org(
+    service: &EnrollmentService,
+    row: &IssuedSvidRow,
+) -> ah_local_db::Result<()> {
+    let mut tx = service.db.begin_tenant_tx(&row.tenant).await?;
+    IssuedSvidStore::record_issued_on(&mut tx, row).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// [`IssuedSvidStore::latest_valid_for_tenant_and_vm_on`] in `org_id`'s signed
+/// transaction.
+async fn latest_valid_svid_in_org(
+    service: &EnrollmentService,
+    org_id: &str,
+    vm_id: &str,
+    now_unix: i64,
+) -> ah_local_db::Result<Option<IssuedSvidRow>> {
+    let mut tx = service.db.begin_tenant_tx(org_id).await?;
+    let outstanding =
+        IssuedSvidStore::latest_valid_for_tenant_and_vm_on(&mut tx, org_id, vm_id, now_unix)
+            .await?;
+    tx.commit().await?;
+    Ok(outstanding)
+}
+
+/// [`IssuedSvidStore::revoke_by_tenant_and_vm_on`] in `org_id`'s signed
+/// transaction: another organization's executor id matches no row.
+async fn revoke_svids_in_org(
+    service: &EnrollmentService,
+    org_id: &str,
+    vm_id: &str,
+    revoked_at_unix: i64,
+) -> ah_local_db::Result<u64> {
+    let mut tx = service.db.begin_tenant_tx(org_id).await?;
+    let revoked =
+        IssuedSvidStore::revoke_by_tenant_and_vm_on(&mut tx, org_id, vm_id, revoked_at_unix)
+            .await?;
+    tx.commit().await?;
+    Ok(revoked)
+}
+
 async fn issue_svid_for(
     service: EnrollmentService,
     vm_id: &str,
@@ -1929,7 +1976,6 @@ async fn issue_svid_for(
     };
 
     let now_unix = chrono::Utc::now().timestamp();
-    let svid_store = IssuedSvidStore::new(service.db.pool());
     let row = IssuedSvidRow {
         serial_hex: issued.serial_hex.clone(),
         tenant: org_id.to_string(),
@@ -1945,7 +1991,7 @@ async fn issue_svid_for(
         expires_at: issued.not_after_unix,
         revoked_at: None,
     };
-    if let Err(e) = svid_store.record_issued(&row).await {
+    if let Err(e) = record_issued_in_org(&service, &row).await {
         warn!(error = %e, "failed to persist issued SVID row");
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2143,13 +2189,23 @@ pub struct EnrollResponseSchema {
 /// M13 we accept a serial in the request body so the bootstrap-token
 /// path's tests can exercise the same code path. A follow-up
 /// milestone will switch to TLS-binding.
+///
+/// The lookup and the new issuance are one transaction signed for `tenant`,
+/// the organization of the identity being rotated: on the hosted backend
+/// `issued_svids` is forced row-level security keyed on `tenant`, so another
+/// organization's serial reads as unknown and the new row can only be
+/// written for `tenant`.
 pub async fn rotate_svid_by_serial(
     service: &EnrollmentService,
+    tenant: &str,
     serial_hex: &str,
 ) -> Result<Arc<crate::enrollment::svid::IssuedSvid>, RotationError> {
-    let svid_store = IssuedSvidStore::new(service.db.pool());
-    let record = svid_store
-        .get_by_serial(serial_hex)
+    let mut tx = service
+        .db
+        .begin_tenant_tx(tenant)
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?;
+    let record = IssuedSvidStore::get_by_serial_for_tenant_on(&mut tx, tenant, serial_hex)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?
         .ok_or(RotationError::UnknownSerial)?;
@@ -2181,10 +2237,10 @@ pub async fn rotate_svid_by_serial(
         expires_at: svid.not_after_unix,
         revoked_at: None,
     };
-    svid_store
-        .record_issued(&row)
+    IssuedSvidStore::record_issued_on(&mut tx, &row)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?;
+    tx.commit().await.map_err(|e| RotationError::Internal(e.to_string()))?;
     Ok(svid)
 }
 

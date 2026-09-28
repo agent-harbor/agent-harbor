@@ -71,7 +71,7 @@ type SignedRequestTenantRelationPosture = (
 /// schema owner, exact pinned search path, exact shape (plain STABLE SQL
 /// function, not leakproof, exact arguments and result), exact body, exact
 /// direct ACL (request EXECUTE only, no PUBLIC), exact effective EXECUTE.
-type ShareGrantResolverPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
+type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 
 /// Genesis tenant relations outside the pinned platform registry whose every
 /// hosted accessor runs in the signed tenant transaction. ah-migrate converges
@@ -1109,13 +1109,34 @@ async fn validate_real_hosted_session_delivery_posture(
     // `executor_features` (the executor capability inventory) is keyed by
     // the org of each executor's issued SVID. Hosted placement reads it in
     // the signed org transaction and the executor gateway writes it through
-    // one cross-org policy, held for now by the delivery worker role until
-    // the dedicated gateway role exists. A drift back to unforced
-    // RLS, a widened policy, any request write, any platform-worker authority
+    // one cross-org policy scoped to its dedicated login. A drift back to
+    // unforced RLS, a widened policy, any request write, any worker authority
     // or a widened gateway grant refuses startup rather than let one org see,
     // forge or erase another org's executors.
-    validate_real_hosted_executor_features_relation(pool, names, delivery_worker_role).await?;
-    Ok(())
+    let gateway_role = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .context("derive hosted executor gateway role")?;
+    // The gateway login itself first: a widened login (a parent role, a
+    // member, a privileged attribute) would otherwise surface only as a
+    // confusing drift on whichever relation happens to be checked next.
+    validate_real_hosted_executor_gateway_role(pool, &gateway_role).await?;
+    validate_real_hosted_executor_features_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        &gateway_role,
+    )
+    .await?;
+
+    // The executor gateway's control plane: its login, `server_nodes`,
+    // `executor_gateways`, `issued_svids`, its slice of `commands` and the
+    // presence resolver.
+    validate_real_hosted_executor_gateway_control_plane(
+        pool,
+        names,
+        delivery_worker_role,
+        &gateway_role,
+    )
+    .await
 }
 
 /// Exact effective request privileges on `executor_features`, sorted and
@@ -1123,10 +1144,9 @@ async fn validate_real_hosted_session_delivery_posture(
 /// (`EXECUTOR_FEATURES_REQUEST_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
 const REAL_HOSTED_EXECUTOR_FEATURES_REQUEST_PRIVILEGES: &str = "SELECT";
 
-/// Exact effective privileges of the delivery worker role (the interim holder
-/// of the executor gateway's inventory writes) on `executor_features`, sorted and
-/// comma-separated: replace-on-`Hello` and clear-on-disconnect are DELETE and
-/// INSERT, and DELETE's WHERE needs SELECT
+/// Exact effective privileges of the executor-gateway login on
+/// `executor_features`, sorted and comma-separated: replace-on-`Hello` and
+/// clear-on-disconnect are DELETE and INSERT, and DELETE's WHERE needs SELECT
 /// (`EXECUTOR_FEATURES_GATEWAY_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
 const REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES: &str = "DELETE,INSERT,SELECT";
 
@@ -1135,16 +1155,18 @@ const REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES: &str = "DELETE,INSERT,SE
 /// signed-org `ah_tenant_isolation` keyed by `org_id`, the gated SELECT-only
 /// `ah_maintenance_read`, and the gateway's
 /// [`ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY`] (`ALL`, permissive,
-/// `USING (true) WITH CHECK (true)`, scoped to the delivery worker role only);
-/// effective privileges of exactly [`REAL_HOSTED_EXECUTOR_FEATURES_REQUEST_PRIVILEGES`]
-/// for the request role, `SELECT` for maintenance,
-/// [`REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES`] for the delivery
-/// worker and nothing for the platform worker; a direct ACL of exactly those
-/// non-grantable entries; and no column privilege for any role.
+/// `USING (true) WITH CHECK (true)`, scoped to the executor-gateway login
+/// only); effective privileges of exactly
+/// [`REAL_HOSTED_EXECUTOR_FEATURES_REQUEST_PRIVILEGES`] for the request role,
+/// `SELECT` for maintenance, [`REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES`]
+/// for the gateway and nothing for the platform or delivery worker; a direct
+/// ACL of exactly those non-grantable entries; and no column privilege for any
+/// role.
 async fn validate_real_hosted_executor_features_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
     delivery_worker_role: &str,
+    gateway_role: &str,
 ) -> Result<()> {
     type ExecutorFeaturesPosture = (
         bool,
@@ -1154,6 +1176,7 @@ async fn validate_real_hosted_executor_features_relation(
         bool,
         bool,
         i64,
+        String,
         String,
         String,
         String,
@@ -1171,7 +1194,7 @@ async fn validate_real_hosted_executor_features_relation(
     };
     let sql = format!(
         "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
-           relation_owner.rolname NOT IN ($2, $3, $5, $6), \
+           relation_owner.rolname NOT IN ($2, $3, $5, $6, $8), \
            EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid \
                AND policy.polname = 'ah_tenant_isolation' \
@@ -1201,7 +1224,7 @@ async fn validate_real_hosted_executor_features_relation(
            (SELECT COUNT(*) FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid), \
            {request_effective}, {maintenance_effective}, {gateway_effective}, \
-           {worker_effective}, \
+           {worker_effective}, {delivery_effective}, \
            COALESCE((SELECT string_agg(pg_get_userbyid(privilege.grantee)::text || ':' \
                           || privilege.privilege_type \
                           || CASE WHEN privilege.is_grantable THEN '*' ELSE '' END, \
@@ -1224,15 +1247,17 @@ async fn validate_real_hosted_executor_features_relation(
         maintenance_effective = effective("$5"),
         gateway_effective = effective("$3"),
         worker_effective = effective("$6"),
+        delivery_effective = effective("$8"),
     );
     let posture: Option<ExecutorFeaturesPosture> = sqlx::query_as(&sql)
         .bind("executor_features")
         .bind(&names.request)
-        .bind(delivery_worker_role)
+        .bind(gateway_role)
         .bind(&names.sec_schema)
         .bind(&names.maintenance)
         .bind(&names.worker)
         .bind(ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY)
+        .bind(delivery_worker_role)
         .fetch_optional(pool)
         .await
         .context("inspect executor inventory relation posture for executor_features")?;
@@ -1248,6 +1273,7 @@ async fn validate_real_hosted_executor_features_relation(
         maintenance_privileges,
         gateway_privileges,
         worker_privileges,
+        delivery_privileges,
         direct_acl,
         no_column_acl,
     )) = posture
@@ -1264,14 +1290,15 @@ async fn validate_real_hosted_executor_features_relation(
     expected_acl.extend(
         REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES
             .split(',')
-            .map(|privilege| format!("{delivery_worker_role}:{privilege}")),
+            .map(|privilege| format!("{gateway_role}:{privilege}")),
     );
     expected_acl.sort();
     let exact_policy_set = policy_count == 3;
     let grants = request_privileges == REAL_HOSTED_EXECUTOR_FEATURES_REQUEST_PRIVILEGES
         && maintenance_privileges == "SELECT"
         && gateway_privileges == REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES
-        && worker_privileges.is_empty();
+        && worker_privileges.is_empty()
+        && delivery_privileges.is_empty();
     let exact_acl = direct_acl == expected_acl.join(",");
     if !(rls
         && forced
@@ -1296,23 +1323,35 @@ async fn validate_real_hosted_executor_features_relation(
     Ok(())
 }
 
-/// Assert the hosted permalink resolver
-/// [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION`] carries exactly the
-/// hardening ah-migrate converges: the only routine of that name in `public`;
-/// SECURITY DEFINER; owned by the platform schema owner; the exact pinned
-/// `search_path`; a plain STABLE, non-leakproof SQL function with the exact
-/// `(p_session_id, p_token)` arguments and scoped result; the exact body
-/// (session AND token AND not revoked AND not expired); a direct ACL whose only
+/// The pinned shape of one product SECURITY DEFINER function whose only
+/// caller is the request role.
+struct RequestDefinerSpec<'a> {
+    function: &'a str,
+    /// The argument list as `pg_get_function_arguments` prints it.
+    arguments: &'a str,
+    /// The result as `pg_get_function_result` prints it.
+    result: &'a str,
+    search_path: &'a str,
+    body: &'a str,
+}
+
+/// Assert a product SECURITY DEFINER function carries exactly the hardening
+/// ah-migrate converges (`converge_request_definer`): the only routine of that
+/// name in `public`; SECURITY DEFINER; owned by the platform schema owner; the
+/// exact pinned `search_path`; a plain STABLE, non-leakproof SQL function with
+/// the exact arguments and result; the exact body; a direct ACL whose only
 /// non-owner entry is the request role's non-grantable EXECUTE (so no PUBLIC);
-/// and effective EXECUTE for the request role but neither worker principal nor
-/// maintenance.
-async fn validate_real_hosted_share_grant_resolver(
+/// and effective EXECUTE for the request role but neither the platform worker,
+/// maintenance, nor any of `denied_roles`.
+async fn validate_real_hosted_request_definer(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
-    delivery_worker_role: &str,
+    label: &str,
+    spec: &RequestDefinerSpec<'_>,
+    denied_roles: &[&str],
 ) -> Result<()> {
-    let function = ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION;
-    let posture: ShareGrantResolverPosture = sqlx::query_as(
+    let function = spec.function;
+    let posture: RequestDefinerPosture = sqlx::query_as(
         "WITH routine AS ( \
            SELECT candidate.*, language.lanname AS language_name \
            FROM pg_catalog.pg_proc candidate \
@@ -1344,35 +1383,540 @@ async fn validate_real_hosted_share_grant_resolver(
                   AND privilege.privilege_type = 'EXECUTE' \
                   AND NOT privilege.is_grantable)) \
              FROM routine), false), \
-           COALESCE((SELECT bool_and(has_function_privilege($7, routine.oid, 'EXECUTE') \
-               AND NOT has_function_privilege($8, routine.oid, 'EXECUTE') \
-               AND NOT has_function_privilege($9, routine.oid, 'EXECUTE') \
-               AND NOT has_function_privilege($10, routine.oid, 'EXECUTE')) \
+           COALESCE((SELECT bool_and(has_function_privilege($7, routine.oid, 'EXECUTE')) \
              FROM routine), false)",
     )
     .bind(function)
     .bind(&names.owner)
-    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH)
-    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS)
-    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_RESULT)
-    .bind(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_BODY)
+    .bind(spec.search_path)
+    .bind(spec.arguments)
+    .bind(spec.result)
+    .bind(spec.body)
     .bind(&names.request)
-    .bind(&names.worker)
-    .bind(delivery_worker_role)
-    .bind(&names.maintenance)
     .fetch_one(pool)
     .await
-    .with_context(|| format!("inspect share-grant resolver posture for {function}"))?;
-    let (single, security_definer, owner, search_path, shape, body, acl, execute) = posture;
+    .with_context(|| format!("inspect SECURITY DEFINER posture for {function}"))?;
+    let (single, security_definer, owner, search_path, shape, body, acl, request_execute) = posture;
+    let mut denied_execute = false;
+    for role in [names.worker.as_str(), names.maintenance.as_str()]
+        .into_iter()
+        .chain(denied_roles.iter().copied())
+    {
+        let executes: bool = sqlx::query_scalar(
+            "SELECT COALESCE(bool_or(has_function_privilege($1, routine.oid, 'EXECUTE')), false) \
+             FROM pg_catalog.pg_proc routine \
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = routine.pronamespace \
+             WHERE namespace.nspname = 'public' AND routine.proname = $2",
+        )
+        .bind(role)
+        .bind(function)
+        .fetch_one(pool)
+        .await
+        .with_context(|| format!("inspect EXECUTE of {role} on {function}"))?;
+        denied_execute |= executes;
+    }
+    let execute = request_execute && !denied_execute;
     if !(single && security_definer && owner && search_path && shape && body && acl && execute) {
         anyhow::bail!(
-            "real-hosted share-grant resolver `{function}` lacks its exact SECURITY DEFINER \
-             hardening (single={single}, security_definer={security_definer}, owner={owner}, \
+            "real-hosted {label} `{function}` lacks its exact SECURITY DEFINER hardening \
+             (single={single}, security_definer={security_definer}, owner={owner}, \
              search_path={search_path}, shape={shape}, body={body}, acl={acl}, \
              execute={execute}); refusing production startup"
         );
     }
     Ok(())
+}
+
+/// The dedicated executor-gateway login
+/// ([`ah_local_db::hosted_executor_gateway_role`]) is a product-owned LOGIN
+/// role with no parent role at all: it must not inherit the platform worker's
+/// cross-organization authority, nor any other role's. It must be NOINHERIT
+/// and carry no privileged attribute. PostgreSQL 16 may retain one inert
+/// creator edge (`ADMIN`, but neither `INHERIT` nor `SET`), granted by a
+/// bootstrap superuser; no other role may assume or inherit the gateway
+/// identity.
+async fn validate_real_hosted_executor_gateway_role(
+    pool: &sqlx::AnyPool,
+    gateway_role: &str,
+) -> Result<()> {
+    let safe: bool = sqlx::query_scalar(
+        "SELECT role.rolcanlogin AND NOT role.rolsuper AND NOT role.rolbypassrls \
+                AND NOT role.rolcreatedb AND NOT role.rolcreaterole \
+                AND NOT role.rolinherit AND NOT role.rolreplication \
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                                WHERE membership.member = role.oid) \
+                AND ( \
+                  NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                              WHERE membership.roleid = role.oid) \
+                  OR ( \
+                    (SELECT COUNT(*) FROM pg_catalog.pg_auth_members membership \
+                     WHERE membership.roleid = role.oid) = 1 \
+                    AND EXISTS ( \
+                      SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                      JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                      WHERE membership.roleid = role.oid \
+                        AND membership.admin_option \
+                        AND NOT membership.inherit_option \
+                        AND NOT membership.set_option \
+                        AND grantor.rolsuper))) \
+         FROM pg_catalog.pg_roles role WHERE role.rolname = $1",
+    )
+    .bind(gateway_role)
+    .fetch_optional(pool)
+    .await
+    .context("inspect executor-gateway role posture")?
+    .unwrap_or(false);
+    if !safe {
+        anyhow::bail!(
+            "real-hosted executor-gateway role `{gateway_role}` is absent or has unsafe \
+             attributes or memberships; refusing production startup"
+        );
+    }
+    Ok(())
+}
+
+/// The roles whose effective privileges the exact relation checks pin.
+struct HostedPrincipals<'a> {
+    request: &'a str,
+    maintenance: &'a str,
+    worker: &'a str,
+    delivery: &'a str,
+    gateway: &'a str,
+}
+
+/// The exact catalog posture of one product relation, as rendered by
+/// [`hosted_relation_posture`].
+#[derive(Debug, PartialEq, Eq)]
+struct RelationPosture {
+    /// `rls=<enabled> forced=<forced> owner_safe=<bool>`.
+    flags: String,
+    /// Every policy, sorted by name: `name|cmd|roles|using|check`, roles as
+    /// `PUBLIC` or `+`-joined names, expressions with blanks and parentheses
+    /// removed and `::text=` normalized to `=`.
+    policies: Vec<String>,
+    /// The direct relation ACL without the owner: `role:PRIVILEGE`, `*` marking
+    /// a grantable entry, sorted.
+    acl: Vec<String>,
+    /// The column ACLs: `column:role:PRIVILEGE`, sorted.
+    column_acl: Vec<String>,
+    /// Effective table privileges of request, maintenance, platform worker,
+    /// delivery worker and gateway, in that order: `role=PRIV,PRIV`.
+    effective: Vec<String>,
+}
+
+/// Read the [`RelationPosture`] of `public.<table>`, or `None` when absent.
+async fn hosted_relation_posture(
+    pool: &sqlx::AnyPool,
+    principals: &HostedPrincipals<'_>,
+    table: &str,
+) -> Result<Option<RelationPosture>> {
+    let relation = format!("public.{table}");
+    let flags: Option<String> = sqlx::query_scalar(
+        "SELECT 'rls=' || relation.relrowsecurity::text \
+                || ' forced=' || relation.relforcerowsecurity::text \
+                || ' owner_safe=' || (pg_get_userbyid(relation.relowner)::text \
+                     NOT IN ($2, $3, $4, $5, $6))::text \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         WHERE namespace.nspname = 'public' AND relation.relname = $1 \
+           AND relation.relkind IN ('r', 'p')",
+    )
+    .bind(table)
+    .bind(principals.request)
+    .bind(principals.maintenance)
+    .bind(principals.worker)
+    .bind(principals.delivery)
+    .bind(principals.gateway)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("inspect relation posture for {table}"))?;
+    let Some(flags) = flags else {
+        return Ok(None);
+    };
+    let normalize = |column: &str| {
+        format!(
+            "COALESCE(replace(translate(pg_get_expr(policy.{column}, policy.polrelid), \
+             ' ()', ''), '::text=', '='), '<null>')"
+        )
+    };
+    let policies: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT policy.polname::text || '|' || policy.polcmd::text || '|' \
+                || CASE WHEN policy.polpermissive THEN '' ELSE 'restrictive:' END \
+                || CASE WHEN policy.polroles = '{{0}}'::oid[] THEN 'PUBLIC' \
+                        ELSE (SELECT string_agg(role.rolname::text, '+' ORDER BY role.rolname) \
+                              FROM pg_catalog.pg_roles role \
+                              WHERE role.oid = ANY(policy.polroles)) END \
+                || '|' || {using} || '|' || {check} \
+         FROM pg_catalog.pg_policy policy \
+         WHERE policy.polrelid = $1::regclass \
+         ORDER BY policy.polname",
+        using = normalize("polqual"),
+        check = normalize("polwithcheck"),
+    ))
+    .bind(&relation)
+    .fetch_all(pool)
+    .await
+    .with_context(|| format!("inspect policies of {table}"))?;
+    let mut acl: Vec<String> = sqlx::query_scalar(
+        "SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                     ELSE pg_get_userbyid(privilege.grantee)::text END \
+                || ':' || privilege.privilege_type \
+                || CASE WHEN privilege.is_grantable THEN '*' ELSE '' END AS entry \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(COALESCE( \
+           relation.relacl, acldefault('r', relation.relowner))) privilege \
+         WHERE relation.oid = $1::regclass AND privilege.grantee <> relation.relowner",
+    )
+    .bind(&relation)
+    .fetch_all(pool)
+    .await
+    .with_context(|| format!("inspect ACL of {table}"))?;
+    acl.sort();
+    let mut column_acl: Vec<String> = sqlx::query_scalar(
+        "SELECT attribute.attname::text || ':' \
+                || CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                        ELSE pg_get_userbyid(privilege.grantee)::text END \
+                || ':' || privilege.privilege_type \
+                || CASE WHEN privilege.is_grantable THEN '*' ELSE '' END AS entry \
+         FROM pg_catalog.pg_attribute attribute \
+         JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+         CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+         WHERE attribute.attrelid = $1::regclass \
+           AND privilege.grantee <> relation.relowner",
+    )
+    .bind(&relation)
+    .fetch_all(pool)
+    .await
+    .with_context(|| format!("inspect column ACLs of {table}"))?;
+    column_acl.sort();
+    let mut effective = Vec::new();
+    for role in [
+        principals.request,
+        principals.maintenance,
+        principals.worker,
+        principals.delivery,
+        principals.gateway,
+    ] {
+        let privileges: String = sqlx::query_scalar(
+            "SELECT COALESCE(string_agg(privilege, ',' ORDER BY privilege), '') \
+             FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                               'REFERENCES', 'TRIGGER']) privilege \
+             WHERE has_table_privilege($1, $2::regclass, privilege)",
+        )
+        .bind(role)
+        .bind(&relation)
+        .fetch_one(pool)
+        .await
+        .with_context(|| format!("inspect effective privileges of {role} on {table}"))?;
+        effective.push(format!("{role}={privileges}"));
+    }
+    Ok(Some(RelationPosture {
+        flags,
+        policies,
+        acl,
+        column_acl,
+        effective,
+    }))
+}
+
+/// Refuse startup unless `public.<table>` has exactly `expected`.
+async fn require_exact_relation_posture(
+    pool: &sqlx::AnyPool,
+    principals: &HostedPrincipals<'_>,
+    table: &str,
+    expected: RelationPosture,
+) -> Result<()> {
+    let Some(actual) = hosted_relation_posture(pool, principals, table).await? else {
+        anyhow::bail!(
+            "real-hosted executor-gateway control-plane relation `{table}` is absent; \
+             refusing production startup"
+        );
+    };
+    if actual != expected {
+        anyhow::bail!(
+            "real-hosted executor-gateway control-plane relation `{table}` lacks its exact \
+             posture (flags={}, policies={}, acl={}, column_acl={}, effective={}); \
+             refusing production startup",
+            actual.flags == expected.flags,
+            actual.policies == expected.policies,
+            actual.acl == expected.acl,
+            actual.column_acl == expected.column_acl,
+            actual.effective == expected.effective,
+        );
+    }
+    Ok(())
+}
+
+/// Exact effective privileges of the executor-gateway login on `commands`,
+/// sorted: SELECT and DELETE are table-level; its UPDATE is column-level
+/// ([`ah_local_db::HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`]), so
+/// `has_table_privilege(..., 'UPDATE')` is false.
+const REAL_HOSTED_COMMANDS_GATEWAY_PRIVILEGES: &str = "DELETE,SELECT";
+
+/// Assert the hosted executor-gateway control plane carries exactly the
+/// posture `ah-migrate` converges (`converge_executor_gateway_control_plane`
+/// in `crates/ah-migrate/src/lib.rs`), and refuse startup otherwise:
+///
+/// * `server_nodes`: no row security, the gateway's SELECT/INSERT/UPDATE and
+///   no other grantee;
+/// * `executor_gateways`: ENABLE+FORCE row security with exactly the gateway's
+///   `ALL USING (true) WITH CHECK (true)` policy and the schema owner's
+///   SELECT-only presence policy, the gateway's SELECT/INSERT/UPDATE and the
+///   owner's SELECT, and no privilege for the request role, maintenance, or
+///   either worker;
+/// * `issued_svids`: the forced tenant floor keyed on `tenant`, the gateway's
+///   SELECT-only lookup policy, request SELECT/INSERT plus UPDATE of
+///   `revoked_at` only, SELECT for maintenance, the gateway and the resolver
+///   owner, and nothing for either worker;
+/// * `commands`: besides the platform's PUBLIC tenant policy (which the
+///   platform audits), exactly the gateway's own constant-true policy applies
+///   to it, and it holds exactly SELECT, DELETE and UPDATE of the
+///   claim/result columns;
+/// * the presence resolver's SECURITY DEFINER hardening.
+///
+/// A drift here could let one organization read or forge another's executor
+/// enrollment or connection routing, or leave the gateway unable to run. The
+/// caller checks the gateway login itself first
+/// ([`validate_real_hosted_executor_gateway_role`]).
+async fn validate_real_hosted_executor_gateway_control_plane(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    gateway_role: &str,
+) -> Result<()> {
+    use ah_local_db::{
+        HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
+        HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY,
+        HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
+    };
+
+    let principals = HostedPrincipals {
+        request: &names.request,
+        maintenance: &names.maintenance,
+        worker: &names.worker,
+        delivery: delivery_worker_role,
+        gateway: gateway_role,
+    };
+    let effective = |request: &str, maintenance: &str, gateway: &str| {
+        vec![
+            format!("{}={request}", names.request),
+            format!("{}={maintenance}", names.maintenance),
+            format!("{}=", names.worker),
+            format!("{delivery_worker_role}="),
+            format!("{gateway_role}={gateway}"),
+        ]
+    };
+    let sorted = |mut entries: Vec<String>| {
+        entries.sort();
+        entries
+    };
+    let gateway_writes = |role: &str| {
+        vec![
+            format!("{role}:INSERT"),
+            format!("{role}:SELECT"),
+            format!("{role}:UPDATE"),
+        ]
+    };
+
+    require_exact_relation_posture(
+        pool,
+        &principals,
+        "server_nodes",
+        RelationPosture {
+            flags: "rls=false forced=false owner_safe=true".to_string(),
+            policies: Vec::new(),
+            acl: sorted(gateway_writes(gateway_role)),
+            column_acl: Vec::new(),
+            effective: effective("", "", "INSERT,SELECT,UPDATE"),
+        },
+    )
+    .await?;
+
+    let mut gateways_acl = gateway_writes(gateway_role);
+    gateways_acl.push(format!("{}:SELECT", names.owner));
+    require_exact_relation_posture(
+        pool,
+        &principals,
+        "executor_gateways",
+        RelationPosture {
+            flags: "rls=true forced=true owner_safe=true".to_string(),
+            policies: vec![
+                format!("{HOSTED_EXECUTOR_GATEWAY_POLICY}|*|{gateway_role}|true|true"),
+                format!(
+                    "{HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY}|r|{}|true|<null>",
+                    names.owner
+                ),
+            ],
+            acl: sorted(gateways_acl),
+            column_acl: Vec::new(),
+            effective: effective("", "", "INSERT,SELECT,UPDATE"),
+        },
+    )
+    .await?;
+
+    let tenant_predicate = format!("tenant={}.current_org_id", names.sec_schema);
+    require_exact_relation_posture(
+        pool,
+        &principals,
+        "issued_svids",
+        RelationPosture {
+            flags: "rls=true forced=true owner_safe=true".to_string(),
+            policies: vec![
+                format!("{HOSTED_ISSUED_SVIDS_GATEWAY_POLICY}|r|{gateway_role}|true|<null>"),
+                format!(
+                    "ah_maintenance_read|r|{}|current_setting'ah.maintenance'::text,true='on'::text\
+                     |<null>",
+                    names.maintenance
+                ),
+                format!("ah_tenant_isolation|*|PUBLIC|{tenant_predicate}|{tenant_predicate}"),
+            ],
+            acl: sorted(vec![
+                format!("{gateway_role}:SELECT"),
+                format!("{}:SELECT", names.maintenance),
+                format!("{}:SELECT", names.owner),
+                format!("{}:INSERT", names.request),
+                format!("{}:SELECT", names.request),
+            ]),
+            column_acl: vec![format!("revoked_at:{}:UPDATE", names.request)],
+            effective: effective("INSERT,SELECT", "SELECT", "SELECT"),
+        },
+    )
+    .await?;
+
+    // `commands` belongs to the platform registry: only the gateway's slice
+    // is product-owned, so only that slice is pinned here.
+    // The platform owns (and audits) the PUBLIC tenant policy's expression;
+    // only which policies apply to the gateway, and the exact shape of its
+    // own, are pinned here.
+    let applicable: Vec<String> = sqlx::query_scalar(
+        "SELECT policy.polname::text || '|' \
+                || CASE WHEN policy.polroles = '{0}'::oid[] THEN 'PUBLIC' \
+                        ELSE (SELECT string_agg(role.rolname::text, '+' ORDER BY role.rolname) \
+                              FROM pg_catalog.pg_roles role \
+                              WHERE role.oid = ANY(policy.polroles)) END \
+                || CASE WHEN policy.polroles = '{0}'::oid[] THEN '' \
+                        ELSE '|' || policy.polcmd::text || '|' || policy.polpermissive::text \
+                             || '|' || COALESCE(pg_get_expr(policy.polqual, policy.polrelid), \
+                                                '<null>') \
+                             || '|' || COALESCE(pg_get_expr(policy.polwithcheck, \
+                                                            policy.polrelid), '<null>') END \
+         FROM pg_catalog.pg_policy policy \
+         WHERE policy.polrelid = 'public.commands'::regclass \
+           AND (policy.polroles = '{0}'::oid[] \
+                OR EXISTS (SELECT 1 FROM unnest(policy.polroles) policy_role \
+                           WHERE pg_has_role($1, policy_role, 'MEMBER'))) \
+         ORDER BY policy.polname",
+    )
+    .bind(gateway_role)
+    .fetch_all(pool)
+    .await
+    .context("inspect the executor gateway's policies on commands")?;
+    let gateway_entries: Vec<String> = sqlx::query_scalar(
+        "SELECT entry FROM ( \
+           SELECT privilege.privilege_type \
+                  || CASE WHEN privilege.is_grantable THEN '*' ELSE '' END AS entry \
+           FROM pg_catalog.pg_class relation \
+           CROSS JOIN LATERAL aclexplode(COALESCE( \
+             relation.relacl, acldefault('r', relation.relowner))) privilege \
+           WHERE relation.oid = 'public.commands'::regclass \
+             AND privilege.grantee = ($1::name)::regrole::oid \
+           UNION ALL \
+           SELECT attribute.attname::text || ':' || privilege.privilege_type \
+                  || CASE WHEN privilege.is_grantable THEN '*' ELSE '' END \
+           FROM pg_catalog.pg_attribute attribute \
+           CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+           WHERE attribute.attrelid = 'public.commands'::regclass \
+             AND privilege.grantee = ($1::name)::regrole::oid) entries \
+         ORDER BY entry COLLATE \"C\"",
+    )
+    .bind(gateway_role)
+    .fetch_all(pool)
+    .await
+    .context("inspect the executor gateway's grants on commands")?;
+    let gateway_effective: String = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(privilege, ',' ORDER BY privilege), '') \
+         FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                           'REFERENCES', 'TRIGGER']) privilege \
+         WHERE has_table_privilege($1, 'public.commands'::regclass, privilege)",
+    )
+    .bind(gateway_role)
+    .fetch_one(pool)
+    .await
+    .context("inspect the executor gateway's effective privileges on commands")?;
+    // The platform's PUBLIC tenant policy (present wherever the platform
+    // catalog shares the product schema, as in production) is the only other
+    // policy that may apply to the gateway.
+    let expected_policies = vec![format!(
+        "{HOSTED_COMMANDS_GATEWAY_POLICY}|{gateway_role}|*|true|true|true"
+    )];
+    let mut expected_entries = vec!["DELETE".to_string(), "SELECT".to_string()];
+    expected_entries.extend(
+        HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS
+            .iter()
+            .map(|column| format!("{column}:UPDATE")),
+    );
+    expected_entries.sort();
+    let mut applicable_sorted: Vec<String> = applicable
+        .into_iter()
+        .filter(|policy| policy != "ah_tenant_isolation|PUBLIC")
+        .collect();
+    applicable_sorted.sort();
+    let mut expected_sorted = expected_policies;
+    expected_sorted.sort();
+    let policies = applicable_sorted == expected_sorted;
+    let grants = gateway_entries == expected_entries;
+    let effective_ok = gateway_effective == REAL_HOSTED_COMMANDS_GATEWAY_PRIVILEGES;
+    if !(policies && grants && effective_ok) {
+        anyhow::bail!(
+            "real-hosted executor-gateway command slice on `commands` lacks its exact posture \
+             (policies={policies}, grants={grants}, effective={effective_ok}); refusing \
+             production startup"
+        );
+    }
+
+    let quoted_security_schema = ah_platform_api::hosted_boot::quote_ident(&names.sec_schema)
+        .map_err(|error| anyhow::anyhow!("quote the platform security schema: {error}"))?;
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "executor-gateway presence resolver",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
+            arguments: "",
+            result: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
+            search_path: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH,
+            body: &ah_local_db::hosted_executor_gateway_presence_body(&quoted_security_schema),
+        },
+        &[delivery_worker_role, gateway_role],
+    )
+    .await
+}
+
+/// Assert the hosted permalink resolver
+/// [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION`] carries exactly the
+/// hardening ah-migrate converges (see [`validate_real_hosted_request_definer`]):
+/// keyed by `(p_session_id, p_token)`, returning only the scoped descriptor,
+/// with the exact body (session AND token AND not revoked AND not expired), and
+/// not executable by the delivery worker.
+async fn validate_real_hosted_share_grant_resolver(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "share-grant resolver",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION,
+            arguments: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS,
+            result: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_RESULT,
+            search_path: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_BODY,
+        },
+        &[delivery_worker_role],
+    )
+    .await
 }
 
 /// A product tenant relation, the organization column its

@@ -1530,6 +1530,228 @@ async fn hosted_self_enroll_fails_closed_on_revocation_and_rate_limit_through_re
     fixture.release().await;
 }
 
+/// Read `issued_svids` through the migration identity (the superuser here),
+/// which sees every organization's rows, sorted.
+async fn stored_svids(owner: &sqlx::AnyPool) -> Vec<String> {
+    let mut rows: Vec<String> = sqlx::query_scalar(
+        "SELECT vm_id || ':' || tenant || ':' || COALESCE(owner_user_id, '-') || ':' \
+                || CASE WHEN revoked_at IS NULL THEN 'live' ELSE 'revoked' END \
+         FROM issued_svids",
+    )
+    .fetch_all(owner)
+    .await
+    .expect("read issued SVIDs through the migration identity");
+    rows.sort();
+    rows
+}
+
+/// Decode one production handler response.
+async fn handler_json(response: axum::response::Response) -> (StatusCode, serde_json::Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read handler response body");
+    let body = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        panic!(
+            "decode handler body {}: {error}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, body)
+}
+
+/// Batch 11: every `issued_svids` writer and reader of the enrollment service
+/// runs in the owning organization's signed transaction, through the actual
+/// non-owner request login under forced row-level security keyed on
+/// `tenant`:
+///
+/// 1. operator mint + `jwt_token` redemption issues org A's SVID
+///    (`record_issued` in org A's signed transaction);
+/// 2. self-enroll mint, redemption, and the idempotency check that refuses a
+///    second mint for the same device (`409 enrollment_already_active`). An
+///    unsigned lookup would see no outstanding SVID and mint again;
+/// 3. rotation by serial is tenant-qualified: org A rotates its own SVID, and
+///    org B cannot rotate org A's serial (it reads as unknown);
+/// 4. operator revocation: org B cannot revoke org A's executor (`404`), org A
+///    revokes its own;
+/// 5. the unsigned request pool sees no SVID at all, and org B's signed
+///    transaction sees none of org A's.
+#[tokio::test]
+async fn hosted_enrollment_issues_rotates_and_revokes_svids_in_the_signed_org_context() {
+    use ah_rest_server::handlers::executor_enrollment::{
+        EnrollRequest, MintBootstrapTokenRequest, RotationError, enroll, mint_bootstrap_token,
+        revoke_executor, rotate_svid_by_serial,
+    };
+
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "hosted-enrollment-signed-svid-lifecycle",
+    );
+    let fixture = executor_policy_fixture("svid_life").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    fixture.set_policy(&org_a, true, "acme-self-enroll", "v1", 1).await;
+
+    let mut config = ServerConfig::default();
+    config.platform.byo_executor_enabled = true;
+    config.platform.executor_gateway_url = Some("https://exec.agent-harbor.test:443".to_string());
+    let mut state = MockServerDependencies::new(config)
+        .await
+        .expect("mock dependencies")
+        .into_state();
+    let request_db = Arc::new(fixture.request_db.clone());
+    state.db = Arc::clone(&request_db);
+    let service =
+        ah_rest_server::enrollment::EnrollmentService::new_for_tests(Arc::clone(&request_db));
+    state.enrollment_service = Some(service.clone());
+    let operator = |org: &str| {
+        (
+            Extension(TenantContext::new(
+                TenantId::new(org.to_string()).expect("valid org id"),
+            )),
+            Extension(AuthenticatedTenantPrincipal {
+                user_id: Some("user-operator".to_string()),
+                role: Some("owner".to_string()),
+            }),
+        )
+    };
+    let redeem = |token: String| {
+        let state = state.clone();
+        async move {
+            handler_json(
+                enroll(
+                    State(state),
+                    Json(EnrollRequest {
+                        method: "jwt_token".to_string(),
+                        proof: serde_json::json!({ "token": token }),
+                        vm_id_hint: None,
+                    }),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+
+    // (1) Operator mint + redemption for org A.
+    let (tenant, principal) = operator(&org_a);
+    let (mint_status, minted) = handler_json(
+        mint_bootstrap_token(
+            tenant,
+            principal,
+            State(state.clone()),
+            Json(MintBootstrapTokenRequest {
+                executor_id: "build-box".to_string(),
+                project_id: None,
+                expires_in_seconds: None,
+                team_id: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(mint_status, StatusCode::CREATED, "operator mint: {minted}");
+    let operator_executor = minted["executor_id"].as_str().expect("executor id").to_string();
+    let (redeem_status, issued) =
+        redeem(minted["bootstrap_token"].as_str().expect("token").to_string()).await;
+    log.record(format_args!(
+        "operator redemption: {redeem_status} {issued}"
+    ));
+    assert_eq!(redeem_status, StatusCode::OK, "redemption: {issued}");
+    let operator_serial = issued["serial_hex"].as_str().expect("serial").to_string();
+
+    // (2) Self-enroll mint, redemption and idempotency.
+    let device = "44444444444444444444444444444444";
+    let (first_status, first) = hosted_self_enroll(&state, &org_a, "user-alice", device).await;
+    assert_eq!(first_status, StatusCode::OK, "self-enroll mint: {first}");
+    let (self_redeem_status, self_issued) =
+        redeem(first["bootstrap_token"].as_str().expect("token").to_string()).await;
+    assert_eq!(
+        self_redeem_status,
+        StatusCode::OK,
+        "self redemption: {self_issued}"
+    );
+    let (again_status, again) = hosted_self_enroll(&state, &org_a, "user-alice", device).await;
+    log.record(format_args!("self-enroll again: {again_status} {again}"));
+    assert_eq!(
+        (again_status, again["error"].as_str()),
+        (StatusCode::CONFLICT, Some("enrollment_already_active")),
+        "the idempotency check must see org A's outstanding SVID: {again}"
+    );
+
+    // (3) Tenant-qualified rotation.
+    let rotated = rotate_svid_by_serial(&service, &org_a, &operator_serial)
+        .await
+        .expect("org A rotates its own SVID");
+    let foreign_rotation = rotate_svid_by_serial(&service, &org_b, &operator_serial).await;
+    log.record(format_args!(
+        "rotated={} foreign={foreign_rotation:?}",
+        rotated.serial_hex
+    ));
+    assert!(
+        matches!(foreign_rotation, Err(RotationError::UnknownSerial)),
+        "org B must not rotate org A's serial: {foreign_rotation:?}"
+    );
+
+    // (4) Revocation.
+    let revoke = |org: String, executor: String| {
+        let state = state.clone();
+        async move {
+            let (tenant, principal) = (
+                Extension(TenantContext::new(
+                    TenantId::new(org).expect("valid org id"),
+                )),
+                Extension(AuthenticatedTenantPrincipal {
+                    user_id: Some("user-operator".to_string()),
+                    role: Some("owner".to_string()),
+                }),
+            );
+            handler_json(revoke_executor(tenant, principal, State(state), Path(executor)).await)
+                .await
+        }
+    };
+    let (foreign_revoke, foreign_body) = revoke(org_b.clone(), operator_executor.clone()).await;
+    let (own_revoke, own_body) = revoke(org_a.clone(), operator_executor.clone()).await;
+    log.record(format_args!(
+        "revoke foreign={foreign_revoke} {foreign_body} own={own_revoke} {own_body}"
+    ));
+    assert_eq!(foreign_revoke, StatusCode::NOT_FOUND, "{foreign_body}");
+    assert_eq!(own_revoke, StatusCode::OK, "{own_body}");
+    assert_eq!(
+        own_body["revoked_svids"], 2,
+        "the issued and the rotated SVID: {own_body}"
+    );
+
+    // (5) Visibility.
+    let unsigned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issued_svids")
+        .fetch_one(request_db.pool())
+        .await
+        .expect("unsigned count");
+    let mut signed_b = request_db.begin_tenant_tx(&org_b).await.expect("org B transaction");
+    let org_b_visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM issued_svids")
+        .fetch_one(&mut *signed_b)
+        .await
+        .expect("org B count");
+    signed_b.rollback().await.expect("rollback org B");
+    let stored = stored_svids(&fixture.owner).await;
+    log.record(format_args!(
+        "unsigned={unsigned} org_b={org_b_visible} stored={stored:?}"
+    ));
+    assert_eq!((unsigned, org_b_visible), (0, 0));
+    let self_executor = first["executor_id"].as_str().expect("self executor id");
+    let mut expected_stored = vec![
+        format!("{operator_executor}:{org_a}:-:revoked"),
+        format!("{operator_executor}:{org_a}:-:revoked"),
+        format!("{self_executor}:{org_a}:user-alice:live"),
+    ];
+    expected_stored.sort();
+    assert_eq!(
+        stored, expected_stored,
+        "every SVID row must belong to org A, with the operator identity (issued and rotated)          revoked"
+    );
+
+    fixture.release().await;
+}
+
 /// Seed one queued session row for `org_id` through the migration identity.
 async fn seed_session(owner: &sqlx::AnyPool, session_id: &str, org_id: &str) {
     sqlx::query(
@@ -2771,6 +2993,8 @@ impl Drop for RequestRoleFixtureGuard {
 async fn release_request_role_fixture(admin_url: &str, database: &str, names: &PgNames) {
     let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
         .expect("derive the delivery worker role");
+    let executor_gateway = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .expect("derive the executor gateway role");
     let cluster_admin = PgPoolOptions::new()
         .max_connections(1)
         .connect(admin_url)
@@ -2789,7 +3013,7 @@ async fn release_request_role_fixture(admin_url: &str, database: &str, names: &P
         .await
         .expect("drop isolated request-role database");
     sqlx::raw_sql(&format!(
-        "DROP ROLE IF EXISTS {delivery_worker}, {}, {}, {}, {}",
+        "DROP ROLE IF EXISTS {delivery_worker}, {executor_gateway}, {}, {}, {}, {}",
         names.request, names.worker, names.maintenance, names.owner
     ))
     .execute(&cluster_admin)

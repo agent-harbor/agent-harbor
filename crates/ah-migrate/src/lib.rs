@@ -476,55 +476,81 @@ const WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (team_id)";
 /// erase an executor's capabilities.
 const EXECUTOR_FEATURES_REQUEST_PRIVILEGES: &str = "SELECT";
 
-/// Privileges of the executor gateway's inventory writer on
-/// `executor_features`. The gateway replaces an executor's inventory on
-/// `Hello` (DELETE, then INSERT stamped with the org of the SVID it validated)
-/// and clears it on disconnect (DELETE); a DELETE's WHERE clause needs SELECT.
-/// Nothing updates a row in place (the M8.e health-diff writer has no
-/// production caller), so there is no UPDATE.
+/// Privileges of the dedicated executor-gateway login
+/// ([`ah_local_db::hosted_executor_gateway_role`]) on `executor_features`.
+/// The gateway replaces an executor's inventory on `Hello` (DELETE of that
+/// executor's rows for the SVID's organization, then INSERT stamped with that
+/// organization) and clears it on disconnect (DELETE); a DELETE's WHERE clause
+/// needs SELECT. Nothing updates a row in place (the M8.e health-diff writer
+/// has no production caller), so there is no UPDATE.
 ///
 /// A gateway cannot sign an org context, and one connection serves exactly
 /// the org its SVID names, so it writes through the cross-organization
-/// [`ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY`]. The policy and
-/// grants sit on the product-owned delivery worker role, never on the platform
-/// worker, whose relation registry the platform audits as exact. The delivery
-/// worker is an interim holder: it is the product role that already crosses
-/// orgs on `commands` (the platform's `ah_worker_cross_org` policy `TO
-/// ah_worker`, which it inherits), but the hosted gateway cannot run as it,
-/// because the gateway's startup probe reads `server_nodes`,
-/// `executor_gateways` and `issued_svids`, none of which the delivery worker
-/// may read. The gateway's inventory writes become functional in production
-/// only once the dedicated gateway role (Durable-Execution-State-and-HA.md §4)
-/// exists and takes over this policy and these grants.
+/// [`ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY`], scoped to the
+/// gateway login alone. The policy and grants never sit on the platform
+/// worker, whose relation registry the platform audits as exact.
 const EXECUTOR_FEATURES_GATEWAY_PRIVILEGES: &str = "SELECT, INSERT, DELETE";
 
-/// Converge one product-owned tenant relation to the common hosted tenant
-/// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
-/// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
-/// policy keyed by `tenant_column` and the SELECT-only, transaction-gated
-/// `ah_maintenance_read` policy. Callers add only their relation-specific
-/// worker policies and grants.
+/// Privileges of the executor-gateway login on `server_nodes`, the replica
+/// registry (Durable-Execution-State-and-HA.md §4 `server_nodes`). The gateway
+/// registers its node before accepting connections (`INSERT ... ON CONFLICT
+/// (node_id) DO UPDATE`, whose conflict target needs SELECT) and heartbeats
+/// it (UPDATE). Nothing hosted deletes a node. The relation carries no tenant
+/// column and no row-level security; its only hosted accessor is the gateway,
+/// so convergence strips every other grantee, the request role included.
+const SERVER_NODES_GATEWAY_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// Privileges of the executor-gateway login on `executor_gateways`, the
+/// connection-ownership relation (Durable-Execution-State-and-HA.md §4, axis
+/// 2). The gateway ensures a row (INSERT ... ON CONFLICT DO NOTHING), claims,
+/// renews and releases it (UPDATE) and reads it back (SELECT). Nothing deletes
+/// a row. The request role holds nothing: hosted readers reach the live rows
+/// of their own organization only through the SECURITY DEFINER presence
+/// resolver [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`].
+const EXECUTOR_GATEWAYS_GATEWAY_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
+/// Table-level request-role privileges on `issued_svids`, the executor
+/// enrollment record. Its signed request accessors are the enrollment service
+/// (`record_issued` at redemption and rotation: INSERT; the self-enroll
+/// idempotency check and rotation's own-org serial lookup: SELECT), placement
+/// and the executor inventory (SELECT in the requesting org's signed
+/// transaction), the platform's `require_org_executor` ownership check and the
+/// share handler (SELECT) and the admin usage count (SELECT). Rows are revoked,
+/// never deleted, so there is no DELETE.
+const ISSUED_SVIDS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
+
+/// Column-level request-role privileges on `issued_svids`: the operator
+/// revocation (`revoke_by_tenant_and_vm`) writes only `revoked_at`, so a
+/// request can neither re-home an SVID to another organization, rebind it to
+/// another executor, nor rewrite its owner or team scope (the tenant policy's
+/// WITH CHECK would also refuse the first). [`converge_forced_tenant_isolation`]
+/// revokes every table and column grant first, so this grant is issued after
+/// it on every run and the converged column ACL is exactly this one entry.
+const ISSUED_SVIDS_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (revoked_at)";
+
+/// Table-level privileges of the executor-gateway login on `commands`, the
+/// durable command queue the platform registers (`rls.sql`
+/// `tenant_tables[]`) and whose tenant and worker policies it owns. The
+/// gateway claims the commands of the executors whose connections it holds
+/// (`FOR UPDATE SKIP LOCKED`, which needs SELECT and UPDATE), advances them and
+/// purges completed rows past retention (DELETE). It never enqueues one: that
+/// is the session workflow's signed write through the delivery worker.
+const COMMANDS_GATEWAY_PRIVILEGES: &str = "SELECT, DELETE";
+
+/// Revoke the complete direct ACL of `table`: PUBLIC and every non-owner
+/// grantee, including roles left behind by an older or interrupted rollout,
+/// and every role that holds only column privileges. Revoking only today's
+/// known principals would make startup correctly fail on drift but leave a
+/// subsequent authoritative migration unable to repair it. A role holding only
+/// column privileges appears in no relation ACL entry, so column ACL grantees
+/// are revoked too (a table-level REVOKE ALL also revokes the role's column
+/// privileges, as REVOKE ... FROM PUBLIC does for PUBLIC).
 ///
-/// `tenant_column` is the relation's organization column: `org_id` for every
-/// relation except `resource_intents` and `resource_branches`, whose nullable
-/// `owner_org_id` makes a NULL-owner row match no signed organization.
-///
-/// `table` must already be a quoted, schema-qualified identifier and
-/// `tenant_column` a plain column name.
-async fn converge_forced_tenant_isolation(
+/// `table` must already be a quoted, schema-qualified identifier.
+async fn revoke_complete_relation_acl(
     connection: &mut sqlx::PgConnection,
     table: &str,
-    tenant_column: &str,
-    security_schema: &str,
-    maintenance: &str,
 ) -> Result<(), sqlx::Error> {
-    // Own the complete direct ACL, including roles left behind by an older
-    // or interrupted rollout. Revoking only today's known principals would
-    // make startup correctly fail on drift but leave a subsequent
-    // authoritative migration unable to repair it. A role holding only
-    // column privileges appears in no relation ACL entry, so column ACL
-    // grantees are revoked too (a table-level REVOKE ALL also revokes the
-    // role's column privileges, as REVOKE ... FROM PUBLIC does for PUBLIC).
     sqlx::raw_sql(&format!(
         "REVOKE ALL ON TABLE {table} FROM PUBLIC; \
          DO $ah_tenant_acl$ \
@@ -555,15 +581,19 @@ async fn converge_forced_tenant_isolation(
     ))
     .execute(&mut *connection)
     .await?;
-    sqlx::query(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
-        .execute(&mut *connection)
-        .await?;
-    sqlx::query(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
-        .execute(&mut *connection)
-        .await?;
-    // Convergence owns the complete policy set for this product relation.
-    // Dropping only the expected names would leave a stale permissive policy
-    // able to OR around tenant isolation.
+    Ok(())
+}
+
+/// Drop every row-level security policy of `table`. Convergence owns the
+/// complete policy set of each product relation it forces: dropping only the
+/// expected names would leave a stale permissive policy able to OR around
+/// tenant isolation.
+///
+/// `table` must already be a quoted, schema-qualified identifier.
+async fn drop_every_policy(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(&format!(
         "DO $ah_tenant_policy$ \
          DECLARE existing_policy name; \
@@ -579,6 +609,144 @@ async fn converge_forced_tenant_isolation(
     ))
     .execute(&mut *connection)
     .await?;
+    Ok(())
+}
+
+/// SQL converging one product-owned LOGIN role the platform does not know:
+/// the session delivery worker and the executor gateway.
+///
+/// A production migration login has CREATEROLE but is neither a superuser nor
+/// a replication/BYPASSRLS administrator. It can establish the safe bits when
+/// creating the role, but cannot issue ALTER ROLE ... NOSUPERUSER /
+/// NOREPLICATION / NOBYPASSRLS. So the role is created with every privileged
+/// bit disabled when it is missing, an existing role with any privileged bit
+/// is refused before any membership changes, and only the ordinary
+/// LOGIN/INHERIT attributes are converged.
+///
+/// Memberships are owned completely. Every parent role is revoked, and so is
+/// every member edge except PostgreSQL 16's single implicit creator edge
+/// (ADMIN, but neither INHERIT nor SET, granted by a bootstrap superuser),
+/// which conveys no serving authority and is what lets a constrained creator
+/// administer the role; more than one such edge is refused as ambiguous. Then
+/// the role is granted exactly `parent` (with INHERIT and SET, without ADMIN)
+/// when there is one.
+///
+/// `role_name` is the bare name, `role` and `parent` quoted identifiers, and
+/// `label` the human name used in the refusal messages.
+fn product_login_role_sql(
+    role_name: &str,
+    role: &str,
+    label: &str,
+    parent: Option<&str>,
+) -> String {
+    let inherit = if parent.is_some() {
+        "INHERIT"
+    } else {
+        "NOINHERIT"
+    };
+    let grant_parent = parent
+        .map(|parent| {
+            format!("; GRANT {parent} TO {role} WITH ADMIN FALSE, INHERIT TRUE, SET TRUE")
+        })
+        .unwrap_or_default();
+    format!(
+        "DO $ah_product_role$ \
+         DECLARE related_role name; role_is_safe boolean; \
+                 compatible_creator_edges bigint; \
+         BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles \
+                          WHERE rolname = '{role_name}') THEN \
+             CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB \
+               NOCREATEROLE {inherit} NOREPLICATION NOBYPASSRLS; \
+           END IF; \
+           SELECT NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole \
+                    AND NOT rolreplication AND NOT rolbypassrls \
+             INTO role_is_safe \
+             FROM pg_catalog.pg_roles \
+             WHERE rolname = '{role_name}'; \
+           IF role_is_safe IS DISTINCT FROM TRUE THEN \
+             RAISE EXCEPTION 'unsafe {label} role' \
+               USING ERRCODE = '42501'; \
+           END IF; \
+           SELECT COUNT(*) INTO compatible_creator_edges \
+             FROM pg_catalog.pg_auth_members membership \
+             JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+             WHERE membership.roleid = '{role}'::regrole \
+               AND membership.admin_option \
+               AND NOT membership.inherit_option \
+               AND NOT membership.set_option \
+               AND grantor.rolsuper; \
+           IF compatible_creator_edges > 1 THEN \
+             RAISE EXCEPTION 'ambiguous {label} creator membership' \
+               USING ERRCODE = '42501'; \
+           END IF; \
+           FOR related_role IN \
+             SELECT parent.rolname FROM pg_catalog.pg_auth_members membership \
+             JOIN pg_catalog.pg_roles parent ON parent.oid = membership.roleid \
+             WHERE membership.member = '{role}'::regrole \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE %I FROM {role}', related_role); \
+           END LOOP; \
+           FOR related_role IN \
+             SELECT member.rolname FROM pg_catalog.pg_auth_members membership \
+             JOIN pg_catalog.pg_roles member ON member.oid = membership.member \
+             JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+             WHERE membership.roleid = '{role}'::regrole \
+               AND NOT (membership.admin_option \
+                        AND NOT membership.inherit_option \
+                        AND NOT membership.set_option \
+                        AND grantor.rolsuper) \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE {role} FROM %I', related_role); \
+           END LOOP; \
+           IF EXISTS ( \
+             SELECT 1 FROM pg_catalog.pg_auth_members membership \
+             JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+             WHERE membership.roleid = '{role}'::regrole \
+               AND NOT (membership.admin_option \
+                        AND NOT membership.inherit_option \
+                        AND NOT membership.set_option \
+                        AND grantor.rolsuper)) THEN \
+             RAISE EXCEPTION 'unsafe {label} member role' \
+               USING ERRCODE = '42501'; \
+           END IF; \
+         END $ah_product_role$; \
+         ALTER ROLE {role} LOGIN {inherit}{grant_parent}"
+    )
+}
+
+/// Converge one product-owned tenant relation to the common hosted tenant
+/// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
+/// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
+/// policy keyed by `tenant_column` and the SELECT-only, transaction-gated
+/// `ah_maintenance_read` policy. Callers add only their relation-specific
+/// worker policies and grants.
+///
+/// `tenant_column` is the relation's organization column: `org_id` for every
+/// relation except `resource_intents` and `resource_branches`, whose nullable
+/// `owner_org_id` makes a NULL-owner row match no signed organization, and
+/// `issued_svids`, whose text `tenant` holds the organization in the same
+/// canonical lowercase UUID form `current_org_id()` returns.
+///
+/// `table` must already be a quoted, schema-qualified identifier and
+/// `tenant_column` a plain column name.
+async fn converge_forced_tenant_isolation(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+    tenant_column: &str,
+    security_schema: &str,
+    maintenance: &str,
+) -> Result<(), sqlx::Error> {
+    revoke_complete_relation_acl(connection, table).await?;
+    sqlx::query(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
+        .execute(&mut *connection)
+        .await?;
+    drop_every_policy(connection, table).await?;
     sqlx::query(&format!(
         "CREATE POLICY ah_tenant_isolation ON {table} \
          USING ({tenant_column}::text = {security_schema}.current_org_id()) \
@@ -693,20 +861,27 @@ async fn converge_owned_sequence_acl(
     Ok(())
 }
 
-/// Converge the hosted permalink resolver
-/// [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION`] on `share_grants`.
-///
-/// A share token is a capability the grantee may hold from outside the owning
-/// org, so resolution has no org context to sign and cannot read the forced-RLS
-/// table directly. This mirrors the platform's `invitation_by_token` resolver:
-/// a STABLE, SECURITY DEFINER SQL function with a pinned `search_path`, owned
-/// by the NOLOGIN schema owner, EXECUTE revoked from PUBLIC and every other
-/// grantee and granted only to the request role. It is keyed by BOTH the
-/// permalink's session id and token, returns only the scoped descriptor
-/// fields and only for a grant that is neither revoked nor expired, and has
-/// no token-only or listing form. Its owner reads the table through the
-/// SELECT-only [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY`] policy,
-/// which the caller creates.
+/// One SECURITY DEFINER SQL function that product convergence owns and whose
+/// only caller is the request role.
+struct RequestDefiner<'a> {
+    /// Unqualified function name.
+    name: &'a str,
+    /// The parameter list, as written in `CREATE FUNCTION`.
+    parameters: &'a str,
+    /// The argument types alone, the function's identity for ACL statements.
+    argument_types: &'a str,
+    /// The RETURNS clause.
+    result: &'a str,
+    /// The pinned `search_path`.
+    search_path: &'a str,
+    /// The SQL body.
+    body: &'a str,
+}
+
+/// Converge one [`RequestDefiner`] in `schema`: a STABLE, SECURITY DEFINER SQL
+/// function with a pinned `search_path`, owned by the NOLOGIN schema owner,
+/// EXECUTE revoked from PUBLIC and every other grantee and granted only to the
+/// request role. This mirrors the platform's `invitation_by_token` resolver.
 ///
 /// Convergence owns every routine of that name in `schema`: it drops them all
 /// (a stale overload, a non-definer variant, a changed body or search path)
@@ -741,17 +916,22 @@ async fn converge_owned_sequence_acl(
 /// with it.
 ///
 /// `schema`, `owner` and `request` must already be quoted identifiers.
-async fn converge_share_grant_resolver(
+async fn converge_request_definer(
     connection: &mut sqlx::PgConnection,
     schema: &str,
     owner: &str,
     request: &str,
+    definer: &RequestDefiner<'_>,
 ) -> Result<(), sqlx::Error> {
-    use ah_local_db::{
-        HOSTED_SHARE_GRANT_RESOLVER_BODY, HOSTED_SHARE_GRANT_RESOLVER_FUNCTION,
-        HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH,
-    };
-    let function = format!("{schema}.{HOSTED_SHARE_GRANT_RESOLVER_FUNCTION}");
+    let RequestDefiner {
+        name,
+        parameters,
+        argument_types,
+        result,
+        search_path,
+        body,
+    } = definer;
+    let function = format!("{schema}.{name}");
     // `only_actable_owners` restricts the pass to routines whose owner's
     // privileges the current role holds; the final pass (as the schema owner)
     // takes every remaining routine and fails on a foreign owner.
@@ -762,19 +942,19 @@ async fn converge_share_grant_resolver(
             ""
         };
         format!(
-            "DO $ah_share_grant_resolver_routines$ \
+            "DO $ah_definer_routines$ \
              DECLARE existing_routine regprocedure; \
              BEGIN \
                FOR existing_routine IN \
                  SELECT routine.oid::regprocedure \
                  FROM pg_catalog.pg_proc routine \
                  WHERE routine.pronamespace = '{schema}'::regnamespace \
-                   AND routine.proname = '{HOSTED_SHARE_GRANT_RESOLVER_FUNCTION}' \
+                   AND routine.proname = '{name}' \
                    {owner_filter} \
                LOOP \
                  EXECUTE pg_catalog.format('DROP ROUTINE %s', existing_routine); \
                END LOOP; \
-             END $ah_share_grant_resolver_routines$"
+             END $ah_definer_routines$"
         )
     };
     sqlx::raw_sql(&drop_routines(true)).execute(&mut *connection).await?;
@@ -794,14 +974,13 @@ async fn converge_share_grant_resolver(
         .await?;
     sqlx::raw_sql(&drop_routines(false)).execute(&mut *connection).await?;
     sqlx::raw_sql(&format!(
-        "CREATE FUNCTION {function}(p_session_id text, p_token text) \
-         RETURNS TABLE(grant_id text, org_id text, mode text, scope text, \
-                       expires_at bigint, max_drivers bigint, approval_policy text) \
+        "CREATE FUNCTION {function}({parameters}) \
+         RETURNS {result} \
          LANGUAGE sql STABLE SECURITY DEFINER \
-         SET search_path = {HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH} \
-         AS $ah_share_grant_resolver${HOSTED_SHARE_GRANT_RESOLVER_BODY}$ah_share_grant_resolver$; \
-         REVOKE ALL ON FUNCTION {function}(text, text) FROM PUBLIC; \
-         DO $ah_share_grant_resolver_acl$ \
+         SET search_path = {search_path} \
+         AS $ah_definer_body${body}$ah_definer_body$; \
+         REVOKE ALL ON FUNCTION {function}({argument_types}) FROM PUBLIC; \
+         DO $ah_definer_acl$ \
          DECLARE grantee_role name; \
          BEGIN \
            FOR grantee_role IN \
@@ -810,14 +989,14 @@ async fn converge_share_grant_resolver(
              CROSS JOIN LATERAL aclexplode(COALESCE( \
                routine.proacl, acldefault('f', routine.proowner))) privilege \
              JOIN pg_catalog.pg_roles role ON role.oid = privilege.grantee \
-             WHERE routine.oid = '{function}(text, text)'::regprocedure \
+             WHERE routine.oid = '{function}({argument_types})'::regprocedure \
                AND privilege.grantee <> routine.proowner \
            LOOP \
              EXECUTE pg_catalog.format( \
-               'REVOKE ALL ON FUNCTION {function}(text, text) FROM %I', grantee_role); \
+               'REVOKE ALL ON FUNCTION {function}({argument_types}) FROM %I', grantee_role); \
            END LOOP; \
-         END $ah_share_grant_resolver_acl$; \
-         GRANT EXECUTE ON FUNCTION {function}(text, text) TO {request}; \
+         END $ah_definer_acl$; \
+         GRANT EXECUTE ON FUNCTION {function}({argument_types}) TO {request}; \
          RESET ROLE"
     ))
     .execute(&mut *connection)
@@ -828,6 +1007,193 @@ async fn converge_share_grant_resolver(
             .await?;
     }
     Ok(())
+}
+
+/// Converge the hosted permalink resolver
+/// [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION`] on `share_grants`.
+///
+/// A share token is a capability the grantee may hold from outside the owning
+/// org, so resolution has no org context to sign and cannot read the forced-RLS
+/// table directly. This mirrors the platform's `invitation_by_token` resolver
+/// (see [`converge_request_definer`]). It is keyed by BOTH the permalink's
+/// session id and token, returns only the scoped descriptor fields and only
+/// for a grant that is neither revoked nor expired, and has no token-only or
+/// listing form. Its owner reads the table through the SELECT-only
+/// [`ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY`] policy, which the
+/// caller creates.
+///
+/// `schema`, `owner` and `request` must already be quoted identifiers.
+async fn converge_share_grant_resolver(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    owner: &str,
+    request: &str,
+) -> Result<(), sqlx::Error> {
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        request,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_FUNCTION,
+            parameters: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS,
+            argument_types: "text, text",
+            result: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_RESULT,
+            search_path: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH,
+            body: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_BODY,
+        },
+    )
+    .await
+}
+
+/// Converge the hosted executor-gateway control plane
+/// (Durable-Execution-State-and-HA.md §4, axis 2) onto the dedicated gateway
+/// login `gateway` (already converged by [`product_login_role_sql`]):
+///
+/// * `server_nodes`, the replica registry, and `executor_gateways`, the
+///   connection-ownership relation: control-plane relations with no tenant
+///   column. Their complete ACL is replaced by the gateway's privileges
+///   ([`SERVER_NODES_GATEWAY_PRIVILEGES`],
+///   [`EXECUTOR_GATEWAYS_GATEWAY_PRIVILEGES`]); the request role keeps none.
+///   `executor_gateways` is also ENABLE+FORCE row-level security with exactly
+///   two policies, the gateway's `ALL USING (true)` and the schema owner's
+///   SELECT-only one, so a stray grant (the platform migration re-grants the
+///   request role DML on every table before this pass revokes it) still reads
+///   nothing. The schema owner reads it only as the owner of the presence
+///   resolver.
+/// * `issued_svids`, the enrollment record: the forced tenant floor keyed on
+///   its text `tenant` column (`tenant = current_org_id()`, the signed org in
+///   canonical lowercase UUID form), the request role limited to
+///   [`ISSUED_SVIDS_REQUEST_PRIVILEGES`] plus `UPDATE (revoked_at)`, and the
+///   gateway's SELECT-only
+///   [`ah_local_db::HOSTED_ISSUED_SVIDS_GATEWAY_POLICY`] for its by-serial
+///   lookups of the SVID a connection presents, before any organization is
+///   known.
+/// * `commands`: the platform owns the relation's tenant and worker policies;
+///   convergence owns only the gateway's
+///   [`ah_local_db::HOSTED_COMMANDS_GATEWAY_POLICY`] and privileges
+///   ([`COMMANDS_GATEWAY_PRIVILEGES`] plus UPDATE of the claim/result columns
+///   [`ah_local_db::HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] only), so it can
+///   neither enqueue a command nor retarget one's executor, organization,
+///   fencing tuple, verb or payload.
+/// * the presence resolver
+///   [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`], through
+///   which a signed request reads its own organization's gateway rows.
+///
+/// Every gateway policy is `USING (true)` (and `WITH CHECK (true)` where it
+/// applies to writes), and must stay constant. The gateway is deliberately
+/// not a member of the platform worker, so it holds no EXECUTE on the
+/// platform's `current_org_id()` (whose EXECUTE ACL the platform audits as
+/// exactly the request, worker and maintenance roles). PostgreSQL ORs the
+/// permissive policies that apply to the querying role; the PUBLIC
+/// `ah_tenant_isolation` policy always applies, and the planner folds
+/// `tenant_predicate OR true` to `true` before execution, so its
+/// `current_org_id()` call is never initialised for the gateway. A
+/// non-constant gateway policy would leave the call in the plan and fail every
+/// gateway statement with "permission denied for function current_org_id".
+///
+/// `schema`, `security_schema`, `owner`, `request`, `maintenance` and
+/// `gateway` must already be quoted identifiers.
+async fn converge_executor_gateway_control_plane(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    security_schema: &str,
+    owner: &str,
+    request: &str,
+    maintenance: &str,
+    gateway: &str,
+) -> Result<(), sqlx::Error> {
+    use ah_local_db::{
+        HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
+        HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY,
+        HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
+    };
+
+    // The gateway reaches the product relations directly. The data schema
+    // grants USAGE to PUBLIC by default, but the gateway has no parent role
+    // to inherit it from if an operator hardens that default away.
+    sqlx::query(&format!("GRANT USAGE ON SCHEMA {schema} TO {gateway}"))
+        .execute(&mut *connection)
+        .await?;
+
+    let server_nodes = format!("{schema}.\"server_nodes\"");
+    revoke_complete_relation_acl(connection, &server_nodes).await?;
+    sqlx::query(&format!(
+        "GRANT {SERVER_NODES_GATEWAY_PRIVILEGES} ON TABLE {server_nodes} TO {gateway}"
+    ))
+    .execute(&mut *connection)
+    .await?;
+
+    let gateways = format!("{schema}.\"executor_gateways\"");
+    revoke_complete_relation_acl(connection, &gateways).await?;
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE {gateways} ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE {gateways} FORCE ROW LEVEL SECURITY"
+    ))
+    .execute(&mut *connection)
+    .await?;
+    drop_every_policy(connection, &gateways).await?;
+    sqlx::raw_sql(&format!(
+        "CREATE POLICY {HOSTED_EXECUTOR_GATEWAY_POLICY} ON {gateways} TO {gateway} \
+           USING (true) WITH CHECK (true); \
+         CREATE POLICY {HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY} ON {gateways} \
+           FOR SELECT TO {owner} USING (true); \
+         GRANT {EXECUTOR_GATEWAYS_GATEWAY_PRIVILEGES} ON TABLE {gateways} TO {gateway}; \
+         GRANT SELECT ON TABLE {gateways} TO {owner}"
+    ))
+    .execute(&mut *connection)
+    .await?;
+
+    let issued_svids = format!("{schema}.\"issued_svids\"");
+    converge_forced_tenant_isolation(
+        connection,
+        &issued_svids,
+        "tenant",
+        security_schema,
+        maintenance,
+    )
+    .await?;
+    sqlx::raw_sql(&format!(
+        "CREATE POLICY {HOSTED_ISSUED_SVIDS_GATEWAY_POLICY} ON {issued_svids} \
+           FOR SELECT TO {gateway} USING (true); \
+         GRANT {ISSUED_SVIDS_REQUEST_PRIVILEGES} ON TABLE {issued_svids} TO {request}; \
+         GRANT {ISSUED_SVIDS_REQUEST_COLUMN_PRIVILEGES} ON TABLE {issued_svids} TO {request}; \
+         GRANT SELECT ON TABLE {issued_svids} TO {maintenance}; \
+         GRANT SELECT ON TABLE {issued_svids} TO {gateway}; \
+         GRANT SELECT ON TABLE {issued_svids} TO {owner}"
+    ))
+    .execute(&mut *connection)
+    .await?;
+
+    let commands = format!("{schema}.\"commands\"");
+    let update_columns = HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS.join(", ");
+    sqlx::raw_sql(&format!(
+        "DROP POLICY IF EXISTS {HOSTED_COMMANDS_GATEWAY_POLICY} ON {commands}; \
+         REVOKE ALL ON TABLE {commands} FROM {gateway}; \
+         CREATE POLICY {HOSTED_COMMANDS_GATEWAY_POLICY} ON {commands} TO {gateway} \
+           USING (true) WITH CHECK (true); \
+         GRANT {COMMANDS_GATEWAY_PRIVILEGES} ON TABLE {commands} TO {gateway}; \
+         GRANT UPDATE ({update_columns}) ON TABLE {commands} TO {gateway}"
+    ))
+    .execute(&mut *connection)
+    .await?;
+
+    let body = ah_local_db::hosted_executor_gateway_presence_body(security_schema);
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        request,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
+            parameters: "",
+            argument_types: "",
+            result: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
+            search_path: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH,
+            body: &body,
+        },
+    )
+    .await
 }
 
 async fn converge_session_delivery_policy(
@@ -855,6 +1221,10 @@ async fn converge_session_delivery_policy(
     let delivery_worker_name = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
         .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
     let delivery_worker = quote_ident(&delivery_worker_name)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let gateway_name = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let gateway = quote_ident(&gateway_name)
         .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
     let maintenance = quote_ident(&names.maintenance)
         .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
@@ -949,80 +1319,26 @@ async fn converge_session_delivery_policy(
                 // role which inherits the platform worker's already-audited
                 // capabilities, but never gives the platform role authority on
                 // a relation absent from its pinned registry.
-                //
-                // A production migration login has CREATEROLE but is neither a
-                // superuser nor a replication/BYPASSRLS administrator. It can
-                // establish the safe bits when creating this role, but cannot
-                // issue ALTER ROLE ... NOSUPERUSER/NOREPLICATION/NOBYPASSRLS.
-                // Validate every privileged bit before mutating memberships,
-                // then converge only the ordinary LOGIN/INHERIT attributes.
-                sqlx::raw_sql(&format!(
-                    "DO $ah_delivery_role$ \
-                     DECLARE related_role name; role_is_safe boolean; \
-                             compatible_creator_edges bigint; \
-                     BEGIN \
-                       IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles \
-                                      WHERE rolname = '{delivery_worker_name}') THEN \
-                         CREATE ROLE {delivery_worker} LOGIN NOSUPERUSER NOCREATEDB \
-                           NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS; \
-                       END IF; \
-                       SELECT NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole \
-                                AND NOT rolreplication AND NOT rolbypassrls \
-                         INTO role_is_safe \
-                         FROM pg_catalog.pg_roles \
-                         WHERE rolname = '{delivery_worker_name}'; \
-                       IF role_is_safe IS DISTINCT FROM TRUE THEN \
-                         RAISE EXCEPTION 'unsafe session delivery worker role' \
-                           USING ERRCODE = '42501'; \
-                       END IF; \
-                       SELECT COUNT(*) INTO compatible_creator_edges \
-                         FROM pg_catalog.pg_auth_members membership \
-                         JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
-                         WHERE membership.roleid = '{delivery_worker}'::regrole \
-                           AND membership.admin_option \
-                           AND NOT membership.inherit_option \
-                           AND NOT membership.set_option \
-                           AND grantor.rolsuper; \
-                       IF compatible_creator_edges > 1 THEN \
-                         RAISE EXCEPTION 'ambiguous session delivery worker creator membership' \
-                           USING ERRCODE = '42501'; \
-                       END IF; \
-                       FOR related_role IN \
-                         SELECT parent.rolname FROM pg_catalog.pg_auth_members membership \
-                         JOIN pg_catalog.pg_roles parent ON parent.oid = membership.roleid \
-                         WHERE membership.member = '{delivery_worker}'::regrole \
-                       LOOP \
-                         EXECUTE pg_catalog.format( \
-                           'REVOKE %I FROM {delivery_worker}', related_role); \
-                       END LOOP; \
-                       FOR related_role IN \
-                         SELECT member.rolname FROM pg_catalog.pg_auth_members membership \
-                         JOIN pg_catalog.pg_roles member ON member.oid = membership.member \
-                         JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
-                         WHERE membership.roleid = '{delivery_worker}'::regrole \
-                           AND NOT (membership.admin_option \
-                                    AND NOT membership.inherit_option \
-                                    AND NOT membership.set_option \
-                                    AND grantor.rolsuper) \
-                       LOOP \
-                         EXECUTE pg_catalog.format( \
-                           'REVOKE {delivery_worker} FROM %I', related_role); \
-                       END LOOP; \
-                       IF EXISTS ( \
-                         SELECT 1 FROM pg_catalog.pg_auth_members membership \
-                         JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
-                         WHERE membership.roleid = '{delivery_worker}'::regrole \
-                           AND NOT (membership.admin_option \
-                                    AND NOT membership.inherit_option \
-                                    AND NOT membership.set_option \
-                                    AND grantor.rolsuper)) THEN \
-                         RAISE EXCEPTION 'unsafe session delivery worker member role' \
-                           USING ERRCODE = '42501'; \
-                       END IF; \
-                     END $ah_delivery_role$; \
-                     ALTER ROLE {delivery_worker} LOGIN INHERIT; \
-                     GRANT {worker} TO {delivery_worker} \
-                       WITH ADMIN FALSE, INHERIT TRUE, SET TRUE"
+                sqlx::raw_sql(&product_login_role_sql(
+                    &delivery_worker_name,
+                    &delivery_worker,
+                    "session delivery worker",
+                    Some(&worker),
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+                // The executor gateway's own login (Durable-Execution-State-and-HA.md
+                // §4: a separate deployment pool with its own connection
+                // budget). It has no parent role at all: the platform worker's
+                // cross-organization authority (sessions, tasks, channel
+                // secrets, tenant data keys, ...) is exactly what the most
+                // network-exposed process must not hold. Its privileges are
+                // converged below by `converge_executor_gateway_control_plane`.
+                sqlx::raw_sql(&product_login_role_sql(
+                    &gateway_name,
+                    &gateway,
+                    "executor gateway",
+                    None,
                 ))
                 .execute(transaction.as_mut())
                 .await?;
@@ -1319,10 +1635,9 @@ async fn converge_session_delivery_policy(
                 // keyed by the org of each executor's issued SVID. Request
                 // traffic (hosted placement) only reads it, in the signed org
                 // transaction. The executor gateway, which cannot sign an org
-                // context, writes it through one cross-org policy, held for now
-                // by the delivery worker role until the dedicated gateway role
-                // exists (see `EXECUTOR_FEATURES_GATEWAY_PRIVILEGES`). The
-                // table has no sequence.
+                // context, writes it through one cross-org policy scoped to its
+                // dedicated login (see `EXECUTOR_FEATURES_GATEWAY_PRIVILEGES`).
+                // The table has no sequence.
                 let executor_features_table = format!("{schema}.\"executor_features\"");
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
@@ -1334,15 +1649,30 @@ async fn converge_session_delivery_policy(
                 .await?;
                 sqlx::raw_sql(&format!(
                     "CREATE POLICY {gateway_policy} ON {executor_features_table} \
-                       TO {delivery_worker} USING (true) WITH CHECK (true); \
+                       TO {gateway} USING (true) WITH CHECK (true); \
                      GRANT {EXECUTOR_FEATURES_REQUEST_PRIVILEGES} \
                        ON TABLE {executor_features_table} TO {request}; \
                      GRANT {EXECUTOR_FEATURES_GATEWAY_PRIVILEGES} \
-                       ON TABLE {executor_features_table} TO {delivery_worker}; \
+                       ON TABLE {executor_features_table} TO {gateway}; \
                      GRANT SELECT ON TABLE {executor_features_table} TO {maintenance}",
                     gateway_policy = ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY,
                 ))
                 .execute(transaction.as_mut())
+                .await?;
+
+                // The executor gateway's control plane: `server_nodes`,
+                // `executor_gateways`, `issued_svids`, its slice of
+                // `commands`, and the presence resolver through which signed
+                // requests read their own organization's gateway rows.
+                converge_executor_gateway_control_plane(
+                    transaction.as_mut(),
+                    &schema,
+                    &security_schema,
+                    &owner,
+                    &request,
+                    &maintenance,
+                    &gateway,
+                )
                 .await?;
 
                 // `share_grants` holds live permalink capability tokens. The

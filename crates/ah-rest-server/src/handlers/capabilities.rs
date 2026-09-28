@@ -295,7 +295,9 @@ async fn list_executors_legacy(
                 snapshot_capabilities: vec![],
                 health: "healthy".to_string(),
                 overlay: None,
-                org_id: gateway.org_id,
+                // The presence resolver returned only rows bound to an SVID
+                // of this signed organization.
+                org_id: Some(org_id.to_string()),
                 source,
             });
         }
