@@ -222,7 +222,7 @@
       description: Operator-driven manual cutover test: install the AH GitHub App into a real GitHub organization, create a test issue, @-mention the bot, observe the agent's reply comment, verify chat_webhook_deliveries has the delivery_id, revoke the install, verify chat_org_installs.revoked_at is set. M3 ships the runbook; the canary is GREEN when the operator executes all eight steps successfully
       status: passed
 
-** GitHub parity in the cross-network matrix
+** M4: GitHub parity in the cross-network matrix
    :PROPERTIES:
    :status: completed
    :depends_on: M2

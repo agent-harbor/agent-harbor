@@ -1671,7 +1671,7 @@
    and =CAP_SYS_ADMIN= capabilities. Treat its output as a characterization
    report that informs M37/M38, not as a normal editor-MVP prerequisite.
 
-*** Why this is frontloaded
+*** Notes: Why this is frontloaded
 
     The optional retarget-capable Model B story rests on assumptions about what happens to open
     FDs, inotify watches, mmap'd regions, mid-flight =open()= syscalls, and
@@ -1952,7 +1952,7 @@
       drives the editor refresh sequence.
     - [X] LSP restart allow-list config (=agentHarbor.lsp.restartCommands=).
 
-*** Status note
+*** Notes: Status note
 
     Implementation is present in VS Code with a host-side
     =GracefulRefreshVM=. Linux/Windows Model B is still degraded in this
@@ -2021,7 +2021,7 @@
       (the daemon performs the OS-level swap; the editor's existing
       reroot-and-refresh code consumes the resulting manifest).
 
-*** Status note
+*** Notes: Status note
 
     Implementation is present for the CLI, Emacs, and Neovim, but M38 is
     degraded/blocked on this runner rather than complete. The editor launch
@@ -2274,7 +2274,7 @@
     - [X] =ah editor install vscode= subcommand that downloads the matching
       =.vsix= from the marketplace.
 
-*** Status note
+*** Notes: Status note
 
     Local implementation is complete and verified for the publish pipeline
     mechanics: marketplace metadata validation, VSIX packaging, Open VSX CLI
@@ -2288,7 +2288,7 @@
     now runs real VS Code under Nix by keeping downloaded editor/runtime assets
     outside =/tmp= and wrapping generic Linux binaries with =steam-run=.
 
-*** Changed files
+*** Notes: Changed files
 
     - =Justfile=
     - =.github/workflows/vscode-extension-publish.yml=
@@ -2368,7 +2368,7 @@
       Spacemacs / direct-clone options interactively and via noninteractive
       =--method=.
 
-*** Status note
+*** Notes: Status note
 
     Local implementation is complete for package metadata, MELPA recipe
     material, Doom/Spacemacs artifacts, and the =ah editor install emacs=
@@ -2377,7 +2377,7 @@
     external repository submission/review operations and were not performed from
     this workspace. No live upstream publication is claimed.
 
-*** Changed files
+*** Notes: Changed files
 
     - =packaging/melpa/agent-harbor=
     - =packaging/melpa/README.md=
@@ -2441,7 +2441,7 @@
     - [X] Installation docs in =README.md= and =specs/Editor-Support/Vim-Extension-PRD.md= update.
     - [X] =ah editor install vim= subcommand with manager auto-detection.
 
-*** Changed files
+*** Notes: Changed files
     - =README.md=
     - =crates/ah-cli/src/editor.rs=
     - =crates/ah-cli/tests/editor_install.rs=
@@ -2719,7 +2719,7 @@
       distribution and dropped-event count. CI starts as warning-only.
     - [X] Bench harness in =tests/ide-e2e/harness/bench/=.
 
-*** Status note
+*** Notes: Status note
 
     M47 is implemented as warning-only benchmark infrastructure with smoke
     defaults and full-profile CI knobs. =AH_IDE_BENCH_FULL=1= enables the
@@ -2740,7 +2740,7 @@
     sample after extension activation and daemon connection. No VS Code
     package-load cold-start median/p95 is claimed from this run.
 
-*** Changed files
+*** Notes: Changed files
 
     - =tests/ide-e2e/harness/bench/support.rs= — shared benchmark config,
       median/p95 calculation, JSON/JSONL output, warning-only budgets, Linux
@@ -2811,7 +2811,7 @@
       VS Code command/settings/sidebar, Emacs customize/help/sidebar, and
       Neovim/Vim command/panel/help text.
 
-*** Changed files
+*** Notes: Changed files
     - =Justfile=
     - =scripts/verify-docs-search-indexing.mjs=
     - =apps/docs.agent-harbor.com/package.json=
@@ -2898,7 +2898,7 @@
     - Stale editor writes fail with an explicit conflict instead of silently
       overwriting agent or human changes.
 
-*** Implementation guidance
+*** Implementation Notes: Implementation guidance
 
     - Extend =crates/ah-rest-api-contract= with BranchFS mutation request and
       response types, including current/expected head identifiers and OpenAPI
@@ -2977,7 +2977,7 @@
       =sandbox-retarget=; during migration it aliases to protocol workspace with
       a warning.
 
-*** Implementation guidance
+*** Implementation Notes: Implementation guidance
 
     - Replace the current =isReadonly: true= provider in
       =ide-plugins/vscode/src/agentharborfs.ts= with a write-capable provider. Keep
@@ -3065,7 +3065,7 @@
       buffers, and can browse/create/delete/rename via the Agent Harbor explorer.
     - Snapshot/base/read-only share paths are immutable in both editor families.
 
-*** Implementation guidance
+*** Implementation Notes: Implementation guidance
 
     - Add =ide-plugins/emacs/agent-harbor-branchfs.el= and wire it from
       =agent-harbor.el=. Register =file-name-handler-alist= entries for
@@ -3141,7 +3141,7 @@
     - Historical retarget research remains findable but cannot be mistaken for a
       product commitment.
 
-*** Implementation guidance
+*** Implementation Notes: Implementation guidance
 
     - Remove =single-window-live-retarget= as an active setting in VS Code. If a
       compatibility release is needed, map it to =protocol-branch-workspace= and
@@ -3218,7 +3218,7 @@
       mount path that contains =.git= metadata and supports normal
       =git log= / =git status= inspection while the source daemon is offline.
 
-*** Implementation guidance
+*** Implementation Notes: Implementation guidance
 
     - Reuse =SnapshotPayloadWriter=, =SNAPSHOT_MANIFEST=,
       =SNAPSHOT_BLOB=, =SNAPSHOT_INDEX=, CAS blob reads, and existing
@@ -3353,7 +3353,7 @@
       opened receiver mount still succeed, and import evidence shows zero source
       blob requests with full-AHR snapshot-index evidence.
 
-*** Implementation guidance
+*** Implementation Notes: Implementation guidance
 
     - Thread an optional materialization mode parameter only through the REST
       helper layers. Do not change the daemon default: omitted

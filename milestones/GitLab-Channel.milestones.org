@@ -230,7 +230,7 @@
       description: Operator-driven manual cutover test: install the AH OAuth app + GAT into a real gitlab.com group, create a test issue, @-mention the bot, observe the agent's reply note, verify chat_webhook_deliveries has the webhook-id row, revoke the install, verify chat_org_installs.revoked_at is set
       status: passed
 
-** GitLab parity in the cross-network matrix
+** M4: GitLab parity in the cross-network matrix
    :PROPERTIES:
    :status: completed
    :depends_on: M2

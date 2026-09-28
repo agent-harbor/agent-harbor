@@ -124,13 +124,13 @@
       `windows-diy-sync.ps1` (no regex changes needed; the value is
       a plain string).
 
-*** Non-goals
+*** Out of scope: Non-goals
 
     - Do NOT modify the DIY sync loop yet — that is M2.
     - Do NOT delete the singular `_VERSION` keys — M4 needs them as
       the "current shim" pointer.
 
-*** Estimated LOC: ~150
+*** Notes: Estimated LOC: ~150
 
 ** M2: Windows multi-version DIY install
    :PROPERTIES:
@@ -170,12 +170,12 @@
       binary is executable.  Gate with
       `#[cfg(target_os = "windows")]`.
 
-*** Non-goals
+*** Out of scope: Non-goals
 
     - Do NOT touch the Nix side — M3.
     - Do NOT modify existing tests — M4.
 
-*** Estimated LOC: ~120
+*** Notes: Estimated LOC: ~120
 
 ** M3: Nix multi-version tools packaging
    :PROPERTIES:
@@ -212,11 +212,11 @@
       other agents expose per-version binaries; check
       `manual_live_grok_headless_plain_smoke`'s convention).
 
-*** Non-goals
+*** Out of scope: Non-goals
 
     - Do NOT touch Windows plumbing — M2.
 
-*** Estimated LOC: ~120
+*** Notes: Estimated LOC: ~120
 
 ** M4: Test matrix — session_file_agreement iterates every installed version
    :PROPERTIES:
@@ -265,11 +265,11 @@
       …`" message (asserted by a helper unit test on a temp dir).
     - Any other agent-file-agreement test is unchanged.
 
-*** Non-goals
+*** Out of scope: Non-goals
 
     - Do NOT expand to opencode / gemini / grok / goose / amp.
 
-*** Estimated LOC: ~250
+*** Notes: Estimated LOC: ~250
 
 ** M5: `just record-agent-archive <tool> <version>` recipe + recorder binary
    :PROPERTIES:
@@ -306,12 +306,12 @@
       <installed-version>` produces a valid archive dir that M4's
       generator picks up cleanly.
 
-*** Non-goals
+*** Out of scope: Non-goals
 
     - Do NOT add CI wiring that auto-runs the recorder on version
       discovery.  Recording stays human-invoked for now.
 
-*** Estimated LOC: ~300
+*** Notes: Estimated LOC: ~300
 
 ** M6: Remove the version-drift skip and land the closing coverage gate
    :PROPERTIES:
@@ -349,12 +349,12 @@
     - Removing the archive dir for a currently-installed version
       makes CI fail with the expected actionable message.
 
-*** Non-goals
+*** Out of scope: Non-goals
 
     - Do NOT touch other suites' skip gates (opencode's compatibility
       gate is separate).
 
-*** Estimated LOC: -145 (delete) + ~50 (CI gate)
+*** Notes: Estimated LOC: -145 (delete) + ~50 (CI gate)
 
 ** M7: Extend the star topology's RESUME arm to iterate every installed version
    :PROPERTIES:
@@ -362,7 +362,7 @@
    :depends_on: M4
    :END:
 
-*** Context
+*** Notes: Context
 
     The "star topology" of the third-party-agent test surface has TWO
     arms — see `tests/e2e-tests/acp-client-runs-scenario/
@@ -427,7 +427,7 @@
       sub-tests take the pre-M7 `which::which` path and skip via
       `ci_skip_tracker` as expected.
 
-*** Non-goals
+*** Out of scope: Non-goals
 
     - Do NOT extend to opencode / gemini / grok / goose / amp resume
       paths — the base `resume_from_ahr_matrix.rs` already skips
@@ -437,7 +437,7 @@
       converter — those are AHR-shape work, not
       multi-version-compat.
 
-*** Estimated LOC: ~200 (test-side generator + resume helpers)
+*** Notes: Estimated LOC: ~200 (test-side generator + resume helpers)
 
 ** M8: Daily CI workflow that keeps the version lists current
    :PROPERTIES:
@@ -445,7 +445,7 @@
    :depends_on: M1, M2, M3, M5, M6
    :END:
 
-*** Context
+*** Notes: Context
 
     M1 landed `scripts/discover-agent-versions.py` — a script that
     queries GitHub Releases and proposes a unified diff against
@@ -555,7 +555,7 @@
       the expected PR (dry-run mode `--dry-run` prints the PR body
       to stdout without pushing).
 
-*** Non-goals
+*** Out of scope: Non-goals
 
     - Do NOT record `agent-requests/` archives inside the workflow.
       Live capture requires spawning the actual CLI against the
@@ -567,7 +567,7 @@
       resolution depends on them; a pin roll is a separate reviewed
       decision.
 
-*** Estimated LOC: ~350 (workflow YAML + update script + tests + PR
+*** Notes: Estimated LOC: ~350 (workflow YAML + update script + tests + PR
     body template)
 
 * Milestone dependency graph

@@ -81,7 +81,7 @@
       - [X] END-USER packaging (non-Nix machines): the standalone CLI tarball now bundles the relocatable onnxruntime closure into =lib/= next to =ah=, strips the baked =/nix/store= rpath, and adds a =@loader_path/lib= rpath (=package-macos-cli-tarball.sh=); =verify-macos-cli-tarball-deps.sh= now also fails on any unresolved =@rpath= dep. The Homebrew formula installs =ah= into =libexec= with its =lib/= sibling and symlinks into =bin= (a plain =bin.install= would strip =lib/=). Verified locally: extracting the tarball and running =ah webui= under a fully clean environment serves the embedded CSR shell.
     - [X] Requires a macOS environment to reproduce/verify (cannot repro on Linux) — verified on aarch64-apple-darwin.
 
-*** Findings (2026-07-02)
+*** Notes: Findings (2026-07-02)
     Before the fix, reproduced M2 with a clean environment (simulating the CI / CLI-tarball runtime): =ah webui= aborted with =dyld: Library not loaded: @rpath/libonnxruntime.1.24.4.dylib / Reason: no LC_RPATH's found / Abort trap: 6=. After baking the onnxruntime rpath into the binary, the same clean-environment run passes:
     #+begin_example
     $ env -u DYLD_FALLBACK_LIBRARY_PATH -u ORT_LIB_LOCATION \

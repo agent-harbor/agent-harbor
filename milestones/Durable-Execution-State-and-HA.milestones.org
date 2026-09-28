@@ -962,7 +962,7 @@
       impl: cross_tenant_attack_matrix in crates/ah-m8-faults-check/src/scenarios.rs (subcommand cross-tenant-attack-matrix).
       note: Covers the planes the OPEN core owns (the full hosted commercial matrix — RLS-forced tenant tables, object storage/signed URLs, caches, search — is platform M16): (1) reconciler/tag inventory is owner-scoped — tenant A's owner-tagged resource is invisible to a deployment-B owner-filtered list, and a reconciler running as deployment B can never see/quarantine/reap it; (2) leases are tenant-scoped (tenant_id/team_id), so authz keys off A's identity and B cannot claim A's lease; (3) SSE/event-cursor scoping — reading session B's stream never returns session A's events, and a cursor acked on A does not leak into B; (4) executor filesystem roots are disjoint per tenant/session (no nesting). RAN GREEN against real PostgreSQL. Also runs inside the full multi-node NixOS VM cell (ah-m8-faults-test), which BOOTS GREEN (nix build .#checks.x86_64-linux.ah-m8-faults-test succeeds; zero assertion failures).
 
-*** Go-live release gates (review) → backing tests
+*** Notes: Go-live release gates (review) → backing tests
     The reviewer's 10 non-negotiable launch gates, each mapped to the named
     test that must pass in CI before the architecture is called
     production-ready. (Status is evidence-derived per the Introduction.)
