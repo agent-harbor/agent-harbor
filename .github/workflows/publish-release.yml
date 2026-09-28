@@ -1,6 +1,26 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
+# Promotes the artifacts of already-verified release runs to the GitHub
+# releases (private and public), Cloudflare R2 and the Homebrew tap.
+#
+# Hardening invariants, pinned by tests/publish_release_workflow_contract.py:
+#
+# * Workflow inputs and repository variables never appear as `${{ ... }}`
+#   inside a `run:` script. Such an expression is spliced into the script
+#   source before the shell parses it, so a crafted value would run as code
+#   (script injection). They reach scripts only through `env:`, and the first
+#   step rejects any value that does not have the expected format:
+#   https://docs.github.com/en/actions/reference/security/secure-use#use-an-intermediate-environment-variable
+# * The checkout does not persist the job's `contents: write` GITHUB_TOKEN
+#   into .git/config, where `nix develop` and every repository script run
+#   afterwards could read it. Only the two steps that call the GitHub API
+#   receive a token, through their own `env:`.
+# * The GitHub App token is scoped to the single public release repository
+#   and to `contents: write`, the one permission a release upload needs.
+# * Every expected artifact must download. A release never ships with an
+#   asset silently missing.
+
 name: Publish Release Assets (Manual)
 
 on:
@@ -27,17 +47,66 @@ on:
         type: boolean
         default: false
 
+# Default-deny; the job below grants exactly what it uses.
+permissions: {}
+
 jobs:
   publish:
     name: Publish Release Assets
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 120
     permissions:
+      # `gh release create/upload` in this repository.
       contents: write
+      # `gh run download` of the verified runs' artifacts.
       actions: read
 
     steps:
+      # Runs first, before any credential-bearing step, so a malformed or
+      # hostile value stops the job before anything else sees it.
+      - name: Validate inputs
+        id: inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+          WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
+          PUBLIC_REPO: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}
+        run: |
+          set -euo pipefail
+          # v<major>.<minor>.<patch>[-<prerelease>], per https://semver.org/.
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          run_id_re='^[1-9][0-9]{0,19}$'
+          # GitHub owner and repository name character sets.
+          repo_re='^([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)$'
+          status=0
+          if [[ ! "${TAG}" =~ ${tag_re} ]]; then
+            echo "::error::tag must look like v1.2.3 or v1.2.3-rc.1"
+            status=1
+          fi
+          if [[ ! "${RUN_ID}" =~ ${run_id_re} ]]; then
+            echo "::error::run_id must be a numeric workflow run ID"
+            status=1
+          fi
+          if [[ ! "${WINDOWS_RUN_ID}" =~ ${run_id_re} ]]; then
+            echo "::error::windows_run_id must be a numeric workflow run ID"
+            status=1
+          fi
+          if [[ "${PUBLIC_REPO}" =~ ${repo_re} ]] &&
+            [[ "${BASH_REMATCH[2]}" != "." && "${BASH_REMATCH[2]}" != ".." ]]; then
+            {
+              echo "public-repo=${PUBLIC_REPO}"
+              echo "public-repo-owner=${BASH_REMATCH[1]}"
+              echo "public-repo-name=${BASH_REMATCH[2]}"
+            } >>"${GITHUB_OUTPUT}"
+          else
+            echo "::error::vars.PUBLIC_RELEASE_REPO must be <owner>/<repository>"
+            status=1
+          fi
+          exit "${status}"
+
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -50,31 +119,61 @@ jobs:
       - name: Download release artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          R2_ONLY: ${{ inputs.r2_only }}
+          RUN_ID: ${{ inputs.run_id }}
+          WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
         run: |
-          mkdir -p dist
-          if [[ "${{ inputs.r2_only }}" == "true" ]]; then
-            echo "R2-only mode: Downloading portable Linux tarballs..."
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-aarch64 --dir dist || true
-          else
-            echo "Downloading artifacts from Linux/macOS run ${{ inputs.run_id }}..."
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-x86_64 --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n portable-linux-aarch64 --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n static-linux-x86_64 --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n linux-packages --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-x64 --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n electron-linux-arm64 --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-dmg --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n macos-cli-tarball --dir dist || true
-            gh run download "${{ inputs.run_id }}" --repo agent-harbor/agent-harbor -n install-script --dir dist || true
+          set -euo pipefail
+          # The exact artifact set each mode publishes, by producing run.
+          # Every name must download; a missing one fails the job here,
+          # before anything is published.
+          r2_artifacts=(portable-linux-x86_64 portable-linux-aarch64)
+          linux_macos_artifacts=(
+            "${r2_artifacts[@]}"
+            static-linux-x86_64
+            linux-packages
+            electron-linux-x64
+            electron-linux-arm64
+            macos-dmg
+            macos-cli-tarball
+            install-script
+          )
+          windows_artifacts=(electron-windows-x64 electron-windows-arm64)
 
-            echo "Downloading Windows artifacts from run ${{ inputs.windows_run_id }}..."
-            gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-x64 --dir dist || true
-            gh run download "${{ inputs.windows_run_id }}" --repo agent-harbor/agent-harbor -n electron-windows-arm64 --dir dist || true
+          missing=()
+          download() {
+            local run_id="$1" name="$2"
+            if ! gh run download "${run_id}" --repo agent-harbor/agent-harbor -n "${name}" --dir dist; then
+              missing+=("${name} (run ${run_id})")
+            fi
+          }
+
+          mkdir -p dist
+          if [[ "${R2_ONLY}" == "true" ]]; then
+            echo "R2-only mode: Downloading portable Linux tarballs..."
+            for name in "${r2_artifacts[@]}"; do
+              download "${RUN_ID}" "${name}"
+            done
+          else
+            echo "Downloading artifacts from Linux/macOS run ${RUN_ID}..."
+            for name in "${linux_macos_artifacts[@]}"; do
+              download "${RUN_ID}" "${name}"
+            done
+
+            echo "Downloading Windows artifacts from run ${WINDOWS_RUN_ID}..."
+            for name in "${windows_artifacts[@]}"; do
+              download "${WINDOWS_RUN_ID}" "${name}"
+            done
           fi
 
           echo "=== Downloaded Artifacts ==="
           ls -la dist/
+
+          if ((${#missing[@]} > 0)); then
+            echo "::error::${#missing[@]} expected release artifact(s) failed to download; nothing was published"
+            printf '  missing: %s\n' "${missing[@]}"
+            exit 1
+          fi
 
       - name: Exclude oversized assets from GitHub Release
         if: ${{ !inputs.r2_only }}
@@ -89,8 +188,8 @@ jobs:
         if: ${{ !inputs.dry_run && !inputs.r2_only }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
         run: |
-          TAG="${{ inputs.tag }}"
           VERSION="${TAG#v}"
           echo "Publishing release ${TAG} to agent-harbor/agent-harbor..."
           gh release create "${TAG}" \
@@ -106,22 +205,29 @@ jobs:
               dist/*
           }
 
+      # Least privilege for the App installation token: only the public
+      # release repository, and only `contents: write`, which covers creating
+      # a release, its tag, generated notes and asset uploads
+      # (https://docs.github.com/en/rest/releases/releases#create-a-release).
+      # Inputs: https://github.com/actions/create-github-app-token#inputs
       - name: Generate token for public repo
         id: app-token
         if: ${{ !inputs.dry_run && !inputs.r2_only && vars.ENABLE_PUBLIC_RELEASE != 'false' }}
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: agent-harbor
+          owner: ${{ steps.inputs.outputs.public-repo-owner }}
+          repositories: ${{ steps.inputs.outputs.public-repo-name }}
+          permission-contents: write
 
       - name: Upload release to public repository
         if: ${{ !inputs.dry_run && !inputs.r2_only && vars.ENABLE_PUBLIC_RELEASE != 'false' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PUBLIC_REPO: ${{ steps.inputs.outputs.public-repo }}
+          TAG: ${{ inputs.tag }}
         run: |
-          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}"
-          TAG="${{ inputs.tag }}"
           VERSION="${TAG#v}"
           echo "Publishing release ${TAG} to ${PUBLIC_REPO}..."
           gh release create "${TAG}" \
@@ -144,10 +250,11 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          TAG: ${{ inputs.tag }}
         run: |
           nix develop --accept-flake-config -c \
             ./scripts/upload-linux-portable-cloudflare.sh \
-            --version "${{ inputs.tag }}" \
+            --version "${TAG}" \
             --artifact-dir dist
 
       - name: Upload macOS artifacts to Cloudflare R2
@@ -156,22 +263,24 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          TAG: ${{ inputs.tag }}
         run: |
           nix develop --accept-flake-config -c \
             ./scripts/upload-macos-cloudflare.sh \
-            --version "${{ inputs.tag }}" \
+            --version "${TAG}" \
             --artifact-dir dist
 
       - name: Stage macOS CLI in Homebrew tap
         if: ${{ !inputs.dry_run && !inputs.r2_only }}
         env:
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+          TAG: ${{ inputs.tag }}
         run: |
           if [[ -z "${HOMEBREW_TAP_SSH_KEY:-}" ]]; then
             echo "Skipping Homebrew staging (HOMEBREW_TAP_SSH_KEY not set)"
             exit 0
           fi
           ./scripts/stage-homebrew-tap-release-assets.sh \
-            --version "${{ inputs.tag }}" \
+            --version "${TAG}" \
             --tarball-dir dist \
             --dmg-dir dist || echo "Homebrew staging completed with notice."

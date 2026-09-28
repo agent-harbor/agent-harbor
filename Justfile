@@ -3607,6 +3607,11 @@ test-devops-modules-ci-contract:
 test-private-submodule-checkout-contract:
     @bash "{{root-dir}}/tests/private-submodule-checkout-contract-test"
 
+# Validate that the manual release publisher keeps least-privilege tokens,
+# env-only inputs and a fail-closed expected artifact set.
+test-publish-release-workflow-contract:
+    @bash "{{root-dir}}/tests/publish-release-workflow-contract-test"
+
 # Prove the stray-test-binary reaper cannot shoot a live test run.
 #
 # The property is asymmetric: a missed stray costs some disk until the next
