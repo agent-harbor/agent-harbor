@@ -1,4 +1,4 @@
-#+TITLE: Legacy Retirement Integration — wire the new enrollment stack into `ah agent start --sandbox vm`
+#+TITLE: Legacy Retirement Integration — wire the new enrollment stack into `ah agent start --sandbox vm` Plan
 
 * Document
   :PROPERTIES:
@@ -156,7 +156,7 @@
         `status`.
       status: passing
 
-*** Key source files
+*** Key Source Files
     - crates/ah-cli/src/server/enrollment_pool.rs (idle tracker +
       shutdown trigger — `EnrollmentActivity`, `IdlePolicy`,
       `all_enrollments_idle`)
@@ -182,7 +182,7 @@
       (production wiring: install platform default on AppState +
       share with presence registry)
 
-*** Scope cuts vs. original LR1 plan
+*** Out of scope: Scope cuts vs. original LR1 plan
     - Native socket-activation handoff (`sd_listen_fds`, launchd
       `Sockets`) is deferred to LR3 alongside the image-template
       work. The current activator calls `systemctl start` /
@@ -322,7 +322,7 @@
         switch.
       status: passing
 
-*** Key source files
+*** Key Source Files
     - crates/ah-cli/src/agent/vm_provisioning.rs (NEW; LR2)
     - crates/ah-cli/src/agent/start.rs (LR2 dispatch switch +
       `--legacy-vm-transport` hidden flag on `AgentStartArgs`)
@@ -505,7 +505,7 @@
         item.
       status: pending
 
-*** Key source files
+*** Key Source Files
     - crates/ah-executor-control-proto/src/lib.rs (NEW
       `PullRpcRequest::ExecuteAgent` + `AgentExitPayload` +
       `PullRpcResponse::AgentExited`)
@@ -655,7 +655,7 @@
         conflicts, or backports.
       status: passing
 
-*** Key source files
+*** Key Source Files
     - crates/ah-cli/src/agent/vm_provisioning.rs
       (`QuicExecuteAgentDispatcher` + dispatcher-wiring cleanup)
     - crates/ah-cli/src/agent/start.rs (drops legacy import +

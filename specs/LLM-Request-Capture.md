@@ -360,7 +360,7 @@ budget gate**:
    present plus the request's `max_tokens`/output cap).
 2. **Reserve** that maximum against the authoritative usage ledger (the
    `usage_ledger` in
-   [Platform-Commercial.md](../../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing),
+   [Platform-Commercial.md](../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing),
    keyed by the **proxy-minted logical-call id** — the same stable id the retry
    lineage and the reconcile step (4) use — **not** by the client-supplied
    idempotency key, which agents may omit. Keying on the logical-call id makes a

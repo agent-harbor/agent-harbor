@@ -173,6 +173,8 @@ the same channel as new `ExecutorControl` RPC methods (see
 [Executor-Enrollment.md §6.3](../Executor-Enrollment.md#63-service-definition-pattern)
 for the service shape).
 
+<a id="single-topology-architecture"></a>
+
 ##### Single-topology architecture: persistent executor + server
 
 The enrollment protocol has **one** deployment shape. The two
@@ -1135,6 +1137,8 @@ The stream accepts the same durable history cursor style as session SSE:
 
 Response `404 Not Found` when the task does not exist.
 
+<a id="session-continuation-transitions-and-forks"></a>
+
 #### Get Task Sessions (DAG)
 
 - `GET /api/v1/tasks/{id}/sessions`
@@ -1468,6 +1472,8 @@ Notes:
 
 - This endpoint is transport-parity with ACP `session/prompt`; IDE/TUI clients can use REST when ACP is unavailable.
 - Binary payloads are not supported; attach files via existing workspace/upload APIs and reference them from the text prompt.
+
+<a id="session-supervision-events"></a>
 
 #### Logs and Events
 

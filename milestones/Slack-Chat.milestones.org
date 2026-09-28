@@ -230,7 +230,7 @@
       description: Operator-driven manual cutover test: install the AH Slack app into a real Slack workspace, verify OAuth callback, send a DM to the bot from a test user, observe agent response in the channel, revoke the install, verify chat_org_installs.revoked_at is set
       status: passed
 
-** Slack parity in the cross-network matrix
+** M5: Slack parity in the cross-network matrix
    :PROPERTIES:
    :status: completed
    :depends_on: M3

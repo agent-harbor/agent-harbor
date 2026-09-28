@@ -1,4 +1,4 @@
-#+TITLE: AH-Lib Standard Library, Packaging Consolidation, and Public Release Infrastructure
+#+TITLE: AH-Lib Standard Library, Packaging Consolidation, and Public Release Infrastructure Milestones
 
 * Document
   :PROPERTIES:

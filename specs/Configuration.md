@@ -833,7 +833,6 @@ is watching". A malformed value is reported against the layer that set it rather
 than silently replaced, so a typo in a repo config cannot restore the default
 while the file says otherwise.
 
-
 ### `[task]` Section
 
 Task/execution behavior for `ah task`, `ah implement`, `ah plan`, etc. Backed by
@@ -1550,6 +1549,8 @@ value naming another _ordinary_ account on the host is still a redirection, and
 - **Unix** — the resolved identity replaces the hard-coded `agent` account the
   existing `ah server drop-privs-exec` wrapper drops to. With the key unset the
   Unix path is unchanged.
+
+<a id="branch-ensure-privileged-session-prerequisites"></a>
 
 ### `[branch]` Section
 

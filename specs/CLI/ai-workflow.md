@@ -179,7 +179,7 @@ refinement** is a first-class agentic campaign. Completeness is the research
 analogue of soundness, so refinement follows the same doctrine — see
 [Spec-Writing.md §Specification Refinement Methodology](../Spec-Writing.md#specification-refinement-methodology)
 and [Long-Horizon-Task-Execution.md Phase 3](../Long-Horizon-Task-Execution.md#phase-3-coherence--completeness-refinement).
-It reuses the `ah implement --loop` runtime, named [bundles](README.md#ah-bundle),
+It reuses the `ah implement --loop` runtime, named [bundles](#ah-bundle),
 and the standard workspace isolation modes (isolation-agnostic — worktree
 optional).
 
@@ -277,6 +277,8 @@ ah research status
 # For deep research (old ah research behavior), use:
 ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 ```
+
+<a id="ah-spec"></a>
 
 ### ah spec (specification lifecycle)
 

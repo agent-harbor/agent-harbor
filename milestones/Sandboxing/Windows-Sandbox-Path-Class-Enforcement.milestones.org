@@ -179,7 +179,7 @@
 
   - [ ] Verification: `just test-rust-single drive_wide_default_deny_blocks_writes_outside_workspace` passes. Regression: entire Windows Rust suite still green — the device-map install must not break =rustc.exe= self-exec or =link.exe= system-lib access if the workspace drive isn't the system drive.
 
-*** Decision record (2026-07-30): the per-process device map must redirect the workspace drive to the AgentHarborFS overlay, never to an unreachable device
+*** Notes: Decision record (2026-07-30): the per-process device map must redirect the workspace drive to the AgentHarborFS overlay, never to an unreachable device
 
   The =agentharborfs-interpose= launch path used to install its device map with
   the workspace's drive letter pointing at =\Device\AgentHarborFsSafetyNet_<id>=,

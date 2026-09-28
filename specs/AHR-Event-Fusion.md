@@ -95,7 +95,7 @@ layer attaches (provider request id, client idempotency key, and retry lineage; 
 and the residency decision provenance (`policy_version`, `route_decision_id`). These
 let usage derived from the AHR stream reconcile **exactly once** against the
 authoritative `usage_ledger`
-([Platform-Commercial.md](../../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing))
+([Platform-Commercial.md](../platform/specs/Platform-Commercial.md#5-standalone-billing-service-ah-billing))
 even when a provider request was retried or replayed: a retry shares the logical-call
 id and idempotency key, so it reconciles the same ledger row instead of
 double-counting. The proxy's **preflight token-budget gate** (reserve-before-forward,

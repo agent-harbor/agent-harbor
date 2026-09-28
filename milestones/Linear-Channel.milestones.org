@@ -214,7 +214,7 @@
       description: Operator-driven manual cutover test: install the AH Linear app into a real Linear workspace, create a test issue, @-mention the bot, observe the thought activity within 10 s, then the comment reply; verify chat_webhook_deliveries has the delivery row; revoke the install; verify chat_org_installs.revoked_at is set
       status: passed
 
-** Linear parity in the cross-network matrix
+** M4: Linear parity in the cross-network matrix
    :PROPERTIES:
    :status: completed
    :depends_on: M2

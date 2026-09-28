@@ -493,10 +493,15 @@
       status: pending
       file: crates/ah-notification-routing/tests/agent_session_anti_halting.rs
 
-    - test_name: test_inbound_messages_are_labelled_external
-      description: A message from a human or another agent is admitted and labelled external, never substrate, so a reader treats its content as data
+    - test_name: test_inbound_messages_carry_pointer_not_content
+      description: A message from a human or another agent is admitted as a pointer event with trust: Substrate, naming the responder, request id, and retrieval follow-up command without inlining the human's words
       status: pending
       file: crates/ah-notification-routing/tests/agent_session_inbound.rs
+
+    - test_name: test_feedback_retrieval_defaults_to_response_alone
+      description: ah feedback show <id> returns the response alone by default; --with-request renders the original question alongside the response, re-surfacing the blocked decision after context compaction
+      status: pending
+      file: crates/ah-cli/tests/feedback_show.rs
 
 * References
 

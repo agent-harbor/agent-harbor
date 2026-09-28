@@ -1,4 +1,4 @@
-#+TITLE: AH Server Consolidation — retire `ah daemon`, fold REST + fleet QUIC into `ah server start`
+#+TITLE: AH Server Consolidation — retire `ah daemon`, fold REST + fleet QUIC into `ah server start` Plan
 
 * Document
   :PROPERTIES:
@@ -81,7 +81,7 @@
         (catches accidental truncation during merge / cherry-pick).
       status: pending
 
-*** Key source files
+*** Key Source Files
     - specs/Project-VM-Recipes.md (NEW)
     - milestones/AH-Server-Consolidation.plan.org (NEW; this file)
 
@@ -458,7 +458,7 @@
         when the test is run as root.
       status: pending
 
-*** Open scope cuts
+*** Out of scope: Open scope cuts
 
     - The full migration of *every* `crates/ah-cli/tests/daemon_*.rs`
       file is a long tail; SC2 may land in a series of PRs, each
@@ -529,7 +529,7 @@
         unchanged.
       status: passing (after the procedure update)
 
-*** Key source files
+*** Key Source Files
     - crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
     - .github/workflows/macos-tart-e2e.yml (NEW)
     - crates/ah-cli/src/agent/access_point.rs (SC3 — fleet QUIC cert
@@ -546,7 +546,7 @@
     - crates/ah-cli/src/server/enrollment_pool.rs
       (SC3 — `ProductionConnector::connect` prefers fleet_url)
 
-*** SC3 status note (2026-06-12)
+*** Notes: SC3 status note (2026-06-12)
 
     The SC3 fleet-QUIC SVID derivation is COMPLETE and verified
     end-to-end on a live macOS host:
@@ -811,7 +811,7 @@
         backend.
       status: pending
 
-*** Key source files
+*** Key Source Files
     - crates/ah-vm-recipe/ (NEW crate)
     - crates/ah-cli/src/vm/recipe.rs (NEW)
     - crates/ah-cli/src/vm/mod.rs (extend `VmCommands`)
@@ -889,7 +889,7 @@
         unit test pins the procedure text.
       status: pending
 
-*** Key source files
+*** Key Source Files
     - .ah/vm-recipe.toml (NEW)
     - scripts/dev-vm/stage2-project.sh (argv-or-env shim)
     - scripts/dev-vm/m7-dogfood.sh (replaced with `exec ah vm build`)
@@ -950,7 +950,7 @@
         pins the procedure text.
       status: pending
 
-*** Key source files
+*** Key Source Files
     - crates/ah-cli/src/agent/start.rs (`--project-image` wiring)
     - crates/ah-cli/src/agent/vm_provisioning.rs (re-use the
       share-mounting helper from `ah-vm-recipe`)
@@ -1079,7 +1079,7 @@
         host-side REST port-forward, no in-container `ah webui`.
       status: passing (in-process coverage only)
 
-*** Key source files
+*** Key Source Files
     - specs/Project-VM-Recipes.md (§[base] kind, §Interaction with backends, §In-container bootstrap)
     - crates/ah-vm-recipe/src/schema.rs (BaseKind enum + BaseRef.kind)
     - crates/ah-vm-recipe/src/driver.rs (dispatch on BaseKind)
