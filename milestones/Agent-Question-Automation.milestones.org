@@ -764,7 +764,7 @@
    copilot, qwen, cursor, or amp. M13 realigns the model to the real supported set and
    builds/validates a native-TUI recognizer for every supported agent.
 
-*** First part (LANDED 2026-07-06): screen-size-adaptive recognizer + proxy-driven question content
+*** Notes: First part (LANDED 2026-07-06): screen-size-adaptive recognizer + proxy-driven question content
     This hardens the native-TUI question automation proven in M12, which had to
     HACK the recorder PTY to a fixed 80x24 so the recognizer's emulator geometry
     matched (M12 blocker #5). Two changes remove that constraint and shift the
@@ -818,7 +818,7 @@
       status: passing
       file: crates/ah-tui/src/native_tui_question_pipe.rs
 
-*** Second part (LANDED 2026-07-06): supported-set realignment + per-agent recognizer verdicts
+*** Notes: Second part (LANDED 2026-07-06): supported-set realignment + per-agent recognizer verdicts
 *** Deliverables
     - [X] Realign =QuestionAgent= / =capabilities.rs= to the =AgentSoftware= supported set:
       DROPPED the unsupported =Cline=/=Continue=/=Aider= entries (no launcher, not an

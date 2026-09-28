@@ -1994,7 +1994,7 @@
       executor_presence.rs~ (the live presence registry), ~crates/ah-cloud-vm/
       src/aws.rs~ (~AwsEc2Orchestrator~ for the Moto rung).
 
-*** CI-lane closure (both items CLOSED — M11 completed)
+*** Notes: CI-lane closure (both items CLOSED — M11 completed)
     Both previously-outstanding CI-lane items now RUN + PASS on the Linux x86_64
     CI host, closing M11:
     - The Moto rung (~e2e_stonith_terminates_vm_before_replacement_launch_moto~)
@@ -2083,7 +2083,7 @@
       file: crates/ah-cli/tests/noncoop_crash_two_replica_m12.rs
       note: RAN + PASSED on the Linux x86_64 CI host with AH_M12_RUN_LIVE=1 + real ephemeral HA-Postgres (same 58.75s run as the sibling gate). HA-Postgres BACKBONE: through the LIVE production crash_recovery_pass over REAL Postgres, the reconnecting agent (re-heartbeat within the salvage window) is re-adopted/renewed (salvaged, NOT reaped, resource survives, session NOT fenced) while the silent agent past the window is recovered/reaped + its session fenced — proven on the durable Postgres store. Live 2-container Incus cell of REAL `ah server` replicas: the LinuxIncusSubstrate launched two real Incus containers each running a GENUINE `ah server start` process (native binary + shared host /nix/store), GENUINELY `kill -9`ed the owner replica's `ah server`, and the peer replica's `ah server` survived; teardown left zero residue (incus list + leak_scan clean) and the ephemeral Postgres cluster was torn down. Same HONEST scope note as the sibling gate: the takeover/salvage is driven by the production crash_recovery_pass over shared Postgres host-side (the daemon's own crash-recovery loop is sqlite-per-replica by design; binding it to shared Postgres is an out-of-scope product change) — every property is proven here on REAL Postgres, causally triggered by the real container SIGKILL.
 
-*** CI-lane closure (CLOSED — M12 completed)
+*** Notes: CI-lane closure (CLOSED — M12 completed)
     Both verification gates now RUN + PASS on the Linux x86_64 CI host against a
     REAL ephemeral HA-Postgres AND a live two-container Incus cell of REAL
     ~ah server~ replicas (genuine SIGKILL, real-Postgres takeover/dual-fence, zero
@@ -2800,7 +2800,7 @@
       status: pending
       file: tests/fs-snapshots-test-harness/src/zfs.rs
 
-*** Acceptance Status
+*** Notes: Acceptance Status
     - [ ] ~e2e_no_leak_on_agent_oom_kill_midbranch~ does not satisfy this
       milestone: it backdates a heartbeat in-process against a fake FSKit
       provider and never sends SIGKILL to a process that allocated a real ZFS
