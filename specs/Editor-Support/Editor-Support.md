@@ -71,6 +71,8 @@ editor was not opened inside the branch. That is still a better product model
 than trying to move an arbitrary editor process into a new namespace after
 launch.
 
+<a id="the-retarget-protocol"></a>
+
 ## Branch diff manifest and legacy retarget endpoint
 
 `POST /api/v1/sessions/<task-id>/sandbox-retarget` — request `{ editor_pid: number, current_branch_id: string }`. Response: [status:retired]

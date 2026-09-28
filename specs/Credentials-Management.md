@@ -720,6 +720,8 @@ default; alternative planners (demand-aware, reserve-holding) plug into the same
 surfaced in the WebUI Credentials page as available-resets + expiries + the planner's
 recommendation.
 
+<a id="known-gaps"></a>
+
 ### Known Gaps (work in progress)
 
 - **Explicit window-length telemetry (shipped in AH-Browser M6)**: `RateLimitInfo` carries

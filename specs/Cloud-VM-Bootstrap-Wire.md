@@ -528,6 +528,8 @@ remains fatal. Production cloud and task launchers use ordinary strict VM
 creation and MUST NOT select this recipe-build policy; an absent carrier in
 those paths is an error.
 
+<a id="9-bootstrap-lifecycle-and-handoff-to-ah-agent"></a>
+
 ## 9. Bootstrap lifecycle and handoff to the enrollment-agent daemon
 
 The first-boot bootstrap script and the long-lived enrollment-agent

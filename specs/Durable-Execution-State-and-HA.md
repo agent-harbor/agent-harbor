@@ -1517,6 +1517,8 @@ not part of this repository**; their design, milestones, and commercial
 positioning are maintained separately and are out of scope here.
 Contributions to the core are accepted under the project CLA.
 
+<a id="9-how-the-gates-run-local-multi-node-cell-harness"></a>
+
 ## 9. How the gates run — local multi-node cell harness
 
 The fault-injection and cross-tenant gates are not thought experiments; they
