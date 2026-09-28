@@ -1116,25 +1116,37 @@ pub async fn create_task(
         // team-enrolled-for-team OR authorized-for-team executors. An org-level
         // request (no active team) sees every executor enrolled for the org.
         let active_team_selection = team_ctx.team().map(|t| t.as_str().to_string());
-        let active = ExecutorGatewayStore::new(state.db.pool())
-            .active_for_team(
-                DEFAULT_CELL_ID,
-                tenant_ctx.org_id().as_ref(),
-                active_team_selection.as_deref(),
-                chrono::Utc::now().timestamp(),
-                requested_executor_id,
+        let placement_unavailable = |err: String| {
+            tracing::error!(
+                org_id = %tenant_ctx.org_id(),
+                error = %err,
+                "hosted BYO placement authority is unavailable"
+            );
+            ServerError::ServiceUnavailable(
+                "Hosted BYO placement is temporarily unavailable".to_string(),
             )
+        };
+        // The team predicate reads `executor_team_authorizations`, which is
+        // forced-RLS on hosted PostgreSQL: the selection runs in this org's
+        // signed transaction or an executor authorized into the active team is
+        // never found. See `ExecutorGatewayStore::list_active_for_team_on`.
+        let org_id = tenant_ctx.org_id().as_ref();
+        let mut tx = state
+            .db
+            .begin_tenant_tx(org_id)
             .await
-            .map_err(|err| {
-                tracing::error!(
-                    org_id = %tenant_ctx.org_id(),
-                    error = %err,
-                    "hosted BYO placement authority is unavailable"
-                );
-                ServerError::ServiceUnavailable(
-                    "Hosted BYO placement is temporarily unavailable".to_string(),
-                )
-            })?;
+            .map_err(|err| placement_unavailable(err.to_string()))?;
+        let active = ExecutorGatewayStore::active_for_team_on(
+            &mut tx,
+            DEFAULT_CELL_ID,
+            org_id,
+            active_team_selection.as_deref(),
+            chrono::Utc::now().timestamp(),
+            requested_executor_id,
+        )
+        .await
+        .map_err(|err| placement_unavailable(err.to_string()))?;
+        tx.commit().await.map_err(|err| placement_unavailable(err.to_string()))?;
         let active = active.ok_or_else(|| {
             ServerError::ServiceUnavailable(match requested_executor_id {
                 Some(executor_id) => {

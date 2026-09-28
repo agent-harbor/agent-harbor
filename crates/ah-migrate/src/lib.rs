@@ -465,6 +465,39 @@ const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT";
 /// converged column ACL is exactly this one entry.
 const WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (team_id)";
 
+/// Request-role privileges on `executor_features`, the executor capability
+/// inventory (Executor-Enrollment.md §6.8 "Feature-set storage"). Every row is
+/// stamped with the organization its executor's issued SVID authorizes, and
+/// the relation takes the forced tenant floor keyed on that `org_id`. The
+/// request accessors are hosted placement (`POST /tasks/{id}/sub-sessions`
+/// with `requires`) and the placement dry run, which read it inside the
+/// requesting org's signed transaction; nothing on the request path writes an
+/// inventory, so the request role may only read it and can neither forge nor
+/// erase an executor's capabilities.
+const EXECUTOR_FEATURES_REQUEST_PRIVILEGES: &str = "SELECT";
+
+/// Privileges of the executor gateway's inventory writer on
+/// `executor_features`. The gateway replaces an executor's inventory on
+/// `Hello` (DELETE, then INSERT stamped with the org of the SVID it validated)
+/// and clears it on disconnect (DELETE); a DELETE's WHERE clause needs SELECT.
+/// Nothing updates a row in place (the M8.e health-diff writer has no
+/// production caller), so there is no UPDATE.
+///
+/// A gateway cannot sign an org context, and one connection serves exactly
+/// the org its SVID names, so it writes through the cross-organization
+/// [`ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY`]. The policy and
+/// grants sit on the product-owned delivery worker role, never on the platform
+/// worker, whose relation registry the platform audits as exact. The delivery
+/// worker is an interim holder: it is the product role that already crosses
+/// orgs on `commands` (the platform's `ah_worker_cross_org` policy `TO
+/// ah_worker`, which it inherits), but the hosted gateway cannot run as it,
+/// because the gateway's startup probe reads `server_nodes`,
+/// `executor_gateways` and `issued_svids`, none of which the delivery worker
+/// may read. The gateway's inventory writes become functional in production
+/// only once the dedicated gateway role (Durable-Execution-State-and-HA.md §4)
+/// exists and takes over this policy and these grants.
+const EXECUTOR_FEATURES_GATEWAY_PRIVILEGES: &str = "SELECT, INSERT, DELETE";
+
 /// Converge one product-owned tenant relation to the common hosted tenant
 /// floor: the complete direct ACL revoked, RLS enabled and FORCED, every
 /// existing policy dropped, then exactly the signed-org `ah_tenant_isolation`
@@ -1281,6 +1314,36 @@ async fn converge_session_delivery_policy(
                 .await?;
                 converge_owned_sequence_acl(transaction.as_mut(), &workspaces_table, "id", None)
                     .await?;
+
+                // `executor_features` is the executor capability inventory,
+                // keyed by the org of each executor's issued SVID. Request
+                // traffic (hosted placement) only reads it, in the signed org
+                // transaction. The executor gateway, which cannot sign an org
+                // context, writes it through one cross-org policy, held for now
+                // by the delivery worker role until the dedicated gateway role
+                // exists (see `EXECUTOR_FEATURES_GATEWAY_PRIVILEGES`). The
+                // table has no sequence.
+                let executor_features_table = format!("{schema}.\"executor_features\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &executor_features_table,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "CREATE POLICY {gateway_policy} ON {executor_features_table} \
+                       TO {delivery_worker} USING (true) WITH CHECK (true); \
+                     GRANT {EXECUTOR_FEATURES_REQUEST_PRIVILEGES} \
+                       ON TABLE {executor_features_table} TO {request}; \
+                     GRANT {EXECUTOR_FEATURES_GATEWAY_PRIVILEGES} \
+                       ON TABLE {executor_features_table} TO {delivery_worker}; \
+                     GRANT SELECT ON TABLE {executor_features_table} TO {maintenance}",
+                    gateway_policy = ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY,
+                ))
+                .execute(transaction.as_mut())
+                .await?;
 
                 // `share_grants` holds live permalink capability tokens. The
                 // owner's mint/list/revoke run in the owning org's signed

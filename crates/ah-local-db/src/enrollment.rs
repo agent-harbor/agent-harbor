@@ -74,6 +74,22 @@ pub struct IssuedSvidStore<'a> {
     pool: &'a AnyPool,
 }
 
+/// Decode one `issued_svids` row selected with the full column list.
+fn issued_svid_from_row(r: &sqlx::any::AnyRow) -> Result<IssuedSvidRow> {
+    Ok(IssuedSvidRow {
+        serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
+        tenant: r.try_get("tenant").map_err(Error::Database)?,
+        team_id: r.try_get("team_id").map_err(Error::Database)?,
+        owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
+        project: r.try_get("project").map_err(Error::Database)?,
+        vm_id: r.try_get("vm_id").map_err(Error::Database)?,
+        spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
+        issued_at: r.try_get("issued_at").map_err(Error::Database)?,
+        expires_at: r.try_get("expires_at").map_err(Error::Database)?,
+        revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
+    })
+}
+
 impl<'a> IssuedSvidStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
         Self { pool }
@@ -126,21 +142,36 @@ impl<'a> IssuedSvidStore<'a> {
         .await?;
         let row_opt = sqlx::query(&sql).bind(serial_hex).fetch_optional(self.pool).await?;
 
-        match row_opt {
-            None => Ok(None),
-            Some(r) => Ok(Some(IssuedSvidRow {
-                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
-                tenant: r.try_get("tenant").map_err(Error::Database)?,
-                team_id: r.try_get("team_id").map_err(Error::Database)?,
-                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
-                project: r.try_get("project").map_err(Error::Database)?,
-                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
-                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
-                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
-                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
-                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
-            })),
-        }
+        row_opt.as_ref().map(issued_svid_from_row).transpose()
+    }
+
+    /// [`Self::get_by_serial`] qualified by `tenant`, on a caller-owned
+    /// connection, normally a transaction signed for `tenant`
+    /// ([`crate::Database::begin_tenant_tx`]). Another tenant's serial reads
+    /// as absent. The tenant predicate is explicit, so the answer does not
+    /// depend on row security, and a hosted request reads `issued_svids` only
+    /// inside its own signed transaction.
+    pub async fn get_by_serial_for_tenant_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        serial_hex: &str,
+    ) -> Result<Option<IssuedSvidRow>> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
+                   spiffe_id, issued_at, expires_at, revoked_at
+            FROM issued_svids
+            WHERE tenant = ? AND serial_hex = ?
+            "#,
+        );
+        let row_opt = sqlx::query(&sql)
+            .bind(tenant)
+            .bind(serial_hex)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+        row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 
     /// Mark every non-revoked row belonging to `vm_id` as revoked at
@@ -257,21 +288,7 @@ impl<'a> IssuedSvidStore<'a> {
             .fetch_optional(&mut *conn)
             .await?;
 
-        match row_opt {
-            None => Ok(None),
-            Some(r) => Ok(Some(IssuedSvidRow {
-                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
-                tenant: r.try_get("tenant").map_err(Error::Database)?,
-                team_id: r.try_get("team_id").map_err(Error::Database)?,
-                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
-                project: r.try_get("project").map_err(Error::Database)?,
-                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
-                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
-                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
-                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
-                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
-            })),
-        }
+        row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 
     /// Find the most-recently-issued non-revoked row for `vm_id`. The
@@ -292,21 +309,7 @@ impl<'a> IssuedSvidStore<'a> {
         .await?;
         let row_opt = sqlx::query(&sql).bind(vm_id).fetch_optional(self.pool).await?;
 
-        match row_opt {
-            None => Ok(None),
-            Some(r) => Ok(Some(IssuedSvidRow {
-                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
-                tenant: r.try_get("tenant").map_err(Error::Database)?,
-                team_id: r.try_get("team_id").map_err(Error::Database)?,
-                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
-                project: r.try_get("project").map_err(Error::Database)?,
-                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
-                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
-                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
-                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
-                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
-            })),
-        }
+        row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 }
 

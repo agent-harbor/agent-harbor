@@ -135,7 +135,7 @@ pub use scheduled_tasks::{
 };
 
 /// Executor capability advertisement persistence (M8.d).
-pub use executor_features::ExecutorFeaturesStore;
+pub use executor_features::{ExecutorFeaturesStore, HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY};
 
 /// Durable instance-lease store (Durable-Execution-State-and-HA M1): the
 /// write-ahead lease layer (I1/I2/I3) plus the shared `lease_id` +

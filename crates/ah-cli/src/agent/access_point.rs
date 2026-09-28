@@ -3852,10 +3852,22 @@ pub async fn handle_executor_connection(
     // Hello receipt. Non-fatal on persistence errors — the executor is
     // still operational; we just lose capability-aware placement for
     // it until the next successful write.
+    //
+    // The rows are stamped with the server-side authoritative tenant (the
+    // org of the exact SVID validated above), never the Hello claim. On
+    // hosted PostgreSQL that stamp is the inventory's forced-RLS tenant key:
+    // only this org's signed placement transactions can see these rows.
     if let Some(db) = database.as_deref() {
         if !hello_data.features.is_empty() {
             let store = ExecutorFeaturesStore::new(db.pool());
-            match store.replace_features(&hello_data.executor_id, &hello_data.features).await {
+            match store
+                .replace_features_for_org(
+                    &hello_data.executor_id,
+                    &authoritative_tenant_id,
+                    &hello_data.features,
+                )
+                .await
+            {
                 Ok(()) => {
                     info!(
                         executor_id = %executor_id,
@@ -4259,6 +4271,10 @@ pub async fn handle_executor_connection(
 /// On any error (RPC failure, malformed response, persistence error)
 /// the caller logs a warn and continues the connection — a re-announce
 /// failure should not tear down the executor connection.
+///
+/// `org_id` is the connection's authoritative tenant (the org of the SVID
+/// validated at `Hello`); the re-announced rows are stamped with it exactly
+/// like the `Hello` inventory.
 #[allow(dead_code)] // SC3: the one-shot stream protocol limitation
 // prevents this from being exercised on the wire today; kept so the
 // future multi-message protocol can re-enable it without rebuilding.
@@ -4267,6 +4283,7 @@ async fn issue_features_reannounce(
     recv: &mut quinn::RecvStream,
     executor_id: &str,
     reason: &str,
+    org_id: &str,
     database: &Database,
 ) -> Result<()> {
     let req = FeaturesReannounceRequest::new(executor_id.to_string(), reason.to_string());
@@ -4312,7 +4329,7 @@ async fn issue_features_reannounce(
 
     let store = ExecutorFeaturesStore::new(database.pool());
     store
-        .replace_features(executor_id, &response.features)
+        .replace_features_for_org(executor_id, org_id, &response.features)
         .await
         .context("persist FeaturesReannounceResponse features")?;
     info!(

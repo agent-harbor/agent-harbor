@@ -34,8 +34,8 @@
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::{backend_is_postgres, db_now, db_now_plus};
-use crate::dialect::{portable, to_pg_placeholders};
+use crate::db_time::{backend_is_postgres, db_now, db_now_conn, db_now_plus};
+use crate::dialect::{portable, portable_conn, to_pg_placeholders};
 
 /// A `executor_gateways` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,6 +396,9 @@ impl<'a> ExecutorGatewayStore<'a> {
     /// or **authorized-for-team** via an `executor_team_authorizations` row. With
     /// `team_id == None` no team refinement is applied (org-level selection sees
     /// every executor enrolled for the org).
+    ///
+    /// Runs on a pooled connection with no org context; a hosted request uses
+    /// [`Self::active_for_team_on`] (see [`Self::list_active_for_team_on`]).
     pub async fn active_for_team(
         &self,
         cell_id: &str,
@@ -404,18 +407,42 @@ impl<'a> ExecutorGatewayStore<'a> {
         now_unix: i64,
         requested_executor_id: Option<&str>,
     ) -> GatewayResult<Option<ExecutorGateway>> {
-        Ok(self
-            .query_active_for_team(
-                cell_id,
-                org_id,
-                team_id,
-                now_unix,
-                requested_executor_id,
-                true,
-            )
-            .await?
-            .into_iter()
-            .next())
+        let mut conn = self.pool.acquire().await?;
+        Self::active_for_team_on(
+            &mut conn,
+            cell_id,
+            org_id,
+            team_id,
+            now_unix,
+            requested_executor_id,
+        )
+        .await
+    }
+
+    /// [`Self::active_for_team`] on a caller-owned connection, normally the
+    /// requesting organization's signed transaction
+    /// ([`crate::Database::begin_tenant_tx`]); see
+    /// [`Self::list_active_for_team_on`].
+    pub async fn active_for_team_on(
+        conn: &mut sqlx::AnyConnection,
+        cell_id: &str,
+        org_id: &str,
+        team_id: Option<&str>,
+        now_unix: i64,
+        requested_executor_id: Option<&str>,
+    ) -> GatewayResult<Option<ExecutorGateway>> {
+        Ok(Self::query_active_for_team_on(
+            conn,
+            cell_id,
+            org_id,
+            team_id,
+            now_unix,
+            requested_executor_id,
+            true,
+        )
+        .await?
+        .into_iter()
+        .next())
     }
 
     /// List every live, non-revoked executor authorized for `org_id`, without a
@@ -435,6 +462,9 @@ impl<'a> ExecutorGatewayStore<'a> {
     /// List every live, non-revoked executor authorized for `org_id` and the
     /// optional active team, using the exact same durable placement predicates
     /// as [`Self::active_for_team`].
+    ///
+    /// Runs on a pooled connection with no org context; a hosted request uses
+    /// [`Self::list_active_for_team_on`].
     pub async fn list_active_for_team(
         &self,
         cell_id: &str,
@@ -442,12 +472,35 @@ impl<'a> ExecutorGatewayStore<'a> {
         team_id: Option<&str>,
         now_unix: i64,
     ) -> GatewayResult<Vec<ExecutorGateway>> {
-        self.query_active_for_team(cell_id, org_id, team_id, now_unix, None, false)
-            .await
+        let mut conn = self.pool.acquire().await?;
+        Self::list_active_for_team_on(&mut conn, cell_id, org_id, team_id, now_unix).await
     }
 
-    async fn query_active_for_team(
-        &self,
+    /// [`Self::list_active_for_team`] on a caller-owned connection, normally the
+    /// requesting organization's signed transaction
+    /// ([`crate::Database::begin_tenant_tx`]).
+    ///
+    /// The team predicate reads `executor_team_authorizations`, which is under
+    /// forced tenant row-level security on the hosted backend: on a bare
+    /// request-pool connection it is empty, so an executor authorized into the
+    /// active team by an authorization row is never selected. In the signed
+    /// transaction it holds exactly the org's rows. Every query of the
+    /// selection (the database clock included) runs on `conn`, and the org is
+    /// also an explicit predicate on the gateway lease and on the issued SVID
+    /// (`issued_svids.tenant`), so the answer does not depend on row security
+    /// and stays the same once `issued_svids` itself is forced.
+    pub async fn list_active_for_team_on(
+        conn: &mut sqlx::AnyConnection,
+        cell_id: &str,
+        org_id: &str,
+        team_id: Option<&str>,
+        now_unix: i64,
+    ) -> GatewayResult<Vec<ExecutorGateway>> {
+        Self::query_active_for_team_on(conn, cell_id, org_id, team_id, now_unix, None, false).await
+    }
+
+    async fn query_active_for_team_on(
+        conn: &mut sqlx::AnyConnection,
         cell_id: &str,
         org_id: &str,
         team_id: Option<&str>,
@@ -455,7 +508,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         requested_executor_id: Option<&str>,
         limit_one: bool,
     ) -> GatewayResult<Vec<ExecutorGateway>> {
-        let now = db_now(self.pool).await?;
+        let now = db_now_conn(conn).await?;
         // "org-enrolled OR team-enrolled-for-team OR authorized-for-team", applied
         // inside the issuance-authority EXISTS so it reads the same durable row.
         let team_clause = if team_id.is_some() {
@@ -480,8 +533,8 @@ impl<'a> ExecutorGatewayStore<'a> {
             ""
         };
         let limit_clause = if limit_one { " LIMIT 1" } else { "" };
-        let sql = portable(
-            self.pool,
+        let sql = portable_conn(
+            conn,
             &format!(
                 r#"
                 SELECT g.cell_id, g.executor_id, g.owner_node, g.epoch, g.lease_deadline,
@@ -508,8 +561,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                  {limit_clause}
                 "#
             ),
-        )
-        .await?;
+        );
         let mut query = sqlx::query(&sql).bind(cell_id).bind(&now).bind(org_id).bind(now_unix);
         if let Some(team_id) = team_id {
             query = query.bind(team_id).bind(team_id);
@@ -517,7 +569,7 @@ impl<'a> ExecutorGatewayStore<'a> {
         if let Some(executor_id) = requested_executor_id {
             query = query.bind(executor_id);
         }
-        let rows = query.fetch_all(self.pool).await?;
+        let rows = query.fetch_all(&mut *conn).await?;
         rows.iter().map(row_to_gateway).collect()
     }
 
