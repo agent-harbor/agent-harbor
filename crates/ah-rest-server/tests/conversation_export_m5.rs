@@ -74,6 +74,7 @@ async fn spawn_export_server(
     let state = AppState {
         onboarding: None,
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
+        credentials: None,
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),

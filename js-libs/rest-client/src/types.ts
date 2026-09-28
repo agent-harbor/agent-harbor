@@ -3745,6 +3745,148 @@ export interface CreateCredentialRequest {
 }
 
 // =============================================================================
+// Credential Health Types (Credential-Automation M12/M13)
+// =============================================================================
+// These mirror the Rust view types the vault-holding daemon serializes over
+// `GET/POST /api/v1/credentials/...` (see
+// crates/ah-rest-server/src/credentials_provider.rs). By construction NONE of
+// them carry a token, cookie value, seed, or sealed byte — they expose only
+// health / urgency / expiry / telemetry metadata. The never-plaintext
+// invariant is structural: a secret has no field to travel in.
+
+/**
+ * Why an AH-driven refresh action is (or is not) needed for one lineage.
+ *
+ * Wire form is kebab-case (mirrors the Rust `RefreshUrgency` serde). Ordered
+ * least → most urgent.
+ */
+export type RefreshUrgency =
+  | 'none'
+  | 'rotation-due'
+  | 'expiry-re-login'
+  | 'reactive-invalidation';
+
+/**
+ * The M1 credential-kind taxonomy tag (kebab-case, mirrors Rust `CredentialKind`).
+ */
+export type CredentialKind =
+  | 'static-key'
+  | 'long-lived-issued-token'
+  | 'rotating-token'
+  | 'browser-session';
+
+/**
+ * One `(agent, account, executor)` lineage's health, as rendered to a client.
+ * Carries urgency/expiry/telemetry ONLY — there is deliberately no token field.
+ */
+export interface ExecutorHealthEntry {
+  /** The executor id this lineage is bound to. `null` for a SHARED credential. */
+  executor: string | null;
+  /** The M5 refresh urgency computed for this lineage (reactive-first). */
+  urgency: RefreshUrgency;
+  /** The lineage recovery state: `healthy` / `recovering` / `needs-attention`. */
+  health: string;
+  /** The credential/identity-session expiry, when known (RFC 3339). */
+  expires_at?: string;
+  /** When AH last re-minted/refreshed this lineage (RFC 3339), when known. */
+  last_refresh?: string;
+  /** The provider's monotonic mint count — observability, never a secret. */
+  mint_count?: number;
+  /** Whether the proxy has observed a 401/403 since the last recovery. */
+  reactive_unauthorized: boolean;
+}
+
+/**
+ * The per-credential health view returned by `GET /api/v1/credentials`.
+ */
+export interface CredentialHealthView {
+  /** Stable credential id (opaque; safe to place in a URL path). */
+  id: string;
+  /** The account/alias this credential authenticates. */
+  account: string;
+  /** The agent CLI name (`claude`, `codex`, ...). */
+  agent: string;
+  /** The M1 credential-kind taxonomy tag. */
+  kind: CredentialKind;
+  /** Whether the kind is a single shared fleet-wide object. */
+  shared: boolean;
+  /** Per-executor lineage health (one entry for a shared kind). */
+  executors: ExecutorHealthEntry[];
+}
+
+/**
+ * A 2FA factor as rendered to a client — metadata ONLY. A seed, secret key, or
+ * generated code is NEVER present.
+ */
+export interface CredentialFactorView {
+  /** Opaque factor id. */
+  id: string;
+  /** The factor kind (`totp` / `passkey` / `email`). Not a secret. */
+  kind: string;
+  /** The autonomy level this factor is enrolled at. */
+  autonomy: string;
+  /** When it was enrolled (RFC 3339). */
+  created_at: string;
+}
+
+/**
+ * A captured browser session as rendered to a client — metadata ONLY. Cookie
+ * values, `localStorage` contents, and any sealed bytes are NEVER present.
+ */
+export interface CredentialBrowserSessionView {
+  /** The scheme+host origins the bundle is scoped to. */
+  origins: string[];
+  /** The migratability verdict (`migratable` / `device-bound` / ...). */
+  migratability: string;
+  /** Number of cookies carried (count only, never names/values). */
+  cookie_count: number;
+  /** Soonest cookie expiry (best-effort), if any (RFC 3339). */
+  expiry_hint?: string;
+}
+
+/** Outcome of `POST /:id/verify`. */
+export interface CredentialVerifyOutcome {
+  id: string;
+  ok: boolean;
+  checked_at: string;
+}
+
+/** Outcome of `POST /:id/refresh` — the telemetry/urgency the client renders. */
+export interface CredentialRefreshOutcome {
+  id: string;
+  executor?: string;
+  urgency_before: RefreshUrgency;
+  urgency_after: RefreshUrgency;
+  mint_count?: number;
+  last_refresh: string;
+  state: string;
+}
+
+/** Outcome of `POST /:id/reset` (provider-gated meter reset). */
+export interface CredentialResetOutcome {
+  id: string;
+  reset: boolean;
+}
+
+/**
+ * Request body for enrolling a 2FA factor. A seed/code is NEVER accepted here —
+ * the server mints/holds the factor material; the client only names the kind
+ * and autonomy level.
+ */
+export interface AddCredentialFactorRequest {
+  /** The factor kind (`totp` / `passkey` / `email`). */
+  kind: string;
+  /** The autonomy level to enroll at (`stored-factors`, `human-always`, ...). */
+  autonomy?: string;
+}
+
+/** Request body for capturing/replacing a browser session. */
+export interface SetCredentialBrowserSessionRequest {
+  /** The scheme+host origins the session covers. */
+  origins?: string[];
+}
+
+// =============================================================================
 // Desktop Session / Computer Use Types
 // =============================================================================
 

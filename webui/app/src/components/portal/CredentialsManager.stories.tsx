@@ -2,79 +2,89 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for CredentialsManager.
+ * Storybook stories for CredentialsManager (Credential-Automation M13).
  *
- * Demonstrates the credential management table with various states.
+ * Demonstrates the per-executor status matrix and its urgency states.
  *
  * States covered:
- * - Default: 5 credentials across different agents
+ * - Default: several credentials across agents with mixed urgency
  * - Empty: no credentials stored
- * - WithExpired: includes expired and invalid credentials
- * - AddNew: shows the add credential form open
+ * - NeedsAttention: reactively-invalidated + near-expiry lineages
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import type { Credential } from '@agent-harbor/rest-client';
+import type {
+  CredentialHealthView,
+  CredentialFactorView,
+  CredentialBrowserSessionView,
+} from '@agent-harbor/rest-client';
 import { CredentialsManager } from './CredentialsManager';
 
 // =============================================================================
 // Fixtures
 // =============================================================================
 
-const claudeCode: Credential = {
-  id: 'cred-1',
-  agentType: 'Claude Code',
-  accountLabel: 'work@anthropic.com',
-  status: 'active',
-  lastUsed: '2026-04-16T10:30:00Z',
-  createdAt: '2026-03-01T10:00:00Z',
+const soon = new Date(Date.now() + 20 * 60 * 1000).toISOString();
+const later = new Date(Date.now() + 200 * 24 * 3600 * 1000).toISOString();
+
+const claudeShared: CredentialHealthView = {
+  id: 'cred-claude-shared',
+  account: 'work@anthropic.com',
+  agent: 'claude',
+  kind: 'long-lived-issued-token',
+  shared: true,
+  executors: [
+    {
+      executor: null,
+      urgency: 'none',
+      health: 'healthy',
+      expires_at: later,
+      last_refresh: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString(),
+      mint_count: 4,
+      reactive_unauthorized: false,
+    },
+  ],
 };
 
-const copilot: Credential = {
-  id: 'cred-2',
-  agentType: 'GitHub Copilot',
-  accountLabel: 'zahary@agent-harbor.com',
-  status: 'active',
-  lastUsed: '2026-04-15T16:00:00Z',
-  createdAt: '2026-02-15T08:00:00Z',
+const codexRotating: CredentialHealthView = {
+  id: 'cred-codex-rotating',
+  account: 'personal',
+  agent: 'codex',
+  kind: 'rotating-token',
+  shared: false,
+  executors: [
+    {
+      executor: 'laptop-01',
+      urgency: 'expiry-re-login',
+      health: 'healthy',
+      expires_at: soon,
+      mint_count: 3,
+      reactive_unauthorized: false,
+    },
+    {
+      executor: 'ci-runner',
+      urgency: 'reactive-invalidation',
+      health: 'needs-attention',
+      expires_at: later,
+      mint_count: 2,
+      reactive_unauthorized: true,
+    },
+  ],
 };
 
-const codex: Credential = {
-  id: 'cred-3',
-  agentType: 'Codex',
-  accountLabel: 'team-openai',
-  status: 'expired',
-  lastUsed: '2026-03-20T12:00:00Z',
-  createdAt: '2025-12-01T10:00:00Z',
+const factorsByCredential: Record<string, CredentialFactorView[]> = {
+  'cred-claude-shared': [
+    { id: 'factor-1', kind: 'totp', autonomy: 'stored-factors', created_at: later },
+  ],
 };
 
-const gemini: Credential = {
-  id: 'cred-4',
-  agentType: 'Gemini',
-  accountLabel: 'zahary@google.com',
-  status: 'active',
-  lastUsed: '2026-04-14T09:00:00Z',
-  createdAt: '2026-01-10T10:00:00Z',
+const browserSessionsByCredential: Record<string, CredentialBrowserSessionView | null> = {
+  'cred-codex-rotating': {
+    origins: ['https://chatgpt.com'],
+    migratability: 'migratable',
+    cookie_count: 7,
+  },
 };
-
-const claudeCodeSecondary: Credential = {
-  id: 'cred-5',
-  agentType: 'Claude Code',
-  accountLabel: 'personal@example.com',
-  status: 'active',
-  createdAt: '2026-04-10T10:00:00Z',
-};
-
-const invalidCred: Credential = {
-  id: 'cred-6',
-  agentType: 'GitHub Copilot',
-  accountLabel: 'old-account@test.com',
-  status: 'invalid',
-  lastUsed: '2026-02-01T10:00:00Z',
-  createdAt: '2025-10-15T10:00:00Z',
-};
-
-const allCredentials: Credential[] = [claudeCode, copilot, codex, gemini, claudeCodeSecondary];
 
 // =============================================================================
 // Meta
@@ -109,50 +119,35 @@ type Story = StoryObj<typeof CredentialsManager>;
 // Stories
 // =============================================================================
 
-/**
- * Default state with 5 credentials across different agent types.
- * Includes active and expired credentials.
- */
 export const Default: Story = {
   args: {
-    credentials: allCredentials,
-    onRotateCredential: c => console.log('Rotate:', c.accountLabel),
-    onDeleteCredential: c => console.log('Delete:', c.accountLabel),
-    onAddCredential: (type, label, _data) => console.log('Add:', type, label),
+    credentials: [claudeShared, codexRotating],
+    factorsByCredential,
+    browserSessionsByCredential,
+    onRefresh: (c, executor) => console.log('Refresh:', c.id, executor),
+    onVerify: c => console.log('Verify:', c.id),
+    onRotate: c => console.log('Rotate:', c.id),
+    onShare: c => console.log('Share:', c.id),
+    onDelete: c => console.log('Delete:', c.id),
+    onUseReset: c => console.log('Use reset:', c.id),
+    onEnrollFactor: (c, kind, autonomy) => console.log('Enroll:', c.id, kind, autonomy),
+    onDeleteFactor: (c, factorId) => console.log('Delete factor:', c.id, factorId),
+    onCaptureSession: c => console.log('Capture:', c.id),
+    onMigrateSession: c => console.log('Migrate:', c.id),
+    onReLoginSession: c => console.log('Re-login:', c.id),
   },
 };
 
-/**
- * No credentials stored.
- */
 export const Empty: Story = {
   args: {
     credentials: [],
-    onAddCredential: (type, label, _data) => console.log('Add:', type, label),
   },
 };
 
-/**
- * Includes expired and invalid credentials alongside active ones.
- */
-export const WithExpired: Story = {
+export const NeedsAttention: Story = {
   args: {
-    credentials: [claudeCode, codex, invalidCred, gemini],
-    onRotateCredential: c => console.log('Rotate:', c.accountLabel),
-    onDeleteCredential: c => console.log('Delete:', c.accountLabel),
-    onAddCredential: (type, label, _data) => console.log('Add:', type, label),
-  },
-};
-
-/**
- * Shows the add credential form (user must click the button to see it,
- * but this story demonstrates the component in its ready state).
- */
-export const AddNew: Story = {
-  args: {
-    credentials: [claudeCode, copilot],
-    onRotateCredential: c => console.log('Rotate:', c.accountLabel),
-    onDeleteCredential: c => console.log('Delete:', c.accountLabel),
-    onAddCredential: (type, label, _data) => console.log('Add:', type, label),
+    credentials: [codexRotating],
+    onRefresh: (c, executor) => console.log('Refresh:', c.id, executor),
+    onUseReset: c => console.log('Use reset:', c.id),
   },
 };

@@ -2259,6 +2259,12 @@ pub struct AppState {
     /// empty store) so the handler and tests share one instance.
     pub marketplace_catalog: Arc<MarketplaceCatalogState>,
 
+    /// Local credentials provider (Credential-Automation M12). `None` on
+    /// deployments with no vault-holding daemon, in which case the credentials
+    /// REST endpoints behave as an empty vault. Serves per-executor
+    /// health/metadata ONLY — never credential plaintext.
+    pub credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
+
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,
 

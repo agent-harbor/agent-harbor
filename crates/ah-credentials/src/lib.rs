@@ -13,6 +13,7 @@
 pub mod claude;
 pub mod config;
 pub mod crypto;
+pub mod email_link;
 pub mod error;
 pub mod health;
 pub mod kind;
@@ -34,6 +35,11 @@ pub use config::{CredentialsConfig, SelectionStrategy, UsageRefreshConfig};
 pub use crypto::{
     KdfParams, KeyCache, decrypt_credential_data, derive_key_from_passphrase,
     encrypt_credential_data, generate_salt, rotate_account_key,
+};
+pub use email_link::{
+    EmailLinkAuditEvent, EmailLinkAuditSink, EmailLinkAuthenticator, EmailLinkError,
+    InboundAddress, InboundEmail, InboundEmailSource, PendingLinkRequest, PendingLinkStore,
+    RecordingEmailLinkAudit, RecordingInboundSource, ResolvedLink,
 };
 pub use error::{Error, Result};
 pub use health::{

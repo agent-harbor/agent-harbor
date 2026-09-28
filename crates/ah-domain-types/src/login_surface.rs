@@ -359,6 +359,65 @@ mod tests {
         assert_eq!(local_surface.engine, LoginSurfaceEngine::SystemChromium);
     }
 
+    /// M6 (Escalation surfaces) — `test_login_escalation_rejects_screencast_surface`.
+    ///
+    /// An interactive login surface must NEVER be a CDP screencast: a login needs
+    /// real navigation chrome (choose the OAuth provider, recover a wrong
+    /// password, verify origin vs a phishing page), so the only surfaces the
+    /// selector may offer are `LocalDesktop` and `RemoteView`. CDP
+    /// screencast+input is reserved for MID-RUN CAPTCHA intervention on an
+    /// already-loaded page — a different subsystem, deliberately absent from these
+    /// login-surface types (specs/Interactive-Login-Requests.md §"Surface Provider
+    /// Model"; Credential-Automation.md §"Escalation surfaces"). This test locks
+    /// that invariant **structurally** (a compile-time exhaustiveness guard) and
+    /// **behaviourally** (across every viewer environment and every constructor).
+    #[test]
+    fn test_login_escalation_rejects_screencast_surface() {
+        // Structural guard: the login-surface kinds are EXACTLY the two
+        // navigation-chrome variants. This match is exhaustive with no wildcard,
+        // so introducing a `Screencast` variant would fail to compile here and
+        // force a reviewer to reckon with the login-never-screencast invariant.
+        fn is_navigation_chrome(kind: LoginSurfaceKind) -> bool {
+            match kind {
+                LoginSurfaceKind::LocalDesktop | LoginSurfaceKind::RemoteView => true,
+            }
+        }
+
+        // Behavioural guard: across EVERY viewer environment, the selected login
+        // surface is a navigation-chrome surface hosted by a real Chromium —
+        // never a screencast surface.
+        for on_ah_host in [false, true] {
+            for has_local_display in [false, true] {
+                let viewer = ViewerContext {
+                    on_ah_host,
+                    has_local_display,
+                };
+                assert!(
+                    is_navigation_chrome(viewer.surface_kind()),
+                    "viewer {viewer:?} must be served a navigation-chrome login surface, never screencast"
+                );
+                let surface = LoginSurface::for_viewer("req-escalation", "gemini", viewer);
+                assert!(
+                    is_navigation_chrome(surface.kind),
+                    "for_viewer must never yield a screencast login surface for {viewer:?}"
+                );
+                assert!(
+                    surface.engine.is_real_chromium(),
+                    "the login engine is always a real Chromium, never a screencast/Electron host"
+                );
+            }
+        }
+
+        // The explicit constructors likewise only ever produce navigation-chrome
+        // surfaces.
+        assert!(is_navigation_chrome(
+            LoginSurface::remote_view("r", "claude").kind
+        ));
+        assert!(is_navigation_chrome(
+            LoginSurface::local_desktop("claude").kind
+        ));
+    }
+
     #[test]
     fn remote_view_handle_is_scoped_to_request_id() {
         let handle = LoginSurface::remote_view_handle("42");

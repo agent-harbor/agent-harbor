@@ -12,6 +12,7 @@
  */
 
 export { PortalDashboard, type PortalDashboardProps } from './PortalDashboard';
+export { CredentialsManager, type CredentialsManagerProps } from './CredentialsManager';
 export { PortalApiKeyManager, type PortalApiKeyManagerProps } from './PortalApiKeyManager';
 export { PortalUsageChart, type PortalUsageChartProps } from './PortalUsageChart';
 export { PortalDocs, type PortalDocsProps } from './PortalDocs';

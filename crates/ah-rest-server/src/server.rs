@@ -778,6 +778,43 @@ impl Server {
                 "/marketplace/extras",
                 get(handlers::extras::browse_marketplace),
             )
+            // Local credentials REST API (Credential-Automation M12) — the
+            // vault-holding daemon surfaces per-executor credential
+            // health/expiry/urgency (NEVER plaintext) and drives Refresh-now
+            // (re-run the M2 login flow via the M5 orchestrator) / Verify /
+            // 2FA / browser-session / reset. All endpoints reuse the tenant
+            // middleware and are scoped to the caller's (tenant, user) owner.
+            .route("/credentials", get(handlers::credentials::list_credentials))
+            .route(
+                "/credentials/:id",
+                get(handlers::credentials::get_credential)
+                    .delete(handlers::credentials::delete_credential),
+            )
+            .route(
+                "/credentials/:id/verify",
+                post(handlers::credentials::verify_credential),
+            )
+            .route(
+                "/credentials/:id/refresh",
+                post(handlers::credentials::refresh_credential),
+            )
+            .route(
+                "/credentials/:id/2fa",
+                get(handlers::credentials::list_factors).post(handlers::credentials::add_factor),
+            )
+            .route(
+                "/credentials/:id/2fa/:factor_id",
+                axum::routing::delete(handlers::credentials::delete_factor),
+            )
+            .route(
+                "/credentials/:id/browser-session",
+                get(handlers::credentials::get_browser_session)
+                    .post(handlers::credentials::set_browser_session),
+            )
+            .route(
+                "/credentials/:id/reset",
+                post(handlers::credentials::reset_credential),
+            )
             // General admin-gated config reload (EX15) — reload server
             // configuration without a restart, reporting per-subsystem effects.
             // The `marketplace` subsystem re-scans the signed registry + offered

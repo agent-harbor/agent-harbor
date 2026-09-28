@@ -97,6 +97,7 @@ impl PassthroughRecorderTestHarness {
 
         let app_state = AppState {
             marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
+            credentials: None,
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),
             config: config.clone(),

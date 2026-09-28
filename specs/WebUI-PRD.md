@@ -1632,6 +1632,55 @@ The Task Details activity feed supports drilling into sub-agent activity:
 - State normalized by session id; optimistic UI for pause/stop/resume.
 - **Development Data**: Mock server returns 5 sessions (3 completed, 2 active) with continuous SSE event streams for active sessions
 
+### Credentials & Sessions Page (`/portal/credentials`)
+
+> **Full specification**: [Credential-Automation.md](Credential-Automation.md).
+> Implemented by the `CredentialsManager` component (Credential-Automation M13).
+
+The unified surface for managing agent authentication. It consumes ONLY the
+metadata-only M12 local-credentials REST views (`CredentialHealthView` /
+`CredentialFactorView` / `CredentialBrowserSessionView`) through the rest-client:
+a token, cookie value, seed, or one-time code is **never** fetched or rendered
+(the never-render-secret invariant, enforced structurally in the viewmodel's
+`toCredentialRenderModel` projection — see [credentials-vm.ts](../webui/shared/src/viewmodel/credentials-vm.ts)).
+
+**Tabs:**
+
+- **Status** (default) — a **per-executor status matrix**, one section per agent
+  (`groupCredentialsByAgent`). Each credential card carries a header (agent,
+  account, credential-kind tag) with the credential-level actions
+  **Verify / Refresh now / Rotate / Share / Delete**, an optional **planner
+  recommendation** banner (derived from the worst lineage's refresh urgency —
+  re-login / rotate / reset), an optional **reset recommendation** with a
+  **Use reset** action (provider-gated usage-meter clear), and a per-executor
+  table with **Executor / Urgency / Health / Expiry / Last refresh** columns plus
+  a per-lineage **Refresh** action. Urgency and expiry are rendered as semantic
+  severities (`ok` / `info` / `warn` / `critical`), never raw colors from the API.
+- **2FA Factors** — per-credential enrolled factors (kind + autonomy level only)
+  with an enroll form (**TOTP / passkey / email** × autonomy level). A seed or
+  one-time code is never displayed or accepted; the daemon holds the factor
+  material.
+- **Browser Sessions** — absorbs the former Browser Profile Manager (below). Per
+  credential it shows the captured session's **migratability / origins / cookie
+  count** (counts only, never cookie names or values) and offers
+  **Capture / Migrate / Re-login** (Migrate is disabled for a device-bound
+  session).
+
+**API Endpoints** (M12; owner-scoped to the authenticated `(tenant, user)`
+principal, metadata-only on every path):
+
+- `GET /api/v1/credentials` — per-executor health/urgency/expiry for every
+  owned credential
+- `GET /api/v1/credentials/:id` — one credential's health/metadata
+- `POST /api/v1/credentials/:id/verify` — probe live health
+- `POST /api/v1/credentials/:id/refresh[?executor=…]` — re-run the login flow
+  (optionally for one executor's lineage) and return updated telemetry/urgency
+- `DELETE /api/v1/credentials/:id` — remove a credential
+- `GET/POST /api/v1/credentials/:id/2fa`, `DELETE …/2fa/:factorId` — 2FA factors
+- `GET/POST /api/v1/credentials/:id/browser-session` — captured browser session
+- `POST /api/v1/credentials/:id/reset` — clear a provider-side usage meter
+  (refused with `400` when the provider has no reset)
+
 ### Browser Profile Manager
 
 > **Superseded / expanded by** the unified **Credentials & Sessions** page in
