@@ -56,7 +56,9 @@ use crate::agent::start::{AgentStartArgs, CREDENTIALS_STORAGE_OVERRIDE_ENV, Home
 use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
 use crate::session_progress::{ProgressChannel, slow_threshold_for, with_slow_detector};
 use crate::session_report::{finish_report, harvest_narrative, reports_dir, start_report};
-use ah_notification_routing::{FinishedRun, TerminalOutcome, WorkerVerdict, spawn_announcement};
+use ah_notification_routing::{
+    FinishedRun, RunStep, TerminalOutcome, WorkerVerdict, spawn_announcement,
+};
 
 const DEFAULT_REVIEWERS: &[&str] = &[
     "goal-adherence",
@@ -1084,6 +1086,32 @@ impl ReviewInvocation {
             .err()
             .is_some_and(|error| error.is::<ParallelReviewInterrupted>());
 
+        // Collect every reviewer's commits into the caller's repository. This
+        // is the FIRST thing that happens once the reviewers have stopped:
+        // before the coordinator merge (which needs the branches to exist) and
+        // before any teardown path (which would otherwise destroy the only copy
+        // of them). `archive_review_reports` already has to precede teardown for
+        // the same reason; the commits need the stronger guarantee, because a
+        // report can be regenerated from a re-run and a fix cannot.
+        //
+        // It runs even when the run failed or was interrupted: reviewer commits
+        // made before the failure are exactly the work a user wants after
+        // diagnosing it, and an interrupted run tears its workspaces down
+        // without forcing `--keep-workspaces`.
+        let collection =
+            collect_reviewer_branches(repo_root, &collection_targets_from_plans(&plans));
+        for failure in &collection.failures {
+            // Printed as well as folded into the run's outcome: the path is the
+            // only thing that makes the commits recoverable by hand, and it
+            // stops being valid the moment the workspace is released.
+            eprintln!(
+                "could not collect {}'s branch from {}: {}",
+                failure.reviewer,
+                failure.exec_path.display(),
+                failure.detail
+            );
+        }
+
         // Coordinator merge step (spec
         // `specs/Long-Horizon-Task-Execution.md:1072`): for every
         // reviewer plan with a `task_branch`, merge that branch into a
@@ -1119,17 +1147,32 @@ impl ReviewInvocation {
             Ok(())
         };
 
-        // When the merge hit a conflict (or any merge failure), do NOT
-        // delete reviewer branches: the user needs them to resolve the
-        // conflict by hand. We force `keep_workspaces` for the cleanup
-        // call in that case so the per-reviewer worktrees + branches
-        // survive the failure. The unmerged reviewer commits would
-        // otherwise be unrecoverable.
+        // When the merge hit a conflict (or any merge failure), do NOT delete
+        // reviewer branches: the user needs them to resolve the conflict by
+        // hand. We force `keep_workspaces` for the cleanup call in that case so
+        // the per-reviewer worktrees + branches survive the failure.
+        //
+        // This no longer carries the load it used to. The comment here used to
+        // read "the unmerged reviewer commits would otherwise be unrecoverable",
+        // and on a ZFS cow-overlay run that was false twice over: the commits
+        // were unrecoverable because nothing had collected them, and
+        // `--keep-workspaces` cannot in fact keep a provider-allocated
+        // workspace, because `prepare_review_workspace` creates it with
+        // `AH_BRANCH_EPHEMERAL_OWNER=1` — a session-owned ZFS intent the
+        // reconciler reclaims once this process stops heartbeating, whatever
+        // this flag says. Collection above is what makes the commits safe; this
+        // keeps the *branches* and worktrees around for a hand-resolved merge.
+        //
+        // A collection failure is the one case where a workspace still holds the
+        // only copy, so it forces the flag too — and `cleanup_review_workspaces`
+        // refuses to release such a workspace even when it is not set.
         let merge_failed = merge_result.is_err()
             || matches!(&merge_result, Ok(ReviewMergeOutcome::Conflict { .. }));
         let post_completion_failed = post_completion_result.is_err();
-        let cleanup_keep_workspaces =
-            self.common.keep_workspaces || merge_failed || post_completion_failed;
+        let cleanup_keep_workspaces = self.common.keep_workspaces
+            || collection.failed()
+            || merge_failed
+            || post_completion_failed;
 
         // Assemble the run's report and publish its ONE `session.finished`,
         // both **before** `cleanup_review_run_resources` tears the reviewer
@@ -1141,13 +1184,22 @@ impl ReviewInvocation {
         // One event for the run, never one per reviewer: a fan-out of six is one
         // unit of work the caller asked for, and six lines would be precisely
         // the spam the channel's high-bar rule forbids.
+        //
+        // The run's outcome is the conjunction of its reviewers' verdicts and of
+        // the steps the run itself owns. Rolling it up from verdicts alone is
+        // what let a run that lost a reviewer's fix publish `succeeded`.
         let finished_run = FinishedRun::fan_out(
             &run_id,
             "review",
             "reviewers",
             review_worker_verdicts(&plans),
             review_started.elapsed(),
-        );
+        )
+        .with_run_steps(review_run_owned_steps(
+            collection.failed(),
+            merge_failed,
+            post_completion_failed,
+        ));
         match reports_dir().and_then(|dir| {
             finish_report(
                 &dir,
@@ -1174,6 +1226,20 @@ impl ReviewInvocation {
         .await;
 
         let mut final_error = run_result.err();
+        // Ahead of the merge in the chain because a failed collection is the
+        // *cause* of the `fatal: bad revision` the merge then reports, and the
+        // one the operator has to act on while the workspace still exists.
+        if let Some(detail) = collection.failure_detail() {
+            let msg = format!(
+                "reviewer work was not collected into {}: {detail}",
+                repo_root.display()
+            );
+            if final_error.is_none() {
+                final_error = Some(anyhow::anyhow!("{msg}"));
+            } else {
+                tracing::warn!("{msg}");
+            }
+        }
         match &merge_result {
             Ok(ReviewMergeOutcome::Success { .. } | ReviewMergeOutcome::NothingToMerge) => {}
             Ok(ReviewMergeOutcome::Conflict {
@@ -5278,6 +5344,373 @@ struct ReviewWorkspaceCleanupTarget {
     base_commit: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Reviewer branch collection
+// (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.md`)
+//
+// An isolated reviewer workspace may be a materialised COPY of the repository
+// with its OWN `.git` — a ZFS/btrfs clone or an AgentHarborFS branch — and
+// `prepare_task_branch_in_workspace` creates the reviewer's task branch *there*.
+// The caller's repository has never seen those commits, so the coordinator
+// merge below fails with `fatal: bad revision` and teardown then destroys the
+// clone with the fixes inside it. That is not hypothetical: a real security fix
+// was lost this way and survived only because it was extracted by hand with
+// `git format-patch` before the clone was destroyed.
+//
+// In `worktree` mode the omission is invisible, because a `git worktree` shares
+// the parent's object store and the branch is simply already present. Cow
+// overlays present the same interface over a separate object store, so the same
+// code silently stops working.
+//
+// `ah-lib/loops/review-isolation.ts` -> `collectReviewerBranches` is the
+// reference implementation; this is the same step for the Rust loop body, with
+// the same two deliberate properties (see `collect_reviewer_branches`).
+// ---------------------------------------------------------------------------
+
+/// One reviewer's collectable work: the workspace it ran in, and the branch its
+/// commits have to arrive on in the caller's repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerBranchToCollect {
+    /// The reviewer's role name, for the failure an operator reads.
+    pub reviewer: String,
+    /// Where the reviewer actually worked. May be a separate git object store.
+    pub exec_path: PathBuf,
+    /// The branch the reviewer committed on, or `None` for an execution mode
+    /// that never had one of its own (in-place, remote sandbox).
+    pub task_branch: Option<String>,
+}
+
+impl ReviewerBranchToCollect {
+    /// The branch to collect onto, or `None` when this reviewer has nothing
+    /// branch-shaped to collect.
+    fn collectable_branch(&self) -> Option<&str> {
+        self.task_branch.as_deref().map(str::trim).filter(|branch| !branch.is_empty())
+    }
+}
+
+/// Why one reviewer's work could not be brought into the caller's repository.
+///
+/// Carries `exec_path` because it is the only thing that makes the failure
+/// recoverable by hand: the commits are still in that workspace until something
+/// destroys it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewCollectionFailure {
+    /// Which reviewer's work is still only in its workspace.
+    pub reviewer: String,
+    /// The workspace holding the only copy.
+    pub exec_path: PathBuf,
+    /// What git said.
+    pub detail: String,
+}
+
+/// What collection achieved, per reviewer.
+///
+/// A failure for one reviewer must not abort the others — five reviewers'
+/// fixes are not worth discarding over the sixth's unreachable workspace — but
+/// it must be *recorded*, because a warning in a log nobody reads is how the
+/// original loss stayed quiet. [`ReviewCollectionReport::failure_detail`] is
+/// what the run's error and its `session.finished` event are built from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewCollectionReport {
+    /// Reviewers whose branch is now in the caller's repository.
+    pub collected: Vec<String>,
+    /// Reviewers whose work is still only in their workspace.
+    pub failures: Vec<ReviewCollectionFailure>,
+}
+
+impl ReviewCollectionReport {
+    /// Whether any reviewer's work was left behind.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
+    /// One operator-facing message naming every reviewer that was left behind
+    /// and the workspace its commits are still in.
+    #[must_use]
+    pub fn failure_detail(&self) -> Option<String> {
+        if self.failures.is_empty() {
+            return None;
+        }
+        Some(
+            self.failures
+                .iter()
+                .map(|failure| {
+                    format!(
+                        "{}'s branch was not collected from {}: {}",
+                        failure.reviewer,
+                        failure.exec_path.display(),
+                        failure.detail
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+}
+
+/// Bring every reviewer's commits into the caller's repository as its task
+/// branch, before anything can destroy the workspace holding them.
+///
+/// The narrowest git call that can do it: it creates `refs/heads/<task_branch>`
+/// at the reviewer's HEAD and merges nothing. The coordinator merge still owns
+/// merging.
+///
+/// Two deliberate properties, both inherited from `collectReviewerBranches`:
+///
+/// * A reviewer that committed **nothing** is still collected — it fetches its
+///   own base commit, so its branch exists and merges as a no-op. Omitting it
+///   would make "this reviewer found nothing to fix" and "this reviewer's fetch
+///   failed" the same observation.
+/// * A failure for one reviewer does not abort the others. It is recorded in
+///   the returned report, which the run folds into its terminal state, so a
+///   lost fix fails the run instead of being warned about in a log.
+///
+/// A reviewer whose workspace shares the caller's object store (`worktree`
+/// mode) is already collected the moment it commits, so the fetch is skipped
+/// when the caller's branch already points at the workspace's HEAD. That skip
+/// is an identity check, never a "did it commit anything?" check — the latter is
+/// the property above.
+pub fn collect_reviewer_branches(
+    repo_root: &Path,
+    reviewers: &[ReviewerBranchToCollect],
+) -> ReviewCollectionReport {
+    let mut report = ReviewCollectionReport::default();
+    for reviewer in reviewers {
+        let Some(branch) = reviewer.collectable_branch() else {
+            continue;
+        };
+        match collect_one_reviewer_branch(repo_root, &reviewer.exec_path, branch) {
+            Ok(()) => report.collected.push(reviewer.reviewer.clone()),
+            Err(detail) => report.failures.push(ReviewCollectionFailure {
+                reviewer: reviewer.reviewer.clone(),
+                exec_path: reviewer.exec_path.clone(),
+                detail,
+            }),
+        }
+    }
+    report
+}
+
+/// Collect one reviewer's branch. `Err` carries what to tell the operator.
+fn collect_one_reviewer_branch(
+    repo_root: &Path,
+    exec_path: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    if same_git_checkout(repo_root, exec_path) {
+        // In-place review: the reviewer committed into the caller's own
+        // checkout, so there is nothing to move and a fetch from oneself into a
+        // checked-out branch would be refused.
+        return Ok(());
+    }
+    let workspace_head = read_workspace_head(exec_path).ok_or_else(|| {
+        format!(
+            "could not read HEAD in {}; the workspace is gone or is not a git checkout, so \
+             anything it committed cannot be recovered from here",
+            exec_path.display()
+        )
+    })?;
+    if collected_branch_tip(repo_root, branch).as_deref() == Some(workspace_head.as_str()) {
+        // Shared object store (a `git worktree`): the branch in the caller's
+        // repository *is* the reviewer's HEAD already.
+        return Ok(());
+    }
+
+    let fetch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["fetch", "--no-tags", "--force"])
+        .arg(exec_path)
+        .arg(format!("HEAD:refs/heads/{branch}"))
+        .output()
+        .map_err(|error| {
+            format!(
+                "failed to run git fetch {} HEAD:refs/heads/{branch}: {error}",
+                exec_path.display()
+            )
+        })?;
+    if !fetch.status.success() {
+        return Err(format!(
+            "git fetch {} HEAD:refs/heads/{branch} failed: {}",
+            exec_path.display(),
+            String::from_utf8_lossy(&fetch.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The commit `refs/heads/<branch>` names in `repo_root`, or `None` when the
+/// caller's repository has no such branch.
+fn collected_branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}^{{commit}}"))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if tip.is_empty() { None } else { Some(tip) }
+}
+
+/// Whether two paths are the same checkout. Compared through `canonicalize` so
+/// a symlinked or `..`-bearing path is not mistaken for a separate workspace,
+/// falling back to path equality when either path cannot be resolved.
+fn same_git_checkout(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+impl From<&ReviewWorkspaceCleanupTarget> for ReviewerBranchToCollect {
+    fn from(target: &ReviewWorkspaceCleanupTarget) -> Self {
+        Self {
+            reviewer: target.reviewer.clone(),
+            exec_path: target.exec_path.clone(),
+            task_branch: target.task_branch.clone(),
+        }
+    }
+}
+
+/// The reviewers whose branches a run has to collect, from its plans.
+fn collection_targets_from_plans(plans: &[ParallelReviewerRun]) -> Vec<ReviewerBranchToCollect> {
+    plans
+        .iter()
+        .map(|plan| ReviewerBranchToCollect {
+            reviewer: plan.reviewer.clone(),
+            exec_path: plan.workspace.exec_path.clone(),
+            task_branch: plan.workspace.task_branch.clone(),
+        })
+        .collect()
+}
+
+/// The step that brings each reviewer's commits into the caller's repository.
+pub const REVIEW_STEP_COLLECTION: &str = "collection";
+/// The coordinator merge onto `ah-review/<run-id>`.
+pub const REVIEW_STEP_MERGE: &str = "merge";
+/// `--merge-policy`/`--push-policy` work that happens after the merge.
+pub const REVIEW_STEP_POST_COMPLETION: &str = "post-completion";
+
+/// The outcomes a review run owns itself, for
+/// [`FinishedRun::with_run_steps`](ah_notification_routing::FinishedRun::with_run_steps).
+///
+/// Reviewer verdicts cannot see any of these. A reviewer that found a defect,
+/// fixed it, ran its tests and committed reports `pass` honestly even when its
+/// commit never left its workspace, which is how a run that lost its output
+/// published `"succeeded: 2 reviewers, 2 passed, 0 failed"`
+/// (`issues/2026-09-28-session-finished-reports-success-when-the-coordinator-merge-failed.md`).
+/// Succeeding steps are recorded as well as failing ones, so the stored report
+/// lists the whole set; only the ones that did not succeed reach the summary.
+#[must_use]
+pub fn review_run_owned_steps(
+    collection_failed: bool,
+    merge_failed: bool,
+    post_completion_failed: bool,
+) -> Vec<RunStep> {
+    vec![
+        review_run_step(REVIEW_STEP_COLLECTION, collection_failed),
+        review_run_step(REVIEW_STEP_MERGE, merge_failed),
+        review_run_step(REVIEW_STEP_POST_COMPLETION, post_completion_failed),
+    ]
+}
+
+fn review_run_step(name: &str, failed: bool) -> RunStep {
+    if failed {
+        RunStep::failed(name)
+    } else {
+        RunStep::succeeded(name)
+    }
+}
+
+/// What teardown may do with one reviewer workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewTeardownDecision {
+    /// The caller's repository already has everything this workspace holds, so
+    /// releasing it loses nothing.
+    Release,
+    /// Releasing it now would destroy commits that exist nowhere else.
+    Preserve {
+        /// What would be lost, and how to collect it by hand.
+        reason: String,
+    },
+}
+
+/// Decide whether one reviewer's workspace may be destroyed.
+///
+/// Stated as an **invariant on the workspace** rather than as a flag set when
+/// some other step failed. `run_prepared_reviewers` already forced
+/// `--keep-workspaces` when the coordinator merge failed, commented "the
+/// unmerged reviewer commits would otherwise be unrecoverable"; the ZFS clones
+/// were destroyed anyway, and keying teardown on "did a later step fail?" is
+/// why. The only question that decides whether releasing a workspace loses work
+/// is whether the caller's repository already holds what that workspace holds.
+///
+/// Phrased this way it also pins the ordering [`collect_reviewer_branches`]
+/// depends on: if collection were ever moved after teardown, every reviewer
+/// that committed would take the `Preserve` branch and the run would say so,
+/// instead of quietly destroying the commits.
+#[must_use]
+pub fn review_teardown_decision(
+    repo_root: &Path,
+    reviewer: &ReviewerBranchToCollect,
+) -> ReviewTeardownDecision {
+    let Some(branch) = reviewer.collectable_branch() else {
+        // No branch of its own: in-place or a remote sandbox. Nothing here is
+        // this workspace's only copy.
+        return ReviewTeardownDecision::Release;
+    };
+    if same_git_checkout(repo_root, &reviewer.exec_path) {
+        return ReviewTeardownDecision::Release;
+    }
+    let Some(workspace_head) = read_workspace_head(&reviewer.exec_path) else {
+        // Unreadable: either already released or never a checkout. There is
+        // nothing left to preserve, and refusing forever would leak the
+        // substrate resources this path exists to reclaim.
+        return ReviewTeardownDecision::Release;
+    };
+    // The question is whether this repository would lose a commit, so it is
+    // asked of the commit and not of the ref. A workspace that was prepared and
+    // never committed in — a run that failed during preparation, or was
+    // interrupted before any reviewer wrote anything — sits at the base commit
+    // the caller already has, and refusing to reclaim it would leak a ZFS clone
+    // and its origin snapshot for no work at all.
+    if repository_has_commit(repo_root, &workspace_head) {
+        return ReviewTeardownDecision::Release;
+    }
+    ReviewTeardownDecision::Preserve {
+        reason: format!(
+            "{workspace_head} in {} is not in this repository, so releasing the workspace would \
+             destroy it; collect it with \
+             `git fetch --no-tags --force {} HEAD:refs/heads/{branch}` before cleaning up",
+            reviewer.exec_path.display(),
+            reviewer.exec_path.display(),
+        ),
+    }
+}
+
+/// Whether `repo_root`'s object store holds `commit`.
+///
+/// `git rev-parse --verify` is not enough: handed a full 40-hex id it echoes it
+/// back without checking that the repository has the object, so the peeled
+/// `^{commit}` form is what actually answers the question.
+fn repository_has_commit(repo_root: &Path, commit: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "-e"])
+        .arg(format!("{commit}^{{commit}}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 fn review_cleanup_targets_from_plans(
     plans: &[ParallelReviewerRun],
 ) -> Vec<ReviewWorkspaceCleanupTarget> {
@@ -5930,6 +6363,32 @@ async fn cleanup_review_workspaces(
     // reports it — but one unlucky target can no longer strand the others.
     let mut failures = Vec::new();
     for target in targets {
+        // Nothing is released until its commits are in the caller's repository.
+        // `review_teardown_decision` states that as a property of the workspace
+        // instead of trusting an earlier step to have set a flag, which is what
+        // failed on the ZFS run this guard was written for.
+        if let ReviewTeardownDecision::Preserve { reason } =
+            review_teardown_decision(repo_root, &ReviewerBranchToCollect::from(target))
+        {
+            if dry_run {
+                println!(
+                    "Would KEEP {}'s workspace {}: {reason}",
+                    target.reviewer,
+                    target.exec_path.display()
+                );
+            } else {
+                println!(
+                    "Keeping {}'s workspace {} — it holds commits this repository does not have.",
+                    target.reviewer,
+                    target.exec_path.display()
+                );
+                failures.push(format!(
+                    "refused to release {}'s workspace: {reason}",
+                    target.reviewer
+                ));
+            }
+            continue;
+        }
         if let Some(token) = target.cleanup_token.as_deref().filter(|token| !token.is_empty()) {
             if dry_run {
                 println!(

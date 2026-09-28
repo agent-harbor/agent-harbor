@@ -215,6 +215,65 @@ impl WorkerVerdict {
     }
 }
 
+/// One step the **run itself** owns, as opposed to one its workers own.
+///
+/// A fan-out has parts that can fail with every worker reporting success: a
+/// review run collects each reviewer's commits out of its workspace, merges
+/// them onto a coordinator branch, and applies its completion policy. No
+/// worker is in a position to know whether any of that happened — a reviewer
+/// that found a defect, fixed it, ran its tests and committed honestly reports
+/// `pass` even when its commit never left its workspace.
+///
+/// So the run's outcome is the conjunction of its workers' verdicts **and** of
+/// these steps ([`FinishedRun::with_run_steps`]), and
+/// [`finished_summary`] names the ones that did not succeed. A run whose
+/// output was lost published `"succeeded: 2 reviewers, 2 passed, 0 failed"`
+/// before this existed, which is worse than the absence it replaced: the
+/// parent stops looking.
+///
+/// `name` is **substrate-chosen** — `"collection"`, `"merge"` — and never a
+/// worker's words, for the same reason the tally is substrate-computed: the
+/// event is labelled `Trust::Substrate` and every string in it has to earn
+/// that label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStep {
+    /// What the step is, e.g. `collection`. Substrate-chosen.
+    pub name: String,
+    /// How it ended.
+    pub outcome: TerminalOutcome,
+}
+
+impl RunStep {
+    /// A step that did what it was asked.
+    pub fn succeeded(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            outcome: TerminalOutcome::Succeeded,
+        }
+    }
+
+    /// A step that did not.
+    pub fn failed(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            outcome: TerminalOutcome::Failed,
+        }
+    }
+}
+
+/// The worse of two outcomes, used to roll a run up from parts that can each
+/// fail independently. A failure dominates a cancellation, which dominates a
+/// success: the run reports the strongest reason a reader has to look at it.
+fn worse_outcome(left: TerminalOutcome, right: TerminalOutcome) -> TerminalOutcome {
+    match (left, right) {
+        (TerminalOutcome::Failed, _) | (_, TerminalOutcome::Failed) => TerminalOutcome::Failed,
+        (TerminalOutcome::Cancelled, _) | (_, TerminalOutcome::Cancelled) => {
+            TerminalOutcome::Cancelled
+        }
+        _ => TerminalOutcome::Succeeded,
+    }
+}
+
 /// The counts a finished fan-out is allowed to state: derived entirely from
 /// structured verdicts, so every number in the summary is substrate's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -280,6 +339,10 @@ pub struct FinishedRun {
     pub outcome: TerminalOutcome,
     /// The workers, when this was a fan-out. Empty for a single session.
     pub workers: Vec<WorkerVerdict>,
+    /// The steps the **run itself** owned, folded into `outcome` by
+    /// [`FinishedRun::with_run_steps`]. Empty when the run has no part that
+    /// can fail independently of its workers.
+    pub run_steps: Vec<RunStep>,
     /// Wall time the run took.
     pub elapsed: Duration,
 }
@@ -299,6 +362,7 @@ impl FinishedRun {
             worker_noun: "workers".to_string(),
             outcome,
             workers: Vec::new(),
+            run_steps: Vec::new(),
             elapsed,
         }
     }
@@ -318,14 +382,40 @@ impl FinishedRun {
             worker_noun: worker_noun.into(),
             outcome,
             workers,
+            run_steps: Vec::new(),
             elapsed,
         }
+    }
+
+    /// Fold the steps the run itself owned into its outcome.
+    ///
+    /// The worker roll-up alone cannot see these: see [`RunStep`]. Any of them
+    /// failing makes the run `failed` even when every worker passed, and
+    /// [`finished_summary`] then names them, so a reader is told *which* part
+    /// of the run did not happen rather than being told the run failed for no
+    /// stated reason.
+    #[must_use]
+    pub fn with_run_steps(mut self, run_steps: Vec<RunStep>) -> Self {
+        // Folded onto the outcome the run already has — the worker roll-up for
+        // a fan-out, the session's own for a single session — so this never
+        // *improves* a verdict, only ever states a further reason to look.
+        self.outcome = run_steps.iter().fold(self.outcome, |outcome, step| {
+            worse_outcome(outcome, step.outcome)
+        });
+        self.run_steps = run_steps;
+        self
     }
 
     /// The counts this run is allowed to state.
     #[must_use]
     pub fn tally(&self) -> RunTally {
         RunTally::of(&self.workers)
+    }
+
+    /// The run-owned steps that did not succeed, in the order they were folded
+    /// in.
+    pub fn unresolved_run_steps(&self) -> impl Iterator<Item = &RunStep> {
+        self.run_steps.iter().filter(|step| step.outcome != TerminalOutcome::Succeeded)
     }
 }
 
@@ -350,6 +440,17 @@ pub fn finished_summary(run: &FinishedRun) -> String {
         if tally.cancelled > 0 {
             summary.push_str(&format!(", {} cancelled", tally.cancelled));
         }
+    }
+    // Which part of the run failed, when it was not a worker. Without this the
+    // line reads "failed: 2 reviewers, 2 passed, 0 failed", which tells a
+    // reader that something outside the fan-out went wrong and refuses to say
+    // what — so they reach for the workers, which are exactly the wrong place.
+    let unresolved: Vec<String> = run
+        .unresolved_run_steps()
+        .map(|step| format!("{} {}", step.name, step.outcome))
+        .collect();
+    if !unresolved.is_empty() {
+        summary.push_str(&format!("; {}", unresolved.join(", ")));
     }
     summary.push_str(&format!(" after {}", human_duration(run.elapsed)));
     summary

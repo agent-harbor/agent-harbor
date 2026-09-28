@@ -51,8 +51,8 @@ pub use agent_event::{
 };
 pub use agent_event_queue::{AgentEventQueue, QueueError, RETRACTION_SOURCE, Retraction};
 pub use agent_session_producers::{
-    AgentSessionProgress, DEFAULT_SLOW_THRESHOLD, FinishedRun, ResolvedSlowThreshold, RunTally,
-    SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
+    AgentSessionProgress, DEFAULT_SLOW_THRESHOLD, FinishedRun, ResolvedSlowThreshold, RunStep,
+    RunTally, SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
     SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, TerminalOutcome, ThresholdError,
     ThresholdSource, WorkerVerdict, finished_summary, human_duration, register_m3_producers,
     report_command, resolve_slow_threshold, session_finished_kind, session_slow_kind, slow_summary,

@@ -164,6 +164,20 @@ pub struct ReportWorker {
     pub workspace: Option<PathBuf>,
 }
 
+/// One run-owned step's section of the report: the parts of a run that can
+/// fail with every worker passing (collection, merge, post-completion).
+///
+/// Stored because the verdict has to be able to say *which* part failed. A
+/// report that says `failed: 2 reviewers, 2 passed, 0 failed` and nothing else
+/// points a reader at the workers, which is precisely where the answer is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportRunStep {
+    /// What the step is, e.g. `collection`. Substrate-chosen.
+    pub id: String,
+    /// How it ended.
+    pub outcome: String,
+}
+
 /// One artifact path, behind `--artifacts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportArtifact {
@@ -201,6 +215,11 @@ pub struct SessionReport {
     pub assembled_at: DateTime<Utc>,
     /// Per-worker sections.
     pub workers: Vec<ReportWorker>,
+    /// The steps the run itself owned, once it has finished. Absent from a
+    /// report written before this field existed, and from a run with no such
+    /// step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_steps: Vec<ReportRunStep>,
     /// Artifact paths, behind `--artifacts`.
     pub artifacts: Vec<ReportArtifact>,
 }
@@ -222,6 +241,9 @@ impl SessionReport {
             if self.tally.cancelled > 0 {
                 line.push_str(&format!(", {} cancelled", self.tally.cancelled));
             }
+        }
+        if let Some(steps) = self.unresolved_run_step_summary() {
+            line.push_str(&format!("; {steps}"));
         }
         if let Some(seconds) = self.elapsed_seconds {
             line.push_str(&format!(
@@ -261,6 +283,18 @@ impl SessionReport {
                          account; ah session report {} --artifacts has the paths",
                         self.tally.workers, self.worker_noun, self.subject_id,
                     )
+                } else if let Some(steps) = self.unresolved_run_step_names() {
+                    // Every worker passed and the run still failed, which is
+                    // the case a reader is least equipped to guess at: no
+                    // worker's account mentions it, because no worker could
+                    // have known. Name the step instead of sending them to
+                    // `--detail`, where the answer is not.
+                    format!(
+                        "next: every {} passed, but the run's own {steps} did not — \
+                         ah session report {} --artifacts has the paths",
+                        singular(&self.worker_noun),
+                        self.subject_id,
+                    )
                 } else if self.outcome.as_deref() == Some(TerminalOutcome::Succeeded.as_str()) {
                     format!(
                         "next: nothing — every {} passed",
@@ -271,6 +305,38 @@ impl SessionReport {
                 }
             }
         }
+    }
+}
+
+impl SessionReport {
+    /// `merge failed, collection failed`, or `None` when every run-owned step
+    /// succeeded (or the run had none).
+    fn unresolved_run_step_summary(&self) -> Option<String> {
+        let unresolved: Vec<String> = self
+            .unresolved_run_steps()
+            .map(|step| format!("{} {}", step.id, step.outcome))
+            .collect();
+        if unresolved.is_empty() {
+            None
+        } else {
+            Some(unresolved.join(", "))
+        }
+    }
+
+    /// `merge step`/`collection and merge steps`, for the next action's prose.
+    fn unresolved_run_step_names(&self) -> Option<String> {
+        let names: Vec<&str> = self.unresolved_run_steps().map(|step| step.id.as_str()).collect();
+        match names.len() {
+            0 => None,
+            1 => Some(format!("{} step", names[0])),
+            _ => Some(format!("{} steps", names.join(" and "))),
+        }
+    }
+
+    fn unresolved_run_steps(&self) -> impl Iterator<Item = &ReportRunStep> {
+        self.run_steps
+            .iter()
+            .filter(|step| step.outcome != TerminalOutcome::Succeeded.as_str())
     }
 }
 
@@ -411,6 +477,7 @@ pub fn start_report(
                 workspace: workspaces.get(id).cloned(),
             })
             .collect(),
+        run_steps: Vec::new(),
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -454,6 +521,14 @@ pub fn finish_report(
                 outcome: Some(worker.outcome.as_str().to_string()),
                 narrative: worker.narrative.clone(),
                 workspace: workspaces.get(&worker.id).cloned(),
+            })
+            .collect(),
+        run_steps: run
+            .run_steps
+            .iter()
+            .map(|step| ReportRunStep {
+                id: step.name.clone(),
+                outcome: step.outcome.as_str().to_string(),
             })
             .collect(),
         artifacts: artifacts
