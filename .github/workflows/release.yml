@@ -1384,6 +1384,7 @@ jobs:
     env:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1413,7 +1414,7 @@ jobs:
           $ws = $env:GITHUB_WORKSPACE
           $parentWs = Split-Path -Parent $ws
           if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
-            Write-Host "Ensuring sibling junctions from $ws to $parentWs..."
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
             Get-ChildItem -Path $ws -Directory | ForEach-Object {
               $siblingName = $_.Name
               $target = $_.FullName
@@ -1421,6 +1422,17 @@ jobs:
               if (-not (Test-Path -LiteralPath $junctionPath)) {
                 Write-Host "Creating junction: $junctionPath -> $target"
                 New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne (Split-Path -Leaf $ws)) {
+                $target = $_.FullName
+                $junctionPath = Join-Path $ws $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating reverse junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
               }
             }
           }
@@ -1491,6 +1503,7 @@ jobs:
     env:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1520,7 +1533,7 @@ jobs:
           $ws = $env:GITHUB_WORKSPACE
           $parentWs = Split-Path -Parent $ws
           if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
-            Write-Host "Ensuring sibling junctions from $ws to $parentWs..."
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
             Get-ChildItem -Path $ws -Directory | ForEach-Object {
               $siblingName = $_.Name
               $target = $_.FullName
@@ -1528,6 +1541,17 @@ jobs:
               if (-not (Test-Path -LiteralPath $junctionPath)) {
                 Write-Host "Creating junction: $junctionPath -> $target"
                 New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne (Split-Path -Leaf $ws)) {
+                $target = $_.FullName
+                $junctionPath = Join-Path $ws $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating reverse junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
               }
             }
           }

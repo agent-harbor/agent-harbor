@@ -488,7 +488,9 @@
                 pkgs.pango.out
               ]
             }"
-            export LD_LIBRARY_PATH="${electronRuntimeLibs}:${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
+            if [ -e /etc/NIXOS ]; then
+              export LD_LIBRARY_PATH="${electronRuntimeLibs}:${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
+            fi
           ''
         else
           "";
@@ -707,7 +709,11 @@
         # Make GCC runtime libraries available for pip-installed packages with native extensions
         # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
         # to be available in standard FHS paths, but NixOS doesn't use FHS.
-        export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
+        # Only set this on NixOS (/etc/NIXOS exists) to avoid contaminating non-NixOS Linux host
+        # dynamic linkers where standard FHS paths already exist.
+        if [ -e /etc/NIXOS ]; then
+          export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
+        fi
 
         # `nix print-dev-env` serializes and evaluates shellHook when its output
         # is sourced. Agent Harbor's VM starting-point command wrapper marks the
