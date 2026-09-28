@@ -1385,6 +1385,15 @@ jobs:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
+      FASTSTREAMS_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-faststreams/src
+      NIM_STEW_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-stew/src
+      NIM_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-serialization/src
+      NIM_JSON_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-json-serialization/src
+      NIM_TOML_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-toml-serialization/src
+      SSZ_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-ssz-serialization/src
+      NIMCRYPTO_SRC: ${{ github.workspace }}/../reprobuild/libs/nimcrypto
+      RESULTS_SRC: ${{ github.workspace }}/../reprobuild/libs/results/src
+      STINT_SRC: ${{ github.workspace }}/../reprobuild/libs/stint/src
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1415,18 +1424,31 @@ jobs:
           $parentWs = Split-Path -Parent $ws
           if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
             Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            # Clean up codetracer if present to prevent older vendored libraries from conflicting
+            $removeDir = {
+              param($dir)
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -Path $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Attributes = 'Normal' }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            &$removeDir (Join-Path $parentWs "codetracer")
+            &$removeDir (Join-Path $ws "codetracer")
+
             Get-ChildItem -Path $ws -Directory | ForEach-Object {
               $siblingName = $_.Name
-              $target = $_.FullName
-              $junctionPath = Join-Path $parentWs $siblingName
-              if (-not (Test-Path -LiteralPath $junctionPath)) {
-                Write-Host "Creating junction: $junctionPath -> $target"
-                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              if ($siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $parentWs $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
               }
             }
             Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
               $siblingName = $_.Name
-              if ($siblingName -ne (Split-Path -Leaf $ws)) {
+              if ($siblingName -ne (Split-Path -Leaf $ws) -and $siblingName -ne "codetracer") {
                 $target = $_.FullName
                 $junctionPath = Join-Path $ws $siblingName
                 if (-not (Test-Path -LiteralPath $junctionPath)) {
@@ -1504,6 +1526,15 @@ jobs:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
+      FASTSTREAMS_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-faststreams/src
+      NIM_STEW_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-stew/src
+      NIM_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-serialization/src
+      NIM_JSON_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-json-serialization/src
+      NIM_TOML_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-toml-serialization/src
+      SSZ_SERIALIZATION_SRC: ${{ github.workspace }}/../reprobuild/libs/nim-ssz-serialization/src
+      NIMCRYPTO_SRC: ${{ github.workspace }}/../reprobuild/libs/nimcrypto
+      RESULTS_SRC: ${{ github.workspace }}/../reprobuild/libs/results/src
+      STINT_SRC: ${{ github.workspace }}/../reprobuild/libs/stint/src
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1534,18 +1565,31 @@ jobs:
           $parentWs = Split-Path -Parent $ws
           if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
             Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            # Clean up codetracer if present to prevent older vendored libraries from conflicting
+            $removeDir = {
+              param($dir)
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -Path $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Attributes = 'Normal' }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            &$removeDir (Join-Path $parentWs "codetracer")
+            &$removeDir (Join-Path $ws "codetracer")
+
             Get-ChildItem -Path $ws -Directory | ForEach-Object {
               $siblingName = $_.Name
-              $target = $_.FullName
-              $junctionPath = Join-Path $parentWs $siblingName
-              if (-not (Test-Path -LiteralPath $junctionPath)) {
-                Write-Host "Creating junction: $junctionPath -> $target"
-                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+              if ($siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $parentWs $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
               }
             }
             Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
               $siblingName = $_.Name
-              if ($siblingName -ne (Split-Path -Leaf $ws)) {
+              if ($siblingName -ne (Split-Path -Leaf $ws) -and $siblingName -ne "codetracer") {
                 $target = $_.FullName
                 $junctionPath = Join-Path $ws $siblingName
                 if (-not (Test-Path -LiteralPath $junctionPath)) {
