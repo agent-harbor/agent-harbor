@@ -549,7 +549,7 @@ an unauthenticated local-only mode.
 - **Executor→Server:** aw‑agent presents `spiffe://<org>/ah/agent/*`; aw‑serve verifies and authorizes. The **SPIFFE ID becomes the executor's canonical ID**.
 - **Server→Executor:** aw‑serve presents `spiffe://<org>/ah/serve`; aw‑agent validates to prevent MITM.
 
-### 3.5 Pluggable Identity Providers (SPIFFE‑first)
+### 3.5 Pluggable Identity Providers (SPIFFE-first)
 
 While SPIFFE via the SPIRE Workload API is the production default, the agent supports a pluggable identity provider interface so operators can bring their own PKI without code changes. SPIFFE remains first‑class and easiest to use; alternatives must still enforce peer verification.
 
@@ -822,6 +822,8 @@ The full design — Stage-A persistent setup, Stage-B per-task
 injection mechanism, Stage-C teardown, server endpoints, per-provider
 templates, and recording-coverage caveats — lives in
 [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md).
+
+<a id="39-enrollment-agent-daemon-as-per-executor-server-multiplexer"></a>
 
 ### 3.9 Enrollment-agent daemon as per-host multiplexer
 

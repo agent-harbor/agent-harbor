@@ -1509,6 +1509,8 @@ value naming another _ordinary_ account on the host is still a redirection, and
   existing `ah server drop-privs-exec` wrapper drops to. With the key unset the
   Unix path is unchanged.
 
+<a id="branch-ensure-privileged-session-prerequisites"></a>
+
 ### `[branch]` Section
 
 Lifecycle hooks for branch/workspace creation. Two optional commands bracket the

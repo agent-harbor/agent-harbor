@@ -176,6 +176,8 @@ Claude Code — Permission modes; [4] Gemini CLI — Plan mode / configuration; 
 for the upkeep workflow to capture from a real captured version; the question-tool cells
 are grounded in the existing captured fixtures via the M9/M11 registry.
 
+<a id="mode-events"></a>
+
 ## Scenario Mode-Transition Events (agent-restriction metadata)
 
 ### The problem

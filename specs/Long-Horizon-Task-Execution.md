@@ -1102,6 +1102,8 @@ orchestration (how the research/plan/implement/deploy phases are sequenced and
 supervised) **and** to the Level 2 `ah implement` outer loop (how milestones and
 their review rounds are sequenced and supervised).
 
+<a id="axis-b--inner-per-milestone-strategy-within-ah-implement"></a>
+
 ### Axis B — Inner Per-Milestone Loop (within `ah implement`)
 
 Independently of Axis A, each individual milestone inside an `ah implement` run
