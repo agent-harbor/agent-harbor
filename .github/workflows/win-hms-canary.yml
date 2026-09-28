@@ -1,10 +1,7 @@
-# Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-
-# F2 canary (Sovereign-CI-Fleet milestones): proves the central GARM's
-# agent-harbor-win-hms pool creates, registers, runs and tears down an
-# ephemeral Windows runner, and inventories the golden's toolchain against
-# what the Windows CI jobs need. Lives only on the canary/win-hms-f2 branch.
+# F2 canary (scratch branch, not for merge): runs the stabilization PR's
+# (#603) `Rust tests | windows-x64` shard job verbatim on the self-hosted
+# agent-harbor-win-hms pool, to verify the Windows golden's CI toolchain.
 name: win-hms-canary
 on:
   push:
@@ -12,62 +9,162 @@ on:
   workflow_dispatch:
 
 jobs:
-  canary:
+  test-rust-windows:
+    name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
     runs-on: [self-hosted, windows, x64]
-    timeout-minutes: 30
+    # Windows capacity is scarce; bound a hung shard instead of holding a runner.
+    timeout-minutes: 240
+    continue-on-error: true
+
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+
+    env:
+      AH_DEV_MODE: '1'
+
     steps:
-      - name: Runner identity and resources
-        shell: pwsh
+      # `dev-exec yarn install --immutable` below needs the private `platform`
+      # workspace. See `commitlint` for why and for how the token is scoped.
+      # The Cargo build needs it too: crates such as ah-rest-server have
+      # `path` dependencies into `platform/crates/`. The shards still run
+      # only this Cargo workspace. `commercial-platform-pg` tests the
+      # platform workspace itself.
+      -
+        name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+      -
+        name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      # GitHub's windows-latest image ships VS Build Tools without every
+      # component this build needs, so the step adds them. A self-hosted
+      # Windows runner must already carry them (the step only checks), because
+      # MSVC is host-provided: repro.nim's `uses:` supplies the toolchain
+      # *beside* MSVC, not MSVC itself.
+      - name: Install required Visual Studio components
         run: |
-          $ErrorActionPreference = 'Continue'
-          "runner.name=$env:RUNNER_NAME  computer=$env:COMPUTERNAME  user=$(whoami)"
-          $os = Get-CimInstance Win32_OperatingSystem
-          "os=$($os.Caption) $($os.Version) build=$($os.BuildNumber)"
-          "logical_cpus=$([Environment]::ProcessorCount)"
-          "ram_gib=$([math]::Round($os.TotalVisibleMemorySize/1MB,1)) free_gib=$([math]::Round($os.FreePhysicalMemory/1MB,1))"
-          Get-PSDrive -PSProvider FileSystem | ForEach-Object { "drive $($_.Name): used_gib=$([math]::Round($_.Used/1GB,1)) free_gib=$([math]::Round($_.Free/1GB,1))" }
-          "runner_dir=$env:RUNNER_WORKSPACE"
-          Get-ChildItem C:\actions-runner\bin\Runner.Listener.exe -ErrorAction SilentlyContinue | ForEach-Object { "actions_runner=$($_.VersionInfo.ProductVersion)" }
-      - name: Toolchain inventory
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          function Probe($name, [scriptblock]$sb) { try { $v = & $sb 2>&1 | Select-Object -First 1; "{0,-22} {1}" -f $name, $v } catch { "{0,-22} MISSING ({1})" -f $name, $_.Exception.Message } }
-          Probe 'git'        { git --version }
-          Probe 'bash'       { bash --version }
-          Probe 'pwsh'       { $PSVersionTable.PSVersion.ToString() }
-          Probe 'powershell' { powershell -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' }
-          Probe 'node'       { node --version }
-          Probe 'python'     { python --version }
-          Probe 'cargo'      { cargo --version }
-          Probe 'rustup'     { rustup --version }
-          Probe 'nix'        { nix --version }
-          Probe 'repro'      { repro --version }
-          Probe 'just'       { just --version }
-          Probe 'gcc'        { gcc --version }
-          Probe 'tar'        { tar --version }
-          Probe 'curl'       { curl.exe --version }
-          Probe '7z'         { 7z i }
-          $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
-          $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vsi = Join-Path $pf86 'Microsoft Visual Studio\Installer\vs_installer.exe'
-          "vswhere.exe present=$(Test-Path $vswhere)  vs_installer.exe present=$(Test-Path $vsi)"
-          if (Test-Path $vswhere) {
-            & $vswhere -products * -format json | ConvertFrom-Json | ForEach-Object { "VS: $($_.productId) $($_.installationVersion) at $($_.installationPath)" }
-            "VCTools+SDK26100 satisfied: " + ((& $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -requires Microsoft.VisualStudio.Component.Windows11SDK.26100 -property installationPath) -ne $null)
+          $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+          $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
+          $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME' ($env:RUNNER_ENVIRONMENT). The Windows jobs need VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
           }
-          $kits = Join-Path $pf86 'Windows Kits\10\Include'
-          if (Test-Path $kits) { "Windows SDKs: " + ((Get-ChildItem $kits -Directory).Name -join ', ') } else { 'Windows SDKs: none' }
-          $winfsp = @('C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll','C:\Program Files\WinFsp\bin\winfsp-x64.dll') | Where-Object { Test-Path $_ }
-          "WinFsp: " + $(if ($winfsp) { (Get-Item $winfsp[0]).VersionInfo.ProductVersion } else { 'MISSING' })
-          "Defender realtime: " + $(try { -not (Get-MpPreference).DisableRealtimeMonitoring } catch { 'unknown' })
-          "LongPathsEnabled: " + (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled
-      - name: bash shell works
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if ($satisfied) {
+            Write-Host "Required VS components already present at $(@($satisfied)[0].installationPath); skipping vs_installer."
+            exit 0
+          }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            Write-Host "::error::Self-hosted runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image; this job does not modify a persistent host's Visual Studio install."
+            exit 1
+          }
+
+          # Find existing VS Build Tools installation
+          $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
+          Write-Host "VS install path: $installPath"
+
+          # Install required components with Start-Process -Wait for reliable blocking
+          $args = "modify --installPath `"$installPath`" --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --passive --wait --norestart --includeRecommended"
+          Write-Host "Running: vs_installer.exe $args"
+          $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
+          Write-Host "VS Installer exited with code: $($proc.ExitCode)"
+
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install JS dependencies
         shell: bash
-        run: echo "bash ok on $(uname -a)"
-      - name: Network reach (github, reprobuild cache)
-        shell: pwsh
+        run: dev-exec yarn install --immutable
+
+      - name: Install Playwright browsers
+        shell: bash
+        run: dev-exec node ./node_modules/playwright/cli.js install chromium firefox
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            ~\.cargo\git\checkouts
+            target
+          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-windows-v3-${{ runner.arch }}-
+
+      - name: Build test binaries
+        shell: bash
+        run: dev-exec just build-rust-test-binaries
+
+      # Start agentharborfs-winfsp-host on drive Z: and export AGENTHARBORFS_CONTROL_PATH
+      # so the windows_sandbox_agentharborfs_interpose_* integration tests in
+      # crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs actually
+      # exercise (instead of printing "[skip] AgentHarborFS WinFsp mount not
+      # available — set AGENTHARBORFS_CONTROL_PATH or start `agentharborfs-winfsp-host
+      # Z:`").
+      #
+      # WinFsp is NOT provisioned by this workflow and cannot be: it is a
+      # kernel-mode filesystem driver loaded by the OS from a signed
+      # machine-wide install, so it cannot run out of a content-addressed
+      # prefix. The runner must already carry it, at the version
+      # `scripts/windows-devenv/toolchain-versions.env` names as
+      # `DIY_WINFSP_VERSION`. An earlier revision of this comment credited
+      # `scripts/windows-devenv/windows-diy-sync.ps1` with installing it;
+      # that script went with env.ps1 and nothing replaced it.
+      #
+      # The step below fails loudly with an actionable message when WinFsp is
+      # absent — see scripts/start-agentharborfs-winfsp-host-ci.ps1 — rather
+      # than letting the four interpose tests take their skip path.
+      - name: Mount AgentHarborFS WinFsp host (drive Z:)
         run: |
-          foreach ($u in 'https://github.com','https://api.github.com','https://cache.metacraft-labs.com') {
-            try { $r = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec 20 $u; "$u -> $($r.StatusCode)" } catch { "$u -> ERR $($_.Exception.Message)" }
-          }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
+
+      - name: Run Rust tests (shard ${{ matrix.shard }}/3)
+        shell: bash
+        run: dev-exec just test-rust-shard ${{ matrix.shard }} 3
+
+      - name: Unmount AgentHarborFS WinFsp host
+        if: always()
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-agentharborfs-winfsp-host-ci.ps1
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-windows-x64-${{ matrix.shard }}
+          path: |
+            target/nextest/default/junit.xml
+            .ci-skipped-tests/
+            target/agentharborfs-winfsp-host.ci.log
+            target/agentharborfs-winfsp-host.ci.log.err
+          if-no-files-found: ignore
+          include-hidden-files: true
