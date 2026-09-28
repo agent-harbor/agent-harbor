@@ -131,6 +131,18 @@ async fn create_login_request_inner(
     let store = LoginRequestStore::new(state.db.as_ref(), tenant_ctx);
     let record = store.create(&params).await?;
 
+    // Close the raise → provision loop (Credential-Automation M6): on a freshly
+    // created Pending request, optionally spawn the interactive login surface so
+    // the request-scoped `/novnc/{id}/` RemoteView the WebUI embeds actually has a
+    // live wayvnc/Chromium upstream (otherwise the proxy 503s until an operator
+    // runs `ah desktop login-session` by hand). Opt-in via `AH_LOGIN_AUTO_PROVISION`
+    // (default OFF, so existing behavior and tests are unchanged); best-effort, so
+    // a spawn failure never affects the create — the surface can still be
+    // provisioned out-of-band.
+    if matches!(record.status, DbLoginStatus::Pending) {
+        maybe_auto_provision_login_surface(&record, tenant_ctx.org_id().as_str());
+    }
+
     let id_str = record.id.0.to_string();
     Ok(CreateLoginResponse {
         id: id_str.clone(),
@@ -138,6 +150,75 @@ async fn create_login_request_inner(
         status: db_to_contract_status(&record.status),
         links: build_login_links(&id_str),
     })
+}
+
+/// Build the `ah desktop login-session` argument vector that provisions the
+/// interactive login surface for `request_id`, keyed so the request-scoped
+/// `/novnc/{request_id}/…` proxy resolves its wayvnc/noVNC upstream and the
+/// `--owner` matches the request's authenticated tenant (the proxy's caller
+/// check). Pure (no I/O) so the raise → provision contract is unit-tested
+/// directly without spawning a desktop.
+pub(crate) fn build_login_session_args(
+    request_id: &str,
+    owner: &str,
+    provider: &str,
+    browser: &str,
+) -> Vec<String> {
+    vec![
+        "desktop".to_string(),
+        "login-session".to_string(),
+        "--request-id".to_string(),
+        request_id.to_string(),
+        "--owner".to_string(),
+        owner.to_string(),
+        "--service".to_string(),
+        provider.to_string(),
+        "--browser".to_string(),
+        browser.to_string(),
+    ]
+}
+
+/// Best-effort, opt-in auto-provision of the interactive login surface for a
+/// freshly-raised Pending request (see the call site in
+/// [`create_login_request_inner`]).
+///
+/// Gated on `AH_LOGIN_AUTO_PROVISION=1`; the browser engine defaults to
+/// `real-chromium` (overridable via `AH_LOGIN_AUTO_PROVISION_BROWSER`) since an
+/// interactive provider login needs a real, non-Electron Chromium. The child is
+/// the same `ah` binary running this server (`current_exe`), detached to outlive
+/// the request — it holds the surface until the login completes, then tears it
+/// down itself. Every failure is logged and swallowed.
+fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) {
+    if std::env::var("AH_LOGIN_AUTO_PROVISION").ok().as_deref() != Some("1") {
+        return;
+    }
+    let browser = std::env::var("AH_LOGIN_AUTO_PROVISION_BROWSER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "real-chromium".to_string());
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            warn!(error = %err, "auto-provision: cannot resolve the ah binary path");
+            return;
+        }
+    };
+    let login_id = record.id.0;
+    let args = build_login_session_args(&login_id.to_string(), owner, &record.provider, &browser);
+    match tokio::process::Command::new(&exe).args(&args).spawn() {
+        Ok(child) => {
+            // Detach: the login-session outlives this request and reaps itself on
+            // completion. We deliberately do not await the child here.
+            drop(child);
+            tracing::info!(
+                login_id = %login_id,
+                "auto-provisioned interactive login surface via `ah desktop login-session`"
+            );
+        }
+        Err(err) => {
+            warn!(login_id = %login_id, error = %err, "auto-provision: failed to spawn `ah desktop login-session`");
+        }
+    }
 }
 
 /// Deliver a synthetic "login completed / authenticated" message into the bound
@@ -402,4 +483,41 @@ pub async fn transition_login_request(
         status: db_to_contract_status(&record.status),
         message: Some(format!("Login request transitioned to {}", record.status)),
     }))
+}
+
+#[cfg(test)]
+mod auto_provision_tests {
+    use super::build_login_session_args;
+
+    /// The raise → provision contract (Credential-Automation M6): a Pending
+    /// login request maps to the exact `ah desktop login-session` invocation that
+    /// stands up the request-scoped `/novnc/{id}/` RemoteView — keyed by the
+    /// request id and scoped to the request's authenticated `--owner` (the tenant
+    /// the `/novnc/` proxy later enforces), driving a real Chromium.
+    #[test]
+    fn login_session_args_are_keyed_by_request_id_owner_and_provider() {
+        let args = build_login_session_args("42", "org-abc", "chatgpt", "real-chromium");
+        assert_eq!(
+            args,
+            vec![
+                "desktop",
+                "login-session",
+                "--request-id",
+                "42",
+                "--owner",
+                "org-abc",
+                "--service",
+                "chatgpt",
+                "--browser",
+                "real-chromium",
+            ]
+        );
+        // The request id keys the /novnc/{id}/ proxy scope, the owner is the
+        // proxy's caller check, and the engine is a real (non-Electron) Chromium.
+        let rid = args.iter().position(|a| a == "--request-id").map(|i| &args[i + 1]);
+        assert_eq!(rid.map(String::as_str), Some("42"));
+        let owner = args.iter().position(|a| a == "--owner").map(|i| &args[i + 1]);
+        assert_eq!(owner.map(String::as_str), Some("org-abc"));
+        assert!(args.iter().any(|a| a == "real-chromium"));
+    }
 }
