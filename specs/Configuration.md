@@ -833,7 +833,6 @@ is watching". A malformed value is reported against the layer that set it rather
 than silently replaced, so a typo in a repo config cannot restore the default
 while the file says otherwise.
 
-
 ### `[task]` Section
 
 Task/execution behavior for `ah task`, `ah implement`, `ah plan`, etc. Backed by

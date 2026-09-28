@@ -1690,7 +1690,7 @@ References (specs + key source files):
       =crates/ah-cli/src/enroll/control_protocol.rs::bind_control_socket_secure=
       and =crates/ah-cli/src/server/enrollment_ipc.rs::bind_router_socket_secure=
       via the new =crates/ah-cli/src/server/perm_setup.rs= helper
-      module ([[perm_setup.rs]]).
+      module ([[file:../crates/ah-cli/src/server/perm_setup.rs][perm_setup.rs]]).
     - [X] State-dir creation and per-enrollment subdir creation apply
       the matching ownership/modes. =EnrollmentRegistry::save_atomic_with_group=
       chgrp's =enrollments.toml= to =ah-enroll-admin=;
