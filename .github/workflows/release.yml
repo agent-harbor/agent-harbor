@@ -611,7 +611,7 @@ jobs:
     name: Build Docker image (amd64)
     # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
     runs-on: [self-hosted, linux, x64, nixos]
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
