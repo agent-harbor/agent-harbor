@@ -140,6 +140,7 @@
           pkgs.nodejs # for npx-based docson helper
           pkgs.yarn-berry # Yarn PnP package manager
           pkgs.noto-fonts
+          pkgs.cacert
 
           # gosti (`vm-harness`) — the VM backend library the Rust
           # `GostiOrchestrator` binding drives. Its package also ships
@@ -913,6 +914,7 @@
           nfpmWithApkTreeModeFix
           pkgs.pkg-config
           pkgs.python3
+          pkgs.cacert
         ] ++ pkgs.lib.optionals isLinux [
           pkgs.fontconfig
           pkgs.fontconfig.dev

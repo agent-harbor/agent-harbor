@@ -60,6 +60,14 @@ flags=(
 
 [[ "${NIX_IMPURE:-}" == 1 ]] && flags+=(--impure)
 
+if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+  if [[ -f "/etc/ssl/certs/ca-certificates.crt" ]]; then
+    export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+  elif [[ -f "/etc/ssl/certs/ca-bundle.crt" ]]; then
+    export SSL_CERT_FILE="/etc/ssl/certs/ca-bundle.crt"
+  fi
+fi
+
 if [[ -n "${IN_NIX_SHELL:-}" ]] || [[ -n "${CI:-}" ]]; then
   export AH_DEV_MODE=1
   if [[ -z "${CI:-}" ]] &&

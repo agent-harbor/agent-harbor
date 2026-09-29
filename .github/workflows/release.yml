@@ -573,7 +573,7 @@ jobs:
           df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Install dependencies
-        run: yarn install
+        run: yarn install --inline-builds
 
       - name: Build Electron Linux arm64 packages
         run: just build-electron-linux-arm64
@@ -664,6 +664,26 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: release
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --delete-older-than 1d || true
+          TARGET_DIR="/nix"
+          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
+          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
+            nix-collect-garbage --delete-older-than 6h || true
+          fi
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
+            nix-collect-garbage || true
+          fi
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       # Build the webui CSR static assets AND the Docker image as one ordered
       # step. The Nix flake conditionally includes webui/app/dist/client/ in the
@@ -2046,6 +2066,26 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --delete-older-than 1d || true
+          TARGET_DIR="/nix"
+          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
+          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
+            nix-collect-garbage --delete-older-than 6h || true
+          fi
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
+            nix-collect-garbage || true
+          fi
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Generate install script with embedded store paths
         run: |
