@@ -912,6 +912,7 @@
           pkgs.rclone
           nfpmWithApkTreeModeFix
           pkgs.pkg-config
+          pkgs.python3
         ] ++ pkgs.lib.optionals isLinux [
           pkgs.fontconfig
           pkgs.fontconfig.dev
