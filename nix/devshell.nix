@@ -888,10 +888,35 @@
 
       devShells.ci = ciShell;
 
-      # Compatibility alias for existing recipes or long-lived session
-      # artifacts that still name the old shell. New Agent Harbor project
-      # recipes use .#ci directly.
       devShells.vm-review = ciShell;
+
+      # Minimal devShell for release builds and packaging.
+      # Contains only the compiler and packaging tools needed to build release
+      # artifacts without the heavy test infrastructure (Playwright browsers,
+      # AI coding agents, video tools, terminal emulators, docsets).
+      devShells.release = pkgs.mkShell {
+        buildInputs = [
+          rustToolchain
+          pkgs.just
+          pkgs.nodejs
+          pkgs.yarn-berry
+          pkgs.git
+          pkgs.p7zip
+          pkgs.fpm
+          pkgs.rpm
+          pkgs.squashfsTools
+          pkgs.reprepro
+          pkgs.createrepo_c
+          pkgs.apk-tools
+          pkgs.pacman
+          pkgs.rclone
+          nfpmWithApkTreeModeFix
+        ];
+        shellHook = ''
+          export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
+          mkdir -p "$CARGO_HOME"
+        '';
+      };
 
       # Azure devShell: default environment plus the Azure CLI.
       # Used by release engineers for one-time Azure Artifact Signing setup
