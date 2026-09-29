@@ -1978,7 +1978,7 @@ jobs:
   generate-install-script:
     name: Generate install script
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 30
+    timeout-minutes: 120
 
     steps:
       - name: Generate token for internal submodules
