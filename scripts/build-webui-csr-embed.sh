@@ -19,10 +19,7 @@ if [[ -z "${SSL_CERT_FILE:-}" ]]; then
   fi
 fi
 
-export NODE_OPTIONS="--dns-result-order=ipv4first ${NODE_OPTIONS:-}"
-
-yarn install --mode=skip-build
-(cd webui/app && bash scripts/build-csr.sh)
+(cd webui/app && yarn install --mode=skip-build && bash scripts/build-csr.sh)
 
 # Fail loudly if the CSR build did not produce a usable bundle. Without this the
 # build script could exit 0 on a partial/empty `dist/client/`, and the Nix flake
