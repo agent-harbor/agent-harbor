@@ -955,6 +955,18 @@ jobs:
             Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
           }
 
+      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
+      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
+      # is already on PATH, so installing the pinned release first makes
+      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # archive ships reprobuild's sources (`repro_interface_artifacts`);
+      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      - name: Install the pinned repro CLI
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        with:
+          repro-version: v0.2.3
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
@@ -1132,6 +1144,18 @@ jobs:
           Write-Host "Running: vs_installer.exe $args"
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
+
+      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
+      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
+      # is already on PATH, so installing the pinned release first makes
+      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # archive ships reprobuild's sources (`repro_interface_artifacts`);
+      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      - name: Install the pinned repro CLI
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        with:
+          repro-version: v0.2.3
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
