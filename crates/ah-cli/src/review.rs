@@ -1165,12 +1165,16 @@ impl ReviewInvocation {
         // read "the unmerged reviewer commits would otherwise be unrecoverable",
         // and on a ZFS cow-overlay run that was false twice over: the commits
         // were unrecoverable because nothing had collected them, and
-        // `--keep-workspaces` cannot in fact keep a provider-allocated
+        // `--keep-workspaces` could not in fact keep a provider-allocated
         // workspace, because `prepare_review_workspace` creates it with
-        // `AH_BRANCH_EPHEMERAL_OWNER=1` — a session-owned ZFS intent the
-        // reconciler reclaims once this process stops heartbeating, whatever
-        // this flag says. Collection above is what makes the commits safe; this
-        // keeps the *branches* and worktrees around for a hand-resolved merge.
+        // `AH_BRANCH_EPHEMERAL_OWNER=1` — a session-owned ZFS intent whose
+        // detached owner-liveness worker destroyed it seconds after this process
+        // exited, whatever this flag said. The flag now *acts*: teardown
+        // promotes every workspace it keeps to a persistent resource intent
+        // (`preserve_review_workspace_past_this_process`), which is what makes
+        // "keep" survive this process. Collection above is still what makes the
+        // commits safe; this keeps the *branches* and worktrees around for a
+        // hand-resolved merge.
         //
         // A collection failure is the one case where a workspace still holds the
         // only copy, so it forces the flag too — and `cleanup_review_workspaces`
@@ -5350,23 +5354,27 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReviewWorkspaceCleanupTarget {
-    reviewer: String,
+pub struct ReviewWorkspaceCleanupTarget {
+    /// The reviewer the workspace was allocated for.
+    pub reviewer: String,
+    /// Where the workspace was prepared.
     #[serde(alias = "workspace")]
-    exec_path: PathBuf,
-    cleanup_token: Option<String>,
-    task_branch: Option<String>,
+    pub exec_path: PathBuf,
+    /// The provider token that releases it, when a provider allocated it.
+    pub cleanup_token: Option<String>,
+    /// The git branch the reviewer works on inside it.
+    pub task_branch: Option<String>,
     /// Snapshot HEAD recorded at workspace-prepare time. Optional for
     /// backward compatibility with manifests written before Issue C.
     #[serde(default)]
-    base_commit: Option<String>,
+    pub base_commit: Option<String>,
     /// Where this reviewer's launcher records its exit status. Its existence is
     /// the run's own statement that this sub-session has stopped, which is what
     /// [`review_run_lifetime`] reads. Optional because manifests written before
     /// the lifetime rule do not carry it; the path is then derived from the run
     /// directory, which is where every run has always put it.
     #[serde(default)]
-    status_file: Option<PathBuf>,
+    pub status_file: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -6580,7 +6588,7 @@ async fn remove_review_worktree_and_branch(
 /// with [`review_run_lifetime`], because the run they are pointed at may still
 /// be going — and until this gate existed, `cleanup-orphans` would happily
 /// destroy a live run's ZFS clones out from under its reviewers.
-async fn cleanup_review_run_resources(
+pub async fn cleanup_review_run_resources(
     targets: &[ReviewWorkspaceCleanupTarget],
     repo_root: &Path,
     run_dir: &Path,
@@ -6592,6 +6600,14 @@ async fn cleanup_review_run_resources(
         println!(
             "Keeping reviewer workspaces and multiplexer windows because --keep-workspaces is set."
         );
+        // Not returning early is the whole point: "keep" has to be *done*, not
+        // merely not-undone. A provider-allocated workspace is kept alive by a
+        // detached owner-liveness worker that this process is the owner of, and
+        // that worker destroys the workspace seconds after this process exits —
+        // it never sees this flag. Declining to tear the workspaces down here
+        // and then exiting is exactly the sequence that destroyed a reviewer's
+        // security fix on a real ZFS run.
+        preserve_review_workspaces_past_this_process(targets, dry_run).await;
         return Ok(());
     }
 
@@ -6686,6 +6702,73 @@ async fn stop_review_reviewers(run_dir: &Path, dry_run: bool) -> anyhow::Result<
     }
 }
 
+/// Make every workspace of this run outlive this process.
+async fn preserve_review_workspaces_past_this_process(
+    targets: &[ReviewWorkspaceCleanupTarget],
+    dry_run: bool,
+) {
+    for target in targets {
+        preserve_review_workspace_past_this_process(target, dry_run).await;
+    }
+}
+
+/// Make one kept workspace outlive this process.
+///
+/// A reviewer workspace is allocated by `ah branch create` with
+/// `AH_BRANCH_EPHEMERAL_OWNER=1`, which is right for the common case: the run
+/// collects the reviewer's work and the clone should die with the run rather
+/// than accumulate. The mechanism that implements it is a detached
+/// owner-liveness worker bound to *this* process, and on owner death it runs
+/// `ah agent workspace cleanup` unconditionally — it consults neither
+/// `--keep-workspaces` nor [`review_teardown_decision`]. So a workspace this
+/// function is not called for is destroyed seconds after `ah review` returns,
+/// however loudly the run said it was keeping it.
+///
+/// `preserve_workspace_past_owner` promotes the workspace's durable resource
+/// intent from session-owned to persistent, which is the same class
+/// `ah branch create` gives a user-created branch: the worker stops treating
+/// owner death as authority to destroy it, the reconciler stops reclaiming it on
+/// a salvage window, and it is removed only by an explicit `ah branch rm`. It
+/// stays listed by `ah branch resources` and flagged there once idle, so this
+/// converts a lost fix into a branch someone has to clean up — not into an
+/// invisible leak.
+///
+/// Best-effort by construction, and warns rather than fails: the caller is
+/// already in the business of *keeping* this workspace, and turning a failure to
+/// upgrade its lifetime into a hard error would replace a workspace that may
+/// still be destroyed with one that certainly is not reported at all. The
+/// failure is loud enough to act on while the workspace still exists.
+async fn preserve_review_workspace_past_this_process(
+    target: &ReviewWorkspaceCleanupTarget,
+    dry_run: bool,
+) {
+    let Some(token) = target.cleanup_token.as_deref().filter(|token| !token.is_empty()) else {
+        return;
+    };
+    if dry_run {
+        println!(
+            "Would preserve {}'s workspace past this process: ah agent workspace preserve --cleanup-token {} --exec-path {}",
+            target.reviewer,
+            display_arg(token),
+            target.exec_path.display()
+        );
+        return;
+    }
+    match crate::agent::workspace::preserve_workspace_past_owner(token, &target.exec_path).await {
+        Ok(Some(intent)) => println!(
+            "{}'s workspace will survive this process: branch {} is now {}; remove it with `ah branch rm {}`.",
+            target.reviewer, intent.branch_id, intent.resource_kind, intent.branch_id
+        ),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            "could not make {}'s workspace {} outlive this process; it may be released when this \
+             process exits, so collect anything it holds now: {error:#}",
+            target.reviewer,
+            target.exec_path.display()
+        ),
+    }
+}
+
 async fn cleanup_review_workspaces(
     targets: &[ReviewWorkspaceCleanupTarget],
     repo_root: &Path,
@@ -6695,6 +6778,9 @@ async fn cleanup_review_workspaces(
 ) -> anyhow::Result<()> {
     if keep_workspaces {
         println!("Keeping reviewer workspaces because --keep-workspaces is set.");
+        // Kept means kept after this process is gone, too — see
+        // `preserve_review_workspace_past_this_process`.
+        preserve_review_workspaces_past_this_process(targets, dry_run).await;
         return Ok(());
     }
 
@@ -6731,6 +6817,9 @@ async fn cleanup_review_workspaces(
                     target.reviewer,
                     target.exec_path.display()
                 );
+                // Refusing to release it is only half of keeping it: see
+                // `preserve_review_workspace_past_this_process`.
+                preserve_review_workspace_past_this_process(target, dry_run).await;
                 failures.push(format!(
                     "refused to release {}'s workspace: {reason}",
                     target.reviewer

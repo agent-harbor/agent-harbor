@@ -139,6 +139,15 @@ impl ResourceIntentState {
     }
 }
 
+/// The prefix a `resource_kind` carries when its resource outlives the process
+/// that allocated it. A persistent resource is reclaimed only by an explicit
+/// removal request, never by owner death or lease expiry — see
+/// `ah_fs_snapshots::reconciler::decide_zfs_intent_lease`, which reads exactly
+/// this distinction, and
+/// [`promote_intent_to_persistent`](ResourceIntentStore::promote_intent_to_persistent),
+/// which is how a session-owned intent acquires it after the fact.
+pub const PERSISTENT_RESOURCE_KIND_PREFIX: &str = "persistent-";
+
 /// The plan for a single resource, chosen **before** creation so R1's intent
 /// row is complete (name/token planned up front).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -644,6 +653,94 @@ impl ResourceIntentStore {
             .await?
             .ok_or_else(|| Error::generic("resource intent vanished after fenced R2 writeback"))?;
         Ok((allocated, intent))
+    }
+
+    /// Promote a session-owned resource intent to a **persistent** one: prefix
+    /// its `resource_kind` with `persistent-`.
+    ///
+    /// `commit_intent` fixes `resource_kind` at R1 because the kind names what
+    /// was allocated, and that never changes. What this rewrites is the *other*
+    /// thing the kind encodes — who is entitled to destroy the resource. A
+    /// session-owned intent is discharged when the process that allocated it
+    /// dies; a persistent one is discharged only by an explicit removal
+    /// request. A run that has decided its workspace holds the only copy of
+    /// some work needs exactly that transition, and needs it to be **durable**:
+    /// the decision has to outlive the deciding process, so it cannot be a flag
+    /// in that process's memory or an argument to a worker that may be killed.
+    ///
+    /// Deliberately one-way. There is no demotion: the caller of a promotion is
+    /// asserting "destroying this would lose work", and nothing that later
+    /// forgets why would be entitled to withdraw it. Reclamation is still
+    /// available, through the ordinary explicit path (`mark_terminating` +
+    /// confirm-before-terminal, as driven by `ah branch rm`).
+    ///
+    /// **Idempotent (R2).** Re-promoting an already persistent intent returns
+    /// the row unchanged rather than stacking another prefix, so a retried or
+    /// duplicated promotion is harmless.
+    ///
+    /// **Never resurrects a terminal intent (R2's confirm-before-terminal).**
+    /// The transition is refused once deletion has been requested or observed:
+    /// a `terminating` intent may already have had its substrate destroyed, and
+    /// promoting it would durably assert that a resource which no longer exists
+    /// must be kept forever.
+    pub async fn promote_intent_to_persistent(&self, intent_id: &str) -> Result<ResourceIntent> {
+        let intent = self.get(intent_id).await?.ok_or_else(|| {
+            Error::generic(format!(
+                "cannot promote missing resource intent '{intent_id}' to persistent"
+            ))
+        })?;
+        if intent.resource_kind.starts_with(PERSISTENT_RESOURCE_KIND_PREFIX) {
+            return Ok(intent);
+        }
+        if !matches!(
+            intent.state,
+            ResourceIntentState::Creating | ResourceIntentState::Running
+        ) {
+            return Err(Error::generic(format!(
+                "cannot promote resource intent '{intent_id}' to persistent: it is '{}'",
+                intent.state.as_db_str()
+            )));
+        }
+        let promoted_kind = format!(
+            "{PERSISTENT_RESOURCE_KIND_PREFIX}{}",
+            intent.resource_kind
+        );
+        let now = db_now(&self.pool).await?;
+        // Compare-and-set on the kind we read, so a concurrent promotion cannot
+        // double-prefix and a concurrent teardown cannot be overtaken.
+        let sql = portable(
+            &self.pool,
+            r#"
+            UPDATE resource_intents
+            SET resource_kind = ?, last_seen = ?
+            WHERE id = ?
+              AND resource_kind = ?
+              AND state IN ('creating', 'running')
+            "#,
+        )
+        .await?;
+        let result = sqlx::query(&sql)
+            .bind(&promoted_kind)
+            .bind(&now)
+            .bind(intent_id)
+            .bind(&intent.resource_kind)
+            .execute(&self.pool)
+            .await?;
+        let current = self.get(intent_id).await?.ok_or_else(|| {
+            Error::generic("resource intent vanished after persistence promotion")
+        })?;
+        if result.rows_affected() == 0 {
+            // Lost the race. A concurrent promotion is the same outcome the
+            // caller asked for, so report success; anything else is a genuine
+            // refusal.
+            if current.resource_kind.starts_with(PERSISTENT_RESOURCE_KIND_PREFIX) {
+                return Ok(current);
+            }
+            return Err(Error::generic(format!(
+                "cannot promote resource intent '{intent_id}' to persistent: it changed concurrently"
+            )));
+        }
+        Ok(current)
     }
 
     /// Request deletion: advance the intent to `terminating`. The resource is
@@ -1481,6 +1578,57 @@ mod tests {
             planned_name: format!("tank/ah-{branch}-{token}"),
             idempotency_token: token.to_string(),
         }
+    }
+
+    /// Promotion is the durable record of "destroying this would lose work", so
+    /// it has to be exactly once-effective, and it must not be able to un-finish
+    /// a teardown that is already under way.
+    #[tokio::test]
+    async fn promoting_an_intent_to_persistent_is_idempotent_and_never_terminal() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        store.ensure_branch("branch-p").await.expect("ensure branch");
+        let intent =
+            store.commit_intent(&plan("branch-p", "tok-promote")).await.expect("commit intent");
+        let intent = store
+            .record_identity(&intent.id, &intent.planned_name)
+            .await
+            .expect("record identity");
+
+        let promoted =
+            store.promote_intent_to_persistent(&intent.id).await.expect("promote the intent");
+        assert_eq!(promoted.resource_kind, "persistent-clone");
+        // Everything discovery matches on is untouched.
+        assert_eq!(promoted.planned_name, intent.planned_name);
+        assert_eq!(promoted.resource_identity, intent.resource_identity);
+        assert_eq!(promoted.idempotency_token, intent.idempotency_token);
+        assert_eq!(promoted.state, ResourceIntentState::Running);
+
+        // Idempotent: a retry must not stack a second prefix.
+        let again = store
+            .promote_intent_to_persistent(&intent.id)
+            .await
+            .expect("re-promote the same intent");
+        assert_eq!(again.resource_kind, "persistent-clone");
+
+        // Confirm-before-terminal: once deletion is requested, promotion is
+        // refused rather than pinning a resource that may already be gone.
+        let other =
+            store.commit_intent(&plan("branch-p", "tok-terminating")).await.expect("commit intent");
+        store.mark_terminating(&other.id).await.expect("request teardown");
+        let error = store
+            .promote_intent_to_persistent(&other.id)
+            .await
+            .expect_err("a terminating intent must not be promotable");
+        assert!(
+            error.to_string().contains("terminating"),
+            "unexpected promotion error: {error}"
+        );
+        assert_eq!(
+            store.get(&other.id).await.expect("re-read").expect("intent").resource_kind,
+            "clone",
+            "a refused promotion must not have written anything"
+        );
     }
 
     /// R1: an intent committed before allocation survives a crash injected

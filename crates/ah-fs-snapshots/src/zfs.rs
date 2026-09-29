@@ -1466,6 +1466,54 @@ impl ZfsProvider {
             .ok_or_else(|| anyhow::anyhow!("ZFS workspace intent vanished after cleanup"))
     }
 
+    /// Promote the durable intent this cleanup token names from session-owned
+    /// to **persistent**, so the death of the process that allocated the
+    /// workspace stops being authority to destroy it.
+    ///
+    /// The workspace itself is not touched. Only the ledger decides who may
+    /// destroy a ZFS closure: `decide_zfs_intent_lease` reads the intent's kind
+    /// to answer "may the reaper take this when its owner is gone?", and the
+    /// owner-liveness worker reads the same field before it discharges a
+    /// cleanup obligation. Promoting the intent therefore moves the workspace
+    /// into exactly the class `ah branch create` produces for a user-owned
+    /// branch: removable by `ah branch rm`, listed by `ah branch resources`,
+    /// surfaced as abandoned once idle, and destroyed by nothing else.
+    ///
+    /// The R3 substrate markers are left alone **because they are already
+    /// correct**: `ah:owner`, `ah:branch`, `ah:lease-id`, `ah:lease-expires`
+    /// and `ah:lifecycle` are stamped identically for a session workspace and a
+    /// persistent user branch (both are `ah:lifecycle=ephemeral-workspace`
+    /// clones under `…-ah_branch_<branch>`), so a promoted workspace is
+    /// byte-for-byte indistinguishable on the substrate from one that was
+    /// created persistent in the first place. The transport cleanup token is
+    /// unchanged too: [`zfs_workspace_cleanup_token_from_intent`] keys on the
+    /// kind's `workspace-clone`/`workspace-closure` *suffix*, so every later
+    /// token round-trip — including this function's own idempotent replay —
+    /// still resolves to the same intent.
+    ///
+    /// Authorization is the same check a destroy goes through: the token must
+    /// name the exact closure of an existing durable intent. A token that does
+    /// not is refused rather than allowed to pin an unrelated resource forever.
+    pub async fn promote_workspace_intent_to_persistent(
+        &self,
+        store: &ResourceIntentStore,
+        cleanup_token: &str,
+    ) -> anyhow::Result<ResourceIntent> {
+        let intent = resolve_zfs_workspace_cleanup_intent(store, cleanup_token).await?;
+        let promoted = store.promote_intent_to_persistent(&intent.id).await?;
+        // A kind the reconciler does not recognize as persistent would leave the
+        // resource exactly as reapable as before while reporting success, which
+        // is the failure this whole path exists to prevent. Fail loudly instead.
+        if !crate::reconciler::zfs_intent_is_persistent(&promoted.resource_kind) {
+            anyhow::bail!(
+                "promoted ZFS intent {} to resource kind {:?}, which the reconciler does not treat as persistent",
+                promoted.id,
+                promoted.resource_kind
+            );
+        }
+        Ok(promoted)
+    }
+
     /// Confirm every member of an ephemeral workspace closure absent through
     /// the privileged daemon. This is deliberately separate from deletion so a
     /// terminal replay can list-back without issuing another mutation.

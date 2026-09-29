@@ -155,8 +155,8 @@ pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 /// [`TenantResourceIntentStore`] is one organization's signed, owner-stamped
 /// view of the same ledger for hosted request paths.
 pub use resource_intents::{
-    BranchRecord, ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
-    ResourceProvider, TenantResourceIntentStore,
+    BranchRecord, PERSISTENT_RESOURCE_KIND_PREFIX, ResourceIntent, ResourceIntentPlan,
+    ResourceIntentState, ResourceIntentStore, ResourceProvider, TenantResourceIntentStore,
 };
 
 /// CFG7 database virtual-files source: named-file store keyed by
