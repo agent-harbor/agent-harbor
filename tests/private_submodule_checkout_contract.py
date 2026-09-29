@@ -210,6 +210,19 @@ def mutation_suite(workflows: dict[str, str]) -> int:
         "      - name: Generate token for internal submodules\n"
         "        id: submodule-token\n"
     )
+    shared_lint_secrets = (
+        "    secrets:\n"
+        "      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}\n"
+        "      CI_TOKEN_PROVIDER_PRIVATE_KEY: "
+        "${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}\n"
+    )
+    shared_lint_caller = (
+        "on: push\njobs:\n  lint:\n"
+        f"    uses: {SHARED_LINT_WORKFLOW}dev\n" + shared_lint_secrets
+    )
+    # Positive control: the accepted shape passes, so a rejection below is
+    # caused by the mutation and not by the synthetic caller itself.
+    validate({**workflows, "zz-lint.yml": shared_lint_caller})
     mutations = {
         "deploy-checkout-without-submodules": mutate(
             "reusable-deploy-site.yml", "          submodules: recursive\n", ""
@@ -248,20 +261,23 @@ def mutation_suite(workflows: dict[str, str]) -> int:
             token,
             "      - name: Unrelated token\n        id: other-token\n",
         ),
-        "agents-lint-secrets-inherit": mutate(
-            "agents-branch-ci.yml",
-            "    secrets:\n"
-            "      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}\n"
-            "      CI_TOKEN_PROVIDER_PRIVATE_KEY: "
-            "${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}\n",
-            "    secrets: inherit\n",
-        ),
-        "agents-lint-extra-secret": mutate(
-            "agents-branch-ci.yml",
-            "      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}\n",
-            "      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}\n"
-            "      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}\n",
-        ),
+        # No workflow here calls the shared lint workflow any more, so these
+        # two exercise its rule against a synthetic caller (the accepted
+        # shape is checked as a positive control above).
+        "shared-lint-secrets-inherit": {
+            **workflows,
+            "zz-lint.yml": shared_lint_caller.replace(
+                shared_lint_secrets, "    secrets: inherit\n"
+            ),
+        },
+        "shared-lint-extra-secret": {
+            **workflows,
+            "zz-lint.yml": shared_lint_caller.replace(
+                shared_lint_secrets,
+                shared_lint_secrets
+                + "      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}\n",
+            ),
+        },
         "new-bare-checkout-yarn-job": {
             **workflows,
             "zz-new.yml": (
