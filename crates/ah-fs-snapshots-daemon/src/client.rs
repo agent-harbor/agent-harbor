@@ -17,7 +17,18 @@ pub use crate::types::{
     AgentHarborFsMaterializationMode, AgentHarborFsRamDiskBackstore, DecisionTokenRegistration,
     ElevatedResult, MacosLaunchRequest, MacosLaunchResult, RunElevatedRequest,
 };
-use tracing::warn;
+use tracing::{debug, warn};
+
+/// Renders an error with its whole cause chain (`{:#}`) for the `error` field,
+/// as `specs/Logging-Guidelines.md` requires: plain `Display` on a wrapped
+/// error drops every cause beneath the outermost layer.
+struct ErrorChain<'a, E: ?Sized>(&'a E);
+
+impl<E: std::fmt::Display + ?Sized> std::fmt::Display for ErrorChain<'_, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
 
 // Re-export workspace path utilities from the centralized location
 pub use ah_domain_types::workspace::{
@@ -242,7 +253,55 @@ impl DaemonClient {
     }
 
     /// Send a request to the daemon, optionally attaching file descriptors via SCM_RIGHTS.
+    ///
+    /// Every privileged filesystem operation a session performs crosses this
+    /// function, so it is where the *client-observed* cost of that operation is
+    /// timed and reported at `debug` (`duration_ms`). It includes the socket
+    /// round trip, which the daemon's own duration for the same request does
+    /// not; the difference between the two is the transport overhead.
+    ///
+    /// The timing only wraps the call: the returned value, its error variant,
+    /// and the ordering of everything inside are unchanged, and a failed
+    /// request is reported with its duration too — a slow failure is the most
+    /// interesting kind.
     pub fn send_request_with_fds(
+        &self,
+        request: Request,
+        fds: &[std::os::unix::io::RawFd],
+    ) -> Result<Response, DaemonError> {
+        // Captured before the payload moves into the transport, and payload-free
+        // so no dataset name or launch argument is disclosed by this line.
+        let kind = request.kind();
+        let started = std::time::Instant::now();
+        let result = self.send_request_with_fds_inner(request, fds);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &result {
+            Ok(response) => debug!(
+                component = "ah-fs-snapshots-daemon",
+                operation = "daemon_request",
+                request = kind,
+                duration_ms,
+                outcome = if matches!(response, Response::Error(_)) {
+                    "daemon_error"
+                } else {
+                    "ok"
+                },
+                "Daemon request round trip completed"
+            ),
+            Err(error) => debug!(
+                component = "ah-fs-snapshots-daemon",
+                operation = "daemon_request",
+                request = kind,
+                duration_ms,
+                outcome = "transport_error",
+                error = %ErrorChain(error),
+                "Daemon request round trip failed"
+            ),
+        }
+        result
+    }
+
+    fn send_request_with_fds_inner(
         &self,
         request: Request,
         fds: &[std::os::unix::io::RawFd],
@@ -1356,5 +1415,149 @@ mod tests {
             "public client methods changed the exact wire contract; log={}",
             log.display()
         );
+    }
+
+    /// The client-observed cost of every privileged filesystem operation: one
+    /// `duration_ms` line per round trip, at `debug`, whether the daemon
+    /// answered, refused, or could not be reached at all.
+    #[test]
+    fn daemon_round_trips_report_their_duration_at_debug() {
+        use crate::operations::cost_log_capture::{capture_at, capture_debug, completions};
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use tracing::Level;
+
+        let log = client_test_log("daemon-round-trips-report-their-duration");
+        let _failure_log = FailureLog(log.clone());
+        let temp = tempfile::tempdir().expect("create client socket tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind fake daemon socket");
+        let server = std::thread::spawn(move || {
+            for reply in [Response::success(), Response::error("refused".to_string())] {
+                let (mut stream, _) = listener.accept().expect("accept client request");
+                let mut length = [0_u8; 4];
+                stream.read_exact(&mut length).expect("read request length");
+                let mut bytes = vec![0_u8; u32::from_be_bytes(length) as usize];
+                stream.read_exact(&mut bytes).expect("read request body");
+                let response = reply.as_ssz_bytes();
+                stream
+                    .write_all(&(response.len() as u32).to_be_bytes())
+                    .expect("write response length");
+                stream.write_all(&response).expect("write response body");
+            }
+        });
+
+        let client = DaemonClient::with_socket_path(&socket)
+            .with_io_timeout(std::time::Duration::from_secs(5));
+        let (answered, answered_events) = capture_debug(|| client.send_request(Request::ping()));
+        let (refused, refused_events) =
+            capture_debug(|| client.send_request(Request::delete_zfs("pool/work".to_string())));
+        server.join().expect("join fake daemon");
+
+        let unreachable_client =
+            DaemonClient::with_socket_path(temp.path().join("absent-daemon.sock"));
+        let (unreachable, unreachable_events) =
+            capture_debug(|| unreachable_client.send_request(Request::ping()));
+
+        let (quiet, quiet_events) = capture_at(Level::INFO, || {
+            unreachable_client.send_request(Request::ping())
+        });
+
+        std::fs::write(
+            &log,
+            format!(
+                "answered={answered:?}\nanswered_events={answered_events:#?}\n\
+                 refused={refused:?}\nrefused_events={refused_events:#?}\n\
+                 unreachable={unreachable:?}\nunreachable_events={unreachable_events:#?}\n\
+                 quiet={quiet:?}\nquiet_events={quiet_events:#?}\n"
+            ),
+        )
+        .expect("write cost logging test log");
+
+        assert!(
+            matches!(answered, Ok(Response::Success(_))),
+            "timing must not change the transport result; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(refused, Ok(Response::Error(_))),
+            "a daemon refusal must still reach the caller; log={}",
+            log.display()
+        );
+        assert!(
+            unreachable.is_err(),
+            "an unreachable daemon must still be an error; log={}",
+            log.display()
+        );
+
+        let answered_line = completions(&answered_events, "daemon_request");
+        assert_eq!(answered_line.len(), 1, "log={}", log.display());
+        assert_eq!(
+            answered_line[0].level,
+            Level::DEBUG,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            answered_line[0].field("component"),
+            Some("ah-fs-snapshots-daemon"),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            answered_line[0].field("request"),
+            Some("Ping"),
+            "the line must name the operation without formatting its payload; log={}",
+            log.display()
+        );
+        assert_eq!(
+            answered_line[0].field("outcome"),
+            Some("ok"),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            answered_line[0].duration_ms() < 60_000,
+            "log={}",
+            log.display()
+        );
+
+        let refused_line = completions(&refused_events, "daemon_request");
+        assert_eq!(refused_line.len(), 1, "log={}", log.display());
+        assert_eq!(
+            refused_line[0].field("request"),
+            Some("DeleteZfs"),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            refused_line[0].field("outcome"),
+            Some("daemon_error"),
+            "a refusal is a completed round trip, reported as such; log={}",
+            log.display()
+        );
+        refused_line[0].duration_ms();
+
+        let unreachable_line = completions(&unreachable_events, "daemon_request");
+        assert_eq!(unreachable_line.len(), 1, "log={}", log.display());
+        assert_eq!(
+            unreachable_line[0].field("outcome"),
+            Some("transport_error"),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            !unreachable_line[0].require("error").is_empty(),
+            "a transport failure must carry its cause; log={}",
+            log.display()
+        );
+        unreachable_line[0].duration_ms();
+
+        assert!(
+            quiet_events.is_empty(),
+            "per-request cost diagnostics must stay at debug; log={}",
+            log.display()
+        );
+        assert!(quiet.is_err(), "log={}", log.display());
     }
 }

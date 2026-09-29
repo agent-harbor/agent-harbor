@@ -388,6 +388,111 @@ mod tests {
             "Non-existent path should not be considered a Btrfs subvolume"
         );
     }
+
+    /// The daemon-observed cost of a request: one `duration_ms` line at `debug`
+    /// per request, for a request it services and for one it refuses.
+    #[test]
+    fn processed_requests_report_their_duration_at_debug() {
+        use crate::operations::cost_log_capture::{capture_at, capture_debug, completions};
+        use crate::server::ActiveSessions;
+        use tracing::Level;
+
+        let state = DaemonState::default();
+        let (serviced, serviced_events) = capture_debug(|| {
+            tokio_test::block_on(state.process_request(
+                Request::ping(),
+                "test-session".to_string(),
+                Vec::new(),
+                ActiveSessions::new(),
+                None,
+            ))
+        });
+        let (refused, refused_events) = capture_debug(|| {
+            tokio_test::block_on(state.process_request(
+                Request::snapshot_zfs("pool/work".to_string(), "pool/work@snap".to_string()),
+                "test-session".to_string(),
+                Vec::new(),
+                ActiveSessions::new(),
+                None,
+            ))
+        });
+        let (_quiet, quiet_events) = capture_at(Level::INFO, || {
+            tokio_test::block_on(state.process_request(
+                Request::ping(),
+                "test-session".to_string(),
+                Vec::new(),
+                ActiveSessions::new(),
+                None,
+            ))
+        });
+        let log = write_protocol_test_log(
+            "processed-requests-report-their-duration",
+            &format!(
+                "serviced={serviced:?}\nserviced_events={serviced_events:#?}\n\
+                 refused={refused:?}\nrefused_events={refused_events:#?}\n\
+                 quiet_events={quiet_events:#?}\n"
+            ),
+        );
+
+        assert!(
+            matches!(serviced, Response::Success(_)),
+            "timing must not change the response; log={}",
+            log.display()
+        );
+        assert!(
+            matches!(refused, Response::Error(_)),
+            "the legacy selector must still be refused; log={}",
+            log.display()
+        );
+
+        let serviced_line = completions(&serviced_events, "process_request");
+        assert_eq!(serviced_line.len(), 1, "log={}", log.display());
+        assert_eq!(
+            serviced_line[0].level,
+            Level::DEBUG,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            serviced_line[0].field("request"),
+            Some("Ping"),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            serviced_line[0].field("outcome"),
+            Some("ok"),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            serviced_line[0].duration_ms() < 60_000,
+            "log={}",
+            log.display()
+        );
+
+        let refused_line = completions(&refused_events, "process_request");
+        assert_eq!(refused_line.len(), 1, "log={}", log.display());
+        assert_eq!(
+            refused_line[0].field("request"),
+            Some("SnapshotZfs"),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            refused_line[0].field("outcome"),
+            Some("error"),
+            "a refused request must be reported with its duration too; log={}",
+            log.display()
+        );
+        refused_line[0].duration_ms();
+
+        assert!(
+            completions(&quiet_events, "process_request").is_empty(),
+            "the duration line is a debug diagnostic, not an info event; log={}",
+            log.display()
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

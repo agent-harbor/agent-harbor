@@ -31,7 +31,14 @@ $ zfs list -H -o name -t snapshot -r <clone> | wc -l
 ```
 
 They are named `@ah_snapshot_retained-snapshot-ah_<pid>_<ts>_0` — one per agent
-action. `zfs destroy` on a dataset holding snapshots fails unless the snapshots go
+action.
+
+**The snapshots themselves cost almost nothing**, measured on the stranded clones
+afterwards: 120 snapshots hold **4.6 MiB** of unique data (means of 52.6 KiB and
+21.5 KiB per clone) against a 288 MiB working tree, and the two clones hold 33.7 MiB
+unique between them where full copies would have been ~576 MiB. So this is not a
+capacity problem and the snapshot count is not the defect — CoW is behaving. The
+defect is purely that teardown cannot destroy a dataset while they exist. `zfs destroy` on a dataset holding snapshots fails unless the snapshots go
 first, so any session that used time travel strands its clone.
 
 Every route out of that state also fails:
