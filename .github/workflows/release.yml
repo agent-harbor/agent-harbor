@@ -87,10 +87,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  AH_NIX_ENV_REENTERED: "1"
-  IN_NIX_SHELL: "impure"
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-
+  AH_NIX_ENV_REENTERED: '1'
+  IN_NIX_SHELL: 'impure'
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
 
 jobs:
   # --------------------------------------------------------------------------

@@ -917,7 +917,8 @@
           pkgs.pkg-config
           pkgs.python3
           pkgs.cacert
-        ] ++ pkgs.lib.optionals isLinux [
+        ]
+        ++ pkgs.lib.optionals isLinux [
           pkgs.fontconfig
           pkgs.fontconfig.dev
           pkgs.freetype
