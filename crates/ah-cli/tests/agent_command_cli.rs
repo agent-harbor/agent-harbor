@@ -186,3 +186,23 @@ fn test_session_context_requires_session_id() {
         None => std::env::remove_var("AH_EXECUTOR_ID"),
     }
 }
+
+/// Legacy `ah agent sandbox` is rejected; canonical `ah sandbox` parses.
+#[test]
+fn test_agent_sandbox_rejected_canonical_ah_sandbox_accepted() {
+    let legacy_args = vec!["ah", "agent", "sandbox", "--", "echo", "hi"];
+    let legacy_parse = Cli::try_parse_from(legacy_args);
+    assert!(
+        legacy_parse.is_err(),
+        "`ah agent sandbox` must be rejected as an unrecognized subcommand"
+    );
+
+    let canonical_args = vec!["ah", "sandbox", "--", "echo", "hi"];
+    let canonical_parse = Cli::try_parse_from(canonical_args);
+    assert!(
+        canonical_parse.is_ok(),
+        "canonical `ah sandbox` must parse cleanly"
+    );
+    let cli = canonical_parse.unwrap();
+    assert!(matches!(cli.command, Some(Commands::Sandbox(_))));
+}

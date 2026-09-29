@@ -495,9 +495,6 @@ pub enum AgentCommands {
         subcommand: agent::fs::AgentHarborFsCommands,
     },
     Workspace(agent::workspace::WorkspaceArgs),
-    /// (Hidden) Legacy command. Use top-level `ah sandbox` instead.
-    #[command(hide = true)]
-    Sandbox(sandbox::SandboxRunArgs),
     /// (Hidden) Use `ah server` instead.
     #[command(hide = true)]
     AccessPoint(Box<agent::access_point::AccessPointArgs>),
