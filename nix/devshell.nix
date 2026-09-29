@@ -911,6 +911,12 @@
           pkgs.pacman
           pkgs.rclone
           nfpmWithApkTreeModeFix
+          pkgs.pkg-config
+        ] ++ pkgs.lib.optionals isLinux [
+          pkgs.fontconfig
+          pkgs.fontconfig.dev
+          pkgs.freetype
+          pkgs.freetype.dev
         ];
         shellHook = ''
           export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
