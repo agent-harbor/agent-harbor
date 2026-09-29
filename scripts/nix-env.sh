@@ -60,7 +60,7 @@ flags=(
 
 [[ "${NIX_IMPURE:-}" == 1 ]] && flags+=(--impure)
 
-if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+if [[ -n "${IN_NIX_SHELL:-}" ]] || [[ -n "${CI:-}" ]]; then
   export AH_DEV_MODE=1
   if [[ -z "${CI:-}" ]] &&
     [[ "${AH_NIX_ENV_REENTERED:-}" != 1 ]] &&
