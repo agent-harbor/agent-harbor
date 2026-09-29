@@ -20,6 +20,14 @@
 #   and to `contents: write`, the one permission a release upload needs.
 # * Every expected artifact must download. A release never ships with an
 #   asset silently missing.
+# * `r2_only` is a complete Cloudflare R2 publish and nothing else: it
+#   downloads exactly what BOTH R2 uploads (Linux portable, macOS) read, and
+#   skips the GitHub releases and the Homebrew tap. Every step that runs in a
+#   mode has its inputs downloaded in that mode.
+# * A full publish updates the Homebrew tap or fails. The automatic release
+#   (release.yml) will not publish unless its Homebrew staging succeeded; a
+#   manual promotion is held to the same bar. The tap credential is checked
+#   before anything is published, and a staging failure fails the job.
 
 name: Publish Release Assets (Manual)
 
@@ -43,7 +51,7 @@ on:
         type: boolean
         default: false
       r2_only:
-        description: 'Only upload to Cloudflare R2 (skips GitHub release & heavy package downloads)'
+        description: 'Only upload to Cloudflare R2: Linux portable tarballs and macOS CLI tarball + DMG (skips GitHub releases, Homebrew & other package downloads)'
         type: boolean
         default: false
 
@@ -104,6 +112,21 @@ jobs:
           fi
           exit "${status}"
 
+      # A full publish must also stage the Homebrew tap (see the header).
+      # Check its credential before anything is published, so a missing
+      # secret cannot leave a half-published release behind. Only whether
+      # the secret is set reaches this step, never its value.
+      - name: Require Homebrew tap credential
+        if: ${{ !inputs.dry_run && !inputs.r2_only }}
+        env:
+          HOMEBREW_TAP_SSH_KEY_SET: ${{ secrets.HOMEBREW_TAP_SSH_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "${HOMEBREW_TAP_SSH_KEY_SET}" != "true" ]]; then
+            echo "::error::secrets.HOMEBREW_TAP_SSH_KEY is not set; a full publish must update the Homebrew tap. Set the secret, or re-run with r2_only or dry_run."
+            exit 1
+          fi
+
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -127,15 +150,24 @@ jobs:
           # The exact artifact set each mode publishes, by producing run.
           # Every name must download; a missing one fails the job here,
           # before anything is published.
-          r2_artifacts=(portable-linux-x86_64 portable-linux-aarch64)
+          #
+          # r2_artifacts is what the two Cloudflare R2 upload steps below
+          # read: the Linux portable tarballs and the macOS CLI tarball and
+          # DMG. Both R2 steps also run in r2_only mode, which therefore needs
+          # all four: without the macOS pair, upload-macos-cloudflare.sh finds
+          # nothing and exits 1 (or, with one, leaves macos/latest stale).
+          r2_artifacts=(
+            portable-linux-x86_64
+            portable-linux-aarch64
+            macos-cli-tarball
+            macos-dmg
+          )
           linux_macos_artifacts=(
             "${r2_artifacts[@]}"
             static-linux-x86_64
             linux-packages
             electron-linux-x64
             electron-linux-arm64
-            macos-dmg
-            macos-cli-tarball
             install-script
           )
           windows_artifacts=(electron-windows-x64 electron-windows-arm64)
@@ -150,7 +182,7 @@ jobs:
 
           mkdir -p dist
           if [[ "${R2_ONLY}" == "true" ]]; then
-            echo "R2-only mode: Downloading portable Linux tarballs..."
+            echo "R2-only mode: Downloading the Linux portable and macOS artifacts R2 serves..."
             for name in "${r2_artifacts[@]}"; do
               download "${RUN_ID}" "${name}"
             done
@@ -270,17 +302,21 @@ jobs:
             --version "${TAG}" \
             --artifact-dir dist
 
+      # Not best-effort: a release the Homebrew formula and cask do not point
+      # at is a broken release, so a staging failure fails the job. The
+      # script is idempotent (it force-pushes release-assets/<tag>), and so
+      # are the release steps above, so the remedy is to re-run the workflow.
       - name: Stage macOS CLI in Homebrew tap
         if: ${{ !inputs.dry_run && !inputs.r2_only }}
         env:
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
           TAG: ${{ inputs.tag }}
         run: |
-          if [[ -z "${HOMEBREW_TAP_SSH_KEY:-}" ]]; then
-            echo "Skipping Homebrew staging (HOMEBREW_TAP_SSH_KEY not set)"
-            exit 0
-          fi
-          ./scripts/stage-homebrew-tap-release-assets.sh \
+          set -euo pipefail
+          if ! ./scripts/stage-homebrew-tap-release-assets.sh \
             --version "${TAG}" \
             --tarball-dir dist \
-            --dmg-dir dist || echo "Homebrew staging completed with notice."
+            --dmg-dir dist; then
+            echo "::error::Homebrew tap staging failed for ${TAG}; the tap does not point at this release. Re-run this workflow once the cause is fixed."
+            exit 1
+          fi

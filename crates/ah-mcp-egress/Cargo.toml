@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-mcp-egress"
+description = "The MCP egress model: every outbound third-party JSON-RPC frame is an egress sink, structural egress isolation, and the irreversible relay-boundary shielding scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# The taint-authority and sink doubles the verification tests are measured with.
+# NOT in `default`: a production binary that could wire the lagging
+# broadcast-cache authority would defeat deliverable 5's whole point, so the
+# type is not compiled unless a test asks for it.
+test-doubles = []
+
+[lib]
+name = "ah_mcp_egress"
+path = "src/lib.rs"
+
+[dependencies]
+# `SessionTrustClass` / `TrustedLocalWitness`: the witness that makes the
+# response-path un-shield unrepresentable for a third-party session.
+ah-config-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+ah-mcp-egress = { path = ".", features = ["test-doubles"] }

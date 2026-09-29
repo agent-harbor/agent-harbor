@@ -130,7 +130,6 @@ fn test_sandbox_workspace_git() {
     // Test 2: Disable provider (should always work)
     let mut cmd_disable = Command::new(&binary_path);
     cmd_disable.args([
-        "agent",
         "sandbox",
         "--fs-snapshots",
         "disable",
@@ -958,7 +957,6 @@ fn test_sandbox_workspace_agentharborfs_managed() {
         // Test 1: AgentHarborFS provider explicitly requested (should start its own daemon)
         let mut cmd = Command::new(&binary_path);
         cmd.args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             "agentharborfs",

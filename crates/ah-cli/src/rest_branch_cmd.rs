@@ -9,6 +9,7 @@ use std::process::Command;
 use std::time::SystemTime;
 
 use ah_config_types::branch::{BranchConfig, CommandHook};
+use ah_config_types::session_trust::SessionTrustClass;
 use ah_fs_snapshots::cleanup::{
     BranchActivity, CleanupExecution, branch_listing, reap_branch_closure,
 };
@@ -699,17 +700,24 @@ fn scope_db_tag(scope: Scope) -> &'static str {
 /// policy floor cannot be relaxed — Configuration.md §"Security-critical keys and
 /// the monotonic policy floor").
 ///
-/// The normative signal is an executor-propagated **session trust class** (see
-/// Third-Party-Web-Integration.md → "Third-party-grant policy floor"), which is
-/// platform-owned and not yet wired into this repo. Until that lands, AH reads
-/// the `AH_THIRD_PARTY_GRANT` marker the executor sets when launching a grant
-/// session. This only ever makes the floor *stricter* (it can add a refusal,
-/// never relax one), so keying off it is safe; the durable session-trust-class
-/// propagation is tracked as platform work.
+/// The normative signal is an executor-propagated **session trust class**, and
+/// TPWI M16 landed it: [`ah_config_types::session_trust`] owns the marker's name
+/// and its classification, and this function is now a thin adapter onto
+/// [`SessionTrustClass::from_env`] so there is exactly **one** spelling of
+/// "is this session third-party" in the repo — shared with
+/// `agent_launchers::secret_shielding_launch_args` (which emits
+/// `--session-trust-class`) and with `llm-api-proxy`'s launch resolution.
+///
+/// # This fold changed behaviour, in the strict direction
+///
+/// The previous one-off read accepted only `1` and `true` as a grant, so a marker
+/// spelled `yes`, `on` or `enabled` read as **no grant** and the hook refusal did
+/// not fire. The shared classifier treats everything except
+/// `""`/`0`/`false`/`no`/`off` as a grant in force, so an unanticipated spelling
+/// now errs toward the refusal. That is the only safe direction for a policy
+/// floor: a marker AH does not recognize must not relax it.
 fn third_party_grant_active() -> bool {
-    std::env::var("AH_THIRD_PARTY_GRANT")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    SessionTrustClass::from_env().third_party_no_store().is_some()
 }
 
 /// Whether a session sandbox is active, so an untrusted `post-create` should be

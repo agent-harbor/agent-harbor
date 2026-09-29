@@ -154,6 +154,10 @@ members = [
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
   "crates/ah-manager-agent",
+  # TPWI M16: the MCP egress model. Every outbound third-party JSON-RPC frame is
+  # an egress sink, the task+workspace taint high-water mark, and the
+  # irreversible relay-boundary shielding scan.
+  "crates/ah-mcp-egress",
   # One-shot hosted database migrator and credential-file preflight. The
   # executable owns privileged credentials; serving binaries cannot link a
   # migration URL into their prepared-serving parameter type.
@@ -436,6 +440,7 @@ ah-loop-detector = { path = "./crates/ah-loop-detector" }
 ah-m15-substrate = { path = "./crates/ah-m15-substrate" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }
+ah-mcp-egress = { path = "./crates/ah-mcp-egress" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-ah = { path = "./crates/ah-mux-ah" }

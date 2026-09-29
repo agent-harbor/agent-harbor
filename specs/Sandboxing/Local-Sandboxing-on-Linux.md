@@ -1,8 +1,22 @@
+# Local Sandboxing on Linux
+
+## Implementation Status
+
+- Overall Status: In Progress (`🚧`)
+- Custom in-house namespaces (`unshare`), cgroups v2, and seccomp supervisor: `🚧` ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp), [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups))
+- Path policy compiler and classifier: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs), [`crates/ah-sandbox/src/path_classifier.rs`](../../crates/ah-sandbox/src/path_classifier.rs))
+- Interim Bubblewrap fallback provider: `✓` ([`crates/ah-sandbox-linux/src/lib.rs`](../../crates/ah-sandbox-linux/src/lib.rs)) (planned for retirement once in-house custom sandbox fulfills all requirements)
+- CLI interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
+
+---
+
 ## 1) Scope & goals (Linux‑specific)
 
 - Provide a **developer‑illusion** environment: paths, tools, and configs appear in their familiar locations; host build caches are immediately usable under the same paths.
 
 - Maintain a **hardened posture** with **no publicly known escape paths** (defense‑in‑depth across namespaces, mount policy, seccomp, cgroups). Kernel 0‑days are out of scope but we require a current, patched LTS.
+
+- **Primary Architectural Standard**: Agent Harbor implements an in-house custom sandbox based on Linux namespaces (`clone3`/`unshare`), mount trees, cgroups v2 resource ceilings, and seccomp system call filtering. An interim Bubblewrap (`bwrap`) wrapper lives in `crates/ah-sandbox-linux` to satisfy early test points; it is marked for complete retirement once the in-house sandbox satisfies all requirements.
 
 - **Dynamic read allow‑list** by default (block‑until‑approved); **static RO/overlay** mode as an opt‑in simplification.
 
@@ -453,18 +467,14 @@
 
 ---
 
-## 26) CLI — initial spec
+## 26) CLI Interface
 
-```
-sandbox run [--mode dynamic|static] [--no-debug] [--allow-network] \
-            [--allow-containers yes|no] [--allow-kvm yes|no] \
-            [--rw PATH ...] [--overlay PATH ...] [--blacklist PATH ...] -- CMD [ARGS...]
+Under the **CLI Specifications vs. Domain Specifications Principle**, the CLI command syntax, flags, exit codes, and environment variables are formally specified in [`specs/CLI/sandbox.md`](../CLI/sandbox.md).
 
-sandbox attach <SID>         # open shell in running session
-sandbox ps <SID>             # list processes inside session
-sandbox kill <SID>           # terminate session
-sandbox policy import|export # manage policy stores
-sandbox audit <SID>          # show decisions
+Primary command synopsis:
+
+```shell
+ah sandbox [OPTIONS] [--] <COMMAND> [ARGS...]
 ```
 
 ---
@@ -508,3 +518,22 @@ Binding `\/var\/run\/docker.sock` into the sandbox hands the sandboxed process *
 - **Bypass your gating logic:** all sensitive operations are performed by the **daemon outside the sandbox**; your in‑sandbox seccomp/fanotify policies do not apply to the daemon’s actions.
 
 **Safer alternatives:** run **rootless containers** (Podman or Docker‑rootless) _inside_ the sandbox; or use a **policy‑enforced remote builder** with strict authentication and no privileged flags.
+
+---
+
+## Implementation
+
+- [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
+- [`crates/sandbox-core`](../../crates/sandbox-core): Core Linux user namespace and mount supervisor primitives.
+- [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp): Seccomp BPF filter compiler and user-notification supervisor.
+- [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups): Cgroups v2 subtree resource limits management.
+- [`crates/sandbox-net`](../../crates/sandbox-net): Network namespace and unprivileged slirp4netns integration.
+- [`crates/ah-sandbox-linux`](../../crates/ah-sandbox-linux): Interim Bubblewrap fallback provider (`BwrapSandboxProvider`).
+- [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): CLI entry point for `ah sandbox`.
+
+## Key Integration Tests
+
+- [`crates/ah-cli/tests/sandbox_path_classes.rs`](../../crates/ah-cli/tests/sandbox_path_classes.rs): Asserts §5.2 path classification invariants end-to-end (workspace CoW, overlay caches, read-only passthrough, blacklisted paths, drive-wide default-deny).
+- [`crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs`](../../crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs): Tests `ah sandbox` with AgentHarborFS copy-on-write workspace isolation and disable fallback.
+- [`tests/cgroup-enforcement/src/test_orchestrator_unix.rs`](../../tests/cgroup-enforcement/src/test_orchestrator_unix.rs): Tests cgroups v2 resource ceilings (`pids.max`, `memory.max`, `cpu.max`) under memory and fork pressure.
+- [`tests/fs-snapshots-test-harness/tests/smoke.rs`](../../tests/fs-snapshots-test-harness/tests/smoke.rs): Validates `ah sandbox` snapshot workspace isolation and mounting under load.

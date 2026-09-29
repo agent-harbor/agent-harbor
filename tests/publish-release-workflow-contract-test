@@ -17,4 +17,4 @@ fail() {
 
 python3 "${root}/tests/publish_release_workflow_contract.py" >"$log_file" 2>&1 || fail
 
-printf 'ok: publish-release keeps least-privilege tokens, env-only inputs and a fail-closed artifact set\n'
+printf 'ok: publish-release keeps least-privilege tokens, env-only inputs, a fail-closed artifact set, consistent modes and a required Homebrew update\n'

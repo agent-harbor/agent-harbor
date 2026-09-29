@@ -6,6 +6,14 @@ last_updated: 2026-07-15
 
 # Configurable Egress Broker
 
+## Implementation Status
+
+- Status: Implemented (`✓`)
+- Core Egress Broker engine: `✓` ([`crates/ah-egress-broker`](../../crates/ah-egress-broker))
+- Session supervision & approval integration: `✓` ([`crates/ah-session-supervision`](../../crates/ah-session-supervision))
+
+---
+
 ## Overview
 
 The **Egress Broker** lets an Agent Harbor session grant an agent _scoped,
@@ -411,3 +419,14 @@ fails closed when the control channel is not wired.
 - [Configuration](../Configuration.md) — config precedence and the monotonic
   policy floor for security-critical keys.
 - [Prompt Engineering](../Prompt-Engineering.md) — the preamble injection point.
+
+---
+
+## Implementation
+
+- [`crates/ah-egress-broker`](../../crates/ah-egress-broker): Dynamic domain request handling, firewall filter arming, and pending request registry.
+- [`crates/ah-session-supervision`](../../crates/ah-session-supervision): Human-in-the-loop approval bus and session state propagation.
+
+## Key Integration Tests
+
+- [`crates/ah-egress-broker/tests`](../../crates/ah-egress-broker): Dynamic domain approval, resolver control channel, and fail-closed timeout tests.

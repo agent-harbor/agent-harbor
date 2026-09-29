@@ -64,8 +64,19 @@
 
 use std::sync::{Arc, Mutex};
 
+use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
 use llm_api_proxy::response_rehydrate::ResponseRehydrator;
 use llm_api_proxy::secret_shielding::PlaceholderMap;
+
+/// A trusted-local session's class, which is what this bakeoff measures: the
+/// reversible un-shield only exists for that class (TPWI M16 deliverable 2).
+///
+/// Goes through the real decision function rather than fabricating a witness —
+/// a test-only back door that minted one would be an escape hatch around the
+/// control the witness exists to be.
+fn trusted_local_class() -> SessionTrustClass {
+    SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent)
+}
 
 /// One candidate placeholder format under evaluation.
 struct CandidateFormat {
@@ -239,7 +250,11 @@ async fn placeholder_format_bakeoff() {
             // cannot restore (a mangled/reformatted echo) as unrestored — exactly
             // what production observability would report.
             let (found, mangled) = if fmt.name == "neutral" {
-                let rehydrator = ResponseRehydrator::from_shared_map(Arc::clone(&map));
+                let class = trusted_local_class();
+                let rehydrator = ResponseRehydrator::for_trusted_local(
+                    class.trusted_local().expect("trusted-local"),
+                    Arc::clone(&map),
+                );
                 let (restored, outcome) = rehydrator.rehydrate_bytes(reply.as_bytes());
                 let restored = String::from_utf8_lossy(&restored);
                 // A verbatim echo is restored to the secret value (so the secret

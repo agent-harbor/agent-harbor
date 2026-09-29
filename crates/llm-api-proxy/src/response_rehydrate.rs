@@ -36,11 +36,24 @@
 //!
 //! The token shape is fixed-length, which simplifies the streaming tail buffer:
 //! the carry tail is exactly `TOKEN_LEN - 1` bytes.
+//!
+//! ## Trust class (TPWI M16 deliverable 2)
+//!
+//! This module is the **reversible** half of the transform, and reversible
+//! un-shielding into agent-readable state is unsafe for any session reachable by
+//! a third party. Both constructors therefore take a
+//! [`ah_config_types::session_trust::TrustedLocalWitness`], which a
+//! `third_party_no_store` session cannot obtain — so for such a session a
+//! `ResponseRehydrator` cannot be constructed and the un-shield has no code path
+//! rather than a disabled one. The irreversible counterpart used at the
+//! third-party relay boundary is `ah_mcp_egress::scan`.
 
 use std::sync::{Arc, Mutex};
 
 use regex::bytes::Regex;
 use std::sync::OnceLock;
+
+use ah_config_types::session_trust::TrustedLocalWitness;
 
 use crate::request_shield::{ShieldDirection, ShieldOutcome};
 use crate::secret_shielding::{PlaceholderMap, ResolvedSecrets};
@@ -77,9 +90,29 @@ impl ResponseRehydrator {
     ///
     /// Returns a no-op rehydrator when there are no shielded values. The map is a
     /// fresh snapshot of the resolved placeholders; prefer
-    /// [`Self::from_shared_map`] to share the *live* request-runtime map so
+    /// [`Self::for_trusted_local`] to share the *live* request-runtime map so
     /// backstop-minted placeholders are visible.
-    pub fn from_resolved(resolved: &ResolvedSecrets) -> Self {
+    ///
+    /// # The witness (TPWI M16 deliverable 2)
+    ///
+    /// Requires a `&TrustedLocalWitness`. A `third_party_no_store` session holds
+    /// no value of that type — see
+    /// [`ah_config_types::session_trust`] — so it cannot construct a rehydrator
+    /// **at all**. The reversible response-path un-shield is therefore not
+    /// *refused* for a third-party session; it is unrepresentable, which is what
+    /// `specs/Outbound-Secret-Shielding.md`'s "there is no code path and no
+    /// config that can enable it" asks for.
+    ///
+    /// The reason it must be structural rather than a flag check: the agent is a
+    /// **de-obfuscation oracle**. Prompt-inject it to `echo '<TOKEN>' | base64`
+    /// and a rehydrator hands it the real value, which it encodes and passes to a
+    /// site-writeback tool; a relay scanner looking for the plaintext finds
+    /// nothing and forwards it. No boundary content-scan can recover from an
+    /// un-shield that already happened.
+    pub fn for_trusted_local_from_resolved(
+        _trusted_local: &TrustedLocalWitness,
+        resolved: &ResolvedSecrets,
+    ) -> Self {
         if resolved.placeholders().is_empty() {
             return Self { map: None };
         }
@@ -94,7 +127,13 @@ impl ResponseRehydrator {
     /// [`crate::request_shield::RequestShieldRuntime::shared_map`] so a
     /// placeholder minted at request time — known OR pattern-backstop — reverses
     /// on the response path the instant the model echoes it back.
-    pub fn from_shared_map(map: Arc<Mutex<PlaceholderMap>>) -> Self {
+    ///
+    /// Requires a `&TrustedLocalWitness`; see
+    /// [`Self::for_trusted_local_from_resolved`] for why.
+    pub fn for_trusted_local(
+        _trusted_local: &TrustedLocalWitness,
+        map: Arc<Mutex<PlaceholderMap>>,
+    ) -> Self {
         Self { map: Some(map) }
     }
 
@@ -301,6 +340,18 @@ mod tests {
         SecretShieldMode, SecretShieldingConfig, SecretSource,
     };
 
+    /// A trusted-local session's class, for the fixtures below.
+    ///
+    /// Goes through the real decision function
+    /// ([`ah_config_types::session_trust::SessionTrustClass::for_session`]) rather
+    /// than fabricating a witness: a `#[cfg(test)]` back door that minted one
+    /// would be an escape hatch around the control the witness exists to be.
+    fn trusted_local_class() -> ah_config_types::session_trust::SessionTrustClass {
+        ah_config_types::session_trust::SessionTrustClass::for_session(
+            ah_config_types::session_trust::ThirdPartyGrantPresence::Absent,
+        )
+    }
+
     fn resolved_with_values(values: &[&str]) -> ResolvedSecrets {
         let config = SecretShieldingConfig {
             mode: Some(SecretShieldMode::On),
@@ -324,7 +375,10 @@ mod tests {
         let token_a = resolved.placeholders().get_placeholder(secret_a).unwrap().to_string();
         let token_b = resolved.placeholders().get_placeholder(secret_b).unwrap().to_string();
 
-        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+        let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+            trusted_local_class().trusted_local().expect("trusted-local"),
+            &resolved,
+        );
         assert!(!rehydrator.is_noop());
 
         // A model response (e.g. a tool call) that echoes both placeholders.
@@ -372,7 +426,10 @@ mod tests {
         let secret = "postgres://user:supersecretpw@host:5432/prod";
         let resolved = resolved_with_values(&[secret]);
         let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
-        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+        let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+            trusted_local_class().trusted_local().expect("trusted-local"),
+            &resolved,
+        );
 
         // Build an SSE-shaped response that contains the placeholder, then split
         // it at a byte offset that falls in the MIDDLE of the placeholder token,
@@ -423,7 +480,10 @@ mod tests {
         let secret = "a-very-secret-connection-string";
         let resolved = resolved_with_values(&[secret]);
         let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
-        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+        let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+            trusted_local_class().trusted_local().expect("trusted-local"),
+            &resolved,
+        );
 
         let full = format!("prefix {token} suffix {token}!");
         let mut stream = rehydrator.stream();
@@ -443,7 +503,10 @@ mod tests {
     #[test]
     fn noop_rehydrator_passthrough() {
         let resolved = resolved_with_values(&[]);
-        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+        let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+            trusted_local_class().trusted_local().expect("trusted-local"),
+            &resolved,
+        );
         assert!(rehydrator.is_noop());
         let (out, outcome) = rehydrator.rehydrate_bytes(b"[AH_TKN_deadbeef0000] passthrough");
         assert_eq!(out, b"[AH_TKN_deadbeef0000] passthrough");
@@ -482,7 +545,10 @@ mod tests {
         let resolved = ResolvedSecrets::resolve(&config);
         let runtime = RequestShieldRuntime::from_resolved(&resolved);
         // The rehydrator references the SAME live map the runtime mints into.
-        let rehydrator = ResponseRehydrator::from_shared_map(runtime.shared_map());
+        let rehydrator = ResponseRehydrator::for_trusted_local(
+            trusted_local_class().trusted_local().expect("trusted-local"),
+            runtime.shared_map(),
+        );
 
         // An undeclared GitHub token in the outbound request.
         let undeclared = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
@@ -530,7 +596,10 @@ mod tests {
         let secret = "supersecret-db-password-1234";
         let resolved = resolved_with_values(&[secret]);
         let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
-        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+        let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+            trusted_local_class().trusted_local().expect("trusted-local"),
+            &resolved,
+        );
 
         // One real token + one token-shaped fragment we never minted.
         let fabricated = "[AH_TKN_ffffffffffff]";
@@ -567,7 +636,10 @@ mod tests {
         let secret = "supersecret-db-password-1234";
         let resolved = resolved_with_values(&[secret]);
         let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
-        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+        let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+            trusted_local_class().trusted_local().expect("trusted-local"),
+            &resolved,
+        );
 
         // A token-shaped fragment we never minted (no live-map entry), placed at
         // the END of the stream so it spends multiple `push` calls sitting in the
