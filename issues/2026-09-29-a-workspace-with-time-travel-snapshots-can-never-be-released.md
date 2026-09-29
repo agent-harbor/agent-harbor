@@ -52,6 +52,12 @@ Every route out of that state also fails:
 - **`ah gc zfs-snapshots --min-age-hours 0` declines**, correctly:
   `protected: active AH lease has not expired`. That is the right fail-safe, but it
   means nothing reclaims the clone while the lease stands.
+- **`ah branch list` does not show the stranded clones at all**, while
+  `ah branch resources` lists every one of them (measured: `list` prints nothing;
+  `resources` prints four branch ids, three of which have live clones). So the
+  ledger knows about them and the user-facing listing does not, which is also why
+  `ah branch delete` was being handed an id no command had offered — the id has to
+  be read out of `resources` or out of `zfs list`.
 - An unprivileged operator cannot finish the job by hand: `zfs destroy -r <clone>`
   gives `cannot destroy snapshots: permission denied`, because the clone and its
   snapshots belong to the privileged daemon.
