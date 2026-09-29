@@ -202,11 +202,22 @@ impl CleanClone for GitCleanClone {
             &[
                 "clone",
                 "--quiet",
+                "--end-of-options",
                 &self.source,
                 &target_root.to_string_lossy(),
             ],
         )?;
-        run_git(Some(target_root), &["checkout", "--quiet", base_commit])?;
+        // `--end-of-options` is load-bearing, not tidiness: `base_commit` comes
+        // from the switch-os request body, and without it a value beginning with
+        // `-` is parsed by git as a FLAG rather than a revision — e.g.
+        // `--pathspec-from-file=<path>` makes git read a file of the caller's
+        // choosing and echo its contents back in the error this returns. The
+        // REST handler also refuses an option-shaped base commit; this closes
+        // the sink itself, for every caller of this boundary.
+        run_git(
+            Some(target_root),
+            &["checkout", "--quiet", "--end-of-options", base_commit],
+        )?;
         // A pristine checkout: no untracked content, no build outputs.
         run_git(Some(target_root), &["clean", "-fdx"])?;
         Ok(())
@@ -227,4 +238,68 @@ fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// **Argument injection at the sink.** `base_commit` arrives in the
+    /// switch-os request body and is handed to `git checkout` as a positional
+    /// argument. Without `--end-of-options`, a value beginning with `-` is
+    /// parsed as a FLAG — `--pathspec-from-file=<path>` makes git read a file of
+    /// the caller's choosing and echo its contents back in the error, which this
+    /// boundary returns to its caller and the server then logs.
+    ///
+    /// After the fix the value is a literal revision, so the clone fails for
+    /// naming an unknown revision and the secret never appears.
+    #[test]
+    fn a_base_commit_that_looks_like_an_option_cannot_steer_git() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("source");
+        std::fs::create_dir_all(&source).expect("source dir");
+        git(&source, &["init", "-q", "-b", "main"]);
+        std::fs::write(source.join("README.md"), b"base\n").expect("seed");
+        git(&source, &["add", "."]);
+        git(
+            &source,
+            &[
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+
+        let secret_path = tmp.path().join("secret.txt");
+        std::fs::write(&secret_path, b"SWITCH_OS_SECRET_MARKER\n").expect("secret");
+
+        let clean_clone = GitCleanClone::new(source.to_string_lossy().to_string());
+        let error = clean_clone
+            .clean_clone(
+                &format!("--pathspec-from-file={}", secret_path.display()),
+                &tmp.path().join("target"),
+            )
+            .expect_err("an option-shaped base commit must not check out");
+
+        assert!(
+            !error.contains("SWITCH_OS_SECRET_MARKER"),
+            "the option-shaped base commit made git read a file of the caller's choosing \
+             and leak it: {error}"
+        );
+    }
 }

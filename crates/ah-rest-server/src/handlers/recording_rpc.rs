@@ -151,7 +151,7 @@ fn recording_ahr_path_in(
             "unsafe session id path component: {session_id}"
         )));
     }
-    Ok(recordings_dir.join(session_id).join("recording.ahr"))
+    Ok(recordings_dir.join(session_id).join(ah_core::SESSION_RECORDING_AHR_FILE_NAME))
 }
 
 /// Resolve a session's recording from a given `recordings_dir`, reading it from

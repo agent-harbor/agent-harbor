@@ -223,9 +223,7 @@ pub async fn switch_os_session(
 
 /// Decode the wire fence into the M2 [`FencedSnapshot`].
 fn decode_fence(fence: &SwitchOsFence) -> Result<FencedSnapshot, String> {
-    if fence.base_commit.trim().is_empty() {
-        return Err("switch-os fence is missing its base commit".to_string());
-    }
+    validate_base_commit(&fence.base_commit)?;
     let mut files = Vec::with_capacity(fence.files.len());
     for file in &fence.files {
         validate_fence_path(&file.path)?;
@@ -266,37 +264,48 @@ fn decode_fence(fence: &SwitchOsFence) -> Result<FencedSnapshot, String> {
     })
 }
 
-/// Reject a fenced file path that could escape the target working tree.
+/// Reject a base commit a `CleanClone` would hand to a VCS as an **option**
+/// rather than as a revision.
 ///
-/// The fence arrives over the network and its paths are joined onto the target's
-/// workspace root before the bytes are written, so an absolute path, a drive
-/// prefix or a `..` component would let a caller write anywhere the server can
-/// write. Only repo-relative, non-traversing paths are accepted — which is all a
-/// version-controlled tree can contain anyway.
-fn validate_fence_path(path: &str) -> Result<(), String> {
-    if path.trim().is_empty() {
-        return Err("switch-os fence carries a file with an empty path".to_string());
+/// The base commit arrives over the network and is passed straight through to
+/// the deployment's clean-clone boundary, which in the bundled
+/// [`crate::switch_os_wiring::GitCleanClone`] becomes a positional argument of
+/// `git checkout`. A value that begins with `-` is then parsed as a flag, not a
+/// revision: `--pathspec-from-file=/etc/shadow`, for instance, makes the server
+/// read a file of the caller's choosing and echo its contents into the failure
+/// it logs. Whitespace and control characters are refused for the same reason —
+/// a revision never contains them, and a `CleanClone` that builds a command line
+/// rather than an argument vector would split on them.
+///
+/// Every producer in this repository sends an object id
+/// (`ah_repo::VcsRepo::tip_commit`), so this refuses nothing legitimate. The
+/// bundled `GitCleanClone` additionally passes `--end-of-options`, so the two
+/// defenses are independent.
+fn validate_base_commit(base_commit: &str) -> Result<(), String> {
+    if base_commit.trim().is_empty() {
+        return Err("switch-os fence is missing its base commit".to_string());
     }
-    if path.starts_with('/') || path.starts_with('\\') {
+    if base_commit.starts_with('-') {
         return Err(format!(
-            "switch-os fence path '{path}' must be repo-relative"
+            "switch-os fence base commit '{base_commit}' must be a revision, not an option"
         ));
     }
-    // A Windows drive prefix (`C:\...`) is absolute on the target even though it
-    // does not start with a separator.
-    if path.as_bytes().get(1) == Some(&b':') {
+    if base_commit.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!(
-            "switch-os fence path '{path}' must be repo-relative"
+            "switch-os fence base commit '{base_commit}' contains whitespace or control characters"
         ));
-    }
-    for component in path.split(['/', '\\']) {
-        if component == ".." {
-            return Err(format!(
-                "switch-os fence path '{path}' must not traverse outside the workspace"
-            ));
-        }
     }
     Ok(())
+}
+
+/// Reject a fenced file path that could escape the target working tree.
+///
+/// Delegates to [`crate::switch_os_materialize::validate_fence_path`], which the
+/// writer itself also applies, so this request-time check can only ever agree
+/// with the one enforced at the write. Running it here as well is what makes a
+/// hostile fence a pre-confirmation `400` instead of a post-confirmation `500`.
+fn validate_fence_path(path: &str) -> Result<(), String> {
+    crate::switch_os_materialize::validate_fence_path(path)
 }
 
 /// Resolve the content-addressed fence identity the M3 seams key off.
@@ -537,6 +546,52 @@ mod tests {
                 Err(error) => error,
             }
         }
+    }
+
+    /// **Argument injection into the clean-clone boundary.** `base_commit` is
+    /// passed straight through to the deployment's `CleanClone`, which in the
+    /// bundled `GitCleanClone` becomes a positional argument of `git checkout`.
+    /// A value beginning with `-` is then parsed as a FLAG: with
+    /// `--pathspec-from-file=<path>` the server reads a file of the caller's
+    /// choosing and echoes its first line into the error it logs. It must be
+    /// refused before anything is confirmed.
+    #[test]
+    fn decode_fence_rejects_a_base_commit_that_is_really_an_option() {
+        for base_commit in [
+            "--pathspec-from-file=/etc/shadow",
+            "--orphan=attacker",
+            "-b",
+            "--upload-pack=touch /tmp/pwned",
+            "abc123 --pathspec-from-file=/etc/shadow",
+            "abc123\nrm -rf /",
+            "",
+            "   ",
+        ] {
+            let error = decode_fence(&SwitchOsFence {
+                base_commit: base_commit.to_string(),
+                files: Vec::new(),
+                delta: None,
+            })
+            .err()
+            .unwrap_or_else(|| {
+                panic!("base commit {base_commit:?} was accepted; it must be refused")
+            });
+            assert!(
+                error.contains("must be a revision, not an option")
+                    || error.contains("whitespace or control characters")
+                    || error.contains("missing its base commit"),
+                "base commit {base_commit:?} was rejected for the wrong reason: {error}"
+            );
+        }
+
+        // An ordinary object id — what every producer in this repository sends —
+        // is still accepted.
+        decode_fence(&SwitchOsFence {
+            base_commit: "9f1c0ac2c3f0f2a1d4b5c6e7f8091a2b3c4d5e6f".to_string(),
+            files: Vec::new(),
+            delta: None,
+        })
+        .expect("a real object id is accepted");
     }
 
     #[test]
