@@ -388,7 +388,7 @@ fn run_sandbox_with_env(
     assert_network_posture_matches_probe(bash_cmd, network);
     let bash = resolve_test_bash();
     let mut cmd = Command::new(ah);
-    cmd.args(["agent", "sandbox", "--fs-snapshots", provider]);
+    cmd.args(["sandbox", "--fs-snapshots", provider]);
     cmd.args(network.cli_args());
     cmd.args(["--", &bash, "-c", bash_cmd])
         .env("AGENTHARBORFS_CONTROL_PATH", control_path)

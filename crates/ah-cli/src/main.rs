@@ -672,6 +672,9 @@ async fn run() -> Result<()> {
             args.run(&repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::Design(args)) => args.run(&config_result.config, &ah_lib).await,
+        Some(Commands::Sandbox(ref args)) => {
+            args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
+        }
         Some(Commands::ShowSandboxExecution(args)) => args.run().await,
         Some(Commands::Tui(args)) => {
             args.run(

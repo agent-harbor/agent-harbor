@@ -563,9 +563,8 @@ fn ah_command(binaries: &Binaries) -> Command {
     command
 }
 
-fn common_ah_arguments() -> [&'static str; 14] {
+fn common_ah_arguments() -> [&'static str; 13] {
     [
-        "agent",
         "sandbox",
         "--fs-snapshots",
         "disable",

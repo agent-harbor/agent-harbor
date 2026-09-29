@@ -3,13 +3,13 @@
 
 //! Sandbox CLI command implementation.
 //!
-//! This module implements the `ah agent sandbox` command, which runs processes
-//! inside a sandboxed environment on Linux and macOS. Configuration is loaded
+//! This module implements the `ah sandbox` command, which runs processes
+//! inside a sandboxed environment on Linux, macOS, and Windows. Configuration is loaded
 //! from the layered configuration system with the following precedence:
 //!
 //! CLI flags > Environment variables > CLI config file > Repo config > User config > System config
 //!
-//! See `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specification.
+//! See `specs/CLI/sandbox.md` and `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specifications.
 
 use crate::SubcommandOverrides;
 use crate::tui::FsSnapshotsType;
@@ -7773,7 +7773,6 @@ mod tests {
         // Test 1: AgentHarborFS provider explicitly requested (may fail if not available)
         let mut cmd = Command::new(&binary_path);
         cmd.args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             "agentharborfs",
@@ -7826,7 +7825,6 @@ mod tests {
         // Test 2: Disable provider (should always work)
         let mut cmd_disable = Command::new(&binary_path);
         cmd_disable.args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             "disable",

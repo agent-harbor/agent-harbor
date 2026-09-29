@@ -1138,14 +1138,14 @@ api-key = "ah_sec_..."
 name = "default"  # chosen when no other fleet is provided
 
   [[fleet.member]]
-  type = "container"   # refers to a sandbox profile by name (see [[sandbox]] below)
+  type = "container"   # refers to a sandbox profile by name (see [[sandbox-profile]] below)
   profile = "container"
 
   [[fleet.member]]
   type = "remote"      # special value; not a sandbox profile
   url  = "https://ah.office-1.corp/api"  # or `server = "office-1"`
 
-[[sandbox]]
+[[sandbox-profile]]
 name = "container"
 type = "container"      # predefined types with their own options
 ```

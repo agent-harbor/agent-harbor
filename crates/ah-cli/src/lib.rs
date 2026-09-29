@@ -295,6 +295,8 @@ pub enum Commands {
     Exec(exec_cmd::ExecArgs),
     /// Design visual assets and websites via a Manager Agent
     Design(design_cmd::DesignArgs),
+    /// Run a command inside an isolated sandbox environment.
+    Sandbox(sandbox::SandboxRunArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
@@ -493,6 +495,8 @@ pub enum AgentCommands {
         subcommand: agent::fs::AgentHarborFsCommands,
     },
     Workspace(agent::workspace::WorkspaceArgs),
+    /// (Hidden) Legacy command. Use top-level `ah sandbox` instead.
+    #[command(hide = true)]
     Sandbox(sandbox::SandboxRunArgs),
     /// (Hidden) Use `ah server` instead.
     #[command(hide = true)]
@@ -680,6 +684,7 @@ impl Cli {
             Some(Commands::Plan(_)) => {}
             Some(Commands::Exec(_)) => {}
             Some(Commands::Design(_)) => {}
+            Some(Commands::Sandbox(args)) => self.merge_subcommand_config(map, args),
             Some(Commands::ShowSandboxExecution(_)) => {}
             Some(Commands::Config { .. }) => {}
             Some(Commands::Onboard(_)) => {}

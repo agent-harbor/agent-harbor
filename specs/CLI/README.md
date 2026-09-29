@@ -133,6 +133,7 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 | `ah open`                                                                       | [open.md](./open.md)                         | URL scheme dispatch and editor focus integration                                                       |
 | `ah ssh` / `ah winrm`                                                           | [ssh.md](./ssh.md)                           | Remote session launchers over SSH and WinRM                                                            |
 | `ah team` / `ah grants`                                                         | [team.md](./team.md)                         | Organization teams, membership, and BYOS authorization grants                                          |
+| `ah sandbox`                                                                    | [sandbox.md](./sandbox.md)                   | Command execution inside isolated Linux/macOS/Windows sandboxes                                        |
 
 ## Local State
 
@@ -278,5 +279,4 @@ For detailed exit codes specific to the `ah task` command, see the [Exit Codes](
 ## Security Notes
 
 - Honors admin-enforced config. Secrets never printed. `nosandbox` runtime gated and requires explicit opt-in.
-
-Implementation roadmap: TBD - phased delivery of the CLI/TUI, daemon runtime, sandbox commands, and packaging milestones.
+- For sandbox command invocation details, see [sandbox.md](./sandbox.md).

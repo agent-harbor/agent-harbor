@@ -1059,12 +1059,12 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
     let branch = create_agentharborfs_branch(&repo_path, home.path(), &mount);
     reaper.track(&branch.internal_id);
 
-    // Launch `ah agent sandbox` inside the branch: the branch env a real `ah
+    // Launch `ah sandbox` inside the branch: the branch env a real `ah
     // branch create --exec` exports (AH_BRANCH_ID + AH_BRANCH_EXEC_PATH) is
     // auto-detected by the sandbox (NO explicit --branch flag), which then runs
     // the agent DIRECTLY in the branch view.
     let sandbox = ah()
-        .args(["agent", "sandbox"])
+        .args(["sandbox"])
         .arg("--")
         .arg("bash")
         .arg("-c")

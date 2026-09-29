@@ -1,3 +1,16 @@
+# Local Sandboxing on Windows
+
+## Implementation Status
+
+- Status: Implemented (`✓`)
+- Dual-mode architecture (interpose Detours hooks & AppContainer): `✓` ([`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
+- WinFsp Filesystem Provider: `✓` ([`crates/agentharborfs-winfsp-host`](../../crates/agentharborfs-winfsp-host))
+- Job Object Resource Governance: `✓` ([`crates/ah-sandbox-windows/src/job.rs`](../../crates/ah-sandbox-windows/src/job.rs))
+- Path Policy & Blacklisting: `✓` ([`crates/ah-sandbox-windows/src/cache_paths.rs`](../../crates/ah-sandbox-windows/src/cache_paths.rs), [`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
+- CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
+
+---
+
 ## 1) Scope & goals (Windows-specific)
 
 - Provide a **developer-illusion** environment on Windows: familiar drive letters, paths, tools, and configs should appear in their usual locations, while host caches remain immediately readable at the same paths.
@@ -1191,3 +1204,20 @@ Timeouts default to deny.
 - **Resources/teardown:** memory/CPU/process limits, orphan cleanup, AppContainer profile deletion, filter removal.
 
 - **Advanced modes:** overlay-backed cache discard semantics, brokered package installs, containers/VMs enabled by default but still policy constrained.
+
+---
+
+## Implementation
+
+- [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
+- [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows): Windows AppContainer, Job Object, security tokens, and Detours hooks.
+- [`crates/agentharborfs-winfsp-host`](../../crates/agentharborfs-winfsp-host): WinFSP filesystem host implementation for Windows.
+- [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): CLI entry point for `ah sandbox` on Windows.
+
+## Key Integration Tests
+
+- [`crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs): Exercises core Windows sandbox creation, process launching, and exit status propagation.
+- [`crates/ah-sandbox-windows-e2e-tests/tests/token_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/token_tests.rs): Verifies token restrictions and AppContainer security boundaries.
+- [`crates/ah-sandbox-windows-e2e-tests/tests/resource_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/resource_tests.rs): Verifies Job Object CPU, memory, and process count enforcement.
+- [`crates/ah-sandbox-windows-e2e-tests/tests/network_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/network_tests.rs): Verifies network egress blocking and localhost isolation on Windows.
+- [`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`](../../crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs): Comprehensive E2E test exercising `ah sandbox` with WinFsp and Interpose.
