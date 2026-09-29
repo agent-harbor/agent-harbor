@@ -2537,7 +2537,9 @@ mod tests {
         assert!(!child_needs_backstore_cwd(DeviceMapBindStatus::Bound));
         // Without the map a sandbox-only directory does not exist on the
         // host; the backstore copy is the only directory that stands for it.
-        assert!(child_needs_backstore_cwd(DeviceMapBindStatus::NotConfigured));
+        assert!(child_needs_backstore_cwd(
+            DeviceMapBindStatus::NotConfigured
+        ));
         assert!(child_needs_backstore_cwd(DeviceMapBindStatus::Failed));
     }
 

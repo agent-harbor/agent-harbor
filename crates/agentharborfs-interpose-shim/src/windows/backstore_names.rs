@@ -150,7 +150,8 @@ fn split_dos(path: &[u16]) -> Option<(u16, Vec<u16>)> {
         return None;
     }
     let drive = (p[0] as u8).to_ascii_uppercase() as u16;
-    let mut rest: Vec<u16> = p[2..].iter().map(|&c| if c == SLASH { BACKSLASH } else { c }).collect();
+    let mut rest: Vec<u16> =
+        p[2..].iter().map(|&c| if c == SLASH { BACKSLASH } else { c }).collect();
     if !rest.is_empty() && rest[0] != BACKSLASH {
         // `X:foo` is drive-relative, not absolute.
         return None;
@@ -162,7 +163,11 @@ fn split_dos(path: &[u16]) -> Option<(u16, Vec<u16>)> {
 }
 
 fn fold(c: u16) -> u16 {
-    if c < 0x80 { (c as u8).to_ascii_lowercase() as u16 } else { c }
+    if c < 0x80 {
+        (c as u8).to_ascii_lowercase() as u16
+    } else {
+        c
+    }
 }
 
 /// `name` with the root prefix `root` removed, when `name` is `root` itself
@@ -213,13 +218,22 @@ impl BackstoreNames {
         }
         let (ws_drive, ws_rel) = split_dos(&utf16(workspace))?;
         let mut ws = vec![ws_drive, COLON];
-        ws.extend(if ws_rel.is_empty() { vec![BACKSLASH] } else { ws_rel });
+        ws.extend(if ws_rel.is_empty() {
+            vec![BACKSLASH]
+        } else {
+            ws_rel
+        });
         let overlays = overlays
             .iter()
             .filter_map(|o| split_dos(&utf16(o)))
             .filter(|(_, rel)| !rel.is_empty())
             .collect();
-        Some(Self { backstore_drive, backstore_rel, workspace: ws, overlays })
+        Some(Self {
+            backstore_drive,
+            backstore_rel,
+            workspace: ws,
+            overlays,
+        })
     }
 
     /// The host object a backstore remainder (`""` or `\rel`) stands for,
@@ -286,7 +300,11 @@ impl BackstoreNames {
     }
 
     /// May a (possibly truncated) volume-relative answer name the backstore?
-    pub(crate) fn may_be_volume_relative_backstore_name(&self, visible: &[u16], complete: bool) -> bool {
+    pub(crate) fn may_be_volume_relative_backstore_name(
+        &self,
+        visible: &[u16],
+        complete: bool,
+    ) -> bool {
         may_lie_under(visible, complete, &self.backstore_rel)
     }
 }
@@ -310,7 +328,11 @@ fn trim_trailing_separators(s: &[u16]) -> &[u16] {
 /// hold even the fixed part and the length field (the kernel would have said
 /// `STATUS_INFO_LENGTH_MISMATCH`, and nothing was written, so the caller's
 /// original answer stands).
-pub(crate) fn write_file_name_information(out: &mut [u8], fixed: &[u8], name: &[u16]) -> Option<(NTSTATUS, usize)> {
+pub(crate) fn write_file_name_information(
+    out: &mut [u8],
+    fixed: &[u8],
+    name: &[u16],
+) -> Option<(NTSTATUS, usize)> {
     let header = fixed.len() + FILE_NAME_LENGTH_FIELD;
     if out.len() < header {
         return None;
@@ -322,7 +344,11 @@ pub(crate) fn write_file_name_information(out: &mut [u8], fixed: &[u8], name: &[
     for (i, unit) in name[..fit].iter().enumerate() {
         out[header + 2 * i..header + 2 * i + 2].copy_from_slice(&unit.to_le_bytes());
     }
-    let status = if fit == name.len() { STATUS_SUCCESS } else { STATUS_BUFFER_OVERFLOW };
+    let status = if fit == name.len() {
+        STATUS_SUCCESS
+    } else {
+        STATUS_BUFFER_OVERFLOW
+    };
     Some((status, header + 2 * fit))
 }
 
@@ -343,7 +369,11 @@ pub(crate) fn unicode_string_reply_size(name: &[u16]) -> usize {
 /// # Safety
 /// `base` must be valid for writes of `len` bytes and suitably aligned for
 /// a `UNICODE_STRING` (the kernel requires the same of the caller).
-pub(crate) unsafe fn write_unicode_string_reply(base: *mut u8, len: usize, name: &[u16]) -> (NTSTATUS, usize) {
+pub(crate) unsafe fn write_unicode_string_reply(
+    base: *mut u8,
+    len: usize,
+    name: &[u16],
+) -> (NTSTATUS, usize) {
     let needed = unicode_string_reply_size(name);
     if name.len() * 2 > UNICODE_STRING_MAX_NAME_BYTES - 1 {
         return (STATUS_NAME_TOO_LONG, needed);
@@ -399,7 +429,11 @@ pub(crate) fn host_cwd_answer(names: &BackstoreNames, cwd: &[u16]) -> Option<Vec
 /// # Safety
 /// `buffer` must be writable for `buffer_bytes` bytes, or null with
 /// `buffer_bytes == 0`.
-pub(crate) unsafe fn write_current_directory_answer(buffer: *mut u16, buffer_bytes: u32, value: &[u16]) -> u32 {
+pub(crate) unsafe fn write_current_directory_answer(
+    buffer: *mut u16,
+    buffer_bytes: u32,
+    value: &[u16],
+) -> u32 {
     let len_bytes = (value.len() * 2) as u32;
     if buffer.is_null() || buffer_bytes <= len_bytes {
         return len_bytes + 2;
@@ -482,7 +516,11 @@ pub(crate) unsafe fn rewrite_file_name_reply(
     iosb: *mut super::nt_hooks::IO_STATUS_BLOCK,
     info: *mut core::ffi::c_void,
     length: u32,
-    query: &mut dyn FnMut(*mut core::ffi::c_void, u32, *mut super::nt_hooks::IO_STATUS_BLOCK) -> NTSTATUS,
+    query: &mut dyn FnMut(
+        *mut core::ffi::c_void,
+        u32,
+        *mut super::nt_hooks::IO_STATUS_BLOCK,
+    ) -> NTSTATUS,
 ) -> NTSTATUS {
     if status != STATUS_SUCCESS && status != STATUS_BUFFER_OVERFLOW {
         return status;
@@ -497,7 +535,12 @@ pub(crate) unsafe fn rewrite_file_name_reply(
     }
     // SAFETY: the kernel just wrote a reply of `length` bytes here.
     let out = unsafe { std::slice::from_raw_parts_mut(info as *mut u8, length) };
-    let full_bytes = u32::from_le_bytes([out[prefix_len], out[prefix_len + 1], out[prefix_len + 2], out[prefix_len + 3]]) as usize;
+    let full_bytes = u32::from_le_bytes([
+        out[prefix_len],
+        out[prefix_len + 1],
+        out[prefix_len + 2],
+        out[prefix_len + 3],
+    ]) as usize;
     let visible_units = full_bytes.min(length - header) / 2;
     let visible = read_u16s(&out[header..header + 2 * visible_units]);
     let complete = visible_units * 2 == full_bytes;
@@ -511,16 +554,31 @@ pub(crate) unsafe fn rewrite_file_name_reply(
         // the longest possible NT name (32 767 UTF-16 units).
         let cap = header + 2 * 32_768;
         let mut private = vec![0u64; cap.div_ceil(8)];
-        let mut private_iosb = super::nt_hooks::IO_STATUS_BLOCK { StatusOrPointer: 0, Information: 0 };
-        let st = query(private.as_mut_ptr() as *mut core::ffi::c_void, cap as u32, &mut private_iosb);
+        let mut private_iosb = super::nt_hooks::IO_STATUS_BLOCK {
+            StatusOrPointer: 0,
+            Information: 0,
+        };
+        let st = query(
+            private.as_mut_ptr() as *mut core::ffi::c_void,
+            cap as u32,
+            &mut private_iosb,
+        );
         if st != STATUS_SUCCESS {
             return status;
         }
         // SAFETY: `private` holds `cap` initialised bytes.
         let bytes = unsafe { std::slice::from_raw_parts(private.as_ptr() as *const u8, cap) };
-        let len = u32::from_le_bytes([bytes[prefix_len], bytes[prefix_len + 1], bytes[prefix_len + 2], bytes[prefix_len + 3]]) as usize;
+        let len = u32::from_le_bytes([
+            bytes[prefix_len],
+            bytes[prefix_len + 1],
+            bytes[prefix_len + 2],
+            bytes[prefix_len + 3],
+        ]) as usize;
         let len = len.min(cap - header);
-        (bytes[..prefix_len].to_vec(), read_u16s(&bytes[header..header + len]))
+        (
+            bytes[..prefix_len].to_vec(),
+            read_u16s(&bytes[header..header + len]),
+        )
     };
     let Some(host) = names.host_volume_relative(&full) else {
         return status;
@@ -577,7 +635,10 @@ pub(crate) unsafe fn rewrite_unicode_name_reply(
         }
         // SAFETY: a successful reply is a UNICODE_STRING into `out`.
         unsafe { read_unicode_string_reply(out) }
-    } else if matches!(status, STATUS_BUFFER_OVERFLOW | STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL) {
+    } else if matches!(
+        status,
+        STATUS_BUFFER_OVERFLOW | STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL
+    ) {
         let cap = core::mem::size_of::<super::nt_hooks::UNICODE_STRING>() + 2 * 32_768 + 2;
         let mut private = vec![0u64; cap.div_ceil(8)];
         let base = private.as_mut_ptr() as *mut u8;
@@ -599,7 +660,13 @@ pub(crate) unsafe fn rewrite_unicode_name_reply(
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(out, 0, out_len) };
     }
-    super::log::log_hook_str(api, Some(&lossy(&full)), Some(&lossy(&host)), "BackstoreNameRewrite", super::log::Outcome::Ok);
+    super::log::log_hook_str(
+        api,
+        Some(&lossy(&full)),
+        Some(&lossy(&host)),
+        "BackstoreNameRewrite",
+        super::log::Outcome::Ok,
+    );
     Some((new_status, needed))
 }
 
@@ -769,7 +836,10 @@ mod tests {
             (bs_rel.to_string(), r"\ah\dev\ws"),
             // Case differs from the published root: the kernel answers in
             // on-disk case, the launcher may spell it otherwise.
-            (format!(r"{}\X.TXT", bs_rel.to_uppercase()), r"\ah\dev\ws\X.TXT"),
+            (
+                format!(r"{}\X.TXT", bs_rel.to_uppercase()),
+                r"\ah\dev\ws\X.TXT",
+            ),
         ] {
             let got = n.host_volume_relative(&utf16(&kernel)).map(|v| s(&v));
             assert_eq!(got.as_deref(), Some(expected), "{kernel}");
@@ -798,30 +868,65 @@ mod tests {
         let n = names();
         let bs_rel = &BS[2..];
         let got = n.host_volume_relative(&utf16(&format!(r"{bs_rel}\Users\u\.cargo\registry\x")));
-        assert_eq!(got.map(|v| s(&v)).as_deref(), Some(r"\Users\u\.cargo\registry\x"));
+        assert_eq!(
+            got.map(|v| s(&v)).as_deref(),
+            Some(r"\Users\u\.cargo\registry\x")
+        );
         let dev = n.host_device_path(
-            &utf16(&format!(r"\Device\HarddiskVolume7{bs_rel}\Users\u\.cargo\registry\x")),
+            &utf16(&format!(
+                r"\Device\HarddiskVolume7{bs_rel}\Users\u\.cargo\registry\x"
+            )),
             &device_of,
         );
-        assert_eq!(dev.map(|v| s(&v)).as_deref(), Some(r"\Device\HarddiskVolume3\Users\u\.cargo\registry\x"));
+        assert_eq!(
+            dev.map(|v| s(&v)).as_deref(),
+            Some(r"\Device\HarddiskVolume3\Users\u\.cargo\registry\x")
+        );
         // `Users\u\.cargox` is not under the overlay root.
         let got = n.host_volume_relative(&utf16(&format!(r"{bs_rel}\Users\u\.cargox\f")));
-        assert_eq!(got.map(|v| s(&v)).as_deref(), Some(r"\ah\dev\ws\Users\u\.cargox\f"));
+        assert_eq!(
+            got.map(|v| s(&v)).as_deref(),
+            Some(r"\ah\dev\ws\Users\u\.cargox\f")
+        );
     }
 
     #[test]
     fn device_names_are_translated_only_on_the_backstore_volume() {
         let n = names();
         let bs_rel = &BS[2..];
-        let got = n.host_device_path(&utf16(&format!(r"\Device\HarddiskVolume7{bs_rel}\a\b.o")), &device_of);
-        assert_eq!(got.map(|v| s(&v)).as_deref(), Some(r"\Device\HarddiskVolume7\ah\dev\ws\a\b.o"));
+        let got = n.host_device_path(
+            &utf16(&format!(r"\Device\HarddiskVolume7{bs_rel}\a\b.o")),
+            &device_of,
+        );
+        assert_eq!(
+            got.map(|v| s(&v)).as_deref(),
+            Some(r"\Device\HarddiskVolume7\ah\dev\ws\a\b.o")
+        );
         // Same path, different volume: not the backstore.
-        assert_eq!(n.host_device_path(&utf16(&format!(r"\Device\HarddiskVolume3{bs_rel}\a")), &device_of), None);
+        assert_eq!(
+            n.host_device_path(
+                &utf16(&format!(r"\Device\HarddiskVolume3{bs_rel}\a")),
+                &device_of
+            ),
+            None
+        );
         // `HarddiskVolume70` is not `HarddiskVolume7`.
-        assert_eq!(n.host_device_path(&utf16(&format!(r"\Device\HarddiskVolume70{bs_rel}\a")), &device_of), None);
+        assert_eq!(
+            n.host_device_path(
+                &utf16(&format!(r"\Device\HarddiskVolume70{bs_rel}\a")),
+                &device_of
+            ),
+            None
+        );
         // No device for the drive: nothing can be said, nothing is rewritten.
         let unknown = |_d: u16| -> Option<Vec<u16>> { None };
-        assert_eq!(n.host_device_path(&utf16(&format!(r"\Device\HarddiskVolume7{bs_rel}\a")), &unknown), None);
+        assert_eq!(
+            n.host_device_path(
+                &utf16(&format!(r"\Device\HarddiskVolume7{bs_rel}\a")),
+                &unknown
+            ),
+            None
+        );
     }
 
     #[test]
@@ -831,11 +936,22 @@ mod tests {
             (format!(r"{BS}\newdir\inner"), r"D:\ah\dev\ws\newdir\inner"),
             (format!(r"\\?\{BS}\newdir"), r"D:\ah\dev\ws\newdir"),
             (format!(r"{BS}\"), r"D:\ah\dev\ws"),
-            (BS.replace('\\', "/").to_lowercase() + "/x", r"D:\ah\dev\ws\x"),
+            (
+                BS.replace('\\', "/").to_lowercase() + "/x",
+                r"D:\ah\dev\ws\x",
+            ),
         ] {
-            assert_eq!(n.host_dos_path(&utf16(&cwd)).map(|v| s(&v)).as_deref(), Some(expected), "{cwd}");
+            assert_eq!(
+                n.host_dos_path(&utf16(&cwd)).map(|v| s(&v)).as_deref(),
+                Some(expected),
+                "{cwd}"
+            );
         }
-        for cwd in [format!(r"C:{}\x", &BS[2..]), r"D:\ah\dev\ws\x".to_string(), "relative".to_string()] {
+        for cwd in [
+            format!(r"C:{}\x", &BS[2..]),
+            r"D:\ah\dev\ws\x".to_string(),
+            "relative".to_string(),
+        ] {
             assert_eq!(n.host_dos_path(&utf16(&cwd)), None, "{cwd}");
         }
     }
@@ -843,8 +959,14 @@ mod tests {
     #[test]
     fn a_workspace_at_a_volume_root_joins_without_doubling_the_separator() {
         let n = BackstoreNames::new(BS, r"E:\", &[]).expect("roots");
-        assert_eq!(n.host_dos_path(&utf16(&format!(r"{BS}\a"))).map(|v| s(&v)).as_deref(), Some(r"E:\a"));
-        assert_eq!(n.host_dos_path(&utf16(BS)).map(|v| s(&v)).as_deref(), Some(r"E:\"));
+        assert_eq!(
+            n.host_dos_path(&utf16(&format!(r"{BS}\a"))).map(|v| s(&v)).as_deref(),
+            Some(r"E:\a")
+        );
+        assert_eq!(
+            n.host_dos_path(&utf16(BS)).map(|v| s(&v)).as_deref(),
+            Some(r"E:\")
+        );
     }
 
     #[test]
@@ -888,7 +1010,8 @@ mod tests {
         let (st, info) = write_file_name_information(&mut out, &[], &name).expect("fits header");
         assert_eq!((st, info), (STATUS_SUCCESS, 4 + 28));
         assert_eq!(u32::from_le_bytes(out[..4].try_into().unwrap()), 28);
-        let got: Vec<u16> = out[4..32].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let got: Vec<u16> =
+            out[4..32].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(got, name);
         // Room for 5 characters: the full length is still reported.
         let mut out = vec![0u8; 4 + 10];
@@ -897,7 +1020,10 @@ mod tests {
         assert_eq!(u32::from_le_bytes(out[..4].try_into().unwrap()), 28);
         // An odd spare byte is not half a character.
         let mut out = vec![0u8; 4 + 3];
-        assert_eq!(write_file_name_information(&mut out, &[], &name), Some((STATUS_BUFFER_OVERFLOW, 6)));
+        assert_eq!(
+            write_file_name_information(&mut out, &[], &name),
+            Some((STATUS_BUFFER_OVERFLOW, 6))
+        );
         // Not even the length field.
         let mut out = vec![0u8; 3];
         assert_eq!(write_file_name_information(&mut out, &[], &name), None);
@@ -927,10 +1053,14 @@ mod tests {
         assert_eq!(back, name);
         let us = unsafe { &*(base as *const super::super::nt_hooks::UNICODE_STRING) };
         assert_eq!(us.MaximumLength as usize, name.len() * 2 + 2);
-        assert_eq!(us.Buffer as usize, base as usize + core::mem::size_of::<super::super::nt_hooks::UNICODE_STRING>());
+        assert_eq!(
+            us.Buffer as usize,
+            base as usize + core::mem::size_of::<super::super::nt_hooks::UNICODE_STRING>()
+        );
         // Too small: nothing written, the size needed reported.
         let mut small = vec![0u64; 2];
-        let (st, n) = unsafe { write_unicode_string_reply(small.as_mut_ptr() as *mut u8, 16, &name) };
+        let (st, n) =
+            unsafe { write_unicode_string_reply(small.as_mut_ptr() as *mut u8, 16, &name) };
         assert_eq!((st, n), (STATUS_BUFFER_OVERFLOW, needed));
         assert!(small.iter().all(|&w| w == 0));
     }
@@ -947,7 +1077,13 @@ mod tests {
         let mut buf = vec![0xFFFFu16; 16];
         let n = unsafe { write_current_directory_answer(buf.as_mut_ptr(), 32, &value) };
         assert_eq!(n, 34);
-        assert!(buf.iter().all(|&c| c == 0xFFFF), "nothing is written when it does not fit");
-        assert_eq!(unsafe { write_current_directory_answer(std::ptr::null_mut(), 0, &value) }, 34);
+        assert!(
+            buf.iter().all(|&c| c == 0xFFFF),
+            "nothing is written when it does not fit"
+        );
+        assert_eq!(
+            unsafe { write_current_directory_answer(std::ptr::null_mut(), 0, &value) },
+            34
+        );
     }
 }

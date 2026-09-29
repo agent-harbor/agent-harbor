@@ -97,10 +97,10 @@ Interpose mode confines a process only if the shim DLL can be **loaded into it**
 
 - **Architecture (enforced, fail-closed).** Windows refuses to load a DLL of a different machine into a process — a 64-bit shim into a WOW64 (x86) process, or an x64 shim into a native ARM64 / ARM64EC one. Such a child would run with neither the hooks nor the device map and could write to the host workspace (a measured escape via `SysWOW64\cmd.exe`; § 5.8). The sandbox **refuses to run any process it cannot inject into**: every creation path it controls creates the child suspended, checks its machine with `IsWow64Process2`, and terminates + fails (`ERROR_NOT_SUPPORTED`) anything that is not the shim's own machine. See § 5.8, "The architecture gate closes that escape by failing closed".
 
-- **Same-architecture processes the shim never loads into (residual gap, in reach only of a different mechanism).** The architecture gate cannot help a process that is the *right* machine but still starts without the DLL:
+- **Same-architecture processes the shim never loads into (residual gap, in reach only of a different mechanism).** The architecture gate cannot help a process that is the _right_ machine but still starts without the DLL:
   - **Cygwin/MSYS2 `fork()`** copies the parent's address space and resumes at the fork-restore point, bypassing Detours' entry-point injection stub, so a forked-but-not-`exec`'d 64-bit child can run unhooked (`crates/agentharborfs-interpose-shim/src/windows/resume_hook.rs`; the `NtResumeThread`-coordinated fix is written but still dead code). Most workloads `fork`+`exec`, and the `exec` goes through the hooked `CreateProcessW` (where the architecture gate also applies); a child that `fork`s and then does real work without `exec` is the uncovered case.
   - **Creation paths that never reach a hooked API in an already-escaped (unhooked) process** — e.g. a process that itself lost the shim then spawns children — cannot be gated in-process, because there is no hook to run. The launcher's job object bounds such trees but does not inject.
-  - **Out-of-process activation** (`ShellExecute`/COM/WMI `Win32_Process.Create`, the service control manager, the task scheduler) creates a process under a *different* parent (`services.exe`, `svchost.exe`, `WmiPrvSE.exe`) that is not shimmed, so the new process is not injected. In the intended threat model these are reachable only by same-privilege code that could equally just do the write itself; they are out of scope for interpose mode and are the reason AppContainer mode exists for a hostile-code posture. `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting is a variant of the same: a shimmed process can request a different parent, but the hooked `CreateProcess*` still runs in the *caller*, so the architecture gate still fires; what it cannot do is guarantee injection into a child re-parented onto an unshimmed process.
+  - **Out-of-process activation** (`ShellExecute`/COM/WMI `Win32_Process.Create`, the service control manager, the task scheduler) creates a process under a _different_ parent (`services.exe`, `svchost.exe`, `WmiPrvSE.exe`) that is not shimmed, so the new process is not injected. In the intended threat model these are reachable only by same-privilege code that could equally just do the write itself; they are out of scope for interpose mode and are the reason AppContainer mode exists for a hostile-code posture. `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting is a variant of the same: a shimmed process can request a different parent, but the hooked `CreateProcess*` still runs in the _caller_, so the architecture gate still fires; what it cannot do is guarantee injection into a child re-parented onto an unshimmed process.
 
   These gaps are the direct-`Nt*`/unhooked-code residue already acknowledged in § 1 and § 2's boundary statement; the kernel-enforced answer to them is AppContainer mode (§ 2, § 18), not the interpose hooks.
 
@@ -357,12 +357,12 @@ The target used to be an unreachable NT device (`\Device\AgentHarborFsSafetyNet_
   There is a diagnostic consequence worth stating explicitly, because it is easy to get wrong when reading performance numbers taken in interpose mode. Interpose mode's purpose is not to be a second product transport; it is that the kernel serves file I/O on a forwarded handle, which separates `FsCore`'s cost from the transport's. With the device map installed, everything no hook sees transits `agentharborfs-winfsp-host` instead — so an interpose session in its **default** configuration measures the WinFsp path as well, and the separation is unavailable. `AGENTHARBORFS_INTERPOSE_SAFETY_NET=0` is the configuration that restores it, at the cost of the defense-in-depth this section describes; use it for measurement, never for a real session. As of 2026-09-17 that configuration no longer merely suppresses the redirect — it means **no WinFsp mount is created at all**, so the adapter is not idle but absent, and `e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely` asserts exactly zero adapter operations for it.
 
 - **The directory name must survive every spawn path.** MSYS2 builds a Cygwin child's environment block itself and drops variables it does not know, so `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` is re-injected by the shim's `CreateProcess*` hooks along with the rest of `process_hooks::PROPAGATED_ENV_VARS`. Until 2026-09-23 it was not on that list, and every MSYS2 program run by a shell in the sandbox (700 of 6 034 shim instances in a Nim bootstrap) started with no directory to bind and was outside the net. Each shim now logs `device-map status pid=… status=bound|failed|not-configured`; `e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified` asserts every shimmed process reports `bound`.
-- **Residual limit, stated plainly:** because the per-process bind is performed by the shim, safety-net coverage equals shim-_injection_ coverage, not shim-_hook_ coverage. That is still the property the safety net is for — it fails closed for a process whose DLL loaded but whose syscall was not hooked — but a process the shim never loads into is covered by neither mechanism. **That includes every process of a different architecture from the shim**, because Windows cannot load a DLL of one machine into a process of another: an x64 shim cannot inject into a WOW64 (x86) process, nor into a native ARM64 / ARM64EC one. Every x64 Windows ships 32-bit `cmd.exe`, `powershell.exe` and friends in `SysWOW64`, so this was a one-command escape: measured 2026-09-24, `SysWOW64\cmd.exe /c "echo x> leak32.txt"` run from the sandboxed shell wrote `leak32.txt` to the **host** workspace with the net on and off alike (`docs/AgentHarborFS-Overhead-Research-Log.md`, 2026-09-24 (later), § 4). Windows offers no unelevated way to *confine* such a process: the only device map a whole process tree inherits is the per-logon-session DosDevices directory, which would require a new logon session (`SeTcbPrivilege` / credentials, unavailable per section 10) or mutating the operator's own session directory and thereby their machine's drive letters.
+- **Residual limit, stated plainly:** because the per-process bind is performed by the shim, safety-net coverage equals shim-_injection_ coverage, not shim-_hook_ coverage. That is still the property the safety net is for — it fails closed for a process whose DLL loaded but whose syscall was not hooked — but a process the shim never loads into is covered by neither mechanism. **That includes every process of a different architecture from the shim**, because Windows cannot load a DLL of one machine into a process of another: an x64 shim cannot inject into a WOW64 (x86) process, nor into a native ARM64 / ARM64EC one. Every x64 Windows ships 32-bit `cmd.exe`, `powershell.exe` and friends in `SysWOW64`, so this was a one-command escape: measured 2026-09-24, `SysWOW64\cmd.exe /c "echo x> leak32.txt"` run from the sandboxed shell wrote `leak32.txt` to the **host** workspace with the net on and off alike (`docs/AgentHarborFS-Overhead-Research-Log.md`, 2026-09-24 (later), § 4). Windows offers no unelevated way to _confine_ such a process: the only device map a whole process tree inherits is the per-logon-session DosDevices directory, which would require a new logon session (`SeTcbPrivilege` / credentials, unavailable per section 10) or mutating the operator's own session directory and thereby their machine's drive letters.
 - **The architecture gate closes that escape by failing closed (2026-09-25).** Because a process the shim cannot be injected into cannot be confined, it is **not allowed to run**. Every process-creation path the sandbox controls creates the child **suspended**, determines the machine it will actually execute as with `IsWow64Process2` (authoritative for WOW64 and ARM64 x64-emulation alike), and — unless that machine is the shim's own — terminates the suspended child before it runs and fails the creation with `ERROR_NOT_SUPPORTED` plus a log line naming the image and the machine. The predicate is machine-exact (an ARM64 image is refused by an x64 build even though both are 64-bit) and fails closed on an undetermined query; it is the platform-neutral `ah_win_image::pe_arch::running_process_confinability`, shared by both enforcers and unit-tested there.
   - **In the shim** (`crates/agentharborfs-interpose-shim/src/windows/process_hooks.rs`, `process_arch.rs`): the `CreateProcessW/A` and `CreateProcessAsUserW/A` hooks force `CREATE_SUSPENDED` (preserving the caller's own intent so a legitimately-suspended launch is left suspended), gate the created child, and resume it only if confinable. This covers every descendant spawn that reaches a Win32 `CreateProcess*` — including the MSYS2/Cygwin `exec` path, through which the measured `SysWOW64\cmd.exe` escape ran (confirmed in the shim's own `CreateProcessW` log).
   - **In the launcher** (`crates/ah-sandbox-windows/src/child_arch.rs`, applied in `run_in_job_object_with_dlls_and_device_map` and `launcher.rs`): the first sandboxed process is gated the same way after its suspended creation and before `ResumeThread`. `ah-cli` additionally resolves 32-bit launcher stubs to their 64-bit target and refuses a foreign top-level program up front (`resolve_unhookable_launcher_stub`, `sandbox_shim_injection_blocker`).
   - Regression tests: `e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked` (net ON and OFF — proven to leak with the pre-fix shim, refused with the fix); the unit tests in `ah_win_image::pe_arch` and the shim's `process_arch`.
-  - **Known gaps that remain (in reach only of a different mechanism):** see the threat-model note in § 2.1 below. The proper *confinement* of a foreign-architecture child — a 32-bit shim build with cross-bitness injection — is assessed in the research log (2026-09-25) and not implemented; fail-closed refusal is the shipped behaviour.
+  - **Known gaps that remain (in reach only of a different mechanism):** see the threat-model note in § 2.1 below. The proper _confinement_ of a foreign-architecture child — a 32-bit shim build with cross-bitness injection — is assessed in the research log (2026-09-25) and not implemented; fail-closed refusal is the shipped behaviour.
 
 The M4 verification tests live alongside the M3 leak tests:
 
@@ -691,7 +691,7 @@ per-spawn `ERROR_ACCESS_DENIED` cost. Where the backstore cwd is still used
 (net OFF), `RtlGetCurrentDirectory_U` — under `GetCurrentDirectoryW/A` and every
 CRT `getcwd` — is rewritten to report the logical path.
 
-A sandboxed process can still *name* the backstore through the
+A sandboxed process can still _name_ the backstore through the
 `AGENTHARBORFS_INTERPOSE_BACKSTORE` environment variable propagated to children.
 This is safe against **writes**: `workspace_absolute` translates any backstore
 spelling (DOS, `\\?\`, `\\?\GLOBALROOT\Device\…`, `\\?\Volume{…}\` or MSYS
@@ -714,7 +714,7 @@ answer names the backstore — proven to fail against a pre-fix shim.
 to a **workspace** path spelled through its NT **device** or **volume-GUID**
 name — `\\?\GLOBALROOT\Device\HarddiskVolumeN\…`, `\??\Volume{…}\…`,
 `\\.\Volume{…}\…`, and the root-less NT `\Device\HarddiskVolumeN\…` an
-`NtCreateFile` `OBJECT_ATTRIBUTES` can carry — reaches the volume *without* the
+`NtCreateFile` `OBJECT_ATTRIBUTES` can carry — reaches the volume _without_ the
 drive letter the § 5.8 map redirects, so before this change it bypassed the
 overlay and hit the **host** workspace — and the same spellings of a
 **blacklisted** file skipped the blacklist deny, so it could be read and
@@ -753,12 +753,12 @@ host — proven to fail against a pre-fix shim.
 > volume are not yet covered and need their own change:
 >
 > * **A second drive letter that aliases the workspace volume**, created
->   *inside* the sandbox with `subst` / `DefineDosDevice` (e.g. `subst
+>   _inside_ the sandbox with `subst` / `DefineDosDevice` (e.g. `subst
 >   W: D:\`). `W:` is a fresh symlink in the process's own device map that the
 >   launcher never redirected and no published identity names, so a workspace
 >   path spelled `W:\<ws>\x` is classified as an out-of-workspace drive. The
 >   general fix is to key classification on the resolved **(volume identity,
->   volume-relative path)** of *every* drive letter, resolving unknown letters
+>   volume-relative path)** of _every_ drive letter, resolving unknown letters
 >   through the process's live device map at classification time.
 > * **Mount points / directory junctions onto the workspace volume.** A
 >   reparse point whose target is inside the workspace is followed by the
@@ -770,8 +770,8 @@ host — proven to fail against a pre-fix shim.
 > the shim deliberately avoids on the hot path (it must not issue a hooked
 > `CreateFile`/`GetFinalPathNameByHandle` from inside the classifier). They are
 > lower-severity than the volume-namespace escape above because they require the
-> sandboxed process to first *create* the alias (`subst`) or the host to have
-> *pre-placed* a junction into the workspace, whereas the volume GUID/device is
+> sandboxed process to first _create_ the alias (`subst`) or the host to have
+> _pre-placed_ a junction into the workspace, whereas the volume GUID/device is
 > simply readable.
 
 ---

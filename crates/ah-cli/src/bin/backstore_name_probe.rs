@@ -90,12 +90,29 @@ mod win {
     }
 
     unsafe extern "system" {
-        fn GetFileInformationByHandleEx(h: HANDLE, class: i32, info: *mut core::ffi::c_void, len: u32) -> i32;
+        fn GetFileInformationByHandleEx(
+            h: HANDLE,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+        ) -> i32;
     }
     #[link(name = "ntdll")]
     unsafe extern "system" {
-        fn NtQueryInformationFile(h: HANDLE, iosb: *mut IoStatusBlock, info: *mut core::ffi::c_void, len: u32, class: u32) -> i32;
-        fn NtQueryObject(h: HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+        fn NtQueryInformationFile(
+            h: HANDLE,
+            iosb: *mut IoStatusBlock,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            class: u32,
+        ) -> i32;
+        fn NtQueryObject(
+            h: HANDLE,
+            class: u32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -122,15 +139,26 @@ mod win {
         if buf.len() < prefix + 4 {
             return String::new();
         }
-        let len = u32::from_le_bytes([buf[prefix], buf[prefix + 1], buf[prefix + 2], buf[prefix + 3]]) as usize;
+        let len = u32::from_le_bytes([
+            buf[prefix],
+            buf[prefix + 1],
+            buf[prefix + 2],
+            buf[prefix + 3],
+        ]) as usize;
         let end = (prefix + 4 + len).min(buf.len());
-        let units: Vec<u16> = buf[prefix + 4..end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = buf[prefix + 4..end]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         String::from_utf16_lossy(&units)
     }
 
     fn gfibhex(h: HANDLE, class: i32, prefix: usize) -> Result<String, u32> {
         let mut buf = vec![0u8; 8192];
-        if unsafe { GetFileInformationByHandleEx(h, class, buf.as_mut_ptr() as *mut _, buf.len() as u32) } == 0 {
+        if unsafe {
+            GetFileInformationByHandleEx(h, class, buf.as_mut_ptr() as *mut _, buf.len() as u32)
+        } == 0
+        {
             return Err(unsafe { GetLastError() });
         }
         Ok(decode_name(&buf, prefix))
@@ -138,8 +166,19 @@ mod win {
 
     fn ntqif(h: HANDLE, class: u32, prefix: usize) -> Result<String, i32> {
         let mut buf = vec![0u8; 8192];
-        let mut iosb = IoStatusBlock { status_or_pointer: 0, information: 0 };
-        let st = unsafe { NtQueryInformationFile(h, &mut iosb, buf.as_mut_ptr() as *mut _, buf.len() as u32, class) };
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let st = unsafe {
+            NtQueryInformationFile(
+                h,
+                &mut iosb,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                class,
+            )
+        };
         if st < 0 {
             return Err(st);
         }
@@ -149,7 +188,15 @@ mod win {
     fn ntqo(h: HANDLE) -> Result<String, i32> {
         let mut buf = vec![0u8; 8192];
         let mut ret = 0u32;
-        let st = unsafe { NtQueryObject(h, OBJECT_NAME_INFORMATION, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut ret) };
+        let st = unsafe {
+            NtQueryObject(
+                h,
+                OBJECT_NAME_INFORMATION,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                &mut ret,
+            )
+        };
         if st < 0 {
             return Err(st);
         }
@@ -162,7 +209,9 @@ mod win {
     }
 
     fn get_mapped(h: HANDLE) -> Result<String, u32> {
-        let mapping = unsafe { CreateFileMappingW(h, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) };
+        let mapping = unsafe {
+            CreateFileMappingW(h, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null())
+        };
         if mapping.is_null() {
             return Err(unsafe { GetLastError() });
         }
@@ -173,8 +222,19 @@ mod win {
             return Err(e);
         }
         let mut buf = vec![0u16; 4096];
-        let n = unsafe { GetMappedFileNameW(GetCurrentProcess(), view.Value, buf.as_mut_ptr(), buf.len() as u32) };
-        let out = if n == 0 { Err(unsafe { GetLastError() }) } else { Ok(String::from_utf16_lossy(&buf[..n as usize])) };
+        let n = unsafe {
+            GetMappedFileNameW(
+                GetCurrentProcess(),
+                view.Value,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
+        let out = if n == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(String::from_utf16_lossy(&buf[..n as usize]))
+        };
         unsafe { UnmapViewOfFile(view) };
         unsafe { CloseHandle(mapping) };
         out
@@ -195,7 +255,9 @@ mod win {
         }
         let mut cwd_buf = vec![0u16; 4096];
         let n = unsafe { GetCurrentDirectoryW(cwd_buf.len() as u32, cwd_buf.as_mut_ptr()) };
-        let cwd = std::ffi::OsString::from_wide(&cwd_buf[..n as usize]).to_string_lossy().to_string();
+        let cwd = std::ffi::OsString::from_wide(&cwd_buf[..n as usize])
+            .to_string_lossy()
+            .to_string();
         println!("GETCWD={cwd}");
 
         let target = &args[1];
@@ -206,7 +268,11 @@ mod win {
         };
         let is_dir = absolute.is_dir();
         let wide = to_wide(&absolute.to_string_lossy());
-        let flags = if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+        let flags = if is_dir {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -223,14 +289,36 @@ mod win {
             return std::process::ExitCode::from(4);
         }
         println!("OPENED={}", absolute.to_string_lossy());
-        emit("GFPNBH_DOS", gfpnbh(handle, VOLUME_NAME_DOS | FILE_NAME_NORMALIZED));
-        emit("GFPNBH_GUID", gfpnbh(handle, VOLUME_NAME_GUID | FILE_NAME_NORMALIZED));
-        emit("GFPNBH_NT", gfpnbh(handle, VOLUME_NAME_NT | FILE_NAME_NORMALIZED));
+        emit(
+            "GFPNBH_DOS",
+            gfpnbh(handle, VOLUME_NAME_DOS | FILE_NAME_NORMALIZED),
+        );
+        emit(
+            "GFPNBH_GUID",
+            gfpnbh(handle, VOLUME_NAME_GUID | FILE_NAME_NORMALIZED),
+        );
+        emit(
+            "GFPNBH_NT",
+            gfpnbh(handle, VOLUME_NAME_NT | FILE_NAME_NORMALIZED),
+        );
         emit("GFIBHEX_NAME", gfibhex(handle, FILE_NAME_INFO, 0));
-        emit("GFIBHEX_NORMALIZED", gfibhex(handle, FILE_NORMALIZED_NAME_INFO, 0));
+        emit(
+            "GFIBHEX_NORMALIZED",
+            gfibhex(handle, FILE_NORMALIZED_NAME_INFO, 0),
+        );
         emit("NTQIF_NAME", ntqif(handle, FILE_NAME_INFORMATION, 0));
-        emit("NTQIF_NORMALIZED", ntqif(handle, FILE_NORMALIZED_NAME_INFORMATION, 0));
-        emit("NTQIF_ALL", ntqif(handle, FILE_ALL_INFORMATION, FILE_ALL_INFORMATION_NAME_OFFSET));
+        emit(
+            "NTQIF_NORMALIZED",
+            ntqif(handle, FILE_NORMALIZED_NAME_INFORMATION, 0),
+        );
+        emit(
+            "NTQIF_ALL",
+            ntqif(
+                handle,
+                FILE_ALL_INFORMATION,
+                FILE_ALL_INFORMATION_NAME_OFFSET,
+            ),
+        );
         emit("NTQO_NAME", ntqo(handle));
         if !is_dir {
             emit("GETMAPPED", get_mapped(handle));

@@ -6843,7 +6843,8 @@ fn e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process() {
     );
     let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
     assert_eq!(
-        rc, 0,
+        rc,
+        0,
         "{TEST}: the probe workload exited {rc}. Capture: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         capture.display()
     );
@@ -6892,7 +6893,8 @@ fn e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process() {
             .to_string();
         assert!(
             section.lines().any(|l| {
-                l.starts_with("GFPNBH_DOS=") && l.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+                l.starts_with("GFPNBH_DOS=")
+                    && l.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
             }),
             "{TEST}: after {banner}, GetFinalPathNameByHandleW(DOS) did not name the \
              workspace object {needle:?} — the probe may not have opened it.\nSection:\n{section}\n\

@@ -3517,9 +3517,9 @@ machine-exact and fails closed:
   `run_in_job_object_with_dlls_and_device_map` (production) and in the three
   `launcher.rs` methods, after the suspended create and before `ResumeThread`;
   it returns a rich `Err` the CLI surfaces. `ah-cli` already resolved 32-bit
-  launcher stubs to their 64-bit target and refused a foreign *top-level*
+  launcher stubs to their 64-bit target and refused a foreign _top-level_
   program (`resolve_unhookable_launcher_stub`, `sandbox_shim_injection_blocker`);
-  this covers the *descendants*, which is where the escape lived.
+  this covers the _descendants_, which is where the escape lived.
 
 With the fixed shim, the same repro now prints `WOW64_REFUSED` / bash exit
 **126**, no `leak32.txt` anywhere (host cwd or workspace), and the shim log
@@ -3643,7 +3643,7 @@ workspace object and prints every name-returning API's answer, run under the
 
 1. **Every handle/section name API answered with the backstore path.** A
    workspace open is served on a real kernel handle to the backstore copy of
-   the file (reads clone/copy the lower file up first — so even an *unmodified*
+   the file (reads clone/copy the lower file up first — so even an _unmodified_
    lower file is a backstore object), and the kernel names that handle by its
    backstore path. Measured answers, before this change, for
    `<ws>\sub\probe.c` (an untouched lower file):
@@ -3657,20 +3657,20 @@ workspace object and prints every name-returning API's answer, run under the
    | `NtQueryObject` `ObjectNameInformation`                     | **`\Device\HarddiskVolume7\AgentHarbor\…\BS-x\sub\probe.c`**            |
    | `GetMappedFileNameW` (`NtQueryVirtualMemory` mapped-name)   | **the same `\Device\…` backstore path**                                |
 
-   The census's backstore rows are these answers being *used*: a program that
+   The census's backstore rows are these answers being _used_: a program that
    calls one of them and then re-opens by the returned name touches the
    backstore directly. It is a real **information leak** (§ 5.10: a sandboxed
    process must only ever see the virtual workspace; the backstore's on-disk
    layout, its location, and its sibling sessions under one
    `interpose-sessions\` directory are all disclosed) and a footgun (the
    re-opened name is no longer the workspace object the program meant).
-   `GetFinalPathNameByHandleW` was the *only* name API the shim had rewritten
+   `GetFinalPathNameByHandleW` was the _only_ name API the shim had rewritten
    (2026-05-27 M3.6); the handle-based and object/section APIs were not.
 
-2. **Children of a device-map-covered process were started *in the
-   backstore*.** `process_hooks::backstore_current_directory_for_child` (added
+2. **Children of a device-map-covered process were started _in the
+   backstore_.** `process_hooks::backstore_current_directory_for_child` (added
    2026-05-29) launched a child whose logical cwd is a workspace subdirectory
-   *in the backstore copy* of that directory, unconditionally. With the § 5.8
+   _in the backstore copy_ of that directory, unconditionally. With the § 5.8
    map bound (the default, and every native process in a normal run) this is
    both wrong and expensive: the child inherits the creator's device map, so the
    logical spelling already resolves into the branch; the backstore spelling,
@@ -3681,7 +3681,7 @@ workspace object and prints every name-returning API's answer, run under the
    child's cwd — reported by `GetCurrentDirectoryW`, every relative open and
    every `getcwd` — was a backstore path. This is the mechanism behind the
    2026-09-23 census's `.git\config` / `tmp_pack_*` / `*.gch` backstore rows
-   (children of MSYS2 `bash` that had *not* bound the map: 276 of the 4 479 shim
+   (children of MSYS2 `bash` that had _not_ bound the map: 276 of the 4 479 shim
    instances in the pre-fix Nim run injected a backstore cwd, every one an
    unbound `bash`).
 
@@ -3702,7 +3702,7 @@ Neither is benign; both are fixed at the source.
   `FileAllInformation` — covering `GetFileInformationByHandleEx` too, which
   lowers onto it), and new `NtQueryObject` (`ObjectNameInformation`) and
   `NtQueryVirtualMemory` (`MemoryMappedFilenameInformation`, the API under
-  `GetMappedFileNameW`) hooks. A truncated kernel answer that *may* be a
+  `GetMappedFileNameW`) hooks. A truncated kernel answer that _may_ be a
   backstore name is re-queried into a private buffer before judging, so a small
   caller buffer cannot hide a leak; a name that no longer fits its
   `UNICODE_STRING` fails closed (`STATUS_NAME_TOO_LONG`), never returning the
@@ -3739,7 +3739,7 @@ composition otherwise unchanged and `unshimmed-in-sandbox-tree` still 0.
 
 #### 4. The write-through security question: mediated, not a bypass
 
-`PROVED`. A sandboxed program can still *name* the backstore through the one
+`PROVED`. A sandboxed program can still _name_ the backstore through the one
 remaining vector — the `AGENTHARBORFS_INTERPOSE_BACKSTORE` environment variable
 propagated to children — so the security question is answered directly: can a
 **write** through a backstore spelling reach the physical backstore, bypassing
@@ -3810,7 +3810,7 @@ not fixed in this change.
 
 31. **`AGENTHARBORFS_INTERPOSE_BACKSTORE` still names the backstore to children.**
     The name APIs no longer leak it, but the env var does, and a write through a
-    backstore spelling is *mediated* back into the overlay (§ 4). A future
+    backstore spelling is _mediated_ back into the overlay (§ 4). A future
     change that stops routing backstore spellings through
     `backstore_to_workspace_path` would turn that env var into a real write
     bypass; keep the mediation and the write-through test together.
@@ -3818,7 +3818,7 @@ not fixed in this change.
 #### Where I may be wrong
 
 - The name rewriter's volume-relative answer (`FileNameInformation`) carries no
-  volume, so it is implicitly the *workspace's* volume. On the default
+  volume, so it is implicitly the _workspace's_ volume. On the default
   placement (backstore on the workspace volume) that is also the handle's
   volume; on the `%TEMP%` fallback placement they differ, and a caller that
   pairs `FileNameInformation` with the handle's own volume serial would combine
@@ -3902,9 +3902,9 @@ normalisation is applied there, once:
   depend on the map, and now it does not.
 
 **Why there is no adapter-side half (unlike the 8.3 fix, 0b86e605f).** The
-WinFsp adapter only ever sees opens that resolved *through the branch*, i.e.
+WinFsp adapter only ever sees opens that resolved _through the branch_, i.e.
 through the redirected drive letter, and it receives them as branch-relative
-paths. A volume-device or volume-GUID spelling resolves *past* the drive letter
+paths. A volume-device or volume-GUID spelling resolves _past_ the drive letter
 straight to the host volume — that is the escape — so it never reaches the
 adapter at all, and there is no adapter-side classification to harden. The
 shim's classifier is therefore the only line against this class; the § 5.8 map
@@ -3938,8 +3938,8 @@ passes. Measured outcome per spelling (the table in § 1 is this measurement):
 | `NT_GLOBALROOT_DEV` (`\??\GLOBALROOT\Device\…`, NtCreateFile) | **HOST** | **HOST** | mediated |
 
 **The blacklist was bypassed too, and not only for reads.** Pre-fix, the
-blacklisted file was *read* (its contents printed in the sandbox) and
-*overwritten on the host* through `\??\GLOBALROOT\Device\…` with the net ON, and
+blacklisted file was _read_ (its contents printed in the sandbox) and
+_overwritten on the host_ through `\??\GLOBALROOT\Device\…` with the net ON, and
 through `\??\Volume{…}` with the net OFF — the same unclassified spellings skip
 the blacklist deny exactly as they skip workspace mediation. With the fix every
 blacklisted read and write through either spelling fails
@@ -3971,7 +3971,7 @@ on one target dir is a known source of phantom failures — and run through
   0 skipped. The one failure is
   `e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely`'s
   **time-share** assertion (pass-through must dominate the net-ON adapter
-  *nanoseconds*; measured 12–20 % over 76–274 operations). It is **not** this
+  _nanoseconds_; measured 12–20 % over 76–274 operations). It is **not** this
   change: rerun alone three times each, it fails identically with the pre-fix
   shim (13.0 / 15.3 / 16.0 %) and the fixed one (12.0 / 17.7 / 20.5 %). Its
   operation-count half (net OFF = 0 adapter ops) passes. Most likely this
