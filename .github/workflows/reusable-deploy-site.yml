@@ -86,8 +86,8 @@ jobs:
       # checkout reads. Checkout then drops it (`persist-credentials: false`),
       # so the build steps never see it.
       #
-      # Every caller in deploy-sites.yml runs on `pull_request`, `workflow_run`
-      # or `workflow_dispatch`, never on `pull_request_target`. A fork PR
+      # Every caller in deploy-sites.yml runs on `pull_request`, `merge_group`,
+      # `workflow_run` or `workflow_dispatch`, never on `pull_request_target`. A fork PR
       # therefore runs without secrets and fails here, before any PR code
       # runs. Without this step it would fail later, at the Cloudflare deploy.
       - name: Generate token for internal submodules
