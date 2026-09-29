@@ -156,6 +156,35 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-cargo-lock\.py|scripts/test_check_cargo_lock\.py)$
         pass_filenames: false
 
+      - id: platform-pin-matches-flake-lock
+        name: platform gitlink matches flake.lock's platform input
+        # Refuses a commit whose staged `platform` gitlink and flake.lock
+        # `platform` locked.rev differ: the superproject would build one
+        # platform commit and every Nix package another. Three gitlink bumps in
+        # a week left flake.lock behind (848d9bdb11, 6916b6d91, ...) and only
+        # Nix CI noticed. The error spells out the resync of dc1c852de /
+        # 11be553f3. `always_run` rather than `files: ^(?:flake\.lock|platform)$`
+        # is load-bearing: prek drops a gitlink from the changed-file list (it is
+        # not a file), so a gitlink-only bump -- the exact drift -- would be
+        # "(no files to check) Skipped". The hook is a few `git` calls. A commit
+        # that leaves a mismatch its parent(s) already record untouched only gets a
+        # warning, so drift on the base never blocks unrelated commits; with
+        # `CI` set (the lint job's `--all-files` run) every mismatch fails.
+        entry: python3 scripts/hooks/check-platform-pin.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        # Without `verbose`, prek discards a passing hook's output, and the
+        # inherited-drift warning would never be seen.
+        verbose: true
+
+      - id: verify-platform-pin-guard
+        name: verify the platform pin / flake.lock guard
+        entry: python3 -m unittest scripts.test_check_platform_pin
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hook_test_env\.py|scripts/hooks/check-platform-pin\.py|scripts/test_check_platform_pin\.py)$
+        pass_filenames: false
+
       - id: verify-yarn-integrity
         name: verify Yarn rejects altered package archives
         entry: just test-yarn-integrity
