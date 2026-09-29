@@ -62,7 +62,8 @@ flags=(
 
 if [[ -n "${IN_NIX_SHELL:-}" ]]; then
   export AH_DEV_MODE=1
-  if [[ "${AH_NIX_ENV_REENTERED:-}" != 1 ]] &&
+  if [[ -z "${CI:-}" ]] &&
+    [[ "${AH_NIX_ENV_REENTERED:-}" != 1 ]] &&
     [[ "$(uname -s)" == "Linux" ]] &&
     ! pkg-config --exists fontconfig freetype2 2>/dev/null; then
     exec env AH_NIX_ENV_REENTERED=1 IN_NIX_SHELL= \

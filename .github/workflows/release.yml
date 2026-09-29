@@ -86,6 +86,9 @@ concurrency:
   # Cancel stale/stuck runs when a new commit is pushed to the same ref.
   cancel-in-progress: true
 
+env:
+  AH_NIX_ENV_REENTERED: "1"
+
 jobs:
   # --------------------------------------------------------------------------
   # Linux Packages (.deb, .rpm, AppImage)
@@ -658,7 +661,7 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
 
       # Build the webui CSR static assets AND the Docker image as one ordered
       # step. The Nix flake conditionally includes webui/app/dist/client/ in the
