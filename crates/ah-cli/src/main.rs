@@ -525,9 +525,6 @@ async fn run() -> Result<()> {
                 subcommand: ref cmd,
             } => cmd.clone().run(cli.fs_snapshots).await,
             AgentCommands::Workspace(ref args) => args.clone().run(cli.fs_snapshots).await,
-            AgentCommands::Sandbox(ref args) => {
-                args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
-            }
             AgentCommands::AccessPoint(ref args) => (**args).clone().run().await,
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {

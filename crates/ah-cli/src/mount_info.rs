@@ -14,7 +14,9 @@
 //! dump pass`. Fields are octal-escaped by the kernel, so a mount point
 //! containing a space appears as `\040` — see `mangle()` in the kernel's
 //! `fs/proc_namespace.c`. Other platforms return `None`; callers already treat
-//! the information as optional.
+//! the information as optional. The parser functions are therefore compiled only
+//! on Linux, where `detect_mount` reads the table, and in test builds, whose
+//! unit tests exercise them on every platform.
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +33,7 @@ pub(crate) struct MountEntry {
 ///
 /// `/proc/self/mounts` is whitespace-separated, so the kernel escapes any byte
 /// that would break that framing as `\` followed by three octal digits.
+#[cfg(any(target_os = "linux", test))]
 fn unescape_mount_field(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = String::with_capacity(field.len());
@@ -56,6 +59,7 @@ fn unescape_mount_field(field: &str) -> String {
 ///
 /// Split out from the file read so the selection logic can be unit-tested
 /// without depending on the host's real mount layout.
+#[cfg(any(target_os = "linux", test))]
 fn parse_mount_table(contents: &str) -> Vec<MountEntry> {
     contents
         .lines()
@@ -83,6 +87,7 @@ fn parse_mount_table(contents: &str) -> Vec<MountEntry> {
 ///
 /// `path` must already be canonical; symlinked or relative input cannot be
 /// attributed to a mount point reliably.
+#[cfg(any(target_os = "linux", test))]
 fn select_mount<'a>(entries: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
     entries
         .iter()

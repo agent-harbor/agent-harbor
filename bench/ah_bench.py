@@ -1335,7 +1335,7 @@ def run_ah_sandbox(
         'exit $__ah_ec\n'
     )
 
-    cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
+    cmd: list[str] = [str(ah_binary), "sandbox"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
     # Mirror run_custom_script: benchmark projects (pip install, cargo fetch,
     # autotools configure, etc.) need network. The sandbox-vs-vanilla
@@ -1631,7 +1631,7 @@ def run_custom_script(
 
     # AH sandbox.
     assert config.fs_snapshots is not None
-    cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
+    cmd: list[str] = [str(ah_binary), "sandbox"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
     # The bench measures FS overhead, not network isolation. The benchmark
     # scripts pull csources, submodules, depot_tools, cargo deps, etc. — all

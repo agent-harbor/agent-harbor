@@ -65,6 +65,9 @@ fn configure_process_group(command: &mut Command) {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // No process-group equivalent is set on other platforms.
+    #[cfg(not(unix))]
+    let _ = command;
 }
 
 fn command_output_with_timeout(mut command: Command, timeout: Duration) -> std::io::Result<Output> {
