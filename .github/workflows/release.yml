@@ -133,22 +133,22 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
 
       - name: Reclaim runner disk space
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --delete-older-than 2d || true
+          nix-collect-garbage --delete-older-than 1d || true
           TARGET_DIR="/nix"
           [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
           FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
-            echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
-            nix-collect-garbage --delete-older-than 12h || true
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
+            nix-collect-garbage --delete-older-than 6h || true
           fi
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
-            echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
             nix-collect-garbage || true
           fi
           just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
@@ -421,7 +421,12 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Check runner disk space
+        run: |
+          echo "=== Disk space before build ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       # Build + git-add the WebUI CSR bundle before the portable `ah` so it is
       # embedded via rust-embed (same rationale as the x86_64 build-linux job).
@@ -502,7 +507,16 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --delete-older-than 1d || true
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Install dependencies
         run: yarn install
@@ -546,7 +560,12 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Check runner disk space
+        run: |
+          echo "=== Disk space before build ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Install dependencies
         run: yarn install
@@ -705,7 +724,12 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Check runner disk space
+        run: |
+          echo "=== Disk space before build ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       # Build the webui CSR static assets + Docker image as one ordered step so
       # the embed can never be skipped. See the x64 Docker job for detail.
@@ -1377,13 +1401,14 @@ jobs:
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
-    runs-on: eph-win-x64
+    runs-on: eph-win-x64-release
     # Surface the Azure signing endpoint as a job-level env var so the
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
     env:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1437,26 +1462,17 @@ jobs:
             &$removeDir (Join-Path $parentWs "codetracer")
             &$removeDir (Join-Path $ws "codetracer")
 
-            Get-ChildItem -Path $ws -Directory | ForEach-Object {
-              $siblingName = $_.Name
-              if ($siblingName -ne "codetracer") {
-                $target = $_.FullName
-                $junctionPath = Join-Path $parentWs $siblingName
-                if (-not (Test-Path -LiteralPath $junctionPath)) {
-                  Write-Host "Creating junction: $junctionPath -> $target"
-                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
-                }
-              }
-            }
-            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
-              $siblingName = $_.Name
-              if ($siblingName -ne (Split-Path -Leaf $ws) -and $siblingName -ne "codetracer") {
-                $target = $_.FullName
-                $junctionPath = Join-Path $ws $siblingName
-                if (-not (Test-Path -LiteralPath $junctionPath)) {
-                  Write-Host "Creating reverse junction: $junctionPath -> $target"
-                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
-                }
+            # Only junction actual sibling repository directories, NOT subdirectories of this repo
+            $siblingNames = @("reprobuild", "reprobuild-llm-agent-packages", "reprobuild-packages", "reprobuild-scoop-packages")
+            foreach ($s in $siblingNames) {
+              $pTarget = Join-Path $parentWs $s
+              $wTarget = Join-Path $ws $s
+              if ((Test-Path -LiteralPath $pTarget) -and -not (Test-Path -LiteralPath $wTarget)) {
+                Write-Host "Creating reverse junction: $wTarget -> $pTarget"
+                New-Item -ItemType Junction -Path $wTarget -Target $pTarget -ErrorAction SilentlyContinue | Out-Null
+              } elseif ((Test-Path -LiteralPath $wTarget) -and -not (Test-Path -LiteralPath $pTarget)) {
+                Write-Host "Creating junction: $pTarget -> $wTarget"
+                New-Item -ItemType Junction -Path $pTarget -Target $wTarget -ErrorAction SilentlyContinue | Out-Null
               }
             }
 
@@ -1489,7 +1505,7 @@ jobs:
 
       - name: Install JS dependencies
         shell: bash
-        run: dev-exec yarn install --immutable
+        run: node .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
         shell: bash
@@ -1606,26 +1622,17 @@ jobs:
             &$removeDir (Join-Path $parentWs "codetracer")
             &$removeDir (Join-Path $ws "codetracer")
 
-            Get-ChildItem -Path $ws -Directory | ForEach-Object {
-              $siblingName = $_.Name
-              if ($siblingName -ne "codetracer") {
-                $target = $_.FullName
-                $junctionPath = Join-Path $parentWs $siblingName
-                if (-not (Test-Path -LiteralPath $junctionPath)) {
-                  Write-Host "Creating junction: $junctionPath -> $target"
-                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
-                }
-              }
-            }
-            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
-              $siblingName = $_.Name
-              if ($siblingName -ne (Split-Path -Leaf $ws) -and $siblingName -ne "codetracer") {
-                $target = $_.FullName
-                $junctionPath = Join-Path $ws $siblingName
-                if (-not (Test-Path -LiteralPath $junctionPath)) {
-                  Write-Host "Creating reverse junction: $junctionPath -> $target"
-                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
-                }
+            # Only junction actual sibling repository directories, NOT subdirectories of this repo
+            $siblingNames = @("reprobuild", "reprobuild-llm-agent-packages", "reprobuild-packages", "reprobuild-scoop-packages")
+            foreach ($s in $siblingNames) {
+              $pTarget = Join-Path $parentWs $s
+              $wTarget = Join-Path $ws $s
+              if ((Test-Path -LiteralPath $pTarget) -and -not (Test-Path -LiteralPath $wTarget)) {
+                Write-Host "Creating reverse junction: $wTarget -> $pTarget"
+                New-Item -ItemType Junction -Path $wTarget -Target $pTarget -ErrorAction SilentlyContinue | Out-Null
+              } elseif ((Test-Path -LiteralPath $wTarget) -and -not (Test-Path -LiteralPath $pTarget)) {
+                Write-Host "Creating junction: $pTarget -> $wTarget"
+                New-Item -ItemType Junction -Path $pTarget -Target $wTarget -ErrorAction SilentlyContinue | Out-Null
               }
             }
 
@@ -1658,7 +1665,7 @@ jobs:
 
       - name: Install JS dependencies
         shell: bash
-        run: dev-exec yarn install --immutable
+        run: node .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
         shell: bash
@@ -1818,7 +1825,16 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --delete-older-than 1d || true
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Download Linux CLI packages
         uses: actions/download-artifact@v4
