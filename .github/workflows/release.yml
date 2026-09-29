@@ -90,6 +90,8 @@ env:
   AH_NIX_ENV_REENTERED: "1"
   IN_NIX_SHELL: "impure"
   ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+  NODE_OPTIONS: "--dns-result-order=ipv4first"
+
 
 jobs:
   # --------------------------------------------------------------------------
@@ -573,7 +575,17 @@ jobs:
           df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Install dependencies
-        run: yarn install --inline-builds
+        run: |
+          if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+            if [[ -n "${NIX_SSL_CERT_FILE:-}" ]]; then
+              export SSL_CERT_FILE="${NIX_SSL_CERT_FILE}"
+            elif [[ -f "/etc/ssl/certs/ca-certificates.crt" ]]; then
+              export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+            elif [[ -f "/etc/ssl/certs/ca-bundle.crt" ]]; then
+              export SSL_CERT_FILE="/etc/ssl/certs/ca-bundle.crt"
+            fi
+          fi
+          yarn install --inline-builds
 
       - name: Build Electron Linux arm64 packages
         run: just build-electron-linux-arm64
@@ -1530,7 +1542,7 @@ jobs:
 
       - name: Install JS dependencies
         shell: bash
-        run: node .yarn/releases/yarn-4.13.0.cjs install --immutable
+        run: dev-exec node .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
         shell: bash
@@ -1690,7 +1702,7 @@ jobs:
 
       - name: Install JS dependencies
         shell: bash
-        run: node .yarn/releases/yarn-4.13.0.cjs install --immutable
+        run: dev-exec node .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
         shell: bash
