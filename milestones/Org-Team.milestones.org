@@ -587,22 +587,24 @@
       variants carrying the same information; the lint was not allowed, its
       threshold was not raised, and it is landed on platform =dev= by ordinary
       fast-forward. Product =dev= then advanced its own committed superproject
-      gitlink to =6aa6ab94d0cdd1da6a8b03490691753296a84ab4=, the signed TPWI M9
-      merge (platform PR #44), and later (product =6916b6d91=, TPWI M13) to
+      gitlink past the signed TPWI M9 merge =4ba5915= (platform PR #44) to
+      =6aa6ab94d0cdd1da6a8b03490691753296a84ab4= (the unsigned =ethereum_ssz=
+      lock commit, ten commits past =6101299=), and later (product
+      =6916b6d91=, TPWI M13) to
       =7f7431afd23b51b8ebb02e425faaafc652e04109=, which strictly descends from
       =6aa6ab94d= by one commit (M13 embed SDK contract) and, like M9, touches
       neither =Cargo.toml= nor =Cargo.lock=, so both repairs above are carried
       forward unchanged: the SQLx-core pin is still
       =9227e4d9=, there is zero =166dbaa9= in either lockfile, and no
-      superproject crate returns to =0.5.0=. That product commit moved the
+      superproject crate returns to =0.5.0=. The =4ba5915= bump moved the
       gitlink alone and left =flake.lock= and the identity contracts behind at
-      =d3cdff674=, so this change reconciles them onto the gitlink product
-      =dev= already records rather than moving the pin itself. =6916b6d91=
-      repeated that split (gitlink at =7f7431afd=, =flake.lock= and the identity
-      contracts at =6aa6ab94d=), and =02da6dde8= / =60a023c56= advanced the
-      gitlink again to =1d53feb3a= (three signed-context team-management
-      commits, again touching neither =Cargo.toml= nor =Cargo.lock=) without
-      moving the lock, which failed the platform source-identity check in every
+      =d3cdff674=; =380c9da58= reconciled them onto that gitlink rather than
+      moving the pin itself, and =11be553f3= moved gitlink and lock to
+      =6aa6ab94d= together. =6916b6d91= repeated the split (gitlink at
+      =7f7431afd=, =flake.lock= and the identity contracts at =6aa6ab94d=), and
+      =02da6dde8=, =60a023c56= and =fe6aa9cfc= advanced the gitlink again to
+      =1d53feb3a= (three signed-context team-management commits, again
+      touching neither =Cargo.toml= nor =Cargo.lock=) without moving the lock, which failed the platform source-identity check in every
       Nix CI build; the dev stabilization change reconciles them onto
       =1d53feb3a= the same way. The product
       =flake.lock= and the committed superproject gitlink record that exact
