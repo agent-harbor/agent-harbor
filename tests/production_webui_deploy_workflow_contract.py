@@ -404,7 +404,7 @@ def validate_mode_truth_table() -> None:
                             "recovery dispatch did not enter only the reject mode",
                         )
 
-    for event_name in ("pull_request", "workflow_run"):
+    for event_name in ("pull_request", "merge_group", "workflow_run"):
         deploy_guard = event_name != "workflow_dispatch" or False
         non_production_guard = event_name != "workflow_dispatch" or False
         # The exact deploy guards short-circuit on the event name, independently
@@ -425,10 +425,17 @@ def validate(workflow_text: str, reusable_text: str) -> None:
 
     triggers = workflow.get("on", {})
     require(
-        set(triggers) == {"pull_request", "workflow_dispatch", "workflow_run"},
-        "existing PR, dispatch, and workflow-run triggers must remain enabled",
+        set(triggers)
+        == {"pull_request", "merge_group", "workflow_dispatch", "workflow_run"},
+        "existing PR, merge-queue, dispatch, and workflow-run triggers must remain enabled",
     )
     require(triggers["pull_request"] == {"branches": ["dev"]}, "PR trigger changed")
+    # The deploy-site checks are required on `dev`, which merges through a
+    # merge queue; without this trigger every queued PR waits forever.
+    require(
+        triggers["merge_group"] == {"types": ["checks_requested"]},
+        "merge-queue trigger changed",
+    )
     require(
         triggers["workflow_run"]
         == {"workflows": ["CI"], "types": ["completed"], "branches": ["dev", "**"]},

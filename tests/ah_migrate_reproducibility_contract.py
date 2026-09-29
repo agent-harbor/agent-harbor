@@ -257,6 +257,13 @@ def validate_workflow(text: str) -> None:
         branches == ["dev"],
         "workflow: Nix pull-request gate must target exactly the active dev mainline",
     )
+    # Build devshell / Build package are required checks on `dev`, which merges
+    # through a merge queue: the workflow must report on merge_group commits.
+    merge_group = triggers.get("merge_group")
+    require(
+        merge_group == {"types": ["checks_requested"]},
+        "workflow: Nix gate must run on merge_group checks_requested",
+    )
 
     jobs = workflow.get("jobs")
     require(isinstance(jobs, dict), "workflow: jobs must be a mapping")

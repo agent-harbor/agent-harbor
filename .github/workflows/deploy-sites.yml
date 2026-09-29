@@ -8,6 +8,14 @@ on:
   pull_request:
     branches: [dev]
 
+  # `dev` merges through a GitHub merge queue, and the three deploy-site
+  # checks are required there. `workflow_run` cannot supply them: its check
+  # runs attach to the default branch head, not to the queue's merge commit.
+  # A merge_group run builds and deploys a Cloudflare Pages *preview* for the
+  # `gh-readonly-queue/...` ref; production stays on its explicit dispatch.
+  merge_group:
+    types: [checks_requested]
+
   # Enable option to manually run the action:
   workflow_dispatch:
     inputs:
