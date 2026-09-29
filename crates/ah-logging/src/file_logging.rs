@@ -419,6 +419,26 @@ impl ManagedDirectory {
         use std::os::unix::fs::OpenOptionsExt;
         use std::path::Component;
 
+        // On macOS, /tmp, /var, and /etc are root symlinks to /private/tmp,
+        // /private/var, and /private/etc. Resolve the system prefix so
+        // openat's O_NOFOLLOW directory walk does not fail with ENOTDIR on
+        // standard system locations.
+        #[cfg(target_os = "macos")]
+        let resolved_path;
+        #[cfg(target_os = "macos")]
+        let path = if path.starts_with("/tmp") || path.starts_with("/var") || path.starts_with("/etc") {
+            let mut prefix = PathBuf::from("/private");
+            if let Ok(rel) = path.strip_prefix("/") {
+                prefix.push(rel);
+                resolved_path = prefix;
+                &resolved_path
+            } else {
+                path
+            }
+        } else {
+            path
+        };
+
         let anchor_path = if path.is_absolute() {
             Path::new("/")
         } else {
