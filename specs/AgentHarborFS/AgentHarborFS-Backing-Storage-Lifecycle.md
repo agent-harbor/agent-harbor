@@ -433,10 +433,10 @@ Before this section existed, neither held on Windows: the interpose sandbox back
 
 `<base>` is chosen by `backstore_placement_for_workspace` ([AgentHarborFS-Core.md](AgentHarborFS-Core.md) placement rules; `AH_AGENTHARBORFS_BACKSTORE_BASE` overrides). Current owners:
 
-| Owner | `<name>` |
-| --- | --- |
-| `ah agent sandbox` on Windows (interpose daemon) | `interpose-sessions/agentharborfs-interpose-backstore-<token>` |
-| `agentharborfs-winfsp-host` without `--backstore-root` | `<workspace-leaf>-<hash>.host-<token>` |
+| Owner                                                  | `<name>`                                                       |
+| ------------------------------------------------------ | -------------------------------------------------------------- |
+| `ah agent sandbox` on Windows (interpose daemon)       | `interpose-sessions/agentharborfs-interpose-backstore-<token>` |
+| `agentharborfs-winfsp-host` without `--backstore-root` | `<workspace-leaf>-<hash>.host-<token>`                         |
 
 An explicit `--backstore-root` (or `AH_AGENTHARBORFS_BACKSTORE_ROOT`) belongs to whoever supplied it: it is used verbatim, unleased, and never removed.
 
@@ -446,10 +446,10 @@ Every process using `<name>/` holds `<name>.lease` open with a **shared advisory
 
 Implementation: `crates/agentharborfs-core/src/session_backstore.rs`.
 
-- **Create.** The lease is created (`create_new`) and locked *before* the directory exists; after locking, the creator re-checks that the lease name still exists (a sweep may have reclaimed the unlocked file in the instant between creation and locking) and only then creates the directory. A directory is never created without a live lease.
+- **Create.** The lease is created (`create_new`) and locked _before_ the directory exists; after locking, the creator re-checks that the lease name still exists (a sweep may have reclaimed the unlocked file in the instant between creation and locking) and only then creates the directory. A directory is never created without a live lease.
 - **Attach.** Every other process that will use the backstore — `agentharborfs-daemon --backstore-lease <lease>` — takes its own shared lock and then verifies the directory still exists. It refuses to run if either step fails, so it can never recreate a directory a sweep has just removed.
 - **Teardown.** The owner, after stopping every process it started against the backstore, releases its shared lock and takes the lease exclusively (retrying briefly, since lock release on process exit is asynchronous). Only if that succeeds is the directory removed, retrying for a bounded time through handles of just-terminated processes; the lease file is removed **last**, while still held exclusively. If the lease is still held by someone else, or removal cannot finish, the directory is left leased-but-unlocked for the next sweep.
-- **Sweep.** For every `*.lease` in a directory, a sweep takes the lock exclusively *without blocking*. Held: the backstore is live and is not touched. Acquired: the directory, then the lease, are removed. A sweep never touches a directory that has no lease — it may belong to a build that predates leases and is still running.
+- **Sweep.** For every `*.lease` in a directory, a sweep takes the lock exclusively _without blocking_. Held: the backstore is live and is not touched. Acquired: the directory, then the lease, are removed. A sweep never touches a directory that has no lease — it may belong to a build that predates leases and is still running.
 
 ### Who sweeps
 
@@ -461,7 +461,7 @@ A killed session's backstore is therefore reclaimed by the next start, and a liv
 
 ### Keeping the owner's processes from outliving it (Windows)
 
-A lease held by an orphan is — correctly — never reclaimed, so the owner must not leave orphans: `ah` puts `agentharborfs-daemon` in a kill-on-close Job object it owns, and drains the sandbox job (waits for every member *process object*, which is signalled only after its handles are closed) before tearing the backstore down. See [Local-Sandboxing-on-Windows.md § 4.3 and § 10.3](../Sandboxing/Local-Sandboxing-on-Windows.md#103-session-backstore-lifecycle).
+A lease held by an orphan is — correctly — never reclaimed, so the owner must not leave orphans: `ah` puts `agentharborfs-daemon` in a kill-on-close Job object it owns, and drains the sandbox job (waits for every member _process object_, which is signalled only after its handles are closed) before tearing the backstore down. See [Local-Sandboxing-on-Windows.md § 4.3 and § 10.3](../Sandboxing/Local-Sandboxing-on-Windows.md#103-session-backstore-lifecycle).
 
 ### Not yet covered
 

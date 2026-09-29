@@ -752,15 +752,15 @@ host — proven to fail against a pre-fix shim.
 > identity of a drive it knows about. Two aliasing mechanisms onto the same
 > volume are not yet covered and need their own change:
 >
-> * **A second drive letter that aliases the workspace volume**, created
+> - **A second drive letter that aliases the workspace volume**, created
 >   _inside_ the sandbox with `subst` / `DefineDosDevice` (e.g. `subst
->   W: D:\`). `W:` is a fresh symlink in the process's own device map that the
+W: D:\`). `W:` is a fresh symlink in the process's own device map that the
 >   launcher never redirected and no published identity names, so a workspace
 >   path spelled `W:\<ws>\x` is classified as an out-of-workspace drive. The
 >   general fix is to key classification on the resolved **(volume identity,
 >   volume-relative path)** of _every_ drive letter, resolving unknown letters
 >   through the process's live device map at classification time.
-> * **Mount points / directory junctions onto the workspace volume.** A
+> - **Mount points / directory junctions onto the workspace volume.** A
 >   reparse point whose target is inside the workspace is followed by the
 >   kernel, not the lexical classifier; § 5.6 already lists junctions and
 >   symlinks as an aliasing mechanism the short-name rule does not resolve, and
@@ -928,10 +928,10 @@ Notes:
 
 Every AgentHarborFS session on Windows writes its upper layer into a HostFs **session backstore** under the backstore base chosen by `backstore_placement_for_workspace` (`<workspace-volume>\AgentHarbor\agentharborfs-backstores` when that volume can clone, else the per-user cache directory; `AH_AGENTHARBORFS_BACKSTORE_BASE` overrides):
 
-| Owner | Location |
-| --- | --- |
+| Owner                                                                            | Location                                                              |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | `ah agent sandbox` (the interpose daemon of every Windows AgentHarborFS session) | `<base>\interpose-sessions\agentharborfs-interpose-backstore-<token>` |
-| `agentharborfs-winfsp-host` without `--backstore-root` | `<base>\<workspace-leaf>-<hash>.host-<token>` |
+| `agentharborfs-winfsp-host` without `--backstore-root`                           | `<base>\<workspace-leaf>-<hash>.host-<token>`                         |
 
 A backstore is **process-scoped state**: its content blobs are named from an in-memory counter and all of its metadata lives in the owning `FsCore`, so nothing can use it after its processes are gone. Its lifecycle is therefore tied to theirs by a lease, specified in [AgentHarborFS-Backing-Storage-Lifecycle.md § 7](../AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md#7-session-backstore-lifecycle):
 

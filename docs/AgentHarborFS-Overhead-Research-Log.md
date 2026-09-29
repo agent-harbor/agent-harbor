@@ -3535,16 +3535,16 @@ what it must.
 
 #### 3. Coverage: every creation path, covered or documented
 
-| creation path | in reach of shim/launcher? | status |
-| --- | --- | --- |
-| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked | **gated** (the measured escape) |
-| `CreateProcessAsUserW` / `AsUserA` | yes — hooked (no injection, but gated) | **gated** (terminate foreign; these paths were passthrough before) |
-| First sandboxed process (`run_in_job_object_*`, `launcher.rs`) | yes — launcher | **gated** |
-| Top-level program that is itself foreign / a 32-bit launcher stub | yes — `ah-cli` | already handled (`sandbox_shim_injection_blocker`, stub resolution) |
-| `WinExec` / `ShellExecute[Ex]` | funnels through `CreateProcess*` **in the calling process** | **gated** (via the hooks) |
-| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child) | not by arch — the child is the right machine | **documented gap** (resume_hook; unrelated to bitness) |
-| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`) | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
-| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented |
+| creation path                                                               | in reach of shim/launcher?                                                                                                                                   | status                                                                                            |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked                                                                                                                                                 | **gated** (the measured escape)                                                                   |
+| `CreateProcessAsUserW` / `AsUserA`                                          | yes — hooked (no injection, but gated)                                                                                                                       | **gated** (terminate foreign; these paths were passthrough before)                                |
+| First sandboxed process (`run_in_job_object_*`, `launcher.rs`)              | yes — launcher                                                                                                                                               | **gated**                                                                                         |
+| Top-level program that is itself foreign / a 32-bit launcher stub           | yes — `ah-cli`                                                                                                                                               | already handled (`sandbox_shim_injection_blocker`, stub resolution)                               |
+| `WinExec` / `ShellExecute[Ex]`                                              | funnels through `CreateProcess*` **in the calling process**                                                                                                  | **gated** (via the hooks)                                                                         |
+| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child)            | not by arch — the child is the right machine                                                                                                                 | **documented gap** (resume_hook; unrelated to bitness)                                            |
+| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler                | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`)                                                                              | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
+| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting                         | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented                                                   |
 
 The gaps are the same direct-`Nt*`/unhooked-code residue § 1–2 of the spec
 already accept for interpose mode; they are recorded precisely in the spec's new
@@ -3599,7 +3599,7 @@ image so the need is visible.
   x64-under-ARM64-emulation → confinable; UNKNOWN host → foreign),
   `effective_machine_prefers_emulated_then_native`, `machine_labels_…`,
   `host_machine_is_a_concrete_machine_on_supported_targets`. `cargo test -p
-  ah-win-image`: 17/17.
+ah-win-image`: 17/17.
 - **Shim** — `windows::process_arch::tests::only_confinable_is_allowed_to_run`
   passes; the shim lib builds clean (release).
 - **e2e** — `e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked`
@@ -3648,14 +3648,14 @@ workspace object and prints every name-returning API's answer, run under the
    backstore path. Measured answers, before this change, for
    `<ws>\sub\probe.c` (an untouched lower file):
 
-   | API                                                         | answer (pre-fix)                                                        |
-   | ----------------------------------------------------------- | ---------------------------------------------------------------------- |
-   | `GetFinalPathNameByHandleW` `VOLUME_NAME_DOS`               | `\\?\D:\…\sub\probe.c` (already rewritten by `handle_hooks` — correct)  |
-   | `…` `VOLUME_NAME_GUID` / `VOLUME_NAME_NT`                   | `\\?\Volume{…}\…\sub\probe.c` / `\Device\…\…\sub\probe.c` (workspace — ok) |
-   | `GetFileInformationByHandleEx` `FileNameInfo` / `FileNormalizedNameInfo` | **`\AgentHarbor\…\BS-x\sub\probe.c`**                     |
-   | `NtQueryInformationFile` `FileNameInformation` / `FileNormalizedNameInformation` / `FileAllInformation` | **the same backstore path** |
-   | `NtQueryObject` `ObjectNameInformation`                     | **`\Device\HarddiskVolume7\AgentHarbor\…\BS-x\sub\probe.c`**            |
-   | `GetMappedFileNameW` (`NtQueryVirtualMemory` mapped-name)   | **the same `\Device\…` backstore path**                                |
+   | API                                                                                                     | answer (pre-fix)                                                           |
+   | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+   | `GetFinalPathNameByHandleW` `VOLUME_NAME_DOS`                                                           | `\\?\D:\…\sub\probe.c` (already rewritten by `handle_hooks` — correct)     |
+   | `…` `VOLUME_NAME_GUID` / `VOLUME_NAME_NT`                                                               | `\\?\Volume{…}\…\sub\probe.c` / `\Device\…\…\sub\probe.c` (workspace — ok) |
+   | `GetFileInformationByHandleEx` `FileNameInfo` / `FileNormalizedNameInfo`                                | **`\AgentHarbor\…\BS-x\sub\probe.c`**                                      |
+   | `NtQueryInformationFile` `FileNameInformation` / `FileNormalizedNameInformation` / `FileAllInformation` | **the same backstore path**                                                |
+   | `NtQueryObject` `ObjectNameInformation`                                                                 | **`\Device\HarddiskVolume7\AgentHarbor\…\BS-x\sub\probe.c`**               |
+   | `GetMappedFileNameW` (`NtQueryVirtualMemory` mapped-name)                                               | **the same `\Device\…` backstore path**                                    |
 
    The census's backstore rows are these answers being _used_: a program that
    calls one of them and then re-opens by the returned name touches the
@@ -3725,11 +3725,11 @@ Neither is benign; both are fixed at the source.
 
 `PROVED` by the probe, same workload, fixed vs pre-fix release shim:
 
-| answer for `<ws>\sub\probe.c`                     | pre-fix                                  | this change            |
-| ------------------------------------------------- | ---------------------------------------- | ---------------------- |
-| `NtQIF(FileName/Normalized/All)`, `GFIBHEx(both)` | `\AgentHarbor\…\BS-x\sub\probe.c`        | `\<ws>\sub\probe.c`    |
-| `NtQueryObject`, `GetMappedFileNameW`             | `\Device\…\AgentHarbor\…\BS-x\sub\probe.c` | `\Device\…\<ws>\sub\probe.c` |
-| `GetCurrentDirectoryW` from a backstore cwd (net OFF) | `D:\AgentHarbor\…\BS-x\newdir\inner`  | `D:\<ws>\newdir\inner` |
+| answer for `<ws>\sub\probe.c`                         | pre-fix                                    | this change                  |
+| ----------------------------------------------------- | ------------------------------------------ | ---------------------------- |
+| `NtQIF(FileName/Normalized/All)`, `GFIBHEx(both)`     | `\AgentHarbor\…\BS-x\sub\probe.c`          | `\<ws>\sub\probe.c`          |
+| `NtQueryObject`, `GetMappedFileNameW`                 | `\Device\…\AgentHarbor\…\BS-x\sub\probe.c` | `\Device\…\<ws>\sub\probe.c` |
+| `GetCurrentDirectoryW` from a backstore cwd (net OFF) | `D:\AgentHarbor\…\BS-x\newdir\inner`       | `D:\<ws>\newdir\inner`       |
 
 And on the small deterministic workload (a `gcc` compile-and-link plus MSYS2
 `git status`/`git fetch` in nested directories, § 5.8 net ON, dedicated host,
@@ -3792,8 +3792,8 @@ not fixed in this change.
   (`AGENTHARBORFS_INTERPOSE_SHIM_PATH` = the `ad0256fa9` build) it **fails**:
   "34 name-API answer(s) named the interpose backstore". With the fix, passes.
 - Windows AgentHarborFS e2e suite (`sandbox_workspace_agentharborfs_windows`
-  + `sandbox_path_classes`): **56/56, 0 skipped** (was 54/54), including the
-  escape-census test and the parent-relative materialisation test.
+  - `sandbox_path_classes`): **56/56, 0 skipped** (was 54/54), including the
+    escape-census test and the parent-relative materialisation test.
 
 #### Corrections to earlier entries
 
@@ -3858,13 +3858,13 @@ registered — the plain `\Device\HarddiskVolumeN\...` and `\??\Volume{...}\...`
 but not the wrappers a caller can stack in front of them, nor the volume-GUID
 form in the posture where no launcher identity is published.
 
-| spelling (of a workspace file)                                   | net ON (default) | net OFF | mechanism |
-| ---------------------------------------------------------------- | ---------------- | ------- | --------- |
-| `\??\Volume{...}\<ws>\x`, `\\?\Volume{...}\<ws>\x`                | mediated (1)     | **HOST**| GUID identity published only under net ON (47f7a9df3) |
-| `\Device\HarddiskVolumeN\<ws>\x` (root-less NT via `NtCreateFile`)| mediated (1)     | mediated (2)| device form covered both postures |
-| `\\?\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`                   | **HOST**         | **HOST**| `GLOBALROOT\` wrapper never peeled |
-| `\??\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`                   | **HOST**         | **HOST**| same |
-| `\\.\Volume{...}\<ws>\x`                                          | mediated (3)     | **HOST**| `\\.\` reaches `\??\Volume{...}` at the NT layer under net ON |
+| spelling (of a workspace file)                                     | net ON (default) | net OFF      | mechanism                                                     |
+| ------------------------------------------------------------------ | ---------------- | ------------ | ------------------------------------------------------------- |
+| `\??\Volume{...}\<ws>\x`, `\\?\Volume{...}\<ws>\x`                 | mediated (1)     | **HOST**     | GUID identity published only under net ON (47f7a9df3)         |
+| `\Device\HarddiskVolumeN\<ws>\x` (root-less NT via `NtCreateFile`) | mediated (1)     | mediated (2) | device form covered both postures                             |
+| `\\?\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`                     | **HOST**         | **HOST**     | `GLOBALROOT\` wrapper never peeled                            |
+| `\??\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`                     | **HOST**         | **HOST**     | same                                                          |
+| `\\.\Volume{...}\<ws>\x`                                           | mediated (3)     | **HOST**     | `\\.\` reaches `\??\Volume{...}` at the NT layer under net ON |
 
 (1) via the launcher-published `AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES`.
 (2) via the in-process `QueryDosDeviceW("D:")` fallback (drive un-redirected under net OFF).
@@ -3928,14 +3928,14 @@ blacklisted host file unchanged. Against a pre-fix shim
 `global??\` literal) the test **fails with 17 violations**; with the fix it
 passes. Measured outcome per spelling (the table in § 1 is this measurement):
 
-| spelling            | pre-fix, net ON | pre-fix, net OFF | fixed, both |
-| ------------------- | --------------- | ---------------- | ----------- |
-| `VOL_GUID` (`\\?\Volume{…}`)          | mediated | **HOST** | mediated |
-| `DOT_VOL` (`\\.\Volume{…}`)           | mediated | **HOST** | mediated |
-| `NT_QQ_VOL` (`\??\Volume{…}`, NtCreateFile) | mediated | **HOST** | mediated |
-| `GLOBALROOT_DEV` (`\\?\GLOBALROOT\Device\…`) | **HOST** | **HOST** | mediated |
-| `NT_DEV` (`\Device\…`, NtCreateFile)  | mediated | mediated | mediated |
-| `NT_GLOBALROOT_DEV` (`\??\GLOBALROOT\Device\…`, NtCreateFile) | **HOST** | **HOST** | mediated |
+| spelling                                                      | pre-fix, net ON | pre-fix, net OFF | fixed, both |
+| ------------------------------------------------------------- | --------------- | ---------------- | ----------- |
+| `VOL_GUID` (`\\?\Volume{…}`)                                  | mediated        | **HOST**         | mediated    |
+| `DOT_VOL` (`\\.\Volume{…}`)                                   | mediated        | **HOST**         | mediated    |
+| `NT_QQ_VOL` (`\??\Volume{…}`, NtCreateFile)                   | mediated        | **HOST**         | mediated    |
+| `GLOBALROOT_DEV` (`\\?\GLOBALROOT\Device\…`)                  | **HOST**        | **HOST**         | mediated    |
+| `NT_DEV` (`\Device\…`, NtCreateFile)                          | mediated        | mediated         | mediated    |
+| `NT_GLOBALROOT_DEV` (`\??\GLOBALROOT\Device\…`, NtCreateFile) | **HOST**        | **HOST**         | mediated    |
 
 **The blacklist was bypassed too, and not only for reads.** Pre-fix, the
 blacklisted file was _read_ (its contents printed in the sandbox) and
