@@ -24,7 +24,9 @@ fn detect_current_dll_path() -> Option<CString> {
     const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
 
     let mut module: HMODULE = std::ptr::null_mut();
-    let address = detect_current_dll_path as usize as *const u16;
+    // Cast through `*const ()` first: a direct fn-item-to-integer cast is
+    // rejected by the `function_casts_as_integer` lint.
+    let address = detect_current_dll_path as *const () as usize as *const u16;
     let ok = unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
