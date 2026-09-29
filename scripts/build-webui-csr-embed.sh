@@ -19,6 +19,12 @@ if [[ -z "${SSL_CERT_FILE:-}" ]]; then
   fi
 fi
 
+if [[ -z "${NODE_OPTIONS:-}" ]]; then
+  export NODE_OPTIONS="--dns-result-order=ipv4first"
+elif [[ "${NODE_OPTIONS}" != *"--dns-result-order=ipv4first"* ]]; then
+  export NODE_OPTIONS="--dns-result-order=ipv4first ${NODE_OPTIONS}"
+fi
+
 (cd webui/app && yarn install --mode=skip-build && bash scripts/build-csr.sh)
 
 # Fail loudly if the CSR build did not produce a usable bundle. Without this the

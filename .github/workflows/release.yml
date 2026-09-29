@@ -404,6 +404,16 @@ jobs:
     runs-on: eph-linux-arm64
 
     steps:
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+            echo 1 | sudo tee "$f" >/dev/null || true
+          done
+          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
+          sudo ip -6 route flush default || true
+
       # The `platform` workspace (required by `yarn install --immutable`, which the
       # WebUI CSR embed runs) lives in an internal org submodule the default
       # GITHUB_TOKEN cannot clone. Mint a CI Token Provider app token so checkout
@@ -420,12 +430,6 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
-
-      - name: Disable IPv6 (Tart VM NAT workaround)
-        run: |
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
-          sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1 || true
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -551,6 +555,16 @@ jobs:
     runs-on: eph-linux-arm64
 
     steps:
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+            echo 1 | sudo tee "$f" >/dev/null || true
+          done
+          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
+          sudo ip -6 route flush default || true
+
       # `yarn install` needs the internal `platform` submodule workspace; mint a
       # CI Token Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
@@ -565,12 +579,6 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
-
-      - name: Disable IPv6 (Tart VM NAT workaround)
-        run: |
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
-          sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1 || true
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -750,6 +758,16 @@ jobs:
       packages: write
 
     steps:
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+            echo 1 | sudo tee "$f" >/dev/null || true
+          done
+          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
+          sudo ip -6 route flush default || true
+
       # The WebUI build runs `yarn install`, which needs the internal `platform`
       # submodule workspace; mint a CI Token Provider app token so checkout can
       # clone it (default token cannot).
@@ -765,12 +783,6 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
-
-      - name: Disable IPv6 (Tart VM NAT workaround)
-        run: |
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
-          sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1 || true
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -1559,7 +1571,7 @@ jobs:
 
       - name: Install JS dependencies
         shell: bash
-        run: dev-exec node .yarn/releases/yarn-4.13.0.cjs install --immutable
+        run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
         shell: bash
@@ -1715,11 +1727,14 @@ jobs:
               "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
               "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             }
+
+            # Disable IPv6 on Windows ARM64 (QEMU HVF on macOS NAT drops outbound IPv6 packets)
+            Disable-NetAdapterBinding -Name * -ComponentId ms_tcpip6 -ErrorAction SilentlyContinue
           }
 
       - name: Install JS dependencies
         shell: bash
-        run: dev-exec node .yarn/releases/yarn-4.13.0.cjs install --immutable
+        run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
         shell: bash
