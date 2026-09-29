@@ -426,18 +426,19 @@ impl ManagedDirectory {
         #[cfg(target_os = "macos")]
         let resolved_path;
         #[cfg(target_os = "macos")]
-        let path = if path.starts_with("/tmp") || path.starts_with("/var") || path.starts_with("/etc") {
-            let mut prefix = PathBuf::from("/private");
-            if let Ok(rel) = path.strip_prefix("/") {
-                prefix.push(rel);
-                resolved_path = prefix;
-                &resolved_path
+        let path =
+            if path.starts_with("/tmp") || path.starts_with("/var") || path.starts_with("/etc") {
+                let mut prefix = PathBuf::from("/private");
+                if let Ok(rel) = path.strip_prefix("/") {
+                    prefix.push(rel);
+                    resolved_path = prefix;
+                    &resolved_path
+                } else {
+                    path
+                }
             } else {
                 path
-            }
-        } else {
-            path
-        };
+            };
 
         let anchor_path = if path.is_absolute() {
             Path::new("/")
