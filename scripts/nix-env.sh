@@ -70,9 +70,6 @@ if [[ -z "${SSL_CERT_FILE:-}" ]]; then
   fi
 fi
 
-export NODE_OPTIONS="--dns-result-order=ipv4first ${NODE_OPTIONS:-}"
-
-
 if [[ -n "${IN_NIX_SHELL:-}" ]] || [[ -n "${CI:-}" ]]; then
   export AH_DEV_MODE=1
   if [[ -z "${CI:-}" ]] &&

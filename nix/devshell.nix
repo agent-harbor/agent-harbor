@@ -704,7 +704,6 @@
         export AH_DEV_MODE=1
         export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
         export NIX_SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-        export NODE_OPTIONS="--dns-result-order=ipv4first ''${NODE_OPTIONS:-}"
 
         # Local-Docs: canonical docsets directory shared by Zeal and dasht
         export DASHT_DOCSETS_DIR="$HOME/.local/share/Zeal/Zeal/docsets"
@@ -927,7 +926,6 @@
         shellHook = ''
           export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
           export NIX_SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-          export NODE_OPTIONS="--dns-result-order=ipv4first ''${NODE_OPTIONS:-}"
           export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
           mkdir -p "$CARGO_HOME"
         '';

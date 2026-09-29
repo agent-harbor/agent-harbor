@@ -90,7 +90,6 @@ env:
   AH_NIX_ENV_REENTERED: "1"
   IN_NIX_SHELL: "impure"
   ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-  NODE_OPTIONS: "--dns-result-order=ipv4first"
 
 
 jobs:
@@ -422,6 +421,12 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1 || true
+
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
@@ -560,6 +565,12 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
+
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1 || true
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -754,6 +765,12 @@ jobs:
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
+
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1 || true
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
