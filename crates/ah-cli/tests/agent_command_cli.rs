@@ -8,9 +8,12 @@
 //! tree, is dispatchable, and resolves the active session context from the
 //! environment (`AH_SESSION_ID`). No daemon required.
 
-use ah_cli::agent::command::{AhrFlusher, CommandCommands, SessionContext, SwitchOsArgs};
+use ah_cli::agent::command::{
+    AhrFlusher, CommandCommands, SessionContext, SwitchOsArgs, SwitchOsHandoff,
+};
 use ah_cli::{AgentCommands, Cli, Commands, Parser};
 use ah_domain_types::OperatingSystem;
+use ah_rest_api_contract::{SwitchOsRequest, SwitchOsResponse};
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Mutex;
@@ -77,8 +80,42 @@ impl AhrFlusher for SeenFlusher {
     }
 }
 
-/// `switch-os` resolves the active session context and drives the synchronous
-/// flush against the resolved session before reaching the (M1) handoff seam.
+/// A handoff double that records the requests it is handed.
+#[derive(Default)]
+struct SeenHandoff {
+    seen: Mutex<Vec<SwitchOsRequest>>,
+}
+
+#[async_trait]
+impl SwitchOsHandoff for SeenHandoff {
+    async fn request_handoff(
+        &self,
+        ctx: &SessionContext,
+        request: &SwitchOsRequest,
+    ) -> Result<SwitchOsResponse> {
+        self.seen.lock().unwrap().push(request.clone());
+        Ok(SwitchOsResponse {
+            session_id: ctx.session_id.clone(),
+            source_executor: request.source_executor.clone(),
+            target_os: request.target_os,
+            target_executor: request
+                .executor
+                .clone()
+                .unwrap_or_else(|| "server-selected".to_string()),
+            flushed_seq: request.flushed_seq,
+            target_lease_id: "lease-9".to_string(),
+            retired_source_lease_id: None,
+            preferred_host: None,
+            published_blobs: 0,
+            materialization: None,
+            continued: true,
+        })
+    }
+}
+
+/// `switch-os` resolves the active session context, drives the synchronous flush
+/// against the resolved session, and then requests the handoff carrying the
+/// acknowledged high-water-mark.
 #[tokio::test]
 async fn test_switch_os_resolves_active_session_context() {
     let ctx = SessionContext {
@@ -93,7 +130,11 @@ async fn test_switch_os_resolves_active_session_context() {
     let flusher = SeenFlusher {
         seen: Mutex::new(Vec::new()),
     };
-    let outcome = args.run_with_flusher(&ctx, &flusher).await.expect("switch-os flush completes");
+    let handoff = SeenHandoff::default();
+    let outcome = args
+        .run_with_flusher(&ctx, &flusher, &handoff)
+        .await
+        .expect("switch-os flush + handoff completes");
     assert_eq!(
         flusher.seen.lock().unwrap().as_slice(),
         &["active-session-7"]
@@ -102,6 +143,15 @@ async fn test_switch_os_resolves_active_session_context() {
     assert_eq!(outcome.target_os, OperatingSystem::Macos);
     assert_eq!(outcome.target_executor.as_deref(), Some("mac-mini-2"));
     assert_eq!(outcome.flushed_seq, 9);
+
+    // The handoff was requested against the resolved session, pinned to the
+    // requested executor, and carries the acked high-water-mark.
+    let seen = handoff.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "exactly one handoff request");
+    assert_eq!(seen[0].executor.as_deref(), Some("mac-mini-2"));
+    assert_eq!(seen[0].source_executor.as_deref(), Some("src-exec"));
+    assert_eq!(seen[0].flushed_seq, 9);
+    assert_eq!(outcome.handoff.target_executor, "mac-mini-2");
 }
 
 /// Session-context resolution reads `AH_SESSION_ID` from the environment and

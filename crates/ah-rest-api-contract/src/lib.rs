@@ -18,6 +18,7 @@ pub mod redaction;
 pub mod sharing;
 pub mod sudo;
 pub mod suggestions;
+pub mod switch_os;
 pub mod types;
 pub mod validation;
 
@@ -32,6 +33,9 @@ pub use link_map::{
 };
 pub use recording::*;
 pub use sudo::*;
+pub use switch_os::{
+    SwitchOsFence, SwitchOsFencedFile, SwitchOsMaterialization, SwitchOsRequest, SwitchOsResponse,
+};
 pub use types::*;
 
 /// Generate OpenAPI schema for the API contract types
@@ -455,7 +459,14 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             DomainApproval,
             DomainApprovalListResponse,
             ResolveDomainApprovalRequest,
-            ResolveDomainApprovalResponse
+            ResolveDomainApprovalResponse,
+            // Session-Leadership-Migration — POST /api/v1/sessions/{id}/switch-os
+            ah_domain_types::OperatingSystem,
+            switch_os::SwitchOsRequest,
+            switch_os::SwitchOsFence,
+            switch_os::SwitchOsFencedFile,
+            switch_os::SwitchOsResponse,
+            switch_os::SwitchOsMaterialization
         ))
     )]
     struct ApiDoc;

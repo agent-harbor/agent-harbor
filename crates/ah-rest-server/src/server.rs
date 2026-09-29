@@ -1283,6 +1283,11 @@ impl Server {
                 "/sessions/:id/delivery-operations/:operation_id/reconcile",
                 post(handlers::sessions::reconcile_session_delivery),
             )
+            // Session-leadership migration (`ah agent command switch-os`)
+            .route(
+                "/sessions/:id/switch-os",
+                post(handlers::switch_os::switch_os_session),
+            )
             .route(
                 "/sessions/:id/participants",
                 get(handlers::sessions::get_session_participants),

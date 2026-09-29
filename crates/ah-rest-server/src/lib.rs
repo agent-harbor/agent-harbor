@@ -105,6 +105,9 @@ pub mod switch_os;
 /// Session-Leadership-Migration M2 — content-addressed working-tree
 /// materialization on the target executor and session continuation.
 pub mod switch_os_materialize;
+/// Session-Leadership-Migration — the deployment-supplied boundaries that make
+/// `switch-os` reachable over REST (see [`handlers::switch_os`]).
+pub mod switch_os_wiring;
 /// Task-Orchestration-SDK M16 — the plan as a durable graph the server
 /// schedules, rather than a call stack in a Manager process that a restart
 /// loses.

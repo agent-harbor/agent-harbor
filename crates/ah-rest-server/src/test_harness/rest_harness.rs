@@ -85,14 +85,14 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, Some(backend), None).await
+        Self::start_inner(controller, config, Some(backend), None, None).await
     }
 
     pub async fn start_with_config(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
     ) -> Self {
-        Self::start_inner(controller, config, None, None).await
+        Self::start_inner(controller, config, None, None, None).await
     }
 
     /// Start a server whose local credentials REST API (Credential-Automation
@@ -114,7 +114,34 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, None, Some(credentials)).await
+        Self::start_inner(controller, config, None, Some(credentials), None).await
+    }
+
+    /// Start a server whose session-leadership-migration route
+    /// (`POST /api/v1/sessions/{id}/switch-os`) is backed by `switch_os`.
+    ///
+    /// Session-Leadership-Migration: the target-executor provisioning boundary,
+    /// the cross-host blob transport and the clean-clone seam are deployment
+    /// wiring, so a test installs them the same way production would — the
+    /// handoff orchestration, the content-addressed materialization and the
+    /// continuation all run for real against it.
+    pub async fn start_with_switch_os(
+        controller: Arc<dyn TaskController>,
+        switch_os: Arc<crate::switch_os_wiring::SwitchOsWiring>,
+    ) -> Self {
+        let acp_cfg = AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("valid ACP bind addr"),
+            ..AcpConfig::default()
+        };
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+            api_key: None,
+            enable_cors: true,
+            acp: acp_cfg,
+            ..ServerConfig::default()
+        };
+        Self::start_inner(controller, config, None, None, Some(switch_os)).await
     }
 
     async fn start_inner(
@@ -122,6 +149,7 @@ impl RestHarness {
         config: ServerConfig,
         onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
         credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
+        switch_os: Option<Arc<crate::switch_os_wiring::SwitchOsWiring>>,
     ) -> Self {
         let executor_presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
@@ -305,6 +333,7 @@ impl RestHarness {
             suggestion_notifier: None,
             share_meter: None,
             grantee_sso_gate: None,
+            switch_os,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

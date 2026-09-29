@@ -76,6 +76,9 @@ pub mod snapshots;
 pub mod starting_points;
 pub mod sudo_approvals;
 pub mod suggestions;
+/// Session-Leadership-Migration — `POST /api/v1/sessions/{id}/switch-os`,
+/// the REST surface of `ah agent command switch-os`.
+pub mod switch_os;
 pub mod tasks;
 pub mod telegram_branded;
 pub mod user;

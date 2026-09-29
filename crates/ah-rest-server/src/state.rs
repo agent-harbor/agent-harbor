@@ -3054,6 +3054,17 @@ pub struct AppState {
     /// in the commercial package. See [`crate::share_metering::GranteeSsoGate`].
     pub grantee_sso_gate: Option<std::sync::Arc<dyn crate::share_metering::GranteeSsoGate>>,
 
+    /// Session-Leadership-Migration — the deployment-supplied boundaries
+    /// `POST /api/v1/sessions/{id}/switch-os` composes: the target-executor
+    /// provisioning boundary, the cross-host blob transport, and the clean-clone
+    /// seam (see [`crate::switch_os_wiring::SwitchOsWiring`]).
+    ///
+    /// `None` is the default, and the route then answers `501 Not Implemented`:
+    /// a deployment with no way to provision a target-OS executor has nowhere to
+    /// hand session leadership to. A deployment installs this at startup, the
+    /// same way it installs [`Self::vm_session_launcher`].
+    pub switch_os: Option<std::sync::Arc<crate::switch_os_wiring::SwitchOsWiring>>,
+
     /// Scheduled Tasks subsystem (Phase S.4) — wakeup channel into the
     /// background [`ah_scheduled_tasks_runtime::Runner`].  PATCH
     /// handlers that change a row's `schedule` field send `()` on this
