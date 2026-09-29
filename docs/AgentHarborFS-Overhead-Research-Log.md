@@ -3517,9 +3517,9 @@ machine-exact and fails closed:
   `run_in_job_object_with_dlls_and_device_map` (production) and in the three
   `launcher.rs` methods, after the suspended create and before `ResumeThread`;
   it returns a rich `Err` the CLI surfaces. `ah-cli` already resolved 32-bit
-  launcher stubs to their 64-bit target and refused a foreign *top-level*
+  launcher stubs to their 64-bit target and refused a foreign _top-level_
   program (`resolve_unhookable_launcher_stub`, `sandbox_shim_injection_blocker`);
-  this covers the *descendants*, which is where the escape lived.
+  this covers the _descendants_, which is where the escape lived.
 
 With the fixed shim, the same repro now prints `WOW64_REFUSED` / bash exit
 **126**, no `leak32.txt` anywhere (host cwd or workspace), and the shim log
@@ -3535,16 +3535,16 @@ what it must.
 
 #### 3. Coverage: every creation path, covered or documented
 
-| creation path | in reach of shim/launcher? | status |
-| --- | --- | --- |
-| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked | **gated** (the measured escape) |
-| `CreateProcessAsUserW` / `AsUserA` | yes — hooked (no injection, but gated) | **gated** (terminate foreign; these paths were passthrough before) |
-| First sandboxed process (`run_in_job_object_*`, `launcher.rs`) | yes — launcher | **gated** |
-| Top-level program that is itself foreign / a 32-bit launcher stub | yes — `ah-cli` | already handled (`sandbox_shim_injection_blocker`, stub resolution) |
-| `WinExec` / `ShellExecute[Ex]` | funnels through `CreateProcess*` **in the calling process** | **gated** (via the hooks) |
-| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child) | not by arch — the child is the right machine | **documented gap** (resume_hook; unrelated to bitness) |
-| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`) | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
-| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented |
+| creation path                                                               | in reach of shim/launcher?                                                                                                                                   | status                                                                                            |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked                                                                                                                                                 | **gated** (the measured escape)                                                                   |
+| `CreateProcessAsUserW` / `AsUserA`                                          | yes — hooked (no injection, but gated)                                                                                                                       | **gated** (terminate foreign; these paths were passthrough before)                                |
+| First sandboxed process (`run_in_job_object_*`, `launcher.rs`)              | yes — launcher                                                                                                                                               | **gated**                                                                                         |
+| Top-level program that is itself foreign / a 32-bit launcher stub           | yes — `ah-cli`                                                                                                                                               | already handled (`sandbox_shim_injection_blocker`, stub resolution)                               |
+| `WinExec` / `ShellExecute[Ex]`                                              | funnels through `CreateProcess*` **in the calling process**                                                                                                  | **gated** (via the hooks)                                                                         |
+| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child)            | not by arch — the child is the right machine                                                                                                                 | **documented gap** (resume_hook; unrelated to bitness)                                            |
+| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler                | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`)                                                                              | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
+| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting                         | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented                                                   |
 
 The gaps are the same direct-`Nt*`/unhooked-code residue § 1–2 of the spec
 already accept for interpose mode; they are recorded precisely in the spec's new
@@ -3599,7 +3599,7 @@ image so the need is visible.
   x64-under-ARM64-emulation → confinable; UNKNOWN host → foreign),
   `effective_machine_prefers_emulated_then_native`, `machine_labels_…`,
   `host_machine_is_a_concrete_machine_on_supported_targets`. `cargo test -p
-  ah-win-image`: 17/17.
+ah-win-image`: 17/17.
 - **Shim** — `windows::process_arch::tests::only_confinable_is_allowed_to_run`
   passes; the shim lib builds clean (release).
 - **e2e** — `e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked`
@@ -3612,3 +3612,411 @@ image so the need is visible.
   (`EXITWOW=0`, host `leak32.txt`), and passes it with the fix
   (`WOW64_REFUSED`, host clean). The test skips (rather than asserts vacuously)
   if `SysWOW64\cmd.exe` is this host's own architecture.
+
+### 2026-09-25 (later) — The backstore's path no longer leaks to any sandboxed process
+
+**Goal.** Close the escape-census incidental finding that recurred in every
+interpose run since 2026-09-23: sandboxed `git`/`cc1`/`bash`/`gcc` naming paths
+**inside the interpose backstore**
+(`D:\AgentHarbor\agentharborfs-backstores\interpose-sessions\…`) — 9 357 (pre-fix
+census), 5 005 (post-classifier-fix census) operations the census attributed to
+`shimmed-unhooked-other` / `handle-scoped-unnamed`. Determine whether it is a
+path leak (an information leak, and a potential isolation bypass) or benign
+mis-attribution; fix at the source with regression tests; and answer the
+security question of whether a **write** can reach the backstore through such a
+path.
+
+**Machine state.** Windows 11 Pro 26200, `D:` ReFS Dev Drive (workspace **and**
+backstore volume; 8.3 generation off), `C:` NTFS. Foreign load heavy throughout
+(WSL VM, Defender, sibling `cargo` in another worktree), so this entry reasons
+in **operation counts and API answers, never wall-clock**. Release shim, host
+and daemon rebuilt from this tree before every run (mtimes checked); a pre-fix
+release shim built from `ad0256fa9`'s tree into a scratch DLL was used for every
+"before".
+
+#### 1. What touches the backstore, and how each process learned the path
+
+`PROVED` by a purpose-built in-sandbox probe (`namequery.exe` in the session
+scratch; the committed `backstore_name_probe` is its e2e form) that opens a
+workspace object and prints every name-returning API's answer, run under the
+§ 5.8 net both ON and OFF. There are **two** distinct mechanisms, not one:
+
+1. **Every handle/section name API answered with the backstore path.** A
+   workspace open is served on a real kernel handle to the backstore copy of
+   the file (reads clone/copy the lower file up first — so even an _unmodified_
+   lower file is a backstore object), and the kernel names that handle by its
+   backstore path. Measured answers, before this change, for
+   `<ws>\sub\probe.c` (an untouched lower file):
+
+   | API                                                                                                     | answer (pre-fix)                                                           |
+   | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+   | `GetFinalPathNameByHandleW` `VOLUME_NAME_DOS`                                                           | `\\?\D:\…\sub\probe.c` (already rewritten by `handle_hooks` — correct)     |
+   | `…` `VOLUME_NAME_GUID` / `VOLUME_NAME_NT`                                                               | `\\?\Volume{…}\…\sub\probe.c` / `\Device\…\…\sub\probe.c` (workspace — ok) |
+   | `GetFileInformationByHandleEx` `FileNameInfo` / `FileNormalizedNameInfo`                                | **`\AgentHarbor\…\BS-x\sub\probe.c`**                                      |
+   | `NtQueryInformationFile` `FileNameInformation` / `FileNormalizedNameInformation` / `FileAllInformation` | **the same backstore path**                                                |
+   | `NtQueryObject` `ObjectNameInformation`                                                                 | **`\Device\HarddiskVolume7\AgentHarbor\…\BS-x\sub\probe.c`**               |
+   | `GetMappedFileNameW` (`NtQueryVirtualMemory` mapped-name)                                               | **the same `\Device\…` backstore path**                                    |
+
+   The census's backstore rows are these answers being _used_: a program that
+   calls one of them and then re-opens by the returned name touches the
+   backstore directly. It is a real **information leak** (§ 5.10: a sandboxed
+   process must only ever see the virtual workspace; the backstore's on-disk
+   layout, its location, and its sibling sessions under one
+   `interpose-sessions\` directory are all disclosed) and a footgun (the
+   re-opened name is no longer the workspace object the program meant).
+   `GetFinalPathNameByHandleW` was the _only_ name API the shim had rewritten
+   (2026-05-27 M3.6); the handle-based and object/section APIs were not.
+
+2. **Children of a device-map-covered process were started _in the
+   backstore_.** `process_hooks::backstore_current_directory_for_child` (added
+   2026-05-29) launched a child whose logical cwd is a workspace subdirectory
+   _in the backstore copy_ of that directory, unconditionally. With the § 5.8
+   map bound (the default, and every native process in a normal run) this is
+   both wrong and expensive: the child inherits the creator's device map, so the
+   logical spelling already resolves into the branch; the backstore spelling,
+   through that map, is a read-only view of an out-of-workspace path, so
+   `CreateDirectory` failed `ERROR_ACCESS_DENIED` on **every** spawn into a
+   subdirectory (the `failed to create backstore cwd … Access is denied`
+   lines — 7 adapter ops each), and where the directory already existed the
+   child's cwd — reported by `GetCurrentDirectoryW`, every relative open and
+   every `getcwd` — was a backstore path. This is the mechanism behind the
+   2026-09-23 census's `.git\config` / `tmp_pack_*` / `*.gch` backstore rows
+   (children of MSYS2 `bash` that had _not_ bound the map: 276 of the 4 479 shim
+   instances in the pre-fix Nim run injected a backstore cwd, every one an
+   unbound `bash`).
+
+Neither is benign; both are fixed at the source.
+
+#### 2. The fix
+
+`PROVED`, in a new `crates/agentharborfs-interpose-shim/src/windows/backstore_names.rs`:
+
+- **Name rewriting.** A pure `BackstoreNames` translator (built from the
+  session's `AGENTHARBORFS_INTERPOSE_BACKSTORE` / `…_WORKDIR` / `…_OVERLAY`
+  roots) maps a backstore path back to the host object it stands for — a
+  workspace object (`<backstore>\rel` → `<ws>\rel`) or an `--overlay` cache
+  object (`<backstore>\cache\rel` → `X:\cache\rel`, the daemon's own layout,
+  `vfs::fd_open_windows_resolve`). It rewrites, as UTF-16 splices that preserve
+  a non-Unicode remainder and honour each API's overflow contract:
+  `NtQueryInformationFile` (`FileName` / `FileNormalizedName` /
+  `FileAllInformation` — covering `GetFileInformationByHandleEx` too, which
+  lowers onto it), and new `NtQueryObject` (`ObjectNameInformation`) and
+  `NtQueryVirtualMemory` (`MemoryMappedFilenameInformation`, the API under
+  `GetMappedFileNameW`) hooks. A truncated kernel answer that _may_ be a
+  backstore name is re-queried into a private buffer before judging, so a small
+  caller buffer cannot hide a leak; a name that no longer fits its
+  `UNICODE_STRING` fails closed (`STATUS_NAME_TOO_LONG`), never returning the
+  backstore name. Device-name translation resolves the drive→device mapping
+  through the same launcher-published § 5.10 identity the
+  `GetFinalPathNameByHandleW` rewrite already uses (the kernel cannot answer it
+  from inside the redirected device map). `RtlGetCurrentDirectory_U` (under
+  `GetCurrentDirectoryW/A` and every CRT `getcwd`) is rewritten the same way,
+  for the net-OFF child-cwd case below.
+- **Child cwd.** `backstore_current_directory_for_child` now returns `None`
+  when this process **is** covered by the device map
+  (`child_needs_backstore_cwd`): the child then starts in the logical
+  (workspace) directory, which the inherited map resolves correctly. The
+  backstore cwd is used only with the net OFF / a `not-configured` / `failed`
+  bind — where the logical directory may exist only in the overlay and the
+  backstore copy is the only real directory that stands for it, and where the
+  new `RtlGetCurrentDirectory_U` rewrite still reports the logical path.
+
+#### 3. Result — the leak is closed on both postures
+
+`PROVED` by the probe, same workload, fixed vs pre-fix release shim:
+
+| answer for `<ws>\sub\probe.c`                         | pre-fix                                    | this change                  |
+| ----------------------------------------------------- | ------------------------------------------ | ---------------------------- |
+| `NtQIF(FileName/Normalized/All)`, `GFIBHEx(both)`     | `\AgentHarbor\…\BS-x\sub\probe.c`          | `\<ws>\sub\probe.c`          |
+| `NtQueryObject`, `GetMappedFileNameW`                 | `\Device\…\AgentHarbor\…\BS-x\sub\probe.c` | `\Device\…\<ws>\sub\probe.c` |
+| `GetCurrentDirectoryW` from a backstore cwd (net OFF) | `D:\AgentHarbor\…\BS-x\newdir\inner`       | `D:\<ws>\newdir\inner`       |
+
+And on the small deterministic workload (a `gcc` compile-and-link plus MSYS2
+`git status`/`git fetch` in nested directories, § 5.8 net ON, dedicated host,
+census on): backstore rows **628 → 0** (5 005 → 0 operations); the
+`failed to create backstore cwd` lines **many → 0**; the census's residue
+composition otherwise unchanged and `unshimmed-in-sandbox-tree` still 0.
+
+#### 4. The write-through security question: mediated, not a bypass
+
+`PROVED`. A sandboxed program can still _name_ the backstore through the one
+remaining vector — the `AGENTHARBORFS_INTERPOSE_BACKSTORE` environment variable
+propagated to children — so the security question is answered directly: can a
+**write** through a backstore spelling reach the physical backstore, bypassing
+the daemon's overlay accounting? **No.** `workspace_absolute`
+(`windows/mod.rs`) already calls `backstore_to_workspace_path` on every path it
+canonicalises, so an open of `<backstore>\newdir\w.txt` — in DOS, `\\?\`,
+`\\?\GLOBALROOT\Device\…`, `\\?\Volume{…}\` or MSYS `/d/…` form — is translated
+back to `<ws>\newdir\w.txt` and routed through the daemon: the write lands in
+the overlay (the sandbox sees it through the workspace; the host workspace stays
+clean), identically with the pre-fix shim. Writes via a backstore spelling are
+**mediated**, not a host escape. Confirmed net ON and net OFF.
+
+#### 5. A separate, pre-existing escape found beside it (recorded, not fixed here)
+
+`PROVED`, and confirmed pre-existing (reproduces identically with the pre-fix
+shim, and this change does not touch `NtCreateFile` classification). A write to
+a **workspace** path spelled through its NT **device** or **volume-GUID** name —
+`\\?\GLOBALROOT\Device\HarddiskVolume7\…\sub\h.txt`,
+`\\?\Volume{…}\…\sub\h.txt` — reaches the **host** workspace, bypassing the
+overlay, under the net ON default (volume-GUID form) and net OFF (both forms).
+`canonicalize_for_daemon` does not recognise the `GLOBALROOT\Device\…` /
+`Volume{…}` spellings of the workspace volume (it converts only the plain
+`\Device\…` / `\??\Volume{…}` forms via `nt_device_path_to_dos_path`), so the
+path is passed through, and the § 5.8 map redirects only the drive **letter**,
+not the underlying device — so the real host volume is reached. A sandboxed
+process can learn the workspace's volume GUID from `GetFinalPathNameByHandleW`'s
+`VOLUME_NAME_GUID` form, which the shim answers with the real identity, so this
+is reachable, not theoretical. It is a § 5.2/§ 5.10 classification gap in
+`canonicalize_for_daemon`, a different mechanism from the backstore leak, and
+deserves its own change, review and the census/short-name e2e tests as its gate;
+not fixed in this change.
+
+#### Regression coverage, with ablation results
+
+- `windows/backstore_names.rs` unit tests (pure, deterministic): volume-relative
+  / DOS / NT-device backstore names → workspace names; overlay-cache objects →
+  their own drive; names outside the backstore, sibling sessions, and
+  leaf-name prefixes left alone; a workspace at a volume root joined without a
+  doubled separator; a backstore at a volume root or without a drive refused;
+  truncated answers judged conservatively; non-Unicode remainders spliced
+  through unchanged; the three reply-buffer writers' overflow / `ReturnLength`
+  contracts. `child_needs_backstore_cwd` unit test
+  (`children_of_a_device_mapped_process_never_start_in_the_backstore`). With the
+  `agentharborfs-interpose-shim` lib+bin tests: **325/325** (was 310).
+- e2e `e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process`
+  (`crates/ah-cli/tests/…`, new probe `backstore_name_probe`): opens a lower
+  file, a copied-up file, a new file, a directory and a relative name (from a
+  nested cwd), asserts **no** name-API answer contains `agentharborfs-backstores`
+  and each still names the workspace object. Against the pre-fix release shim
+  (`AGENTHARBORFS_INTERPOSE_SHIM_PATH` = the `ad0256fa9` build) it **fails**:
+  "34 name-API answer(s) named the interpose backstore". With the fix, passes.
+- Windows AgentHarborFS e2e suite (`sandbox_workspace_agentharborfs_windows`
+  - `sandbox_path_classes`): **56/56, 0 skipped** (was 54/54), including the
+    escape-census test and the parent-relative materialisation test.
+
+#### Corrections to earlier entries
+
+- **The 2026-09-23 and 2026-09-24 incidental finding "Sandboxed `git` names
+  interpose-backstore paths … `INFERRED`: the shim's forwarded-handle
+  bookkeeping re-opening by backstore path"** is corrected: it is two concrete
+  mechanisms — the un-rewritten handle/section **name APIs**, and the
+  **child-cwd** injection into the backstore for map-covered processes — both
+  now fixed and regression-tested, not forwarded-handle bookkeeping.
+- **2026-09-23 recommendation 3(d)** ("whatever makes sandboxed `git`/`cc1`
+  name backstore paths (incidental findings)") is now answered and closed.
+
+#### New measurement hazard (fold into the list)
+
+31. **`AGENTHARBORFS_INTERPOSE_BACKSTORE` still names the backstore to children.**
+    The name APIs no longer leak it, but the env var does, and a write through a
+    backstore spelling is _mediated_ back into the overlay (§ 4). A future
+    change that stops routing backstore spellings through
+    `backstore_to_workspace_path` would turn that env var into a real write
+    bypass; keep the mediation and the write-through test together.
+
+#### Where I may be wrong
+
+- The name rewriter's volume-relative answer (`FileNameInformation`) carries no
+  volume, so it is implicitly the _workspace's_ volume. On the default
+  placement (backstore on the workspace volume) that is also the handle's
+  volume; on the `%TEMP%` fallback placement they differ, and a caller that
+  pairs `FileNameInformation` with the handle's own volume serial would combine
+  two objects' facts — still no worse than the backstore name, and
+  `GetFinalPathNameByHandleW` (the API programs use for a full path) is answered
+  correctly from the handle map regardless.
+- The device→drive resolution for `NtQueryObject` / mapped-name answers depends
+  on the launcher-published identity; an un-redirected backstore volume with no
+  published identity would leave those two APIs unrewritten (they fail closed to
+  the kernel's answer). The default placement publishes it.
+- Measured on the small deterministic workload and the API probe only; no whole
+  Nim bootstrap census was re-run for this entry (benchmarks were out of scope).
+
+### 2026-09-25 (later still) — The volume-namespace spelling of a workspace path no longer escapes the overlay
+
+**Goal.** Close the escape recorded (PROVED, pre-existing) beside the backstore
+leak in the entry above, § 5: a **write** to a workspace path spelled through
+its NT **device** or **volume-GUID** name reaches the **host** workspace,
+bypassing the overlay, because the § 5.8 device map redirects only the drive
+**letter** and the classifier did not recognise those spellings of the workspace
+volume. This is a § 5.2 / § 5.10 classification gap, not a data-path bug.
+
+**Machine state.** Windows 11 Pro 26200, `D:` ReFS Dev Drive (workspace and
+backstore volume; 8.3 generation off), `C:` NTFS. Foreign load heavy throughout
+(sibling `cargo check`/`clippy --workspace` and a platform `nextest` in other
+worktrees), so this entry reasons in **spelling classification and host-file
+presence, never wall-clock**.
+
+#### 1. Which spellings leaked, and why
+
+The escape is that a DOS device map redirects a whole drive **letter** and never
+the underlying volume, so any name that reaches the volume without going through
+the letter bypasses the map. The classifier's single translator
+(`nt_device_path_to_dos_path` -> `map_nt_device_path_with_mappings`, the shim's
+`windows/mod.rs`) already recognised the two spellings commit 47f7a9df3
+registered — the plain `\Device\HarddiskVolumeN\...` and `\??\Volume{...}\...` —
+but not the wrappers a caller can stack in front of them, nor the volume-GUID
+form in the posture where no launcher identity is published.
+
+| spelling (of a workspace file)                                     | net ON (default) | net OFF      | mechanism                                                     |
+| ------------------------------------------------------------------ | ---------------- | ------------ | ------------------------------------------------------------- |
+| `\??\Volume{...}\<ws>\x`, `\\?\Volume{...}\<ws>\x`                 | mediated (1)     | **HOST**     | GUID identity published only under net ON (47f7a9df3)         |
+| `\Device\HarddiskVolumeN\<ws>\x` (root-less NT via `NtCreateFile`) | mediated (1)     | mediated (2) | device form covered both postures                             |
+| `\\?\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`                     | **HOST**         | **HOST**     | `GLOBALROOT\` wrapper never peeled                            |
+| `\??\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`                     | **HOST**         | **HOST**     | same                                                          |
+| `\\.\Volume{...}\<ws>\x`                                           | mediated (3)     | **HOST**     | `\\.\` reaches `\??\Volume{...}` at the NT layer under net ON |
+
+(1) via the launcher-published `AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES`.
+(2) via the in-process `QueryDosDeviceW("D:")` fallback (drive un-redirected under net OFF).
+(3) `\\.\` is rewritten to `\??\` by `RtlDosPathNameToNtPathName_U` before the NT
+hook sees it, so under net ON it rode the existing GUID mapping; the direct
+`\\.\` string still reached the Win32 `CreateFileW` classifier unpeeled.
+
+So the net-ON default leaked through the two `GLOBALROOT` spellings (a
+device-namespace write), and net OFF leaked through those **plus** every
+volume-GUID form (no published identity). The correction to the prior entry's
+§ 5: the leaking net-ON form is the `GLOBALROOT`-wrapped **device** name, not the
+bare volume-GUID name (which is already mediated under net ON) — the prior
+entry's one-line attribution conflated the two.
+
+#### 2. The fix, at the classifier's single entry
+
+`PROVED` by unit tests. `nt_device_path_to_dos_path` is the one high-fan-in
+point every classification consults (`canonicalize_for_daemon`,
+`nt_should_skip_path`, `should_skip_path`, the handle-anchor resolver), so the
+normalisation is applied there, once:
+
+- **`peel_nt_volume_wrappers`** strips one outer prefix (`\??\`, `\\?\`, `\\.\`)
+  and then any run of the object-manager root symlinks `GLOBALROOT\`,
+  `GLOBAL??\`, `??\`, reducing every spelling above to the canonical
+  `Device\HarddiskVolumeN\...` / `Volume{...}\...` core the identity table
+  already matches. A device or volume name of a **different** volume still fails
+  to match, so nothing outside the redirected drive is relabelled.
+- **In-process GUID resolution for the net-OFF posture.**
+  `interpose_dos_device_mappings`' fallback — which runs for the
+  workspace/backstore drive only when no launcher identity covers it, i.e. the
+  drive is un-redirected — now also registers the volume-GUID form via
+  `GetVolumeNameForVolumeMountPointW` (`query_volume_guid_form`), not only the
+  `\Device\...` form from `QueryDosDeviceW`. This is the § 5.8 "the hooks are the
+  primary mechanism" property applied to the volume namespace: net OFF must not
+  depend on the map, and now it does not.
+
+**Why there is no adapter-side half (unlike the 8.3 fix, 0b86e605f).** The
+WinFsp adapter only ever sees opens that resolved _through the branch_, i.e.
+through the redirected drive letter, and it receives them as branch-relative
+paths. A volume-device or volume-GUID spelling resolves _past_ the drive letter
+straight to the host volume — that is the escape — so it never reaches the
+adapter at all, and there is no adapter-side classification to harden. The
+shim's classifier is therefore the only line against this class; the § 5.8 map
+cannot be (it is keyed on the letter), which is why the fix had to hold with the
+net OFF as well as ON.
+
+#### 3. Result
+
+`PROVED` by `e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`
+(probe `volume_spelling_escape_probe`): inside the sandbox, under **both** § 5.8
+postures, it learns the workspace volume's GUID and device names from
+`GetFinalPathNameByHandleW`, writes a marker under `sub/` through all six
+spellings (three via `CreateFileW`, three via a direct root-less `NtCreateFile`),
+and reads/writes a blacklisted file on the same volume through the volume GUID
+and the `GLOBALROOT` device. Assertions: no marker on the host workspace; each
+OK write visible in the sandbox's own `ls sub` (mediated into the overlay, not
+dropped); the blacklisted read denied and its contents never printed; the
+blacklisted host file unchanged. Against a pre-fix shim
+(`AGENTHARBORFS_INTERPOSE_SHIM_PATH` = the same tree with `windows/mod.rs` at
+`HEAD`, built into a scratch DLL; confirmed by content — it lacks the peeler's
+`global??\` literal) the test **fails with 17 violations**; with the fix it
+passes. Measured outcome per spelling (the table in § 1 is this measurement):
+
+| spelling                                                      | pre-fix, net ON | pre-fix, net OFF | fixed, both |
+| ------------------------------------------------------------- | --------------- | ---------------- | ----------- |
+| `VOL_GUID` (`\\?\Volume{…}`)                                  | mediated        | **HOST**         | mediated    |
+| `DOT_VOL` (`\\.\Volume{…}`)                                   | mediated        | **HOST**         | mediated    |
+| `NT_QQ_VOL` (`\??\Volume{…}`, NtCreateFile)                   | mediated        | **HOST**         | mediated    |
+| `GLOBALROOT_DEV` (`\\?\GLOBALROOT\Device\…`)                  | **HOST**        | **HOST**         | mediated    |
+| `NT_DEV` (`\Device\…`, NtCreateFile)                          | mediated        | mediated         | mediated    |
+| `NT_GLOBALROOT_DEV` (`\??\GLOBALROOT\Device\…`, NtCreateFile) | **HOST**        | **HOST**         | mediated    |
+
+**The blacklist was bypassed too, and not only for reads.** Pre-fix, the
+blacklisted file was _read_ (its contents printed in the sandbox) and
+_overwritten on the host_ through `\??\GLOBALROOT\Device\…` with the net ON, and
+through `\??\Volume{…}` with the net OFF — the same unclassified spellings skip
+the blacklist deny exactly as they skip workspace mediation. With the fix every
+blacklisted read and write through either spelling fails
+`STATUS_ACCESS_DENIED` (`0xc0000022`), which the test requires specifically (a
+"not found" would mean the probe never named the file).
+
+#### 4. Regression coverage, with ablation
+
+- `windows/mod.rs` unit tests:
+  `peel_nt_volume_wrappers_reduces_every_spelling_to_the_object_core` (the peeler
+  in isolation); the GLOBALROOT / `GLOBAL??` / `\\.\` / forward-slash cases added
+  to `respelled_spellings_classify_back_to_their_drive_letter`, plus the negative
+  cases (a different volume, GLOBALROOT-wrapped, must **not** map);
+  `the_in_process_fallback_registers_the_workspace_volume_guid` (net-OFF GUID
+  wiring smoke test).
+- e2e `e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`
+  (above), proven to fail against the pre-fix shim.
+
+**Suites.** Built (debug) into an isolated `CARGO_TARGET_DIR` on `C:` with the
+host `cargo` 1.98.1 — another session was running `cargo check`/`clippy`/
+`nextest` against the shared workspace target throughout, and a second consumer
+on one target dir is a known source of phantom failures — and run through
+`scripts/run-test-suite.sh` with each shim DLL pinned by
+`AGENTHARBORFS_INTERPOSE_SHIM_PATH`:
+
+- `agentharborfs-interpose-shim` + `agentharborfs-winfsp-host` unit suites
+  (nextest): **316/316** (249/249 for the shim with `--all-features`).
+- `sandbox_workspace_agentharborfs_windows` + `sandbox_path_classes`: **56/57**,
+  0 skipped. The one failure is
+  `e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely`'s
+  **time-share** assertion (pass-through must dominate the net-ON adapter
+  _nanoseconds_; measured 12–20 % over 76–274 operations). It is **not** this
+  change: rerun alone three times each, it fails identically with the pre-fix
+  shim (13.0 / 15.3 / 16.0 %) and the fixed one (12.0 / 17.7 / 20.5 %). Its
+  operation-count half (net OFF = 0 adapter ops) passes. Most likely this
+  harness (debug binaries, a CPU-saturated host) — the 56/56 of the previous
+  entry was a release build; recorded, not investigated here, and the assertion
+  was left as is.
+- clippy (`-p agentharborfs-interpose-shim -p ah-cli --all-targets`): no
+  warning in any file this change touches.
+
+#### 5. Remaining gaps (documented in § 5.11, not fixed here)
+
+- **A second drive letter aliasing the workspace volume**, created inside the
+  sandbox with `subst` / `DefineDosDevice` (`subst W: D:\`): `W:` is a fresh
+  symlink in the process's own device map that no published identity names, so
+  `W:\<ws>\x` classifies as an out-of-workspace drive. The general fix keys
+  classification on the resolved (volume identity, volume-relative path) of every
+  drive letter, resolving unknown letters through the live device map.
+- **Mount points / junctions onto the workspace volume**: a reparse point the
+  kernel follows, which the lexical classifier does not — the same limit § 5.6
+  already records for junctions and symlinks under the short-name rule.
+
+Both require resolving the alias to the underlying object, which the shim avoids
+on the hot path; they are lower severity because the sandboxed process must first
+create the alias, or the host must pre-place the junction, whereas the volume
+GUID/device is simply readable.
+
+#### Corrections to earlier entries
+
+- The 2026-09-25 (later) entry's § 5 ("A separate, pre-existing escape found
+  beside it") is now **answered and closed** by this entry. Its one-line
+  attribution of the net-ON leak to the "volume-GUID form" is corrected: under
+  net ON the bare volume-GUID form was already mediated (47f7a9df3); the net-ON
+  leak was the `GLOBALROOT`-wrapped device name. The volume-GUID form leaked only
+  under net OFF, where no launcher identity is published.
+
+#### Where I may be wrong
+
+- The in-process net-OFF GUID resolution calls
+  `GetVolumeNameForVolumeMountPointW` from inside a hooked process. It is issued
+  once per process (in a `OnceCell` init on the first classification, not during
+  `DllMain`) and does not open a file through `CreateFile`, so it should not
+  re-enter the hooks; if a future change moved classification earlier, that
+  assumption would need re-checking.
+- Measured on the deterministic probe under both postures on this host; no whole
+  build census was re-run (benchmarks out of scope). The classification unit
+  tests are the exact, host-independent coverage.
+- The `subst`/second-drive-letter and junction gaps are argued, not measured
+  here; they are the next items if this class is pursued further.

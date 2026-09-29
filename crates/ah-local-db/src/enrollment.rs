@@ -74,6 +74,22 @@ pub struct IssuedSvidStore<'a> {
     pool: &'a AnyPool,
 }
 
+/// Decode one `issued_svids` row selected with the full column list.
+fn issued_svid_from_row(r: &sqlx::any::AnyRow) -> Result<IssuedSvidRow> {
+    Ok(IssuedSvidRow {
+        serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
+        tenant: r.try_get("tenant").map_err(Error::Database)?,
+        team_id: r.try_get("team_id").map_err(Error::Database)?,
+        owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
+        project: r.try_get("project").map_err(Error::Database)?,
+        vm_id: r.try_get("vm_id").map_err(Error::Database)?,
+        spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
+        issued_at: r.try_get("issued_at").map_err(Error::Database)?,
+        expires_at: r.try_get("expires_at").map_err(Error::Database)?,
+        revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
+    })
+}
+
 impl<'a> IssuedSvidStore<'a> {
     pub fn new(pool: &'a AnyPool) -> Self {
         Self { pool }
@@ -83,17 +99,35 @@ impl<'a> IssuedSvidStore<'a> {
     /// replicas sharing a CA. A collision is therefore a hard error rather
     /// than permission to overwrite another executor's tenant/revocation row.
     /// The portable query is valid on both SQLite and PostgreSQL.
+    ///
+    /// Runs on a pooled connection with no org context: the local
+    /// (SQLite) enrollment service and privileged fixtures. On the hosted
+    /// backend `issued_svids` is under forced tenant row-level security keyed
+    /// on `tenant`, so the enrollment service writes through
+    /// [`Self::record_issued_on`] in the owning organization's signed
+    /// transaction.
     pub async fn record_issued(&self, row: &IssuedSvidRow) -> Result<()> {
-        let sql = portable(
-            self.pool,
+        let mut conn = self.pool.acquire().await?;
+        Self::record_issued_on(&mut conn, row).await
+    }
+
+    /// [`Self::record_issued`] on a caller-owned connection, normally a
+    /// transaction signed for `row.tenant`
+    /// ([`crate::Database::begin_tenant_tx`]). On the hosted backend the tenant
+    /// policy's WITH CHECK refuses a row for any other organization.
+    pub async fn record_issued_on(
+        conn: &mut sqlx::AnyConnection,
+        row: &IssuedSvidRow,
+    ) -> Result<()> {
+        let sql = portable_conn(
+            conn,
             r#"
             INSERT INTO issued_svids (
                 serial_hex, tenant, team_id, owner_user_id, project, vm_id,
                 spiffe_id, issued_at, expires_at, revoked_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(&row.serial_hex)
             .bind(&row.tenant)
@@ -105,7 +139,7 @@ impl<'a> IssuedSvidStore<'a> {
             .bind(row.issued_at)
             .bind(row.expires_at)
             .bind(row.revoked_at)
-            .execute(self.pool)
+            .execute(&mut *conn)
             .await?;
         Ok(())
     }
@@ -126,21 +160,36 @@ impl<'a> IssuedSvidStore<'a> {
         .await?;
         let row_opt = sqlx::query(&sql).bind(serial_hex).fetch_optional(self.pool).await?;
 
-        match row_opt {
-            None => Ok(None),
-            Some(r) => Ok(Some(IssuedSvidRow {
-                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
-                tenant: r.try_get("tenant").map_err(Error::Database)?,
-                team_id: r.try_get("team_id").map_err(Error::Database)?,
-                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
-                project: r.try_get("project").map_err(Error::Database)?,
-                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
-                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
-                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
-                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
-                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
-            })),
-        }
+        row_opt.as_ref().map(issued_svid_from_row).transpose()
+    }
+
+    /// [`Self::get_by_serial`] qualified by `tenant`, on a caller-owned
+    /// connection, normally a transaction signed for `tenant`
+    /// ([`crate::Database::begin_tenant_tx`]). Another tenant's serial reads
+    /// as absent. The tenant predicate is explicit, so the answer does not
+    /// depend on row security, and a hosted request reads `issued_svids` only
+    /// inside its own signed transaction.
+    pub async fn get_by_serial_for_tenant_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        serial_hex: &str,
+    ) -> Result<Option<IssuedSvidRow>> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            SELECT serial_hex, tenant, team_id, owner_user_id, project, vm_id,
+                   spiffe_id, issued_at, expires_at, revoked_at
+            FROM issued_svids
+            WHERE tenant = ? AND serial_hex = ?
+            "#,
+        );
+        let row_opt = sqlx::query(&sql)
+            .bind(tenant)
+            .bind(serial_hex)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+        row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 
     /// Mark every non-revoked row belonging to `vm_id` as revoked at
@@ -163,26 +212,43 @@ impl<'a> IssuedSvidStore<'a> {
     /// Mark every non-revoked row belonging to both `tenant` and `vm_id` as
     /// revoked. Hosted operator APIs use this tenant-qualified form so a
     /// guessed executor id can never revoke another tenant's identity.
+    ///
+    /// Runs on a pooled connection with no org context; a hosted request
+    /// revokes through [`Self::revoke_by_tenant_and_vm_on`] in the signed
+    /// transaction.
     pub async fn revoke_by_tenant_and_vm(
         &self,
         tenant: &str,
         vm_id: &str,
         revoked_at_unix: i64,
     ) -> Result<u64> {
-        let sql = portable(
-            self.pool,
+        let mut conn = self.pool.acquire().await?;
+        Self::revoke_by_tenant_and_vm_on(&mut conn, tenant, vm_id, revoked_at_unix).await
+    }
+
+    /// [`Self::revoke_by_tenant_and_vm`] on a caller-owned connection,
+    /// normally a transaction signed for `tenant`
+    /// ([`crate::Database::begin_tenant_tx`]). The statement writes only
+    /// `revoked_at`, the one column the hosted request role may update.
+    pub async fn revoke_by_tenant_and_vm_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+        revoked_at_unix: i64,
+    ) -> Result<u64> {
+        let sql = portable_conn(
+            conn,
             r#"
             UPDATE issued_svids
             SET revoked_at = ?
             WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL
             "#,
-        )
-        .await?;
+        );
         let res = sqlx::query(&sql)
             .bind(revoked_at_unix)
             .bind(tenant)
             .bind(vm_id)
-            .execute(self.pool)
+            .execute(&mut *conn)
             .await?;
         Ok(res.rows_affected())
     }
@@ -257,21 +323,7 @@ impl<'a> IssuedSvidStore<'a> {
             .fetch_optional(&mut *conn)
             .await?;
 
-        match row_opt {
-            None => Ok(None),
-            Some(r) => Ok(Some(IssuedSvidRow {
-                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
-                tenant: r.try_get("tenant").map_err(Error::Database)?,
-                team_id: r.try_get("team_id").map_err(Error::Database)?,
-                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
-                project: r.try_get("project").map_err(Error::Database)?,
-                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
-                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
-                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
-                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
-                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
-            })),
-        }
+        row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 
     /// Find the most-recently-issued non-revoked row for `vm_id`. The
@@ -292,21 +344,7 @@ impl<'a> IssuedSvidStore<'a> {
         .await?;
         let row_opt = sqlx::query(&sql).bind(vm_id).fetch_optional(self.pool).await?;
 
-        match row_opt {
-            None => Ok(None),
-            Some(r) => Ok(Some(IssuedSvidRow {
-                serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
-                tenant: r.try_get("tenant").map_err(Error::Database)?,
-                team_id: r.try_get("team_id").map_err(Error::Database)?,
-                owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
-                project: r.try_get("project").map_err(Error::Database)?,
-                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
-                spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
-                issued_at: r.try_get("issued_at").map_err(Error::Database)?,
-                expires_at: r.try_get("expires_at").map_err(Error::Database)?,
-                revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
-            })),
-        }
+        row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 }
 

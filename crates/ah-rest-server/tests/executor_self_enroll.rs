@@ -1164,10 +1164,25 @@ async fn self_enrolled_owner_binding_survives_svid_rotation() {
     let service = state.enrollment_service.clone().expect("enrollment service");
     let rotated = ah_rest_server::handlers::executor_enrollment::rotate_svid_by_serial(
         &service,
+        ORG,
         &svid.serial_hex,
     )
     .await
     .expect("rotate");
+    // Rotation is tenant-qualified: another organization cannot rotate this
+    // serial, which reads as unknown there.
+    assert!(
+        matches!(
+            ah_rest_server::handlers::executor_enrollment::rotate_svid_by_serial(
+                &service,
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                &svid.serial_hex,
+            )
+            .await,
+            Err(ah_rest_server::handlers::executor_enrollment::RotationError::UnknownSerial)
+        ),
+        "a foreign organization must not rotate this SVID"
+    );
 
     let row = IssuedSvidStore::new(state.db.pool())
         .get_by_serial(&rotated.serial_hex)

@@ -202,6 +202,7 @@ fn postgres_url() -> Option<String> {
 
 const TEST_JWT_SECRET: &str = "hosted-boot-pg-test-secret-long-enough-for-hmac-256-bits";
 const TEST_WORKER_PASSWORD: &str = "ah_worker_test_pw";
+const TEST_GATEWAY_PASSWORD: &str = "ah_executor_gateway_test_pw";
 
 fn trusted_jwt() -> JwtConfig {
     JwtConfig {
@@ -262,14 +263,7 @@ async fn seed_live_byo_gateway(
         .await
         .expect("record live BYO executor SVID");
     let claim = ExecutorGatewayStore::new(pool)
-        .claim_authorized(
-            DEFAULT_CELL_ID,
-            executor_id,
-            gateway_id,
-            300,
-            org_id,
-            serial,
-        )
+        .claim_authorized(DEFAULT_CELL_ID, executor_id, gateway_id, 300, serial)
         .await
         .expect("claim live BYO executor gateway");
     assert!(claim.claimed, "fresh BYO gateway claim must win");
@@ -548,6 +542,40 @@ async fn prepare_product_worker_login(admin: &AnyPool, url: &str, names: &PgName
     .expect("make the exact worker role a direct restricted login");
 
     url_with_login(url, &delivery_worker, TEST_WORKER_PASSWORD)
+}
+
+/// Give the product-owned executor-gateway role (`ah-migrate` creates it as a
+/// LOGIN role without a credential) a password, exactly as a deployment
+/// provisions `AH_GATEWAY_DATABASE_URL` out of band, and return its URL.
+async fn prepare_executor_gateway_login(admin: &AnyPool, url: &str, names: &PgNames) -> String {
+    let gateway = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .expect("derive product executor gateway role");
+    sqlx::raw_sql(&format!(
+        "ALTER ROLE {gateway} PASSWORD '{password}'; \
+         ALTER ROLE {gateway} SET search_path = {schema}, public;",
+        password = TEST_GATEWAY_PASSWORD,
+        schema = names.schema,
+    ))
+    .execute(admin)
+    .await
+    .expect("give the executor gateway login a credential");
+    url_with_login(url, &gateway, TEST_GATEWAY_PASSWORD)
+}
+
+/// Run the executor gateway's real startup probe
+/// ([`ah_local_db::verify_executor_gateway_database`], what
+/// `ah server executor-gateway` runs on `AH_GATEWAY_DATABASE_URL`) as `url`'s
+/// login, and render the verdict.
+async fn gateway_startup_probe(url: &str) -> String {
+    let database = Database::connect_existing_postgres(url, &PoolConfig::default())
+        .await
+        .expect("connect a login to the converged fleet database");
+    let verdict = match ah_local_db::verify_executor_gateway_database(&database).await {
+        Ok(()) => "ok".to_string(),
+        Err(error) => format!("refused: {error}"),
+    };
+    database.pool().close().await;
+    verdict
 }
 
 /// Assert the platform migration interpreted the authentic product catalog via
@@ -977,7 +1005,7 @@ async fn aborted_hosted_fixture_does_not_poison_the_shared_crypto_executor() {
     assert!(
         recorded.iter().any(|line| line.starts_with("pre_abort_roles=")
             && aborted_roles.iter().all(|role| line.contains(role))),
-        "the doomed fixture must really have created all six cluster-global roles; \
+        "the doomed fixture must really have created all seven cluster-global roles; \
          evidence={recorded:?}; log={}",
         log.path.display()
     );
@@ -2219,6 +2247,46 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     assert_eq!(worker_identity, delivery_worker);
     assert_ne!(request_identity, worker_identity);
 
+    // Batch 11: the real executor-gateway startup probe accepts only the
+    // dedicated gateway login. Before it, no serving login could run the
+    // hosted gateway: the request role passed the read probe but could write
+    // no inventory, and the delivery worker could not read `server_nodes`,
+    // `executor_gateways` or `issued_svids`.
+    let gateway_url = prepare_executor_gateway_login(&admin, &url, &names).await;
+    let probes = [
+        ("request", gateway_startup_probe(&request_url).await),
+        ("delivery worker", gateway_startup_probe(&worker_url).await),
+        (
+            "executor gateway",
+            gateway_startup_probe(&gateway_url).await,
+        ),
+    ];
+    log.record(format!("gateway startup probes={probes:#?}"));
+    assert!(
+        probes[0].1.starts_with("refused:") && probes[0].1.contains("server_nodes"),
+        "the request login must not run the executor gateway: {probes:?}"
+    );
+    assert!(
+        probes[1].1.starts_with("refused:") && probes[1].1.contains("server_nodes"),
+        "the delivery worker login must not run the executor gateway: {probes:?}"
+    );
+    assert_eq!(
+        probes[2].1, "ok",
+        "the dedicated gateway login must pass the startup probe"
+    );
+    let gateway_db = Database::connect_existing_postgres(&gateway_url, &PoolConfig::default())
+        .await
+        .expect("connect as the executor gateway login");
+    let gateway = gateway_db.pool().clone();
+    let gateway_identity: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&gateway)
+        .await
+        .expect("read restricted gateway identity");
+    assert_eq!(
+        gateway_identity,
+        ah_local_db::hosted_executor_gateway_role(&names.worker).expect("derive gateway role")
+    );
+
     let seed = schema_pool(&url, &names).await;
     let email = format!("hosted-byo-command-{}@example.test", uniq());
     let user_id = create_user(&seed, &email).await;
@@ -2236,16 +2304,64 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     .await;
     let executor_id = format!("hosted-byo-executor-{}", uniq());
     let gateway_id = format!("hosted-byo-gateway-{}", uniq());
-    seed_live_byo_gateway(
-        &seed,
-        &executor_id,
-        &gateway_id,
-        &org_id,
-        &team_id,
-        &format!("c0ffee{}", uniq()),
-    )
-    .await;
+    let serial = format!("c0ffee{}", uniq());
+    // The enrollment service issued the executor's SVID for the org (seeded
+    // here; the signed issuance path is covered in
+    // `draft_store_request_role_pg`).
+    let now = chrono::Utc::now().timestamp();
+    IssuedSvidStore::new(&seed)
+        .record_issued(&IssuedSvidRow {
+            serial_hex: serial.clone(),
+            tenant: org_id.clone(),
+            team_id: Some(team_id.clone()),
+            owner_user_id: None,
+            project: None,
+            vm_id: executor_id.clone(),
+            spiffe_id: format!("spiffe://executors.agentharbor.test/ah/executor/{executor_id}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+        })
+        .await
+        .expect("record the executor's issued SVID");
     seed.close().await;
+
+    // Everything the gateway does on an executor connection, as the gateway
+    // login: register its node, look up the presented serial (any org's, by
+    // serial, before it knows the org), claim the connection bound to that
+    // serial, and write the executor's inventory stamped with the SVID's own
+    // organization.
+    ServerNodeStore::new(&gateway)
+        .register(
+            &gateway_id,
+            "hosted-byo-gateway",
+            &format!("internal-{gateway_id}"),
+        )
+        .await
+        .expect("the gateway login registers its node");
+    let presented = IssuedSvidStore::new(&gateway)
+        .get_by_serial(&serial)
+        .await
+        .expect("the gateway login looks up the presented serial")
+        .expect("the presented serial is registered");
+    assert_eq!(
+        presented.tenant, org_id,
+        "the SVID names the executor's org"
+    );
+    assert_eq!(presented.vm_id, executor_id);
+    let claim = ExecutorGatewayStore::new(&gateway)
+        .claim_authorized(DEFAULT_CELL_ID, &executor_id, &gateway_id, 300, &serial)
+        .await
+        .expect("the gateway login claims the executor connection");
+    assert!(claim.claimed, "fresh BYO gateway claim must win");
+    ah_local_db::ExecutorFeaturesStore::new(&gateway)
+        .replace_features_for_org(
+            &executor_id,
+            &presented.tenant,
+            &[placement_feature("os.linux")],
+        )
+        .await
+        .expect("the gateway login writes the SVID-stamped inventory");
 
     // A raw request-role operation has table DML but no signed organization
     // transaction. Preserve the exact O18 failure as a negative control: FORCE
@@ -2406,13 +2522,15 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     let task_id = created.task_id;
     let session_id = created.session_ids[0].clone();
 
-    let commands = CommandStore::new(&worker);
+    // The gateway login claims and completes the command the session
+    // workflow enqueued through the delivery worker.
+    let commands = CommandStore::new(&gateway);
     let claimed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(command) = commands
                 .claim_next_for(&gateway_id, std::slice::from_ref(&executor_id), 60)
                 .await
-                .expect("restricted worker claims hosted command")
+                .expect("restricted gateway login claims hosted command")
             {
                 break command;
             }
@@ -2420,7 +2538,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
         }
     })
     .await
-    .expect("hosted background router must enqueue a command through the worker pool");
+    .expect("hosted background router must enqueue a command the gateway login can claim");
     log.record(format!(
         "claimed command={} executor={} org={} attempt={}",
         claimed.command_id, claimed.executor_id, claimed.org_id, claimed.attempt_count
@@ -2653,12 +2771,26 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
         claimed.command_id
     ));
 
+    let inventory: Vec<String> = sqlx::query_scalar(
+        "SELECT executor_id || ':' || org_id::text || ':' || feature_name \
+         FROM executor_features ORDER BY 1",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("read the gateway-written inventory");
+    assert_eq!(
+        inventory,
+        vec![format!("{executor_id}:{org_id}:os.linux")],
+        "the gateway login's inventory must be stamped with the SVID's org"
+    );
+
     shutdown_tx.send(()).expect("signal production server shutdown");
     server_handle
         .await
         .expect("hosted server task joins")
         .expect("production structured shutdown succeeds");
     worker.close().await;
+    gateway.close().await;
     teardown(&admin, &names).await;
     admin.close().await;
     fixture.release().await;
@@ -6956,5 +7088,899 @@ async fn rest_server_invitation_accept_waits_for_concurrent_team_writes() {
         "an invitation accept must wait for a concurrent team delete and then apply no \
          membership in the deleted team, and wait for a concurrent member add without a \
          lock cycle"
+    );
+}
+
+// ============================================================================
+// Batch 8d: hosted placement and BYO executor selection in the signed org
+// context.
+// ============================================================================
+
+/// A feature descriptor advertising `name` at 1.0.0, healthy, system-wide.
+fn placement_feature(name: &str) -> ah_domain_types::executor_features::FeatureDescriptor {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    };
+    FeatureDescriptor {
+        name: FeatureName::new(name).expect("canonical feature name"),
+        version: "1.0.0".to_string(),
+        attributes: Default::default(),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    }
+}
+
+/// Record an executor's advertised inventory exactly the way the executor
+/// gateway does on `Hello`: through `ExecutorFeaturesStore`, as the role
+/// holding the gateway inventory policy, stamped with the organization its issued SVID
+/// authorizes. Returns the outcome so a failure is part of the transcript.
+async fn write_executor_inventory(
+    gateway: &AnyPool,
+    executor_id: &str,
+    org_id: &str,
+    features: &[&str],
+) -> String {
+    let features: Vec<_> = features.iter().map(|name| placement_feature(name)).collect();
+    match ah_local_db::ExecutorFeaturesStore::new(gateway)
+        .replace_features_for_org(executor_id, org_id, &features)
+        .await
+    {
+        Ok(()) => "ok".to_string(),
+        Err(error) => format!("error: {error}"),
+    }
+}
+
+/// Grant `executor_id` to `team_id` of `org_id` through a raw
+/// `executor_team_authorizations` row, bypassing every handler check. Used
+/// both for a legitimate widening and for rows no handler would ever write
+/// (another org's executor granted into this org, or this org's executor
+/// granted into another org).
+async fn seed_team_authorization(pool: &AnyPool, executor_id: &str, org_id: &str, team_id: &str) {
+    sqlx::query(
+        "INSERT INTO executor_team_authorizations (id, executor_id, org_id, team_id) \
+         VALUES ($1, $2, $3::uuid, $4)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(executor_id)
+    .bind(org_id)
+    .bind(team_id)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|error| panic!("seed authorization of {executor_id}: {error}"));
+}
+
+/// Seed one org-level task attributed to `created_by`; returns its id.
+async fn seed_attributed_task(
+    pool: &AnyPool,
+    org_id: &str,
+    created_by: &str,
+    marker: &str,
+) -> String {
+    let task_id = format!("task-{marker}-{}", uniq());
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, prompt, status, created_by_user_id, workspace_path, \
+                            created_at, updated_at) \
+         VALUES ($1, $2::uuid, $3, 'running', $4, '/workspace/placement', NOW(), NOW())",
+    )
+    .bind(&task_id)
+    .bind(org_id)
+    .bind(format!("{marker} placement task"))
+    .bind(created_by)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|error| panic!("seed task {marker}: {error}"));
+    task_id
+}
+
+/// Hosted capability-aware placement (`POST /tasks/{id}/sub-sessions` with
+/// `requires`, Task-Orchestration-SDK.md "Requirements, not resources",
+/// Executor-Enrollment.md §6.8) through the served production hosted
+/// `ah_rest_server::Server`, whose request database is the genuine non-owner
+/// request login over the converged catalog.
+///
+/// Before Batch 8d hosted placement could not work at all: `executor_features`
+/// did not exist in the PostgreSQL catalog (every requirement was a `500
+/// placement store error`), the owner predicate compared the UUID
+/// `executor_team_authorizations.org_id` with text (`operator does not exist:
+/// uuid = text`), and the matcher read forced-RLS `team_members` /
+/// `executor_team_authorizations` on the unsigned request pool, where they are
+/// empty. Now the inventory is written through the gateway inventory policy,
+/// stamped with the org of the executor's SVID, and placement reads it inside
+/// the requesting org's signed transaction:
+///
+///   * a requirement lands on the org's own executor, even though another
+///     org's executor that advertises it too sorts first;
+///   * a requirement only another org's executor advertises is refused
+///     (`409 no_matching_executor`), even when a forged
+///     `executor_team_authorizations` row grants that executor into this org's
+///     team;
+///   * a self-enrolled laptop is placed only for its owner, and for a live
+///     member of a team its owner widened it to; another member is refused,
+///     and another org is refused even with a foreign authorization row
+///     granting the laptop into its team;
+///   * a spawn without requirements is left to the launch path (no executor);
+///   * the request login with no org context sees no inventory and places
+///     nothing; each org's signed context sees only its own; and the request
+///     login cannot write inventory, while the gateway identity can.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_context() {
+    let mut log = TestLog::new("placement-signed-org-context");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedplace_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let raw_request = admin_pool(&request_url).await;
+    // The dedicated executor-gateway login, the only holder of the gateway
+    // inventory policy.
+    let gateway = admin_pool(&prepare_executor_gateway_login(&admin, &url, &names).await).await;
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let email_a = format!("place-alice-{suffix}@hb.test");
+    let email_b = format!("place-bob-{suffix}@hb.test");
+    let alice = create_user(&seed, &email_a).await;
+    let carol = create_user(&seed, &format!("place-carol-{suffix}@hb.test")).await;
+    let bob = create_user(&seed, &email_b).await;
+    let org_a = create_org(&seed, &format!("hb-place-a-{suffix}"), &alice).await;
+    add_org_member(&seed, &org_a, &carol, "member").await;
+    let org_b = create_org(&seed, &format!("hb-place-b-{suffix}"), &bob).await;
+    let alpha = create_team(
+        &seed,
+        &org_a,
+        &alice,
+        &uuid::Uuid::new_v4().to_string(),
+        "alpha",
+        &format!("place-alpha-{suffix}"),
+        "active",
+    )
+    .await;
+    let bravo = create_team(
+        &seed,
+        &org_b,
+        &bob,
+        &uuid::Uuid::new_v4().to_string(),
+        "bravo",
+        &format!("place-bravo-{suffix}"),
+        "active",
+    )
+    .await;
+
+    // Org B's executor sorts FIRST, so a placement that could see it would
+    // pick it: candidates are ordered by executor id.
+    let foreign = format!("exec-0-b-{suffix}");
+    let shared_a = format!("exec-1-a-shared-{suffix}");
+    let laptop = format!("exec-2-a-laptop-{suffix}");
+    let carol_box = format!("exec-3-a-carol-{suffix}");
+    seed_executor_identity(&seed, &org_b, &foreign, None).await;
+    seed_executor_identity(&seed, &org_a, &shared_a, None).await;
+    seed_executor_identity(&seed, &org_a, &laptop, Some(&alice)).await;
+    seed_executor_identity(&seed, &org_a, &carol_box, Some(&carol)).await;
+    // Carol widened her box to team alpha (alice is a live member). The other
+    // two rows are ones no handler writes: org B's executor granted into org
+    // A's team, and org A's laptop granted into org B's team.
+    seed_team_authorization(&seed, &carol_box, &org_a, &alpha).await;
+    seed_team_authorization(&seed, &foreign, &org_a, &alpha).await;
+    seed_team_authorization(&seed, &laptop, &org_b, &bravo).await;
+
+    let mut observed = Vec::new();
+    for (executor, org, features) in [
+        (
+            &foreign,
+            &org_b,
+            // Everything but gpu.metal: only org A's laptop advertises that,
+            // so a gpu.metal placement for org B has nowhere legitimate to go.
+            vec!["os.linux", "os.windows", "vm.kvm"],
+        ),
+        (&shared_a, &org_a, vec!["os.linux"]),
+        (&laptop, &org_a, vec!["gpu.metal"]),
+        (&carol_box, &org_a, vec!["vm.kvm"]),
+    ] {
+        observed.push(format!(
+            "gateway writes {executor}: {}",
+            write_executor_inventory(&gateway, executor, org, &features).await
+        ));
+    }
+    let task_alice = seed_attributed_task(&seed, &org_a, &alice, "alice").await;
+    let task_carol = seed_attributed_task(&seed, &org_a, &carol, "carol").await;
+    let task_bob = seed_attributed_task(&seed, &org_b, &bob, "bob").await;
+
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: request_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(request_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    };
+    let server = Server::new(config)
+        .await
+        .expect("production hosted server must accept the restricted principals");
+    let bound = server.bind().await.expect("bind the production hosted server");
+    let base = format!("http://{}", bound.local_addr());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+    let bearer_a = bearer_for_org(&alice, &email_a, &org_a);
+    let bearer_b = bearer_for_org(&bob, &email_b, &org_b);
+    // Spawn one sub-session the way a Manager does (a task-scoped SDK token
+    // minted with the user's REST credential) and report
+    // "<status> <placed executor | error>".
+    let spawn = |bearer: String, org: String, task: String, requires: serde_json::Value| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let minted: serde_json::Value = client
+                .post(format!("{base}/api/v1/tasks/{task}/sdk-token"))
+                .header("host", "agent-harbor.com")
+                .header(reqwest::header::AUTHORIZATION, &bearer)
+                .header("X-AH-Tenant", &org)
+                .send()
+                .await
+                .expect("mint the task's SDK token")
+                .json()
+                .await
+                .expect("decode the minted SDK token");
+            let sdk_token = minted["token"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no SDK token minted: {minted}"))
+                .to_string();
+            let response = client
+                .post(format!("{base}/api/v1/tasks/{task}/sub-sessions"))
+                .header("host", "agent-harbor.com")
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("AhSdkToken {sdk_token}"),
+                )
+                .json(&serde_json::json!({
+                    "role": "reviewer",
+                    "prompt": "run the placement probe",
+                    "agent": {
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "b8d-placement-model",
+                        "count": 1,
+                        "settings": {}
+                    },
+                    "requires": requires,
+                }))
+                .send()
+                .await
+                .expect("send the sub-session spawn");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("read the spawn response");
+            let body: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+            if status != 201 {
+                // The refusal's error code (or problem title) and the
+                // requirement names it mentions; the full body goes to the log.
+                let title = body
+                    .get("error")
+                    .or_else(|| body.get("title"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("<untitled>")
+                    .to_string();
+                let text = body.to_string();
+                let unmet: Vec<&str> = ["os.windows", "gpu.metal", "vm.kvm", "os.linux"]
+                    .into_iter()
+                    .filter(|feature| text.contains(feature))
+                    .collect();
+                return format!("{status} {title} unmet={unmet:?} body={text}");
+            }
+            let session = body["id"].as_str().expect("spawned session id").to_string();
+            let placements: serde_json::Value = client
+                .get(format!("{base}/api/v1/tasks/{task}/placements"))
+                .header("host", "agent-harbor.com")
+                .header(reqwest::header::AUTHORIZATION, &bearer)
+                .header("X-AH-Tenant", &org)
+                .send()
+                .await
+                .expect("read the task's placements")
+                .json()
+                .await
+                .expect("decode the task's placements");
+            let executor = placements["placements"]
+                .as_array()
+                .and_then(|records| {
+                    records.iter().find(|record| record["sessionId"] == session.as_str())
+                })
+                .map(|record| record["executorId"].as_str().unwrap_or("<launch path>").to_string())
+                .unwrap_or_else(|| "<no placement record>".to_string());
+            format!("{status} {executor}")
+        }
+    };
+    let requires = |feature: &str| serde_json::json!([{ "feature": feature }]);
+
+    for (label, bearer, org, task, required) in [
+        (
+            "alice, nothing required",
+            &bearer_a,
+            &org_a,
+            &task_alice,
+            serde_json::json!([]),
+        ),
+        (
+            "alice, os.linux",
+            &bearer_a,
+            &org_a,
+            &task_alice,
+            requires("os.linux"),
+        ),
+        (
+            "alice, os.windows (only org B's executor)",
+            &bearer_a,
+            &org_a,
+            &task_alice,
+            requires("os.windows"),
+        ),
+        (
+            "alice, gpu.metal (her laptop)",
+            &bearer_a,
+            &org_a,
+            &task_alice,
+            requires("gpu.metal"),
+        ),
+        (
+            "carol's task, gpu.metal (alice's laptop)",
+            &bearer_a,
+            &org_a,
+            &task_carol,
+            requires("gpu.metal"),
+        ),
+        (
+            "alice, vm.kvm (carol's box, widened to alpha)",
+            &bearer_a,
+            &org_a,
+            &task_alice,
+            requires("vm.kvm"),
+        ),
+        (
+            "bob, gpu.metal (org A's laptop, granted into bravo)",
+            &bearer_b,
+            &org_b,
+            &task_bob,
+            requires("gpu.metal"),
+        ),
+        (
+            "bob, os.linux",
+            &bearer_b,
+            &org_b,
+            &task_bob,
+            requires("os.linux"),
+        ),
+    ] {
+        let outcome = spawn(bearer.clone(), org.clone(), task.clone(), required).await;
+        log.record(format!("{label}: {outcome}"));
+        // Keep a refusal's status, title and unmet features, not its body.
+        let outcome = match outcome.split_once(" body=") {
+            Some((summary, _)) => summary.to_string(),
+            None => outcome,
+        };
+        observed.push(format!("{label}: {outcome}"));
+    }
+
+    // The request login with no org context: the inventory is invisible, so
+    // the matcher run on the bare pool places nothing.
+    let unsigned_rows: Result<i64, sqlx::Error> =
+        sqlx::query_scalar("SELECT COUNT(*) FROM executor_features")
+            .fetch_one(&raw_request)
+            .await;
+    let unsigned_match = ah_local_db::placement::ExecutorPlacementMatcher::new(&raw_request)
+        .with_owner_scope(ah_local_db::placement::PlacementScope::org(&org_a).for_user(&alice))
+        .find_candidates(&[serde_json::from_value(requires("os.linux")[0].clone())
+            .expect("decode the os.linux requirement")])
+        .await
+        .map(|candidates| {
+            candidates
+                .into_iter()
+                .map(|candidate| candidate.executor_id)
+                .collect::<Vec<_>>()
+        })
+        .map_err(|error| error.to_string());
+    observed.push(format!(
+        "unsigned rows={:?} match={unsigned_match:?}",
+        unsigned_rows.map_err(|error| error.to_string())
+    ));
+
+    // Each org's signed context sees exactly its own inventory; the request
+    // login may not write inventory for any org.
+    let signer = test_support::org_context_signer_for_names(&names);
+    for (label, org, other) in [("a", &org_a, &org_b), ("b", &org_b, &org_a)] {
+        let mut tx = ah_platform_api::security::begin_org_tx(&raw_request, &signer, org)
+            .await
+            .expect("begin a signed org transaction on the request login");
+        let visible: Result<Vec<String>, String> = sqlx::query_scalar(
+            "SELECT DISTINCT executor_id FROM executor_features ORDER BY executor_id",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| error.to_string());
+        // The OT5 team-scoped matcher in the same signed transaction: its team
+        // predicate compares the authorization's UUID `org_id` too.
+        let team = if label == "a" { &alpha } else { &bravo };
+        let principal = if label == "a" { &alice } else { &bob };
+        let team_scoped = ah_local_db::placement::ExecutorPlacementMatcher::new(&raw_request)
+            .with_scope(ah_local_db::placement::PlacementScope::team(org, team).for_user(principal))
+            .find_candidates_on(&mut tx, &[])
+            .await
+            .map(|candidates| {
+                candidates
+                    .into_iter()
+                    .map(|candidate| candidate.executor_id)
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| error.to_string());
+        tx.rollback().await.expect("end the signed read");
+        let mut write_outcomes = Vec::new();
+        for target_org in [org, other] {
+            let mut tx = ah_platform_api::security::begin_org_tx(&raw_request, &signer, org)
+                .await
+                .expect("begin a signed org transaction on the request login");
+            let outcome = sqlx::query(
+                "INSERT INTO executor_features (executor_id, feature_name, feature_version, \
+                   attributes, scope, health, updated_at, org_id) \
+                 VALUES ($1, 'gpu.cuda', '1.0.0', '\\x7b7d'::bytea, 'system_wide', \
+                   'available', 'now', $2::uuid)",
+            )
+            .bind(&shared_a)
+            .bind(target_org.as_str())
+            .execute(&mut *tx)
+            .await
+            .map(|result| format!("inserted {}", result.rows_affected()))
+            .unwrap_or_else(|error| {
+                let text = error.to_string();
+                if text.contains("permission denied for table executor_features") {
+                    "permission denied".to_string()
+                } else {
+                    text
+                }
+            });
+            tx.rollback().await.expect("end the signed write probe");
+            write_outcomes.push(outcome);
+        }
+        observed.push(format!(
+            "signed {label} sees={visible:?} team-scoped={team_scoped:?} writes own={} \
+             other={}",
+            write_outcomes[0], write_outcomes[1]
+        ));
+    }
+
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| {
+            relabel(
+                line,
+                &[
+                    (&foreign, "<b-box>"),
+                    (&shared_a, "<a-shared>"),
+                    (&laptop, "<a-laptop>"),
+                    (&carol_box, "<a-carol-box>"),
+                    (&org_a, "<org-a>"),
+                    (&org_b, "<org-b>"),
+                ],
+            )
+        })
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+
+    shutdown_tx.send(()).expect("signal the production server shutdown");
+    server_handle
+        .await
+        .expect("hosted server task joins")
+        .expect("production structured shutdown succeeds");
+    raw_request.close().await;
+    gateway.close().await;
+    drop(seed);
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    let unmet = |feature: &str| format!("409 no_matching_executor unmet=[\"{feature}\"]");
+    assert_eq!(
+        observed,
+        vec![
+            "gateway writes <b-box>: ok".to_string(),
+            "gateway writes <a-shared>: ok".to_string(),
+            "gateway writes <a-laptop>: ok".to_string(),
+            "gateway writes <a-carol-box>: ok".to_string(),
+            "alice, nothing required: 201 <launch path>".to_string(),
+            "alice, os.linux: 201 <a-shared>".to_string(),
+            format!(
+                "alice, os.windows (only org B's executor): {}",
+                unmet("os.windows")
+            ),
+            "alice, gpu.metal (her laptop): 201 <a-laptop>".to_string(),
+            format!(
+                "carol's task, gpu.metal (alice's laptop): {}",
+                unmet("gpu.metal")
+            ),
+            "alice, vm.kvm (carol's box, widened to alpha): 201 <a-carol-box>".to_string(),
+            format!(
+                "bob, gpu.metal (org A's laptop, granted into bravo): {}",
+                unmet("gpu.metal")
+            ),
+            "bob, os.linux: 201 <b-box>".to_string(),
+            "unsigned rows=Ok(0) match=Err(\"no executor satisfies the required features \
+             (0 reason(s))\")"
+                .to_string(),
+            "signed a sees=Ok([\"<a-shared>\", \"<a-laptop>\", \"<a-carol-box>\"]) \
+             team-scoped=Ok([\"<a-shared>\", \"<a-laptop>\", \"<a-carol-box>\"]) \
+             writes own=permission denied other=permission denied"
+                .to_string(),
+            "signed b sees=Ok([\"<b-box>\"]) team-scoped=Ok([\"<b-box>\"]) \
+             writes own=permission denied other=permission denied"
+                .to_string(),
+        ],
+        "hosted placement must read the org's own inventory in its signed org context"
+    );
+}
+
+/// Record a live BYO gateway lease for `executor_id`, bound to a fresh SVID of
+/// `org_id` enrolled for `team_id` (or org-wide when `None`).
+async fn seed_live_team_gateway(
+    pool: &AnyPool,
+    executor_id: &str,
+    org_id: &str,
+    team_id: Option<&str>,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let gateway_id = format!("gateway-{}", uniq());
+    let serial = uuid::Uuid::new_v4().simple().to_string();
+    ServerNodeStore::new(pool)
+        .register(
+            &gateway_id,
+            "hosted-selection-test",
+            &format!("internal-{gateway_id}"),
+        )
+        .await
+        .expect("register BYO gateway node");
+    IssuedSvidStore::new(pool)
+        .record_issued(&IssuedSvidRow {
+            serial_hex: serial.clone(),
+            tenant: org_id.to_string(),
+            team_id: team_id.map(str::to_string),
+            owner_user_id: None,
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: format!("spiffe://executors.agentharbor.test/ah/executor/{executor_id}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+        })
+        .await
+        .expect("record live BYO executor SVID");
+    let claim = ExecutorGatewayStore::new(pool)
+        .claim_authorized(DEFAULT_CELL_ID, executor_id, &gateway_id, 300, &serial)
+        .await
+        .expect("claim live BYO executor gateway");
+    assert!(claim.claimed, "fresh BYO gateway claim must win");
+}
+
+/// Hosted BYO executor selection (`POST /api/v1/tasks` without requirements,
+/// the executor inventory `GET /api/v1/executors` and the summary
+/// `GET /api/v1/executors/summary`) through the served production hosted
+/// `ah_rest_server::Server` over the converged catalog.
+///
+/// The selection joins a live gateway lease with the executor's issued SVID
+/// and, for an active team, the forced-RLS `executor_team_authorizations`.
+/// Before Batch 8d all three ran on the unsigned request pool, where that
+/// table is empty: an executor authorized into the caller's team through an
+/// authorization row was never selected (`503`) and never listed. Now they
+/// read inside the requesting org's signed transaction:
+///
+///   * with team alpha active, the executor enrolled for team beta and
+///     authorized into alpha is selected, both when requested by id and when
+///     the server chooses, and it is listed and counted;
+///   * org B's live executor is never selected or listed for org A, even with
+///     a forged authorization row granting it into alpha and even when org A
+///     requests it by id.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
+    let mut log = TestLog::new("byo-selection-signed-org-context");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedselect_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let email_a = format!("select-alice-{suffix}@hb.test");
+    let alice = create_user(&seed, &email_a).await;
+    let carol = create_user(&seed, &format!("select-carol-{suffix}@hb.test")).await;
+    let bob = create_user(&seed, &format!("select-bob-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-select-a-{suffix}"), &alice).await;
+    add_org_member(&seed, &org_a, &carol, "member").await;
+    let org_b = create_org(&seed, &format!("hb-select-b-{suffix}"), &bob).await;
+    // Alice's only team is alpha, so alpha is her active team: a bearer
+    // without an `active_team_id` claim resolves to the caller's first live
+    // team (the X-AH-Team hint below names the same one).
+    let mut teams = Vec::new();
+    for (org, member, label) in [
+        (&org_a, &alice, "alpha"),
+        (&org_a, &carol, "beta"),
+        (&org_b, &bob, "bravo"),
+    ] {
+        teams.push(
+            create_team(
+                &seed,
+                org,
+                member,
+                &uuid::Uuid::new_v4().to_string(),
+                label,
+                &format!("select-{label}-{suffix}"),
+                "active",
+            )
+            .await,
+        );
+    }
+    let (alpha, beta, bravo) = (teams[0].clone(), teams[1].clone(), teams[2].clone());
+    // Org B's executor sorts FIRST, so a selection that could see it would
+    // pick it: selection is ordered by executor id.
+    let foreign = format!("exec-0-b-{suffix}");
+    let beta_box = format!("exec-1-a-beta-{suffix}");
+    seed_live_team_gateway(&seed, &foreign, &org_b, Some(&bravo)).await;
+    seed_live_team_gateway(&seed, &beta_box, &org_a, Some(&beta)).await;
+    seed_team_authorization(&seed, &beta_box, &org_a, &alpha).await;
+    seed_team_authorization(&seed, &foreign, &org_a, &alpha).await;
+
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: request_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(request_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    };
+    let server = Server::new(config)
+        .await
+        .expect("production hosted server must accept the restricted principals");
+    let bound = server.bind().await.expect("bind the production hosted server");
+    let base = format!("http://{}", bound.local_addr());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+    let bearer_a = bearer_for_org(&alice, &email_a, &org_a);
+    let mut observed = Vec::new();
+    for (label, requested) in [
+        ("requested beta box", Some(&beta_box)),
+        ("requested org B's executor", Some(&foreign)),
+        ("server's choice", None),
+    ] {
+        let mut labels = serde_json::Map::new();
+        if let Some(executor) = requested {
+            labels.insert(
+                "agentHarbor.executorId".to_string(),
+                serde_json::Value::String(executor.clone()),
+            );
+        }
+        let task_request: ah_rest_api_contract::CreateTaskRequest =
+            serde_json::from_value(serde_json::json!({
+                "prompt": format!("B8d selection probe {label}"),
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": "/workspace/b8d-selection",
+                "working_copy_mode": "in_place",
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "b8d-selection-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"},
+                "labels": labels,
+            }))
+            .expect("construct a contract-valid hosted BYO task request");
+        let response = client
+            .post(format!("{base}/api/v1/tasks"))
+            .header("host", "agent-harbor.com")
+            .header(reqwest::header::AUTHORIZATION, &bearer_a)
+            .header("X-AH-Tenant", &org_a)
+            .header("X-AH-Team", &alpha)
+            .json(&task_request)
+            .send()
+            .await
+            .expect("submit the hosted BYO task");
+        let status = response.status().as_u16();
+        let body = response.text().await.expect("read the create-task response");
+        log.record(format!("{label}: {status} {body}"));
+        let outcome = if status == 201 {
+            let created: ah_rest_api_contract::CreateTaskResponse =
+                serde_json::from_str(&body).expect("decode the create-task response");
+            let mut executors = Vec::new();
+            for session_id in &created.session_ids {
+                let executor: Option<String> = sqlx::query_scalar(
+                    "SELECT executor_id FROM hosted_executor_assignments WHERE session_id = $1",
+                )
+                .bind(session_id)
+                .fetch_optional(&seed)
+                .await
+                .expect("read the hosted executor assignment");
+                executors.push(executor.unwrap_or_else(|| "<unassigned>".to_string()));
+            }
+            format!("201 assigned={executors:?}")
+        } else {
+            let body: serde_json::Value =
+                serde_json::from_str(&body).unwrap_or(serde_json::Value::String(body));
+            format!(
+                "{status} {}",
+                body.get("detail")
+                    .or_else(|| body.get("error"))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| body.to_string())
+            )
+        };
+        observed.push(format!("create task ({label}): {outcome}"));
+    }
+
+    for path in ["/api/v1/executors", "/api/v1/executors/summary"] {
+        let response = client
+            .get(format!("{base}{path}"))
+            .header("host", "agent-harbor.com")
+            .header(reqwest::header::AUTHORIZATION, &bearer_a)
+            .header("X-AH-Tenant", &org_a)
+            .header("X-AH-Team", &alpha)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("send GET {path}: {error}"));
+        let status = response.status().as_u16();
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .unwrap_or_else(|error| panic!("decode GET {path}: {error}"));
+        log.record(format!("GET {path}: {status} {body}"));
+        let summary = if path.ends_with("summary") {
+            format!("total={}", body["total"])
+        } else {
+            let ids: Vec<&str> = body["items"]
+                .as_array()
+                .map(|items| items.iter().filter_map(|item| item["id"].as_str()).collect())
+                .unwrap_or_default();
+            format!("ids={ids:?}")
+        };
+        observed.push(format!("GET {path}: {status} {summary}"));
+    }
+
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| {
+            relabel(
+                line,
+                &[
+                    (&foreign, "<b-box>"),
+                    (&beta_box, "<a-beta-box>"),
+                    (&org_a, "<org-a>"),
+                    (&org_b, "<org-b>"),
+                ],
+            )
+        })
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+
+    shutdown_tx.send(()).expect("signal the production server shutdown");
+    server_handle
+        .await
+        .expect("hosted server task joins")
+        .expect("production structured shutdown succeeds");
+    drop(seed);
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "create task (requested beta box): 201 assigned=[\"<a-beta-box>\"]".to_string(),
+            "create task (requested org B's executor): 503 \"Requested BYO executor \
+             '<b-box>' is not active for this tenant\""
+                .to_string(),
+            "create task (server's choice): 201 assigned=[\"<a-beta-box>\"]".to_string(),
+            "GET /api/v1/executors: 200 ids=[\"<a-beta-box>\"]".to_string(),
+            "GET /api/v1/executors/summary: 200 total=1".to_string(),
+        ],
+        "hosted BYO selection must read the team authorizations in the signed org context \
+         and never select another org's executor"
     );
 }

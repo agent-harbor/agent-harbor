@@ -15,8 +15,41 @@
 //! a concurrent reader either sees the executor's old set or the new one,
 //! never a mid-replace mix.
 //!
-//! Encoding contract (must stay in sync with the
-//! `20260608000001_add_executor_features.up.sql` migration):
+//! ## Hosted (PostgreSQL) isolation
+//!
+//! Every row carries `org_id`, the organization authorized by the executor's
+//! own issued SVID ([`ExecutorFeaturesStore::replace_features_for_org`]; the
+//! gateway stamps it from the `issued_svids` row it validated at the mTLS
+//! handshake, never from the cleartext `Hello`). On the hosted backend the
+//! column is NOT NULL and `ah-migrate` converges the relation to forced tenant
+//! row-level security keyed on it:
+//!
+//! * the executor gateway writes through a cross-organization policy for
+//!   exactly that (it cannot sign an org context, and one connection's
+//!   `Hello` names the org it serves), scoped to the dedicated
+//!   executor-gateway login ([`crate::hosted_executor_gateway_role`]). Its
+//!   replace and clear delete only the rows of the organization it stamps
+//!   ([`ExecutorFeaturesStore::replace_features_for_org`],
+//!   [`ExecutorFeaturesStore::clear_for_executor_of_org`]): an executor id
+//!   is not globally unique (an attested cloud instance id is chosen by the
+//!   provider, not namespaced by the organization), so an executor of one
+//!   organization can never erase or overwrite another organization's
+//!   inventory under the same id — the insert collides on the primary key and
+//!   fails instead;
+//! * request traffic may only read, and only inside the requesting
+//!   organization's signed transaction
+//!   ([`crate::Database::begin_tenant_tx`]), so its readers take a caller-owned
+//!   connection ([`ExecutorFeaturesStore::list_for_executor_on`]). A read on a
+//!   bare request-pool connection sees no row at all.
+//!
+//! Locally (SQLite) the column is nullable and unused by every reader: the
+//! local placement matcher scopes candidates through `issued_svids`.
+//!
+//! Every statement is written with `?` placeholders and passes through
+//! [`portable`] / [`portable_conn`], so the same SQL runs on both backends.
+//!
+//! Encoding contract (must stay in sync with the `executor_features` table in
+//! the genesis migration and `20260926000002_executor_features_org`):
 //!
 //! * `attributes` — `serde_json::to_vec` of the
 //!   [`FeatureDescriptor::attributes`] `BTreeMap`. Round-trips through
@@ -45,7 +78,24 @@ use ah_domain_types::executor_features::{
 };
 use sqlx::{AnyPool, Row};
 
+use crate::db_time::conn_is_postgres;
+use crate::dialect::{portable, portable_conn};
 use crate::{Error, Result};
+
+/// The hosted cross-organization policy through which the executor gateway
+/// writes `executor_features`. `ah-migrate` converges it and the hosted boot
+/// posture check asserts it; request traffic never matches it. It is scoped to
+/// the dedicated executor-gateway login
+/// ([`crate::hosted_executor_gateway_role`]) and nothing else.
+pub const HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY: &str = "ah_gateway_inventory";
+
+/// Delete one executor's rows stamped with one organization, and its legacy
+/// unstamped rows. The organization comparison is textual: `org_id` is UUID on
+/// the hosted backend and TEXT locally. Hosted rows are never unstamped (the
+/// column is NOT NULL there); locally the rows written before the column
+/// existed are NULL and belong to the one local fleet.
+const DELETE_EXECUTOR_ROWS_OF_ORG: &str = "DELETE FROM executor_features \
+     WHERE executor_id = ? AND (org_id IS NULL OR CAST(org_id AS TEXT) = ?)";
 
 /// Database operations for the `executor_features` table.
 ///
@@ -73,42 +123,98 @@ impl<'a> ExecutorFeaturesStore<'a> {
     ///
     /// Empty `features` is allowed and produces an executor row count of
     /// zero (used on disconnect — see [`Self::clear_for_executor`]).
+    ///
+    /// The rows carry no organization (`org_id` NULL). That is the local
+    /// single-user inventory; the hosted table requires one, so a hosted
+    /// writer uses [`Self::replace_features_for_org`] and this form fails
+    /// there rather than write rows no organization could ever read.
     pub async fn replace_features(
         &self,
         executor_id: &str,
         features: &[FeatureDescriptor],
     ) -> Result<()> {
+        self.replace_features_stamped(executor_id, None, features).await
+    }
+
+    /// [`Self::replace_features`] stamped with `org_id`, the organization the
+    /// executor's issued SVID authorizes. This is what the executor gateway
+    /// calls on `Hello`: on the hosted backend the stamp is the row's tenant
+    /// key, so only that organization's signed transactions can see the
+    /// inventory (see the module docs).
+    ///
+    /// Only this organization's rows (and legacy unstamped local rows) are
+    /// replaced. A row another organization stamped for the same executor id
+    /// survives, and inserting over it fails on the primary key, so the call
+    /// fails rather than overwrite a foreign inventory.
+    pub async fn replace_features_for_org(
+        &self,
+        executor_id: &str,
+        org_id: &str,
+        features: &[FeatureDescriptor],
+    ) -> Result<()> {
+        self.replace_features_stamped(executor_id, Some(org_id), features).await
+    }
+
+    async fn replace_features_stamped(
+        &self,
+        executor_id: &str,
+        org_id: Option<&str>,
+        features: &[FeatureDescriptor],
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query("DELETE FROM executor_features WHERE executor_id = ?")
-            .bind(executor_id)
-            .execute(&mut *tx)
-            .await?;
+        // The DELETE is the transaction's first statement, so a SQLite writer
+        // takes the write lock before it reads anything.
+        match org_id {
+            Some(org_id) => {
+                let delete = portable_conn(&mut tx, DELETE_EXECUTOR_ROWS_OF_ORG);
+                sqlx::query(&delete).bind(executor_id).bind(org_id).execute(&mut *tx).await?;
+            }
+            None => {
+                let delete = portable_conn(
+                    &mut tx,
+                    "DELETE FROM executor_features WHERE executor_id = ?",
+                );
+                sqlx::query(&delete).bind(executor_id).execute(&mut *tx).await?;
+            }
+        }
 
+        // `org_id` is UUID on the hosted backend and TEXT locally; a text
+        // parameter is not assignable to a UUID column.
+        let org_bind = if conn_is_postgres(&mut tx) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
+        let insert = portable_conn(
+            &mut tx,
+            &format!(
+                r#"
+                INSERT INTO executor_features (
+                    executor_id, feature_name, feature_version,
+                    attributes, scope, health, health_detail, updated_at, org_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, {org_bind})
+                "#
+            ),
+        );
         let updated_at = chrono::Utc::now().to_rfc3339();
         for feature in features {
             let attributes_bytes = serde_json::to_vec(&feature.attributes)?;
             let scope_str = encode_scope(&feature.scope);
             let (health_tag, health_detail) = encode_health(&feature.health);
 
-            sqlx::query(
-                r#"
-                INSERT INTO executor_features (
-                    executor_id, feature_name, feature_version,
-                    attributes, scope, health, health_detail, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(executor_id)
-            .bind(feature.name.as_str())
-            .bind(&feature.version)
-            .bind(&attributes_bytes)
-            .bind(&scope_str)
-            .bind(health_tag)
-            .bind(health_detail.as_deref())
-            .bind(&updated_at)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query(&insert)
+                .bind(executor_id)
+                .bind(feature.name.as_str())
+                .bind(&feature.version)
+                .bind(&attributes_bytes)
+                .bind(&scope_str)
+                .bind(health_tag)
+                .bind(health_detail.as_deref())
+                .bind(&updated_at)
+                .bind(org_id)
+                .execute(&mut *tx)
+                .await?;
         }
 
         tx.commit().await?;
@@ -121,8 +227,25 @@ impl<'a> ExecutorFeaturesStore<'a> {
     /// assertions and admin tooling get a deterministic shape. Empty if
     /// the executor has nothing advertised (including: disconnected
     /// executors that have been cleared via [`Self::clear_for_executor`]).
+    ///
+    /// Runs on a pooled connection with no org context; see
+    /// [`Self::list_for_executor_on`] for the transaction-scoped form a hosted
+    /// reader needs.
     pub async fn list_for_executor(&self, executor_id: &str) -> Result<Vec<FeatureDescriptor>> {
-        let rows = sqlx::query(
+        let mut conn = self.pool.acquire().await?;
+        Self::list_for_executor_on(&mut conn, executor_id).await
+    }
+
+    /// [`Self::list_for_executor`] on a caller-owned connection, normally the
+    /// requesting organization's signed transaction
+    /// ([`crate::Database::begin_tenant_tx`]). On the hosted backend forced
+    /// row-level security then returns only that organization's rows.
+    pub async fn list_for_executor_on(
+        conn: &mut sqlx::AnyConnection,
+        executor_id: &str,
+    ) -> Result<Vec<FeatureDescriptor>> {
+        let sql = portable_conn(
+            conn,
             r#"
             SELECT feature_name, feature_version, attributes,
                    scope, health, health_detail
@@ -130,10 +253,8 @@ impl<'a> ExecutorFeaturesStore<'a> {
             WHERE executor_id = ?
             ORDER BY feature_name ASC
             "#,
-        )
-        .bind(executor_id)
-        .fetch_all(self.pool)
-        .await?;
+        );
+        let rows = sqlx::query(&sql).bind(executor_id).fetch_all(&mut *conn).await?;
 
         rows.iter().map(Self::map_row).collect()
     }
@@ -182,7 +303,8 @@ impl<'a> ExecutorFeaturesStore<'a> {
             "#
         };
 
-        let rows = sqlx::query(sql).bind(feature_name.as_str()).fetch_all(self.pool).await?;
+        let sql = portable(self.pool, sql).await?;
+        let rows = sqlx::query(&sql).bind(feature_name.as_str()).fetch_all(self.pool).await?;
 
         rows.iter().map(|r| Ok(r.try_get::<String, _>("executor_id")?)).collect()
     }
@@ -195,11 +317,29 @@ impl<'a> ExecutorFeaturesStore<'a> {
     /// executor without the operator having to wait for a TTL.
     ///
     /// Idempotent: clearing an executor with no rows is a no-op success.
+    ///
+    /// Unqualified by organization, for local single-user callers; the
+    /// executor gateway clears through [`Self::clear_for_executor_of_org`].
     pub async fn clear_for_executor(&self, executor_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM executor_features WHERE executor_id = ?")
-            .bind(executor_id)
-            .execute(self.pool)
-            .await?;
+        let sql = portable(
+            self.pool,
+            "DELETE FROM executor_features WHERE executor_id = ?",
+        )
+        .await?;
+        sqlx::query(&sql).bind(executor_id).execute(self.pool).await?;
+        Ok(())
+    }
+
+    /// [`Self::clear_for_executor`] limited to the rows stamped with `org_id`
+    /// (and legacy unstamped local rows). This is what the executor gateway
+    /// calls when a connection closes: it clears the inventory of the
+    /// organization whose SVID that connection presented and nothing another
+    /// organization stamped under the same executor id.
+    ///
+    /// Idempotent: clearing an executor with no rows is a no-op success.
+    pub async fn clear_for_executor_of_org(&self, executor_id: &str, org_id: &str) -> Result<()> {
+        let sql = portable(self.pool, DELETE_EXECUTOR_ROWS_OF_ORG).await?;
+        sqlx::query(&sql).bind(executor_id).bind(org_id).execute(self.pool).await?;
         Ok(())
     }
 
@@ -283,39 +423,43 @@ impl<'a> ExecutorFeaturesStore<'a> {
             // the detail is NULL on the row, so we use IS NULL to
             // match (sqlite's three-valued logic rejects `= NULL`).
             let result = if let Some(detail) = health_detail.as_deref() {
-                sqlx::query(
+                let sql = portable_conn(
+                    &mut tx,
                     r#"
                     UPDATE executor_features
                     SET health = ?, health_detail = ?, updated_at = ?
                     WHERE executor_id = ? AND feature_name = ?
                       AND NOT (health = ? AND health_detail IS NOT NULL AND health_detail = ?)
                     "#,
-                )
-                .bind(health_tag)
-                .bind(detail)
-                .bind(&updated_at)
-                .bind(executor_id)
-                .bind(name.as_str())
-                .bind(health_tag)
-                .bind(detail)
-                .execute(&mut *tx)
-                .await?
+                );
+                sqlx::query(&sql)
+                    .bind(health_tag)
+                    .bind(detail)
+                    .bind(&updated_at)
+                    .bind(executor_id)
+                    .bind(name.as_str())
+                    .bind(health_tag)
+                    .bind(detail)
+                    .execute(&mut *tx)
+                    .await?
             } else {
-                sqlx::query(
+                let sql = portable_conn(
+                    &mut tx,
                     r#"
                     UPDATE executor_features
                     SET health = ?, health_detail = NULL, updated_at = ?
                     WHERE executor_id = ? AND feature_name = ?
                       AND NOT (health = ? AND health_detail IS NULL)
                     "#,
-                )
-                .bind(health_tag)
-                .bind(&updated_at)
-                .bind(executor_id)
-                .bind(name.as_str())
-                .bind(health_tag)
-                .execute(&mut *tx)
-                .await?
+                );
+                sqlx::query(&sql)
+                    .bind(health_tag)
+                    .bind(&updated_at)
+                    .bind(executor_id)
+                    .bind(name.as_str())
+                    .bind(health_tag)
+                    .execute(&mut *tx)
+                    .await?
             };
             rows_updated = rows_updated.saturating_add(result.rows_affected() as usize);
         }

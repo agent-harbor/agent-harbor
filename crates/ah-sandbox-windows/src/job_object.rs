@@ -25,8 +25,9 @@ mod windows_impl {
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
     };
 
     /// CPU rate control information class for `SetInformationJobObject`.
@@ -270,15 +271,98 @@ mod windows_impl {
             self.handle
         }
 
+        /// Terminate every process in the job and wait (up to `timeout`)
+        /// until each one has fully exited. Returns `Ok(true)` when every
+        /// member is gone.
+        ///
+        /// `KILL_ON_JOB_CLOSE` alone is not enough for callers that clean up
+        /// after the job: closing the handle *starts* termination and returns
+        /// immediately, so a process of the tree can still hold files open
+        /// — e.g. inside an AgentHarborFS session backstore, where a handle
+        /// opened without `FILE_SHARE_DELETE` makes the backstore's removal
+        /// fail.
+        ///
+        /// Nor is waiting for the job's active-process count to reach zero:
+        /// a process leaves the job's accounting early in its exit, *before*
+        /// its handle table is run down (observed in
+        /// `tests/job_drain.rs`: a count-based wait returned within 180 ms
+        /// while a just-terminated member still held a file open). What does wait for
+        /// the handles is the **process object** itself, which is signalled
+        /// only after rundown. So every member is pinned by handle *before*
+        /// termination, each handle is checked with `IsProcessInJob` (a PID
+        /// recycled between listing and opening belongs to some other
+        /// process and is not in this job), and those handles are waited on.
+        pub fn terminate_and_wait_empty(&self, timeout: Duration) -> Result<bool, ContainError> {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            };
+
+            let mut members: Vec<HANDLE> = Vec::new();
+            for pid in self.list_pids().unwrap_or_default() {
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
+                };
+                if handle.is_null() {
+                    continue;
+                }
+                if unsafe { self.is_process_in_job(handle) } {
+                    members.push(handle);
+                } else {
+                    unsafe { CloseHandle(handle) };
+                }
+            }
+
+            let result = unsafe { TerminateJobObject(self.handle, 1) };
+            let terminate_error = (result == 0).then(std::io::Error::last_os_error);
+
+            let deadline = std::time::Instant::now() + timeout;
+            let mut all_exited = true;
+            for handle in members {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let waited = unsafe {
+                    WaitForSingleObject(handle, remaining.as_millis().min(u32::MAX as u128) as u32)
+                };
+                all_exited &= waited == WAIT_OBJECT_0;
+                unsafe { CloseHandle(handle) };
+            }
+            if let Some(error) = terminate_error {
+                return Err(ContainError::IoError(format!(
+                    "TerminateJobObject failed: {error}"
+                )));
+            }
+            // Members that were created after the snapshot were killed too;
+            // make sure none of them is still counted.
+            loop {
+                if self.active_process_count()? == 0 {
+                    return Ok(all_exited);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
         /// Get the number of active processes in the job.
         pub fn active_process_count(&self) -> Result<u32, ContainError> {
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
             let mut returned: u32 = 0;
 
+            // `JobObjectBasicAccountingInformation` is information class 1,
+            // not 0: with 0 the query failed with ERROR_INVALID_PARAMETER on
+            // every call, so `wait_empty` returned an error immediately
+            // instead of waiting, and its only caller ignored the result.
+            // <https://learn.microsoft.com/windows/win32/api/jobapi2/nf-jobapi2-queryinformationjobobject>
             let result = unsafe {
                 QueryInformationJobObject(
                     self.handle,
-                    0, // JobObjectBasicAccountingInformation
+                    JobObjectBasicAccountingInformation,
                     &mut info as *mut _ as *mut std::ffi::c_void,
                     std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
                     &mut returned,

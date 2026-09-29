@@ -124,6 +124,10 @@ windows-sys = { version = "0.60", features = [
   # Windows that is `CreateFileMappingW` + `MapViewOfFile`, which live in
   # `Win32_System_Memory`.  See `src/bin/t4_zero_overhead_probe.rs`.
   "Win32_System_Memory",
+  # `backstore_name_probe` calls `GetMappedFileNameW` (the Win32 wrapper
+  # over `NtQueryVirtualMemory(MemoryMappedFilenameInformation)`) to prove
+  # a mapped section's name is rewritten off the backstore too.
+  "Win32_System_ProcessStatus",
 ] }
 
 # Windows-only test helper used by
@@ -137,6 +141,35 @@ windows-sys = { version = "0.60", features = [
 [[bin]]
 name = "cross_proc_dup_probe"
 path = "src/bin/cross_proc_dup_probe.rs"
+
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
+#  e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process`.
+# Runs inside the sandbox and prints, for one workspace path, what every
+# name-returning API answers (GetFinalPathNameByHandleW, the two
+# GetFileInformationByHandleEx name classes, three NtQueryInformationFile
+# name classes, NtQueryObject and GetMappedFileNameW, plus
+# GetCurrentDirectoryW). The test asserts none of them names the session
+# backstore. See `crates/agentharborfs-interpose-shim/src/windows/backstore_names.rs`.
+[[bin]]
+name = "backstore_name_probe"
+path = "src/bin/backstore_name_probe.rs"
+
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
+#  e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`.
+# Runs inside the sandbox and attempts to WRITE a workspace (and a
+# blacklisted) file through every NT device / volume-GUID / GLOBALROOT
+# spelling of the workspace volume — the spellings that bypass the § 5.8
+# drive-letter device map. It learns the volume's GUID and NT-device names
+# from GetFinalPathNameByHandleW, then writes through each spelling with
+# both CreateFileW and a direct NtCreateFile (root-less NT path). The test
+# asserts none of those writes reached the host workspace and the blacklist
+# stayed enforced. See `crates/agentharborfs-interpose-shim/src/windows/mod.rs`
+# (`peel_nt_volume_wrappers`, `map_nt_device_path_with_mappings`).
+[[bin]]
+name = "volume_spelling_escape_probe"
+path = "src/bin/volume_spelling_escape_probe.rs"
 
 # Windows-only test helper implementing the T4 "Interpose zero-overhead"
 # acceptance workload from

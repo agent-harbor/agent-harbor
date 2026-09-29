@@ -135,7 +135,7 @@ pub use scheduled_tasks::{
 };
 
 /// Executor capability advertisement persistence (M8.d).
-pub use executor_features::ExecutorFeaturesStore;
+pub use executor_features::{ExecutorFeaturesStore, HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY};
 
 /// Durable instance-lease store (Durable-Execution-State-and-HA M1): the
 /// write-ahead lease layer (I1/I2/I3) plus the shared `lease_id` +
@@ -315,6 +315,12 @@ pub use crash_recovery::{
 /// `executor_id` and independent of the teams it serves.
 pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
+    HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
+    HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
+    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
 pub use hosted_executor_assignments::{

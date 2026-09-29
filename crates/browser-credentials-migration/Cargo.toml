@@ -14,24 +14,24 @@ repository.workspace = true
 # Chromium v10 cookie decryption (Linux "peanuts"/basic OSCrypt) for the
 # decrypt-to-plaintext re-encode path. See chromium::decrypt_v10_value.
 aes = "0.8"
-# `alloc` enables `decrypt_padded_vec_mut` (default features already provide
-# `block-padding`; the method is gated on both). See chromium::decrypt_v10_value.
-cbc = { version = "0.1", features = ["alloc"] }
-hmac = "0.12"
-libc = { workspace = true }
-rusqlite = { workspace = true }
-sha1 = "0.10"
-sha2 = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
 # M7 SessionBundle capture/inject + cross-executor migration (session.rs).
 # ah-credentials provides the AES-256-GCM vault envelope used to seal bundles
 # (never a bespoke crypto path); serde/serde_json/chrono model the portable
 # SessionBundle and its provenance timestamps.
 ah-credentials = { workspace = true }
+# `alloc` enables `decrypt_padded_vec_mut` (default features already provide
+# `block-padding`; the method is gated on both). See chromium::decrypt_v10_value.
+cbc = { version = "0.1", features = ["alloc"] }
 chrono = { workspace = true }
+hmac = "0.12"
+libc = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha1 = "0.10"
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 ci-skip-tracker = { workspace = true }

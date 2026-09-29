@@ -28,6 +28,7 @@ pub mod device_allocator;
 pub mod overlay;
 pub mod path_classify;
 pub mod reflink;
+pub mod session_backstore;
 pub mod storage;
 pub mod vfs;
 pub mod workspace;
