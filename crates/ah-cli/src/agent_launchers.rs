@@ -79,11 +79,35 @@ pub(crate) fn owned_ah_command(executable: &Path) -> std::process::Command {
 /// The root honors the same isolation knobs as the daemon recording store:
 /// `AH_RECORDINGS_DIR`, then `AH_HOME/recordings`, then the platform default
 /// `<data_dir>/agent-harbor/recordings`.
+///
+/// The file lands in the session's own recording directory, as
+/// `<recordings_root>/<session_id>/recording.ahr` — the canonical local-session
+/// layout in `specs/Local-Mode.md` §3.4 and `specs/ah-agent-record.md`. That is
+/// the directory the daemon already owns for the session: it writes the
+/// structured agent-event stream to `<session_id>/events.ahr`, and
+/// `ah_rest_server::handlers::recording_rpc::load_recording_from_dir` resolves a
+/// session's terminal stream by joining `<session_id>/recording.ahr`.
+///
+/// Before this layout, a direct launcher wrote its PTY stream to a
+/// date-partitioned `<recordings_root>/YYYY/MM/<session_id>.ahr` instead. The
+/// bytes were captured, but nothing associated them with the session: the
+/// `recordings_index` row points at `events.ahr`, and the recording RPCs
+/// answered "not held" because `<session_id>/recording.ahr` did not exist. A
+/// session's terminal stream was therefore unreachable from the session id —
+/// which is what made `ah review`'s reviewer recordings look empty while the VM
+/// path (whose in-VM recorder writes inside the session directory, and whose
+/// frames are uploaded into the host's `events.ahr`) looked complete.
 fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
+    let generated = session_id.is_none();
     let id = session_id
         .map(|s| s.to_string())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let now = chrono::Utc::now();
+    // Defense in depth: the id becomes a path component under the recordings
+    // root. Recorder-owned ids are UUIDs, but refuse anything that could escape
+    // the root rather than joining it verbatim.
+    if !generated && !is_safe_recording_path_component(&id) {
+        return None;
+    }
     let recordings_root = std::env::var_os("AH_RECORDINGS_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -98,11 +122,24 @@ fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
                 .join("agent-harbor")
                 .join("recordings")
         });
-    let recordings_dir = recordings_root
-        .join(now.format("%Y").to_string())
-        .join(now.format("%m").to_string());
+    let recordings_dir = recordings_root.join(&id);
     std::fs::create_dir_all(&recordings_dir).ok()?;
-    Some(recordings_dir.join(format!("{}.ahr", id)))
+    Some(recordings_dir.join(ah_core::SESSION_RECORDING_AHR_FILE_NAME))
+}
+
+/// Whether `component` is a single safe path component to join under the
+/// recordings root: no separators, no NUL, not empty, and not a traversal
+/// token.
+fn is_safe_recording_path_component(component: &str) -> bool {
+    if component.is_empty() || component == "." || component == ".." {
+        return false;
+    }
+    if component.chars().any(|c| c == '/' || c == '\\' || c == '\0') {
+        return false;
+    }
+    let mut components = Path::new(component).components();
+    let first = components.next();
+    components.next().is_none() && matches!(first, Some(std::path::Component::Normal(_)))
 }
 
 /// Build a child command line from the current process's arguments, inserting
@@ -2422,8 +2459,10 @@ mod tests {
             log_failure_hint(&log)
         );
         assert_eq!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("session-under-test.ahr")
+            path,
+            home.path().join("recordings").join("session-under-test").join("recording.ahr"),
+            "the PTY stream must land in the session's own recording directory; {}",
+            log_failure_hint(&log)
         );
         assert!(
             path.parent().is_some_and(Path::exists),
@@ -2457,8 +2496,10 @@ mod tests {
             log_failure_hint(&log)
         );
         assert_eq!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("session-under-test.ahr")
+            path,
+            recordings.path().join("session-under-test").join("recording.ahr"),
+            "the PTY stream must land in the session's own recording directory; {}",
+            log_failure_hint(&log)
         );
         assert!(
             !path.starts_with(home.path()),
