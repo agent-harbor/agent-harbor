@@ -661,6 +661,29 @@ fn recording_notification_socket(session_id: &str) -> String {
 /// `AH_SHIELD_SECRET`, `AH_SHIELD_FROM`, and `AH_SHIELD_ENV` accept one or more
 /// entries separated by the ASCII unit separator (`\x1f`) so values containing
 /// commas/spaces survive intact.
+///
+/// # The session trust class (TPWI M16 deliverable 2)
+///
+/// Under a third-party BYOS grant this also emits
+/// `--session-trust-class third-party-no-store`, which makes the proxy's
+/// reversible response-path un-shield structurally absent
+/// (`ResponseRehydrator` requires a witness that class cannot produce).
+///
+/// Two properties of *this* function, both deliberate:
+///
+/// - **It emits only the strict spelling, never `trusted-local`.** So the flag
+///   this launcher produces can make the child's class stricter or leave it
+///   alone, and can never weaken it — monotone at the emission site as well as
+///   at the resolution site. A flag that could say `trusted-local` would be an
+///   argument-provenance surface even though the proxy would refuse it.
+/// - **The flag is not the load-bearing mechanism.** The proxy resolves its class
+///   from its *own* environment via
+///   [`ah_config_types::session_trust::third_party_grant_presence_from_env`], and
+///   it inherits `AH_THIRD_PARTY_GRANT` from this process — so a grant session
+///   gets the strict class even with no flag at all, including on the
+///   shielding-`off` path below where this function returns early. The flag is an
+///   explicit declaration on top of that, so the launch record says which class
+///   was intended rather than leaving it to be inferred from the environment.
 fn secret_shielding_launch_args() -> Vec<String> {
     let mode = std::env::var("AH_SECRET_SHIELD_MODE")
         .ok()
@@ -674,6 +697,24 @@ fn secret_shielding_launch_args() -> Vec<String> {
     };
 
     let mut args = vec!["--secret-shield-mode".to_string(), mode.to_string()];
+    // TPWI M16 deliverable 2. One spelling of the marker, shared with
+    // `rest_branch_cmd`'s hook refusal and with the proxy itself, so the three
+    // cannot disagree about which sessions are third-party. The classifier errs
+    // toward `Present`, so a marker value nobody anticipated yields the *strict*
+    // class rather than the permissive one.
+    match ah_config_types::session_trust::third_party_grant_presence_from_env() {
+        ah_config_types::session_trust::ThirdPartyGrantPresence::Present => {
+            args.push("--session-trust-class".to_string());
+            args.push(
+                ah_config_types::session_trust::SessionTrustClass::THIRD_PARTY_NO_STORE_ID
+                    .to_string(),
+            );
+        }
+        // Nothing emitted: the child then resolves `trusted-local` from its own
+        // (equally marker-free) environment. See this function's docs for why the
+        // trusted spelling is never emitted.
+        ah_config_types::session_trust::ThirdPartyGrantPresence::Absent => {}
+    }
     for (var, flag) in [
         ("AH_SHIELD_SECRET", "--shield-secret"),
         ("AH_SHIELD_FROM", "--shield-from"),
@@ -3024,6 +3065,83 @@ mod tests {
             shield.windows(2).any(|p| p[0] == "--shield-env" && p[1] == "DATABASE_URL"),
             "shield-env flag missing: {args:?}"
         );
+    }
+
+    /// **TPWI M16 deliverable 2**, launcher half: the proxy's
+    /// `--session-trust-class` flag follows the executor's `AH_THIRD_PARTY_GRANT`
+    /// marker, through the one shared classifier.
+    ///
+    /// Three properties, each of which closes a way the flag could be decorative:
+    ///
+    /// 1. **Present → the strict spelling is emitted**, spelled from
+    ///    `SessionTrustClass::THIRD_PARTY_NO_STORE_ID` rather than a literal, so
+    ///    the launcher and the proxy cannot disagree about the wire spelling.
+    /// 2. **Absent → nothing is emitted, and in particular never
+    ///    `trusted-local`.** The flag this launcher produces is therefore monotone
+    ///    toward the strict class at the *emission* site as well as at the
+    ///    resolution site — there is no value of the flag it can emit that weakens
+    ///    the child's class. (The positive control for "the flag is emitted at
+    ///    all" is property 1, in the same test.)
+    /// 3. **A marker spelling nobody anticipated still yields the strict class.**
+    ///    `yes`/`on`/`enabled` are the spellings the pre-M16 one-off read in
+    ///    `rest_branch_cmd` treated as *no grant*; they must now be a grant.
+    #[test]
+    #[serial_test::serial(env)]
+    fn session_trust_class_flag_follows_the_grant_marker() {
+        use ah_config_types::session_trust::SessionTrustClass;
+
+        let _mode = EnvGuard::set("AH_SECRET_SHIELD_MODE", "on");
+        let strict = SessionTrustClass::THIRD_PARTY_NO_STORE_ID;
+
+        // 1. A grant in force: the strict class is declared on the proxy command
+        //    line.
+        {
+            let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", "1");
+            let args = secret_shielding_launch_args();
+            assert!(
+                args.windows(2).any(|p| p[0] == "--session-trust-class" && p[1] == strict),
+                "the strict trust class was not declared: {args:?}"
+            );
+        }
+
+        // 2. No grant: no trust-class flag at all, and specifically not the
+        //    trusted spelling.
+        for absent in ["0", "false", "off", "no", ""] {
+            let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", absent);
+            let args = secret_shielding_launch_args();
+            assert!(
+                !args.iter().any(|a| a == "--session-trust-class"),
+                "marker {absent:?} must emit no trust-class flag: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == SessionTrustClass::TRUSTED_LOCAL_ID),
+                "the launcher must never emit the trusted spelling: {args:?}"
+            );
+        }
+        {
+            let _grant = EnvGuard::unset("AH_THIRD_PARTY_GRANT");
+            let args = secret_shielding_launch_args();
+            assert!(
+                !args.iter().any(|a| a == "--session-trust-class"),
+                "{args:?}"
+            );
+            // Control: the rest of the shielding flags ARE still produced, so the
+            // absence above is the trust-class decision and not an empty vector.
+            assert!(
+                args.windows(2).any(|p| p[0] == "--secret-shield-mode" && p[1] == "on"),
+                "{args:?}"
+            );
+        }
+
+        // 3. The spellings the pre-M16 one-off read let through.
+        for present in ["yes", "on", "enabled", "true", "2", "grant-7"] {
+            let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", present);
+            let args = secret_shielding_launch_args();
+            assert!(
+                args.windows(2).any(|p| p[0] == "--session-trust-class" && p[1] == strict),
+                "marker {present:?} must be read as a grant in force: {args:?}"
+            );
+        }
     }
 
     // `off`/unset mode emits no shielding flags (spec `off` mode).

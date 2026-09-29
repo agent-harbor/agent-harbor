@@ -3,6 +3,12 @@
 
 //! LLM API Proxy - Library usage and test server
 
+// TPWI M16 deliverable 2: the session trust class and the floor that keeps a
+// `--session-trust-class` flag from relaxing it under a third-party grant.
+use ah_config_types::session_trust::{
+    SessionTrustClass, TrustClassRefusal, resolve_session_trust_class,
+    third_party_grant_presence_from_env,
+};
 use axum::body::{Body, Bytes};
 use axum::extract::Path;
 use axum::http::HeaderMap;
@@ -651,6 +657,27 @@ enum Commands {
         #[arg(long = "shield-patterns", default_value_t = false)]
         shield_patterns: bool,
 
+        /// The session's **trust class** (TPWI M16 deliverable 2).
+        ///
+        /// `trusted-local` (the default, matching the pre-M16 behaviour) keeps the
+        /// reversible response-path un-shield available, so a tool call that
+        /// writes a shielded key writes the *real* key.
+        /// `third-party-no-store` makes that un-shield **structurally absent**:
+        /// `ResponseRehydrator` requires a witness this class cannot produce, so
+        /// no rehydrator is built and no code path exists to enable one.
+        ///
+        /// `ah` emits this flag automatically from the executor-propagated
+        /// `AH_THIRD_PARTY_GRANT` marker. Making the class non-overridable — so a
+        /// repo config or a stray flag cannot walk it back to `trusted-local` for
+        /// a grant session — is TPWI **M17**'s policy-floor deliverable; today an
+        /// explicit `--session-trust-class trusted-local` wins, which is disclosed
+        /// as an M16 residual rather than smoothed over.
+        #[arg(
+            long = "session-trust-class",
+            value_name = "trusted-local|third-party-no-store"
+        )]
+        session_trust_class: Option<String>,
+
         /// Agent slug (`claude-code`, `codex`, …) to stamp on records the MITM
         /// tees into the consolidated `RequestRecorder`. Supplying this enables
         /// the tee; without it the transparent path records nothing (no-op),
@@ -821,6 +848,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shield_from,
             shield_env,
             shield_patterns,
+            session_trust_class,
             agent,
             agent_version,
             request_log,
@@ -850,6 +878,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     from: shield_from,
                     env: shield_env,
                     patterns: shield_patterns,
+                    trust_class: session_trust_class,
                 },
                 agent,
                 agent_version,
@@ -927,15 +956,44 @@ struct SecretShieldingCliArgs {
     env: Vec<String>,
     /// Enable the M3 pattern/entropy backstop for undeclared secrets.
     patterns: bool,
+    /// `--session-trust-class`; `None` means `trusted-local` (the pre-M16
+    /// default). An unrecognized spelling is a hard error, never a default — see
+    /// [`resolve_session_trust_class`].
+    trust_class: Option<String>,
 }
 
 /// The active shielding components for a session: a request-path runtime (M1
-/// known-value tokenizer + M3 backstop + strict gate) and a response-path
-/// rehydrator built from a SINGLE shared value↔placeholder map, so a placeholder
-/// minted on the request reverses exactly on the response.
+/// known-value tokenizer + M3 backstop + strict gate) and, **only for a
+/// trusted-local session**, a response-path rehydrator built from the SAME shared
+/// value↔placeholder map, so a placeholder minted on the request reverses exactly
+/// on the response.
 struct ShieldingComponents {
     request_shield_runtime: Arc<RequestShieldRuntime>,
-    response_rehydrator: Arc<ResponseRehydrator>,
+    /// `None` for a `third_party_no_store` session. Not "disabled": TPWI M16
+    /// deliverable 2 requires the reversible un-shield to be structurally
+    /// unavailable, and
+    /// [`ResponseRehydrator::for_trusted_local`] takes a witness such a session
+    /// cannot obtain — so this is `None` because there was nothing to construct.
+    response_rehydrator: Option<Arc<ResponseRehydrator>>,
+}
+
+/// Resolve `--session-trust-class` against the executor-propagated grant marker.
+///
+/// Thin on purpose: the decision, its truth table and its exhaustive sweep live
+/// in [`ah_config_types::session_trust::resolve_session_trust_class`], so this
+/// process and any other consumer cannot disagree about what a flag means. The
+/// only thing added here is reading the marker from *this* process's
+/// environment.
+///
+/// The marker is a **floor**: omitting the flag under a grant still yields
+/// `third-party-no-store`, and asking for `trusted-local` under a grant is a
+/// launch **refusal** rather than a silent downgrade. Without that, the flag
+/// would be an argument-provenance surface — enforcement by convention, defeated
+/// by any caller that passes the trusted value.
+fn resolve_trust_class_from_flag_and_env(
+    raw: Option<&str>,
+) -> Result<SessionTrustClass, TrustClassRefusal> {
+    resolve_session_trust_class(raw, third_party_grant_presence_from_env())
 }
 
 /// Build the shielding components from the launch CLI flags. Returns `None` when
@@ -943,7 +1001,10 @@ struct ShieldingComponents {
 /// values and the pattern backstop is off (nothing to do). In `strict` mode, or
 /// whenever the pattern backstop is enabled, the runtime is built even with no
 /// known values so the strict fail-closed gate and the backstop still run.
-fn build_shielding_components(args: &SecretShieldingCliArgs) -> Option<ShieldingComponents> {
+fn build_shielding_components(
+    args: &SecretShieldingCliArgs,
+    trust_class: &SessionTrustClass,
+) -> Option<ShieldingComponents> {
     use ah_config_types::secret_shielding::{
         SecretShieldMode, SecretShieldingConfig, SecretSource,
     };
@@ -984,14 +1045,23 @@ fn build_shielding_components(args: &SecretShieldingCliArgs) -> Option<Shielding
     // M5: the response rehydrator references the SAME live shared map the request
     // runtime mints into, so backstop-minted (undeclared-secret) placeholders are
     // rehydrated on the response path too — not just the pre-assigned known ones.
-    let response_rehydrator = Arc::new(ResponseRehydrator::from_shared_map(
-        request_shield_runtime.shared_map(),
-    ));
+    //
+    // TPWI M16 deliverable 2: for a `third_party_no_store` session there is no
+    // rehydrator, because `trusted_local()` yields no witness to construct one
+    // with. The request path still shields; only the reversal is absent.
+    let response_rehydrator = trust_class.trusted_local().map(|witness| {
+        Arc::new(ResponseRehydrator::for_trusted_local(
+            witness,
+            request_shield_runtime.shared_map(),
+        ))
+    });
     tracing::info!(
         mode = ?resolved.mode(),
         secrets = resolved.known_values().len(),
         patterns = resolved.patterns_enabled(),
-        "secret-shielding: request runtime (known values + backstop) + response rehydrator active"
+        trust_class = %trust_class,
+        un_shield_available = response_rehydrator.is_some(),
+        "secret-shielding: request runtime active"
     );
     Some(ShieldingComponents {
         request_shield_runtime,
@@ -1024,6 +1094,37 @@ async fn run_raw_tls_mitm_launch(
     request_log: Option<PathBuf>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
+    // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
+    //
+    // TPWI M16 deliverable 2. This used to sit ~150 lines lower, just before the
+    // shielding components were built — which was correct in outcome and wrong in
+    // POSITION. By that point the launch had already generated a CA and **written
+    // its private key to `out_dir`**, spawned the capture-log task, and bound the
+    // notification socket. So a third-party session that asked for `trusted-local`
+    // was refused *after* leaving a CA private key on disk.
+    //
+    // The census found this by asking where the EFFECTS are rather than by reading
+    // the check (row LP04, and the standard's own "start by locating the effect").
+    // A refusal that fires after the side effects is a weaker refusal than one that
+    // fires before them, and this is the first statement in the function precisely
+    // so there is nothing above it to undo.
+    //
+    // The two errors it can return are both security decisions, not typos:
+    // `Unknown` (a spelling this build does not know) and `RelaxationUnderGrant`
+    // (a launcher asking for the trusted class while `AH_THIRD_PARTY_GRANT` marks
+    // the session as running under a grant). Defaulting either to `trusted-local`
+    // would turn the floor's refusal into the floor's bypass, which is why this is
+    // a `?` and not an `unwrap_or_else`.
+    let session_trust = resolve_trust_class_from_flag_and_env(
+        secret_shielding.trust_class.as_deref(),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            e.to_string(),
+        ))
+    })?;
+
     if command.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1146,11 +1247,14 @@ async fn run_raw_tls_mitm_launch(
     // value↔placeholder map and activate both ends of the transform. When mode
     // is `off`/unset both hooks stay `None`, so a real session activates
     // shielding end-to-end only when configured.
-    let shielding = build_shielding_components(&secret_shielding);
+    //
+    // `session_trust` was resolved at the very top of this function, before any
+    // side effect — see the comment there for why the position matters.
+    let shielding = build_shielding_components(&secret_shielding, &session_trust);
     let (request_shield_runtime, response_rehydrator) = match shielding {
         Some(components) => (
             Some(components.request_shield_runtime),
-            Some(components.response_rehydrator),
+            components.response_rehydrator,
         ),
         None => (None, None),
     };
@@ -8398,68 +8502,261 @@ timeline:
     /// inactive; `on`/`strict` with a declared secret → request runtime +
     /// response rehydrator are built from one shared map (so the placeholder a
     /// value tokenizes to reverses to the same value).
+    ///
+    /// **TPWI M16 deliverable 2**, in this repo's one production wiring of it:
+    /// the same loop runs for both session trust classes with exactly one
+    /// variable changed, and asserts
+    ///
+    /// - `trusted-local` → a rehydrator exists and round-trips the placeholder;
+    /// - `third-party-no-store` → `response_rehydrator` is `None` *while the
+    ///   request side still shields*, so the absence is the un-shield being
+    ///   unrepresentable rather than shielding being switched off.
+    ///
+    /// The `None` half on its own would be satisfied by a build that never
+    /// constructs a rehydrator at all, which is why the trusted-local half is in
+    /// the same loop body rather than in a sibling test.
     #[test]
     fn secret_shielding_activation_gated_on_mode() {
+        use ah_config_types::session_trust::ThirdPartyGrantPresence;
         use llm_api_proxy::request_shield::ShieldDecision;
 
-        // off / unset: no components.
-        assert!(build_shielding_components(&SecretShieldingCliArgs::default()).is_none());
-        assert!(
-            build_shielding_components(&SecretShieldingCliArgs {
-                mode: Some("off".to_string()),
-                secrets: vec!["a-declared-secret-value".to_string()],
-                ..Default::default()
-            })
-            .is_none()
-        );
-        // on but nothing declared and no backstop: nothing to shield → inactive.
-        assert!(
-            build_shielding_components(&SecretShieldingCliArgs {
-                mode: Some("on".to_string()),
-                ..Default::default()
-            })
-            .is_none()
-        );
+        let trusted = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
+        let third_party = SessionTrustClass::for_session(ThirdPartyGrantPresence::Present);
 
-        // on with a declared secret: both ends active and sharing one map.
+        // off / unset: no components, whatever the trust class.
+        for class in [&trusted, &third_party] {
+            assert!(
+                build_shielding_components(&SecretShieldingCliArgs::default(), class).is_none()
+            );
+            assert!(
+                build_shielding_components(
+                    &SecretShieldingCliArgs {
+                        mode: Some("off".to_string()),
+                        secrets: vec!["a-declared-secret-value".to_string()],
+                        ..Default::default()
+                    },
+                    class
+                )
+                .is_none()
+            );
+            // on but nothing declared and no backstop: nothing to shield → inactive.
+            assert!(
+                build_shielding_components(
+                    &SecretShieldingCliArgs {
+                        mode: Some("on".to_string()),
+                        ..Default::default()
+                    },
+                    class
+                )
+                .is_none()
+            );
+        }
+
+        // on with a declared secret: the request end is always active; whether
+        // the RESPONSE end exists is decided by the trust class alone.
         let secret = "a-declared-secret-value-1234";
         for mode in ["on", "strict"] {
-            let components = build_shielding_components(&SecretShieldingCliArgs {
-                mode: Some(mode.to_string()),
-                secrets: vec![secret.to_string()],
-                ..Default::default()
-            })
-            .unwrap_or_else(|| panic!("mode {mode} must activate shielding"));
+            for (class, un_shield_expected) in [(&trusted, true), (&third_party, false)] {
+                let label = format!("mode {mode} class {class}");
+                let components = build_shielding_components(
+                    &SecretShieldingCliArgs {
+                        mode: Some(mode.to_string()),
+                        secrets: vec![secret.to_string()],
+                        ..Default::default()
+                    },
+                    class,
+                )
+                .unwrap_or_else(|| panic!("{label} must activate shielding"));
 
-            // Request side tokenizes the real secret to a placeholder.
-            let decision = components.request_shield_runtime.shield_outbound(
-                format!("{{\"messages\":[{{\"content\":\"use {secret}\"}}]}}").as_bytes(),
-            );
-            let (shielded, req_outcome) = match decision {
-                ShieldDecision::Forward { bytes, known, .. } => (bytes, known),
-                ShieldDecision::Blocked { reason } => {
-                    panic!("mode {mode}: unexpected block: {reason}")
+                // Request side tokenizes the real secret to a placeholder — for
+                // BOTH classes, so a missing rehydrator below cannot be confused
+                // with shielding having been turned off.
+                let decision = components.request_shield_runtime.shield_outbound(
+                    format!("{{\"messages\":[{{\"content\":\"use {secret}\"}}]}}").as_bytes(),
+                );
+                let (shielded, req_outcome) = match decision {
+                    ShieldDecision::Forward { bytes, known, .. } => (bytes, known),
+                    ShieldDecision::Blocked { reason } => {
+                        panic!("{label}: unexpected block: {reason}")
+                    }
+                };
+                assert_eq!(req_outcome.total_occurrences(), 1, "{label}");
+                let shielded_text = String::from_utf8(shielded).unwrap();
+                assert!(!shielded_text.contains(secret), "{label}: secret leaked");
+                let placeholder = req_outcome.replacements[0].0.clone();
+                assert!(shielded_text.contains(&placeholder), "{label}");
+
+                assert_eq!(
+                    components.response_rehydrator.is_some(),
+                    un_shield_expected,
+                    "{label}: the un-shield's existence must follow the trust class"
+                );
+
+                match &components.response_rehydrator {
+                    // Response side rehydrates that exact placeholder back to the
+                    // real value, proving both ends share one value↔placeholder
+                    // map.
+                    Some(rehydrator) => {
+                        let (restored, resp_outcome) = rehydrator
+                            .rehydrate_bytes(format!("model says {placeholder}").as_bytes());
+                        assert_eq!(resp_outcome.total_occurrences(), 1, "{label}");
+                        assert_eq!(
+                            String::from_utf8(restored).unwrap(),
+                            format!("model says {secret}"),
+                            "{label}: rehydration mismatch"
+                        );
+                    }
+                    // There is no rehydrator to call. Not "the call returns the
+                    // placeholder unchanged" — there is no value to call it on,
+                    // which is what makes the un-shield structurally absent.
+                    None => assert!(
+                        class.trusted_local().is_none(),
+                        "{label}: no rehydrator, yet the class holds a trusted-local witness"
+                    ),
                 }
-            };
-            assert_eq!(req_outcome.total_occurrences(), 1, "mode {mode}");
-            let shielded_text = String::from_utf8(shielded).unwrap();
-            assert!(
-                !shielded_text.contains(secret),
-                "mode {mode}: secret leaked"
-            );
-            let placeholder = req_outcome.replacements[0].0.clone();
-            assert!(shielded_text.contains(&placeholder), "mode {mode}");
+            }
+        }
+    }
 
-            // Response side rehydrates that exact placeholder back to the real
-            // value, proving both ends share one value↔placeholder map.
-            let (restored, resp_outcome) = components
-                .response_rehydrator
-                .rehydrate_bytes(format!("model says {placeholder}").as_bytes());
-            assert_eq!(resp_outcome.total_occurrences(), 1, "mode {mode}");
+    /// The `--session-trust-class` flag cannot relax the executor's marker.
+    ///
+    /// The exhaustive sweep over the decision's whole (4 × 2) domain lives in
+    /// `ah_config_types::session_trust`; what is asserted *here* is the thing only
+    /// this binary can assert — that its own flag is wired to
+    /// [`resolve_trust_class_from_flag_and_env`] and therefore to the floor, and
+    /// that an unrecognized spelling fails the launch rather than defaulting.
+    ///
+    /// # Why the env half IS exercised here, after census row LP02b
+    ///
+    /// An earlier version of this comment said the marker-present half was
+    /// "covered by the table sweep in `ah-config-types`, which takes the marker as
+    /// a parameter", and left the environment untouched. **That was the sentence
+    /// that hid a real gap**, and it is deleted rather than softened.
+    ///
+    /// Census row LP02b replaced `third_party_grant_presence_from_env()` in
+    /// [`resolve_trust_class_from_flag_and_env`] with a hard-coded
+    /// `ThirdPartyGrantPresence::Absent` and the whole suite stayed green:
+    /// **nothing asserted that this binary reads the executor's marker at all.**
+    /// The `ah-config-types` sweep covers the pure function
+    /// `resolve_session_trust_class(requested, marker)` over its entire domain;
+    /// the claim it does *not* cover is "main.rs passes the real marker into it",
+    /// which is a different claim and is the argument-provenance surface TPWI
+    /// deliverable 2 stands on. An existing sweep is not the sweep you need.
+    ///
+    /// Process environment is genuinely a global, so the test is `serial(env)` and
+    /// restores every variable it sets. That is a cost, not a reason to skip it.
+    #[test]
+    #[serial_test::serial(env)]
+    fn session_trust_class_flag_goes_through_the_env_floor() {
+        /// Set an env var for the duration of a scope and put it back, so this
+        /// test cannot leak into a neighbour even on a panic.
+        struct EnvGuard(&'static str, Option<String>);
+        impl EnvGuard {
+            fn set(key: &'static str, value: &str) -> Self {
+                let old = std::env::var(key).ok();
+                unsafe { std::env::set_var(key, value) };
+                Self(key, old)
+            }
+            fn unset(key: &'static str) -> Self {
+                let old = std::env::var(key).ok();
+                unsafe { std::env::remove_var(key) };
+                Self(key, old)
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => unsafe { std::env::set_var(self.0, v) },
+                    None => unsafe { std::env::remove_var(self.0) },
+                }
+            }
+        }
+
+        // ---- the env floor, at ONE fixed call site, both directions ----
+        //
+        // This is the general detector for a vacuous check: at one input, assert it
+        // REFUSES bad and ACCEPTS good. An implementation that ignores the marker
+        // computes the same answer for both and cannot make the pair green.
+        {
+            let _grant = EnvGuard::set(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV, "1");
+            // No flag under a grant: the STRICT class, not the default.
+            let under_grant =
+                resolve_trust_class_from_flag_and_env(None).expect("no flag is legal");
             assert_eq!(
-                String::from_utf8(restored).unwrap(),
-                format!("model says {secret}"),
-                "mode {mode}: rehydration mismatch"
+                under_grant.id(),
+                "third-party-no-store",
+                "a forgotten flag under a grant must still get the strict class"
+            );
+            assert!(under_grant.trusted_local().is_none());
+
+            // Asking for the trusted class under a grant is a REFUSAL, not a
+            // silent downgrade. This is the assertion that dies the moment this
+            // binary stops reading the marker.
+            let refusal = resolve_trust_class_from_flag_and_env(Some("trusted-local"))
+                .expect_err("relaxing the class under a grant must be refused");
+            assert!(
+                matches!(refusal, TrustClassRefusal::RelaxationUnderGrant { .. }),
+                "expected a relaxation refusal, got {refusal:?}"
+            );
+
+            // Stricter than the floor is still honoured.
+            assert!(
+                resolve_trust_class_from_flag_and_env(Some("third-party-no-store"))
+                    .expect("stricter is always allowed")
+                    .trusted_local()
+                    .is_none()
+            );
+        }
+
+        // The spellings the pre-M16 one-off read let through as "no grant" must be
+        // read as a grant in force.
+        for present in ["yes", "on", "enabled", "true", "2"] {
+            let _grant = EnvGuard::set(
+                ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV,
+                present,
+            );
+            assert_eq!(
+                resolve_trust_class_from_flag_and_env(None).unwrap().id(),
+                "third-party-no-store",
+                "marker {present:?} must be read as a grant in force"
+            );
+        }
+
+        // The other half of the pair, one variable changed: with the marker absent
+        // the same call site ACCEPTS the trusted class.
+        let _no_grant = EnvGuard::unset(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        assert!(
+            resolve_trust_class_from_flag_and_env(Some("trusted-local"))
+                .expect("trusted-local is legal with no grant")
+                .trusted_local()
+                .is_some()
+        );
+
+        // No flag: the pre-M16 default, with no marker set in this process.
+        let default = resolve_trust_class_from_flag_and_env(None).expect("no flag is legal");
+        assert_eq!(default.id(), "trusted-local");
+        assert!(default.trusted_local().is_some());
+
+        // The strict class is always honourable.
+        let strict = resolve_trust_class_from_flag_and_env(Some("third-party-no-store"))
+            .expect("the strict class is always honourable");
+        assert!(strict.trusted_local().is_none());
+        assert!(strict.agent_never_holds_plaintext());
+
+        // An unrecognized spelling is a launch error, never a default — including
+        // the near-miss spellings a typo produces.
+        for bad in [
+            "trusted_local",
+            "trusted-local-x",
+            "trusted",
+            "Trusted-Local",
+            "",
+        ] {
+            let err = resolve_trust_class_from_flag_and_env(Some(bad))
+                .expect_err("an unrecognized trust class must fail the launch");
+            assert!(
+                matches!(err, TrustClassRefusal::Unknown(_)),
+                "{bad:?} produced {err:?}"
             );
         }
     }

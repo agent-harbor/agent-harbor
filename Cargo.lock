@@ -2397,6 +2397,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-mcp-egress"
+version = "0.6.1"
+dependencies = [
+ "ah-config-types",
+ "ah-mcp-egress",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-migrate"
 version = "0.6.1"
 dependencies = [

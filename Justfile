@@ -970,6 +970,15 @@ test-platform-runner:
 
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
+#
+# A nextest FILTER EXPRESSION must not be passed through `*args`. `just` joins
+# `*args` into one raw string with the caller's quotes already stripped, so
+# `just test-platform -E "not binary(/_pg$/)"` reaches nextest as the three
+# words `-E`, `not`, `binary(/_pg$/)` and the run fails. That is not an artefact
+# of this recipe hop — the quoting is lost at the *first* hop, so adding quotes
+# here cannot recover it. Use `just test-platform-filter '<expr>'`, which carries
+# the expression in AH_NEXTEST_FILTER_EXPR and expands it as a quoted array
+# element below, where word splitting cannot reach it.
 [private]
 test-platform-impl profile *args:
     #!/usr/bin/env bash
@@ -988,11 +997,18 @@ test-platform-impl profile *args:
       echo "  run: git submodule update --init platform"
       exit 0
     fi
+    # A filter expression narrows the run, so a stale exported
+    # AH_NEXTEST_FILTER_EXPR would make a suite that ran almost nothing look
+    # green. Announce it on stderr whenever it is in force: a narrowing nobody
+    # can see is the "falsely report success" failure one level up.
+    if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then
+      echo "note: platform run NARROWED by AH_NEXTEST_FILTER_EXPR=${AH_NEXTEST_FILTER_EXPR}" >&2
+    fi
     # Always use the database gate: missing tooling must fail before nextest,
     # otherwise the *_pg suites can return early and falsely report success.
     exec "{{root-dir}}/scripts/run-test-suite.sh" \
       "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-      bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} {{args}}'
+      bash -c 'filter_args=(); if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then filter_args=(-E "$AH_NEXTEST_FILTER_EXPR"); fi; CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} "${filter_args[@]}" {{args}}'
 
 # No-ops with a message when the submodule is absent, so it is safe to chain
 # from `test-rust` in an open-source checkout.
@@ -1126,6 +1142,31 @@ test-platform-package pkg *args:
 # Alias for `test-platform` (matches platform CI's recipe name)
 test-platform-pg *args:
     just test-platform {{args}}
+
+# Run the platform suite narrowed by ONE nextest filter expression.
+#
+# `filter` is a named parameter, not part of `*args`, so `just` hands it to this
+# recipe as a single value with its spaces intact; it then travels in the
+# environment, which no further recipe hop can word-split. This is the recipe to
+# use instead of `just test-platform -E '<expr>'`, which cannot work — see the
+# comment on `test-platform-impl`.
+#
+#     just test-platform-filter 'not binary(/_pg$/)'
+#     just test-platform-filter 'test(/third_party::/)' --no-capture
+#
+# LIMITATION, stated rather than papered over: this fixes the *filter* case only.
+# Every other recipe in this file that forwards `*args` still loses the caller's
+# quoting at the first hop, because `just` strips it before any recipe body runs.
+# Fixing the general case needs `set positional-arguments` plus `"$@"`, whose
+# blast radius is this whole file and whose interaction with the custom
+# `set shell` wrapper is untested. `{{quote(filter)}}` below quotes the value for
+# the shell that runs this line; the array expansion in `test-platform-impl` is
+# what keeps it one argument all the way to nextest.
+test-platform-filter filter *args:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    export AH_NEXTEST_FILTER_EXPR={{quote(filter)}}
+    exec just test-platform-impl platform {{args}}
 
 # ============================================================================
 # Test-In-VM — guest-isolated test execution
