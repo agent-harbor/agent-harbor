@@ -65,8 +65,6 @@ LEGACY_UNSCOPED_TOKEN_JOBS = {
     ("release.yml", "build-electron-linux-x64"),
     ("release.yml", "build-electron-linux-arm64"),
     ("release.yml", "build-macos"),
-    ("release.yml", "build-windows-x64"),
-    ("release.yml", "build-windows-arm64"),
 }
 
 # The shared lint workflow mints its own submodule token from the App pair.
