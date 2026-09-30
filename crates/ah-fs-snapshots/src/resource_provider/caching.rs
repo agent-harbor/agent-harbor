@@ -311,13 +311,10 @@ mod tests {
         }
     }
 
-    // The decorator takes `Box<dyn ResourceProvider>`; `Arc<FakeProvider>`
-    // derefs through a small newtype-free route: box the Arc itself via an
-    // explicit `impl ResourceProvider for Arc<FakeProvider>`-free shim is
-    // unnecessary — instead hold the fake behind `Arc` inside the test and
-    // move a clone into a boxable wrapper. Simpler: Box::new on a struct that
-    // owns the Arc and delegates. To keep the test small, implement the trait
-    // for a `SharedFake(Arc<FakeProvider>)` handle.
+    // The decorator owns a `Box<dyn ResourceProvider>`, while each test keeps
+    // its own handle on the fake to script outcomes and count scans. The
+    // `SharedFake(Arc<FakeProvider>)` handle delegates to the shared fake, so
+    // the box and the test both reach it.
     #[derive(Clone)]
     struct SharedFake(Arc<FakeProvider>);
 
