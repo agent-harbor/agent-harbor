@@ -1391,6 +1391,9 @@
           pkgs.cargo-outdated
           cargoNextest
           pkgs.cargo-insta
+          # Mutation testing of the sandbox isolation modules
+          # (`just mutants-sandbox-isolation`, docs/Sandbox-Isolation-Testing.md).
+          pkgs.cargo-mutants
           # Evicts stale build artifacts from the shared target root; driven by
           # `just sweep-cargo-deps`. Needed because `deps/` is the bulk of that
           # root and nothing prunes it: the artifacts belong to many checkouts,

@@ -50,6 +50,7 @@ EXPECTED_CALLERS = {
     "publish-release.yml": 1,
     "release.yml": 9,
     "reusable-deploy-site.yml": 1,
+    "sandbox-mutants.yml": 1,
     "sync-openapi.yml": 1,
     "update-agent-versions.yml": 1,
     "vscode-extension-publish.yml": 1,
@@ -426,8 +427,8 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 57,
-        f"expected 57 active setup-nix calls, found {total_calls}; update the "
+        total_calls == 58,
+        f"expected 58 active setup-nix calls, found {total_calls}; update the "
         f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 

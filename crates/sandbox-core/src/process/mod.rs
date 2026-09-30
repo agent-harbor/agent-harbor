@@ -1960,25 +1960,10 @@ impl ProcessManager {
     /// this call so the source path can be hidden by the tmpfs without making
     /// the sandbox workspace inaccessible.
     fn mount_isolated_tmp(&self) -> Result<()> {
-        use std::path::Path;
-
-        // Get the configured tmpfs size, defaulting to "256m"
+        // The caller (`mount_private_tmp_carrying_mounts`) only gets here when
+        // `private_tmp_enabled()` holds: a non-empty, non-"0" size and an
+        // existing /tmp.
         let tmpfs_size = self.config.tmpfs_size.as_deref().unwrap_or("256m");
-
-        // Check if /tmp isolation is disabled (size = "0" or empty)
-        if tmpfs_size == "0" || tmpfs_size.is_empty() {
-            debug!(
-                "tmpfs_size is '{}', skipping /tmp isolation as requested",
-                tmpfs_size
-            );
-            return Ok(());
-        }
-
-        let tmp_path = Path::new("/tmp");
-        if !tmp_path.exists() {
-            debug!("/tmp does not exist, skipping tmpfs mount");
-            return Ok(());
-        }
 
         // Build mount options with the configured size
         // Format: "size=<SIZE>,mode=1777" where SIZE is like "256m", "1G", etc.
@@ -3089,6 +3074,34 @@ impl ProcessManager {
 
 #[cfg(test)]
 mod tests {
+
+    /// `/etc/subuid` parsing: matches by name or numeric uid, skips comments,
+    /// blank and malformed lines, and picks the first match. The selected
+    /// range decides the sandbox's uid map, so a wrong parse would map the
+    /// workload onto someone else's subordinate range.
+    #[test]
+    fn parse_subordinate_ids_selects_the_callers_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subuid");
+        std::fs::write(
+            &path,
+            "# comment\n#commented:500000:1\n\nother:100000:65536\nbroken:line\nalice:200000:65536\n1001:300000:1000\nalice:400000:1\n",
+        )
+        .unwrap();
+        let p = path.to_str().unwrap();
+        let by_name = parse_subordinate_ids(p, "alice", 4242).expect("alice by name");
+        assert_eq!((by_name.start, by_name.count), (200000, 65536));
+        let by_uid = parse_subordinate_ids(p, "nobody-here", 1001).expect("uid 1001");
+        assert_eq!((by_uid.start, by_uid.count), (300000, 1000));
+        assert!(parse_subordinate_ids(p, "bob", 7).is_none());
+        // A comment or malformed line never matches, even by its first field.
+        assert!(parse_subordinate_ids(p, "#commented", 7).is_none());
+        assert!(parse_subordinate_ids(p, "broken", 7).is_none());
+        assert!(
+            parse_subordinate_ids(dir.path().join("absent").to_str().unwrap(), "alice", 1)
+                .is_none()
+        );
+    }
     use super::*;
 
     /// Verifies that ProcessManager can be created with default configuration
