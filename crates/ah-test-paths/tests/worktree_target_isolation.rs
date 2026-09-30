@@ -98,8 +98,16 @@ fn write_project(root: &Path, dependency: &Path, fixture: &str) {
 
 fn copy_runner_scripts(workspace: &Path, root: &Path) {
     let scripts = root.join("scripts");
-    fs::create_dir_all(&scripts).expect("create fixture scripts directory");
-    for name in ["nix-env.sh", "rustc-workspace-wrapper.sh"] {
+    fs::create_dir_all(scripts.join("lib")).expect("create fixture scripts directory");
+    // This inventory must mirror every file the runner scripts source: nix-env.sh
+    // sources lib/suid-wrappers-path.sh, so a fixture without it fails the
+    // nested build with "No such file or directory" instead of testing target
+    // isolation. Keep the list explicit so the next sourced file breaks loudly.
+    for name in [
+        "nix-env.sh",
+        "rustc-workspace-wrapper.sh",
+        "lib/suid-wrappers-path.sh",
+    ] {
         let source = workspace.join("scripts").join(name);
         fs::copy(&source, scripts.join(name)).unwrap_or_else(|error| {
             panic!("copy {} into fixture checkout: {error}", source.display())
@@ -325,13 +333,14 @@ fn runner_route_exports_canonical_checkout_wrapper() {
     }
 
     let missing_root = scratch.path().join("checkout missing wrapper");
+    // Reuse the shared inventory so this fixture tracks every file the
+    // runner scripts source, then remove only the wrapper under test: a
+    // fixture without the sourced library fails on the sourcing error
+    // instead of the expected missing-wrapper diagnostic.
+    copy_runner_scripts(&workspace, &missing_root);
     let missing_scripts = missing_root.join("scripts");
-    fs::create_dir_all(&missing_scripts).expect("create missing-wrapper fixture scripts");
-    fs::copy(
-        workspace.join("scripts/nix-env.sh"),
-        missing_scripts.join("nix-env.sh"),
-    )
-    .expect("copy nix-env without workspace wrapper");
+    fs::remove_file(missing_scripts.join("rustc-workspace-wrapper.sh"))
+        .expect("remove workspace wrapper from fail-closed fixture");
     let missing_wrapper = Command::new(missing_scripts.join("nix-env.sh"))
         .args(["-c", "true"])
         .env("IN_NIX_SHELL", "1")
