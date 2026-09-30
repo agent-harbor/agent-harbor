@@ -6039,7 +6039,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_tools_parses_codex_nested_javascript_tool_declarations() {
+    fn test_declared_tools_parses_codex_nested_javascript_tool_declarations() {
         // codex 0.144+ declares its shell and patch tools ONLY as TypeScript
         // blocks inside the `exec` custom tool's description. Reading just the
         // structured entries sees `exec` and concludes the shell capability is
