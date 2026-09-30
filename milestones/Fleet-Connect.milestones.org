@@ -2590,27 +2590,58 @@
       space in a VM has not necessarily outgrown the VM. Check what is
       reclaimable before concluding the disk is too small.
 
-      That correction was itself premature, and the full sequence is worth
-      recording because both readings were half right. The GC was real and it
-      unblocked real progress — the build went from dying in the vendor stage
-      to compiling 1,175 further derivations. But the workspace does not fit
-      in 20 GB either. Run to exhaustion, the build dies unpacking LLVM:
+      That correction was wrong, and the paragraph above it is kept only so
+      the mistake is legible. The GC was real and it bought real progress, but
+      "check before blaming the disk" became "the disk is fine", and the disk
+      is not fine. The evidence took the long way round, so here is the whole
+      chain, because each step looked like the answer and only the last one is.
 
-        cp: cannot create directory '/nix/store/...-llvm-tblgen-src-21.1.8/
-        clang-tools-extra/docs': No space left on device
+      **The LLVM failure was a red herring, and a real bug.** The build died
+      unpacking `llvm-tblgen-src` with "No space left on device", which reads
+      as the disk being too small for LLVM. It is not: `llvm-21.1.8-lib` is in
+      the dry run's FETCH list, not its build list. The guest was compiling a
+      path the host could have handed it, because `nix build --store
+      ssh-ng://…` asks the REMOTE store to substitute, the guest has no DNS,
+      and nix then silently falls back to BUILDING. Seed the dry run's whole
+      fetch list to the guest and LLVM never gets compiled at all. Anyone
+      cross-building here should do that first: it is the difference between
+      dying a third of the way in and reaching the last derivation.
 
-      `llvm-21.1.8` and `llvm-tblgen` are in the "will be built" set rather
-      than the "will be fetched" set — no configured cache has them for this
-      nixpkgs — so the guest has to compile LLVM from source, and an unpacked
-      LLVM source tree alone is several GB against a disk that starts with
-      roughly 10 GB already committed to the seeded closure.
+      **With that fixed, the build reaches the end and still does not fit.**
+      All 1,477 workspace crates compile. It then fails in crane's artifact
+      install, which copies `target/<triple>/release` to `release-tmp`:
 
-      So the honest statement is narrower than either earlier one: 20 GB is
-      enough to get most of the way and is not enough to finish. Growing the
-      guest disk means changing the host's `linux-builder` configuration
-      (`diskSize`), rebuilding the darwin system and recreating the VM. The
-      host has ~350 GB free, so this costs capacity that exists; it is a
-      host-provisioning change and is deliberately left to the operator.
+        cp: cannot create regular file 'target/aarch64-unknown-linux-gnu/
+        release-tmp/deps/libah_vm-….rlib': No space left on device
+
+      That step DUPLICATES the release target directory. So the requirement is
+      not "the workspace's build products" but "twice the workspace's build
+      products, on top of ~10 GB of seeded closure, inside 20 GB". It does not
+      fit, and no amount of reclaiming changes that — the GC'd guest started
+      this attempt with 19 GB free and still ran out.
+
+      **The tmpfs escape does not work either.** The guest has 46 GB of RAM
+      and a 24 GB `/dev/shm`, which is larger than its whole disk, but nix
+      refuses a build directory under a world-writable path:
+
+        error: Path "/dev/shm" is world-writable or a symlink. That's not
+        allowed for security.
+
+      and mounting a private tmpfs needs root in the guest, which `builder`
+      does not have (no passwordless sudo — the same constraint that makes
+      every seeding step a host-side push).
+
+      **So: the guest needs a bigger disk.** `diskSize` on the host's
+      `linux-builder` — 20 GB today, and this wants roughly 60 GB to hold the
+      seeded closure, the target directory and its duplicate with headroom.
+      That is a host-provisioning change (edit the nix-darwin config, rebuild,
+      recreate the VM); the host has ~350 GB free, so the capacity exists. It
+      is deliberately left to the operator rather than done under a milestone
+      commit.
+
+      Everything else needed to build `ah` for this guest is solved and
+      recorded below, so the next attempt after the disk grows should be a
+      single `nix-store --realise` of the already-copied derivation.
 
   *** What it took to get the guest that far
       Recorded because every one of these was a real obstacle and none of
