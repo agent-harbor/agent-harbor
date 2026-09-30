@@ -62,6 +62,20 @@ than reporting nothing.
 The registration gap is the primary defect; the missing query is secondary and
 depends on it.
 
+**And the registration gap is a missing capability rather than unwired plumbing.**
+There is no generic "register this session under that parent" API to call.
+`ReviewRunSessions::register_reviewer` (`crates/ah-cli/src/review_session.rs`) is
+private to `ah review`: it composes the id itself as `<run-id>.<reviewer>` and writes
+`parent_session_ids` directly. `ah claude` has no equivalent — `create_session`,
+`insert_session` and `upsert_session` do not exist anywhere in the agent-start path or
+in `ah-local-db`. So M8 gave one command a bespoke mechanism instead of giving the
+model a general one, and any agent that spawns another agent is outside it by
+construction.
+
+That decides the shape of the fix: the session-registration path has to become
+something an arbitrary agent-launching command can call with a parent id, before
+either a tree query or a descendant aggregate can be correct.
+
 ## Expected
 
 `specs/Agent-Notification-Channel.md` § "2. Progress from sessions this agent
