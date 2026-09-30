@@ -332,8 +332,17 @@ pub enum Commands {
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
-    /// Manage Extras — named bundles of skills + MCP servers + plugins + the
-    /// credentials they require (`ah extras list|info|add|remove|install|publish`).
+    /// Manage Extensions — named bundles of skills + MCP servers + plugins and
+    /// the credentials they require
+    /// (`ah extensions list|info|add|remove|options|install|publish`).
+    ///
+    /// `5ff13de22` rebranded the subsystem from "extras" to "extensions" —
+    /// the crate, the `[extensions]` config table and the
+    /// `$AH_HOME/extensions/` store all moved — and `specs/CLI/extensions.md`
+    /// documents the commands under the new name. The command keeps `extras`
+    /// as a visible alias so the older spelling, which appears in scripts and
+    /// in the `ah extras add` end-to-end tests, keeps working.
+    #[command(name = "extensions", visible_alias = "extras")]
     Extras(extras::ExtrasArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
@@ -491,6 +500,15 @@ pub enum Commands {
 pub enum AgentCommands {
     /// Interactive branch management (create, enter, list, delete)
     Branch(agent::branch::BranchArgs),
+    /// Run a command inside an isolated sandbox environment.
+    ///
+    /// The same command as top-level `ah sandbox`, under the spelling the
+    /// specifications use: `specs/CLI/server.md` documents it as
+    /// `ah agent sandbox`, and the composition rules elsewhere
+    /// (`specs/CLI/snapshot.md` "Stacking with `ah agent sandbox`",
+    /// `specs/Composable-Branch-Agent-Workflow.md`) name it that way too.
+    /// Both spellings dispatch to the same implementation.
+    Sandbox(sandbox::SandboxRunArgs),
     Fs {
         #[command(subcommand)]
         subcommand: agent::fs::AgentHarborFsCommands,
