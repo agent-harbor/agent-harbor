@@ -1,0 +1,108 @@
+# A parent cannot ask what sessions its session spawned, so a fan-out is invisible until something goes wrong
+
+|             |                                                    |
+| ----------- | -------------------------------------------------- |
+| Status      | open                                               |
+| Recorded    | 2026-09-30                                         |
+| Observed in | agent-harbor @ dd404966fa |
+| Area        | `ah session` (no child/tree query); `specs/Agent-Notification-Channel.md` |
+
+## Observed
+
+A supervising agent that spawns an Agent Harbor session has no way to learn that the
+session spawned sessions of its own.
+
+Measured during a live three-reviewer review run (`88759081-48a8-4518-8bdd-6fd7c18b9aa5`),
+after the run began registering a parent session with its reviewers as children:
+
+```sh
+$ sqlite3 …/daemon.sqlite \
+    "select id,status from sessions where parent_session_ids like '%88759081-…%'"
+88759081-….security-auth|running
+88759081-….security-injection|running
+88759081-….security-secrets|running
+```
+
+So the parentage **is** recorded. No command exposes it. `ah session --help` offers
+`branches` — "List child branches in the session DAG" — which is the branch DAG, not
+the session one. There is no `ah session children`, no `--tree`, and `ah session show`
+prints no child count.
+
+In an earlier run of the same command a reviewer spawned a sub-agent of its own, and
+the only reason the supervising agent noticed was an unexpected process count: a
+watcher counting `.claude-wrapped` processes with a cwd under `/tmp/ah-zfs-clones`
+read 3 where 2 were expected. That is the available method today — counting processes
+on the host — and it does not work for a remote executor at all.
+
+## Expected
+
+`specs/Agent-Notification-Channel.md` § "2. Progress from sessions this agent
+spawned" states why a parent is entitled to know anything at all:
+
+> `session.finished` … the session reaching a terminal state … **The parent is
+> otherwise polling, or worse acting on the assumption that work is still running**
+
+The same reasoning applies one level down and is not currently served. A parent that
+cannot see a fan-out cannot distinguish "one slow session" from "twelve sessions
+thrashing", so it cannot tell whether `session.slow` means *investigate the child* or
+*investigate the child's twelve children*. It also cannot attribute cost: twelve
+descendants spend twelve budgets against a single visible id.
+
+**Where the specification is incomplete, and why the answer is not "send more
+events".** The spec is deliberately and correctly hostile to volume: § "Keeping the
+bar high" exists precisely to stop a channel that floods its reader, and this project
+has already paid for violating it — a coalescing defect delivered seventeen
+`session.slow` lines for one unchanged condition. Propagating grandchild events
+upward would reproduce that at fan-out scale: six reviewers each spawning sub-agents
+would push dozens of events about work the parent never requested.
+
+So the gap is not a missing event class. It is that the spec says nothing about
+**structure**, which is a different kind of fact from progress: it changes rarely, it
+is small, and it is only wanted when the reader asks. **Proposed**: structure is
+*pulled*, never pushed — a session's children are queryable (`ah session children <id>`,
+or a `--tree` on `session show`) — and where a descendant's state does belong on the
+channel it is **aggregated into the event the parent already receives** rather than
+added as new events. `session.slow` already fires per run, and a run's terminal state
+is already derived from its children (`FanOutParent`), so "12 descendants, 1 slow" is
+a field on an existing event rather than twelve of them.
+
+## Evidence
+
+```sh
+# the rows exist
+sqlite3 ~/.local/state/agent-harbor/daemon.sqlite \
+  "select id,status from sessions where parent_session_ids like '%<run-id>%'"
+
+# nothing surfaces them
+ah session --help | grep -iE 'child|tree|descend'
+#   branches             List child branches in the session DAG      <- branch DAG, not sessions
+ah session show <run-id>          # no child count
+```
+
+This became reportable only once `ah review` registered a parent session (M8 of
+`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`, landed
+2026-09-30). Before that a run was not a session and had no children to list, so the
+gap was structural rather than a missing query — which is why it is filed now and not
+earlier.
+
+Not established: whether the remote/REST path exposes parentage where the CLI does
+not. `GET /sessions/{id}` was not checked for a children field, and if it has one
+this is a CLI gap rather than a model gap.
+
+## Suggested direction (optional)
+
+A query over rows that already exist, which is why this is small: `parent_session_ids`
+is populated, so `ah session children <id>` is a filter, and `--tree` is that filter
+applied recursively with a depth bound. Worth deciding deliberately: whether the
+default depth is 1 (children) or unbounded (descendants), because a supervising agent
+usually wants "did this fan out, and how wide", which depth 1 plus a count answers
+more cheaply than a full tree.
+
+The aggregate half is a field on `session.slow` / `session.finished`, not a new kind.
+`FanOutParent` already computes over the child set, so it is the natural place.
+
+## Related
+
+- `specs/Agent-Notification-Channel.md` § "2. Progress from sessions this agent spawned", § "Keeping the bar high"
+- `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` § M8 — the parentage this depends on
+- `crates/ah-notification-routing/src/fan_out_parent.rs` — `FanOutParent`, which already reasons over the child set
