@@ -134,6 +134,56 @@ investigates with `ah session logs`. One cheap detector covers the whole class o
 things we cannot specifically detect. Class 1 remains the case where the
 Anti-Halting Monitor has actually concluded a stall and has evidence to point at.
 
+### An issue was confirmed
+
+A session that **confirms a defect** has produced something its parent needs sooner
+rather than at the end: the parent may be about to duplicate the work, may be building
+on the broken thing, or may want to stop and land the fix first. This campaign's own
+evidence is that such findings otherwise surface only when a human reads a report — a
+reviewer found a credential-disclosure defect and an argument-injection sink whose only
+route to anyone was a commit message on a branch that nearly went unread.
+
+So `issue.confirmed` is admitted to class 2, with two constraints that keep it from
+becoming the spam § "Keeping the bar high" forbids.
+
+**Confirmation is substrate-verified, not agent-asserted.** An agent saying "this is
+important" is not a reason to interrupt its parent — every agent believes its finding
+matters. The event is admitted only when it names a **durable artifact the substrate
+can check exists**: a file under `issues/` (per
+[Recording-Issues](../ah-lib/guides/Recording-Issues.md)), or a `blocking_issues` entry
+in a structured reviewer report. That turns "confirmed" into a fact about the workspace
+rather than a claim about the agent's confidence, and it means the bar is enforced by
+the channel rather than by the agent's restraint.
+
+**The event is a pointer, never the prose.** A defect description quotes the code under
+examination, so it is `Trust::External` by construction — the same reasoning that makes
+class 3 hand over a retrieval command instead of a stranger's words. The event carries
+the artifact's identity and the command that reads it; the text stays behind that
+boundary. A summary composed only of substrate-computed fields (how many issues, in
+which area) is `Trust::Substrate` and may be inlined.
+
+| Kind              | Detected by                                                        | Why it beats silence                                                        |
+| ----------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `issue.confirmed` | a durable issue artifact appearing, attributable to a spawned session | The parent may be duplicating the work, or building on the defect, right now |
+
+### Two ways a session tells its parent something, and which to use
+
+Both mechanisms are wanted, and they are not alternatives:
+
+- **An executive summary field is pulled.** `milestones/*.org` already carries
+  `:executive_summary:` — a one-line status a reader fetches when it wants orientation.
+  It describes *continuous state*: what this work is, how far along, what was traded
+  away. It changes constantly and must never generate an event, because "the summary
+  changed" is not news.
+- **A command is pushed.** A session that has just confirmed something discrete invokes
+  the channel at the moment it happens. It describes an *event*: this thing became true.
+
+The test for which applies: if a reader would want to know *now*, it is an event; if a
+reader would want to know *when they next look*, it is a summary field. Applying that
+test, "I confirmed a defect" is an event and "this milestone is 40% done, having
+switched from Redis" is a summary — and giving either the other treatment produces
+exactly the two failure modes this spec is built around, silence and spam.
+
 ### The final report
 
 A finished session advertises exactly one command: **`ah session report <id>`**. That

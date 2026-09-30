@@ -1007,9 +1007,9 @@ full-prompt = "ah-lib://roles/implementation/full-prompt.md"
 system-prompt-mode = "full"
 full-prompt = "ah-lib://roles/reviewer/full-prompt.md"
 
-[prompts.roles.coordinator]
+[prompts.roles.auditor]
 system-prompt-mode = "lite"
-lite-prompt = "ah-lib://roles/coordinator/lite-prompt.md"
+lite-prompt = "ah-lib://roles/auditor/lite-prompt.md"
 
 [prompts.roles.research]
 system-prompt-mode = "lite"

@@ -113,11 +113,12 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Code**: `implementation` session role.
 - **Notes**: See [Implementation-Agent.md](Implementation-Agent.md).
 
-**Coordinator**
+**Auditor**
 
-- **Definition**: An agent that runs after an implementation session to detect goal abandonment and select appropriate reviewers for the completed work.
-- **Code**: `coordinator` session role.
-- **Notes**: Detects when an implementation agent has drifted from the milestone objectives.
+- **Definition**: An agent that runs after an implementation session to detect goal abandonment and select appropriate reviewers for the completed work. Purely analytical: it compares modified files, git status and test logs against the active milestone's deliverables and reports what is provably complete, never altering code or milestone status.
+- **Code**: `auditor` session role; prompt at `ah-lib/roles/auditor/lite-prompt.md`; configured under `[prompts.roles.auditor]`.
+- **Notes**: **Formerly called "Coordinator"** (renamed 2026-09-30). The name was reassigned to the persistent workspace oracle in [Coordinator-Agent.md](Coordinator-Agent.md), which is a different thing: this role is ephemeral and scoped to one implementation pass. "Auditor" was chosen because it is what this project's own prose already called the activity — "the M24 audit found eleven of their deliverables unimplemented" — and because an audit is exactly the comparison of claims against evidence that the role performs.
+- **Not**: `ah review`'s *coordinator branch* / coordinator worktree, or `ManagedLaunchCoordinator`. Those are unrelated uses of the word and were not renamed.
 
 **Supervisor**
 
