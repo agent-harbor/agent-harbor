@@ -232,8 +232,13 @@
       status: passing
       file: crates/ah-rest-server/src/session_delivery.rs
 
-    - test_name: rejected_manager_answer_keeps_feedback_pending_without_false_history
-      description: A Manager answer rejected for missing structured capability leaves the feedback request Pending and writes no lifecycle or Manager-history event
+    - test_name: manager_answer_to_live_session_without_prompt_consumer_answers_the_pending_request
+      description: A Manager answer to a live session with no structured consumer is acknowledged by the pending feedback request itself, so the request reaches Answered with its Manager history and durable operation in one transaction
+      status: passing
+      file: crates/ah-rest-server/tests/manager_decision_delivery.rs
+
+    - test_name: manager_continue_to_live_session_without_prompt_consumer_is_rejected_without_history
+      description: A Manager turn-end steer is not a feedback answer, so a recorder-only live session still rejects it and writes no lifecycle or Manager-history event
       status: passing
       file: crates/ah-rest-server/tests/manager_decision_delivery.rs
 
