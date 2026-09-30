@@ -56,8 +56,9 @@ use uuid::Uuid;
 /// Kept equal to `codex-default` in `nix/agent-versions.nix` by
 /// [`assert_codex_version_matches_flake_pin`]. 0.153.4 is the first pinned Codex
 /// that bootstraps a thread title beside the semantic turn, which is why
-/// [`assert_codex_responses_request`] expects two logical requests.
-const VERIFIED_CODEX_VERSION: &str = "0.153.4";
+/// [`assert_codex_responses_request`] expects two logical requests; 0.154.0
+/// keeps that shape.
+const VERIFIED_CODEX_VERSION: &str = "0.154.0";
 // Gemini is the one agent whose dev-shell build is NOT pinned by
 // `nix/agent-versions.nix`: the Nix shell exposes `pkgs.gemini-cli` straight
 // from the pinned nixpkgs (see `reviewCodingAgents` in
@@ -360,6 +361,13 @@ fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionSt
                     // that must NOT surface as a visible REST log event. Listing
                     // it here keeps the fail-closed arm below intact for genuinely
                     // new shapes rather than widening the match.
+                    //
+                    // `atis-latch` joined with Claude Code 2.1.272: bundle
+                    // logic appends `{type:"atis-latch", atis:<string>,
+                    // sessionId}` as a session-open latch (sibling of
+                    // `isolation-latch`), replays it across fork/compaction,
+                    // and compacts it `last-wins`. Session metadata, not
+                    // conversation.
                     "mode"
                     | "permission-mode"
                     | "file-history-snapshot"
@@ -367,7 +375,8 @@ fn read_claude_session_states(session_root: &Path) -> Result<Vec<ClaudeSessionSt
                     | "ai-title"
                     | "system"
                     | "last-prompt"
-                    | "queue-operation" => {
+                    | "queue-operation"
+                    | "atis-latch" => {
                         bootstrap_record_types.push(record_type.to_string());
                     }
                     other => anyhow::bail!(

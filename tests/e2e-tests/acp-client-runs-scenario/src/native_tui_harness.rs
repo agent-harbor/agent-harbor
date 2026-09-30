@@ -507,10 +507,20 @@ impl NativeAgentLaunch {
 /// `home_dir` may be either a conventional HOME (where Claude reads
 /// `<home>/.claude.json`) or the directory named by `CLAUDE_CONFIG_DIR` (where
 /// newer Claude Code releases read `<config-dir>/.claude.json`).
+///
+/// `claude_version` seeds `lastOnboardingVersion`/`lastReleaseNotesSeen`,
+/// exactly like the production helper seeds them with the detected binary
+/// version. A stale hardcoded pair presents every newer release as an update
+/// and parks the PTY on post-update dialogs — 2.1.272 shows "Try the new
+/// fullscreen renderer?" (Enter/Esc) whenever the seed claims 2.1.138 — so the
+/// version is a parameter, never a literal. Callers pass the
+/// `claude-code-default` pin from `nix/agent-versions.nix`, which is also what
+/// the version assertion proves the driven binary to be.
 pub fn write_claude_onboarding_skip(
     home_dir: &Path,
     repo_dir: &Path,
     api_key: &str,
+    claude_version: &str,
 ) -> std::io::Result<()> {
     match fs::symlink_metadata(home_dir) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
@@ -623,13 +633,21 @@ pub fn write_claude_onboarding_skip(
         // reaches the actual AskUserQuestion. Pin a theme to skip it.
         "theme": "dark",
         "hasCompletedOnboarding": true,
-        "lastOnboardingVersion": "2.1.138",
+        "lastOnboardingVersion": claude_version,
         "hasOpusPlanDefault": false,
-        "lastReleaseNotesSeen": "2.1.138",
+        "lastReleaseNotesSeen": claude_version,
         "hasIdeOnboardingBeenShown": { "cursor": true },
         "isQualifiedForDataSharing": false,
         "fallbackAvailableWarningThreshold": 0.5,
-        "bypassPermissionsModeAccepted": true
+        "bypassPermissionsModeAccepted": true,
+        // 2.1.272's "Try the new fullscreen renderer?" modal is the UPSELL
+        // dialog, gated by NEITHER onboarding version above: bundle logic
+        // shows it while `(se().fullscreenUpsellSeenCount ?? 0) < 3` (and
+        // `tui` is unset, which it is here). Seed the cap so the PTY starts
+        // at the composer. The downsell cap below covers the SEPARATE
+        // post-trial downsell surface (`...DownsellSeenCount < 5`).
+        "fullscreenUpsellSeenCount": 3,
+        "fullscreenDownsellSeenCount": 5
     });
 
     let config_path = home_dir.join(".claude.json");
@@ -2534,8 +2552,10 @@ impl NativeTuiHarness {
         // Opt-in (AH_DEBUG_AHR): make the proxy log the RESPONSE bodies it serves,
         // so a native-TUI question investigation can confirm whether the scripted
         // question tool call (e.g. Claude `AskUserQuestion`) was actually emitted.
+        // `--log-body` is NOT repeated here: the base args above already pass it
+        // (request-trace arm), and clap rejects the duplicate.
         if std::env::var("AH_DEBUG_AHR").is_ok() {
-            std_cmd.arg("--log-responses").arg("--log-body");
+            std_cmd.arg("--log-responses");
         }
 
         // RA-Amp: the proxy mounts the amp RivetKit backend (amp_poc_backend::
@@ -4187,8 +4207,15 @@ impl NativeTuiHarness {
             canonical_projects.display(),
             canonical_config_dir.display()
         );
-        write_claude_onboarding_skip(&canonical_config_dir, &canonical_workspace, "test-session")
-            .with_context(|| {
+        let claude_version = crate::version_matrix::nix_scalar_pin("claude-code-default")
+            .context("read claude-code-default pin for onboarding seed")?;
+        write_claude_onboarding_skip(
+            &canonical_config_dir,
+            &canonical_workspace,
+            "test-session",
+            &claude_version,
+        )
+        .with_context(|| {
             format!(
                 "write Claude onboarding config in {}",
                 canonical_config_dir.display()
@@ -8499,6 +8526,28 @@ impl NativeTuiHarnessBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn claude_onboarding_seed_carries_caller_supplied_release_version() {
+        let log =
+            NativeTuiTestLog::new("claude_onboarding_seed_carries_caller_supplied_release_version")
+                .expect("unique test log");
+        let home = TempDir::new().expect("temp home");
+        let repo = TempDir::new().expect("temp repo");
+        write_claude_onboarding_skip(home.path(), repo.path(), "test-session", "9.9.9-test")
+            .expect("seed onboarding config");
+        let raw = fs::read_to_string(home.path().join(".claude.json")).expect("read seed");
+        let _ = log.append(format!("seed={raw}"));
+        let config: serde_json::Value = serde_json::from_str(&raw).expect("seed is JSON");
+        // A stale hardcoded pair presents every newer release as an update and
+        // parks the PTY on post-update dialogs (2.1.272: "Try the new
+        // fullscreen renderer?"), so the seeded release must be exactly what
+        // the caller passed — the version assertion proves the driven binary
+        // to be — never a literal.
+        assert_eq!(config["lastOnboardingVersion"], "9.9.9-test");
+        assert_eq!(config["lastReleaseNotesSeen"], "9.9.9-test");
+        assert_eq!(config["hasCompletedOnboarding"], true);
+    }
+
     // Only the `cfg(unix)` Gemini discovery test hashes a workspace path or
     // names `Uuid` unqualified, so both imports are gated the same way their
     // uses are. (The log helper below spells `uuid::Uuid::new_v4()` in full and
