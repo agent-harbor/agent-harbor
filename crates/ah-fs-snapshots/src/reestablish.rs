@@ -359,7 +359,22 @@ fn spawn_local_reconciler_send(
     branch_control: Option<std::sync::Arc<dyn crate::resource_provider::BranchControl>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SpawnedLocalReconciler> + Send + 'static>> {
     Box::pin(async move {
-        let providers = local_resource_providers_with_branch_control(branch_control);
+        // Share ONE inventory scan per provider across the M4→M3→M10 startup
+        // passes: the caching decorator serves `inventory` from its cache and
+        // invalidates itself on exactly the mutation outcomes that change the
+        // substrate (Destroyed/Reestablished/Recovered/Ok-create/Ok-renew), so
+        // a pass that changes nothing costs the next pass no re-scan, while a
+        // pass that reaps, re-mounts, recovers, creates, or renews forces the
+        // next pass to re-read. The periodic loop below invalidates up front
+        // every tick so external drift between ticks is never hidden.
+        let providers: Vec<Box<dyn crate::resource_provider::ResourceProvider>> =
+            local_resource_providers_with_branch_control(branch_control)
+                .into_iter()
+                .map(|p| {
+                    Box::new(crate::resource_provider::CachingResourceProvider::new(p))
+                        as Box<dyn crate::resource_provider::ResourceProvider>
+                })
+                .collect();
         let reconciler = Reconciler::new(config);
         let now = SystemTime::now();
 
@@ -461,6 +476,14 @@ fn spawn_local_reconciler_send(
             tick.tick().await;
             loop {
                 tick.tick().await;
+                // Every periodic tick starts from a fresh substrate scan: drop
+                // any cached inventory so externally caused drift since the
+                // previous tick (an operator destroying a dataset, a mount
+                // appearing/disappearing) is visible to this pass. No-op for
+                // providers without a cache.
+                for provider in &providers {
+                    provider.invalidate_inventory_cache();
+                }
                 if let Err(e) =
                     reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await
                 {
