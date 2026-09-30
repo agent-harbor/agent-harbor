@@ -2637,12 +2637,28 @@ build-cgroup-tests:
 # Build all test binaries needed for overlay enforcement tests
 build-overlay-tests: build-sbx-helper build-overlay-test-binaries
 
-# Build network enforcement test binaries (network_test_orchestrator, curl_tester, port_collision_tester)
+# Build network enforcement test binaries (network_test_orchestrator, connect_tester, port_collision_tester)
 build-network-test-binaries:
-    cargo build --bin network_test_orchestrator --bin curl_tester --bin port_collision_tester
+    cargo build --bin network_test_orchestrator --bin connect_tester --bin port_collision_tester
 
 # Build all test binaries needed for network enforcement tests
 build-network-tests: build-sbx-helper build-network-test-binaries
+
+# Build every binary the Linux sandbox isolation suites drive: sbx-helper, the
+# debugging/overlay/network orchestrators and their probes, and `ah`.
+build-sandbox-isolation-tests:
+    cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
+    cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
+
+# Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
+# process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
+# and no residue, via sandbox-core directly and via `ah agent sandbox`. These
+# suites fail -- they never skip -- when a prerequisite (user namespaces,
+# cgroup delegation, a helper binary) is missing. See
+# docs/Sandbox-Isolation-Testing.md.
+test-sandbox-isolation *args: build-sandbox-isolation-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration {{args}}
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux {{args}}
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:

@@ -31,7 +31,7 @@ pub use sandbox_net::{NetworkConfig, NetworkManager};
 #[cfg(feature = "devices")]
 pub use sandbox_devices::{DeviceConfig, DeviceManager};
 
-pub use sandbox_fs::{FilesystemConfig, FilesystemManager};
+pub use sandbox_fs::{FilesystemConfig, FilesystemManager, policy};
 
 use tracing::{debug, info};
 
