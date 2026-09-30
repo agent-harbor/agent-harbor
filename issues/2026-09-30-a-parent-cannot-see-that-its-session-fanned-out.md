@@ -34,6 +34,34 @@ watcher counting `.claude-wrapped` processes with a cwd under `/tmp/ah-zfs-clone
 read 3 where 2 were expected. That is the available method today — counting processes
 on the host — and it does not work for a remote executor at all.
 
+**Measured live, and it narrows the defect further.** During this same run a reviewer
+spawned a sub-agent *inside its own workspace* — two agent processes sharing one clone:
+
+```sh
+pid 523558 elapsed=07:20 clone=branch-a68cc00b     # the reviewer
+pid 590917 elapsed=00:56 clone=branch-a68cc00b     # its sub-agent
+pid 523596 elapsed=07:20 clone=branch-554a7498     # a second reviewer
+```
+
+while the ledger held **three** sessions under the run, not four:
+
+```sh
+$ sqlite3 …/daemon.sqlite "select count(*) from sessions where parent_session_ids like '%<run-id>%'"
+3
+$ sqlite3 …/daemon.sqlite "select id from sessions where parent_session_ids like '%<run-id>.%'"
+(no rows)
+```
+
+So parentage stops at depth 1: a reviewer's own sub-agents are **not registered as
+sessions at all**, and there are therefore no grandchild rows for any query to return.
+That means a CLI filter over `parent_session_ids` — the fix this issue first proposed —
+would report a fan-out of three and miss the fourth agent entirely. It would be
+accurate about what the ledger holds and wrong about what is running, which is worse
+than reporting nothing.
+
+The registration gap is the primary defect; the missing query is secondary and
+depends on it.
+
 ## Expected
 
 `specs/Agent-Notification-Channel.md` § "2. Progress from sessions this agent
