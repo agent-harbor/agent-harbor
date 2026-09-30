@@ -140,6 +140,25 @@ whether anything answers "which sessions have this one as a parent" without the 
 listing and filtering client-side. If it does not, that is the one piece of work beyond
 a CLI filter.
 
+**A second, smaller observation about the child rows that do exist.** Measured in the
+same run at t=30min: `security-injection` had written its `.status` file with exit 0,
+its agent process was gone, and its session row still read `running` — as did both
+siblings'.
+
+That is deliberate, not a defect. `finish_reviewer` is called for every child in one
+batch just before the parent publishes `session.finished`, and the comment at the call
+site gives the reason: "every child session is terminal before the parent's single
+`session.finished` is published, so a reader that follows the event to the session
+graph never finds a finished parent over a child still claiming to run." The invariant
+is parent-relative and it holds.
+
+The cost is that the invariant is not real-time. A supervising agent that polls child
+rows mid-run sees `running` for a reviewer that finished twenty minutes earlier, so the
+child rows answer "what did this fan-out consist of" but not "how far along is it".
+Any tree view built on them should either say so or mark each child terminal when it
+actually exits — which would need the ordering guarantee re-established some other
+way, since the batch is currently what provides it.
+
 ## Suggested direction (optional)
 
 A query over rows that already exist, which is why this is small: `parent_session_ids`
