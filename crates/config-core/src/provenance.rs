@@ -60,6 +60,163 @@ impl Scope {
             Scope::DbOrg | Scope::DbTeam | Scope::DbWorkspace | Scope::DbRepo
         )
     }
+
+    /// The **trust tier** this scope carries for security-critical keys
+    /// (TPWI M17; `specs/Configuration.md` §"Security-critical keys and the
+    /// monotonic policy floor").
+    ///
+    /// # Why this is an allow-list and not a deny-list
+    ///
+    /// The Extras floor used to answer the same question as
+    /// `!matches!(scope, Repo | RepoUser)` — two variants denied and **nine
+    /// trusted by default**, over an enum that has grown four `Db*` variants since
+    /// that predicate was written. A new `Scope` variant was therefore silently
+    /// *trusted*, and adding one required no edit at all. This `match` has no
+    /// wildcard arm, so a new variant is a **compile error** here until somebody
+    /// states its tier.
+    ///
+    /// # Why the database layers are `Configured` rather than `Untrusted`
+    ///
+    /// [`Scope::DbRepo`] and [`Scope::DbWorkspace`] are *scoped to* a repository
+    /// or workspace, but they are not *authored by* one: they are assembled from
+    /// the `ah-local-db` configuration-fragments store by an operator or an org
+    /// admin and injected as pre-built layers, so cloning a hostile repository
+    /// cannot introduce them. The untrusted input the floor exists to contain is
+    /// the in-tree `.agents/config.toml` and `.agents/config.user.toml`, which are
+    /// exactly [`Scope::Repo`] and [`Scope::RepoUser`]. And under a third-party
+    /// grant the distinction cannot be load-bearing in the relaxing direction
+    /// anyway: the enforced grant floor is applied *after* every scope, whatever
+    /// its tier.
+    pub const fn trust_tier(self) -> ah_config_types::policy_floor::ConfigScopeTier {
+        use ah_config_types::policy_floor::ConfigScopeTier as Tier;
+        match self {
+            // Administratively authored: the machine file, the four database
+            // layers, and the user's own config file.
+            Scope::System
+            | Scope::DbOrg
+            | Scope::DbTeam
+            | Scope::User
+            | Scope::DbWorkspace
+            | Scope::DbRepo => Tier::Configured,
+            // In-tree workspace files — attacker-supplied when a repository is
+            // cloned.
+            Scope::Repo | Scope::RepoUser => Tier::Untrusted,
+            // The invoking user's own per-invocation input.
+            Scope::Env | Scope::CliConfig | Scope::Flags => Tier::InvokingUser,
+        }
+    }
+
+    /// The scope tag the policy floor prints in a diagnostic.
+    ///
+    /// Matches the spelling `ah config --explain-security` uses, so a refusal from
+    /// the floor names the same scope the explain report does.
+    pub const fn policy_tag(self) -> &'static str {
+        match self {
+            Scope::System => "system",
+            Scope::DbOrg => "db-org",
+            Scope::DbTeam => "db-team",
+            Scope::User => "user",
+            Scope::DbWorkspace => "db-workspace",
+            Scope::Repo => "repo",
+            Scope::DbRepo => "db-repo",
+            Scope::RepoUser => "repo-user",
+            Scope::Env => "environment",
+            Scope::CliConfig => "cli-config",
+            Scope::Flags => "command-line",
+        }
+    }
+
+    /// This scope as a [`ah_config_types::policy_floor::ScopeRef`].
+    pub fn policy_scope_ref(self) -> ah_config_types::policy_floor::ScopeRef {
+        ah_config_types::policy_floor::ScopeRef::new(self.policy_tag(), self.trust_tier())
+    }
+}
+
+#[cfg(test)]
+mod scope_tier_tests {
+    use super::*;
+    use ah_config_types::policy_floor::ConfigScopeTier as Tier;
+
+    /// **The whole `Scope` -> `ConfigScopeTier` mapping, swept, against an
+    /// independently transcribed expectation.**
+    ///
+    /// Census row `CC02` moved `Env`/`CliConfig`/`Flags` from `InvokingUser` to
+    /// `Configured` and **survived** the `ah-config-types` +
+    /// `ah-extensions` + `config-core` loop. The reason is worth recording: an
+    /// exhaustive sweep over all eleven variants already existed, in
+    /// `ah_extensions::floor`, and it asserts
+    /// `is_trusted_floor_scope` — a *boolean* that is `true` for both of those
+    /// tiers. A sweep over the right domain comparing the wrong property is not
+    /// coverage of this mapping, and the crate that owns the mapping had no test at
+    /// all.
+    ///
+    /// The expected column below is transcribed from `specs/Configuration.md`
+    /// §"Configuration Layers and Precedence" and from each variant's own doc
+    /// comment, not derived from `trust_tier`.
+    #[test]
+    fn t_every_scope_variant_maps_to_the_expected_trust_tier() {
+        let expected: &[(Scope, Tier)] = &[
+            // Administratively authored: the machine file, the four database
+            // layers assembled from the `ah-local-db` fragments store, and the
+            // user's own config file.
+            (Scope::System, Tier::Configured),
+            (Scope::DbOrg, Tier::Configured),
+            (Scope::DbTeam, Tier::Configured),
+            (Scope::User, Tier::Configured),
+            (Scope::DbWorkspace, Tier::Configured),
+            (Scope::DbRepo, Tier::Configured),
+            // In-tree workspace files — attacker-supplied when a repository is
+            // cloned. These two are the untrusted input the floor exists to
+            // contain.
+            (Scope::Repo, Tier::Untrusted),
+            (Scope::RepoUser, Tier::Untrusted),
+            // The invoking user's own per-invocation input. Trusted for the user's
+            // own session and NOT trusted to relax a third-party grant.
+            (Scope::Env, Tier::InvokingUser),
+            (Scope::CliConfig, Tier::InvokingUser),
+            (Scope::Flags, Tier::InvokingUser),
+        ];
+        // `Configuration.md` lists eleven layers. A twelfth variant fails this
+        // count, and fails `trust_tier`'s wildcard-free `match` at compile time.
+        assert_eq!(expected.len(), 11);
+        for (scope, tier) in expected {
+            assert_eq!(
+                scope.trust_tier(),
+                *tier,
+                "{scope:?} maps to the wrong trust tier"
+            );
+        }
+        // Enumerated rather than counted, so a variant moving between tiers fails
+        // by name: six configured, two untrusted, three invoking-user.
+        let by_tier = |want: Tier| {
+            expected
+                .iter()
+                .filter(|(_, tier)| *tier == want)
+                .map(|(scope, _)| format!("{scope:?}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            by_tier(Tier::Untrusted),
+            vec!["Repo".to_string(), "RepoUser".to_string()]
+        );
+        assert_eq!(
+            by_tier(Tier::InvokingUser),
+            vec![
+                "Env".to_string(),
+                "CliConfig".to_string(),
+                "Flags".to_string()
+            ]
+        );
+        assert_eq!(by_tier(Tier::Configured).len(), 6);
+
+        // And the tags the floor prints are unique, so two scopes cannot be
+        // confused in a refusal diagnostic.
+        let mut tags: Vec<&str> = expected.iter().map(|(scope, _)| scope.policy_tag()).collect();
+        let before = tags.len();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(tags.len(), before, "policy_tag must be injective");
+    }
 }
 
 /// Provenance information for configuration values

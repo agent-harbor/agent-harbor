@@ -4486,8 +4486,174 @@ impl AgentStartArgs {
         ))
     }
 
-    /// Run the agent start command
+    /// The directory whose `.agents/config.toml` the policy floor must read.
+    ///
+    /// Starts at `--cwd` (or the process working directory) and walks up to the
+    /// nearest ancestor holding an `.agents` directory, falling back to the
+    /// starting directory. The walk is bounded by the filesystem root, so it
+    /// terminates on any path; it touches only directory metadata, so it is cheap
+    /// enough to run before every launch.
+    fn policy_floor_repo_root(cwd: Option<&Path>) -> Option<PathBuf> {
+        let start = match cwd {
+            Some(path) => path.to_path_buf(),
+            None => std::env::current_dir().ok()?,
+        };
+        let mut candidate: &Path = &start;
+        loop {
+            if candidate.join(".agents").is_dir() {
+                return Some(candidate.to_path_buf());
+            }
+            match candidate.parent() {
+                Some(parent) => candidate = parent,
+                None => return Some(start),
+            }
+        }
+    }
+
+    /// TPWI **M17**: the third-party-grant policy floor, evaluated over the
+    /// merged configuration plus this invocation's own flags.
+    ///
+    /// # Why this is called as the first statement of [`Self::run`]
+    ///
+    /// M16's launcher refused a relaxing trust class only *after* generating a CA
+    /// and writing its private key to disk — the check was correct and its
+    /// position was not, because the artefact the refusal exists to prevent had
+    /// already been created. The very next statement of `run()` dispatches the
+    /// task to a **remote server** when a Direct API base URL is configured, which
+    /// is a side effect with a third party on the other end of it. So the floor is
+    /// resolved before that, before `validate_args`, before cgroup delegation,
+    /// before credentials, and before any workspace preparation.
+    ///
+    /// # The flags are scopes too
+    ///
+    /// `--no-monitoring`, `--allow-network` and the sandbox toggles never reach a
+    /// configuration file, so a floor that read only the merged config would be
+    /// relaxable by a flag — which is precisely what "non-overridable by CLI
+    /// flags" forbids. They are therefore folded in as `Flags`-scope requests, at
+    /// the top of the precedence order, and the grant floor is applied after them.
+    ///
+    /// # Fail-closed on a configuration the floor cannot read
+    ///
+    /// Under a grant, a configuration that will not load is a refusal: the floor
+    /// cannot certify a config it never saw. With no grant, the load error is left
+    /// for the ordinary path below to report, so this gate does not change the
+    /// diagnostics of a normal session. That branch is **unreachable through
+    /// `main`**, which merges configuration and `?`s the result before dispatching
+    /// here; it is kept because this type's `run` is `pub`, and the premise is
+    /// asserted by `t_an_unresolvable_configuration_fails_before_the_launch_gate`
+    /// rather than left to be inferred (census row `AS05`).
+    ///
+    /// # What this does NOT do
+    ///
+    /// It consumes only the floor's **verdict**. The report's per-key `effective`
+    /// value — the clamped or pinned one — is discarded here, and nothing writes it
+    /// back into the merged document that the sandbox, the shielding loader and the
+    /// capture stack read. Under a grant that is sound for an *explicit*
+    /// relaxation, because the launch is refused outright; it is **not** sound for
+    /// an *absent* key the grant floor merely pins. See M17 residual 1 in
+    /// `platform/specs/Third-Party-Web-Integration.milestones.org`.
+    fn enforce_third_party_policy_floor(&self) -> anyhow::Result<()> {
+        use ah_config_types::policy_floor::{
+            KeyRequest, ScopeRef, SecurityCriticalKey, SecurityValue, SessionPolicy,
+        };
+
+        let session = SessionPolicy::from_env();
+        // The gate must not be bypassable by omitting `--repo`. `config-core`
+        // reads `<repo>/.agents/config.toml` at the path it is handed and does no
+        // discovery of its own, so a gate that only honoured an explicit flag
+        // would read no repo layer at all — and the hostile `.agents/config.toml`
+        // this milestone exists to contain would never reach it. Resolve from
+        // `--cwd`, else the process working directory, walking up to the nearest
+        // ancestor that has an `.agents` directory.
+        let repo = Self::policy_floor_repo_root(self.cwd.as_deref())
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let mut requests: Vec<KeyRequest> =
+            match crate::config::load_config(repo.as_deref(), None, None) {
+                Ok(resolved) => {
+                    crate::security_floor::key_requests_from_provenance(&resolved.provenance)
+                }
+                Err(err) => {
+                    if session.grant
+                        == ah_config_types::session_trust::ThirdPartyGrantPresence::Present
+                    {
+                        anyhow::bail!(
+                            "third_party_policy_floor_unreadable: refusing to launch under a \
+                         third-party BYOS grant because the configuration could not be \
+                         resolved, so its security-critical keys cannot be checked against \
+                         the grant's policy floor: {err}"
+                        );
+                    }
+                    SecurityCriticalKey::ALL.iter().map(|key| KeyRequest::unset(*key)).collect()
+                }
+            };
+
+        // Fold this invocation's own flags in at `Flags` scope — the top of the
+        // precedence order, and still below the grant floor.
+        let flags = ScopeRef::new(
+            config_core::Scope::Flags.policy_tag(),
+            config_core::Scope::Flags.trust_tier(),
+        );
+        let mut push_flag = |key: SecurityCriticalKey, value: SecurityValue| {
+            if let Some(request) = requests.iter_mut().find(|request| request.key == key) {
+                request.history.push((flags.clone(), value));
+            }
+        };
+        if self.no_monitoring {
+            // `--no-monitoring` requests the `disabled` capture profile. Under a
+            // grant this is the typed `third_party_monitoring_required` refusal.
+            push_flag(
+                SecurityCriticalKey::MonitoringProfile,
+                SecurityValue::text("disabled"),
+            );
+        }
+        if let Some(allow_network) = self.allow_network {
+            push_flag(
+                SecurityCriticalKey::SandboxAllowNetwork,
+                SecurityValue::Bool(allow_network),
+            );
+        }
+        if let Some(allow_containers) = self.allow_containers {
+            push_flag(
+                SecurityCriticalKey::SandboxContainers,
+                SecurityValue::Bool(allow_containers),
+            );
+        }
+        if let Some(allow_vms) = self.allow_vms {
+            push_flag(
+                SecurityCriticalKey::SandboxVm,
+                SecurityValue::Bool(allow_vms),
+            );
+        }
+        if let Some(allow_kvm) = self.allow_kvm {
+            push_flag(
+                SecurityCriticalKey::SandboxAllowKvm,
+                SecurityValue::Bool(allow_kvm),
+            );
+        }
+
+        let report = ah_config_types::policy_floor::apply_policy_floor(&requests, session);
+        match report.into_result() {
+            Ok(()) => Ok(()),
+            // The refusal id leads the message so an operator (and a test) can
+            // grep for it without parsing prose, and `ah config
+            // --explain-security` is named because it is the surface that shows
+            // which scope asked for what.
+            Err(refusal) => Err(anyhow::anyhow!(
+                "{refusal}\nRun `ah config --explain-security` to see the requested value, \
+                 the requesting scope, and the constrained effective value for every \
+                 security-critical key."
+            )),
+        }
+    }
+
+    /// Run the agent start command.
     pub async fn run(self) -> anyhow::Result<()> {
+        // TPWI M17: the third-party-grant policy floor is resolved BEFORE any
+        // side effect — including the remote dispatch immediately below, which
+        // sends the task to a server. See `enforce_third_party_policy_floor`.
+        self.enforce_third_party_policy_floor()?;
+
         // Remote Mode M1 (`specs/Remote-Mode.md` §4): a Direct API base URL makes
         // `ah agent start` a thin REST client. Dispatch the task to that remote
         // server and return BEFORE any local side effect — no cgroup delegation,

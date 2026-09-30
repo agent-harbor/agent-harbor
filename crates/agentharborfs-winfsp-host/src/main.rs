@@ -349,6 +349,31 @@ impl ClassificationSpeller {
     }
 }
 
+/// The final host target of `path` with every reparse point (junction, mount
+/// point, directory / file symlink) in it resolved, or `None` when `path`
+/// cannot be resolved (it does not exist, or the platform denies the query).
+///
+/// Used by [`AgentHarborFsWinFsp::classify_for_branch_with`] for the § 5.11
+/// defence-in-depth check: a reparse point the kernel follows must be
+/// classified by what it actually reaches.  `std::fs::canonicalize` follows
+/// every reparse point; on Windows it returns a `\\?\` verbatim path, so the
+/// prefix is stripped for a componentwise comparison against the policy roots
+/// (which are stored in their plain drive-letter / UNC spelling).
+fn resolve_reparse_target(path: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    #[cfg(target_os = "windows")]
+    {
+        let s = resolved.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return Some(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    Some(resolved)
+}
+
 /// `path` as an absolute backslash-separated drive-letter or UNC path with
 /// `.` dropped and `..` applied — the shape `resolve_short_names` expects —
 /// or `None` for anything else (relative, rooted without a drive, verbatim
@@ -774,7 +799,40 @@ impl AgentHarborFsWinFsp {
         let policy = branch_policy.as_ref().unwrap_or(&config.overlay.path_policy);
         let spelled =
             self.speller.spell(policy, config.overlay.lower_root.as_deref(), path, oracle);
-        self.core.classify_path_for_branch(branch_id, &spelled)
+        let lexical = self.core.classify_path_for_branch(branch_id, &spelled);
+        // Defence in depth for § 5.11 "junctions / mount points / directory
+        // symlinks onto the workspace volume".  The `FsCore` classifier is
+        // lexical, so a reparse point the kernel follows — a junction / mount
+        // point / directory symlink whose target is inside the workspace or a
+        // blacklisted directory — is classified by its lexical spelling, not
+        // by what an access actually reaches.  The adapter runs on the host,
+        // so it can resolve the reparse points (`std::fs::canonicalize`) and
+        // reclassify by the resolved target.  Only a lexically "outside" class
+        // can hide a reparse point that upgrades to a stricter class, so the
+        // extra host lookup is confined to those — the shim is the first line
+        // (it refuses *creating* such a reparse point from inside the sandbox);
+        // this catches whatever still reaches the volume (host-placed reparse
+        // points, or a future hook gap).  Mirrors the 8.3 short-name half
+        // (`short_spellings_of_blacklisted_paths_are_denied_without_the_shim`,
+        // commit 0b86e605f).
+        if matches!(
+            lexical,
+            PathCategory::ReadOnlyPassthrough | PathCategory::WritableCarveout
+        ) {
+            if let Some(resolved) = resolve_reparse_target(&spelled) {
+                if resolved != spelled {
+                    let resolved_category =
+                        self.core.classify_path_for_branch(branch_id, &resolved);
+                    if matches!(
+                        resolved_category,
+                        PathCategory::Blacklisted | PathCategory::Workspace
+                    ) {
+                        return resolved_category;
+                    }
+                }
+            }
+        }
+        lexical
     }
 
     /// [`Self::classify_for_branch`] for the branch `pid` is bound to — the
@@ -5136,6 +5194,83 @@ mod short_name_enforcement_tests {
         assert!(
             host.deny_if_readonly_write_by_context_path(&readme).is_ok(),
             "writing a workspace file ({readme}) must be allowed"
+        );
+    }
+
+    /// Create a directory junction `link` → `target` with `mklink /J` (which
+    /// needs no privilege, unlike a symlink).  Returns whether it succeeded.
+    fn mklink_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// **Defence-in-depth regression gate (§ 5.11 junctions).**  A junction
+    /// from outside the workspace into a blacklisted directory or the
+    /// workspace is classified by its RESOLVED target — even with no shim in
+    /// the path — mirroring the 8.3 short-name adapter half.  The lexical
+    /// classifier sees only the junction's own (outside) spelling; the adapter
+    /// resolves the reparse point (`resolve_reparse_target`) before § 5.2.
+    #[test]
+    fn junctions_into_blacklist_or_workspace_are_reclassified_without_the_shim() {
+        let Some(f) = fixture() else {
+            #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+            {
+                eprintln!("[skip] no candidate temp volume on this host for the fixture");
+            }
+            return;
+        };
+        // Build the host + branch exactly as `host_for` does, capturing the id.
+        let core = FsCore::new(FsConfig::default()).expect("FsCore::new");
+        let policy = PathPolicyConfig {
+            workspace_roots: vec![f.workspace.clone()],
+            blacklisted_paths: vec![
+                f.outside_secret.parent().expect("parent").to_path_buf(),
+                f.inside_secret.parent().expect("parent").to_path_buf(),
+            ],
+            ..PathPolicyConfig::default()
+        };
+        let snapshot = core.snapshot_create(None).expect("snapshot");
+        let prefix = agentharborfs_core::config::workspace_prefix_for_path(&f.workspace);
+        let branch = core
+            .branch_create_from_snapshot_with_policy(snapshot, None, Some(prefix), Some(policy))
+            .expect("branch");
+        let host = AgentHarborFsWinFsp::new(Arc::new(core));
+
+        let junc_bl = f.scratch.join("junction-to-blacklist");
+        let junc_ws = f.scratch.join("junction-to-workspace");
+        if !mklink_junction(&junc_bl, f.outside_secret.parent().expect("parent"))
+            || !mklink_junction(&junc_ws, &f.workspace)
+        {
+            #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+            {
+                eprintln!("[skip] could not create a junction on this host");
+            }
+            return;
+        }
+
+        // A blacklisted file reached through the junction is Blacklisted.
+        assert_eq!(
+            host.classify_for_branch(branch, &junc_bl.join("secret.txt")),
+            PathCategory::Blacklisted,
+            "a junction from outside into a blacklisted directory must classify by its \
+             resolved target, not its lexical (outside) spelling"
+        );
+        // A workspace file reached through the junction is Workspace.
+        assert_eq!(
+            host.classify_for_branch(branch, &junc_ws.join("README.md")),
+            PathCategory::Workspace,
+            "a junction from outside into the workspace must route through the overlay"
+        );
+        // Non-vacuity: an ordinary outside path (no junction) is unchanged.
+        assert_eq!(
+            host.classify_for_branch(branch, &f.outside_ordinary),
+            PathCategory::ReadOnlyPassthrough,
+            "an ordinary outside path must stay read-only passthrough"
         );
     }
 }

@@ -47,6 +47,15 @@ pub struct SchemaRoot {
     #[serde(default, rename = "secret-shielding")]
     pub secret_shielding: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
 
+    /// Request-capture / artifact-writer profile (TPWI M17). Every key in it is
+    /// security-critical and resolved by the monotonic policy floor.
+    #[serde(default)]
+    pub monitoring: Option<ah_config_types::monitoring::MonitoringConfig>,
+
+    /// Session-level policy (TPWI M17): the requested session **trust class**.
+    #[serde(default)]
+    pub session: Option<ah_config_types::monitoring::SessionConfig>,
+
     /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
     /// See `specs/Sandboxing/Sudo-Broker.md` for details.
     pub sudo: Option<ah_config_types::sudo::SudoConfig>,
