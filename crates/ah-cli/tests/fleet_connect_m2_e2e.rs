@@ -269,7 +269,7 @@ async fn e2e_daemon_stop_marks_executor_offline_promptly() -> Result<()> {
 
     // The daemon's half of the same event: it reports what it delivered, for the
     // operator dashboard the LR1 idle-shutdown coverage also reads.
-    let daemon_log = user.home.join("Library").join("Logs").join("daemon.log");
+    let daemon_log = user.daemon_log_path();
     let announced = wait_until(Duration::from_secs(20), || {
         std::fs::read_to_string(&daemon_log)
             .unwrap_or_default()

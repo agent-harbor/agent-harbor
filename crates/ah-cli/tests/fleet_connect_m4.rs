@@ -488,6 +488,28 @@ fn test_package_postinstall_activates_no_resident_mode() {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
         }
     }
+    // `rm` must be real, not record-only: preremove.sh removes the
+    // uninstalling user's login registrations with `rm -f ... 2>/dev/null
+    // || true`, and the restricted PATH below carries no FHS coreutils on
+    // Nix hosts. Without a real rm every removal silently no-ops and the
+    // uninstall assertions fail only on non-FHS machines.
+    #[cfg(unix)]
+    {
+        let real_rm = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v rm"])
+                .output()
+                .expect("locate rm")
+                .stdout,
+        )
+        .expect("rm path is UTF-8");
+        let real_rm = real_rm.trim();
+        assert!(
+            !real_rm.is_empty(),
+            "ambient PATH must provide rm to link into the fixture"
+        );
+        std::os::unix::fs::symlink(real_rm, bin_shims.join("rm")).expect("link real rm into shims");
+    }
 
     // The systemd branch has to actually run. `postinstall.sh` takes it only
     // when the runtime marker directory exists AND the unit file is on disk, so
