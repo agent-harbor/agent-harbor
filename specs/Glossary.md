@@ -211,6 +211,43 @@ refer to the canonical term and include the legacy name in parentheses.
 
 ## Task Orchestration
 
+**Loop Mode** (the Rigid↔Dynamic axis)
+
+- **Definition**: How much of an outer loop's control flow is fixed code versus agent
+  judgment. Four selectable points: `rigid` (deterministic control flow), `smart`
+  (fixed loop plus a Manager agent injecting judgment at decision points), `agentic`
+  (a session drives every step, using `ah` commands as tools), `program` (the Manager
+  authors a deterministic loop that then runs).
+- **Code**: `LoopMode` in `crates/ah-cli/src/implement.rs`; the CLI flag is `--loop`
+  on `ah implement` and `ah review`; one directory per mode under `ah-lib/loops/`.
+- **Notes**: See [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
+  § "Axis A — The Rigid↔Dynamic Spectrum". The flag name **`--loop` is canonical and
+  deliberate**; renaming it was considered and rejected on 2026-09-30.
+
+  `--workflow` was rejected because "workflow" is already taken twice: `ah-lib/workflows/`
+  holds *named procedures* (`feature-discovery`, `spec-generation`), so `--workflow`
+  would read as selecting one of those; and Long-Horizon-Task-Execution reserves
+  "workflow" for **Level 1** ("planning workflow") as against Level 2's
+  "milestone-execution **loop**", a distinction it maintains on purpose. It also
+  collides with the industry meaning of a deterministic orchestration script, which is
+  specifically the `program` mode — making `--workflow program` tautological and
+  `--workflow agentic` near-contradictory.
+
+  `--driver` was rejected because its common reading is a backend or implementation
+  selector (`--driver docker|podman`), and because this project already uses "**loop
+  driver**" for the code that runs a loop — so `--driver rigid` would be ambiguous with
+  that artifact. "Agentic loop" is, by contrast, established terminology that `--loop
+  agentic` sits inside.
+
+  `--loop`'s one wart is acknowledged: `agentic` is specified as having "no fixed loop",
+  so the pairing is mildly paradoxical in the spec's own phrasing, while remaining
+  idiomatic in general usage.
+
+- **Not**: `--merge-policy`, which governs the *landing decision* (whether a
+  coordinator branch merges into the invoking branch) rather than who resolves a
+  conflict. The two are independent; see
+  `milestones/2026-09-30-review-loop-modes.milestones.org`.
+
 **Task**
 
 - **Definition**: The user's unit of work — what the user wants to achieve. Strategy-agnostic. Tracks prompt, workspace path, status, and timestamps. May span multiple sessions.
