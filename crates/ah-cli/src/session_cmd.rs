@@ -45,8 +45,9 @@ pub enum SessionCommands {
     /// `session.finished` names exactly this command in its `follow_up`, so a
     /// reader turns an event into an answer without having to learn the run's
     /// artifact layout (`specs/Agent-Notification-Channel.md` § "The final
-    /// report"). Accepts a run id as well as a session id: a review run is
-    /// identified by its run directory's name and registers no session.
+    /// report"). Takes **one** id namespace: a fan-out run registers a parent
+    /// session whose workers are its children, so a run's id is a session id
+    /// and the run-id special case is gone (milestone M8).
     Report(crate::session_report::SessionReportArgs),
     /// Tail or fetch session logs.
     Logs(SessionLogsArgs),

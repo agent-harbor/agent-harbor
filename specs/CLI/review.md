@@ -169,6 +169,47 @@ OPTIONS
   --print-prompts         Print generated reviewer prompts before execution
   --dry-run               Generate prompts and command lines without launching
                            review agents
+  --detach                Spawn the run and return its coordinates instead of
+                           holding the foreground until it finishes. The run's
+                           id is a session id: `ah session report <id>` and
+                           `ah session show|timeline|files|logs <id>` all take
+                           it. The detached run's own stdout and stderr are
+                           appended to `<run-dir>/detached-run.log`.
+  --no-detach             Hold the foreground until the run finishes, whatever
+                           the environment and the configured policy say. Use
+                           it from a supervising agent that wants the review's
+                           verdict as this command's exit code.
+
+FOREGROUND OR DETACHED
+  Resolved through the standard chain in
+  [Configuration.md](../Configuration.md), highest layer first:
+  `--detach` / `--no-detach`, then `AH_DETACH_AGENTS` (truthy detaches, falsy
+  forces foreground), then `agents.detach = auto | always | never` in any
+  configuration scope. The spelling and the layers are
+  [Auto-Daemonization.md](../Auto-Daemonization.md) §"Choosing foreground or
+  detached"; `ah review` is that section's implementation-gap item 3.
+
+  `auto`, the default, detaches when `IN_AGENT_SHELL` is set — Agent Harbor
+  spawned this shell for an agent, so nobody is holding the foreground — and
+  runs in the foreground otherwise.
+
+  Unlike Auto-Daemonization's generic `auto`, `ah review` does **not** detach
+  merely because stdout is not a terminal. Its exit code *is* the review
+  verdict, and a piped or CI caller relies on that; detaching would silently
+  turn that exit code into "the run was started" for callers who never asked.
+  `IN_AGENT_SHELL` is the one signal that identifies a caller which has the
+  agent notification channel and `ah session report` to read the verdict from
+  instead.
+
+  A detached launch prints the run's id, the report command, the child's pid
+  and its log, and exits 0 once the child is known to be alive. A child that
+  exits before it can start is reported as a failed run — with its log tail in
+  the error — rather than as a started one, because a detached run nothing ever
+  finishes is worse than a blocking one. Everything else the run owns is
+  unchanged: it claims its run directory (so `ah review cleanup` and
+  `cleanup-orphans` still refuse to release a live run's workspaces), collects
+  reviewer branches, assembles its report, publishes one `session.finished`,
+  and tears its workspaces down.
 
 LOOP MODE IS NOT MERGE POLICY
   `--loop` and `--merge-policy` are different decisions and are deliberately

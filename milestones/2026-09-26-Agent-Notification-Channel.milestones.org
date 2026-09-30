@@ -512,7 +512,7 @@
 
 ** M8: A fan-out run is a real parent session
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :complexity: medium
    :END:
@@ -529,26 +529,62 @@
     remember.
 
 *** Deliverables
-    - [ ] A fan-out run registers a parent session; each worker registers as its
-      child with the parent recorded
-    - [ ] The parent reaches a terminal state derived from its children, and only
+    - [x] A fan-out run registers a parent session; each worker registers as its
+      child with the parent recorded (`crates/ah-cli/src/review_session.rs`,
+      `ReviewRunSessions::register_run` / `register_reviewer`; the child rows
+      carry `parent_session_ids = ["<run-id>"]`)
+    - [x] The parent reaches a terminal state derived from its children, and only
       then publishes `session.finished`
-    - [ ] `ah session report` takes one id namespace; the run-id special case is
-      removed
-    - [ ] Teardown reaps children before parents, per Task-Resource-Management §6
+      (`crates/ah-notification-routing/src/fan_out_parent.rs`,
+      `FanOutParent::finished_run` answers `None` until every child is terminal,
+      so the publisher has nothing to be handed before then)
+    - [x] `ah session report` takes one id namespace; the run-id special case is
+      removed (`crates/ah-cli/src/session_report.rs`, `SessionReportArgs::id`
+      and `report_path`; `crates/ah-cli/src/session_cmd.rs`,
+      `SessionCommands::Report`)
+    - [x] Teardown reaps children before parents, per Task-Resource-Management §6
+      (`FanOutParent::release_children` + `parent_may_be_released`, wired in
+      `ReviewInvocation::run_prepared_reviewers`; a child that fails to release
+      leaves the parent `stopping` with no `ended_at` rather than marked done)
+
+    Landed alongside, because a detached run is reachable *only* by its id and
+    that is what made the missing session intolerable: `ah review --detach` /
+    `--no-detach` (`crates/ah-cli/src/review_detach.rs`), per
+    `specs/Auto-Daemonization.md` §"Choosing foreground or detached" and its
+    implementation-gap item 3.
 
 *** Verification
     - test_name: test_run_parent_session_terminal_state_derives_from_children
       description: A parent whose children end success/success is succeeded; one failed child makes it failed; a cancelled child is distinguished from a failed one. The parent publishes nothing until every child is terminal
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
     - test_name: test_session_report_needs_no_run_id_special_case
-      description: `ah session report` resolves a fan-out run through the ordinary session id path. Fails while the run-id fallback is still required, so it cannot pass until the namespaces are actually unified
-      status: pending
+      description: `ah session report` resolves a fan-out run through the ordinary session id path. Fails while the run-id fallback is still required, so it cannot pass until the namespaces are actually unified. Asserts all five id-taking commands against one id, because `session report` alone would pass with the defect fully present
+      status: passing
       file: crates/ah-cli/tests/session_report.rs
 
     - test_name: test_children_are_reaped_before_the_parent
       description: Teardown of a run releases every child's resources before the parent's, and a child that fails to release leaves the parent non-terminal rather than orphaning it
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_producers.rs
+
+    - test_name: the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id
+      description: With IN_AGENT_SHELL set the real command returns while the run is still going, prints the run's id and the report command, that id answers immediately, and the detached run still reaches a terminal state and publishes exactly one session.finished
+      status: passing
+      file: crates/ah-cli/tests/review_detached_launch.rs
+
+    - test_name: an_external_cleanup_still_refuses_a_detached_runs_workspaces
+      description: The owner/lifetime relationship survives detachment — an external `ah review cleanup` refuses to release a detached run's workspaces while its child lives, and is allowed once that child is gone
+      status: passing
+      file: crates/ah-cli/tests/review_detached_launch.rs
+
+    - test_name: a_child_that_cannot_start_is_reported_as_a_failed_run
+      description: A detached child that exits before it can start is reported as a failed run with its own output in the error, and the run directory's claim is withdrawn, rather than coordinates being printed for a run that never existed
+      status: passing
+      file: crates/ah-cli/tests/review_detached_launch.rs
+
+    - test_name: no_detach_holds_the_foreground_inside_an_agent_shell
+      description: `--no-detach` blocks even inside an agent shell, and a caller outside one is unaffected — the foreground path keeps today's behaviour and today's exit-code contract
+      status: passing
+      file: crates/ah-cli/tests/review_detached_launch.rs

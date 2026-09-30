@@ -721,3 +721,241 @@ async fn test_report_answers_while_the_run_is_still_in_flight() {
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("run_nobody_started"), "stderr: {stderr}");
 }
+
+// ---------------------------------------------------------------------------
+// M8: one id namespace
+// ---------------------------------------------------------------------------
+
+/// A running REST server, and the join handle that keeps it alive.
+struct RunningServer {
+    base_url: String,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Serve `database` over the real REST server, which is what
+/// `ah session show|timeline|files|logs` actually talk to.
+///
+/// In-process rather than through `ah session show`'s own auto-daemonization:
+/// the property under test is whether the run's id **resolves in the `sessions`
+/// table**, and spawning a resident daemon to find that out would add a process
+/// lifecycle the assertion does not depend on. The server, its handlers and its
+/// `require_tenant_session` lookup are the product's own.
+async fn serve(database: &Path, recordings: PathBuf) -> RunningServer {
+    let config = ah_rest_server::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback bind address"),
+        database_path: database.to_string_lossy().to_string(),
+        recordings_dir: Some(recordings),
+        enable_cors: true,
+        ..ah_rest_server::ServerConfig::default()
+    };
+    let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config)
+        .await
+        .expect("build read-only server dependencies");
+    let (state, _abort) = deps.into_state_with_abort_handles();
+    let server = ah_rest_server::Server::with_state(state.config.clone(), state)
+        .await
+        .expect("build the REST server");
+    let bound = server.bind().await.expect("bind the REST server");
+    let base_url = format!("http://{}", bound.local_addr());
+    let handle = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    // Ready when it answers; a fixed sleep would be either flaky or slow.
+    let client = reqwest::Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    for _ in 0..200 {
+        if client.get(&healthz).send().await.is_ok_and(|r| r.status().is_success()) {
+            return RunningServer { base_url, handle };
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the REST server never became healthy at {healthz}");
+}
+
+/// `ah session report` resolves a fan-out run through the **ordinary session id
+/// path**: one id namespace, no run-id special case.
+///
+/// ## What "no special case" means concretely, and why this is the shape
+///
+/// `ah session report` is a flat report store keyed by an id, so it would
+/// answer a run id whether or not a session existed — which is exactly how the
+/// special case survived. Asserting only that `session report <run-id>` works
+/// would therefore pass with the defect fully present. The test that cannot is:
+/// **the same id must also resolve as a session**. Before M8 `ah review`
+/// registered nothing (`parent_session_ids` empty, no `sessions` row), so
+/// `session show|timeline|files|logs` answered the id with RFC 7807 404s and
+/// `session report` was the only one of the five that worked.
+///
+/// So this asserts all five against one id, plus the child edge that makes the
+/// parent's terminal state derivable, and it drives the **production**
+/// registration (`ReviewRunSessions`) rather than inserting rows by hand.
+///
+/// @tag agent-notification-channel
+/// @tag integration
+/// @spec specs/Agent-Notification-Channel.md
+// Multi-threaded on purpose: this cell runs the REST server on a task of this
+// runtime and then *blocks* the thread on `Command::output()` to drive the real
+// `ah` binary. On the default current-thread runtime the server task cannot be
+// polled while that blocking call is outstanding, so every request deadlocks —
+// which is exactly how this test first failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_session_report_needs_no_run_id_special_case() {
+    let mut fixture = ReportFixture::new("one-id-namespace").await;
+    // A UUID, as `review_run_dir` mints: the run directory's name IS the
+    // session id, which is the whole point of unifying the namespaces.
+    let run_id = "6f1e5b0e-1111-4000-8000-00000000abcd";
+    let reviewers = ["security".to_string(), "idioms".to_string()];
+    // A real git repository, because the run's `workspace_path` is the caller's
+    // checkout and `ah session files` enumerates it. A bare directory makes
+    // that command answer a 404 of its own ("... is not a git worktree"), which
+    // would be a fixture defect masquerading as the regression under test.
+    let repo_root = fixture.path("caller-repo");
+    std::fs::create_dir_all(&repo_root).expect("create the caller's repo dir");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "caller@test.invalid"][..],
+        &["config", "user.name", "Caller"][..],
+        &["config", "commit.gpgsign", "false"][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo_root)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+    std::fs::write(repo_root.join("subject.txt"), "under review\n").expect("seed the repo");
+    for args in [&["add", "."][..], &["commit", "-qm", "base"][..]] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo_root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "caller")
+            .env("GIT_AUTHOR_EMAIL", "caller@test.invalid")
+            .env("GIT_COMMITTER_NAME", "caller")
+            .env("GIT_COMMITTER_EMAIL", "caller@test.invalid")
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let sessions =
+        ah_cli::review_session::ReviewRunSessions::with_database_path(&fixture.database, run_id)
+            .await
+            .expect("open the fixture's session database");
+    sessions
+        .register_run(
+            "Codebase review over all tracked files\nTracked files: 12",
+            &repo_root,
+            ah_domain_types::AgentSoftware::Claude,
+            &reviewers,
+        )
+        .await;
+    for reviewer in &reviewers {
+        sessions
+            .register_reviewer(
+                reviewer,
+                &fixture.path(&format!("workspaces/{reviewer}")),
+                None,
+                ah_domain_types::AgentSoftware::Claude,
+            )
+            .await;
+    }
+    // The run also starts its report, exactly as `ah review` does.
+    start_report(
+        &fixture.reports(),
+        run_id,
+        "review",
+        "reviewers",
+        &reviewers,
+        &BTreeMap::new(),
+        &[("plan", fixture.path("run/parallel-reviewers.json"))],
+    )
+    .expect("start the run's report");
+
+    let server = serve(&fixture.database, fixture.path("recordings")).await;
+    fixture.log.record(format!("server: {}", server.base_url));
+
+    // 1. `ah session report` — the one command that already worked.
+    let report = stdout_of(&fixture.report(&[run_id]));
+    assert!(
+        report.starts_with(&format!("review {run_id} running: 2 reviewers")),
+        "{report}"
+    );
+
+    // 2. The four that answered a run id with a 404. This is the regression.
+    for verb in ["show", "timeline", "files", "logs"] {
+        let mut command = fixture.command();
+        command.env("AH_API_BASE_URL", &server.base_url);
+        command.args(["session", verb, run_id]);
+        let output = command.output().expect("run ah session <verb>");
+        fixture.log.record(format!(
+            "ah session {verb} {run_id} -> {:?}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "`ah session {verb} <run-id>` must accept the id a review run hands back; \
+             it answered {:?}: {stderr}",
+            output.status,
+        );
+        assert!(
+            !stderr.contains("Session Not Found") && !stderr.contains("404"),
+            "`ah session {verb}` must not 404 a run id: {stderr}",
+        );
+    }
+
+    // 3. The id resolves to a session that knows it is a review run, and the
+    //    reviewers are its children with the parent recorded — which is what
+    //    makes the parent's terminal state derivable at all.
+    let mut command = fixture.command();
+    command.env("AH_API_BASE_URL", &server.base_url);
+    command.args(["--json", "session", "show", run_id]);
+    let shown = command.output().expect("run ah session show --json");
+    let shown = stdout_of(&shown);
+    fixture.log.record(format!("session show --json: {shown}"));
+    let shown: serde_json::Value = serde_json::from_str(&shown).expect("session show json");
+    assert_eq!(
+        shown["id"].as_str(),
+        Some(run_id),
+        "the session the id resolves to is the run: {shown}"
+    );
+    assert!(
+        shown["task"]["prompt"]
+            .as_str()
+            .is_some_and(|prompt| prompt.starts_with("ah review:")),
+        "and it knows it is a review run: {shown}"
+    );
+
+    for reviewer in &reviewers {
+        let child_id = ah_cli::review_session::reviewer_child_session_id(run_id, reviewer);
+        let mut command = fixture.command();
+        command.env("AH_API_BASE_URL", &server.base_url);
+        command.args(["--json", "session", "show", &child_id]);
+        let output = command.output().expect("run ah session show --json for a child");
+        fixture.log.record(format!(
+            "child {child_id}: {:?} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        let child = stdout_of(&output);
+        let child: serde_json::Value = serde_json::from_str(&child).expect("child json");
+        let parents = child["parentSessionIds"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reviewer}'s child names no parents: {child}"));
+        assert!(
+            parents.iter().any(|parent| parent.as_str() == Some(run_id)),
+            "{reviewer} must record the run as its parent: {child}"
+        );
+    }
+}

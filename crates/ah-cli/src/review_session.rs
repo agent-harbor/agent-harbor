@@ -1,0 +1,556 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A review run **is a session**, and its reviewers are that session's children
+//! (`milestones/2026-09-26-Agent-Notification-Channel.milestones.org` § M8).
+//!
+//! ## What this closes
+//!
+//! `ah review` used to identify a run by its run directory's name and register
+//! no session at all. The measurable consequence: with a run id,
+//! `ah session show|timeline|files|logs` all answered RFC 7807 404s, while
+//! `ah session report` worked — because it is a flat file store keyed by the id
+//! rather than a `sessions` lookup, and its argument documentation said in so
+//! many words that a run id was a second id namespace. So the one id a
+//! spawning command handed a supervising agent worked with exactly one of the
+//! commands that take an id.
+//!
+//! That was tolerable while `ah review` ran in the foreground, because the
+//! caller was holding the run. It stops being tolerable the moment the run is
+//! detached: then its id is the *only* thing the caller has.
+//!
+//! ## Which database, and why that one
+//!
+//! The **caller's** unified daemon database
+//! ([`ah_local_db::Database::default_daemon_path`]), which is:
+//!
+//!   * the database `ah session show` reaches, because the local daemon serves
+//!     from it;
+//!   * the database the agent notification channel publishes into
+//!     ([`crate::session_progress::ProgressChannel`]);
+//!   * the directory the run's stored report already lives beside
+//!     ([`crate::session_report::reports_dir`]).
+//!
+//! Deliberately **not** the run's own recording-daemon database under
+//! `<run-dir>/recording-daemon/`. That one is run-scoped and disappears with a
+//! `cargo clean` of the repository's `target/`, and nothing the caller types
+//! resolves against it. The reviewers' *agent recordings* stay there — that is
+//! what it is for — and each child session row points at the reviewer's console
+//! log and workspace so a reader can get from the run's session graph to the
+//! recording.
+//!
+//! ## Two identities per reviewer, stated plainly
+//!
+//! A reviewer has a session inside the run's recording daemon (the agent
+//! recording's own id) and a **child row here** whose id is derived from the run
+//! id and the reviewer's role name. They are not the same id and this module
+//! does not pretend otherwise: the child row is the *run's* record of one
+//! worker, which is what the parent's terminal state is derived from, and it is
+//! stable across a restart because it is derived rather than minted.
+//!
+//! ## Failure is never fatal to the review
+//!
+//! Every method here is best-effort and reports rather than propagating. A
+//! review that completed must not be turned into a failure because a session
+//! row could not be written. The failures are printed to **stderr** as well as
+//! logged, because "the id you were handed is not resolvable" is something the
+//! caller has to be told at the time, not something to discover later from a
+//! 404.
+
+// A review run's registration reports to the operator on stderr, on purpose:
+// see `ReviewRunSessions::complain`.
+#![allow(clippy::disallowed_methods)]
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use ah_core::db::DatabaseManager;
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{
+    CreateTaskParams, SessionRecord, TaskId, TaskLaunchParamsRecord, TaskStore, TenantContext,
+};
+use ah_notification_routing::TerminalOutcome;
+use tracing::warn;
+
+/// The status a run's session row carries while it is going.
+const STATUS_RUNNING: &str = "running";
+
+/// One reviewer's child session id, derived from the run id and the role name.
+///
+/// Derived rather than minted so it survives a restart and so a reader can tell
+/// at a glance which run a child belongs to. The separator is `.` because
+/// [`crate::session_report::report_path`] already admits it in an id and a run
+/// id is a UUID, which contains none — so the split point is unambiguous, while
+/// `-` would be ambiguous against reviewer names that contain one
+/// (`security-injection`).
+#[must_use]
+pub fn reviewer_child_session_id(run_id: &str, reviewer: &str) -> String {
+    format!("{run_id}.{reviewer}")
+}
+
+/// Handle on the caller's session database, for one review run.
+pub struct ReviewRunSessions {
+    db: DatabaseManager,
+    run_id: String,
+    /// Whether the parent's terminal state has already been decided.
+    ///
+    /// The fan-out path decides it itself, because only it knows whether every
+    /// child's resources were released; `ReviewInvocation::run` then has to
+    /// finish the parent for every *other* path — a setup failure, an in-place
+    /// review — without overwriting the decision the fan-out already made. One
+    /// flag answers that, rather than the caller re-deriving "did the fan-out
+    /// get far enough?" from the execution mode and the error, which is how the
+    /// parent of a fan-out that died during setup came to be left `running`
+    /// forever.
+    parent_decided: std::sync::atomic::AtomicBool,
+}
+
+impl ReviewRunSessions {
+    /// Open the caller's daemon database, creating and migrating it if needed.
+    ///
+    /// Unlike [`crate::session_progress::ProgressChannel::attach`], which
+    /// declines to conjure a database because a producer is not a schema owner,
+    /// this **does** create one: a session row is the run's identity rather
+    /// than a notification, and a machine that has never started a daemon must
+    /// still be able to hand back an id that resolves.
+    pub async fn open(run_id: &str) -> Option<Self> {
+        let path = match ah_local_db::Database::default_daemon_path() {
+            Ok(path) => path,
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not determine the Agent Harbor daemon database path, so this run \
+                     registers no session and `ah session show {run_id}` will not resolve it: \
+                     {error:#}"
+                ));
+                return None;
+            }
+        };
+        if let Some(parent) = path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                Self::complain(format_args!(
+                    "could not create {} for the session database, so this run registers no \
+                     session: {error:#}",
+                    parent.display()
+                ));
+                return None;
+            }
+        }
+        let url = format!("sqlite:{}", path.display());
+        match DatabaseManager::with_path(&url).await {
+            Ok(db) => Some(Self {
+                db,
+                run_id: run_id.to_string(),
+                parent_decided: std::sync::atomic::AtomicBool::new(false),
+            }),
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not open the session database at {url}, so this run registers no \
+                     session and `ah session show {run_id}` will not resolve it: {error:#}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// Open a specific database rather than the caller's default one.
+    ///
+    /// [`Self::open`] is the production path; this exists so a test can drive
+    /// the real registration against a database it controls, without setting
+    /// process-wide environment variables that would leak into every other test
+    /// sharing the binary — the same seam, and the same reasoning, as
+    /// [`crate::session_progress::ProgressChannel::with_queue`].
+    pub async fn with_database_path(path: &Path, run_id: &str) -> Option<Self> {
+        let url = format!("sqlite:{}", path.display());
+        match DatabaseManager::with_path(&url).await {
+            Ok(db) => Some(Self {
+                db,
+                run_id: run_id.to_string(),
+                parent_decided: std::sync::atomic::AtomicBool::new(false),
+            }),
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not open the session database at {url}: {error:#}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// The parent session id, which is the run id.
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Register the run as a session whose id is the run id.
+    ///
+    /// Called before any reviewer is launched — and, on the detached path,
+    /// before the launching process returns — so the id printed in the spawn
+    /// announcement resolves from the moment it is printed.
+    pub async fn register_run(
+        &self,
+        summary: &str,
+        repo_root: &Path,
+        agent: AgentSoftware,
+        reviewers: &[String],
+    ) {
+        // The `tasks` row first: `sessions.task_id` references it, and without
+        // it `ah session show` renders the run's prompt as "Unknown task".
+        let task_id = TaskId::from_string(self.run_id.clone());
+        let tenant = TenantContext::default();
+        let tasks = TaskStore::new(self.db.database().pool(), &tenant);
+        // Asked for first, because a **detached** run registers twice: once in
+        // the launcher, so the id it prints resolves before it returns, and
+        // again in the child, which re-runs the same registration. `create` is
+        // an insert, so the second call violates `tasks.id` — and treating that
+        // as a failure made the child rewrite the session row with a NULL
+        // `task_id`, dropping the link the launcher had just established.
+        let already_recorded = matches!(tasks.get(&task_id).await, Ok(Some(_)));
+        let task_id = if already_recorded {
+            Some(self.run_id.clone())
+        } else {
+            match tasks
+                .create(&CreateTaskParams {
+                    id: Some(task_id.clone()),
+                    prompt: review_task_prompt(summary, reviewers),
+                    workspace_path: Some(repo_root.to_string_lossy().to_string()),
+                    created_by_user_id: None,
+                })
+                .await
+            {
+                Ok(_) => Some(self.run_id.clone()),
+                Err(error) => {
+                    // Not fatal, and not silent: the session row is still worth
+                    // writing without a task, because the id resolving matters
+                    // more than the prompt being rendered.
+                    warn!(
+                        component = "ah-cli",
+                        operation = "review_session",
+                        run_id = %self.run_id,
+                        "could not record the review run's task row: {error:#}"
+                    );
+                    None
+                }
+            }
+        };
+
+        let has_task = task_id.is_some();
+        let record = SessionRecord {
+            task_id,
+            role: Some("review-run".to_string()),
+            status: STATUS_RUNNING.to_string(),
+            workspace_path: Some(repo_root.to_string_lossy().to_string()),
+            agent_config: agent_config_json(agent),
+            runtime_config: Some(
+                serde_json::json!({
+                    "unit": "review",
+                    "worker_noun": "reviewers",
+                    "reviewers": reviewers,
+                })
+                .to_string(),
+            ),
+            ..blank_record(&self.run_id)
+        };
+        self.upsert(&record, "the review run's parent session").await;
+
+        // The REST session projection reads a session's prompt out of the
+        // *legacy* task-launch-params table, not out of `tasks`
+        // (`DatabaseSessionStore::load_persisted_session_from_db`), so a run
+        // that writes only the `tasks` row shows up as "Unknown task" in
+        // `ah session show`. `ah task` writes both; so does this.
+        //
+        // AFTER the session row, because `task_launch_params.session_id`
+        // references it — writing this first is a foreign-key violation, and
+        // the only symptom is the prompt silently staying "Unknown task".
+        //
+        // Written only on the FIRST registration, because its id is an
+        // autoincrement rather than the run id: a detached run registers twice
+        // (launcher, then child) and an unguarded insert would leave two rows
+        // for one session.
+        if has_task && !already_recorded {
+            let launch = TaskLaunchParamsRecord {
+                id: 0,
+                session_id: self.run_id.clone(),
+                prompt: review_task_prompt(summary, reviewers),
+                repo_url: None,
+                branch: None,
+                commit: None,
+                delivery: Some("local".to_string()),
+                instances: Some(reviewers.len() as i64),
+                labels: None,
+                browser_automation: 0,
+                browser_profile: None,
+                chatgpt_username: None,
+                codex_workspace: None,
+            };
+            if let Err(error) = self.db.create_task_record(&launch).await {
+                warn!(
+                    component = "ah-cli",
+                    operation = "review_session",
+                    run_id = %self.run_id,
+                    "could not record the review run's launch parameters: {error:#}"
+                );
+            }
+        }
+    }
+
+    /// Register one reviewer as a child of the run, with the parent recorded.
+    pub async fn register_reviewer(
+        &self,
+        reviewer: &str,
+        workspace: &Path,
+        console_log: Option<&Path>,
+        agent: AgentSoftware,
+    ) {
+        let child_id = reviewer_child_session_id(&self.run_id, reviewer);
+        let record = SessionRecord {
+            // The run's task, so a child is reachable from the same task row.
+            task_id: Some(self.run_id.clone()),
+            role: Some(reviewer.to_string()),
+            status: STATUS_RUNNING.to_string(),
+            workspace_path: Some(workspace.to_string_lossy().to_string()),
+            log_path: console_log.map(|path| path.to_string_lossy().to_string()),
+            agent_config: agent_config_json(agent),
+            // The DAG edge M8 asks for. Not `forked_from_session_id`: a worker
+            // is a child in the fan-out, not a timeline fork of its parent, and
+            // a fork pointer without a snapshot reads back as no fork at all.
+            parent_session_ids: Some(serde_json::json!([self.run_id.clone()]).to_string()),
+            ..blank_record(&child_id)
+        };
+        self.upsert(&record, &format!("{reviewer}'s child session")).await;
+    }
+
+    /// Mark one reviewer's child session terminal.
+    ///
+    /// Always called for every child **before** [`Self::finish_run`], which is
+    /// the ordering `specs/Task-Resource-Management.md` §6 requires of a
+    /// teardown ("destroy children before parents").
+    pub async fn finish_reviewer(&self, reviewer: &str, outcome: TerminalOutcome) {
+        let child_id = reviewer_child_session_id(&self.run_id, reviewer);
+        self.set_status(&child_id, session_status_for(outcome), true).await;
+    }
+
+    /// Mark the run's parent session terminal.
+    ///
+    /// `children_released` is whether every child's resources were let go. When
+    /// it is false the parent is left **non-terminal** — `stopping`, with no
+    /// `ended_at` — rather than marked done, because a parent marked done over
+    /// an unreleased child resource is exactly how that resource becomes an
+    /// orphan nothing can reach: the parent row was the only thing naming it.
+    pub async fn finish_run(&self, outcome: TerminalOutcome, children_released: bool) {
+        self.parent_decided.store(true, std::sync::atomic::Ordering::SeqCst);
+        if children_released {
+            self.set_status(&self.run_id.clone(), session_status_for(outcome), true).await;
+        } else {
+            self.set_status(&self.run_id.clone(), "stopping", false).await;
+        }
+    }
+
+    /// Whether the parent's terminal state has already been decided by
+    /// [`Self::finish_run`].
+    #[must_use]
+    pub fn parent_is_decided(&self) -> bool {
+        self.parent_decided.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Record the pid of the process that owns the run, so an operator reading
+    /// the session row can find the detached process the run is living in.
+    pub async fn record_owner_pid(&self, pid: u32) {
+        let tenant = TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
+            return;
+        };
+        record.pid_agent = Some(i64::from(pid));
+        if let Err(error) = sessions.update(&record).await {
+            warn!(
+                component = "ah-cli",
+                operation = "review_session",
+                run_id = %self.run_id,
+                "could not record the detached run's owner pid: {error:#}"
+            );
+        }
+    }
+
+    async fn upsert(&self, record: &SessionRecord, what: &str) {
+        if let Err(error) = self.db.create_session(record).await {
+            Self::complain(format_args!(
+                "could not register {what} ({}): {error:#}",
+                record.id
+            ));
+        }
+    }
+
+    async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
+        let ended_at = ended.then(|| chrono::Utc::now().to_rfc3339());
+        if let Err(error) =
+            self.db.update_session_status(session_id, status, ended_at.as_deref()).await
+        {
+            warn!(
+                component = "ah-cli",
+                operation = "review_session",
+                session_id,
+                status,
+                "could not update the session's status: {error:#}"
+            );
+        }
+    }
+
+    /// Say it on stderr as well as in the log.
+    ///
+    /// A run whose session could not be registered hands back an id that does
+    /// not resolve, and a caller must learn that while it still has the command
+    /// in front of it rather than from a 404 an hour later.
+    fn complain(message: std::fmt::Arguments<'_>) {
+        eprintln!("ah review: {message}");
+        warn!(
+            component = "ah-cli",
+            operation = "review_session",
+            "{message}"
+        );
+    }
+}
+
+/// The `sessions` status string for a terminal outcome.
+///
+/// Mirrors `TerminalOutcome::from_status`, so a status this writes is one that
+/// reads back as the same outcome. `stopped` rather than `cancelled` for a
+/// cancelled run would lose nothing on the round trip, but `cancelled` is the
+/// honest word and the REST contract has it.
+#[must_use]
+pub fn session_status_for(outcome: TerminalOutcome) -> &'static str {
+    match outcome {
+        TerminalOutcome::Succeeded => "completed",
+        TerminalOutcome::Failed => "failed",
+        TerminalOutcome::Cancelled => "cancelled",
+    }
+}
+
+/// The prompt the run's task row carries: substrate-authored, naming the scope
+/// and the reviewers, never quoting the material under review.
+fn review_task_prompt(summary: &str, reviewers: &[String]) -> String {
+    let scope = summary.lines().next().unwrap_or(summary).trim();
+    format!("ah review: {scope} ({} reviewers)", reviewers.len())
+}
+
+fn agent_config_json(agent: AgentSoftware) -> Option<String> {
+    serde_json::to_string(&AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: agent,
+            version: "latest".to_string(),
+        },
+        model: "default".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+        tier: None,
+    })
+    .ok()
+}
+
+/// Every field a review session does not use, so the two constructors above
+/// state only what they mean.
+fn blank_record(id: &str) -> SessionRecord {
+    SessionRecord {
+        id: id.to_string(),
+        task_id: None,
+        role: None,
+        project_id: None,
+        repo_id: None,
+        workspace_id: None,
+        agent_id: None,
+        runtime_id: None,
+        multiplexer_kind: None,
+        mux_session: None,
+        mux_window: None,
+        pane_left: None,
+        pane_right: None,
+        pid_agent: None,
+        status: STATUS_RUNNING.to_string(),
+        log_path: None,
+        workspace_path: None,
+        started_at: chrono::Utc::now().to_rfc3339(),
+        ended_at: None,
+        agent_config: None,
+        runtime_config: None,
+        parent_session_ids: None,
+        continues_from: None,
+        forked_from_session_id: None,
+        forked_from_moment_id: None,
+        forked_from_snapshot_id: None,
+        agentharborfs_branch_id: None,
+        base_snapshot_id: None,
+        head_snapshot_id: None,
+        starting_point_selection_kind: None,
+        starting_point_artifact_identity: None,
+        starting_point_fallback_reason: None,
+    }
+}
+
+/// How long a detached launcher waits before deciding its child is alive.
+///
+/// Small enough that "returns promptly" stays true, long enough that a child
+/// which cannot even exec — a missing binary, a bad interpreter, an immediate
+/// argument refusal — has already exited by the time the launcher looks. Beyond
+/// this window the child owns its own terminal state and reports it through the
+/// run's report and `session.finished`.
+pub const DETACHED_CHILD_GRACE: Duration = Duration::from_millis(250);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_child_id_names_its_run_and_its_role() {
+        let id =
+            reviewer_child_session_id("6f1e5b0e-0000-4000-8000-000000000001", "security-injection");
+        assert_eq!(
+            id,
+            "6f1e5b0e-0000-4000-8000-000000000001.security-injection"
+        );
+        // The split point is unambiguous: a UUID run id has no dots, and the
+        // reviewer name may have any number of dashes.
+        let (run, reviewer) = id.split_once('.').expect("a child id is <run>.<reviewer>");
+        assert_eq!(run, "6f1e5b0e-0000-4000-8000-000000000001");
+        assert_eq!(reviewer, "security-injection");
+    }
+
+    #[test]
+    fn a_child_id_is_a_valid_report_id() {
+        // The same character class `ah session report` admits, so a child id is
+        // usable everywhere the parent id is.
+        let dir = std::path::Path::new("/tmp/reports");
+        let id = reviewer_child_session_id("6f1e5b0e-0000-4000-8000-000000000001", "idioms");
+        assert!(crate::session_report::report_path(dir, &id).is_ok());
+    }
+
+    #[test]
+    fn every_terminal_outcome_round_trips_through_the_status_column() {
+        for outcome in [
+            TerminalOutcome::Succeeded,
+            TerminalOutcome::Failed,
+            TerminalOutcome::Cancelled,
+        ] {
+            let status = session_status_for(outcome);
+            assert_eq!(
+                TerminalOutcome::from_status(status),
+                Some(outcome),
+                "{status} must read back as {outcome}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_task_prompt_states_the_scope_without_quoting_the_material() {
+        let prompt = review_task_prompt(
+            "Codebase review over all tracked files\nTracked files: 4212",
+            &["security".to_string(), "idioms".to_string()],
+        );
+        assert_eq!(
+            prompt,
+            "ah review: Codebase review over all tracked files (2 reviewers)"
+        );
+    }
+}

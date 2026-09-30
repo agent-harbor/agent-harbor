@@ -7,6 +7,67 @@ use std::ffi::{OsStr, OsString};
 
 use anyhow::{Context, Result};
 
+/// Where a detached child's standard output and error are pointed.
+///
+/// Split out of [`spawn_detached`] so a launcher that is **not** a daemon can
+/// reuse the same detachment primitive. The distinction matters: a daemon's
+/// only diagnostic channel is the log file it was told to write, so its stdout
+/// is `/dev/null` by design; a detached `ah review` run prints its own
+/// progress, its reviewers' verdicts and its collection failures on stdout and
+/// stderr, and sending those to `/dev/null` would make a run that fails during
+/// setup fail silently — which is the one failure mode a detached launch must
+/// not have.
+#[derive(Debug, Clone)]
+pub enum DetachedOutput {
+    /// stdout to the null device; stderr to the `--log-file <path>` named in
+    /// `args`, if any, and to the null device otherwise. This is the daemon
+    /// convention and the behaviour [`spawn_detached`] has always had.
+    DaemonLogFile,
+    /// Both stdout and stderr appended to this one file, which is created if it
+    /// does not exist. For a detached launcher whose output is the answer.
+    SharedFile(std::path::PathBuf),
+}
+
+impl DetachedOutput {
+    /// The `(stdout, stderr)` pair this choice resolves to.
+    ///
+    /// `SharedFile` opens the path twice rather than duplicating one handle so
+    /// the two streams are independent file descriptions, which is what keeps
+    /// an interleaved write from truncating the other stream's buffered text.
+    #[cfg(any(unix, windows))]
+    fn stdio(&self, args: &[OsString]) -> Result<(std::process::Stdio, std::process::Stdio)> {
+        match self {
+            Self::DaemonLogFile => Ok((std::process::Stdio::null(), stderr_for_log_file(args)?)),
+            Self::SharedFile(path) => Ok((append_to(path)?, append_to(path)?)),
+        }
+    }
+}
+
+/// Open `path` for appending, creating it and its parent directory if needed.
+#[cfg(any(unix, windows))]
+fn append_to(path: &std::path::Path) -> Result<std::process::Stdio> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating detached output parent {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("opening detached output log {}", path.display()))?;
+    Ok(std::process::Stdio::from(file))
+}
+
+/// Spawn a detached child with the daemon stdio convention.
+///
+/// Thin wrapper over [`spawn_detached_with_output`]; see [`DetachedOutput`].
+pub fn spawn_detached(
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+) -> Result<std::process::Child> {
+    spawn_detached_with_output(args, env, DetachedOutput::DaemonLogFile)
+}
+
 /// Spawn the detached child and hand back its [`std::process::Child`].
 ///
 /// The handle is returned rather than dropped so the caller can arm
@@ -16,14 +77,15 @@ use anyhow::{Context, Result};
 /// need it may drop it immediately — the child is already detached, so dropping
 /// the handle neither kills nor waits for it.
 #[cfg(unix)]
-pub fn spawn_detached(
+pub fn spawn_detached_with_output(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
+    output: DetachedOutput,
 ) -> Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let stderr = stderr_for_log_file(&args)?;
+    let (stdout, stderr) = output.stdio(&args)?;
     let mut iter = args.into_iter();
     let program = iter
         .next()
@@ -33,7 +95,7 @@ pub fn spawn_detached(
         cmd.arg(arg);
     }
     configure_detached_daemon_env(&mut cmd, env);
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
+    cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
 
     unsafe {
         cmd.pre_exec(|| {
@@ -47,9 +109,10 @@ pub fn spawn_detached(
 
 /// See the Unix variant for why the [`std::process::Child`] is returned.
 #[cfg(windows)]
-pub fn spawn_detached(
+pub fn spawn_detached_with_output(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
+    output: DetachedOutput,
 ) -> Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -64,7 +127,7 @@ pub fn spawn_detached(
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    let stderr = stderr_for_log_file(&args)?;
+    let (stdout, stderr) = output.stdio(&args)?;
     let mut iter = args.into_iter();
     let program = iter
         .next()
@@ -75,7 +138,7 @@ pub fn spawn_detached(
     }
     configure_detached_daemon_env(&mut cmd, env);
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(stderr)
         .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
 
@@ -166,9 +229,10 @@ fn with_std_handles_uninheritable<T>(spawn: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn spawn_detached(
+pub fn spawn_detached_with_output(
     _args: Vec<OsString>,
     _env: Vec<(OsString, OsString)>,
+    _output: DetachedOutput,
 ) -> Result<std::process::Child> {
     anyhow::bail!("ah-daemon spawn_detached is not supported on this platform")
 }

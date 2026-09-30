@@ -586,10 +586,20 @@ exercises both. What is missing is local:
    their behaviour cannot drift apart.
 4. **Coordinate output**, one line per follow-up command.
 
-Until (1) lands, an agent caller gets the intended shape only against a real
-remote server (`--api-base-url`), and `ah review`'s no-multiplexer mode
-runs reviewers as direct children and waits for them — which keeps the quiet
-output and the honest exit signal, but not the immediate return.
+Until (1) lands, an agent caller gets the intended shape from the daemon only
+against a real remote server (`--api-base-url`).
+
+`ah review` no longer waits: it implements (3) and (4) for itself, by re-exec
+rather than through the daemon. `--detach` / `--no-detach`, `AH_DETACH_AGENTS`
+and `agents.detach` resolve exactly as the table above says; the run is handed to
+a `setsid` child pinned to the run directory the launcher already created and
+registered a session for, and the launcher prints the run's id, the report
+command and the child's coordinates. Its `auto` implements only the
+`IN_AGENT_SHELL` clause, deliberately: `ah review`'s exit code is the review
+verdict, so detaching on a pipe would change what that code means for every
+scripted and CI caller. See `crates/ah-cli/src/review_detach.rs`, whose module
+documentation carries the whole argument, including what keeps a detached run
+from becoming an orphan.
 
 ## Remote-mode integration
 

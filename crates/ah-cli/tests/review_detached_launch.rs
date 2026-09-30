@@ -1,0 +1,865 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah review --detach` — inside an agent session the command spawns the run
+//! and returns its coordinates instead of holding the foreground for an hour
+//! (`specs/Auto-Daemonization.md` § "Choosing foreground or detached", and its
+//! implementation-gap item 3, which names `ah review`).
+//!
+//! ## What was wrong, and what these cells are therefore about
+//!
+//! `IN_AGENT_SHELL` suppressed the reviewer multiplexer and nothing else, so a
+//! supervising agent that ran `ah review` blocked for the whole run. Six real
+//! campaign sessions were only usable by wrapping the command in `nohup`.
+//!
+//! Detaching moves one thing that is easy to get silently wrong and expensive
+//! when it is: **who owns the run**. `review_run_lifetime` keys on the owner
+//! *process* being alive, and a live run's owner holds every reviewer
+//! workspace — so `ah review cleanup` and `cleanup-orphans` must refuse to
+//! release them. When the launcher exits immediately, the owner is the child,
+//! and if that relationship breaks an external sweeper destroys a live run's
+//! workspaces. That is precisely the defect the lifetime rule was added to fix,
+//! so it has a cell of its own here
+//! (`an_external_cleanup_still_refuses_a_detached_runs_workspaces`) in addition
+//! to the ones in `review_workspace_lifetime.rs`.
+//!
+//! The second thing detaching turns from an error into silence is a run that
+//! never reaches a terminal state: in the foreground a setup failure is this
+//! command's stderr and its exit code, with the caller standing there reading
+//! them; detached, the launcher is gone and the caller has only the run's
+//! report and the notification channel. Two cells cover that — one for a child
+//! that cannot even start, and one for a real run that fails during setup.
+//!
+//! ## Two layers, and why both
+//!
+//! * **The seam.** `launch_detached_review_run` takes the program it re-execs,
+//!   so a cell can hand it `/bin/sh` and exercise the real `setsid` spawn, the
+//!   real owner-marker claim and the real early-death check without an
+//!   hour-long review. Only one line of production behaviour is stood in for:
+//!   `program = current_exe()`.
+//! * **The real command.** Four cells drive the actual `ah` binary end to end,
+//!   because "returns before the run finishes" and "does not detach when a
+//!   person types it" are properties of the resolved decision in a real
+//!   process, not of a function.
+//!
+//! ## No agent, no LLM, no snapshot provider
+//!
+//! The end-to-end cells make the run fail during **setup**, by making the
+//! run's private `recording-daemon` directory impossible to create (a plain
+//! file sits where it has to go). That is one member of a real class of setup
+//! failures — a permission, a full disk, a stale path — and it is the class
+//! whose handling detachment changes, because it happens before the run has
+//! anything to report. It also stops the run before it copies the `ah` binary
+//! into the run directory or starts a recording daemon, which is what keeps
+//! these cells cheap.
+//!
+//! **What that leaves uncovered**, stated plainly: no cell here drives a
+//! detached run that reaches its *reviewers*. Whether a fully successful
+//! detached fan-out publishes the same report as the same fan-out in the
+//! foreground is covered only by the fact that the child runs literally the
+//! same code path with `AH_REVIEW_DETACHED_CHILD` set — the derivation of the
+//! parent's terminal state from its children is pinned in
+//! `crates/ah-notification-routing/tests/agent_session_producers.rs`, and the
+//! report and notification contracts in
+//! `crates/ah-cli/tests/session_report.rs`.
+//!
+//! @tag review
+//! @tag agent-notification-channel
+//! @spec specs/Auto-Daemonization.md
+//! @spec specs/Agent-Notification-Channel.md
+
+#![cfg(unix)]
+#![allow(clippy::disallowed_methods)]
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use ah_cli::review::review_run_owner_marker_path;
+use ah_cli::review_detach::{
+    DETACHED_LOG_NAME, DetachedRunOutcome, DetachedRunRequest, launch_detached_review_run,
+};
+use tempfile::TempDir;
+
+/// The organization the end-to-end cells act inside: the default tenant, which
+/// is what `TenantContext::default()` writes and what a single-user deployment
+/// resolves unauthenticated.
+const ORG: &str = "00000000-0000-0000-0000-000000000000";
+
+/// The session the launching process is running *inside* — the recipient of
+/// every `session.finished` the run publishes. Class 2 is "progress from
+/// sessions this agent spawned", so the reader is the spawner.
+const PARENT_SESSION: &str = "ses_supervisor";
+
+fn ah_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ah"))
+}
+
+/// The real `git`, resolved once so a shim can exec it.
+fn which_git() -> PathBuf {
+    let output = Command::new("sh").args(["-c", "command -v git"]).output().expect("resolve git");
+    assert!(output.status.success(), "git is not on PATH");
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run git {args:?} in {}: {error}", dir.display()));
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed: {}{}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// The caller's repository: **two** commits, because `ah review changes` with
+/// no target reviews `HEAD~1..HEAD` once there is nothing staged or unstaged,
+/// and a single-commit repository makes that a `fatal: ambiguous argument`
+/// rather than the review these cells are about.
+fn caller_repo(root: &Path) -> PathBuf {
+    let repo = root.join("caller");
+    std::fs::create_dir_all(&repo).expect("create the caller repo dir");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "caller@test.invalid"]);
+    git(&repo, &["config", "user.name", "Caller"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("subject.txt"), "the code under review\n").expect("seed file");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    std::fs::write(repo.join("subject.txt"), "the code under review, changed\n")
+        .expect("change the seed file");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "the change under review"]);
+    repo
+}
+
+/// A `sh -c` child, as the launcher's re-exec stand-in.
+///
+/// Long-lived scripts must `exec`: a shell that forks instead leaves the real
+/// worker orphaned when the test signals the pid the launcher reported, and a
+/// test that leaks a process is not a test that cleaned up after itself.
+fn shell(script: &str) -> (PathBuf, Vec<OsString>) {
+    (
+        PathBuf::from("/bin/sh"),
+        vec![OsString::from("-c"), OsString::from(script)],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The seam: the spawn, the claim, and the early-death check
+// ---------------------------------------------------------------------------
+
+/// The launcher returns while the run is still going, and the run directory is
+/// claimed for the child that is still running it.
+///
+/// The child here sleeps for far longer than the assertion's budget, so
+/// "returned before the run finished" is a fact about the launcher rather than
+/// about how fast the work happened to be.
+#[tokio::test]
+async fn the_launcher_returns_while_the_run_is_still_going() {
+    let root = TempDir::new().expect("tempdir");
+    let run_dir = root.path().join("run");
+    let (program, argv) = shell("exec sleep 30");
+
+    let started = Instant::now();
+    let outcome = launch_detached_review_run(DetachedRunRequest {
+        program,
+        argv,
+        run_dir: &run_dir,
+        grace: Duration::from_millis(250),
+    })
+    .await
+    .expect("launch the detached run");
+    let elapsed = started.elapsed();
+
+    let launch = match outcome {
+        DetachedRunOutcome::Running(launch) => launch,
+        DetachedRunOutcome::DiedImmediately { log_tail, .. } => {
+            panic!("a child that sleeps for 30s must not read as dead: {log_tail}")
+        }
+    };
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the launcher must return promptly, not wait for the run: it took {elapsed:?}"
+    );
+
+    // The claim: the marker names the child, which is the process that now owns
+    // every resource this run will allocate.
+    let marker = review_run_owner_marker_path(&run_dir);
+    let recorded = std::fs::read_to_string(&marker).expect("the run directory must be claimed");
+    let pid: u32 = recorded
+        .split_whitespace()
+        .next()
+        .and_then(|field| field.parse().ok())
+        .unwrap_or_else(|| panic!("the owner marker must name a pid, got {recorded:?}"));
+    assert_eq!(
+        pid, launch.child_pid,
+        "the marker must name the DETACHED CHILD, not the launcher that has already exited"
+    );
+    assert!(
+        launch.log_path.ends_with(DETACHED_LOG_NAME),
+        "the detached run's output has to be findable: {:?}",
+        launch.log_path
+    );
+
+    kill(launch.child_pid);
+    wait_for_exit(launch.child_pid);
+}
+
+/// An external `ah review cleanup` still refuses to release a detached run's
+/// workspaces while it runs.
+///
+/// This is the cell that matters most. The lifetime rule keys on the *owner
+/// process* being alive, and detaching changes who that is: the launcher exits
+/// within a second, so if the claim were still keyed on the launching process
+/// every detached run would read as finished the moment it started, and a
+/// sweeper would destroy live reviewers' workspaces — the exact defect the rule
+/// was added to fix.
+///
+/// The fixture is `review_workspace_lifetime.rs`'s: the run's private `ah` is a
+/// recorder, so the log of what *would* have been destroyed is the ground
+/// truth, with no ZFS, no daemon and no agent.
+#[tokio::test]
+async fn an_external_cleanup_still_refuses_a_detached_runs_workspaces() {
+    let root = TempDir::new().expect("tempdir");
+    let caller = caller_repo(root.path());
+    let run_dir = caller.join("target").join("ah-review").join("detached-guard");
+    let released_log = root.path().join("workspace-cleanup-invocations.log");
+    let workspace = root.path().join("workspaces").join("security");
+    std::fs::create_dir_all(&workspace).expect("create the reviewer workspace");
+    write_recorder_run_dir(&run_dir, &caller, &workspace, &released_log);
+
+    let (program, argv) = shell("exec sleep 30");
+    let outcome = launch_detached_review_run(DetachedRunRequest {
+        program,
+        argv,
+        run_dir: &run_dir,
+        grace: Duration::from_millis(250),
+    })
+    .await
+    .expect("launch the detached run");
+    let launch = match outcome {
+        DetachedRunOutcome::Running(launch) => launch,
+        DetachedRunOutcome::DiedImmediately { log_tail, .. } => {
+            panic!("the fixture's child must still be alive: {log_tail}")
+        }
+    };
+
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).expect("create a private HOME");
+    let cleanup = Command::new(ah_bin())
+        .current_dir(&caller)
+        .args(["review", "cleanup"])
+        .arg(&run_dir)
+        .env("HOME", &home)
+        .env("AH_HOME", &home)
+        .output()
+        .expect("run ah review cleanup");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&cleanup.stdout),
+        String::from_utf8_lossy(&cleanup.stderr)
+    );
+    let released = std::fs::read_to_string(&released_log).unwrap_or_default();
+
+    assert!(
+        !cleanup.status.success(),
+        "releasing a DETACHED run's workspaces must be refused, loudly:\n{combined}"
+    );
+    assert!(
+        combined.contains("still going"),
+        "the refusal must say the run is still going:\n{combined}"
+    );
+    assert!(
+        !released.contains("clone-security"),
+        "the live detached run's workspace must not be released: {released:?}\n{combined}"
+    );
+    assert!(
+        workspace.exists(),
+        "and it must still be on disk:\n{combined}"
+    );
+
+    // Once the owner is gone, the same cleanup is allowed: the rule must not
+    // have turned into a leak for detached runs either.
+    kill(launch.child_pid);
+    wait_for_exit(launch.child_pid);
+    let cleanup = Command::new(ah_bin())
+        .current_dir(&caller)
+        .args(["review", "cleanup"])
+        .arg(&run_dir)
+        .env("HOME", &home)
+        .env("AH_HOME", &home)
+        .output()
+        .expect("run ah review cleanup again");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&cleanup.stdout),
+        String::from_utf8_lossy(&cleanup.stderr)
+    );
+    let released = std::fs::read_to_string(&released_log).unwrap_or_default();
+    assert!(
+        cleanup.status.success(),
+        "a detached run whose owner is gone is finished:\n{combined}"
+    );
+    assert!(
+        released.contains("clone-security"),
+        "and its workspace has to be reclaimable: {released:?}\n{combined}"
+    );
+}
+
+/// A child that cannot even start is reported as a failed run, not as a started
+/// one — with its own output in the error, and with the run directory's claim
+/// withdrawn.
+///
+/// Without this, the single worst outcome available to a detached launch is
+/// reachable: coordinates printed for a run that never existed, and a
+/// supervising agent waiting for a `session.finished` nothing will publish.
+#[tokio::test]
+async fn a_child_that_cannot_start_is_reported_as_a_failed_run() {
+    let root = TempDir::new().expect("tempdir");
+    let run_dir = root.path().join("run");
+    let (program, argv) = shell("echo 'the review could not start' >&2; exit 3");
+
+    let outcome = launch_detached_review_run(DetachedRunRequest {
+        program,
+        argv,
+        run_dir: &run_dir,
+        grace: Duration::from_millis(750),
+    })
+    .await
+    .expect("launch the detached run");
+
+    match outcome {
+        DetachedRunOutcome::Running(launch) => {
+            kill(launch.child_pid);
+            panic!("a child that exits immediately must not read as a started run");
+        }
+        DetachedRunOutcome::DiedImmediately {
+            status, log_tail, ..
+        } => {
+            assert_eq!(status.code(), Some(3));
+            assert!(
+                log_tail.contains("the review could not start"),
+                "the child's own words have to reach the caller: {log_tail:?}"
+            );
+        }
+    }
+    assert!(
+        !review_run_owner_marker_path(&run_dir).exists(),
+        "a run that never started must not leave a claim on its directory"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The real command
+// ---------------------------------------------------------------------------
+
+/// Inside an agent shell the real command returns **while the run is still
+/// going**, prints its id, and that id is a session id whose report answers
+/// immediately; the detached run then reaches a terminal state and publishes
+/// one `session.finished`.
+///
+/// ## How "still going" is made deterministic
+///
+/// The child is the real `ah review`, and it fails during setup, so on an idle
+/// machine it can finish faster than the launcher's liveness grace — which
+/// would make this cell assert the wrong branch at random. So the fixture puts
+/// a `git` shim on the child's `PATH` that sleeps before exec'ing the real git.
+/// `ah review` shells out to `git` several times before it reaches the failing
+/// step, so the child is reliably still going when the launcher returns, and
+/// the assertion is "the child this launcher spawned is alive" rather than a
+/// wall-clock guess.
+///
+/// The shim slows the *launcher* by the same amount, on purpose: it makes the
+/// claim testable without making it about how fast anything is. What is
+/// asserted is the ordering — the launcher returned, and the run had not
+/// finished.
+#[tokio::test]
+async fn the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id() {
+    let fixture = E2eFixture::new();
+    fixture.install_slow_git_shim();
+    let output = fixture.review(&["--detach"], true);
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        output.status.success(),
+        "a detached launch reports whether the run was STARTED, and it was:\n{combined}"
+    );
+
+    let run_id = fixture.run_id();
+    assert!(
+        stdout.contains(&format!("review {run_id} started: 1 reviewer(s)")),
+        "the launch has to print the run's id:\n{combined}"
+    );
+    assert!(
+        stdout.contains(&format!("report when finished: ah session report {run_id}")),
+        "and the one command that turns it into an answer:\n{combined}"
+    );
+    let child_pid = detached_pid(&stdout)
+        .unwrap_or_else(|| panic!("the launch has to name the detached child:\n{combined}"));
+    assert!(
+        process_exists(child_pid),
+        "the launcher returned while the run was still going, so its child is alive:\n{combined}"
+    );
+
+    // The id answers immediately, before the run has finished anything.
+    let report = fixture.ah(&["session", "report", &run_id]);
+    let running = String::from_utf8_lossy(&report.stdout).to_string();
+    assert!(
+        report.status.success(),
+        "`ah session report <id>` must answer from the run's first moment: {}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    assert!(
+        running.contains(&format!("review {run_id} running")),
+        "and say the run is still going: {running}"
+    );
+
+    // And the detached run reaches a terminal state rather than going quiet.
+    let report = fixture.wait_for_finished_report();
+    assert_eq!(
+        report["state"].as_str(),
+        Some("finished"),
+        "the detached run has to reach a terminal state: {report}"
+    );
+    assert_eq!(
+        report["outcome"].as_str(),
+        Some("failed"),
+        "it failed during setup, so that is what its report must say: {report}"
+    );
+    let log = std::fs::read_to_string(fixture.run_dir.join(DETACHED_LOG_NAME))
+        .expect("the detached run's log");
+    assert!(
+        log.contains("recording-daemon"),
+        "the child's own diagnosis has to land in its log, or a detached setup \
+         failure is unexplainable: {log}"
+    );
+    // The launcher must NOT have run the review itself.
+    assert!(
+        !combined.contains("recording-daemon"),
+        "the setup failure belongs to the child, not to this process:\n{combined}"
+    );
+
+    // One `session.finished`, in the queue of the session the LAUNCHER was
+    // running inside — which the child inherited through its environment.
+    let events = fixture.finished_events().await;
+    assert_eq!(
+        events.len(),
+        1,
+        "a detached run publishes exactly one session.finished: {events:?}"
+    );
+    assert!(
+        events[0].contains(&run_id),
+        "and it names the run: {events:?}"
+    );
+    assert!(
+        events[0].contains("failed"),
+        "with the outcome the run actually reached: {events:?}"
+    );
+
+    // The run's own session row reaches a terminal state too, not just its
+    // report: the id the caller was handed is a session id, so `ah session
+    // show` has to stop saying `running` for a run that is over.
+    let (status, ended_at) = fixture.run_session_row().await;
+    assert_eq!(
+        status, "failed",
+        "the detached run's session row has to carry its outcome"
+    );
+    assert!(
+        ended_at.is_some(),
+        "and an end time, or nothing can tell it apart from a run still going"
+    );
+
+    reap_if_alive(child_pid);
+}
+
+/// `--no-detach` holds the foreground even inside an agent shell, and the
+/// foreground behaviour is the one it has always had.
+///
+/// `specs/Configuration.md` requires a setting in this chain to be overridable
+/// both ways; this is the "an agent that wants to block" direction. It is also
+/// the regression guard for the foreground path: the run fails at the same
+/// setup step, in this process, with the failure on this process's own streams
+/// and in its exit code.
+#[tokio::test]
+async fn no_detach_holds_the_foreground_inside_an_agent_shell() {
+    let fixture = E2eFixture::new();
+    // The same slow `git` the detaching cell uses. Without it the child of a
+    // *wrongly* detaching launcher would fail inside the liveness grace, the
+    // launcher would report that immediate death instead of printing
+    // coordinates, and this cell would pass with `--no-detach` ignored — which
+    // is exactly the mutant it exists to catch.
+    fixture.install_slow_git_shim();
+    let output = fixture.review(&["--no-detach"], true);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "the foreground run's exit code is the run's outcome, and this run failed:\n{combined}"
+    );
+    assert!(
+        !combined.contains("detached: pid "),
+        "it must not have detached:\n{combined}"
+    );
+    // The crisp discriminator, independent of which branch a detaching
+    // launcher would have taken: a detached run's own output goes to a log in
+    // the run directory, and a foreground run has none.
+    assert!(
+        !fixture.run_dir.join(DETACHED_LOG_NAME).exists(),
+        "a foreground run writes no detached log:\n{combined}"
+    );
+    assert!(
+        combined.contains("recording-daemon"),
+        "the run happened HERE, so its setup failure is on this process's own \
+         streams — which is what blocking means:\n{combined}"
+    );
+}
+
+/// A person at a terminal — or any caller outside an agent shell — is
+/// unaffected. `auto` is `IN_AGENT_SHELL` only, deliberately, because
+/// `ah review`'s exit code is the review verdict and every piped or CI caller
+/// relies on that.
+#[tokio::test]
+async fn a_caller_outside_an_agent_shell_keeps_the_foreground() {
+    let fixture = E2eFixture::new();
+    fixture.install_slow_git_shim();
+    let output = fixture.review(&[], false);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "today's behaviour: the run's outcome is this command's exit code:\n{combined}"
+    );
+    assert!(
+        !combined.contains("detached: pid "),
+        "nothing detached without IN_AGENT_SHELL and without a flag:\n{combined}"
+    );
+    assert!(
+        !fixture.run_dir.join(DETACHED_LOG_NAME).exists(),
+        "and no detached log was written:\n{combined}"
+    );
+    assert!(
+        combined.contains("recording-daemon"),
+        "and the review ran here, reporting its own failure:\n{combined}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// A run directory shaped like a live run's, with the run's private `ah`
+/// replaced by a recorder so a refused or permitted cleanup is observable
+/// without a provider.
+fn write_recorder_run_dir(run_dir: &Path, caller: &Path, workspace: &Path, log: &Path) {
+    std::fs::create_dir_all(run_dir.join("recording-daemon")).expect("create the run dir");
+    let fake_ah = run_dir.join("recording-daemon").join("ah");
+    std::fs::write(
+        &fake_ah,
+        format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log.display()),
+    )
+    .expect("write the fake ah");
+    let mut permissions = std::fs::metadata(&fake_ah).expect("stat the fake ah").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&fake_ah, permissions).expect("make the fake ah executable");
+
+    let base = git(caller, &["rev-parse", "HEAD"]);
+    let manifest = serde_json::json!([{
+        "reviewer": "security",
+        "workspace": workspace,
+        "cleanupToken": "zfs:cow-v2:10:snapshot::clone-security",
+        "workingCopy": "cow-overlay",
+        "provider": "zfs",
+        "taskBranch": "ah-review-security-detached",
+        "baseCommit": base,
+        "statusFile": run_dir.join("ah-review-security.status"),
+    }]);
+    std::fs::write(
+        run_dir.join("parallel-reviewers.json"),
+        serde_json::to_string_pretty(&manifest).expect("encode the manifest"),
+    )
+    .expect("write the manifest");
+}
+
+/// The pid the launcher printed, out of its own stdout.
+fn detached_pid(stdout: &str) -> Option<u32> {
+    stdout.lines().find_map(|line| {
+        line.strip_prefix("detached: pid ")
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|pid| pid.trim().parse().ok())
+    })
+}
+
+fn process_exists(pid: u32) -> bool {
+    // SAFETY: signal 0 is an existence probe and changes nothing.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Stop a detached child and reap it, if it has not gone already.
+///
+/// This test process is the child's parent — in production the launcher has
+/// exited and init is — so without the reap the child lingers as a zombie,
+/// which `review_run_owner_is_alive` would still read as a live owner.
+fn reap_if_alive(pid: u32) {
+    if process_exists(pid) {
+        kill(pid);
+    }
+    let mut status: libc::c_int = 0;
+    // SAFETY: waiting on a pid this test process spawned; a child that has
+    // already been reaped returns -1, which is fine.
+    unsafe {
+        libc::waitpid(pid as libc::pid_t, &mut status, 0);
+    }
+}
+
+fn kill(pid: u32) {
+    // SAFETY: a plain TERM to a pid this test spawned.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+}
+
+/// Wait for a detached child to exit **and reap it**.
+///
+/// The reap is not hygiene here, it is the assertion's precondition: this test
+/// process is the child's parent (in production the launcher has exited and
+/// init is), so an unreaped child stays a zombie — and a zombie is still a
+/// process as far as `review_run_owner_is_alive` is concerned, which would make
+/// the run read as live forever.
+fn wait_for_exit(pid: u32) {
+    let mut status: libc::c_int = 0;
+    // SAFETY: waiting on a pid this test process spawned.
+    let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+    assert!(reaped == pid as libc::pid_t, "could not reap {pid}");
+}
+
+/// An isolated `AH_HOME`, a caller repository, and a run directory whose
+/// private recording-daemon directory **cannot be created**, so the run fails
+/// during setup — before it copies the `ah` binary into the run directory or
+/// starts a daemon. See the module docs for why that is the right forced
+/// failure.
+struct E2eFixture {
+    root: TempDir,
+    caller: PathBuf,
+    ah_home: PathBuf,
+    database: PathBuf,
+    config: PathBuf,
+    run_dir: PathBuf,
+}
+
+impl E2eFixture {
+    fn new() -> Self {
+        let root = TempDir::new().expect("tempdir");
+        let caller = caller_repo(root.path());
+        let ah_home = root.path().join("ah-home");
+        std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
+        let database = ah_home.join("daemon.sqlite");
+        let config = root.path().join("config.toml");
+        // Empty, so the run cannot inherit the developer's configuration — in
+        // particular not an `agents.detach` policy.
+        std::fs::write(&config, "").expect("write an empty config");
+
+        let run_dir = caller.join("target").join("ah-review").join("detached-e2e");
+        std::fs::create_dir_all(&run_dir).expect("create the run dir");
+        // A plain FILE where the run's private recording-daemon directory has to
+        // go. `prepare_review_recording_ah_binary`'s `create_dir_all` refuses,
+        // which is the setup failure these cells are built on.
+        std::fs::write(run_dir.join("recording-daemon"), b"not a directory\n")
+            .expect("poison the recording-daemon path");
+
+        Self {
+            root,
+            caller,
+            ah_home,
+            database,
+            config,
+            run_dir,
+        }
+    }
+
+    /// Put a `git` on this fixture's `PATH` that sleeps before exec'ing the
+    /// real one.
+    ///
+    /// `ah review` resolves `git` through `PATH` (`Command::new("git")`), and
+    /// runs it several times — the repository root, the diff, the diffstat, the
+    /// changed-file list — before it reaches the step this fixture makes fail.
+    /// Slowing it is what makes "the launcher returned while the run was still
+    /// going" a deterministic fact rather than a race against an idle machine.
+    fn install_slow_git_shim(&self) {
+        let real_git = which_git();
+        let bin = self.root.path().join("slow-bin");
+        std::fs::create_dir_all(&bin).expect("create the shim dir");
+        let shim = bin.join("git");
+        std::fs::write(
+            &shim,
+            format!("#!/bin/sh\nsleep 0.6\nexec {} \"$@\"\n", real_git.display()),
+        )
+        .expect("write the git shim");
+        let mut permissions = std::fs::metadata(&shim).expect("stat the shim").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&shim, permissions).expect("make the shim executable");
+    }
+
+    /// The `PATH` an `ah` invocation from this fixture gets: the shim directory
+    /// first when one was installed, then the ambient path.
+    fn path_env(&self) -> std::ffi::OsString {
+        let ambient = std::env::var_os("PATH").unwrap_or_default();
+        let bin = self.root.path().join("slow-bin");
+        if bin.is_dir() {
+            let mut joined = bin.into_os_string();
+            joined.push(":");
+            joined.push(ambient);
+            joined
+        } else {
+            ambient
+        }
+    }
+
+    /// The run id, which is the run directory's name — and, since M8, a session
+    /// id.
+    fn run_id(&self) -> String {
+        self.run_dir
+            .file_name()
+            .expect("the run dir has a name")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn ah(&self, args: &[&str]) -> std::process::Output {
+        let mut command = Command::new(ah_bin());
+        command
+            .current_dir(&self.caller)
+            .env("HOME", self.root.path())
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_DAEMON_DB_PATH", &self.database)
+            .env("AH_TENANT_ID", ORG)
+            .env_remove("AH_DETACH_AGENTS")
+            .env_remove("IN_AGENT_SHELL")
+            .arg("--config")
+            .arg(&self.config)
+            .args(args);
+        command.output().expect("run ah")
+    }
+
+    /// `ah review changes`, with or without an agent shell around it.
+    fn review(&self, extra: &[&str], in_agent_shell: bool) -> std::process::Output {
+        let mut command = Command::new(ah_bin());
+        command
+            .current_dir(&self.caller)
+            .env("HOME", self.root.path())
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_DAEMON_DB_PATH", &self.database)
+            .env("AH_TENANT_ID", ORG)
+            // The recipient of the run's `session.finished`. The child inherits
+            // it, which is what makes a detached run's event reach the agent
+            // that launched it.
+            .env("AH_SESSION_ID", PARENT_SESSION)
+            .env("PATH", self.path_env())
+            .env_remove("AH_DETACH_AGENTS")
+            .arg("--config")
+            .arg(&self.config)
+            .args([
+                "review",
+                "changes",
+                "--reviewers",
+                "security",
+                "--output-dir",
+            ])
+            .arg(&self.run_dir)
+            .args(extra);
+        if in_agent_shell {
+            command.env("IN_AGENT_SHELL", "review");
+        } else {
+            command.env_remove("IN_AGENT_SHELL");
+        }
+        command.output().expect("run ah review changes")
+    }
+
+    /// Wait for the detached run to reach a terminal state, and return its
+    /// stored report.
+    ///
+    /// Read as the stored JSON rather than through `ah session report`'s prose,
+    /// because `state` and `outcome` are the two facts under assertion and the
+    /// rendering is pinned elsewhere. Polled rather than slept on: the child is
+    /// a separate process and the point is that it *does* get there, so a fixed
+    /// sleep would be either flaky or slow.
+    fn wait_for_finished_report(&self) -> serde_json::Value {
+        let path = self.ah_home.join("session-reports").join(format!("{}.json", self.run_id()));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                last = raw.clone();
+                if let Ok(report) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if report["state"].as_str() == Some("finished") {
+                        return report;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        panic!(
+            "the detached run never reached a terminal state; last report:\n{last}\n\
+             detached log:\n{}",
+            std::fs::read_to_string(self.run_dir.join(DETACHED_LOG_NAME)).unwrap_or_default()
+        );
+    }
+
+    /// The run's own `sessions` row: its status and end time.
+    ///
+    /// Read out of the table rather than through `ah session show` because this
+    /// cell has no REST server; that command's acceptance of the id is pinned
+    /// end to end in `crates/ah-cli/tests/session_report.rs`.
+    async fn run_session_row(&self) -> (String, Option<String>) {
+        let url = format!("sqlite:{}", self.database.display());
+        let db = ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("open the fixture database");
+        sqlx::query_as("SELECT status, ended_at FROM sessions WHERE id = ?")
+            .bind(self.run_id())
+            .fetch_one(db.pool())
+            .await
+            .expect("the run registered a session row")
+    }
+
+    /// Every `session.finished` in the launching session's queue.
+    async fn finished_events(&self) -> Vec<String> {
+        let url = format!("sqlite:{}", self.database.display());
+        let db = ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("open the fixture database");
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, summary FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? ORDER BY id ASC",
+        )
+        .bind(ORG)
+        .bind(PARENT_SESSION)
+        .fetch_all(db.pool())
+        .await
+        .expect("read the launching session's queue");
+        rows.into_iter()
+            .filter(|(kind, _)| kind == "session.finished")
+            .map(|(_, summary)| summary)
+            .collect()
+    }
+}

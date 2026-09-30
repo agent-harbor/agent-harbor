@@ -33,6 +33,7 @@ pub mod agent_event_queue;
 pub mod agent_session_producers;
 pub mod agent_session_records;
 pub mod builtin;
+pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
 pub mod publish_await;
@@ -63,6 +64,7 @@ pub use agent_session_records::{
     SqliteAgentSessionRecords, lifecycle_of_status,
 };
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
+pub use fan_out_parent::{Child, ChildReaping, ChildRelease, ChildState, FanOutParent};
 pub use handlers::{
     CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,
     router as routes_router, validate_response_payload,

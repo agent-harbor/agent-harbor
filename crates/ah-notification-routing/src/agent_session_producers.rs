@@ -327,8 +327,11 @@ impl RunTally {
 /// A finished unit of work, as the caller's side of the fence knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishedRun {
-    /// The id a reader passes to `ah session report`. A run-directory name
-    /// today for `ah review`; a session id for a single session.
+    /// The id a reader passes to `ah session report` — and to
+    /// `ah session show|timeline|files|logs`. Always a **session id**: a
+    /// fan-out registers a parent session whose workers are its children
+    /// ([`crate::fan_out_parent::FanOutParent`]), so there is one id namespace
+    /// rather than a run-id special case.
     pub subject_id: String,
     /// What kind of work this was, e.g. `review`. Substrate-chosen.
     pub unit: String,

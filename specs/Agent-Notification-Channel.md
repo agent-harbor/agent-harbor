@@ -191,14 +191,23 @@ for a message that will never arrive. Artifact paths remain available for debugg
 behind a verbosity flag and documented in the agent guide, but they are not the
 advertised interface.
 
-#### Open: runs are not yet sessions
+#### A fan-out run is a parent session (M8)
 
-`ah review` identifies a run by its run directory's name and registers no session, so
-`ah session report` has to accept a run id as well as a session id until a run is a
-real parent session with its workers as children. Making it one is the better end
-state — it gives the fan-out a single terminal state to report, which is exactly what
-"one notification per unit of work" needs — and it is tracked as its own milestone
-rather than smuggled in here.
+`ah review` registers a parent session whose id **is** the run id and whose children
+are its reviewers, so the fan-out has one identity, one terminal state derived from
+its children, and one notification. `ah session report` therefore takes one id
+namespace — the run-id special case is gone — and the same id is accepted by
+`ah session show`, `timeline`, `files` and `logs`. Before that, the id a spawning
+command handed back worked with exactly one of the commands that take an id.
+
+That mattered most once an agent-launching command stopped holding the foreground.
+Inside an agent session `ah review` spawns the run and returns its coordinates
+(`specs/Auto-Daemonization.md` §"Choosing foreground or detached"), so the id is the
+*only* handle on the run, and every command that takes an id has to accept it.
+
+Teardown reaps children before parents (`specs/Task-Resource-Management.md` §6): a
+child that fails to release its resources leaves the parent non-terminal rather than
+orphaning a resource nothing else names.
 
 **Not admitted, with the reasoning recorded so it is not re-litigated:**
 

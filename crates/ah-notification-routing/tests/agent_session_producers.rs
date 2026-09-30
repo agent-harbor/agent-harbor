@@ -42,9 +42,9 @@ mod support;
 use std::time::Duration;
 
 use ah_notification_routing::{
-    AdmissionAllowlist, AgentSessionProgress, FinishedRun, NO_EVENT_SEEN, NotificationEvent,
-    RETRACTION_SOURCE, SESSION_FINISHED, SESSION_SLOW, TerminalOutcome, Trust, WorkerVerdict,
-    register_m3_producers, report_command,
+    AdmissionAllowlist, AgentSessionProgress, FanOutParent, FinishedRun, NO_EVENT_SEEN,
+    NotificationEvent, RETRACTION_SOURCE, SESSION_FINISHED, SESSION_SLOW, TerminalOutcome, Trust,
+    WorkerVerdict, register_m3_producers, report_command,
 };
 use support::{QueueHarness, TestLog};
 
@@ -56,9 +56,10 @@ const ORG: &str = "org-1";
 /// spawned", so the reader is always the spawner, never the subject.
 const PARENT: &str = "ses_parent";
 
-/// The **subject**: the unit of work the events are about. A run-directory
-/// name, which is deliberately not a session id — see the module docs on
-/// `agent_session_producers`.
+/// The **subject**: the unit of work the events are about. Since M8 this is a
+/// session id — a fan-out run registers a parent session whose workers are its
+/// children — so `ah session report`, `show`, `timeline`, `files` and `logs`
+/// all take it. It is still not the *recipient*: see [`PARENT`].
 const RUN: &str = "run_01JD8Z";
 
 /// Where the events were observed.
@@ -802,4 +803,208 @@ async fn test_an_attached_reader_is_told_once_however_often_the_condition_refres
         Some("ah session report run_01JD8Z")
     );
     assert!(!only.retracted);
+}
+
+// ---------------------------------------------------------------------------
+// M8: a fan-out run is a real parent session
+// ---------------------------------------------------------------------------
+
+/// A parent whose children end success/success is succeeded; one failed child
+/// makes it failed; a cancelled child is distinguished from a failed one. The
+/// parent publishes **nothing** until every child is terminal.
+///
+/// The last clause is the one that needed structure rather than discipline.
+/// Before M8 the run's outcome was assembled at one call site from whatever
+/// verdicts happened to be on disk, so "do not publish early" was a property of
+/// where that line sat in a 200-line function. Now the value a publisher needs
+/// does not exist until every child has reported: `finished_run` answers `None`,
+/// and there is nothing to hand `publish_finished`.
+///
+/// Driven against the real queue so the "nothing" is a fact about the parent's
+/// queue rather than about a local variable.
+///
+/// @tag agent-notification-channel
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_run_parent_session_terminal_state_derives_from_children() {
+    let mut log = TestLog::new("parent-terminal-state-derives-from-children");
+    let (harness, progress) = armed().await;
+
+    // 1. A child still going: no terminal state, so nothing to publish.
+    let mut parent = FanOutParent::new(RUN, "review", "reviewers");
+    parent.child_started("security");
+    parent.child_started("idioms");
+    parent.child_finished("security", TerminalOutcome::Succeeded, None);
+    log.record(format!(
+        "one child left: {:?}",
+        parent.children_still_going()
+    ));
+    assert_eq!(
+        parent.terminal_outcome(),
+        None,
+        "a parent with a child still going has no terminal state of its own",
+    );
+    assert!(
+        parent.finished_run(Duration::from_secs(60)).is_none(),
+        "so there is nothing a publisher could be handed",
+    );
+    assert!(
+        drain(&harness).await.is_empty(),
+        "and the parent's queue is empty: the run published nothing while a child was going",
+    );
+
+    // 2. Both children succeed: the parent succeeds, and publishes once.
+    parent.child_finished("idioms", TerminalOutcome::Succeeded, None);
+    assert_eq!(parent.terminal_outcome(), Some(TerminalOutcome::Succeeded));
+    let run = parent
+        .finished_run(Duration::from_secs(90))
+        .expect("every child is terminal, so the parent is");
+    progress.publish_finished(ORG, PARENT, &run).await.expect("publish");
+    let events = drain(&harness).await;
+    log.record(format!("{events:#?}"));
+    assert_eq!(
+        events.len(),
+        1,
+        "one notification per unit of work: {events:#?}"
+    );
+    assert_eq!(
+        events[0].summary,
+        "review run_01JD8Z succeeded: 2 reviewers, 2 passed, 0 failed after 1m30s",
+    );
+
+    // 3. One failed child makes the parent failed, even though its peer passed.
+    let mut failed = FanOutParent::new("run_failed", "review", "reviewers");
+    failed.child_finished("security", TerminalOutcome::Succeeded, None);
+    failed.child_finished("idioms", TerminalOutcome::Failed, None);
+    assert_eq!(
+        failed.terminal_outcome(),
+        Some(TerminalOutcome::Failed),
+        "one failed child fails the run",
+    );
+
+    // 4. A cancelled child is NOT a failed one. The distinction is what lets a
+    //    reader tell "a reviewer was interrupted" from "a reviewer found a
+    //    blocking issue", which are different next actions.
+    let mut cancelled = FanOutParent::new("run_cancelled", "review", "reviewers");
+    cancelled.child_finished("security", TerminalOutcome::Succeeded, None);
+    cancelled.child_finished("idioms", TerminalOutcome::Cancelled, None);
+    assert_eq!(
+        cancelled.terminal_outcome(),
+        Some(TerminalOutcome::Cancelled),
+        "a cancelled child must not read as a failed one",
+    );
+    let cancelled_run = cancelled.finished_run(Duration::from_secs(5)).expect("terminal");
+    progress.publish_finished(ORG, PARENT, &cancelled_run).await.expect("publish");
+    let events = drain(&harness).await;
+    log.record(format!("{events:#?}"));
+    let cancelled_event = events
+        .iter()
+        .find(|event| event.summary.contains("run_cancelled"))
+        .expect("the cancelled run published an event");
+    assert!(
+        cancelled_event.summary.contains("cancelled")
+            && cancelled_event.summary.contains("1 cancelled"),
+        "the event has to say cancelled, not failed: {}",
+        cancelled_event.summary,
+    );
+
+    // 5. A fan-out that registered no children is not terminal either. Rolling
+    //    an empty set up to `succeeded` would publish a clean verdict for work
+    //    nobody did — which is worse than silence, because it is wrong.
+    let empty = FanOutParent::new("run_empty", "review", "reviewers");
+    assert_eq!(empty.terminal_outcome(), None);
+}
+
+/// Teardown of a run releases every child's resources before the parent's, and
+/// a child that fails to release leaves the parent non-terminal rather than
+/// orphaning it.
+///
+/// `specs/Task-Resource-Management.md` §6 spells the ordering out for the GC
+/// surfaces ("destroy children before parents"); this is the same rule for a
+/// fan-out's own teardown. The failure it prevents is specific: a parent marked
+/// done over a child resource that is still allocated leaves that resource with
+/// nothing naming it, because the parent row was the only thing that did — so
+/// no reconciler can reach it and no operator can find it.
+///
+/// @tag agent-notification-channel
+/// @tag resource-management
+/// @spec specs/Task-Resource-Management.md
+#[tokio::test]
+async fn test_children_are_reaped_before_the_parent() {
+    let mut log = TestLog::new("children-reaped-before-the-parent");
+
+    // The order is recorded through the release callback itself, and the parent
+    // is appended only when the ledger says it may be released — so the
+    // assertion is about a real sequencing decision rather than about the order
+    // two statements happen to be written in.
+    let mut order: Vec<String> = Vec::new();
+    let mut parent = FanOutParent::new(RUN, "review", "reviewers");
+    for child in ["security", "idioms", "architecture"] {
+        parent.child_finished(child, TerminalOutcome::Succeeded, None);
+    }
+    assert!(
+        !parent.parent_may_be_released(),
+        "the parent must not be releasable before any child has been",
+    );
+
+    let reaping = parent.release_children(|child| {
+        order.push(child.to_string());
+        Ok(())
+    });
+    if parent.parent_may_be_released() {
+        order.push("<parent>".to_string());
+    }
+    log.record(format!("release order: {order:?}"));
+    assert_eq!(
+        order,
+        vec![
+            "architecture".to_string(),
+            "idioms".to_string(),
+            "security".to_string(),
+            "<parent>".to_string(),
+        ],
+        "every child is released before the parent, in a stable order",
+    );
+    assert!(reaping.all_released());
+    assert!(parent.children_not_released().is_empty());
+
+    // A child that cannot release keeps the parent non-terminal.
+    let mut stuck = FanOutParent::new("run_stuck", "review", "reviewers");
+    for child in ["security", "idioms"] {
+        stuck.child_finished(child, TerminalOutcome::Succeeded, None);
+    }
+    let reaping = stuck.release_children(|child| {
+        if child == "idioms" {
+            Err("its ZFS clone is still mounted".to_string())
+        } else {
+            Ok(())
+        }
+    });
+    log.record(format!("stuck reaping: {reaping:?}"));
+    assert_eq!(reaping.released, vec!["security".to_string()]);
+    assert_eq!(
+        reaping.failures,
+        vec![(
+            "idioms".to_string(),
+            "its ZFS clone is still mounted".to_string()
+        )],
+        "the refusal names the child and the reason an operator has to act on",
+    );
+    assert_eq!(stuck.children_not_released(), vec!["idioms".to_string()]);
+    assert!(
+        !stuck.parent_may_be_released(),
+        "the parent stays non-terminal rather than orphaning idioms' clone",
+    );
+
+    // And a child still *going* is not releasable-and-terminal either, so the
+    // two axes cannot be confused for one another.
+    let mut going = FanOutParent::new("run_going", "review", "reviewers");
+    going.child_finished("security", TerminalOutcome::Succeeded, None);
+    going.child_started("idioms");
+    let reaping = going.release_children(|_| Ok(()));
+    assert!(reaping.all_released(), "resources can be let go early");
+    assert!(
+        !going.parent_may_be_released(),
+        "but the parent is not terminal while a child is still going",
+    );
 }

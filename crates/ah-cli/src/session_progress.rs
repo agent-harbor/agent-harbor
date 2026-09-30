@@ -12,11 +12,12 @@
 //! is the wiring that the CLI process needs and the crate cannot know:
 //!
 //!   * **whose queue.** The recipient is the session this process runs *inside*
-//!     (`AH_SESSION_ID`), not the work it spawns. An `ah review` run is
-//!     identified by its run directory and is not a session at all, so keying
-//!     the queue by the run id would put every event in a namespace no monitor
-//!     is attached to and nothing resolves. The run id is the event's
-//!     *subject*, carried in the summary and in `follow_up`.
+//!     (`AH_SESSION_ID`), not the work it spawns. An `ah review` run is now a
+//!     session of its own (`crate::review_session`), but it is not the session
+//!     a monitor is attached to: keying the queue by the run's own id would put
+//!     every event in a namespace nobody is reading. The run id is the event's
+//!     *subject*, carried in the summary and in `follow_up`; the enclosing
+//!     session is its recipient.
 //!   * **which database.** The same file `ah agent monitor` opens — the unified
 //!     daemon database. A producer writing anywhere else is a channel that is
 //!     silently empty.
@@ -280,7 +281,12 @@ fn config_value(repo_root: Option<&Path>, dotted_key: &str) -> Option<serde_json
     Some(cursor.clone())
 }
 
-fn config_string(repo_root: Option<&Path>, dotted_key: &str) -> Option<String> {
+/// Read one dotted key out of the merged configuration document as a string.
+///
+/// `pub(crate)` so the detach decision (`crate::review_detach`) reads its
+/// `agents.detach` layer through the same merge rather than re-implementing the
+/// configuration precedence chain a second time.
+pub(crate) fn config_string(repo_root: Option<&Path>, dotted_key: &str) -> Option<String> {
     match config_value(repo_root, dotted_key)? {
         serde_json::Value::String(value) => Some(value),
         // A bare number in TOML is seconds, which `resolve_slow_threshold`

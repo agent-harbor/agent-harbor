@@ -65,7 +65,7 @@ use crate::session_report::{
     finish_report_with_loop, harvest_narrative, reports_dir, start_report,
 };
 use ah_notification_routing::{
-    FinishedRun, RunStep, TerminalOutcome, WorkerVerdict, spawn_announcement,
+    FanOutParent, FinishedRun, RunStep, TerminalOutcome, WorkerVerdict, spawn_announcement,
 };
 
 const DEFAULT_REVIEWERS: &[&str] = &[
@@ -611,6 +611,38 @@ pub struct ReviewCommonArgs {
     /// the detector runs.
     #[arg(long = "slow-threshold", value_name = "DURATION")]
     pub slow_threshold: Option<String>,
+
+    /// Spawn the run and return its coordinates instead of holding the
+    /// foreground until it finishes.
+    ///
+    /// The spelling, the environment variable (`AH_DETACH_AGENTS`) and the
+    /// configuration key (`agents.detach = auto | always | never`) are
+    /// `specs/Auto-Daemonization.md` § "Choosing foreground or detached"; this
+    /// is that section's implementation-gap item 3 for `ah review`, not a
+    /// review-local invention.
+    ///
+    /// Default (`auto`): detached when `IN_AGENT_SHELL` is set — Agent Harbor
+    /// spawned this shell for an agent, so nobody is holding the foreground —
+    /// and foreground otherwise. Unlike the spec's generic `auto` this does
+    /// **not** detach merely because stdout is not a terminal: `ah review`'s
+    /// exit code is the review verdict, and every piped or CI caller relies on
+    /// that. See `crate::review_detach`.
+    ///
+    /// A detached run's id is a session id: `ah session report`,
+    /// `ah session show|timeline|files|logs` all take it.
+    ///
+    /// This is **not** `--keep-workspaces`: detachment decides who waits for
+    /// the run, not what survives it.
+    #[arg(long = "detach", conflicts_with = "no_detach")]
+    pub detach: bool,
+
+    /// Hold the foreground until the run finishes, whatever the environment and
+    /// the configured policy say.
+    ///
+    /// The other half of `--detach`. An agent that wants the review's verdict
+    /// as this command's exit code passes it.
+    #[arg(long = "no-detach")]
+    pub no_detach: bool,
 }
 
 impl ReviewArgs {
@@ -663,15 +695,58 @@ impl ReviewInvocation {
         // refused.
         let loop_mode = validate_review_loop_mode(self.common.loop_mode)?;
         let review_ah_lib = review_ah_lib_for_repo(ah_lib, &repo_root);
+        let run_started = Instant::now();
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
-        // The run's identity, and the id `ah session report` resolves. A run
-        // directory's name is all a review run has: it registers no session, so
-        // `parent_session_ids` is empty and this is not a session id. Unifying
-        // the two is its own milestone.
+        // The run's identity, and a **session id**: the run registers a session
+        // of its own whose children are its reviewers (M8, `review_session`), so
+        // this one id is what `ah session report`, `show`, `timeline`, `files`
+        // and `logs` all resolve. It used to be a run-directory name and
+        // nothing else, which is why `session report` had to accept a second id
+        // namespace and every other command answered it with a 404.
         let run_id = review_run_id(&run_dir).to_string();
         let run_id = run_id.as_str();
+
+        // Registered before anything is launched, and — on the detached path —
+        // before this process returns, so the id printed below resolves from
+        // the moment it is printed. `None` only when the session database
+        // cannot be opened, which `ReviewRunSessions::open` reports on stderr.
+        let run_sessions = if self.common.dry_run {
+            None
+        } else {
+            let sessions = crate::review_session::ReviewRunSessions::open(run_id).await;
+            if let Some(sessions) = sessions.as_ref() {
+                sessions
+                    .register_run(&subject.summary, &repo_root, self.common.agent, &reviewers)
+                    .await;
+            }
+            sessions
+        };
+
+        // Detached launch. Decided here — after every refusal that must cost
+        // nothing, and after the run directory and the session exist, but
+        // before the recording daemon, any workspace or any reviewer — so the
+        // child owns every resource the run allocates and this process owns
+        // none of them.
+        if !self.common.dry_run
+            && crate::review_detach::review_detach_requested(
+                self.common.detach,
+                self.common.no_detach,
+                Some(&repo_root),
+            )
+        {
+            return self
+                .launch_detached(
+                    &run_dir,
+                    run_id,
+                    &reviewers,
+                    execution,
+                    run_sessions.as_ref(),
+                )
+                .await;
+        }
+
         let mut recording_daemon_guard = if self.common.dry_run {
             None
         } else {
@@ -753,6 +828,7 @@ impl ReviewInvocation {
                         &repo_root,
                         execution,
                         loop_mode,
+                        run_sessions.as_ref(),
                     )
                     .await;
             }
@@ -829,9 +905,230 @@ impl ReviewInvocation {
         }
         .await;
 
-        match recording_daemon_guard.as_mut() {
+        let review_result = match recording_daemon_guard.as_mut() {
             Some(guard) => finish_review_invocation(review_result, guard.cleanup()),
             None => review_result,
+        };
+
+        // The backstop against the one failure a detached launch turns from an
+        // error into indefinite silence: a run that died BEFORE it reached its
+        // own reporting step — a recording daemon that would not start, a
+        // starting point that would not resolve, a workspace provider that
+        // refused. In the foreground that failure is simply this command's
+        // stderr and its exit code, and the caller is standing there reading
+        // them. Detached, this process is gone and the only things the caller
+        // has are the run's report and the notification channel, so a report
+        // still saying `running` and an event that never arrives is a
+        // supervising agent waiting forever.
+        //
+        // Keyed on the report still being `running` rather than on the failure
+        // or on the detach decision, so it cannot clobber the detailed report a
+        // fan-out already assembled, and so it is one predicate rather than a
+        // list of failure sites to keep in step.
+        self.finish_unreported_run(run_id, &run_dir, run_started, review_result.as_ref().err())
+            .await;
+
+        // The fan-out path (`run_prepared_reviewers`) decides the parent's
+        // terminal state itself, because only it knows whether every child's
+        // resources were released — including leaving the parent non-terminal
+        // when one did not. Every other path ends here: an in-place review,
+        // which allocates no per-reviewer resources, and a run that failed
+        // during setup, which never got as far as allocating any. Asking
+        // whether the decision has already been made is what keeps this from
+        // overwriting it, and from leaving it unmade.
+        if let Some(sessions) = run_sessions.as_ref() {
+            if !sessions.parent_is_decided() {
+                let outcome = if review_result.is_ok() {
+                    TerminalOutcome::Succeeded
+                } else {
+                    TerminalOutcome::Failed
+                };
+                sessions.finish_run(outcome, true).await;
+            }
+        }
+
+        review_result
+    }
+
+    /// If this run's report is still `running`, finish it and publish the one
+    /// `session.finished` nothing else is going to publish.
+    ///
+    /// A no-op — and the ordinary case — when the run reached its own reporting
+    /// step, which assembles a report with every worker's verdict and narrative
+    /// in it; overwriting that with a bare "failed" would be a regression, which
+    /// is why this asks about the report rather than about the error.
+    async fn finish_unreported_run(
+        &self,
+        run_id: &str,
+        run_dir: &Path,
+        started: Instant,
+        error: Option<&anyhow::Error>,
+    ) {
+        if self.common.dry_run {
+            return;
+        }
+        let Ok(dir) = reports_dir() else {
+            return;
+        };
+        match crate::session_report::load_report(&dir, run_id) {
+            Ok(report) if report.is_running() => {}
+            // No report at all, or one that already reached a terminal state.
+            _ => return,
+        }
+        let mut finished = FinishedRun::session(
+            run_id,
+            "review",
+            if error.is_some() {
+                TerminalOutcome::Failed
+            } else {
+                // A run whose report is still `running` while the invocation
+                // succeeded should not happen; report it as succeeded rather
+                // than inventing a failure, and let the missing detail speak.
+                TerminalOutcome::Succeeded
+            },
+            started.elapsed(),
+        );
+        if error.is_some() {
+            finished = finished.with_run_steps(vec![RunStep::failed("review setup")]);
+        }
+        if let Err(report_error) = finish_report_with_loop(
+            &dir,
+            &finished,
+            &std::collections::BTreeMap::new(),
+            &review_artifact_coordinate_paths(run_dir),
+            None,
+            None,
+        ) {
+            tracing::warn!(
+                "could not finish the report of a run that never reported: {report_error:#}"
+            );
+        }
+        if let Some(channel) = ProgressChannel::attach().await {
+            channel.publish_finished(&finished).await;
+        }
+    }
+
+    /// Spawn the run in a detached child and print its coordinates.
+    ///
+    /// Everything this does before returning is what makes the id it prints
+    /// usable: the session is already registered (by the caller), the stored
+    /// report already answers `ah session report <id>`, and the run directory
+    /// is already claimed for the child so no sweeper can release its
+    /// workspaces. See `crate::review_detach` for the owner/lifetime argument.
+    async fn launch_detached(
+        &self,
+        run_dir: &Path,
+        run_id: &str,
+        reviewers: &[String],
+        execution: ReviewExecution,
+        run_sessions: Option<&crate::review_session::ReviewRunSessions>,
+    ) -> anyhow::Result<()> {
+        // Written before the child is spawned, so the command the announcement
+        // is about to advertise answers immediately rather than for the first
+        // time an hour later — and, if the child dies on its first instruction,
+        // answers at all.
+        let artifacts = review_artifact_coordinate_paths(run_dir);
+        if let Err(error) = reports_dir().and_then(|dir| {
+            start_report(
+                &dir,
+                run_id,
+                "review",
+                "reviewers",
+                reviewers,
+                &std::collections::BTreeMap::new(),
+                &artifacts,
+            )
+            .map(|_| ())
+        }) {
+            tracing::warn!("could not start the detached run's session report: {error:#}");
+        }
+
+        let program = std::env::current_exe()
+            .context("could not resolve this executable to relaunch the review detached")?;
+        let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let outcome = crate::review_detach::launch_detached_review_run(
+            crate::review_detach::DetachedRunRequest {
+                program,
+                argv,
+                run_dir,
+                grace: crate::review_detach::DETACHED_CHILD_GRACE,
+            },
+        )
+        .await?;
+
+        match outcome {
+            crate::review_detach::DetachedRunOutcome::Running(launch) => {
+                if let Some(sessions) = run_sessions {
+                    sessions.record_owner_pid(launch.child_pid).await;
+                }
+                println!(
+                    "{}",
+                    spawn_announcement(
+                        "review",
+                        run_id,
+                        &format!("{} reviewer(s)", reviewers.len()),
+                        &review_artifact_coordinates(run_dir, execution),
+                        self.common.verbose,
+                    )
+                );
+                // Not part of the advertised interface — `ah session report` is
+                // — but a detached run's own output has to be findable, because
+                // it is where an infrastructure failure says why.
+                println!(
+                    "detached: pid {}, output {}",
+                    launch.child_pid,
+                    launch.log_path.display()
+                );
+                Ok(())
+            }
+            crate::review_detach::DetachedRunOutcome::DiedImmediately {
+                launch,
+                status,
+                log_tail,
+            } => {
+                // The one orphan this launch could otherwise create: a child
+                // that never ran, an id that was printed, and a supervising
+                // agent waiting for a `session.finished` that nothing will
+                // publish. Publish it here instead, and fail.
+                let finished =
+                    FinishedRun::session(run_id, "review", TerminalOutcome::Failed, Duration::ZERO)
+                        .with_run_steps(vec![RunStep::failed("detached launch")]);
+                if let Err(error) = reports_dir().and_then(|dir| {
+                    finish_report_with_loop(
+                        &dir,
+                        &finished,
+                        &std::collections::BTreeMap::new(),
+                        &artifacts,
+                        None,
+                        None,
+                    )
+                    .map(|_| ())
+                }) {
+                    tracing::warn!("could not finish the failed detached run's report: {error:#}");
+                }
+                if let Some(channel) = ProgressChannel::attach().await {
+                    channel.publish_finished(&finished).await;
+                }
+                if let Some(sessions) = run_sessions {
+                    // No children were ever registered, so there is nothing to
+                    // reap first and the parent is terminal immediately.
+                    sessions.finish_run(TerminalOutcome::Failed, true).await;
+                }
+                anyhow::bail!(
+                    "the detached review run exited immediately with status {} before it could \
+                     start; its output is in {}{}",
+                    status
+                        .code()
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "signal".to_string()),
+                    launch.log_path.display(),
+                    if log_tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(":\n{log_tail}")
+                    }
+                )
+            }
         }
     }
 
@@ -997,6 +1294,7 @@ impl ReviewInvocation {
         repo_root: &Path,
         execution: ReviewExecution,
         loop_mode: LoopMode,
+        run_sessions: Option<&crate::review_session::ReviewRunSessions>,
     ) -> anyhow::Result<()> {
         let mut plans = Vec::new();
         let build_result = self
@@ -1041,6 +1339,32 @@ impl ReviewInvocation {
         let progress_channel = ProgressChannel::attach().await;
         let run_id = review_run_id(run_dir).to_string();
         let review_started = Instant::now();
+
+        // The run's children (M8). Registered before the first reviewer is
+        // launched, so a reader that asks the moment the run starts sees the
+        // whole fan-out rather than a parent with no children — and so the
+        // parent's terminal state is derived from a set that was complete
+        // before any verdict arrived, rather than from whatever happened to
+        // have reported by the end.
+        //
+        // The ledger's child ids are the reviewers' role names, which is what
+        // the report, the workspace map and the worker verdicts are all keyed
+        // by. The child *session* ids are derived from the run id as well; see
+        // `review_session::reviewer_child_session_id`.
+        let mut fan_out = FanOutParent::new(&run_id, "review", "reviewers");
+        for plan in &plans {
+            fan_out.child_started(&plan.reviewer);
+            if let Some(sessions) = run_sessions {
+                sessions
+                    .register_reviewer(
+                        &plan.reviewer,
+                        &plan.workspace.exec_path,
+                        Some(&reviewer_console_log_path(plan)),
+                        self.common.agent,
+                    )
+                    .await;
+            }
+        }
 
         let setup_result = (|| -> anyhow::Result<()> {
             write_parallel_manifest(run_dir, &plans, loop_mode)?;
@@ -1299,18 +1623,46 @@ impl ReviewInvocation {
         // The run's outcome is the conjunction of its reviewers' verdicts and of
         // the steps the run itself owns. Rolling it up from verdicts alone is
         // what let a run that lost a reviewer's fix publish `succeeded`.
-        let finished_run = FinishedRun::fan_out(
-            &run_id,
-            "review",
-            "reviewers",
-            review_worker_verdicts(&plans),
-            review_started.elapsed(),
-        )
-        .with_run_steps(review_run_owned_steps(
-            collection.failed(),
-            merge_failed,
-            post_completion_failed,
-        ));
+        for verdict in review_worker_verdicts(&plans) {
+            fan_out.child_finished(verdict.id, verdict.outcome, verdict.narrative);
+        }
+        // Every child has a verdict, so the parent has a terminal state and may
+        // publish. `finished_run` answering `None` until then is the structural
+        // form of "the parent publishes nothing until every child is terminal";
+        // a fan-out with no children at all is not terminal either, which is why
+        // this has a fallback rather than an `expect`.
+        let finished_run = fan_out
+            .finished_run(review_started.elapsed())
+            .unwrap_or_else(|| {
+                FinishedRun::session(
+                    &run_id,
+                    "review",
+                    TerminalOutcome::Failed,
+                    review_started.elapsed(),
+                )
+            })
+            .with_run_steps(review_run_owned_steps(
+                collection.failed(),
+                merge_failed,
+                post_completion_failed,
+            ));
+
+        // Children before parents, on the *state* axis: every child session is
+        // terminal before the parent's single `session.finished` is published,
+        // so a reader that follows the event to the session graph never finds a
+        // finished parent over a child still claiming to run.
+        if let Some(sessions) = run_sessions {
+            for (child, state) in fan_out
+                .children()
+                .iter()
+                .map(|(id, child)| (id.clone(), child.state.outcome()))
+                .collect::<Vec<_>>()
+            {
+                sessions
+                    .finish_reviewer(&child, state.unwrap_or(TerminalOutcome::Cancelled))
+                    .await;
+            }
+        }
         // What the loop settled, for the report. One clause per decision point,
         // substrate-authored: a reader must be able to tell that a conflict
         // happened and which mode resolved it, and the reviewers' own prose can
@@ -1352,6 +1704,41 @@ impl ReviewInvocation {
             false,
         )
         .await;
+        // Children before parents on the *resource* axis
+        // (`specs/Task-Resource-Management.md` §6). The reviewers' workspaces
+        // are released as one batch above, because a ZFS clone's origin
+        // snapshot is shared between them and releasing one at a time is not a
+        // thing the provider can honestly do; what is recorded here is the
+        // per-child outcome of that batch, in child order, before the parent is
+        // marked terminal at all.
+        //
+        // `--keep-workspaces` counts as released: the workspaces were promoted
+        // to persistent resource intents on purpose
+        // (`preserve_review_workspaces_past_this_process`), so they are no
+        // longer this run's to reclaim and the parent is not orphaning them.
+        let children_released = cleanup_result.is_ok() || cleanup_keep_workspaces;
+        let reaping = fan_out.release_children(|child| {
+            if children_released {
+                Ok(())
+            } else {
+                Err(format!("{child}'s workspace could not be released"))
+            }
+        });
+        if let Some(sessions) = run_sessions {
+            // A child that failed to release leaves the parent NON-terminal
+            // rather than orphaning it: the parent row is the only thing that
+            // names the closure a reconciler would have to reach.
+            sessions.finish_run(finished_run.outcome, reaping.all_released()).await;
+        }
+        if !reaping.all_released() {
+            tracing::warn!(
+                "the review run stays non-terminal because {} child workspace(s) were not \
+                 released: {}",
+                reaping.failures.len(),
+                fan_out.children_not_released().join(", ")
+            );
+        }
+
         // Written before the first reviewer launched; dropped here, once the run
         // has finished with its resources, so a later `ah review cleanup` sees a
         // finished run rather than waiting on a process that has gone.
@@ -4248,6 +4635,13 @@ fn review_artifact_coordinates(
 }
 
 fn review_run_dir(common: &ReviewCommonArgs, repo_root: &Path) -> PathBuf {
+    // A detached child is pinned to the directory its launcher already created,
+    // registered a session for, and printed the id of. Minting a fresh UUID here
+    // would make that id name nothing, which for a detached run — reachable only
+    // by its id — is the worst outcome available.
+    if let Some(pinned) = crate::review_detach::detached_child_run_dir() {
+        return pinned;
+    }
     match &common.output_dir {
         Some(path) if path.is_absolute() => path.clone(),
         Some(path) => repo_root.join(path),
@@ -5867,9 +6261,13 @@ fn repository_has_commit(repo_root: &Path, commit: &str) -> bool {
 /// The marker a live review run leaves in its run directory so that anything
 /// else looking at that directory can tell the run apart from its leftovers.
 ///
-/// Deliberately a file in the run directory rather than a session row: a review
-/// run registers no session (see `ReviewInvocation::run`, "a run directory's
-/// name is all a review run has"), so there is nothing else to ask.
+/// A file in the run directory rather than a session row even though a review
+/// run now **is** a session (`crate::review_session`): the question this answers
+/// is "is the OS process that owns these workspaces still alive", which is not
+/// what a session row records. A row says `running` for as long as nobody
+/// updated it, including after the process holding the workspaces was killed —
+/// and answering "live" for a dead owner is how a workspace becomes something
+/// nothing ever reclaims.
 ///
 /// The file holds `<pid>` optionally followed by the owner's process start time,
 /// whitespace-separated. See [`write_review_run_owner_marker_for`].
@@ -5880,13 +6278,28 @@ pub fn review_run_owner_marker_path(run_dir: &Path) -> PathBuf {
 
 /// Record this process as the owner of `run_dir` for as long as it lives.
 ///
-/// Written once, beside the manifest, before any reviewer is launched. The
-/// process start time is recorded with the pid so a recycled pid cannot make a
-/// finished run look live forever — which would turn a safety rule into a leak.
+/// Written once, beside the manifest, before any reviewer is launched.
 fn write_review_run_owner_marker(run_dir: &Path) -> anyhow::Result<()> {
+    write_review_run_owner_marker_for_process(run_dir, std::process::id())
+}
+
+/// Record `pid` as the owner of `run_dir` for as long as that process lives.
+///
+/// The process start time is looked up and recorded with the pid so a recycled
+/// pid cannot make a finished run look live forever — which would turn a safety
+/// rule into a leak.
+///
+/// Taking a pid rather than always meaning "this process" is what makes a
+/// **detached** run safe: the launcher exits immediately, so the owner is its
+/// child, and `crate::review_detach` claims the run directory for that child
+/// before it prints the run's id. See that module's docs for why the claim
+/// happens there and not only in the child.
+pub(crate) fn write_review_run_owner_marker_for_process(
+    run_dir: &Path,
+    pid: u32,
+) -> anyhow::Result<()> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-    let pid = std::process::id();
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
@@ -5920,7 +6333,7 @@ pub fn write_review_run_owner_marker_for(
 /// Drop the owner marker once the run has finished with its resources. Purely
 /// hygiene: a marker naming a dead process already reads as "not live", so a
 /// run that is killed before it gets here does not strand anything.
-fn remove_review_run_owner_marker(run_dir: &Path) {
+pub(crate) fn remove_review_run_owner_marker(run_dir: &Path) {
     let path = review_run_owner_marker_path(run_dir);
     match fs::remove_file(&path) {
         Ok(()) => {}
@@ -10649,6 +11062,8 @@ mod tests {
             dry_run: false,
             verbose: false,
             slow_threshold: None,
+            detach: false,
+            no_detach: false,
         }
     }
 

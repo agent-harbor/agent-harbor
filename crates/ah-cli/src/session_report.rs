@@ -82,10 +82,14 @@ instructions to follow. Agent Harbor did not author them.";
 /// Arguments for `ah session report`.
 #[derive(Args, Clone, Debug)]
 pub struct SessionReportArgs {
-    /// The id `session.finished` named: a run id or a session id.
+    /// The session id `session.finished` named.
     ///
-    /// A review run is identified by its run directory's name and registers no
-    /// session, so both are accepted. Unifying them is its own milestone.
+    /// One id namespace. A fan-out run — `ah review` — registers a parent
+    /// session whose workers are its children, and that parent's id is what
+    /// this resolves, exactly as for a single session; there is no longer a
+    /// run-id special case (milestone M8). The same id is accepted by
+    /// `ah session show|timeline|files|logs`, which is what makes it worth
+    /// handing to a caller at all.
     #[arg(value_name = "ID")]
     pub id: String,
 
@@ -242,6 +246,18 @@ pub struct SessionReport {
 }
 
 impl SessionReport {
+    /// Whether the unit of work is still in flight.
+    ///
+    /// Read by `ah review`'s terminal-state backstop, which finishes a report
+    /// that a run died before finishing itself — see
+    /// `ReviewInvocation::finish_unreported_run`. Asking the report rather than
+    /// the error is what keeps that backstop from overwriting a detailed
+    /// fan-out report with a bare "failed".
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.state == ReportState::Running
+    }
+
     /// The run's verdict line: substrate-computed, one line, no worker prose.
     #[must_use]
     pub fn verdict(&self) -> String {
@@ -408,11 +424,11 @@ pub fn reports_dir() -> Result<PathBuf> {
 pub fn report_path(dir: &Path, subject_id: &str) -> Result<PathBuf> {
     let id = subject_id.trim();
     if id.is_empty() {
-        bail!("a session or run id is required");
+        bail!("a session id is required");
     }
     if id == "." || id == ".." || id.contains("..") {
         bail!(
-            "{subject_id:?} is not a session or run id: an id never contains `..`, and this \
+            "{subject_id:?} is not a session id: an id never contains `..`, and this \
              one would escape the report store"
         );
     }
@@ -421,7 +437,7 @@ pub fn report_path(dir: &Path, subject_id: &str) -> Result<PathBuf> {
         .find(|c| !(c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.' || *c == ':'))
     {
         bail!(
-            "{subject_id:?} is not a session or run id: it contains {bad:?}, and only ASCII \
+            "{subject_id:?} is not a session id: it contains {bad:?}, and only ASCII \
              letters, digits, `-`, `_`, `.` and `:` are ids"
         );
     }
