@@ -1,10 +1,10 @@
 # A review workspace that took time-travel snapshots can never be released, and every recovery path fails silently
 
-|             |                                                    |
-| ----------- | -------------------------------------------------- |
-| Status      | open                                               |
-| Recorded    | 2026-09-29                                         |
-| Observed in | agent-harbor @ 0ed84e0b36 |
+|             |                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------- |
+| Status      | open                                                                               |
+| Recorded    | 2026-09-29                                                                         |
+| Observed in | agent-harbor @ 0ed84e0b36                                                          |
 | Area        | `crates/ah-fs-snapshots` ZFS teardown; `ah branch delete`; `ah review` run outcome |
 
 ## Observed
@@ -48,18 +48,18 @@ Every route out of that state also fails:
   while both cleanups had failed. Workspace cleanup is not folded into the run's
   outcome (collection, merge and post-completion are).
 - **`ah branch delete <branch-id>` exits 1 without reaching the local ledger.**
-  *(Correction: an earlier revision of this issue said it printed nothing on either
+  _(Correction: an earlier revision of this issue said it printed nothing on either
   stream. That was a measurement error on my part — I filtered stdout and did not read
   stderr. It does print `Error: REST command requires --api-base-url, --remote-server,
-  AH_API_BASE_URL, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server`.
+AH_API_BASE_URL, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server`.
   The defect was real but different: `list`, `show` and `delete` routed
-  unconditionally to REST and never consulted the local ledger. Fixed separately.)*
+  unconditionally to REST and never consulted the local ledger. Fixed separately.)_
 - **`ah gc zfs-snapshots --min-age-hours 0` declines**, correctly:
   `protected: active AH lease has not expired`. That is the right fail-safe, but it
   means nothing reclaims the clone while the lease stands.
 - **`ah branch list` did not show the stranded clones**, while `ah branch resources`
   listed every one of them. Root cause: the three read/delete verbs routed
-  unconditionally to REST. Now fixed — `list` reports each stranded clone *and* its
+  unconditionally to REST. Now fixed — `list` reports each stranded clone _and_ its
   `terminating` state, so a failed teardown is visible in the listing:
   `[zfs] terminating rpool/AH_test_zfs/test_dataset-ah_branch_branch-7631c79b-…`.
   Note also that `--fs-snapshots` is not a `list` flag, so the invocation recorded
@@ -93,7 +93,7 @@ clone directly while its snapshots still exist. The rule is stated for the GC
 surfaces; the run's own teardown needs it too, and that is the gap.
 
 **Where the specification is incomplete.** The model says deletion is retried until it
-succeeds but does not say *by whom* when the failing actor is a run that is about to
+succeeds but does not say _by whom_ when the failing actor is a run that is about to
 exit. The reconciler owns retries for abandoned resources, yet this resource is not
 abandoned — it has a live lease and a recorded intent, so the reaper correctly leaves
 it alone, and the only actor that knew the deletion failed has gone. **Proposed**: a

@@ -90,9 +90,7 @@ async function main() {
       state = await context.storageState();
     }
 
-    console.error(
-      `Captured ${state.cookies.length} cookies and ${state.origins.length} origins`,
-    );
+    console.error(`Captured ${state.cookies.length} cookies and ${state.origins.length} origins`);
     // LAST line = the JSON snapshot.
     console.log(JSON.stringify(state));
   } finally {

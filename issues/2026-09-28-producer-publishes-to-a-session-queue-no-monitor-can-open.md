@@ -1,10 +1,10 @@
 # A producer publishes to a session queue that `ah agent monitor` refuses to open, so events accumulate unread
 
-|             |                                                    |
-| ----------- | -------------------------------------------------- |
-| Status      | open                                               |
-| Recorded    | 2026-09-28                                         |
-| Observed in | agent-harbor @ 80cfc7fcde |
+|             |                                                                                                                                              |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Status      | open                                                                                                                                         |
+| Recorded    | 2026-09-28                                                                                                                                   |
+| Observed in | agent-harbor @ 80cfc7fcde                                                                                                                    |
 | Area        | `crates/ah-cli/src/session_progress.rs`; `crates/ah-cli/src/agent/monitor.rs`; `crates/ah-notification-routing/src/agent_session_records.rs` |
 
 ## Observed
@@ -47,7 +47,7 @@ indistinguishable from an unknown one, which the tenancy criterion requires. So 
 producer is the side to change.
 
 **Where the specification is incomplete.** § "Lifecycle" says the bootstrap starts a
-monitor per session but never says what a producer must do when it is *not* inside a
+monitor per session but never says what a producer must do when it is _not_ inside a
 managed session. `ProgressChannel::attach`'s own comment treats that case as ordinary
 ("running `ah review` outside a session is ordinary"), and it is — but it then resolves
 it by publishing anyway. **Proposed**: a producer publishes only to a session it can

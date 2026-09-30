@@ -39,10 +39,9 @@ function resolveBinary(): string {
   if (fromEnv && existsSync(fromEnv)) return fromEnv;
   // Honor a redirected cargo target dir (this repo sets CARGO_TARGET_DIR to a
   // shared cache) before falling back to the workspace-local ./target.
-  const targetRoots = [
-    process.env.CARGO_TARGET_DIR,
-    path.join(WORKSPACE_ROOT, 'target'),
-  ].filter((p): p is string => !!p);
+  const targetRoots = [process.env.CARGO_TARGET_DIR, path.join(WORKSPACE_ROOT, 'target')].filter(
+    (p): p is string => !!p,
+  );
   for (const root of targetRoots) {
     for (const profile of ['debug', 'release']) {
       const candidate = path.join(root, profile, 'ah-cred-test-server');
@@ -89,11 +88,11 @@ export class CredMockServer {
           resolve(`http://${match[1]}`);
         }
       });
-      child.on('error', (err) => {
+      child.on('error', err => {
         clearTimeout(timer);
         reject(err);
       });
-      child.on('exit', (code) => {
+      child.on('exit', code => {
         clearTimeout(timer);
         reject(new Error(`ah-cred-test-server exited early with code ${code}`));
       });
@@ -135,7 +134,7 @@ export class CredMockServer {
   /** Terminate the mock process. */
   async stop(): Promise<void> {
     if (this.child.exitCode !== null) return;
-    await new Promise<void>((resolve) => {
+    await new Promise<void>(resolve => {
       this.child.on('exit', () => resolve());
       this.child.kill('SIGTERM');
       setTimeout(() => {

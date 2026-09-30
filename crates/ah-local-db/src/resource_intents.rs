@@ -701,10 +701,7 @@ impl ResourceIntentStore {
                 intent.state.as_db_str()
             )));
         }
-        let promoted_kind = format!(
-            "{PERSISTENT_RESOURCE_KIND_PREFIX}{}",
-            intent.resource_kind
-        );
+        let promoted_kind = format!("{PERSISTENT_RESOURCE_KIND_PREFIX}{}", intent.resource_kind);
         let now = db_now(&self.pool).await?;
         // Compare-and-set on the kind we read, so a concurrent promotion cannot
         // double-prefix and a concurrent teardown cannot be overtaken.
@@ -1588,15 +1585,19 @@ mod tests {
         let db = Database::open_in_memory().await.expect("open db");
         let store = ResourceIntentStore::new(db.pool());
         store.ensure_branch("branch-p").await.expect("ensure branch");
-        let intent =
-            store.commit_intent(&plan("branch-p", "tok-promote")).await.expect("commit intent");
+        let intent = store
+            .commit_intent(&plan("branch-p", "tok-promote"))
+            .await
+            .expect("commit intent");
         let intent = store
             .record_identity(&intent.id, &intent.planned_name)
             .await
             .expect("record identity");
 
-        let promoted =
-            store.promote_intent_to_persistent(&intent.id).await.expect("promote the intent");
+        let promoted = store
+            .promote_intent_to_persistent(&intent.id)
+            .await
+            .expect("promote the intent");
         assert_eq!(promoted.resource_kind, "persistent-clone");
         // Everything discovery matches on is untouched.
         assert_eq!(promoted.planned_name, intent.planned_name);
@@ -1613,8 +1614,10 @@ mod tests {
 
         // Confirm-before-terminal: once deletion is requested, promotion is
         // refused rather than pinning a resource that may already be gone.
-        let other =
-            store.commit_intent(&plan("branch-p", "tok-terminating")).await.expect("commit intent");
+        let other = store
+            .commit_intent(&plan("branch-p", "tok-terminating"))
+            .await
+            .expect("commit intent");
         store.mark_terminating(&other.id).await.expect("request teardown");
         let error = store
             .promote_intent_to_persistent(&other.id)

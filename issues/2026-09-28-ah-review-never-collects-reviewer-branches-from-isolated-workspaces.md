@@ -1,10 +1,10 @@
 # `ah review` never collects reviewer branches from an isolated workspace, so cow-overlay fixes are destroyed instead of merged
 
-|             |                                                    |
-| ----------- | -------------------------------------------------- |
-| Status      | open                                               |
-| Recorded    | 2026-09-28                                         |
-| Observed in | agent-harbor @ f4c7b86a55 |
+|             |                                                                           |
+| ----------- | ------------------------------------------------------------------------- |
+| Status      | open                                                                      |
+| Recorded    | 2026-09-28                                                                |
+| Observed in | agent-harbor @ f4c7b86a55                                                 |
 | Area        | `crates/ah-cli/src/review.rs`; compare `ah-lib/loops/review-isolation.ts` |
 
 ## Observed
@@ -58,8 +58,13 @@ fetches each reviewer's work out of its workspace into the caller's repository b
 merging:
 
 ```ts
-git(round.workspace, ['fetch', '--no-tags', '--force',
-     workspace.execPath, `HEAD:refs/heads/${workspace.taskBranch}`]);
+git(round.workspace, [
+  'fetch',
+  '--no-tags',
+  '--force',
+  workspace.execPath,
+  `HEAD:refs/heads/${workspace.taskBranch}`,
+]);
 ```
 
 Its own documentation shows the author understood precisely this hazard:
@@ -94,22 +99,22 @@ makes it safe on a separate object store.
 **The exclusion has no principled basis.** Every argument the specifications give for
 moving the other commands' loop bodies into `ah-lib` applies to `ah review` unchanged:
 
-- *Overridability.* The others' loops are "overridable ah-lib TypeScript". `ah review`
+- _Overridability._ The others' loops are "overridable ah-lib TypeScript". `ah review`
   already honours `--ah-lib` and `.ah/ah-lib-overlay` — but only for reviewer prompts
   and fragments, so a project can change what reviewers are told and not how the
   fan-out behaves.
-- *No drift from the SDK surface.* `specs/Long-Horizon-Task-Execution.md`: "`ah-lib`'s
+- _No drift from the SDK surface._ `specs/Long-Horizon-Task-Execution.md`: "`ah-lib`'s
   loops **are** SDK consumers, so they cannot drift from the surface they demonstrate".
   A Rust loop body has no such constraint, and this issue is drift: the Rust path lost
   a step the TypeScript path has.
-- *They are the loops the matrix tests.* The same section stresses they are "the
+- _They are the loops the matrix tests._ The same section stresses they are "the
   shipped loops the loop-mode matrix tests, not documentation samples".
   `ah-workflow-commands.milestones.org` records that the loop-mode matrix "reviews IN
   PLACE — the scenario names no `--working-copy`", so the Rust command's isolated path
   is tested by neither the matrix nor
   `ah-lib/tests/milestone-review-isolation.test.ts`, which covers the TypeScript loop.
   That is why a missing fetch could ship unnoticed.
-- *The example set is the design.* "a shape absent from `ah-lib/loops/` is a shape the
+- _The example set is the design._ "a shape absent from `ah-lib/loops/` is a shape the
   authored loop will almost never have" — and review-fan-out is deliberately in the
   set. Keeping a second, divergent implementation of a shape that is already an
   example inverts the argument the example set rests on.
@@ -127,7 +132,7 @@ working.
 
 **Where the specification is incomplete.** The overview is `status: Draft` and
 describes reviewers as producing verdicts and fixes without saying anything about
-*where a reviewer's commits live* or what must happen for them to reach the caller. The
+_where a reviewer's commits live_ or what must happen for them to reach the caller. The
 requirement exists only as behaviour in a TypeScript helper and as a comment inside it.
 Nothing states that an isolated workspace may be a distinct git object store, that
 collecting branches is a mandatory step before merging, or that a run must not report

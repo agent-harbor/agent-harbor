@@ -1,10 +1,10 @@
 # `ah agent monitor` fails with a raw SQL error when the session database predates a notification migration
 
-|             |                                                    |
-| ----------- | -------------------------------------------------- |
-| Status      | open                                               |
-| Recorded    | 2026-09-28                                         |
-| Observed in | agent-harbor @ 80cfc7fcde |
+|             |                                                            |
+| ----------- | ---------------------------------------------------------- |
+| Status      | open                                                       |
+| Recorded    | 2026-09-28                                                 |
+| Observed in | agent-harbor @ 80cfc7fcde                                  |
 | Area        | `crates/ah-cli/src/agent/monitor.rs` — `open_session_pool` |
 
 ## Observed
@@ -45,7 +45,7 @@ is in, and does not say what to do. The information needed is all available at t
 failure point — the path is already logged one line earlier, and the expected schema
 version is known to the binary.
 
-**Where the specification is incomplete.** `Logging-Guidelines.md` governs *logs*; I
+**Where the specification is incomplete.** `Logging-Guidelines.md` governs _logs_; I
 found no convention for the quality of user-facing CLI error messages, which is what
 this is. **Proposed**: a spec statement that a command failing because a database it does
 not own is at an older schema reports the database path, the schema it found, the schema
