@@ -11,15 +11,16 @@ use std::time::SystemTime;
 use ah_config_types::branch::{BranchConfig, CommandHook};
 use ah_config_types::session_trust::SessionTrustClass;
 use ah_fs_snapshots::cleanup::{
-    BranchActivity, CleanupExecution, branch_listing, reap_branch_closure,
+    BranchActivity, BranchListing, CleanupExecution, branch_listing, reap_branch_closure,
 };
 use ah_fs_snapshots::resource_provider::{
     DestroyOutcome, ResourceProviderKind, local_resource_providers,
 };
 #[cfg(test)]
-use ah_local_db::{Database, ResourceIntent};
+use ah_local_db::Database;
 use ah_local_db::{
-    HookConsentStore, ResourceIntentState, ResourceIntentStore, ResourceProvider as LedgerProvider,
+    HookConsentStore, ResourceIntent, ResourceIntentState, ResourceIntentStore,
+    ResourceProvider as LedgerProvider,
 };
 use ah_rest_api_contract::{
     CreateAgentHarborFsBranchRequest, CreateAgentHarborFsShareRequest,
@@ -35,7 +36,8 @@ use crate::agent::workspace::{
 };
 use crate::config::{Config, ConfigResult};
 use crate::rest_cli::{
-    RestTargetArgs, encode_path_segment_path, print_json, write_stdout, write_stdout_line,
+    RestTargetArgs, TargetEndpoint, encode_path_segment_path, print_json, resolve_target_endpoint,
+    write_stdout, write_stdout_line,
 };
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::WorkspacePrepareOutput;
@@ -72,11 +74,17 @@ pub enum RestBranchCommands {
     Rm(BranchRmArgs),
 }
 
+/// Days of idleness after which a branch is flagged abandoned, when the caller
+/// did not say. Shared by `ah branch resources` (where it is also a flag) and by
+/// the local `ah branch list` / `ah branch show`, so every surface that reads the
+/// local ledger flags the same branches.
+const DEFAULT_ABANDONED_AFTER_DAYS: u32 = 7;
+
 /// Arguments for `ah branch resources` (the resource-ownership branch listing).
 #[derive(Debug, Clone, Args)]
 pub struct BranchResourcesArgs {
     /// Flag branches idle longer than this many days as abandoned.
-    #[arg(long, default_value_t = 7)]
+    #[arg(long, default_value_t = DEFAULT_ABANDONED_AFTER_DAYS)]
     pub abandoned_after_days: u32,
 }
 
@@ -209,6 +217,162 @@ fn parse_rfc3339_to_system_time(ts: &str) -> Option<SystemTime> {
         .map(|dt| dt.with_timezone(&chrono::Utc).into())
 }
 
+/// `true` when this invocation named no REST target at all, so the command must
+/// answer from the **local resource-intent ledger** instead of a server.
+///
+/// `ah branch create` has routed local-vs-remote since M17; `list`, `show` and
+/// `delete` did not — they went unconditionally to a REST surface that knows
+/// nothing about locally provisioned branches, so a host holding live ZFS clones
+/// reported no branches at all (and `ah branch delete` refused the very ids
+/// `ah branch resources` had just printed).
+///
+/// The predicate is deliberately *wider* than `create`'s `--remote-server`-only
+/// check: every resolvable REST target (`--remote-server`, `--api-base-url`,
+/// `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, a configured `remote-server`, or the
+/// local resident daemon named by any of them) still takes the REST path
+/// unchanged. Only the case that previously *could not work* — no target named
+/// at all, which failed with "REST command requires --remote-server" — becomes
+/// the local ledger path.
+fn targets_local_ledger(rest: &RestTargetArgs, config: &Config) -> bool {
+    matches!(
+        resolve_target_endpoint(rest, config),
+        TargetEndpoint::LocalDaemon
+    )
+}
+
+/// Every branch (ownership root) the local resource-intent ledger knows about,
+/// classified by age / idle time / abandonment.
+///
+/// This is the single local reader behind `ah branch resources`, the local
+/// `ah branch list` and the local `ah branch show`, so those surfaces cannot
+/// disagree about which branches this host owns — the disagreement that made the
+/// stranded clones invisible in the first place.
+async fn ledger_branch_listings(
+    store: &ResourceIntentStore,
+    abandoned_after_days: u32,
+) -> Result<Vec<BranchListing>> {
+    let branches = store.list_branches().await.context("Failed to list resource branches")?;
+    let now = SystemTime::now();
+    let threshold = std::time::Duration::from_secs(u64::from(abandoned_after_days) * 24 * 3600);
+    Ok(branches
+        .iter()
+        .map(|b| {
+            let created = parse_rfc3339_to_system_time(&b.created_at).unwrap_or(now);
+            let last_seen = parse_rfc3339_to_system_time(&b.last_seen).unwrap_or(now);
+            branch_listing(&b.id, created, last_seen, now, threshold)
+        })
+        .collect())
+}
+
+/// The one human rendering of a ledger branch line — id, age, idle time and the
+/// abandonment flag — shared by `ah branch resources` and the local
+/// `ah branch list` / `ah branch show`. One implementation on purpose: these
+/// surfaces answer the same question from the same rows, and must not grow two
+/// vocabularies for it.
+fn branch_listing_line(listing: &BranchListing) -> String {
+    let flag = if listing.activity == BranchActivity::Abandoned {
+        " [ABANDONED]"
+    } else {
+        ""
+    };
+    format!(
+        "  {} — age {}d, idle {}d{flag}",
+        listing.branch_id,
+        listing.age.as_secs() / 86400,
+        listing.idle.as_secs() / 86400,
+    )
+}
+
+/// The JSON object for a ledger branch, carrying exactly the facts
+/// [`branch_listing_line`] prints.
+fn branch_listing_json(listing: &BranchListing) -> serde_json::Value {
+    json!({
+        "branch_id": listing.branch_id,
+        "age_secs": listing.age.as_secs(),
+        "idle_secs": listing.idle.as_secs(),
+        "abandoned": listing.activity == BranchActivity::Abandoned,
+    })
+}
+
+/// Header above the local ledger's branch lines, and what it says when the
+/// ledger owns nothing. Shared so `resources` and `list` stay one vocabulary.
+const LEDGER_BRANCHES_HEADER: &str = "Resource branches:";
+const NO_LEDGER_BRANCHES: &str = "No resource-owning branches found.";
+
+/// One resource a branch still owns, as the ledger records it: which provider
+/// holds it, what lifecycle state its obligation is in, and the substrate
+/// identity (the recorded one, or the planned name while `creating`). This is
+/// what makes a branch id actionable — it is the line that shows a user the
+/// stranded ZFS clone behind the id they are about to hand `ah branch delete`.
+fn intent_line(intent: &ResourceIntent) -> String {
+    format!(
+        "      [{}] {} {}",
+        intent.provider.as_db_str(),
+        intent.state.as_db_str(),
+        intent.resource_identity.as_deref().unwrap_or(&intent.planned_name),
+    )
+}
+
+/// The JSON object for one owned resource, carrying the facts
+/// [`intent_line`] prints plus the resource kind.
+fn intent_json(intent: &ResourceIntent) -> serde_json::Value {
+    json!({
+        "provider": intent.provider.as_db_str(),
+        "state": intent.state.as_db_str(),
+        "resource_kind": intent.resource_kind,
+        "planned_name": intent.planned_name,
+        "resource_identity": intent.resource_identity,
+    })
+}
+
+/// The diagnostic for a branch id the local ledger has never heard of.
+///
+/// It names the surface that *does* enumerate ids, because the reported failure
+/// mode was the opposite: a `delete` that refused an id no command had offered.
+fn unknown_local_branch(branch_id: &str) -> String {
+    format!(
+        "no branch '{branch_id}' in the local resource-intent ledger — \
+         run `ah branch list` to see the branches this host owns, \
+         or pass --remote-server to address a branch on a server"
+    )
+}
+
+/// Read a branch's owned resources, naming the branch if the read fails.
+async fn ledger_branch_resources(
+    store: &ResourceIntentStore,
+    branch_id: &str,
+) -> Result<Vec<ResourceIntent>> {
+    store
+        .list_for_branch(branch_id)
+        .await
+        .with_context(|| format!("Failed to list the resources owned by branch {branch_id}"))
+}
+
+/// Render a `{branch_id, age_secs, idle_secs, abandoned, resources}` row.
+fn branch_with_resources_json(
+    listing: &BranchListing,
+    resources: &[ResourceIntent],
+) -> serde_json::Value {
+    let mut row = branch_listing_json(listing);
+    row.as_object_mut().expect("branch_listing_json builds a JSON object").insert(
+        "resources".to_string(),
+        serde_json::Value::Array(resources.iter().map(intent_json).collect()),
+    );
+    row
+}
+
+/// Print a branch line followed by one line per resource it owns.
+fn write_branch_with_resources(
+    listing: &BranchListing,
+    resources: &[ResourceIntent],
+) -> Result<()> {
+    write_stdout_line(branch_listing_line(listing))?;
+    for resource in resources {
+        write_stdout_line(intent_line(resource))?;
+    }
+    Ok(())
+}
+
 impl BranchResourcesArgs {
     /// List resource-owning branches from the local ledger, computing per-branch
     /// age/idle and flagging abandoned ones. Pure classification lives in
@@ -216,49 +380,17 @@ impl BranchResourcesArgs {
     async fn run(self, json_output: bool) -> Result<()> {
         let db = crate::agent::branch::open_branch_intent_db().await?;
         let store = ResourceIntentStore::new(db.pool());
-        let branches = store.list_branches().await.context("Failed to list resource branches")?;
-        let now = SystemTime::now();
-        let threshold =
-            std::time::Duration::from_secs(u64::from(self.abandoned_after_days) * 24 * 3600);
-
-        let listings: Vec<_> = branches
-            .iter()
-            .map(|b| {
-                let created = parse_rfc3339_to_system_time(&b.created_at).unwrap_or(now);
-                let last_seen = parse_rfc3339_to_system_time(&b.last_seen).unwrap_or(now);
-                branch_listing(&b.id, created, last_seen, now, threshold)
-            })
-            .collect();
+        let listings = ledger_branch_listings(&store, self.abandoned_after_days).await?;
 
         if json_output {
-            let rows: Vec<_> = listings
-                .iter()
-                .map(|l| {
-                    json!({
-                        "branch_id": l.branch_id,
-                        "age_secs": l.age.as_secs(),
-                        "idle_secs": l.idle.as_secs(),
-                        "abandoned": l.activity == BranchActivity::Abandoned,
-                    })
-                })
-                .collect();
+            let rows: Vec<_> = listings.iter().map(branch_listing_json).collect();
             print_json(&json!({ "branches": rows, "count": rows.len() }))?;
         } else if listings.is_empty() {
-            write_stdout_line("No resource-owning branches found.")?;
+            write_stdout_line(NO_LEDGER_BRANCHES)?;
         } else {
-            write_stdout_line("Resource branches:")?;
+            write_stdout_line(LEDGER_BRANCHES_HEADER)?;
             for l in &listings {
-                let flag = if l.activity == BranchActivity::Abandoned {
-                    " [ABANDONED]"
-                } else {
-                    ""
-                };
-                write_stdout_line(format!(
-                    "  {} — age {}d, idle {}d{flag}",
-                    l.branch_id,
-                    l.age.as_secs() / 86400,
-                    l.idle.as_secs() / 86400,
-                ))?;
+                write_stdout_line(branch_listing_line(l))?;
             }
         }
         Ok(())
@@ -356,7 +488,19 @@ async fn cleanup_durable_zfs_branch(
                     | ResourceIntentState::Terminating
             )
     }) {
-        let cleanup_token = durable_zfs_cleanup_token(&intent)?;
+        // Name the resource this failed on. Without it a branch whose durable
+        // plan cannot yield a cleanup token fails with a bare parse complaint
+        // and the operator has no way to tell which of the branch's resources
+        // is unreclaimable.
+        let cleanup_token = durable_zfs_cleanup_token(&intent).with_context(|| {
+            format!(
+                "branch {branch_id}: no cleanup token can be derived for its ZFS resource {} \
+                 (intent {}, state {}) — the branch cannot be reclaimed until that is resolved",
+                intent.resource_identity.as_deref().unwrap_or(&intent.planned_name),
+                intent.id,
+                intent.state.as_db_str(),
+            )
+        })?;
         let targets =
             ah_fs_snapshots::zfs_cleanup_targets(&cleanup_token).map_err(anyhow::Error::from)?;
         WorkspaceCleanupArgs {
@@ -377,6 +521,14 @@ async fn cleanup_durable_zfs_branch(
 
 impl RestBranchListArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
+        if targets_local_ledger(&self.rest, config) {
+            return self.run_local(json).await;
+        }
+        self.run_remote(config, json).await
+    }
+
+    /// REST path: `GET /api/v1/branches`. Unchanged from the pre-fix behaviour.
+    async fn run_remote(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
         let response = target
             .rest_client()
@@ -390,6 +542,57 @@ impl RestBranchListArgs {
         } else {
             for branch in response.branches {
                 write_stdout_line(format!("{}\t{}", branch.id, branch.workspace_path))?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Local path: the branches the local resource-intent ledger owns.
+    ///
+    /// This is the listing `specs/Task-Resource-Management.md` §6 assigns to
+    /// `ah branch list` — "shows age/last-activity and flags abandoned
+    /// branches" — which is exactly what `ah branch resources` prints, from the
+    /// same rows and through the same helpers. `list` adds one line per resource
+    /// the branch still owns, because that is what makes the printed id
+    /// actionable: it is the id `ah branch delete` / `ah branch rm` take, and the
+    /// resource line is where a stranded clone becomes visible.
+    async fn run_local(self, json: bool) -> Result<()> {
+        if self.workspace_path.is_some() {
+            bail!(
+                "--workspace-path filters a server's branch index; the local \
+                 resource-intent ledger records branches by id. Drop the flag to list \
+                 this host's branches, or pass --remote-server to query a server"
+            );
+        }
+        if self.session_id.is_some() {
+            bail!(
+                "--session filters a server's branch index; the local resource-intent \
+                 ledger records branches by id. Drop the flag to list this host's \
+                 branches, or pass --remote-server to query a server"
+            );
+        }
+
+        let db = crate::agent::branch::open_branch_intent_db().await?;
+        let store = ResourceIntentStore::new(db.pool());
+        let listings = ledger_branch_listings(&store, DEFAULT_ABANDONED_AFTER_DAYS).await?;
+        let mut rows = Vec::with_capacity(listings.len());
+        for listing in listings {
+            let resources = ledger_branch_resources(&store, &listing.branch_id).await?;
+            rows.push((listing, resources));
+        }
+
+        if json {
+            let branches: Vec<_> = rows
+                .iter()
+                .map(|(listing, resources)| branch_with_resources_json(listing, resources))
+                .collect();
+            print_json(&json!({ "branches": branches, "count": branches.len() }))
+        } else if rows.is_empty() {
+            write_stdout_line(NO_LEDGER_BRANCHES)
+        } else {
+            write_stdout_line(LEDGER_BRANCHES_HEADER)?;
+            for (listing, resources) in &rows {
+                write_branch_with_resources(listing, resources)?;
             }
             Ok(())
         }
@@ -1255,6 +1458,14 @@ fn emit_branch_create_output(output: &WorkspacePrepareOutput, json: bool) -> Res
 
 impl RestBranchShowArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
+        if targets_local_ledger(&self.rest, config) {
+            return self.run_local(json).await;
+        }
+        self.run_remote(config, json).await
+    }
+
+    /// REST path: `GET /api/v1/branches/{id}`. Unchanged.
+    async fn run_remote(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
         let response = target.rest_client().get_agentharborfs_branch(&self.branch_id).await?;
         if json {
@@ -1263,10 +1474,39 @@ impl RestBranchShowArgs {
             write_stdout_line(format!("{} {}", response.id, response.workspace_path))
         }
     }
+
+    /// Local path: resolve the id against the local resource-intent ledger and
+    /// report the same facts the local `ah branch list` prints for that one
+    /// branch. An id the ledger does not hold is an error, not an empty
+    /// success — a lookup that prints nothing reads as "no problem".
+    async fn run_local(self, json: bool) -> Result<()> {
+        let db = crate::agent::branch::open_branch_intent_db().await?;
+        let store = ResourceIntentStore::new(db.pool());
+        let listing = ledger_branch_listings(&store, DEFAULT_ABANDONED_AFTER_DAYS)
+            .await?
+            .into_iter()
+            .find(|listing| listing.branch_id == self.branch_id)
+            .ok_or_else(|| anyhow::anyhow!("{}", unknown_local_branch(&self.branch_id)))?;
+        let resources = ledger_branch_resources(&store, &self.branch_id).await?;
+
+        if json {
+            print_json(&branch_with_resources_json(&listing, &resources))
+        } else {
+            write_branch_with_resources(&listing, &resources)
+        }
+    }
 }
 
 impl RestBranchDeleteArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
+        if targets_local_ledger(&self.rest, config) {
+            return self.run_local(json).await;
+        }
+        self.run_remote(config, json).await
+    }
+
+    /// REST path: `DELETE /api/v1/branches/{id}`. Unchanged.
+    async fn run_remote(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
         let response = target.rest_client().delete_agentharborfs_branch(&self.branch_id).await?;
         if json {
@@ -1274,6 +1514,43 @@ impl RestBranchDeleteArgs {
         } else {
             write_stdout_line(format!("deleted {}", response.id))
         }
+    }
+
+    /// Local path: discharge the branch's cleanup obligation through the **same**
+    /// reclaim `ah branch rm` runs — [`cleanup_durable_zfs_branch`] for the
+    /// durable ZFS closure plus [`reap_branch_closure`] across every other local
+    /// provider, children before parents. There is deliberately no second
+    /// teardown mechanism here, and no confirmation prompt: `delete <BRANCH_ID>`
+    /// already names its target explicitly, exactly as the REST path does, and
+    /// `specs/CLI/snapshot.md` gives it no `--yes`.
+    ///
+    /// An unknown id fails instead of reporting "no resources found", and a
+    /// reclaim that fails — including the filed defect where ZFS refuses to
+    /// destroy a clone that holds its own snapshots (`filesystem has children`)
+    /// — fails with the branch named. The symptom this replaces was an exit 1
+    /// with nothing on either stream, which reads as a no-op.
+    async fn run_local(self, json: bool) -> Result<()> {
+        let db = crate::agent::branch::open_branch_intent_db().await?;
+        let store = ResourceIntentStore::new(db.pool());
+        let branch_id = self.branch_id;
+        if !store.branch_exists(&branch_id).await.with_context(|| {
+            format!("Failed to look up branch {branch_id} in the local resource-intent ledger")
+        })? {
+            bail!("{}", unknown_local_branch(&branch_id));
+        }
+
+        BranchRmArgs {
+            branch_id: branch_id.clone(),
+            yes: true,
+        }
+        .run(json)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to delete branch {branch_id}: its local resources were not reclaimed, \
+                 so the branch is still listed by `ah branch list`"
+            )
+        })
     }
 }
 

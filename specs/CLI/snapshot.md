@@ -118,6 +118,34 @@ tests.
 `file` previews bytes from the branch head snapshot and includes a `text` field
 in JSON output when the content is valid UTF-8.
 
+**`list` / `show` / `delete` route local-vs-remote exactly as `create` does.**
+With a REST target (`--remote-server`, `--api-base-url`, `AH_REMOTE_SERVER`,
+`AH_REST_BASE_URL`, or a configured `remote-server`) they address that server's
+`/api/v1/branches` endpoints. With no REST target named at all they address the
+**local resource-intent ledger**, which is where `ah branch create`'s local
+provisioning records its obligations:
+
+- **`list`** prints each branch the ledger owns with its age, idle time and
+  abandonment flag — the listing
+  [Task-Resource-Management.md](../Task-Resource-Management.md) §6 requires of
+  `ah branch list` — plus one line per resource the branch still owns (provider,
+  obligation state, substrate identity). That is the same vocabulary
+  `ah branch resources` prints, from the same rows and through the same code, so
+  the two surfaces cannot disagree about which branches a host owns. `--json`
+  emits `{ "branches": [{ "branch_id", "age_secs", "idle_secs", "abandoned",
+"resources": [...] }], "count" }`. `--workspace-path` and `--session` filter a
+  *server's* branch index and are refused locally rather than silently ignored.
+- **`show`** resolves one id against the same ledger and reports the same facts
+  for that branch. An id the ledger does not hold is an error naming
+  `ah branch list`, not an empty success.
+- **`delete`** discharges the branch's cleanup obligation through the **same**
+  reclaim `ah branch rm` runs (the durable ZFS closure, then every other local
+  provider, children before parents). It takes no confirmation prompt, because
+  the id is already explicit. An unknown id fails naming `ah branch list`; a
+  reclaim that fails — including a ZFS clone that still holds its own snapshots
+  (`filesystem has children`) — fails with the branch and the blocking resource
+  named, never as a silent non-zero exit.
+
 ### ah feedback
 
 ```text

@@ -47,17 +47,23 @@ Every route out of that state also fails:
   `"review 0c08ea9c-… succeeded: 2 reviewers, 2 passed, 0 failed after 59m55s"`
   while both cleanups had failed. Workspace cleanup is not folded into the run's
   outcome (collection, merge and post-completion are).
-- **`ah branch delete <branch-id>` exits 1 and prints nothing** — not on stdout, not
-  on stderr. Measured: `exit=1`, both streams empty.
+- **`ah branch delete <branch-id>` exits 1 without reaching the local ledger.**
+  *(Correction: an earlier revision of this issue said it printed nothing on either
+  stream. That was a measurement error on my part — I filtered stdout and did not read
+  stderr. It does print `Error: REST command requires --api-base-url, --remote-server,
+  AH_API_BASE_URL, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server`.
+  The defect was real but different: `list`, `show` and `delete` routed
+  unconditionally to REST and never consulted the local ledger. Fixed separately.)*
 - **`ah gc zfs-snapshots --min-age-hours 0` declines**, correctly:
   `protected: active AH lease has not expired`. That is the right fail-safe, but it
   means nothing reclaims the clone while the lease stands.
-- **`ah branch list` does not show the stranded clones at all**, while
-  `ah branch resources` lists every one of them (measured: `list` prints nothing;
-  `resources` prints four branch ids, three of which have live clones). So the
-  ledger knows about them and the user-facing listing does not, which is also why
-  `ah branch delete` was being handed an id no command had offered — the id has to
-  be read out of `resources` or out of `zfs list`.
+- **`ah branch list` did not show the stranded clones**, while `ah branch resources`
+  listed every one of them. Root cause: the three read/delete verbs routed
+  unconditionally to REST. Now fixed — `list` reports each stranded clone *and* its
+  `terminating` state, so a failed teardown is visible in the listing:
+  `[zfs] terminating rpool/AH_test_zfs/test_dataset-ah_branch_branch-7631c79b-…`.
+  Note also that `--fs-snapshots` is not a `list` flag, so the invocation recorded
+  here was additionally a clap error.
 - An unprivileged operator cannot finish the job by hand: `zfs destroy -r <clone>`
   gives `cannot destroy snapshots: permission denied`, because the clone and its
   snapshots belong to the privileged daemon.
