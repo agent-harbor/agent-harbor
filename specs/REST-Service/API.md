@@ -4783,7 +4783,7 @@ claims that an endpoint exists.
 | planned     | POST /api/v1/scheduled-tasks/validate-schedule          | none                                                                        | WebUI / TUI preview hook; CLI translates natural-language hints via this endpoint          |
 | planned     | GET /api/v1/scheduled-tasks/{id}/next-fires             | none                                                                        | Surfaced inline by `ah scheduled-task show`                                                |
 | planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume                        |
-| planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18                 |
+| implemented | WS /api/v1/sessions/{id}/terminal                       | ah session attach <SESSION_ID>                                              | Cross-machine terminal attach; server mediates over the executor enrollment channel        |
 | planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
 | planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
 

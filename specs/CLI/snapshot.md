@@ -134,7 +134,7 @@ provisioning records its obligations:
   the two surfaces cannot disagree about which branches a host owns. `--json`
   emits `{ "branches": [{ "branch_id", "age_secs", "idle_secs", "abandoned",
 "resources": [...] }], "count" }`. `--workspace-path` and `--session` filter a
-  *server's* branch index and are refused locally rather than silently ignored.
+  _server's_ branch index and are refused locally rather than silently ignored.
 - **`show`** resolves one id against the same ledger and reports the same facts
   for that branch. An id the ledger does not hold is an error naming
   `ah branch list`, not an empty success.
@@ -260,7 +260,7 @@ must include a note and are not treated as implemented mappings.
 | implemented | POST /api/v1/tasks/{id}/memory/search                   | none                                                                        | TaskOrchestrationSDK manager memory search                                                 |
 | implemented | POST /api/v1/manager/notifications                      | none                                                                        | TaskOrchestrationSDK outbound notification                                                 |
 | planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume                        |
-| planned     | WS /api/v1/sessions/{id}/terminal                       | ah session attach <SESSION_ID>                                              | Cross-machine terminal attach; server mediates over the executor enrollment channel        |
+| implemented | WS /api/v1/sessions/{id}/terminal                       | ah session attach <SESSION_ID>                                              | Cross-machine terminal attach; server mediates over the executor enrollment channel        |
 | planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
 | planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
 | planned     | POST /api/v1/scheduled-tasks                            | ah task --schedule <SPEC>                                                   | Creates a ScheduledTask record; see Scheduled-Tasks.md                                     |
