@@ -26,7 +26,7 @@ fn verify_packaging_spec_describes_installed_version_activation() {
             "The package/daemon boundary is an **installed version**",
             "Managed installed version",
             "External immutable installed version",
-            "ah daemon activate-installed-version",
+            "ah server activate-installed-version",
             "--installed-version-dir <PATH>",
             "--activation-store <PATH>",
             "--storage-mode <managed|external-immutable>",
@@ -144,7 +144,7 @@ fn verify_packaging_spec_describes_installed_version_activation() {
             "Stage the new payload",
             "Verify signatures, checksums, executable bits, code-signing metadata",
             "rename the staged directory into",
-            "Call `ah daemon activate-installed-version`",
+            "Call `ah server activate-installed-version`",
             "Leave older activation directories in place",
         ],
         &log,
@@ -154,14 +154,14 @@ fn verify_packaging_spec_describes_installed_version_activation() {
 #[test]
 fn verify_cli_spec_describes_activate_installed_version() {
     let log = TestLog::new("verify_cli_spec_describes_activate_installed_version");
-    let cli = read_repo("specs/CLI.md", &log);
-    let activation_area = markdown_section(&cli, "### 0) Daemon Activation and Package Hooks")
-        .expect("CLI.md must have daemon activation package-hooks section");
-    let section = markdown_section(&cli, "#### ah daemon activate-installed-version")
-        .expect("CLI.md must have ah daemon activate-installed-version section");
+    let cli = read_repo("specs/CLI/server.md", &log);
+    let activation_area = markdown_section(&cli, "## Package Hooks and Version Activation")
+        .expect("server.md must have daemon activation package-hooks section");
+    let section = markdown_section(&cli, "### ah server activate-installed-version")
+        .expect("server.md must have ah server activate-installed-version section");
 
     assert_all_present(
-        "CLI.md daemon activation area",
+        "server.md daemon activation area",
         &activation_area,
         &[
             "package-manager-neutral",
@@ -175,10 +175,10 @@ fn verify_cli_spec_describes_activate_installed_version() {
     );
 
     assert_all_present(
-        "CLI.md activate-installed-version section",
+        "server.md activate-installed-version section",
         &section,
         &[
-            "ah daemon activate-installed-version [OPTIONS]",
+            "ah server activate-installed-version [OPTIONS]",
             "installed Agent Harbor version",
             "hot-upgrade handoff",
             "DESCRIPTION",
