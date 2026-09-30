@@ -32,7 +32,7 @@ use ah_domain_types::starting_point::{
 };
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::process::Command;
@@ -54,8 +54,16 @@ use crate::agent::account_resolution::{
 };
 use crate::agent::start::{AgentStartArgs, CREDENTIALS_STORAGE_OVERRIDE_ENV, HomeIsolationMode};
 use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
+use crate::implement::LoopMode;
+use crate::review_loop::{
+    REVIEW_CONFLICT_TEMPLATE_PATH, ReviewConflictLoop, ReviewConflictRequest,
+    ReviewConflictResolution, ReviewConflictResolverAgent, ReviewConflictSide,
+    resolve_review_conflict, review_loop_resolves_conflicts, validate_review_loop_mode,
+};
 use crate::session_progress::{ProgressChannel, slow_threshold_for, with_slow_detector};
-use crate::session_report::{finish_report, harvest_narrative, reports_dir, start_report};
+use crate::session_report::{
+    finish_report_with_loop, harvest_narrative, reports_dir, start_report,
+};
 use ah_notification_routing::{
     FinishedRun, RunStep, TerminalOutcome, WorkerVerdict, spawn_announcement,
 };
@@ -561,6 +569,36 @@ pub struct ReviewCommonArgs {
     #[arg(long, short = 'v')]
     pub verbose: bool,
 
+    /// Where this review's outer loop sits on the rigid-to-dynamic spectrum
+    /// (`specs/Long-Horizon-Task-Execution.md` section "Axis A").
+    ///
+    /// `rigid` stops on a conflict between two reviewers' fixes and hands it to
+    /// you. `smart` launches an agent at that one decision point, verifies what
+    /// it produced, and lands it -- falling back to `rigid`'s outcome when the
+    /// resolution cannot be verified. `agentic` currently behaves as `smart` for
+    /// this decision point; the session-driven review loop is a later milestone.
+    /// `program` is refused with a reason.
+    ///
+    /// This is **not** `--merge-policy`, which decides whether the coordinator
+    /// branch lands on your branch. This decides who resolves a conflict between
+    /// reviewers.
+    ///
+    /// The same enum as `ah implement --loop`: one axis, one vocabulary.
+    #[arg(long = "loop", value_enum, default_value = "smart")]
+    pub loop_mode: LoopMode,
+
+    /// The command that proves a `--loop smart` conflict resolution is safe to
+    /// land, replacing the derived one.
+    ///
+    /// Run in the coordinator worktree via `sh -c`. Without it the check is
+    /// derived for a Cargo workspace (`cargo check --workspace --all-targets`,
+    /// then `cargo test -p` for the packages owning the conflicting files), and
+    /// a project where none can be derived refuses to land a resolution rather
+    /// than landing an unverified one. Set it to this project's fast gate when
+    /// the derived one is too slow to be worth enabling.
+    #[arg(long = "resolution-check", value_name = "COMMAND")]
+    pub resolution_check: Option<String>,
+
     /// Raise the soft threshold after which this run reports itself as
     /// `session.slow` on the agent notification channel, e.g. `2h`.
     ///
@@ -620,6 +658,10 @@ impl ReviewInvocation {
         validate_reviewers(&reviewers)?;
         let execution = resolve_review_execution(&self.common, reviewers.len())?;
         validate_review_configuration(&self.common, execution)?;
+        // Resolved here, before a run directory, a recording daemon or a
+        // workspace exists: a refused mode must cost nothing, and `program` is
+        // refused.
+        let loop_mode = validate_review_loop_mode(self.common.loop_mode)?;
         let review_ah_lib = review_ah_lib_for_repo(ah_lib, &repo_root);
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
@@ -664,6 +706,15 @@ impl ReviewInvocation {
                 self.common.merge_policy.as_str(),
                 self.common.push_policy.as_str()
             );
+            // Printed next to the completion policy and never merged into it:
+            // they are different decisions (who resolves a conflict between
+            // reviewers, versus whether the coordinator branch lands), and
+            // conflating them is the defect `--loop` exists to remove.
+            println!(
+                "Loop mode: {} ({})",
+                loop_mode.as_str(),
+                review_loop_summary(loop_mode)
+            );
 
             // What a supervising reader is told, per
             // `specs/Agent-Notification-Channel.md` § "What the start command
@@ -701,6 +752,7 @@ impl ReviewInvocation {
                         &run_dir,
                         &repo_root,
                         execution,
+                        loop_mode,
                     )
                     .await;
             }
@@ -935,6 +987,7 @@ impl ReviewInvocation {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_prepared_reviewers(
         &self,
         ah_lib: &AhLib,
@@ -943,6 +996,7 @@ impl ReviewInvocation {
         run_dir: &Path,
         repo_root: &Path,
         execution: ReviewExecution,
+        loop_mode: LoopMode,
     ) -> anyhow::Result<()> {
         let mut plans = Vec::new();
         let build_result = self
@@ -989,7 +1043,7 @@ impl ReviewInvocation {
         let review_started = Instant::now();
 
         let setup_result = (|| -> anyhow::Result<()> {
-            write_parallel_manifest(run_dir, &plans)?;
+            write_parallel_manifest(run_dir, &plans, loop_mode)?;
             // Claim the run directory before the first reviewer is launched, so
             // that anything else pointed at it — `ah review cleanup`, the
             // `cleanup-orphans` sweep — can tell a running review from its
@@ -1135,11 +1189,55 @@ impl ReviewInvocation {
         // surfaced as a *warning* on a failed run and as a *hard error*
         // only when nothing else has failed.
         let review_original_head = capture_original_head(repo_root);
+        // Assembled, not launched. `--loop smart` pays for an agent only if the
+        // merge below actually stops on a conflict; everything here is reading a
+        // template out of `ah-lib` and a handful of small report files, and a
+        // clean merge never touches `resolver_agent` at all. Constructing it
+        // eagerly is what keeps the *decision* about whether to resolve in one
+        // place (the conflict arm of the merge) instead of spread across a
+        // pipeline that always starts something.
+        let resolver_agent = ReviewLauncherConflictResolver {
+            common: &self.common,
+        };
+        let resolver_loop = if review_loop_resolves_conflicts(loop_mode) {
+            match ah_lib.load_path(REVIEW_CONFLICT_TEMPLATE_PATH) {
+                Ok(template) => Some(ReviewConflictLoop {
+                    mode: loop_mode,
+                    agent: &resolver_agent,
+                    template,
+                    artifact_dir: run_dir.to_path_buf(),
+                    check_override: self.common.resolution_check.clone(),
+                    sides: review_conflict_sides(&plans),
+                }),
+                Err(error) => {
+                    // Degrading to `rigid` rather than failing the run: the
+                    // reviewers have finished and their commits are already
+                    // collected, and a missing template is a broken `--ah-lib`
+                    // base, not a reason to throw that away. Said out loud,
+                    // because a mode that silently stopped being the mode the
+                    // caller asked for is the defect this whole axis exists to
+                    // make visible.
+                    eprintln!(
+                        "--loop {} could not load {REVIEW_CONFLICT_TEMPLATE_PATH} from ah-lib                          ({error}); this run behaves as --loop rigid and a reviewer conflict will                          be handed to you.",
+                        loop_mode.as_str()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let merge_result = if review_interrupted {
             Ok(ReviewMergeOutcome::NothingToMerge)
         } else {
-            merge_review_branches_from_plans(repo_root, run_dir, &plans, self.common.merge_policy)
-                .await
+            merge_review_branches_from_plans(
+                repo_root,
+                run_dir,
+                &plans,
+                self.common.merge_policy,
+                resolver_loop.as_ref(),
+            )
+            .await
         };
 
         let post_completion_result = if run_result.is_ok() {
@@ -1213,12 +1311,24 @@ impl ReviewInvocation {
             merge_failed,
             post_completion_failed,
         ));
+        // What the loop settled, for the report. One clause per decision point,
+        // substrate-authored: a reader must be able to tell that a conflict
+        // happened and which mode resolved it, and the reviewers' own prose can
+        // never carry that fact because no reviewer could have known about it.
+        let loop_resolution = match &merge_result {
+            Ok(ReviewMergeOutcome::Success { resolutions, .. }) if !resolutions.is_empty() => {
+                Some(resolutions.join("; "))
+            }
+            _ => None,
+        };
         match reports_dir().and_then(|dir| {
-            finish_report(
+            finish_report_with_loop(
                 &dir,
                 &finished_run,
                 &review_workspaces(&plans),
                 &review_artifact_coordinate_paths(run_dir),
+                Some(loop_mode.as_str()),
+                loop_resolution.as_deref(),
             )
         }) {
             Ok(report) => println!("\n{}\n{}", report.verdict(), report.next_action()),
@@ -1263,20 +1373,13 @@ impl ReviewInvocation {
             }
         }
         match &merge_result {
-            Ok(ReviewMergeOutcome::Success { .. } | ReviewMergeOutcome::NothingToMerge) => {}
-            Ok(ReviewMergeOutcome::Conflict {
-                branch, conflicts, ..
-            }) => {
-                let conflict_msg = format!(
-                    "coordinator merge into {branch} stopped on conflict ({} file(s)). \
-                     Resolve manually with `git -C {} status` and finish the merge.",
-                    conflicts.len(),
-                    repo_root.display()
-                );
-                if final_error.is_none() {
-                    final_error = Some(anyhow::anyhow!("{conflict_msg}"));
-                } else {
-                    tracing::warn!("{conflict_msg}");
+            Ok(outcome) => {
+                if let Some(conflict_msg) = review_merge_failure_message(outcome, repo_root) {
+                    if final_error.is_none() {
+                        final_error = Some(anyhow::anyhow!("{conflict_msg}"));
+                    } else {
+                        tracing::warn!("{conflict_msg}");
+                    }
                 }
             }
             Err(error) => {
@@ -6038,6 +6141,7 @@ async fn merge_review_run(args: ReviewMergeArgs) -> anyhow::Result<()> {
             branch,
             head_commit,
             merged,
+            ..
         } => {
             println!(
                 "Merged {} reviewer branch(es) into {branch}{}.",
@@ -6939,13 +7043,13 @@ async fn cleanup_review_workspaces(
 
 /// Per-plan target consumed by the coordinator merge step.
 #[derive(Clone, Debug)]
-pub(crate) struct ReviewMergeBranch {
+pub struct ReviewMergeBranch {
     pub reviewer: String,
     pub task_branch: String,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum ReviewMergeOutcome {
+pub enum ReviewMergeOutcome {
     /// Every reviewer branch was merged cleanly. The coordinator branch is
     /// `branch` and its HEAD commit (if printed by `git rev-parse HEAD`) is
     /// `head_commit`.
@@ -6953,6 +7057,12 @@ pub(crate) enum ReviewMergeOutcome {
         branch: String,
         head_commit: Option<String>,
         merged: Vec<String>,
+        /// One substrate-authored clause per decision point the loop settled on
+        /// the way here, e.g. a reviewer conflict an agent resolved. Empty for
+        /// `--loop rigid`, and empty for a `smart` run that never conflicted --
+        /// which is what makes "this outcome was reached without a decision
+        /// point" and "an agent settled one" distinguishable in the report.
+        resolutions: Vec<String>,
     },
     /// No reviewer plan contributed a `task_branch` to merge (e.g. an
     /// in-place review). The coordinator branch is not created.
@@ -6969,6 +7079,32 @@ pub(crate) enum ReviewMergeOutcome {
         conflicted_with: String,
         conflicts: Vec<String>,
     },
+}
+
+/// The run-level error a coordinator-merge outcome produces, or `None` when the
+/// merge is not what failed.
+///
+/// One function rather than a `format!` at the call site because it is the
+/// baseline `--loop rigid` is defined against: `ah review --loop rigid` must
+/// produce *this* sentence, and a test that asserts it has to be able to reach
+/// it. It is also what makes a conflict a non-zero exit -- `Some` becomes the
+/// run's error -- so the message and the exit code cannot drift apart.
+#[must_use]
+pub fn review_merge_failure_message(
+    outcome: &ReviewMergeOutcome,
+    repo_root: &Path,
+) -> Option<String> {
+    match outcome {
+        ReviewMergeOutcome::Success { .. } | ReviewMergeOutcome::NothingToMerge => None,
+        ReviewMergeOutcome::Conflict {
+            branch, conflicts, ..
+        } => Some(format!(
+            "coordinator merge into {branch} stopped on conflict ({} file(s)). \
+             Resolve manually with `git -C {} status` and finish the merge.",
+            conflicts.len(),
+            repo_root.display()
+        )),
+    }
 }
 
 /// Compute the coordinator branch name for a run dir.
@@ -7042,6 +7178,7 @@ async fn merge_review_branches_from_plans(
     run_dir: &Path,
     plans: &[ParallelReviewerRun],
     merge_policy: ReviewMergePolicy,
+    loop_: Option<&ReviewConflictLoop<'_>>,
 ) -> anyhow::Result<ReviewMergeOutcome> {
     let targets = merge_targets_from_plans(plans);
     if targets.is_empty() {
@@ -7058,18 +7195,24 @@ async fn merge_review_branches_from_plans(
         &base,
         &targets,
         CoordinatorBranchMode::from_merge_policy(merge_policy),
+        loop_,
     )
     .await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CoordinatorBranchMode {
+pub enum CoordinatorBranchMode {
+    /// `--merge-policy manual`: create the coordinator branch and print the
+    /// merge command for the caller.
     ManualHandoff,
+    /// `--merge-policy on-pass`: land the coordinator branch automatically.
     AutoLanding,
 }
 
 impl CoordinatorBranchMode {
-    fn from_merge_policy(policy: ReviewMergePolicy) -> Self {
+    /// Which coordinator behaviour a `--merge-policy` selects.
+    #[must_use]
+    pub fn from_merge_policy(policy: ReviewMergePolicy) -> Self {
         match policy {
             ReviewMergePolicy::Manual => Self::ManualHandoff,
             ReviewMergePolicy::OnPass => Self::AutoLanding,
@@ -7087,12 +7230,13 @@ impl CoordinatorBranchMode {
 /// restored so the coordinator's `git switch -C` doesn't silently take
 /// over the user's checkout. On conflict we leave the user on the
 /// coordinator branch in `MERGING` state — they need it to resolve.
-async fn merge_review_branches(
+pub async fn merge_review_branches(
     repo_root: &Path,
     branch: &str,
     base: &str,
     targets: &[ReviewMergeBranch],
     mode: CoordinatorBranchMode,
+    loop_: Option<&ReviewConflictLoop<'_>>,
 ) -> anyhow::Result<ReviewMergeOutcome> {
     // Refuse before touching the repository when a reviewer branch would land a
     // submodule pointer that only exists inside that reviewer's workspace. This
@@ -7141,7 +7285,16 @@ async fn merge_review_branches(
     }
 
     let mut merged: Vec<String> = Vec::new();
+    let mut resolutions: Vec<String> = Vec::new();
     for target in targets {
+        // Captured before the merge moves HEAD, and used for exactly one thing:
+        // rewinding to the conflicted merge when a `--loop smart` resolution is
+        // refused, so the fallback leaves the state `--loop rigid` would have
+        // left. Unused on the rigid path, which is why rigid cannot be
+        // perturbed by it.
+        let pre_merge_head = loop_
+            .filter(|loop_| review_loop_resolves_conflicts(loop_.mode))
+            .and_then(|_| coordinator_head(&coordinator_worktree));
         // `git merge --no-ff` records a merge commit even when fast-forward
         // would be possible; we want every reviewer's contribution visible
         // as a distinct merge in `git log` so the user can audit it.
@@ -7206,6 +7359,53 @@ async fn merge_review_branches(
                 target.task_branch,
                 stderr.trim()
             );
+        }
+
+        // The decision point. `specs/Long-Horizon-Task-Execution.md` § "STEP 4"
+        // and the Manager agent's "Merge Fixes" step assign this conflict to an
+        // agent; § Axis A says `smart` is the mode that injects one at a
+        // decision point. `None` here is `--loop rigid`, and it falls straight
+        // through to the block below — which is today's behaviour, byte for
+        // byte, because nothing above this point has run.
+        if let Some(loop_) = loop_ {
+            if review_loop_resolves_conflicts(loop_.mode) {
+                let request = ReviewConflictRequest {
+                    coordinator_branch: branch.to_string(),
+                    worktree: coordinator_worktree.clone(),
+                    conflicted_reviewer: target.reviewer.clone(),
+                    conflicted_branch: target.task_branch.clone(),
+                    conflicts: conflicts.clone(),
+                    merged: merged.clone(),
+                };
+                match resolve_review_conflict(loop_, &request).await {
+                    ReviewConflictResolution::Landed { commit, note } => {
+                        println!(
+                            "\nCoordinator merge conflict resolved by --loop {}{}: {note}.",
+                            loop_.mode.as_str(),
+                            commit.as_deref().map(|c| format!(" (commit {c})")).unwrap_or_default(),
+                        );
+                        merged.push(target.task_branch.clone());
+                        resolutions.push(note);
+                        continue;
+                    }
+                    ReviewConflictResolution::Refused { reason } => {
+                        println!(
+                            "\n--- Reviewer conflict NOT resolved by --loop {} ---\n{reason}\n\
+                             Falling back to --loop rigid's outcome: nothing was landed, every \
+                             reviewer branch is preserved, and the conflict is yours to finish.",
+                            loop_.mode.as_str()
+                        );
+                        // Put the worktree back into the conflicted merge the
+                        // resolver was handed, so the instructions printed below
+                        // describe the state the reader will actually find.
+                        restore_conflicted_merge(
+                            &coordinator_worktree,
+                            pre_merge_head.as_deref(),
+                            target,
+                        );
+                    }
+                }
+            }
         }
 
         // Make the conflict actionable. Per the user's request we do NOT
@@ -7336,7 +7536,250 @@ async fn merge_review_branches(
         branch: branch.to_string(),
         head_commit,
         merged,
+        resolutions,
     })
+}
+
+/// The `smart` loop's resolver, launched **exactly** the way a reviewer is.
+///
+/// What is reused, rather than reinvented:
+///
+/// * [`build_launcher_args`] — the same agent selection, model, account,
+///   sandbox type, network/container/VM permissions and HOME isolation the
+///   reviewers of this run were launched with. A second set of launcher flags
+///   for the resolver would drift from the reviewers' within one milestone, and
+///   an agent that resolves a conflict needs exactly the permissions an agent
+///   that wrote the fix needed.
+/// * [`review_launcher_executable`] and `owned_ah_command` — the same `ah`
+///   binary and the same `AH_BIN` pinning, so a recursive launch cannot pick up
+///   a different build.
+/// * [`run_reviewer_process`] — the same process-group handling, output piping
+///   and shutdown-signal handling. A Ctrl-C during a resolution must behave the
+///   way a Ctrl-C during a review does.
+///
+/// The one difference is deliberate: `--working-copy in-place` with `--cwd` set
+/// to the coordinator worktree. The resolution *is* the edit to that worktree's
+/// conflicted files, so isolating it would put the resolution somewhere the
+/// merge cannot see.
+struct ReviewLauncherConflictResolver<'a> {
+    common: &'a ReviewCommonArgs,
+}
+
+#[async_trait::async_trait]
+impl ReviewConflictResolverAgent for ReviewLauncherConflictResolver<'_> {
+    async fn launch(
+        &self,
+        request: &ReviewConflictRequest,
+        prompt_file: &Path,
+    ) -> anyhow::Result<()> {
+        let args = build_launcher_args(
+            self.common,
+            prompt_file,
+            &request.worktree,
+            WorkingCopyMode::InPlace,
+        )?;
+        let executable = review_launcher_executable(&[])
+            .context("failed to resolve the ah binary for the conflict resolver")?;
+        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
+        command
+            .args(&args)
+            .current_dir(&request.worktree)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        let status = run_reviewer_process(&mut command, "conflict-resolver", &[]).await?;
+        if !status.success() {
+            anyhow::bail!(
+                "the conflict resolver exited with status {}",
+                status.display_code()
+            );
+        }
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        let subcommand = launcher_for_agent(self.common.agent)
+            .map(|launcher| launcher.subcommand.to_string())
+            .unwrap_or_else(|_| format!("{:?}", self.common.agent).to_lowercase());
+        format!("ah {subcommand} --non-interactive in the coordinator worktree")
+    }
+}
+
+/// One line describing what a mode does, for the run banner.
+fn review_loop_summary(mode: LoopMode) -> &'static str {
+    match mode {
+        LoopMode::Rigid => "a conflict between reviewers stops the run and is handed to you",
+        LoopMode::Smart => {
+            "a conflict between reviewers is resolved by an agent, verified, and landed;              an unverifiable resolution falls back to rigid"
+        }
+        LoopMode::Agentic => {
+            "as smart for the reviewer-conflict decision point; the session-driven review loop              is not implemented yet"
+        }
+        // Refused by `validate_review_loop_mode` before this is ever reached.
+        LoopMode::Program => "not available for ah review",
+    }
+}
+
+/// Both sides of every conflict this run could hit, harvested once.
+///
+/// Read from the reviewers' machine-readable reports before the merge starts, so
+/// the decision point has them without going back to workspaces that teardown
+/// may already have taken. Cheap enough to do unconditionally (a handful of
+/// small JSON files) and it launches nothing: on a clean merge this is the only
+/// cost `smart` adds over `rigid`.
+///
+/// The two fields come from opposite sides of a trust boundary and are kept
+/// apart: the verdict is derived the same way `review_worker_verdicts` derives
+/// it -- from the wrapper's exit code and the report's `verdict` field, never
+/// from prose -- while the narrative is the reviewer's own words and is
+/// `Trust::External`.
+fn review_conflict_sides(plans: &[ParallelReviewerRun]) -> Vec<ReviewConflictSide> {
+    plans
+        .iter()
+        .map(|plan| {
+            review_conflict_side(
+                &plan.reviewer,
+                plan.workspace.task_branch.as_deref(),
+                &plan.status_file,
+                &plan.output_file,
+            )
+        })
+        .collect()
+}
+
+/// One reviewer's side of a conflict, from the two files that hold its outcome.
+///
+/// Split out from [`review_conflict_sides`] so the trust split can be pinned
+/// without a live fan-out. The two fields come from different places on purpose,
+/// and it is the same split `review_worker_verdicts` makes for the notification
+/// channel:
+///
+/// * the **verdict** comes from the wrapper's exit code plus the *structured*
+///   `verdict` / `blocking_issues` fields of the machine-readable report, which
+///   is what makes it `Trust::Substrate`;
+/// * the **narrative** is the report's `summary` prose, which quotes the
+///   repository under review and is therefore `Trust::External`.
+///
+/// Deriving the verdict from the prose would collapse the two, and the resolver
+/// would be taking a reviewer's word for whether that reviewer passed.
+#[must_use]
+pub fn review_conflict_side(
+    reviewer: &str,
+    branch: Option<&str>,
+    status_file: &Path,
+    report_file: &Path,
+) -> ReviewConflictSide {
+    let exit_code = fs::read_to_string(status_file)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i32>().ok());
+    let report = read_review_report(report_file).ok();
+    let verdict = match (exit_code, report.as_ref()) {
+        // No status file: this reviewer never ran to completion, which is
+        // `cancelled` rather than `failed`. Telling the resolver a reviewer
+        // failed when it never ran would have it resolve against a verdict
+        // nobody reached.
+        (None, _) => TerminalOutcome::Cancelled,
+        (Some(0), Some(report)) if report.is_passing() => TerminalOutcome::Succeeded,
+        _ => TerminalOutcome::Failed,
+    };
+    ReviewConflictSide {
+        reviewer: reviewer.to_string(),
+        branch: branch.map(ToOwned::to_owned),
+        verdict: verdict.as_str().to_string(),
+        report: harvest_narrative(report_file),
+    }
+}
+
+/// The coordinator worktree's current HEAD, or `None` when it has none.
+fn coordinator_head(worktree: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
+/// Rewind `worktree` to `pre_merge_head` and re-run the conflicting merge.
+///
+/// Called only when a `--loop smart` resolution was refused. Recreating the
+/// conflict is how the fallback becomes *today's* outcome rather than a third
+/// state: the resolver may have staged files, edited them, or committed, and the
+/// message printed next tells the reader to resolve a merge and commit it. A
+/// reader who finds a clean worktree instead has been handed an instruction that
+/// does not apply.
+///
+/// Best-effort and deliberately non-fatal: the reviewer branches are the work
+/// that must survive, and they are untouched by anything here. A failure is
+/// warned about rather than returned, because turning a preserved-branches
+/// outcome into an error would lose the conflict report the caller is about to
+/// print.
+fn restore_conflicted_merge(
+    worktree: &Path,
+    pre_merge_head: Option<&str>,
+    target: &ReviewMergeBranch,
+) {
+    let Some(pre_merge_head) = pre_merge_head else {
+        tracing::warn!(
+            "could not rewind {} after a refused conflict resolution: the coordinator HEAD before              the merge was not recorded",
+            worktree.display()
+        );
+        return;
+    };
+    let reset = std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["reset", "--hard", pre_merge_head])
+        .output();
+    match reset {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            tracing::warn!(
+                "git reset --hard {pre_merge_head} in {} failed after a refused conflict                  resolution: {}",
+                worktree.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(
+                "could not rewind {} after a refused conflict resolution: {error}",
+                worktree.display()
+            );
+            return;
+        }
+    }
+    let remerge = std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args([
+            "merge",
+            "--no-ff",
+            "-m",
+            &format!("review: merge {} into coordinator", target.reviewer),
+            &target.task_branch,
+        ])
+        .output();
+    match remerge {
+        // The whole point is that this *fails* with the same conflict. A
+        // success means the tree changed under us; say so rather than let the
+        // instructions below describe a state that is no longer there.
+        Ok(output) if output.status.success() => tracing::warn!(
+            "re-merging {} into {} after a refused conflict resolution succeeded, which it should              not have; the printed resolution steps may not match the worktree",
+            target.task_branch,
+            worktree.display()
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            "could not re-create the conflicted merge in {} after a refused resolution: {error}",
+            worktree.display()
+        ),
+    }
 }
 
 /// Snapshot the user's HEAD before the coordinator merge moves it. We
@@ -7444,12 +7887,17 @@ async fn merge_review_branches_from_manifest(
         "coordinator merge requires at least one manifest entry to record a base commit",
     )?;
     let branch = coordinator_branch_for_run(run_dir);
+    // `ah review merge <RUN_DIR>` is a retry of the merge step, not a review
+    // run: it has no `--loop`, so it stays at `rigid`. Giving a bare retry the
+    // power to launch a paid agent would make `--loop` unopt-out-able from the
+    // one command an operator reaches for *after* a conflict.
     merge_review_branches(
         repo_root,
         &branch,
         &base,
         &merge_targets,
         CoordinatorBranchMode::ManualHandoff,
+        None,
     )
     .await
 }
@@ -8385,30 +8833,88 @@ fn shell_escape(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn write_parallel_manifest(run_dir: &Path, plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+/// One entry of `parallel-reviewers.json`.
+///
+/// Typed rather than assembled with `serde_json::json!` because the document has
+/// grown a run-level fact -- the resolved `--loop` mode -- and a hand-built map
+/// is where a field silently stops being written. The names are the ones the
+/// consumers (`ah review cleanup`, `ah review merge`, the orphan sweep) already
+/// read, so the shape is unchanged apart from the addition.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewManifestEntry {
+    /// The reviewer this entry is about.
+    pub reviewer: String,
+    /// Where it worked.
+    pub workspace: PathBuf,
+    /// The token that releases its workspace.
+    pub cleanup_token: Option<String>,
+    /// The working-copy mode its workspace was prepared with.
+    pub working_copy: String,
+    /// The snapshot provider that prepared it.
+    pub provider: String,
+    /// The branch its commits are on, when it has one.
+    pub task_branch: Option<String>,
+    /// The commit its workspace started from.
+    pub base_commit: Option<String>,
+    /// Its prompt, inside the run directory.
+    pub prompt_file: PathBuf,
+    /// The archived copy of its prompt.
+    pub prompt_archive_file: PathBuf,
+    /// Its machine-readable report.
+    pub report_file: PathBuf,
+    /// The archived copy of its report.
+    pub report_archive_file: PathBuf,
+    /// The patch file a remote reviewer hands back, when it is one.
+    pub remote_patch_file: Option<PathBuf>,
+    /// The file carrying its wrapper exit code.
+    pub status_file: PathBuf,
+    /// The run's resolved `--loop` mode (`specs/Long-Horizon-Task-Execution.md`
+    /// section "Axis A").
+    ///
+    /// A run-level fact on a per-reviewer entry, because the manifest is an
+    /// array and this is the document `ah review` calls its run manifest. It is
+    /// written so an outcome can be attributed to a mode after the fact, which
+    /// is the whole reason the point is selectable.
+    pub loop_mode: String,
+}
+
+fn write_parallel_manifest(
+    run_dir: &Path,
+    plans: &[ParallelReviewerRun],
+    loop_mode: LoopMode,
+) -> anyhow::Result<()> {
     let manifest = plans
         .iter()
-        .map(|plan| {
-            serde_json::json!({
-                "reviewer": plan.reviewer,
-                "workspace": plan.workspace.exec_path,
-                "cleanupToken": plan.workspace.cleanup_token,
-                "workingCopy": plan.workspace.working_copy,
-                "provider": plan.workspace.provider,
-                "taskBranch": plan.workspace.task_branch,
-                "baseCommit": plan.workspace.base_commit,
-                "promptFile": plan.prompt_file,
-                "promptArchiveFile": plan.archived_prompt_file,
-                "reportFile": plan.output_file,
-                "reportArchiveFile": plan.archived_output_file,
-                "remotePatchFile": plan.remote_patch_file,
-                "statusFile": plan.status_file,
-            })
+        .map(|plan| ReviewManifestEntry {
+            reviewer: plan.reviewer.clone(),
+            workspace: plan.workspace.exec_path.clone(),
+            cleanup_token: plan.workspace.cleanup_token.clone(),
+            working_copy: plan.workspace.working_copy.clone(),
+            provider: plan.workspace.provider.clone(),
+            task_branch: plan.workspace.task_branch.clone(),
+            base_commit: plan.workspace.base_commit.clone(),
+            prompt_file: plan.prompt_file.clone(),
+            prompt_archive_file: plan.archived_prompt_file.clone(),
+            report_file: plan.output_file.clone(),
+            report_archive_file: plan.archived_output_file.clone(),
+            remote_patch_file: plan.remote_patch_file.clone(),
+            status_file: plan.status_file.clone(),
+            loop_mode: loop_mode.as_str().to_string(),
         })
         .collect::<Vec<_>>();
     let path = run_dir.join("parallel-reviewers.json");
-    write_owner_only_file(&path, serde_json::to_string_pretty(&manifest)?)
+    write_owner_only_file(&path, review_manifest_document(&manifest)?)
         .with_context(|| format!("failed to write parallel manifest {}", path.display()))
+}
+
+/// Serialize the run manifest.
+///
+/// Split from the write so the run-level facts the document records -- the
+/// resolved `--loop` mode among them -- can be pinned without a live reviewer
+/// fan-out, which needs workspaces and paid agents.
+pub fn review_manifest_document(entries: &[ReviewManifestEntry]) -> anyhow::Result<String> {
+    serde_json::to_string_pretty(entries).context("failed to serialize the review run manifest")
 }
 
 fn get_diff(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<String> {
@@ -10091,6 +10597,8 @@ mod tests {
 
     fn common_args() -> ReviewCommonArgs {
         ReviewCommonArgs {
+            loop_mode: LoopMode::Rigid,
+            resolution_check: None,
             reviewers: None,
             focus: Vec::new(),
             security: false,
@@ -14740,7 +15248,7 @@ mod tests {
             _credential_projection: None,
         };
 
-        write_parallel_manifest(run_dir.path(), &[plan]).expect("write manifest");
+        write_parallel_manifest(run_dir.path(), &[plan], LoopMode::Rigid).expect("write manifest");
 
         let manifest_path = run_dir.path().join("parallel-reviewers.json");
         let manifest = fs::read_to_string(&manifest_path).expect("manifest");
@@ -16960,6 +17468,7 @@ mod tests {
             &base,
             &targets,
             CoordinatorBranchMode::ManualHandoff,
+            None,
         )
         .await
         .expect("merge must succeed for non-overlapping edits");
@@ -16969,6 +17478,7 @@ mod tests {
                 branch,
                 head_commit,
                 merged,
+                ..
             } => {
                 assert_eq!(branch, "ah-review/run-XYZ");
                 assert!(head_commit.is_some(), "head_commit must be recorded");
@@ -17022,6 +17532,7 @@ mod tests {
             &base,
             &targets,
             CoordinatorBranchMode::ManualHandoff,
+            None,
         )
         .await
         .expect("the function returns Ok(Conflict) on a real conflict");
@@ -17130,6 +17641,7 @@ mod tests {
             &_base,
             &[],
             CoordinatorBranchMode::ManualHandoff,
+            None,
         )
         .await
         .expect("empty target list must not error");
@@ -17178,6 +17690,7 @@ mod tests {
             &base,
             &targets,
             CoordinatorBranchMode::ManualHandoff,
+            None,
         )
         .await
         .expect("merge must succeed");
@@ -17229,6 +17742,7 @@ mod tests {
             &base,
             &targets,
             CoordinatorBranchMode::ManualHandoff,
+            None,
         )
         .await
         .expect("coordinator merge must not require a clean caller checkout");
@@ -17281,6 +17795,7 @@ mod tests {
             &base,
             &[],
             CoordinatorBranchMode::ManualHandoff,
+            None,
         )
         .await
         .expect("empty target list must not error");
@@ -17325,6 +17840,7 @@ mod tests {
             &base,
             &targets,
             CoordinatorBranchMode::AutoLanding,
+            None,
         )
         .await
         .expect("coordinator merge must succeed");
@@ -17537,6 +18053,7 @@ mod tests {
             &base,
             &targets,
             CoordinatorBranchMode::AutoLanding,
+            None,
         )
         .await
         .expect("coordinator merge must succeed");
@@ -17767,6 +18284,7 @@ mod tests {
             &fixture.base,
             &targets,
             CoordinatorBranchMode::AutoLanding,
+            None,
         )
         .await
         .expect_err("coordinator merge must refuse an unpublished gitlink bump");
@@ -17866,6 +18384,7 @@ mod tests {
             &fixture.base,
             &targets,
             CoordinatorBranchMode::AutoLanding,
+            None,
         )
         .await
         .expect_err("coordinator merge must refuse a gitlink whose object is missing");
@@ -17925,6 +18444,7 @@ mod tests {
             &fixture.base,
             &targets,
             CoordinatorBranchMode::AutoLanding,
+            None,
         )
         .await
         .expect_err("an unverifiable gitlink must refuse rather than merge");
@@ -17980,6 +18500,7 @@ mod tests {
             &fixture.base,
             &targets,
             CoordinatorBranchMode::AutoLanding,
+            None,
         )
         .await
         .expect("a published gitlink bump must merge");
@@ -18028,6 +18549,7 @@ mod tests {
             &fixture.base,
             &targets,
             CoordinatorBranchMode::AutoLanding,
+            None,
         )
         .await
         .expect("a reviewer branch without a gitlink change must merge");
@@ -18444,7 +18966,7 @@ mod tests {
             "credential bytes must remain absent from launcher arguments; {}",
             log_failure_hint(&log)
         );
-        write_parallel_manifest(run_dir.path(), std::slice::from_ref(&plan))
+        write_parallel_manifest(run_dir.path(), std::slice::from_ref(&plan), LoopMode::Rigid)
             .expect("write projection-safe manifest");
         let manifest = fs::read_to_string(run_dir.path().join("parallel-reviewers.json"))
             .expect("read manifest");

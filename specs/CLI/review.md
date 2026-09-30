@@ -95,6 +95,41 @@ OPTIONS
                            Values above the reviewer count are capped. Values
                            above 1 with --working-copy in-place intentionally
                            launch multiple reviewers in the same checkout.
+  --loop <MODE>           Where this review's outer loop sits on the
+                           rigid-to-dynamic spectrum (Axis A in
+                           Long-Horizon-Task-Execution.md): rigid, smart,
+                           agentic. Default: smart.
+
+                           `rigid` stops when two reviewers' fixes conflict and
+                           hands the conflict to you, leaving the coordinator
+                           branch mid-merge and exiting non-zero. `smart`
+                           launches an agent at that one decision point with the
+                           conflicting files, both sides' reviewer reports and
+                           the reviewers' verdicts, verifies the resolution, and
+                           lands it; a resolution that fails verification is
+                           discarded and the run falls back to `rigid`'s
+                           outcome. `agentic` currently behaves as `smart` at
+                           this decision point. `program` is refused with a
+                           reason: it means the Manager authors the loop it then
+                           runs, and `ah review`'s loop body is still Rust.
+
+                           A clean merge launches nothing in any mode: the cost
+                           of `smart` is paid only when a conflict happens.
+
+                           `ah review merge <RUN_DIR>` has no --loop and always
+                           behaves as `rigid`.
+  --resolution-check <COMMAND>
+                          The command that proves a `--loop smart` conflict
+                           resolution is safe to land, replacing the derived
+                           one. Run with `sh -c` in the coordinator worktree.
+
+                           Without it the check is derived: `cargo check
+                           --workspace --all-targets`, then `cargo test -p` for
+                           each package that owns a conflicting file. A project
+                           where no check can be derived refuses to land a
+                           resolution rather than landing an unverified one, and
+                           says so. Set this to the project's own fast gate when
+                           the derived one is too slow to be worth enabling.
   --merge-policy <POLICY> What to do with the coordinator branch after all
                            reviewers pass. `manual` keeps the current checkout
                            unchanged and prints the merge command for
@@ -134,6 +169,62 @@ OPTIONS
   --print-prompts         Print generated reviewer prompts before execution
   --dry-run               Generate prompts and command lines without launching
                            review agents
+
+LOOP MODE IS NOT MERGE POLICY
+  `--loop` and `--merge-policy` are different decisions and are deliberately
+  separate flags.
+
+  `--merge-policy` governs the **landing decision**: whether the coordinator
+  branch `ah-review/<run-id>` is merged into the branch you invoked from.
+  `--loop` governs **who resolves a conflict between two reviewers** on the way
+  to building that coordinator branch. `--merge-policy manual` with `--loop
+  smart` is a coherent and useful combination: an agent settles the reviewers'
+  disagreement, and you still decide whether the result lands on your branch.
+
+  Conflating the two was the defect that left a passing three-reviewer review
+  un-landed on a conflict that
+  [Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md) expects to
+  happen routinely.
+
+HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
+  Agent Harbor, not the agent, stages and commits the resolution. After the
+  resolver stops:
+
+  1. Every conflicting file is checked for leftover conflict markers. A file that
+     still holds them refuses the resolution; nothing is staged.
+  2. Exactly the conflicting paths are staged, and git is asked again whether any
+     unmerged path remains.
+  3. The verification command runs in the coordinator worktree (see
+     `--resolution-check`). A non-zero exit refuses the resolution.
+  4. Only then is the merge committed, with Agent Harbor's own author and
+     committer identity (`Agent Harbor review loop
+     <review-loop@agent-harbor.invalid>`), a message naming the mode and the
+     files it resolved, and an `Ah-Review-Loop: <mode>` trailer. Each reviewer's
+     own commits are the merge's parents and keep their authorship, so `git log`
+     distinguishes agent-resolved content from reviewer-authored content.
+
+  A refusal at any step rewinds the coordinator branch to the conflicted merge
+  and produces `rigid`'s outcome: preserved reviewer branches, the manual
+  resolution instruction, and a non-zero exit. An agent that commits the merge
+  itself despite the prompt is not refused; its commit is amended to carry
+  Agent Harbor's identity and message.
+
+  The resolver's rendered prompt is written to
+  `<run-dir>/conflict-resolution.prompt.md` so a reader can audit what the agent
+  was told. The reviewer reports inside it are external content: they quote the
+  repository under review, so they are placed beneath the external-content
+  banner, indented, and substituted after the prompt has been checked for
+  unfilled placeholders — a placeholder appearing in a reviewer's prose is never
+  expanded.
+
+  The prompt template is `ah-lib/loops/smart/Review-Merge-Conflict.md` and is
+  overridable through `--ah-lib` / `--ah-lib-overlay` like every other prompt.
+
+  The resolved mode is recorded as `loopMode` in
+  `<run-dir>/parallel-reviewers.json` and named by `ah session report <run-id>`,
+  together with what the loop settled, so an outcome can be attributed to a mode
+  after the fact. That is what makes the A/B comparison Axis A exists for
+  possible.
 
 SUBMODULE PUBLICATION GUARD
   Reviewers that run in a VM or a devcontainer have private clones of the review

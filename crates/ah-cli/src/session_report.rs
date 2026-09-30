@@ -220,6 +220,23 @@ pub struct SessionReport {
     /// step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_steps: Vec<ReportRunStep>,
+    /// Which point of the rigid-to-dynamic spectrum drove this run's outer loop
+    /// (`specs/Long-Horizon-Task-Execution.md` section "Axis A"), for a unit that
+    /// has a selectable one. `rigid` or `smart` for `ah review`.
+    ///
+    /// Recorded because Axis A's stated reason for making the point selectable is
+    /// that the same work can be run at two points and the results compared --
+    /// which is impossible if a stored outcome cannot be attributed to a mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_mode: Option<String>,
+    /// What the loop settled at a decision point, when it reached one.
+    ///
+    /// Substrate-authored, one clause, e.g. "resolved a reviewer merge conflict
+    /// in 1 file(s) while merging ah-review-fix/security (smart)". Never agent
+    /// prose: it appears in the concise verdict line, above
+    /// [`EXTERNAL_SECTION_BANNER`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_resolution: Option<String>,
     /// Artifact paths, behind `--artifacts`.
     pub artifacts: Vec<ReportArtifact>,
 }
@@ -250,6 +267,19 @@ impl SessionReport {
                 " after {}",
                 human_duration(std::time::Duration::from_secs(seconds))
             ));
+        }
+        // Last, and on the same line: the mode is what makes an outcome
+        // attributable, and a reader comparing two runs of the same work needs
+        // it in the one line they are guaranteed to read. When the loop settled
+        // a decision point, say so here too -- a resolved conflict is a fact
+        // about the run that no worker's verdict can carry, because no worker
+        // could have known about it.
+        if let Some(mode) = &self.loop_mode {
+            line.push_str(&format!("; loop {mode}"));
+            if let Some(resolution) = &self.loop_resolution {
+                line.push(' ');
+                line.push_str(resolution);
+            }
         }
         line
     }
@@ -478,6 +508,8 @@ pub fn start_report(
             })
             .collect(),
         run_steps: Vec::new(),
+        loop_mode: None,
+        loop_resolution: None,
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -503,6 +535,26 @@ pub fn finish_report(
     run: &FinishedRun,
     workspaces: &BTreeMap<String, PathBuf>,
     artifacts: &[(&str, PathBuf)],
+) -> Result<SessionReport> {
+    finish_report_with_loop(dir, run, workspaces, artifacts, None, None)
+}
+
+/// [`finish_report`] for a unit whose outer loop sits at a **selectable** point
+/// of the rigid-to-dynamic spectrum (`specs/Long-Horizon-Task-Execution.md`
+/// section "Axis A").
+///
+/// Split from [`finish_report`] rather than added to its signature because most
+/// units have no such choice to record, and a `None, None` at every call site
+/// would be noise. `loop_mode` is the resolved mode (`rigid`, `smart`);
+/// `loop_resolution` is a substrate-authored clause naming what the loop settled
+/// at a decision point, present only when it reached one.
+pub fn finish_report_with_loop(
+    dir: &Path,
+    run: &FinishedRun,
+    workspaces: &BTreeMap<String, PathBuf>,
+    artifacts: &[(&str, PathBuf)],
+    loop_mode: Option<&str>,
+    loop_resolution: Option<&str>,
 ) -> Result<SessionReport> {
     let report = SessionReport {
         subject_id: run.subject_id.clone(),
@@ -531,6 +583,8 @@ pub fn finish_report(
                 outcome: step.outcome.as_str().to_string(),
             })
             .collect(),
+        loop_mode: loop_mode.map(ToOwned::to_owned),
+        loop_resolution: loop_resolution.map(ToOwned::to_owned),
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {

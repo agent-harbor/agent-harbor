@@ -75,6 +75,7 @@ pub mod research_cmd;
 pub mod rest_branch_cmd;
 pub mod rest_cli;
 pub mod review;
+pub mod review_loop;
 pub mod role_extras;
 pub mod sandbox;
 pub mod scheduled_task;

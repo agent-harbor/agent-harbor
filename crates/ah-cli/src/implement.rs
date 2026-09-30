@@ -25,18 +25,30 @@ use crate::milestone::{self, Milestone};
 /// Rigid↔Dynamic Spectrum) and `specs/CLI.md` (`ah implement --loop`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum LoopMode {
-    /// Hardcoded implementation→review→supervisor loop (today's behavior).
+    /// A fixed loop with no agent judgment injected between its steps. For
+    /// `ah implement`, the hardcoded implementation-review-supervisor loop; for
+    /// `ah review`, a conflict between reviewers stops the run.
     Rigid,
-    /// Fixed loop plus a mostly-stateless Manager injecting judgment (M4).
+    /// The same fixed loop, with a mostly-stateless Manager agent injecting
+    /// judgment at its decision points.
     Smart,
     /// A capable agent session drives every step via `ah` commands + sub-agents.
     Agentic,
-    /// The Manager authors a deterministic loop program that then runs (M5).
+    /// The Manager is handed the orchestration SDK and authors a deterministic
+    /// loop program, which then runs. Not available for every command.
     Program,
 }
 
 impl LoopMode {
-    fn as_str(self) -> &'static str {
+    /// The stable CLI/manifest/report spelling of this mode.
+    ///
+    /// `pub` because `ah review` records the resolved mode in its run manifest
+    /// and its session report (`specs/Long-Horizon-Task-Execution.md` section
+    /// "Axis A" makes the point selectable so two runs can be compared, which
+    /// needs the mode to be written down), and both must spell it the same way
+    /// the flag does.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
         match self {
             LoopMode::Rigid => "rigid",
             LoopMode::Smart => "smart",
