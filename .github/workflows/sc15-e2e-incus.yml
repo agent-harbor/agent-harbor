@@ -17,6 +17,7 @@ name: SC15 E2E (NixOS-in-Incus)
 on:
   # Per-PR opt-in: add the `run-sc15-e2e` label to a PR.
   pull_request:
+    branches: [dev, stable]
     types: [labeled]
   # Nightly run at 05:00 UTC.
   schedule:
