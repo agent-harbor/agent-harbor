@@ -2152,10 +2152,16 @@ insta-check:
 # lints workspace members, so platform code was previously never linted from
 # here (and platform/AGENTS.md tells contributors to run clippy from the parent).
 
+# Both lint and format gates first prove that cargo dispatches to the pinned
+# toolchain's clippy and rustfmt (scripts/check-cargo-subcommand-toolchain.sh):
+# cargo searches CARGO_HOME/bin before PATH for subcommands, and a rustup
+# install there once made these recipes run a newer clippy than the pinned one.
+
 # Lint Rust code (both workspaces)
 lint-rust:
     #!/usr/bin/env bash
     set -uo pipefail
+    "{{root-dir}}/scripts/check-cargo-subcommand-toolchain.sh" clippy || exit 1
     status=0
     cargo clippy --locked {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} || status=$?
     if [ -f "{{commercial-manifest}}" ]; then
@@ -2199,6 +2205,7 @@ fmt-rust:
 fmt-rust-check:
     #!/usr/bin/env bash
     set -uo pipefail
+    "{{root-dir}}/scripts/check-cargo-subcommand-toolchain.sh" fmt || exit 1
     status=0
 
     # Format-check one workspace, batching per package where the host requires

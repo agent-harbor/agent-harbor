@@ -32,7 +32,8 @@
 ## **Scope of this landing.** M0 establishes activation, not coverage. The
 ## ``uses:`` list below is the subset of Agent Harbor's toolchain floor that
 ## already has a Windows realization in Reprobuild's package stdlib, pinned
-## at versions this repo already agrees with:
+## at versions this repo already agrees with (the pins AS OF M0 -- see the
+## note under the table for where they stand now):
 ##
 ##   | selector | stdlib pin | ``toolchain-versions.env`` |
 ##   |----------|------------|----------------------------|
@@ -40,6 +41,14 @@
 ##   | python3  | 3.12.10    | ``PYTHON_VERSION=3.12.10`` |
 ##   | just     | 1.51.0     | ``JUST_VERSION=1.46.0`` (catalog ahead) |
 ##   | node     | 20.18.0    | ``DIY_NODE_VERSION`` (catalog behind) |
+##
+## Those numbers are history, not the current pins. In particular the Rust
+## row has moved: the stdlib catalog now pins exactly one Rust release,
+## **1.94.0**, and ``rustc`` / ``cargo`` / ``rustfmt`` / ``clippy`` are all
+## realized from that one archive, so ``rustc --version`` in this environment
+## reports 1.94.0 and ``clippy`` 0.1.94. ``toolchain-versions.env`` no longer
+## carries a ``RUST_VERSION``. The Rust selectors below say ``>=1.94`` so the
+## floor this file states is the toolchain it actually provisions.
 ##
 ## That floor has since grown to the whole toolchain: the Rust tier, the
 ## Node stack, the contributor gate, the native toolchain, the servers the
@@ -173,19 +182,25 @@ package agentHarbor:
   defaultToolProvisioning "tarball"
 
   uses:
-    ## The Rust floor. ``rustc`` / ``cargo`` / ``rustfmt`` are one upstream
-    ## distribution (``rust-1.92.0-x86_64-pc-windows-msvc.tar.xz``) split
-    ## into three package interfaces, so naming all three costs one fetch.
+    ## The Rust floor. ``rustc`` / ``cargo`` / ``rustfmt`` / ``clippy`` are
+    ## one upstream distribution (``rust-1.94.0-<triple>.tar.xz``, the one
+    ## Rust release the stdlib catalog pins) split into four package
+    ## interfaces, so naming all four costs one fetch.
     ##
-    ## ``clippy`` and ``cargo-nextest`` come from the same 1.92.0 archive
-    ## and the pinned nextest release respectively. Both gained a
-    ## direct-download realization as part of this campaign's M1: before
-    ## that they were Nix-only, so naming either here resolved on a Nix
-    ## host and nowhere else.
-    "rustc >=1.92"
-    "cargo >=1.92"
-    "rustfmt >=1.92"
-    "clippy >=1.92"
+    ## ``cargo-nextest`` is the pinned nextest release. It and ``clippy``
+    ## gained a direct-download realization as part of this campaign's M1:
+    ## before that they were Nix-only, so naming either here resolved on a
+    ## Nix host and nowhere else.
+    ##
+    ## Providing these on PATH is not by itself enough for ``cargo clippy``,
+    ## ``cargo fmt`` or ``cargo nextest`` to run them: cargo looks for
+    ## external subcommands in ``$CARGO_HOME/bin`` BEFORE PATH. See "Rust
+    ## home directories" in ``devEnv:`` and ``dev-bin/cargo``, which is what
+    ## makes the lookup follow PATH.
+    "rustc >=1.94"
+    "cargo >=1.94"
+    "rustfmt >=1.94"
+    "clippy >=1.94"
     "cargo-nextest >=0.9"
 
     ## ``scripts/parse-test-results.py`` and ``bench/ah_bench.py`` are
@@ -365,6 +380,24 @@ package agentHarbor:
     ## RUSTUP_HOME is moot: this environment provisions ``rustc`` and
     ## ``cargo`` as packages and never invokes rustup, so pointing the
     ## variable anywhere would describe a toolchain that is not in play.
+    ##
+    ## Leaving CARGO_HOME alone has one consequence that is NOT moot. cargo
+    ## resolves ``cargo clippy`` / ``cargo fmt`` / ``cargo nextest`` by
+    ## searching ``$CARGO_HOME/bin`` IN FRONT of PATH unless PATH already
+    ## lists that exact directory (``search_directories``,
+    ## https://github.com/rust-lang/cargo/blob/0.95.0/src/bin/cargo/main.rs).
+    ## On a host that also has rustup, that directory holds proxies for
+    ## rustup's default toolchain: with scoop's rustup, PATH names it through
+    ## the ``apps\rustup-msvc\current`` junction while CARGO_HOME names
+    ## ``persist\rustup-msvc\.cargo``, the plain path comparison misses, and
+    ## ``cargo clippy`` ran clippy 0.1.98 against this 1.94 toolchain. It is
+    ## fixed where every shell-level ``cargo`` goes through, the ``dev-bin``
+    ## shims prepended above: they append the exact ``$CARGO_HOME/bin`` spelling to the
+    ## END of PATH, which cargo honours, so the toolchain here wins and the
+    ## registry cache stays shared. It is not done here because it depends on
+    ## the caller's CARGO_HOME at run time, which a cached dev env cannot
+    ## track. ``scripts/check-cargo-subcommand-toolchain.sh`` guards
+    ## ``just lint-rust``, ``just fmt-rust-check`` and the clippy hook.
 
     ## Playwright resolves its browser downloads here. env.ps1 puts it under
     ## the worktree; the same choice holds, since a browser set is large,

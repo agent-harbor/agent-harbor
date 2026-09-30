@@ -14,6 +14,9 @@ REM   NOT consult PATHEXT, so rustup / IDEs / build scripts that exec
 REM   "cargo" directly keep hitting cargo.exe. That asymmetry is intentional:
 REM   it catches interactive misuse without breaking production tooling.
 REM
+REM Also makes `cargo <external subcommand>` resolve through PATH rather than
+REM `%CARGO_HOME%\bin` first; see the block after the cargo.exe lookup.
+REM
 REM Allowed: `cargo build`, `cargo run`, `cargo clean`, anything that is not
 REM `cargo test` (or its `t` alias).
 REM
@@ -37,6 +40,28 @@ if not defined REAL_CARGO (
   echo ERROR: could not find real cargo.exe in PATH 1>&2
   exit /b 127
 )
+
+REM Make cargo's external-subcommand lookup follow PATH. `cargo clippy`,
+REM `cargo fmt`, `cargo nextest` and `cargo sort` run the first
+REM `cargo-<name>.exe` cargo finds, and cargo searches `%CARGO_HOME%\bin`
+REM BEFORE PATH unless PATH already holds that exact directory. With a rustup
+REM install beside this environment that directory holds rustup proxies for
+REM its DEFAULT toolchain, so `cargo clippy` silently ran a newer clippy than
+REM the pinned one. Appending the exact spelling LAST lets PATH order decide.
+REM The full rationale, with links to cargo's `search_directories`, is in the
+REM bash twin, dev-bin/cargo.
+REM
+REM The home is resolved the way cargo's `home` crate does it: CARGO_HOME, else
+REM %USERPROFILE%\.cargo. The membership test compares with a case-SENSITIVE
+REM `if ==`, like cargo's own path equality, so a near-miss spelling is
+REM appended rather than wrongly treated as already present.
+set "AH_CARGO_HOME_BIN=%USERPROFILE%\.cargo\bin"
+if defined CARGO_HOME set "AH_CARGO_HOME_BIN=%CARGO_HOME%\bin"
+set "AH_CARGO_HOME_BIN_ON_PATH="
+for %%D in ("%PATH:;=" "%") do if "%%~D"=="%AH_CARGO_HOME_BIN%" set "AH_CARGO_HOME_BIN_ON_PATH=1"
+if not defined AH_CARGO_HOME_BIN_ON_PATH set "PATH=%PATH%;%AH_CARGO_HOME_BIN%"
+set "AH_CARGO_HOME_BIN_ON_PATH="
+set "AH_CARGO_HOME_BIN="
 
 REM Intercept `cargo test` (and `cargo t` shorthand).
 if /I "%~1"=="test" goto :block

@@ -226,6 +226,17 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-rustfmt|test_run_rustfmt)\.py)$
         pass_filenames: false
 
+      - id: verify-cargo-subcommand-resolution
+        name: verify cargo subcommands resolve to the dev environment toolchain
+        # `cargo clippy` / `cargo fmt` / `cargo nextest` must run the tools the
+        # dev environment provides, not rustup proxies in CARGO_HOME/bin that
+        # cargo searches before PATH. The test proves the unwrapped cargo
+        # still picks the proxy, so it fails if dev-bin/cargo stops fixing it.
+        entry: python3 -m unittest scripts/test_cargo_subcommand_resolution.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|dev-bin/cargo(?:\.cmd)?|scripts/(?:check-cargo-subcommand-toolchain\.sh|test_cargo_subcommand_resolution\.py))$
+        pass_filenames: false
+
       - id: verify-test-result-aggregation
         name: verify test-result reader aggregates both workspaces
         # `just test-rust` runs two nextest legs; the reader must report both.
@@ -272,6 +283,11 @@ repos:
           # `os error 112: there is not enough space` rather than into
           # anything about the code. Turning it off costs a lint run nothing.
           export CARGO_INCREMENTAL=0
+          # Refuse to lint with a clippy other than the pinned toolchain one.
+          # cargo resolves `cargo clippy` through CARGO_HOME/bin before PATH,
+          # and a rustup install there once made this hook run clippy 0.1.98
+          # against a 1.94 toolchain, reporting lints 1.94 does not have.
+          scripts/check-cargo-subcommand-toolchain.sh clippy || exit 1
           # The committed lock is cross-platform. Never let a host-specific
           # Clippy run normalize target-only dependency edges in place.
           exec cargo clippy --locked --workspace $EXCLUDES --tests --all-targets $FEATURES --no-deps -- -D warnings
