@@ -2776,6 +2776,7 @@ else:
     fn test_sandbox_config_to_cli_args_comprehensive() {
         let config = SandboxConfig {
             mode: Some(SandboxMode::Static),
+            profile: None,
             debug: Some(false),
             allow_network: Some(true),
             containers: Some(true),
