@@ -547,7 +547,7 @@ which overlays a platform commit different from the parent's pins by design.
    [Publishing Confirmed Improvements](#publishing-confirmed-improvements)).
    As soon as the status quo is verified to be better — some previously
    failing tests now pass, and no new regressions were introduced — commit
-   the fix and advance all release branches to that commit. Do this
+   the fix and push it to the branch you are stabilizing. Do this
    incrementally, after each confirmed step, not only at the very end.
 6. **Never** resolve a failure by skipping, ignoring, loosening, or deleting.
 
@@ -557,80 +557,60 @@ Fixing tests is incremental. Every time you confirm the status quo has
 genuinely improved — **one or more previously failing tests now pass _and_ no
 new regressions were introduced** — treat that as a checkpoint to publish, not
 a private milestone to sit on. Don't batch a day's worth of fixes into a single
-end-of-session push; the longer a confirmed improvement stays only on your
-working branch, the more the release branches drift and the harder the eventual
-merge becomes.
+end-of-session push: other agents stabilizing the same state build on what you
+push, and they can only see it once it is on the remote.
 
-The rule: after each confirmed improvement, **`dev`, `agents`, `main`, and
-`agent-dev` must all point at the same commit** — the commit that contains your
-fix. Advance them together, merging where a fast-forward isn't possible.
+Where the fix goes is set by the promotion workflow,
+[How To Promote `agents` to `dev`](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/how-to-promote-agents-to-dev.md).
+In short:
+
+- **Stabilizing `agents` for promotion** (the usual case for this guide): work
+  on the open `agents-to-dev-<YYYY-MM-DD>` branch. Find it, or create it from
+  the tip of `agents`, **before any other work** (Step 1 of the promotion
+  guide). Commit each confirmed fix there and push it. Pushes to it run no CI.
+  Never rebase or force-push it.
+- **A fix outside a promotion** lands on `agents` by a fast-forward push, after
+  the local gates pass. `agents` has no CI, so the local gates are the only
+  gate.
+- **Never push to `dev`, `stable` or `main`.** They are pull-request-only. `dev`
+  receives the single promotion pull request from the stabilization branch,
+  opened once the whole [Definition of Done](#definition-of-done) holds, and
+  landed as a merge commit. An urgent single fix uses the promotion guide's
+  hotfix approach instead.
+
+The procedure for each improvement:
 
 1. **Confirm the improvement.** Re-run the narrow case and the relevant suite.
    Compare the skip report (`.ci-skipped-tests/`) before and after to prove you
    added no skips. Only proceed once "more passing, nothing newly broken" is
    established — never push to make a _suspected_ improvement disappear.
 2. **Commit the fix** with a root-cause explanation in the message.
+3. **Push it to the stabilization branch** (`git push origin "$B"`). Pushing is
+   the reproducibility boundary: the pre-push hook checks that sibling repos are
+   clean and published and that the workspace lock is current. Resolve those
+   gates honestly rather than bypassing them; never use `--no-verify`.
 
-3. **Bring the four branches to one commit.** From the branch holding your
-   verified commit (call it `$FIX`):
-
-   ```bash
-   git fetch --all --prune
-   FIX=$(git rev-parse HEAD)        # the verified commit
-
-   for b in dev agents main agent-dev; do
-     git checkout "$b"
-     git pull --ff-only 2>/dev/null || true   # sync with upstream first
-     # Advance this branch to the fix. Fast-forward if possible…
-     git merge --ff-only "$FIX" 2>/dev/null \
-       || git merge --no-edit "$FIX"          # …otherwise create a merge commit
-   done
-   ```
-
-   If a `merge` surfaces conflicts, resolve them so the branch still contains
-   the fix and still builds/tests clean — do **not** drop the fix to make the
-   merge trivial, and do **not** discard unrelated sibling-repo or branch work
-   you didn't author (see the workspace publication-boundary rules).
-
-4. **Converge to a single tip.** After all four branches contain the fix,
-   confirm they agree:
-
-   ```bash
-   for b in dev agents main agent-dev; do echo "$b $(git rev-parse "$b")"; done
-   ```
-
-   If merge commits left them at different SHAs, fast-forward the laggards onto
-   the most-advanced branch (or merge so they converge) until all four print
-   the **same** commit.
-
-5. **Push all four.**
-
-   ```bash
-   git push origin dev agents main agent-dev
-   ```
-
-   Pushing is the reproducibility boundary (the pre-push hook checks sibling
-   repos are clean and published, and that the workspace lock is current).
-   Resolve those gates honestly rather than bypassing them.
-
-If you cannot reach the "same commit" state without weakening the fix,
-discarding others' work, or papering over a conflict — stop and escalate, just
-as you would for a test you can't fix without disabling it.
+If the branch moved under you, merge the remote tip in (`git merge
+origin/"$B"`) rather than rebasing. If `dev` moved, merge `origin/dev` into the
+stabilization branch; that does not restart the stabilization. Merging `agents`
+in again does, so do it only when a fix that landed there is indispensable.
 
 ### If the fix touches `platform/`
 
 A fix that spans both repos has a mandatory landing **order**, because the
 parent can only pin a platform commit that is already published:
 
-1. Commit inside `platform/` on a branch, push it, and open a PR against the
-   platform repo's `dev`. Let its CI go green — including
-   `parent-consumer-tests`, which is what proves your platform change does not
-   break this repo.
-2. Merge that PR.
+1. Commit inside `platform/` on the platform's own `agents-to-dev-<date>`
+   stabilization branch (the platform repository has an `agents` branch and
+   follows the same promotion workflow; a single urgent fix uses a hotfix
+   branch instead), and push it. The platform's pull request into its `dev`
+   runs its CI — including `parent-consumer-tests`, which is what proves your
+   platform change does not break this repo.
+2. Land that pull request with a merge commit.
 3. In the parent, bump **both** pins to the merged tip
    (see [the gitlink/flake-input invariant](#the-gitlink-and-the-flake-input-are-two-pins-of-the-same-thing)),
    re-run `just check-workspace-dep-alignment` and the
-   `platform_submodule_api_surface` test, then commit and publish as below.
+   `platform_submodule_api_surface` test, then commit and publish as above.
 
 Do not pin the parent to an unmerged branch commit: a squash or merge rewrites
 the SHA and you will have to redo it. And do not leave the submodule checked out
@@ -660,9 +640,10 @@ and nobody else can fetch it. Check out the intended (published) revision in
 - `just bench-nim` builds and runs its workload to completion.
 - Every fix has a root-cause explanation, and no assertion was weakened or
   disabled to get there.
-- Every confirmed improvement was published as it landed, leaving `dev`,
-  `agents`, `main`, and `agent-dev` all pointing at the same commit (see
-  [Publishing Confirmed Improvements](#publishing-confirmed-improvements)).
+- Every confirmed improvement was pushed to the stabilization branch as it
+  landed (see [Publishing Confirmed Improvements](#publishing-confirmed-improvements)),
+  and the branch reaches `dev` through one promotion pull request, landed as a
+  merge commit.
 - Any `platform/` change was merged into the platform repo's `dev` **first**,
   and the parent's pin points at a published commit — never at a local branch
   tip.
